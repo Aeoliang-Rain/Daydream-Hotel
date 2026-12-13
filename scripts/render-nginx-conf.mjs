@@ -1,0 +1,75 @@
+import { lstatSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+function check(ok, key) {
+  if (!ok) throw new Error(`Invalid or unverifiable ${key}`);
+}
+function port(value) {
+  check(/^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65535, "port");
+  return Number(value);
+}
+function safePath(path) {
+  check(
+    typeof path === "string" &&
+      /^(?:[A-Za-z]:)?\/[A-Za-z0-9_./ -]+$/.test(path) &&
+      !path.includes("..") &&
+      !path.endsWith("/"),
+    "absolute path",
+  );
+  return path;
+}
+function secret(v) {
+  check(
+    typeof v === "string" &&
+      /^[A-Za-z0-9_.+/=~-]{32,}$/.test(v) &&
+      !/change_this|example|local-dev-secret/i.test(v),
+    "secret",
+  );
+  return v;
+}
+export function render(env, { testPort } = {}) {
+  const internal = secret(env.INTERNAL_PROXY_SECRET);
+  check(internal !== secret(env.AUTH_SECRET), "distinct secrets");
+  check((env.AUTH_CHANNEL_POLICY ?? "cookie_only") === "cookie_only", "policy");
+  const mb = env.MAX_UPLOAD_SIZE_MB ?? "15";
+  check(/^(?:[1-9]|1\d|2[0-5])$/.test(mb), "upload limit");
+  const api = port(env.API_LISTEN_PORT ?? 13000);
+  const origin = new URL(env.APP_ORIGIN);
+  check(
+    origin.protocol === "https:" &&
+      origin.origin === env.APP_ORIGIN &&
+      /^[a-z0-9.-]+$/.test(origin.hostname),
+    "APP_ORIGIN",
+  );
+  const web = safePath(env.PLATFORM_ROOT);
+  check(lstatSync(resolve(web, "index.html")).isFile(), "platform entry");
+  const fields = {
+    INTERNAL: internal,
+    HOST: origin.hostname,
+    WEB: web,
+    PORT: api,
+    SIZE: Number(mb) * 1024 + 64,
+    LISTEN: testPort
+      ? `listen 127.0.0.1:${port(testPort)};`
+      : `listen ${port(origin.port || 443)} ssl;
+    ssl_certificate "${safePath(env.TLS_CERT)}";
+    ssl_certificate_key "${safePath(env.TLS_KEY)}";`,
+  };
+  const template = readFileSync(
+    new URL("../deploy/nginx/daydream-gateway.conf.template", import.meta.url),
+    "utf8",
+  );
+  return template.replace(/@@(\w+)@@/g, (_, k) => {
+    check(Object.hasOwn(fields, k), k);
+    return fields[k];
+  });
+}
+// The only accepted site is the generated complete server, including internal redirects and logging.
+export function verifySite(actual, env, options) {
+  check(actual === render(env, options), "effective site");
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === "--check") verifySite(readFileSync(process.argv[3], "utf8"), process.env);
+  else process.stdout.write(render(process.env));
+}

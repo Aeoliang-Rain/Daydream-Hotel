@@ -1,0 +1,24 @@
+FROM node:24-bookworm-slim@sha256:65b4e651c713ffbc5b2d28fad41a99e6c23ef4c94a2a085f712b1bae7a5f8bb9 AS deps
+WORKDIR /app
+RUN corepack enable
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/contracts/package.json packages/contracts/
+COPY apps/api/package.json apps/api/
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts --config.package-import-method=copy \
+    && rm -f node_modules/.modules.yaml node_modules/.pnpm-workspace-state-v1.json \
+    && rm package.json pnpm-workspace.yaml pnpm-lock.yaml \
+    && mkdir plugins-builtin
+COPY packages/contracts/dist packages/contracts/dist
+COPY apps/api/dist apps/api/dist
+COPY packages/contracts/LICENSE packages/contracts/LICENSE
+
+FROM node:24-bookworm-slim@sha256:65b4e651c713ffbc5b2d28fad41a99e6c23ef4c94a2a085f712b1bae7a5f8bb9
+COPY --from=deps /app /app
+WORKDIR /app
+ENV NODE_ENV=production DEPLOYMENT_RUNTIME=docker
+ENV BUILTIN_PLUGIN_DIR=/app/plugins-builtin PLUGIN_DIR=/data/plugins
+RUN test -s apps/api/dist/db/migrations/meta/_journal.json && mkdir -p /data/uploads && chown node:node /data/uploads
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=4s --start-period=30s CMD ["node","-e","fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+CMD ["node", "apps/api/dist/index.js"]

@@ -1,0 +1,28 @@
+# Daydream Hotel
+
+Daydream Hotel 是可自托管的跨平台创意小程序平台。部署者运行独立的 Web 宿主、API 和 PostgreSQL 数据库。成员可使用通用存储、文件和互动接口。新安装的大堂为空，可在本地创建和预览小程序。
+
+阶段 0 通过邀请码注册，提供 Argon2id 口令登录和 WebAuthn Passkey。生产 Web 和可选 PWA 只使用安全 Cookie。独立 OIDC 与三态注册（开放、邀请、关闭）属于阶段 1 路线。
+
+## 本地开发
+
+使用 Git SHA-256 工作树、Node.js 24 和 pnpm 12.26.0。在开发机启动 PostgreSQL 17，使用独立开发库。首次运行可通过开发种子创建测试用户。
+
+```sh
+pnpm install --frozen-lockfile
+docker compose -f docker-compose.dev.yml up -d
+pnpm db:migrate
+pnpm db:seed
+pnpm dev
+```
+
+在 http://localhost:5173 登录。开发种子的管理员为 `admin`，默认测试口令为 `daydream-dev-password`。生产禁止种子，按[部署说明](docs/deployment.md)配置首个管理员。用 `pnpm miniapp:new sample-tool` 试用 [MIT 模板](templates/miniapp-starter/LICENSE)。
+
+## 文档和许可
+
+- [架构](docs/00-architecture-and-tech-stack.md)、[设计系统](docs/01-ui-design-system.md)、[接口与数据库](docs/02-api-and-database-spec.md)
+- [插件开发](docs/03-miniapp-developer-guide.md)、[贡献与验证](CONTRIBUTING.md)
+- 平台、API、Web 使用 [AGPL-3.0-only](LICENSE)。contracts、sdk、ui、miniapp-starter 分别以各目录的 MIT 许可分发。第三方依赖保留各自声明。
+- 在运行实例打开“关于与源码”可获取当前版本对应的源码归档和摘要。
+
+[公开源码仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)

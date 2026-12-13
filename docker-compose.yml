@@ -1,0 +1,63 @@
+# Docker Engine >= 28.0.0. Earlier engines require independently verified loopback firewall isolation.
+x-logging: &logs
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    pull_policy: never
+    mem_limit: 224m
+    restart: unless-stopped
+    logging: *logs
+    environment:
+      POSTGRES_USER: daydream
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: daydream_hotel
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "daydream", "-d", "daydream_hotel"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
+    pull_policy: never
+    mem_limit: 288m
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    logging: *logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${API_LISTEN_PORT:-13000}:3000"
+    volumes:
+      - ../corresponding-source:/app/corresponding-source:ro
+      - ./data/uploads:/data/uploads
+      - ./data/plugins:/data/plugins:ro
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=192"
+      DEPLOYMENT_RUNTIME: "docker"
+      API_HOST: "0.0.0.0"
+      API_PORT: "3000"
+      AUTH_CHANNEL_POLICY: cookie_only
+      APP_ORIGIN: ${APP_ORIGIN:?required}
+      APP_RP_ID: ${APP_RP_ID:?required}
+      APP_NAME: ${APP_NAME:-Daydream Hotel}
+      DATABASE_URL: ${DATABASE_URL:?required}
+      AUTH_SECRET: ${AUTH_SECRET:?required}
+      INTERNAL_PROXY_SECRET: ${INTERNAL_PROXY_SECRET:?required}
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-${APP_ORIGIN}}
+      PASSKEY_ORIGINS: ${PASSKEY_ORIGINS:-${APP_ORIGIN}}
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:?required}
+      BOOTSTRAP_ADMIN_DISPLAY_NAME: ${BOOTSTRAP_ADMIN_DISPLAY_NAME:-}
+      BOOTSTRAP_ADMIN_INIT_PASSWORD: ${BOOTSTRAP_ADMIN_INIT_PASSWORD:-}
+      UPLOAD_DIR: /data/uploads
+      PLUGIN_DIR: /data/plugins
+      BUILTIN_PLUGIN_DIR: /app/plugins-builtin
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}

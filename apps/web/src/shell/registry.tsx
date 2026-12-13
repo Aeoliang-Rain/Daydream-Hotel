@@ -1,0 +1,364 @@
+import {
+  type PluginBundleDto,
+  type PluginRegistryItem,
+  PluginRegistryItemSchema,
+  type SandboxPartitionDto,
+  SandboxPartitionDtoSchema,
+  bundleMeta,
+  describePlugin,
+  verifyBundle,
+  verifyRegistry,
+} from "@daydream/contracts";
+import {
+  DaydreamApiError,
+  apiFetch,
+  clearSandboxAssets,
+  currentSession,
+  onSessionReset,
+  scopeHeaders,
+} from "@daydream/sdk/host";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+  Button,
+  CanvasMiniAppIcon,
+  Card,
+  FilmMiniAppIcon,
+  LightbulbMiniAppIcon,
+  ReceiptMiniAppIcon,
+  UtensilsMiniAppIcon,
+  toast,
+} from "@daydream/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  Archive,
+  Book,
+  Box,
+  Calendar,
+  Camera,
+  Cloud,
+  Compass,
+  File as FileIcon,
+  Folder,
+  Gift,
+  Globe,
+  Heart,
+  Home,
+  Map as MapIcon,
+  Music,
+  Palette,
+  Star,
+  Sun,
+  Timer,
+} from "lucide-react";
+import { useState } from "react";
+import { useNavigate } from "react-router";
+import { z } from "zod";
+import { create } from "zustand";
+import { useShellStore } from "./store.js";
+
+const icons = {
+  Receipt: ReceiptMiniAppIcon,
+  Utensils: UtensilsMiniAppIcon,
+  Lightbulb: LightbulbMiniAppIcon,
+  Canvas: CanvasMiniAppIcon,
+  Film: FilmMiniAppIcon,
+  Activity,
+  Archive,
+  Book,
+  Box,
+  Calendar,
+  Camera,
+  Cloud,
+  Compass,
+  File: FileIcon,
+  Folder,
+  Gift,
+  Globe,
+  Heart,
+  Home,
+  Map: MapIcon,
+  Music,
+  Palette,
+  Star,
+  Sun,
+  Timer,
+};
+export function pluginIcon(item: PluginRegistryItem) {
+  const Icon = icons[item.icon];
+  return function RoomIcon({ size = 20 }: { size?: number }) {
+    return item.iconPaths?.length ? (
+      <svg
+        aria-hidden="true"
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        stroke="currentColor"
+        fill="none"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        {item.iconPaths.map((p) => (
+          <path key={p} d={p} />
+        ))}
+      </svg>
+    ) : (
+      <Icon size={size} strokeWidth={1.75} />
+    );
+  };
+}
+export const loadRegistry = async (signal?: AbortSignal) =>
+  verifyRegistry(await apiFetch("/api/v1/plugins/registry", { signal }));
+export const useRegistry = () =>
+  useQuery({
+    queryKey: ["registry", currentSession()],
+    queryFn: ({ signal }) => loadRegistry(signal),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60000,
+  });
+export type Local = {
+  item: PluginRegistryItem;
+  bundle: PluginBundleDto;
+  size: number;
+  partition: SandboxPartitionDto;
+  clear?: { state: "retry"; opId: string } | { state: "conflict" };
+};
+export const useLocal = create<{ enabled: boolean; boxes: Local[] }>(() => ({
+  enabled: false,
+  boxes: [],
+}));
+onSessionReset(() => {
+  useLocal.setState({ enabled: false, boxes: [] });
+  useShellStore.getState().closeDrawer();
+});
+const portable = z
+  .object({
+    item: PluginRegistryItemSchema,
+    manifest: z.string(),
+    code: z.string(),
+    css: z.string(),
+  })
+  .strict();
+export async function importLocal(files: File[]) {
+  const session = currentSession();
+  const bad = () => {
+    throw Error("请选择一个调试包，或清单、脚本和可选样式");
+  };
+  const names = new Map(files.map((f) => [f.name, f]));
+  if (
+    !files.length ||
+    files.length !== names.size ||
+    files.reduce((n, f) => n + f.size, 0) > 5 * 1048576
+  )
+    bad();
+  const read = async (f: File) =>
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await f.arrayBuffer());
+  let manifest: string;
+  let code: string;
+  let css: string;
+  let declared: PluginRegistryItem | undefined;
+  if (files.length === 1 && files[0]?.name.endsWith(".ddapp.json")) {
+    const data = portable.parse(JSON.parse(await read(files[0])));
+    ({ manifest, code, css, item: declared } = data);
+  } else {
+    if (
+      !names.has("manifest.json") ||
+      !names.has("entry.js") ||
+      files.some(
+        (f) =>
+          f.size >
+            ({ "manifest.json": 16384, "entry.js": 524288, "style.css": 262144 }[f.name] ?? -1) ||
+          !["manifest.json", "entry.js", "style.css"].includes(f.name),
+      )
+    )
+      bad();
+    manifest = await read(names.get("manifest.json")!);
+    code = await read(names.get("entry.js")!);
+    css = names.has("style.css") ? await read(names.get("style.css")!) : "";
+  }
+  const item = await describePlugin(manifest, code, css);
+  if (declared && JSON.stringify(declared) !== JSON.stringify(PluginRegistryItemSchema.parse(item)))
+    bad();
+  const bundle = await verifyBundle(item, { ...bundleMeta(item), code, css });
+  const size = item.entryBytes + item.cssBytes + new TextEncoder().encode(manifest).length;
+  const check = () => {
+    const state = useLocal.getState();
+    if (
+      currentSession() !== session ||
+      !state.enabled ||
+      state.boxes.some((b) => b.item.slug === item.slug && b.clear)
+    )
+      bad();
+    const remaining = state.boxes.filter((b) => b.item.slug !== item.slug);
+    if (remaining.length >= 5 || remaining.reduce((n, b) => n + b.size, size) > 2097152) bad();
+    return remaining;
+  };
+  check();
+  const partition = await fetchPartition(item.slug);
+  if (partition.targetSlug !== item.slug) bad();
+  useLocal.setState({ boxes: [...check(), { item, bundle, size, partition }] });
+}
+async function fetchPartition(slug: string) {
+  return SandboxPartitionDtoSchema.parse(
+    await apiFetch(`/api/v1/sandbox/partitions/${slug}`, { method: "POST" }),
+  );
+}
+
+export function LocalPanel() {
+  const { enabled, boxes } = useLocal();
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  async function clear(box: Local) {
+    if (busy || !useLocal.getState().boxes.includes(box)) return;
+    const session = currentSession();
+    const { partitionKey, generation, targetSlug } = box.partition;
+    const action = box.clear ?? { state: "retry" as const, opId: crypto.randomUUID() };
+    const active = { ...box, clear: action };
+    const replace = (from: Local, next: Local) =>
+      useLocal.setState((s) => ({
+        boxes: s.boxes.map((b) => (b === from ? next : b)),
+      }));
+    replace(box, active);
+    setBusy(true);
+    try {
+      const prefix = ["daydream", "social-summary", partitionKey];
+      await client.cancelQueries({ queryKey: prefix });
+      if (currentSession() !== session) return;
+      client.removeQueries({ queryKey: prefix });
+      clearSandboxAssets(partitionKey, generation);
+      if (action.state === "retry") {
+        try {
+          await apiFetch(
+            `/api/v1/storage/sandbox/${targetSlug}?expectedGeneration=${generation}&opId=${action.opId}`,
+            {
+              method: "DELETE",
+              headers: scopeHeaders({ callerScope: partitionKey, sandboxGeneration: generation }),
+            },
+          );
+        } catch (error) {
+          if (
+            error instanceof DaydreamApiError &&
+            error.status === 409 &&
+            error.code === "CONFLICT_VERSION"
+          ) {
+            replace(active, { ...box, clear: { state: "conflict" } });
+            return;
+          }
+          throw error;
+        }
+      }
+      if (currentSession() !== session) return;
+      const p = await fetchPartition(targetSlug);
+      if (
+        currentSession() !== session ||
+        p.targetSlug !== targetSlug ||
+        (p.partitionKey === partitionKey
+          ? p.generation <= generation
+          : action.state !== "conflict") ||
+        p.pendingDeletes
+      )
+        throw Error();
+      replace(active, { ...box, clear: undefined, partition: p });
+      toast.success(action.state === "conflict" ? "已同步最新分区，保留当前数据" : "沙盒已清空");
+    } catch {
+      if (currentSession() === session)
+        toast.error(
+          action.state === "conflict" ? "尚未同步，请稍后重试" : "尚未确认清空，请重试原操作",
+        );
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Card className="space-y-3 p-4">
+      <label className="flex items-center gap-2 text-sm font-medium">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => useLocal.setState({ enabled: e.target.checked })}
+        />
+        开发者模式
+      </label>
+      {enabled && (
+        <>
+          <p className="text-xs text-muted-foreground">
+            开发沙盒仅在本次登录中加载，最多 5 个包，共 2 MiB。卸载后保留沙盒数据。
+          </p>
+          <input
+            aria-label="导入调试包"
+            type="file"
+            className="w-full text-xs"
+            multiple
+            accept=".json,.js,.css"
+            onChange={(e) => {
+              const list = Array.from(e.target.files ?? []);
+              e.target.value = "";
+              void importLocal(list).catch(() =>
+                toast.error("导入失败，请检查文件组合、摘要和容量"),
+              );
+            }}
+          />
+          {boxes.map((b) => (
+            <div key={b.item.slug} className="flex flex-wrap items-center gap-2 text-xs">
+              <strong className="font-medium">{b.item.name}</strong>
+              <Button
+                disabled={!!b.clear || !!b.partition.pendingDeletes}
+                onClick={() => navigate(`/app/${b.item.slug}?sandbox=1`)}
+              >
+                开发沙盒
+              </Button>
+              {b.clear ? (
+                <>
+                  {b.clear.state === "conflict" && (
+                    <output>分区已更新，原清空操作已失效。同步后保留最新数据。</output>
+                  )}
+                  <Button disabled={busy} variant="outline" onClick={() => clear(b)}>
+                    {b.clear.state === "conflict" ? "同步最新分区状态" : "重试清空"}
+                  </Button>
+                </>
+              ) : (
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <Button disabled={busy} variant="outline">
+                      清空沙盒数据重测
+                    </Button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>清空「{b.item.name}」的沙盒数据？</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        将删除第 {b.partition.generation} 代沙盒数据和附件，无法撤销。
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>取消</AlertDialogCancel>
+                      <AlertDialogAction onClick={() => clear(b)}>确认清空</AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              )}
+              <Button
+                disabled={!!b.clear}
+                variant="ghost"
+                onClick={() => useLocal.setState({ boxes: boxes.filter((x) => x !== b) })}
+              >
+                卸载本地测试包
+              </Button>
+            </div>
+          ))}
+        </>
+      )}
+    </Card>
+  );
+}

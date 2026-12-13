@@ -1,0 +1,41 @@
+{
+  "name": "@daydream/api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(f=>f.cpSync('src/db/migrations','dist/db/migrations',{recursive:true}))\"",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:seed": "tsx src/db/seed.ts"
+  },
+  "dependencies": {
+    "@better-auth/passkey": "1.7.30",
+    "@daydream/contracts": "workspace:*",
+    "@electric-sql/pglite": "^0.2.17",
+    "@hono/node-server": "^1.13.8",
+    "@hono/zod-openapi": "^0.18.4",
+    "@noble/hashes": "^1.7.1",
+    "@scalar/hono-api-reference": "^0.8.0",
+    "better-auth": "1.7.30",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.7.4",
+    "pg": "^8.13.3",
+    "sharp": "^0.33.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.5",
+    "@types/pg": "^8.11.11",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  },
+  "license": "AGPL-3.0-only"
+}

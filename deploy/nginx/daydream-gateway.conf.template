@@ -1,0 +1,32 @@
+log_format daydream_min '$remote_addr $request_method $status $body_bytes_sent';
+server {
+    @@LISTEN@@
+    server_name @@HOST@@;
+    access_log logs/daydream-access.log daydream_min;
+    error_log logs/daydream-error.log crit;
+    root "@@WEB@@";
+    location / {
+        try_files $uri /index.html =404;
+        etag off;
+        if_modified_since off;
+        add_header Cache-Control "private, no-store" always;
+        add_header Content-Security-Policy "frame-src 'none'; object-src 'none'; base-uri 'self'" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+    location ~ ^/api(?:/|$) {
+        client_max_body_size @@SIZE@@k;
+        proxy_intercept_errors off;
+        proxy_cache off;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "private, no-store" always;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
+        proxy_set_header Via "";
+        proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        proxy_pass http://127.0.0.1:@@PORT@@;
+    }
+}

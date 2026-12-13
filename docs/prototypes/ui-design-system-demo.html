@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Daydream Hotel · 宿主交互原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;color:var(--ink);background:var(--bg);--ink:#18181b;--bg:#fafafa;--card:white;--line:#dedee3}
+body.dark{--ink:#fafafa;--bg:#121214;--card:#1c1c20;--line:#34343b}
+main{max-width:1040px;margin:4vh auto;padding:20px}header,nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between}h1{letter-spacing:-.03em}button,article,dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:inherit;padding:16px}
+button{cursor:pointer;font:inherit;padding:8px 12px;min-height:44px}button:hover,button:focus-visible{outline:2px solid #678ed5}section{display:grid;grid-template-columns:200px 1fr 240px;gap:16px;margin-top:24px}
+dialog{width:min(640px,95%);min-height:50vh;color:var(--ink)}dialog::backdrop{background:#10101970}dialog nav{margin-left:auto;height:32px;border:1px solid var(--line);border-radius:16px}dialog button{padding:0 10px;background:transparent;border:0}
+svg{vertical-align:middle;margin-right:8px}main.small{max-width:400px}main.small section{display:block}main.small article{margin:12px 0}
+@media(max-width:740px){section{display:block}article{margin:12px 0}}
+</style>
+<main><header><h1>Daydream Hotel</h1><nav><button id="theme">切换主题</button><button id="size">切换宽度</button></nav></header>
+可自托管的跨平台创意小程序平台 · 宿主交互原型
+<section><article>测试管理员<br>成员管理<p>邀请码注册<br>口令与 Passkey 登录</p></article>
+<article><h2>灵感大堂</h2><p>下面的卡片仅供预览宿主控件。</p>
+<button id="open"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 12h6m-3-3v6"/></svg>打开容器预览</button></article>
+<article><h2>最近动态</h2><p id="feed">暂时没有更新</p></article></section>
+<dialog><header>预览<nav><button id="star" aria-pressed="false">收藏</button><button id="talk">互动</button><button id="back">返回</button></nav></header>
+<p>宿主胶囊固定在右上角。</p><form hidden><label>留言 <input required maxlength="120"></label> <button>发送</button></form></dialog></main>
+<script>
+const el=id=>document.getElementById(id), modal=document.querySelector('dialog'), form=document.querySelector('form')
+el('theme').onclick=()=>document.body.classList.toggle('dark')
+el('size').onclick=()=>document.querySelector('main').classList.toggle('small')
+el('open').onclick=()=>modal.showModal()
+el('back').onclick=()=>modal.close()
+el('talk').onclick=()=>{form.hidden=!form.hidden;if(!form.hidden)form.elements[0].focus()}
+el('star').onclick=event=>{const b=event.currentTarget, on=b.getAttribute('aria-pressed')==='true';b.setAttribute('aria-pressed',String(!on));b.textContent=on?'收藏':'已收藏'}
+form.onsubmit=event=>{event.preventDefault();el('feed').textContent='测试管理员 · '+form.elements[0].value;form.reset();modal.close()}
+</script></html>

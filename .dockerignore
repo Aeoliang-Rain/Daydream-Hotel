@@ -1,0 +1,16 @@
+**
+!package.json
+!pnpm-workspace.yaml
+!pnpm-lock.yaml
+!apps/api/package.json
+!packages/contracts/package.json
+!packages/contracts/LICENSE
+!apps/api/dist/**
+!packages/contracts/dist/**
+dist-plugins-pack/
+dist-plugins/**
+!dist-plugins/registry.json
+!dist-plugins/registry.json.sig
+!dist-plugins/releases/*/entry.js
+!dist-plugins/releases/*/style.css
+!dist-plugins/releases/*/manifest.json

@@ -1,0 +1,65 @@
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+import { VitePWA } from "vite-plugin-pwa";
+
+export default defineConfig({
+  plugins: [
+    react(),
+    tailwindcss(),
+    process.env.VITE_ENABLE_PWA === "true" &&
+      VitePWA({
+        registerType: "autoUpdate",
+        includeAssets: ["icons/icon.svg"],
+        manifest: {
+          name: "Daydream Hotel",
+          short_name: "Daydream",
+          description: "可自托管的跨平台创意小程序平台",
+          theme_color: "#18181B",
+          background_color: "#FAFAFA",
+          display: "standalone",
+          start_url: "/",
+          icons: [
+            {
+              src: "/icons/icon.svg",
+              sizes: "any",
+              type: "image/svg+xml",
+              purpose: "any maskable",
+            },
+          ],
+        },
+        workbox: {
+          globIgnores: [
+            "**/guest-runtime-*.js",
+            "**/password-dictionaries-*.js",
+            "**/password-policy-*.js",
+          ],
+          navigateFallback: "/index.html",
+          // 严禁 Service Worker 将 /api/docs、/api/openapi.json 或 /api/v1/files/* 拦截回退为 SPA index.html
+          navigateFallbackDenylist: [/^\/api(\/|$)/],
+        },
+      }),
+  ],
+  build: {
+    sourcemap: false,
+    manifest: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("@zxcvbn-ts")) return "password-dictionaries";
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (id.includes("node_modules/zod/")) return "schemas";
+        },
+      },
+    },
+  },
+  server: {
+    port: 5173,
+    proxy: {
+      "/api": {
+        target: process.env.VITE_DEV_API_PROXY ?? "http://localhost:3000",
+        changeOrigin: true,
+      },
+    },
+  },
+});

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "tasks": {
+    "build": {
+      "dependsOn": [
+        "^build"
+      ],
+      "env": [
+        "VITE_*"
+      ],
+      "outputs": [
+        "dist/**"
+      ]
+    },
+    "typecheck": {
+      "dependsOn": [
+        "^build",
+        "@daydream/sdk#build"
+      ]
+    },
+    "lint": {},
+    "test": {
+      "cache": false,
+      "passThroughEnv": [
+        "TEST_DATABASE_URL"
+      ],
+      "dependsOn": [
+        "^build",
+        "@daydream/sdk#build"
+      ]
+    },
+    "dev": {
+      "dependsOn": [
+        "^build"
+      ],
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": [
+        "DATABASE_URL",
+        "APP_*",
+        "API_*",
+        "AUTH_*",
+        "PASSKEY_ORIGINS",
+        "TRUSTED_ORIGINS",
+        "INTERNAL_PROXY_SECRET",
+        "ENABLE_API_DOCS",
+        "DEPLOYMENT_RUNTIME",
+        "AUTH_SECRET",
+        "BOOTSTRAP_ADMIN_*",
+        "UPLOAD_DIR",
+        "MAX_UPLOAD_SIZE_MB",
+        "SEED_ON_START",
+        "VITE_*",
+        "PLUGIN_DIR",
+        "BUILTIN_PLUGIN_DIR",
+        "PLUGIN_SIGNING_PUBLIC_KEY"
+      ]
+    }
+  }
+}

@@ -1,0 +1,120 @@
+import type { ActivityEventType } from "@daydream/contracts";
+import { Badge, Button, Card, Skeleton } from "@daydream/ui";
+import { Activity, MessageCircle, Rocket, Sparkles } from "lucide-react";
+import { useNavigate } from "react-router";
+import { MemberAvatar } from "./MemberAvatar.js";
+import { formatRelativeTime, useActivityFeedQuery } from "./queries.js";
+import { useRegistry } from "./registry.js";
+
+function eventActionLabel(type: ActivityEventType): string {
+  switch (type) {
+    case "app_updated":
+      return "发布了更新";
+    case "comment_posted":
+      return "发表了评论";
+    case "milestone":
+      return "达成了共创动态";
+  }
+}
+
+function EventTypeIcon({ type }: { type: ActivityEventType }) {
+  switch (type) {
+    case "app_updated":
+      return <Rocket size={13} strokeWidth={1.75} />;
+    case "comment_posted":
+      return <MessageCircle size={13} strokeWidth={1.75} />;
+    case "milestone":
+      return <Sparkles size={13} strokeWidth={1.75} />;
+  }
+}
+
+export function FeedView() {
+  const registry = useRegistry();
+  const getMiniAppBySlug = (slug: string) => registry.data?.plugins.find((p) => p.slug === slug);
+  const navigate = useNavigate();
+  const feedQuery = useActivityFeedQuery(20);
+  const items = feedQuery.data?.pages.flatMap((p) => p.data) ?? [];
+
+  return (
+    <div className="mx-auto max-w-2xl space-y-4">
+      <div>
+        <h1 className="text-lg font-semibold tracking-[-0.020em]">成员共创动态</h1>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          实时汇总平台内各小程序的版本更新、里程碑广播与成员留言
+        </p>
+      </div>
+
+      {feedQuery.isLoading ? (
+        <div className="space-y-3">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      ) : items.length === 0 ? (
+        <Card className="flex flex-col items-center justify-center gap-2 p-10 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
+            <Activity size={24} strokeWidth={1.75} />
+          </div>
+          <p className="text-sm font-medium">暂时还没有共创动态</p>
+          <p className="text-xs text-muted-foreground">
+            在任意小程序右上角胶囊发表留言，动态会自动出现在这里
+          </p>
+        </Card>
+      ) : (
+        <div className="space-y-3">
+          {items.map((act) => {
+            const targetApp = getMiniAppBySlug(act.appSlug);
+            const appTitle = targetApp ? targetApp.name : act.appSlug;
+
+            return (
+              <Card
+                key={act.id}
+                onClick={() => navigate(`/app/${act.appSlug}`)}
+                className="flex cursor-pointer items-start gap-3.5 p-4 hover:shadow-[var(--shadow-card-hover)]"
+              >
+                <MemberAvatar
+                  displayName={act.actor.displayName}
+                  avatarUrl={act.actor.avatarUrl}
+                  size="md"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-foreground">{act.actor.displayName}</span>
+                      <span className="text-muted-foreground">
+                        {eventActionLabel(act.eventType)}
+                      </span>
+                      <Badge variant="accent">
+                        <EventTypeIcon type={act.eventType} />
+                        <span>{appTitle}</span>
+                      </Badge>
+                    </div>
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                      {formatRelativeTime(act.createdAt)}
+                    </span>
+                  </div>
+                  <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                    {act.summary}
+                  </p>
+                </div>
+              </Card>
+            );
+          })}
+
+          {feedQuery.hasNextPage && (
+            <div className="flex justify-center pt-2">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={feedQuery.isFetchingNextPage}
+                onClick={() => feedQuery.fetchNextPage()}
+              >
+                {feedQuery.isFetchingNextPage ? "加载中..." : "加载更早动态"}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

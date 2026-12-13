@@ -1,0 +1,12 @@
+{
+  "slug": "miniapp-starter",
+  "version": "1.0.0",
+  "name": "miniapp-starter",
+  "roomCode": "STARTER",
+  "author": "成员",
+  "category": "工具",
+  "description": "新房间",
+  "icon": "Box",
+  "displayMode": "standard",
+  "accentPreset": "indigo"
+}

@@ -1,0 +1,55 @@
+{
+  "name": "daydream-hotel",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "onFail": "ignore"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build && node scripts/miniapp-cli.mjs build --all && node scripts/source.mjs",
+    "build:release": "node scripts/build-release.mjs",
+    "check:web": "node scripts/check-web.mjs",
+    "test:sdk": "node scripts/test-sdk.mjs",
+    "test:gateway": "node scripts/test-gateway.mjs",
+    "test:startup": "node scripts/test-startup.mjs",
+    "test:heap": "node --expose-gc --max-old-space-size=192 scripts/test-heap.mjs",
+    "typecheck": "turbo run typecheck && node scripts/miniapp-cli.mjs check --all",
+    "lint": "node scripts/check-guards.mjs && biome check apps packages scripts",
+    "lint:fix": "biome check --write apps packages scripts && node scripts/check-guards.mjs",
+    "check:guards": "node scripts/check-guards.mjs",
+    "check:notices": "node scripts/check-notices.mjs",
+    "test": "node scripts/check-notices.mjs && node scripts/check-guards.mjs && turbo run test && node scripts/test-sdk.mjs && node scripts/test-isolation-gate.mjs && node scripts/test-plugins.mjs",
+    "db:generate": "pnpm --filter @daydream/api db:generate",
+    "db:migrate": "pnpm --filter @daydream/api db:migrate",
+    "db:seed": "pnpm --filter @daydream/api db:seed",
+    "miniapp:new": "node scripts/miniapp-cli.mjs new",
+    "miniapp:check": "node scripts/miniapp-cli.mjs check",
+    "miniapp:dev": "node scripts/miniapp-cli.mjs dev",
+    "miniapp:build": "node scripts/miniapp-cli.mjs build",
+    "miniapp:pack": "node scripts/miniapp-cli.mjs pack",
+    "miniapp:publish": "node scripts/miniapp-cli.mjs publish",
+    "branch:sync": "node scripts/branch-sync.mjs",
+    "check:isolation": "node scripts/check-isolation-gate.mjs",
+    "test:browser-sandbox": "node scripts/test-browser-sandbox.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "turbo": "^2.4.0",
+    "typescript": "^5.7.3",
+    "yaml": "2.9.1"
+  },
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aeoliang-Rain/Daydream-Hotel.git"
+  }
+}

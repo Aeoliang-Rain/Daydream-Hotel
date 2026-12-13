@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: daydream-pg-dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: daydream
+      POSTGRES_PASSWORD: daydream_dev_local_only
+      POSTGRES_DB: daydream_hotel
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U daydream -d daydream_hotel"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pg_dev_data:

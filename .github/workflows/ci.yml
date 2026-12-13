@@ -1,0 +1,119 @@
+name: Compatibility
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  push:
+    branches: [main, core]
+permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
+  BOOTSTRAP_ROOT_SHA: ${{ vars.BOOTSTRAP_ROOT_SHA }}
+  GITHUB_EVENT_CREATED: ${{ github.event.created }}
+  GITHUB_EVENT_DELETED: ${{ github.event.deleted }}
+  AFTER: ${{ github.event.after }}
+  BEFORE: ${{ github.event.before }}
+  TARGET_SHA: ${{ github.event.after || github.sha }}
+  SAME_REPO: ${{ github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id }}
+  PR_BASE: ${{ github.event.pull_request.base.sha }}
+jobs:
+  deleted:
+    if: github.event_name == 'push' && github.event.deleted == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deletion event
+        run: |
+          [[ "$GITHUB_EVENT_CREATED" == false && "$GITHUB_EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$TARGET_SHA" =~ ^0{64}$ && "$AFTER" == "$TARGET_SHA" && "$BEFORE" =~ ^[a-f0-9]{64}$ && ! "$BEFORE" =~ ^0+$ ]]
+  full:
+    if: github.event_name != 'push' || github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: daydream
+          POSTGRES_PASSWORD: daydream_ci_only
+          POSTGRES_DB: daydream_test
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U daydream -d daydream_test" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://daydream:daydream_ci_only@127.0.0.1:5432/daydream_test
+      STARTUP_TEST_URL: postgresql://daydream:daydream_ci_only@127.0.0.1:5432/startup
+    steps:
+      - name: Fetch exact objects
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{64}$ && ! "$TARGET_SHA" =~ ^0+$ && "$GITHUB_SHA" == "$TARGET_SHA" ]]
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
+          refs=("+refs/heads/main:refs/remotes/origin/main")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == core && "$GITHUB_BASE_REF" == main && "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+            refs+=("+$GITHUB_REF:refs/remotes/origin/pr-merge")
+          else
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(core|main)$ ]]
+            refs+=("$TARGET_SHA")
+          fi
+          config=$(mktemp "$RUNNER_TEMP/auth.XXXXXXXX")
+          cleanup() {
+            rm -f -- "$config"
+            unset GITHUB_TOKEN GH_TOKEN auth ${!GIT_CONFIG_@}
+          }
+          trap cleanup EXIT
+          chmod 0600 "$config"
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          unset GITHUB_TOKEN GH_TOKEN
+          printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic %s\n' "$auth" > "$config"
+          unset auth
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          GIT_CONFIG_GLOBAL="$config" git fetch --no-tags --prune origin "${refs[@]}"
+          cleanup
+          test ! -e "$config"
+          trap - EXIT
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse origin/pr-merge)" = "$TARGET_SHA"
+          fi
+          git checkout -q --detach "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Validate branch and record dependencies
+        run: |
+          node scripts/check-isolation-gate.mjs --event-only
+          sha256sum pnpm-lock.yaml > "$RUNNER_TEMP/lock.sha"
+          corepack enable
+
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          sha256sum --check "$RUNNER_TEMP/lock.sha"
+          node scripts/check-isolation-gate.mjs --workflows
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE startup'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx
+          node scripts/miniapp-cli.mjs install --all --frozen
+          pnpm lint
+          pnpm typecheck
+          pnpm build
+          pnpm check:web
+          pnpm test
+          node scripts/test-startup.mjs --require-positive
+          pnpm test:heap
+          pnpm test:gateway
+          pnpm test:browser-sandbox
+      - name: Verify root lock and report cost
+        if: always()
+        run: |
+          sha256sum --check "$RUNNER_TEMP/lock.sha"
+          echo "event=$GITHUB_EVENT_NAME elapsed=$(( $(date +%s) - START )) seconds" >> "$GITHUB_STEP_SUMMARY"

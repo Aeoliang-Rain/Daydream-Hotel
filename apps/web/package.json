@@ -1,0 +1,45 @@
+{
+  "name": "@daydream/web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node build-guest.mjs && vite",
+    "build": "node build-guest.mjs && tsc -p tsconfig.json --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node build-guest.mjs && vitest run"
+  },
+  "dependencies": {
+    "@daydream/contracts": "workspace:*",
+    "@daydream/sdk": "workspace:*",
+    "@daydream/ui": "workspace:*",
+    "@hookform/resolvers": "^4.1.2",
+    "@simplewebauthn/browser": "^13.1.1",
+    "@tanstack/react-query": "^5.66.9",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-hook-form": "^7.54.2",
+    "react-router": "^7.2.0",
+    "sonner": "^2.0.1",
+    "zod": "^3.24.2",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@testing-library/react": "^16.2.0",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^26.0.0",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-pwa": "^0.21.1",
+    "vitest": "^3.0.7",
+    "esbuild": "0.25.12",
+    "@tailwindcss/node": "4.3.5"
+  },
+  "license": "AGPL-3.0-only"
+}

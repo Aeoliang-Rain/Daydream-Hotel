@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import { createLimiters } from "../apps/api/dist/middlewares/rate-limit.js";
+const limits = Object.values(createLimiters(() => 1));
+global.gc();
+const before = process.memoryUsage().heapUsed;
+for (const limit of limits) for (let i = 0; i < 4096; i++) limit.consume("key".repeat(128) + i);
+global.gc();
+const delta = process.memoryUsage().heapUsed - before;
+const keys = limits.reduce((n, x) => n + x.buckets.size, 0);
+console.log({ keys, heapBytes: delta });
+assert.equal(keys, 24576);
+assert(delta > 0 && delta < 8388608);
+await import("./test-plugin-heap.mjs");
