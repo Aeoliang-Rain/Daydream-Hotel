@@ -7,6 +7,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, verifySite } from "./render-nginx-conf.mjs";
+import { testPort } from "./test-ports.mjs";
 
 const work = mkdtempSync(join(tmpdir(), "dh-gateway-")).replaceAll("\\", "/");
 const local = "127.0.0.1";
@@ -14,7 +15,7 @@ const marker = "secret-payload-marker";
 const internal = "internal".repeat(5);
 const auth = "auth".repeat(10);
 const platform = [];
-async function listen(log) {
+async function listen(log, offset) {
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -26,12 +27,12 @@ async function listen(log) {
     });
     res.end('{"ok":false,"error":{"code":"FORBIDDEN_ROLE","message":"denied"}}');
   });
-  server.listen(0, local);
+  server.listen(testPort(offset), local);
   await once(server, "listening");
   return server;
 }
-const api = await listen(platform);
-const free = await listen([]);
+const api = await listen(platform, 10);
+const free = await listen([], 11);
 const port = free.address().port;
 free.close();
 const env = {

@@ -12,26 +12,26 @@ concurrency:
 env:
   EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
   BOOTSTRAP_ROOT_SHA: ${{ vars.BOOTSTRAP_ROOT_SHA }}
-  GITHUB_EVENT_CREATED: ${{ github.event.created }}
-  GITHUB_EVENT_DELETED: ${{ github.event.deleted }}
+  EVENT_CREATED: ${{ github.event.created }}
+  EVENT_DELETED: ${{ github.event.deleted }}
   AFTER: ${{ github.event.after }}
   BEFORE: ${{ github.event.before }}
-  TARGET_SHA: ${{ github.event.after || github.sha }}
+  TARGET_SHA: ${{ github.event_name == 'push' && github.event.after || github.sha }}
   SAME_REPO: ${{ github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id }}
   PR_BASE: ${{ github.event.pull_request.base.sha }}
 jobs:
   deleted:
     if: github.event_name == 'push' && github.event.deleted == true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check deletion event
         run: |
-          [[ "$GITHUB_EVENT_CREATED" == false && "$GITHUB_EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
+          [[ "$EVENT_CREATED" == false && "$EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$TARGET_SHA" =~ ^0{64}$ && "$AFTER" == "$TARGET_SHA" && "$BEFORE" =~ ^[a-f0-9]{64}$ && ! "$BEFORE" =~ ^0+$ ]]
   full:
     if: github.event_name != 'push' || github.event.deleted != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       postgres:
@@ -85,7 +85,7 @@ jobs:
           git checkout -q --detach "$TARGET_SHA"
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           echo "START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24
           package-manager-cache: false
@@ -93,15 +93,35 @@ jobs:
         run: |
           node scripts/check-isolation-gate.mjs --event-only
           sha256sum pnpm-lock.yaml > "$RUNNER_TEMP/lock.sha"
+          echo "LOCK_SHA_READY=1" >> "$GITHUB_ENV"
           corepack enable
 
       - run: pnpm install --frozen-lockfile
-      - run: |
+      - env:
+          DBUS_SESSION_BUS_ADDRESS: ""
+          DAYDREAM_TEST_PORT_BASE: "41000"
+        run: |
           sha256sum --check "$RUNNER_TEMP/lock.sha"
           node scripts/check-isolation-gate.mjs --workflows
           psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE startup'
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nginx
+          command -v nginx >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx)
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          for dir in /opt/google/chrome /opt/microsoft/msedge; do
+            if [[ -d "$dir" ]]; then
+              sudo chown root:root "$dir"
+              sudo chmod 0755 "$dir"
+            fi
+          done
+          for bin in /opt/google/chrome/chrome-sandbox /opt/microsoft/msedge/msedge-sandbox; do
+            if [[ -f "$bin" ]]; then
+              sudo chown root:root "$bin"
+              sudo chmod 4755 "$bin"
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/xdg-config" "$RUNNER_TEMP/xdg-cache"
+          export COREPACK_HOME="${COREPACK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack}"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/xdg-cache"
           node scripts/miniapp-cli.mjs install --all --frozen
           pnpm lint
           pnpm typecheck
@@ -113,7 +133,7 @@ jobs:
           pnpm test:gateway
           pnpm test:browser-sandbox
       - name: Verify root lock and report cost
-        if: always()
+        if: always() && env.LOCK_SHA_READY == '1'
         run: |
           sha256sum --check "$RUNNER_TEMP/lock.sha"
           echo "event=$GITHUB_EVENT_NAME elapsed=$(( $(date +%s) - START )) seconds" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,11 @@
 import type { ActivityEventType } from "@daydream/contracts";
 import { Badge, Button, Card, Skeleton } from "@daydream/ui";
-import { Activity, MessageCircle, Rocket, Sparkles } from "lucide-react";
+import {
+  PulseRegular as Activity,
+  ChatRegular as MessageCircle,
+  RocketRegular as Rocket,
+  SparkleRegular as Sparkles,
+} from "@fluentui/react-icons";
 import { useNavigate } from "react-router";
 import { MemberAvatar } from "./MemberAvatar.js";
 import { formatRelativeTime, useActivityFeedQuery } from "./queries.js";
@@ -20,11 +25,11 @@ function eventActionLabel(type: ActivityEventType): string {
 function EventTypeIcon({ type }: { type: ActivityEventType }) {
   switch (type) {
     case "app_updated":
-      return <Rocket size={13} strokeWidth={1.75} />;
+      return <Rocket width={13} height={13} />;
     case "comment_posted":
-      return <MessageCircle size={13} strokeWidth={1.75} />;
+      return <MessageCircle width={13} height={13} />;
     case "milestone":
-      return <Sparkles size={13} strokeWidth={1.75} />;
+      return <Sparkles width={13} height={13} />;
   }
 }
 
@@ -53,7 +58,7 @@ export function FeedView() {
       ) : items.length === 0 ? (
         <Card className="flex flex-col items-center justify-center gap-2 p-10 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
-            <Activity size={24} strokeWidth={1.75} />
+            <Activity width={24} height={24} />
           </div>
           <p className="text-sm font-medium">暂时还没有共创动态</p>
           <p className="text-xs text-muted-foreground">

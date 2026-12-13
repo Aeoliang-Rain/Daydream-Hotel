@@ -1,4 +1,9 @@
-import type { CurrentUserDto, MiniAppManifest } from "@daydream/contracts";
+import type {
+  CommentDrawerRpcResult,
+  ShareCardRpcInput,
+  ShareCardRpcResult,
+} from "@daydream/contracts";
+import { type CurrentUserDto, type MiniAppManifest, guestResults } from "@daydream/contracts";
 import { type ReactNode, createContext, useContext } from "react";
 
 export interface OpenCommentDrawerParams {
@@ -8,7 +13,19 @@ export interface OpenCommentDrawerParams {
 
 export interface DaydreamHostContextValue {
   user: CurrentUserDto;
-  openCommentDrawer: (params?: OpenCommentDrawerParams) => void;
+  openCommentDrawer: (params?: OpenCommentDrawerParams) => Promise<CommentDrawerRpcResult>;
+  requestShareCard: (input: ShareCardRpcInput) => Promise<ShareCardRpcResult>;
+}
+
+export function createSocialActions(
+  invoke: (op: "drawer" | "requestShareCard", args: unknown) => Promise<unknown>,
+): Omit<DaydreamHostContextValue, "user"> {
+  return {
+    openCommentDrawer: async (params) =>
+      guestResults.drawer.parse(await invoke("drawer", params ?? {})),
+    requestShareCard: async (input) =>
+      guestResults.requestShareCard.parse(await invoke("requestShareCard", input)),
+  };
 }
 
 const HostContext = createContext<DaydreamHostContextValue | null>(null);

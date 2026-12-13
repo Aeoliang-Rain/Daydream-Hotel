@@ -20,7 +20,7 @@ import {
   scopeHeaders,
   useCurrentUser,
 } from "@daydream/sdk/host";
-import { Button } from "@daydream/ui";
+import { Button, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
@@ -74,6 +74,8 @@ async function dispatch(
         req.op === "delete" ? "DELETE" : "PATCH",
         req.op === "delete" ? undefined : req.args.body,
       );
+    case "requestShareCard":
+      return { ok: false, code: generation ? "SHARE_FORBIDDEN_UNPUBLISHED" : "CHAT_UNAVAILABLE" };
     case "drawer":
       useShellStore.getState().openDrawer(req.args);
       return true;
@@ -141,7 +143,8 @@ export function PluginFrame({
       if (active && valid()) port.postMessage({ type: "invalidate", fileId });
     });
     const cancelTheme = useShellStore.subscribe(({ theme }, old) => {
-      if (valid() && active && theme !== old.theme) port.postMessage({ type: "theme", theme });
+      if (valid() && active && theme !== old.theme)
+        port.postMessage({ type: "theme", theme: guestTheme(theme) });
     });
     function stop(failed = true) {
       if (signal.aborted) return;
@@ -210,7 +213,7 @@ export function PluginFrame({
             css: payload.css,
             user,
             limit: maxUploadBytes(),
-            theme: useShellStore.getState().theme,
+            theme: guestTheme(useShellStore.getState().theme),
           });
           return;
         }

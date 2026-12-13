@@ -20,45 +20,42 @@ export interface AccentPresetColorPair {
   bgDark: string;
 }
 
-/** DH-SPEC-01 2.2 亮暗双模式光学配平色板 */
-export const ACCENT_PRESET_TOKENS: Record<MiniAppAccentPreset, AccentPresetColorPair> = {
-  amber: {
-    fgLight: "#EA580C",
-    bgLight: "rgba(234, 88, 12, 0.10)",
-    fgDark: "#FB923C",
-    bgDark: "rgba(251, 146, 60, 0.14)",
-  },
-  emerald: {
-    fgLight: "#059669",
-    bgLight: "rgba(5, 150, 105, 0.10)",
-    fgDark: "#34D399",
-    bgDark: "rgba(52, 211, 153, 0.14)",
-  },
-  indigo: {
-    fgLight: "#4F46E5",
-    bgLight: "rgba(79, 70, 229, 0.10)",
-    fgDark: "#818CF8",
-    bgDark: "rgba(129, 140, 248, 0.14)",
-  },
-  rose: {
-    fgLight: "#DB2777",
-    bgLight: "rgba(219, 39, 119, 0.10)",
-    fgDark: "#F472B6",
-    bgDark: "rgba(244, 114, 182, 0.14)",
-  },
-  cyan: {
-    fgLight: "#0284C7",
-    bgLight: "rgba(2, 132, 199, 0.10)",
-    fgDark: "#38BDF8",
-    bgDark: "rgba(56, 189, 248, 0.14)",
-  },
-  slate: {
-    fgLight: "#475569",
-    bgLight: "rgba(71, 85, 105, 0.10)",
-    fgDark: "#94A3B8",
-    bgDark: "rgba(148, 163, 184, 0.14)",
-  },
+// Resolve all palette values inside the nearest FluentProvider, including portals.
+const accent = (palette: string, level = 1): AccentPresetColorPair => {
+  const fg = `var(--colorPalette${palette}Foreground${level})`;
+  const bg = `var(--colorPalette${palette}Background${level})`;
+  return { fgLight: fg, fgDark: fg, bgLight: bg, bgDark: bg };
 };
+export const ACCENT_PRESET_TOKENS: Record<MiniAppAccentPreset, AccentPresetColorPair> = {
+  amber: accent("DarkOrange"),
+  emerald: accent("Green"),
+  indigo: accent("Purple", 2),
+  rose: accent("Red"),
+  cyan: accent("Teal", 2),
+  slate: accent("Steel", 2),
+};
+export const ThemeModeSchema = z.enum(["light", "dark", "highContrast"]);
+export type ThemeMode = z.infer<typeof ThemeModeSchema>;
+const token = z.string().min(1).max(256);
+export const GuestThemeSchema = z
+  .object({
+    mode: ThemeModeSchema,
+    tokens: z
+      .object({
+        colorNeutralBackground1: token,
+        colorNeutralForeground1: token,
+        colorBrandBackground: token,
+        colorBrandForeground1: token,
+        colorNeutralStroke1: token,
+        fontFamilyBase: token,
+        fontSizeBase300: token,
+        borderRadiusMedium: token,
+        shadow4: token,
+      })
+      .strict(),
+  })
+  .strict();
+export type GuestTheme = z.infer<typeof GuestThemeSchema>;
 
 export interface MiniAppIconProps {
   size?: number;

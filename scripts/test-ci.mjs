@@ -7,7 +7,12 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 
 export function testSteps(text, env, pr) {
-  const jobs = parse(text).jobs;
+  const workflow = parse(text);
+  assert.equal(
+    workflow.env.TARGET_SHA,
+    "${{ github.event_name == 'push' && github.event.after || github.sha }}",
+  );
+  const jobs = workflow.jobs;
   const checkout = jobs.full.steps[0].run;
   const bash = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "bash";
   const temp = "runner";
@@ -108,9 +113,21 @@ export function testSteps(text, env, pr) {
     {},
     1,
   );
+  assert.notEqual(pr.head.sha, env.GITHUB_SHA);
+  const syncProof = run(`${probe + checkout}\ncd runner-checkout\nnode "$GATE_PATH" --event-only`, {
+    AFTER: pr.head.sha,
+    BEFORE: pr.base.sha,
+    TARGET_SHA: env.GITHUB_SHA,
+  });
+  assert(syncProof.includes('"result":"merge"') && syncProof.includes(env.GITHUB_SHA));
+  run(
+    `${probe + checkout}\ncd runner-checkout\nnode "$GATE_PATH" --event-only`,
+    { AFTER: pr.head.sha, BEFORE: pr.base.sha, TARGET_SHA: pr.head.sha },
+    1,
+  );
   const del = {
-    GITHUB_EVENT_CREATED: "false",
-    GITHUB_EVENT_DELETED: "true",
+    EVENT_CREATED: "false",
+    EVENT_DELETED: "true",
     GITHUB_REF: "refs/heads/core",
     AFTER: "0".repeat(64),
     TARGET_SHA: "0".repeat(64),
@@ -118,13 +135,19 @@ export function testSteps(text, env, pr) {
   };
   run(jobs.deleted.steps[0].run, del);
   run(jobs.deleted.steps[0].run, { ...del, BEFORE: del.AFTER }, 1);
-  const start = jobs.full.steps
-    .find((s) => s.run?.includes('> "$RUNNER_TEMP/lock.sha"'))
-    .run.split("\n")
-    .find((s) => s.includes("sha256sum"));
-  const finish = jobs.full.steps.at(-1).run.split("\n")[0];
+  assert.equal(jobs.deleted["runs-on"], "ubuntu-24.04");
+  assert.equal(jobs.full["runs-on"], "ubuntu-24.04");
+  const lockStep = jobs.full.steps.find((s) => s.run?.includes('> "$RUNNER_TEMP/lock.sha"'));
+  const lockLines = lockStep.run
+    .split("\n")
+    .filter((s) => s.includes("sha256sum") || s.includes("LOCK_SHA_READY=1"));
+  assert.equal(lockLines.length, 2);
+  const finishStep = jobs.full.steps.at(-1);
+  assert.equal(finishStep.if, "always() && env.LOCK_SHA_READY == '1'");
+  const finish = finishStep.run.split("\n")[0];
   writeFileSync("pnpm-lock.yaml", "v9");
-  run(`${start}\n${finish}`);
+  run(`${lockLines.join("\n")}\n${finish}`);
+  assert(readFileSync("runner/env", "utf8").includes("LOCK_SHA_READY=1"));
   writeFileSync("pnpm-lock.yaml", "different");
   run(finish, {}, 1);
   console.log("Fetch success/failure, argv, cleanup, deletion and lock mutation verified");

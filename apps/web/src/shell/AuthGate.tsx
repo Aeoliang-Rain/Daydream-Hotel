@@ -7,21 +7,25 @@ import {
 } from "@daydream/contracts";
 import { apiFetch, passkeyAvailable } from "@daydream/sdk/host";
 import { Badge, Button, Card, DaydreamBrandIcon, Input, toast } from "@daydream/ui";
+import {
+  FingerprintRegular as Fingerprint,
+  KeyRegular as KeyRound,
+  ShieldCheckmarkRegular as ShieldCheck,
+  PersonAddRegular as UserPlus,
+} from "@fluentui/react-icons";
 import { zodResolver } from "@hookform/resolvers/zod";
 import {
   type PublicKeyCredentialRequestOptionsJSON,
   startAuthentication,
 } from "@simplewebauthn/browser";
-import { Fingerprint, KeyRound, Moon, ShieldCheck, Sun, UserPlus } from "lucide-react";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { Connection } from "./Connection.js";
-import { useShellStore } from "./store.js";
+import { ThemeMenu } from "./ThemeMenu.js";
 
 export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentUserDto) => void }) {
   const [mode, setMode] = useState<"login" | "invite">("login");
   const [isPasskeyBusy, setIsPasskeyBusy] = useState(false);
-  const { theme, toggleTheme } = useShellStore();
 
   const loginForm = useForm<LoginRequest>({
     resolver: zodResolver(LoginRequestSchema),
@@ -100,25 +104,13 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentU
   }
 
   return (
-    <div className="relative flex min-h-dvh flex-col items-center justify-center bg-background p-4">
-      <div className="fixed right-4 top-4">
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          onClick={toggleTheme}
-          aria-label={theme === "dark" ? "切换至浅色模式" : "切换至深色模式"}
-        >
-          {theme === "dark" ? (
-            <Sun size={16} strokeWidth={1.75} />
-          ) : (
-            <Moon size={16} strokeWidth={1.75} />
-          )}
-        </Button>
+    <div className="relative flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-16">
+      <div className="absolute right-4 top-4">
+        <ThemeMenu compact />
       </div>
 
       <Card className="w-full max-w-md p-6 sm:p-7">
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
               <DaydreamBrandIcon size={20} />
@@ -129,7 +121,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentU
             </div>
           </div>
           <Badge variant="secondary" className="shrink-0">
-            <ShieldCheck size={13} strokeWidth={1.75} />
+            <ShieldCheck width={13} height={13} />
             <a className="underline" href="/api/v1/meta/source">
               关于与源码
             </a>
@@ -205,7 +197,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentU
                 className="w-full"
                 disabled={loginForm.formState.isSubmitting}
               >
-                <KeyRound size={15} strokeWidth={1.75} />
+                <KeyRound width={15} height={15} />
                 <span>{loginForm.formState.isSubmitting ? "验证会话中..." : "密码登录大堂"}</span>
               </Button>
 
@@ -217,7 +209,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentU
                 disabled={isPasskeyBusy || !passkeyAvailable()}
                 onClick={handlePasskeySignIn}
               >
-                <Fingerprint size={16} strokeWidth={1.75} />
+                <Fingerprint width={16} height={16} />
                 <span>
                   {isPasskeyBusy ? "等待设备生物识别..." : "使用 Passkey 指纹 / 面容登录"}
                 </span>
@@ -302,7 +294,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (user: CurrentU
               className="mt-1 w-full"
               disabled={inviteForm.formState.isSubmitting}
             >
-              <UserPlus size={15} strokeWidth={1.75} />
+              <UserPlus width={15} height={15} />
               <span>
                 {inviteForm.formState.isSubmitting ? "正在核销邀请码..." : "激活账号并进入大堂"}
               </span>

@@ -17,8 +17,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { verifyArchive, verifyBases } from "./image-plugins.mjs";
-import { checkNotices, expectedFiles } from "./production.mjs";
+import { components, verifyArchive, verifyBases } from "./image-plugins.mjs";
+import { checkNotices } from "./production.mjs";
 assert(
   !existsSync("miniapps") || !readdirSync("miniapps").length,
   "Release requires an empty plugin catalog",
@@ -32,8 +32,6 @@ assert(/^[\w][\w.-]{0,127}$/.test(tag));
 const platform = process.env.RELEASE_PLATFORM ?? "linux/amd64";
 assert.equal(platform, "linux/amd64", "Release requires a pinned platform");
 const local = process.env.RELEASE_IMAGE_DIR;
-const api = `daydream-hotel-api:${tag}`;
-const pg = "postgres:17-alpine";
 function run(bin, args, env = process.env) {
   execFileSync(bin, args, { stdio: "inherit", env });
 }
@@ -47,6 +45,12 @@ const env = {
   VITE_APP_NAME: process.env.APP_NAME ?? "Daydream Hotel",
 };
 const pins = JSON.parse(readFileSync("deploy/images.lock.json"));
+const targets = components(tag, pins);
+function repository(name) {
+  const repo = pins[name].repository ?? `docker.io/library/${name}`;
+  assert(/^[a-z0-9][a-z0-9./_-]+$/.test(repo));
+  return repo;
+}
 function evidence() {
   if (local !== undefined) {
     assert(local.length);
@@ -54,8 +58,8 @@ function evidence() {
   }
   const tmp = mkdtempSync(join(tmpdir(), "base-images-"));
   try {
-    for (const name of ["node", "postgres"]) {
-      const ref = `docker://docker.io/library/${name}@${pins[name].manifestDigest}`;
+    for (const name of Object.keys(pins)) {
+      const ref = `docker://${repository(name)}@${pins[name].manifestDigest}`;
       run("skopeo", [
         "--override-os",
         "linux",
@@ -66,6 +70,13 @@ function evidence() {
         ref,
         `dir:${join(tmp, `${name}-dir`)}`,
       ]);
+      if (pins[name].indexDigest) {
+        const indexRef = `docker://${repository(name)}@${pins[name].indexDigest}`;
+        writeFileSync(
+          join(tmp, `${name}-dir`, "index.json"),
+          execFileSync("skopeo", ["inspect", "--raw", indexRef]),
+        );
+      }
     }
     return verifyBases(tmp, platform);
   } finally {
@@ -100,26 +111,30 @@ try {
     cpSync(f, join(stage, f));
   cpSync("dist-plugins", join(stage, "plugins-init"), { recursive: true });
   cpSync("apps/web/dist", join(stage, "web-dist"), { recursive: true });
-  const expected = expectedFiles();
-  writeFileSync(
-    join(stage, "application-files.json"),
-    `${JSON.stringify(
-      [...expected].map(([path, entry]) => ({ path, ...entry })),
-      null,
-      2,
-    )}\n`,
-  );
-  if (!local) {
-    run("docker", ["build", "--platform", platform, "-t", api, "-f", "docker/Dockerfile.api", "."]);
-    const pinned = `postgres@${pins.postgres.manifestDigest}`;
-    run("docker", ["pull", "--platform", platform, pinned]);
-    run("docker", ["tag", pinned, pg]);
-  }
   const ids = [];
-  for (const [file, image] of [
-    ["api.tar", api],
-    ["postgres.tar", pg],
-  ]) {
+  for (const component of targets) {
+    const { key, base, file, image, dockerfile } = component;
+    const expected = component.files?.();
+    if (expected) {
+      const manifest = key === "api" ? "application-files.json" : `${key}-files.json`;
+      writeFileSync(
+        join(stage, manifest),
+        `${JSON.stringify(
+          [...expected].map(([path, entry]) => ({ path, ...entry })),
+          null,
+          2,
+        )}\n`,
+      );
+    }
+    if (!local) {
+      if (dockerfile)
+        run("docker", ["build", "--platform", platform, "-t", image, "-f", dockerfile, "."]);
+      else {
+        const pinned = `${repository(base)}@${pins[base].manifestDigest}`;
+        run("docker", ["pull", "--platform", platform, pinned]);
+        run("docker", ["tag", pinned, image]);
+      }
+    }
     const path = join(stage, file);
     if (local) cpSync(join(local, file), path);
     else run("docker", ["save", "-o", path, image]);

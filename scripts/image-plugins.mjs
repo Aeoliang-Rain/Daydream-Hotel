@@ -17,10 +17,36 @@ function validateConfig(config, platform) {
   assert.equal(config.rootfs.type, "layers");
   assert(Array.isArray(config.rootfs.diff_ids));
 }
+export function components(tag, pins) {
+  const targets = [
+    {
+      key: "api",
+      base: "node",
+      image: `daydream-hotel-api:${tag}`,
+      file: "api.tar",
+      dockerfile: "docker/Dockerfile.api",
+      files: expectedFiles,
+      checkRuntime,
+    },
+    { key: "postgres", base: "postgres", image: "postgres:17-alpine", file: "postgres.tar" },
+  ];
+  for (const [key, pin] of Object.entries(pins)) {
+    assert(/^[a-z][a-z0-9-]*$/.test(key));
+    if (pin.image) {
+      assert(!targets.some((item) => item.key === key));
+      assert(/^[a-z0-9][a-z0-9./:_-]*:[\w.-]+$/.test(pin.image));
+      targets.push({ key, base: key, image: pin.image, file: `${key}.tar` });
+    }
+  }
+  assert.equal(new Set(targets.map((t) => t.image)).size, targets.length);
+  for (const item of targets) assert(Object.hasOwn(pins, item.base));
+  return targets;
+}
 export function verifyBases(dir, platform) {
   const lock = JSON.parse(readFileSync("deploy/images.lock.json"));
   const bases = {};
-  for (const name of ["node", "postgres"]) {
+  components("check", lock);
+  for (const name of Object.keys(lock)) {
     const pin = lock[name];
     assert.equal(pin.platform, platform);
     const root = join(dir, `${name}-dir`);
@@ -31,6 +57,20 @@ export function verifyBases(dir, platform) {
     };
     const manifestBytes = readFileSync(join(root, "manifest.json"));
     check("manifest", manifestBytes, pin.manifestDigest);
+    if (pin.indexDigest !== undefined) {
+      const raw = readFileSync(join(root, "index.json"));
+      check("index", raw, pin.indexDigest);
+      const index = JSON.parse(raw);
+      assert.equal(index.schemaVersion, 2);
+      assert.equal(index.mediaType, `${oci}index.v1+json`);
+      const candidates = index.manifests.filter(
+        (x) => `${x.platform?.os}/${x.platform?.architecture}` === platform,
+      );
+      assert.equal(candidates.length, 1);
+      assert.equal(candidates[0].digest, pin.manifestDigest);
+      assert.equal(candidates[0].size, manifestBytes.length);
+      assert.equal(candidates[0].mediaType, `${oci}manifest.v1+json`);
+    }
     const m = JSON.parse(manifestBytes);
     assert.equal(m.schemaVersion, 2);
     assert.equal(m.mediaType, `${oci}manifest.v1+json`);
@@ -180,11 +220,15 @@ function inspectLayer(data, expected, actual) {
   });
 }
 export function verifyArchive(archive, image, platform, bases, expected) {
-  const api = image.startsWith("daydream-hotel-api:");
+  const pin = JSON.parse(readFileSync("deploy/images.lock.json"));
+  const spec = components(process.env.IMAGE_TAG ?? "1.2.0", pin).find(
+    (item) => item.image === image,
+  );
+  assert(spec, "Unknown image");
   const verified =
     bases ?? verifyBases(process.env.RELEASE_IMAGE_DIR ?? dirname(archive), platform);
-  const base = api ? verified.node : verified.postgres;
-  const entries = api ? (expected ?? expectedFiles()) : undefined;
+  const base = verified[spec.base];
+  const entries = spec.files ? (expected ?? spec.files()) : undefined;
   const prefix = base.config.rootfs.diff_ids;
   const objects = new Map();
   walk(readFileSync(archive), (name, type, data) => {
@@ -212,7 +256,7 @@ export function verifyArchive(archive, image, platform, bases, expected) {
   const ids = config.rootfs.diff_ids;
   assert.equal(ids.length, item.Layers.length);
   assert.deepEqual(ids.slice(0, prefix.length), prefix);
-  if (api) checkRuntime(config.config, base.config.config);
+  if (spec.checkRuntime) spec.checkRuntime(config.config, base.config.config);
   else {
     assert.equal(ids.length, prefix.length);
     assert.equal(digest(raw), base.configDigest);
@@ -224,6 +268,7 @@ export function verifyArchive(archive, image, platform, bases, expected) {
     const data = packed[0] === 31 && packed[1] === 139 ? gunzipSync(packed) : packed;
     const observed = digest(data);
     assert.equal(observed, ids[i]);
+    console.log("Archive layer", image, i, observed);
     if (i < prefix.length) {
       assert.equal(observed, prefix[i]);
       walk(data, (key) =>
@@ -242,7 +287,7 @@ export function verifyArchive(archive, image, platform, bases, expected) {
     assert(bytes.length < 1024 * 1024);
     JSON.parse(bytes);
   }
-  if (api) {
+  if (entries) {
     for (const key of entries.keys()) assert(actual.has(key), `Missing path ${key}`);
     assert.deepEqual(actual, entries);
   }
@@ -254,14 +299,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const path = process.argv[2];
     const platform = process.env.RELEASE_PLATFORM ?? target;
     const bases = verifyBases(process.env.RELEASE_IMAGE_DIR ?? dirname(path), platform);
-    const pg = process.argv[3] === "postgres";
-    verifyArchive(
-      path,
-      pg ? "postgres:17-alpine" : `daydream-hotel-api:${process.env.IMAGE_TAG ?? "1.2.0"}`,
-      platform,
-      bases,
-      pg ? undefined : expectedFiles(),
-    );
+    const key = process.argv[3] ?? "api";
+    const item = components(
+      process.env.IMAGE_TAG ?? "1.2.0",
+      JSON.parse(readFileSync("deploy/images.lock.json")),
+    ).find((t) => t.key === key);
+    assert(item, "Unknown component");
+    verifyArchive(path, item.image, platform, bases);
   } catch (e) {
     console.error(e.message);
     process.exitCode = 1;

@@ -20,12 +20,30 @@ export function refs(pr, newRepoId) {
   assert(pr.base.repo.id === newRepoId && pr.head.repo.id === newRepoId);
   assert(pr.base.ref === "main" && pr.head.ref === "core");
 }
+function checkEnv(owner, allowToken) {
+  for (const prop of Object.keys(owner)) {
+    if (prop.toLowerCase() !== "env") continue;
+    assert.equal(prop, "env");
+    const env = owner.env;
+    assert(env && typeof env === "object" && !Array.isArray(env));
+    const proto = Object.getPrototypeOf(env);
+    assert(proto === Object.prototype || proto === null);
+    const keys = Object.keys(env);
+    assert(keys.length > 0);
+    for (const key of keys) {
+      if (/^github_/i.test(key)) assert(allowToken && key === "GITHUB_TOKEN");
+    }
+  }
+}
 export function checkWorkflow(data) {
   assert.deepEqual(data.permissions, { contents: "read" });
+  checkEnv(data, false);
   assert.deepEqual(Object.keys(data.on).sort(), ["pull_request", "push"]);
   assert.deepEqual(data.on.push.branches, ["main", "core"]);
   assert.deepEqual(data.on.pull_request.branches, ["main"]);
   assert.deepEqual(Object.keys(data.jobs).sort(), ["deleted", "full"]);
+  const setup = "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38";
+  assert.equal(data.jobs.full.steps.filter((step) => step.uses === setup).length, 1);
   for (const [key, job] of Object.entries(data.jobs)) {
     assert(
       !Object.hasOwn(job, "permissions") &&
@@ -33,6 +51,20 @@ export function checkWorkflow(data) {
         !Object.hasOwn(job, "strategy"),
     );
     assert(!Object.hasOwn(job, "name") || job.name === key);
+    checkEnv(job, false);
+    for (const step of job.steps) {
+      checkEnv(step, true);
+      for (const name of Object.keys(step)) {
+        if (name.toLowerCase() !== "uses") continue;
+        assert.equal(name, "uses");
+        const action = step.uses;
+        assert(
+          typeof action === "string" &&
+            /^[\w.-]+\/[\w.-]+(?:\/[\w.-]+)*@[a-f0-9]{40}$/.test(action),
+        );
+        if (action.toLowerCase().startsWith("actions/setup-node@")) assert.equal(action, setup);
+      }
+    }
     assert(!job["continue-on-error"] && job.steps.every((step) => !step["continue-on-error"]));
   }
 }
@@ -102,12 +134,12 @@ export async function gate(e, pr, get = query, pause = delay) {
   const push = event === "push";
   if (push) {
     assert(ref === "refs/heads/core" || ref === "refs/heads/main");
-    assert(["true", "false"].includes(e.GITHUB_EVENT_CREATED));
-    if (e.GITHUB_EVENT_DELETED === "true") {
-      assert(e.GITHUB_EVENT_CREATED === "false" && oid(before) && head === zero && after === zero);
+    assert(["true", "false"].includes(e.EVENT_CREATED));
+    if (e.EVENT_DELETED === "true") {
+      assert(e.EVENT_CREATED === "false" && oid(before) && head === zero && after === zero);
       return "deleted";
     }
-    assert(e.GITHUB_EVENT_DELETED === "false" && head === after);
+    assert(e.EVENT_DELETED === "false" && head === after);
   } else assert(event === "pull_request");
   assert(oid(head) && head === e.GITHUB_SHA && rev("rev-parse", "HEAD") === head);
   assert(
@@ -142,7 +174,7 @@ export async function gate(e, pr, get = query, pause = delay) {
     diff(main, head);
     return "merge";
   }
-  if (e.GITHUB_EVENT_CREATED === "true") {
+  if (e.EVENT_CREATED === "true") {
     assert(before === zero && head === e.BOOTSTRAP_ROOT_SHA && main === head);
     assert(!parents(head) && rev("rev-list", "--count", head) === "1");
     return "bootstrap-root";

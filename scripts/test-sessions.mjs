@@ -8,6 +8,8 @@ import { createServer as freePort } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import { testPort } from "./test-ports.mjs";
+let sessionPort = 30;
 const local = "127.0.0.1";
 const secret = () => randomBytes(32).toString("hex");
 const session = "__Host-dh_session";
@@ -33,7 +35,7 @@ export async function sessions({ send, evaluate, poll, profile }) {
   try {
     await inspect.connect();
     const reserve = freePort();
-    reserve.listen(0, local);
+    reserve.listen(testPort(sessionPort++), local);
     await once(reserve, "listening");
     const port = reserve.address().port;
     reserve.close();
@@ -182,7 +184,7 @@ export async function sessions({ send, evaluate, poll, profile }) {
           res.destroy();
         }),
     );
-    site.listen(0, local);
+    site.listen(testPort(sessionPort++), local);
     await once(site, "listening");
     const origin = `https://app.example.test:${site.address().port}`;
     api = spawn(process.execPath, ["apps/api/dist/index.js"], {

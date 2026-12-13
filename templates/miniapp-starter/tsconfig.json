@@ -14,8 +14,8 @@
       "react-dom": [
         "../../packages/ui/node_modules/@types/react-dom"
       ],
-      "lucide-react": [
-        "../../packages/ui/node_modules/lucide-react"
+      "@fluentui/react-icons": [
+        "../../packages/ui/node_modules/@fluentui/react-icons"
       ],
       "@daydream/contracts": [
         "../../packages/contracts/dist/index.d.ts"

@@ -57,7 +57,24 @@ export function checkNotices(root, production) {
         const id = `${pkg.name}@${pkg.version}`;
         assert.equal(scope + entry.name, pkg.name);
         assert(Object.hasOwn(installed.packages, id), id);
-        assert.equal(notices.get(id)?.spdx, pkg.license, id);
+        let license = pkg.license;
+        // These two releases ship the LLVM exception in LICENSE but omit the manifest field.
+        if (
+          license === undefined &&
+          [
+            "@bytecodealliance/componentize-js@0.19.3",
+            "@bytecodealliance/componentize-js@0.23.0",
+          ].includes(id)
+        ) {
+          assert.equal(
+            createHash("sha256")
+              .update(readFileSync(join(path, "LICENSE")))
+              .digest("hex"),
+            "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+          );
+          license = "Apache-2.0 WITH LLVM-exception";
+        }
+        assert.equal(notices.get(id)?.spdx, license, id);
         if (production) assert(notices.get(id).scope.split("+").includes("api"), id);
         actual.add(id);
       }

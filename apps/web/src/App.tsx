@@ -1,6 +1,6 @@
 import type { CurrentUserDto } from "@daydream/contracts";
 import { DaydreamHostProvider, apiFetch, onSessionReset, resolveApiUrl } from "@daydream/sdk/host";
-import { DaydreamBrandIcon, Skeleton, Toaster } from "@daydream/ui";
+import { DaydreamBrandIcon, Skeleton, ThemeProvider, Toaster, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
@@ -13,10 +13,19 @@ import { MiniAppHostContainer } from "./shell/MiniAppHostContainer.js";
 import { useShellStore } from "./shell/store.js";
 
 export function App() {
+  const theme = useShellStore((s) => s.theme);
+  return (
+    <ThemeProvider theme={guestTheme(theme)}>
+      <Session />
+      <Toaster />
+    </ThemeProvider>
+  );
+}
+function Session() {
   const [currentUser, setCurrentUser] = useState<CurrentUserDto | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
   const queryClient = useQueryClient();
-  const { theme, openDrawer } = useShellStore();
+  const { openDrawer } = useShellStore();
 
   useEffect(
     () =>
@@ -83,7 +92,14 @@ export function App() {
         <DaydreamHostProvider
           value={{
             user: currentUser,
-            openCommentDrawer: handleOpenDrawer,
+            openCommentDrawer: async (params) => {
+              handleOpenDrawer(params);
+              return true as const;
+            },
+            requestShareCard: async () => ({
+              ok: false as const,
+              code: "CHAT_UNAVAILABLE" as const,
+            }),
           }}
         >
           <BrowserRouter>
@@ -124,7 +140,6 @@ export function App() {
           </BrowserRouter>
         </DaydreamHostProvider>
       )}
-      <Toaster theme={theme} />
     </>
   );
 }

@@ -1,5 +1,8 @@
 import { Button, Card } from "@daydream/ui";
-import { AlertTriangle, RotateCcw } from "lucide-react";
+import {
+  WarningRegular as AlertTriangle,
+  ArrowCounterclockwiseRegular as RotateCcw,
+} from "@fluentui/react-icons";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 interface Props {
@@ -36,7 +39,7 @@ export class MiniAppErrorBoundary extends Component<Props, State> {
         <div className="mx-auto max-w-lg py-10">
           <Card className="flex flex-col items-center gap-3 p-8 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-secondary text-destructive">
-              <AlertTriangle size={24} strokeWidth={1.75} />
+              <AlertTriangle width={24} height={24} />
             </div>
             <div className="space-y-1">
               <h2 className="text-sm font-semibold">小程序「{this.props.appName}」运行遇到异常</h2>
@@ -48,7 +51,7 @@ export class MiniAppErrorBoundary extends Component<Props, State> {
               {this.state.error.message || "Unknown module runtime error"}
             </pre>
             <Button type="button" onClick={this.handleReset} className="mt-1">
-              <RotateCcw size={14} strokeWidth={1.75} />
+              <RotateCcw width={14} height={14} />
               <span>重新挂载该小程序</span>
             </Button>
           </Card>

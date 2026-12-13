@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { parse } from "yaml";
 export const boxName = (s) =>
   typeof s === "string" &&
@@ -25,7 +25,7 @@ export function inspectPackage(pkg, lock) {
   for (const [name, version] of Object.entries(deps)) {
     assert(
       /^(?:@[a-z0-9-]+\/)?[a-z0-9][a-z0-9._-]*$/.test(name) &&
-        !/^(@daydream\/|react$|react-dom$|lucide-react$)/.test(name),
+        !/^(@daydream\/|react$|react-dom$|@fluentui\/)/.test(name),
     );
     assert(
       typeof version === "string" && /^[~^]?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) && lock,
@@ -84,6 +84,13 @@ export function starter() {
   JSON.parse(files.get("manifest.json"));
   return files;
 }
+// Engineering metadata is never a business module, including via a re-export.
+export function sourceFile(file) {
+  return (
+    /\.(?:[jt]sx?|[mc]js|json|css)$/.test(file) &&
+    !/^(?:package|tsconfig[^/]*)\.json$/i.test(basename(file))
+  );
+}
 export function safeBox(slug) {
   assert(boxName(slug));
   const dir = resolve("miniapps", slug);
@@ -108,8 +115,8 @@ export function safeBox(slug) {
       }
       ordinary(file, dir);
       if (name === "LICENSE" && base === dir) continue;
-      assert(/\.(?:[jt]sx?|css|json|md)$/.test(name) || name === "pnpm-lock.yaml");
-      if (/\.[jt]sx?$/.test(name)) sources.push(file);
+      if (sourceFile(file)) sources.push(file);
+      else assert(/\.(?:json|md)$/.test(name) || name === "pnpm-lock.yaml");
     }
   }
   visit(dir);
@@ -133,7 +140,7 @@ export const compilerConfig = {
       react: ["../../packages/ui/node_modules/@types/react"],
       "react/*": ["../../packages/ui/node_modules/@types/react/*"],
       "react-dom": ["../../packages/ui/node_modules/@types/react-dom"],
-      "lucide-react": ["../../packages/ui/node_modules/lucide-react"],
+      "@fluentui/react-icons": ["../../packages/ui/node_modules/@fluentui/react-icons"],
       ...Object.fromEntries(
         ["contracts", "sdk", "ui"].map((p) => [
           `@daydream/${p}`,

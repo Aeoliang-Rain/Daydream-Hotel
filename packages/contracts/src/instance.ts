@@ -1,0 +1,78 @@
+export interface CatalogRootKeyPin {
+  kid: string;
+  /** 32 字节裸 Ed25519 公钥的标准 Base64 编码（固定 44 字符，末尾 '='） */
+  publicKeyBase64: string;
+  /** 对 32 字节裸公钥计算的 SHA-256 小写十六进制（固定 64 字符） */
+  sha256Fingerprint: string;
+}
+
+export interface InstanceServiceOrigins {
+  platformOrigin: string; // e.g. "https://app.example.test"
+  gitOrigin: string;      // e.g. "https://git.example.test"
+  authOrigin: string;     // e.g. "https://auth.example.test"
+}
+
+export interface InstanceProfile {
+  instanceId: string;
+  displayName: string;
+  services: InstanceServiceOrigins;
+  /** 精确 OIDC Issuer URL（如 Rauthy 0.38.3 标准带尾斜杠值为 "https://auth.example.test/auth/v1/"），其 origin 必须全等于 services.authOrigin 且原样保留路径与尾斜杠 */
+  oidcIssuerUrl: string;
+  catalogRootPublicKeys: CatalogRootKeyPin[];
+  /** 仅标记某服务是否在系统凭据库中配置了自定义请求头（前端仅见布尔摘要，绝不见头名或头值！） */
+  hasCustomHeaders?: { platform: boolean; git: boolean; auth: boolean };
+}
+
+/** URL performs IDNA and IP normalization before we compare hostnames. */
+export function validateDistinctHttpsServices(
+  services: InstanceServiceOrigins,
+  oidcIssuerUrl: string,
+  allowTestHosts = false,
+): void {
+  const invalid = () => {
+    throw new Error("INVALID_INSTANCE_TOPOLOGY");
+  };
+  function parse(input: string) {
+    try {
+      const url = new URL(input);
+      if (
+        url.protocol !== "https:" ||
+        url.username ||
+        url.password ||
+        /[?#\\\s]/.test(input)
+      ) return invalid();
+      return url;
+    } catch {
+      return invalid();
+    }
+  }
+  if (!services) invalid();
+  const hosts = [services.platformOrigin, services.gitOrigin, services.authOrigin].map((raw) => {
+    const url = parse(raw);
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (raw !== url.origin || url.pathname !== "/" || !host || host.endsWith(".")) return invalid();
+    if (!allowTestHosts) {
+      if (host.startsWith("[")) {
+        if (!/^\[[23][0-9a-f]{3}:/.test(host) || host.startsWith("[2001:db8:")) return invalid();
+      } else if (/^\d+(\.\d+){3}$/.test(host)) {
+        const [a = 0, b = 0] = host.split(".").map(Number);
+        if (
+          [0, 10, 127].includes(a) || a >= 224 ||
+          (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
+          (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) ||
+          (a === 198 && (b === 18 || b === 19))
+        ) return invalid();
+      } else if (!host.includes(".") || /\.(localhost|local|internal|test)$/.test(host)) {
+        return invalid();
+      }
+    }
+    return host;
+  });
+  const issuer = parse(oidcIssuerUrl);
+  if (
+    new Set(hosts).size !== 3 ||
+    issuer.origin !== services.authOrigin ||
+    issuer.href !== oidcIssuerUrl ||
+    !oidcIssuerUrl.endsWith("/")
+  ) invalid();
+}

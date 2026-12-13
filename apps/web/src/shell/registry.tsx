@@ -36,29 +36,29 @@ import {
   UtensilsMiniAppIcon,
   toast,
 } from "@daydream/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Activity,
-  Archive,
-  Book,
-  Box,
-  Calendar,
-  Camera,
-  Cloud,
-  Compass,
-  File as FileIcon,
-  Folder,
-  Gift,
-  Globe,
-  Heart,
-  Home,
-  Map as MapIcon,
-  Music,
-  Palette,
-  Star,
-  Sun,
-  Timer,
-} from "lucide-react";
+  PulseRegular as Activity,
+  ArchiveRegular as Archive,
+  BookRegular as Book,
+  BoxRegular as Box,
+  CalendarRegular as Calendar,
+  CameraRegular as Camera,
+  CloudRegular as Cloud,
+  CompassNorthwestRegular as Compass,
+  DocumentRegular as FileIcon,
+  FolderRegular as Folder,
+  GiftRegular as Gift,
+  GlobeRegular as Globe,
+  HeartRegular as Heart,
+  HomeRegular as Home,
+  MapRegular as MapIcon,
+  MusicNote2Regular as Music,
+  ColorRegular as Palette,
+  StarRegular as Star,
+  WeatherSunnyRegular as Sun,
+  TimerRegular as Timer,
+} from "@fluentui/react-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router";
 import { z } from "zod";
@@ -112,7 +112,7 @@ export function pluginIcon(item: PluginRegistryItem) {
         ))}
       </svg>
     ) : (
-      <Icon size={size} strokeWidth={1.75} />
+      <Icon size={size} width={size} height={size} />
     );
   };
 }
