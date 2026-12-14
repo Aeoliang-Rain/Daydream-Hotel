@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application' version '8.9.2'
+    id 'org.jetbrains.kotlin.android' version '2.1.21'
+}
+def verifiedHost = providers.gradleProperty('appLinkHost').getOrElse('unconfigured.invalid')
+if (!(verifiedHost ==~ /[a-z0-9-]+(\.[a-z0-9-]+)+/)) throw new GradleException('Invalid App Link host')
+android {
+    namespace 'org.daydream.hotel'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'top.aeoliang.hotel'
+        minSdk 29
+        targetSdk 35
+        versionCode providers.gradleProperty('buildNumber').getOrElse('1').toInteger()
+        versionName '1.0.0'
+        manifestPlaceholders = [appLinkHost: verifiedHost]
+        buildConfigField 'String', 'APP_LINK_HOST', '"'+verifiedHost+'"'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    buildFeatures { buildConfig true }
+    sourceSets { main { assets.srcDirs = ['../../dist'] } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+}
+dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+tasks.register('verifyAssets') {
+    doLast {
+        if (!file('../../dist/native.html').isFile() || !file('src/main/jniLibs/arm64-v8a/libdaydream_desktop.so').isFile())
+            throw new GradleException('Missing native host or bundled UI')
+    }
+}
+preBuild.dependsOn 'verifyAssets'

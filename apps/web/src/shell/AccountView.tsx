@@ -1,4 +1,5 @@
 import type { CurrentUserDto, InviteGrantSummary } from "@daydream/contracts";
+import { nativeHost } from "@daydream/sdk/host";
 import {
   apiFetch,
   resolveApiUrl,
@@ -114,6 +115,23 @@ export function AccountView({
   }
 
   async function handleLogout() {
+    const host = nativeHost();
+    if (host) {
+      try {
+        const snapshot = await host.getConnectionSnapshot();
+        await host.logout(snapshot.connectionGeneration);
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        toast.error(
+          code === "LOGOUT_UNCONFIRMED"
+            ? "本机已退出，服务端注销未确认。请在当前连接重试注销。"
+            : code === "SECURE_STORAGE_UNAVAILABLE"
+              ? "凭据清理未确认，请检查系统凭据库后重试"
+              : "无法确认当前连接的注销状态，请重新检查账户",
+        );
+      }
+      return;
+    }
     try {
       await apiFetch<{ loggedOut: boolean }>("/api/v1/auth/logout", { method: "POST" });
     } catch {

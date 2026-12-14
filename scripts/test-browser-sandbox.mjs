@@ -127,18 +127,15 @@ try {
   process.env.NODE_ENV = "production";
   const web = await buildTest("web", false);
   const pwa = await buildTest("pwa", true);
-  // Dedicated test bundle emulating the local package protocol. Never publish it.
-  process.env.VITE_REQUIRE_BRIDGE = "true";
-  const native = await buildTest("native", false, [
-    {
-      name: "local-package-simulation",
-      enforce: "pre",
-      transform(code, id) {
-        if (id.endsWith("/src/main.tsx"))
-          return code.replace(/const web = [^\n]+;/, "const web = false;");
-      },
-    },
-  ]);
+  // Exercise the actual packaged host, including dropped events and stale generations.
+  const native = resolve("apps/desktop/dist");
+  const options = {
+    stdio: "inherit",
+    windowsHide: true,
+    env: { ...process.env, CHROME_BIN: browsers[0], EDGE_BIN: browsers[1] },
+  };
+  execFileSync(process.execPath, ["apps/desktop/build-web.mjs"], options);
+  execFileSync(process.execPath, ["apps/desktop/test-browser.mjs"], options);
   await withIdentity(dir, web, async (env) => {
     const spki = new X509Certificate(readFileSync(env.TLS_CERT)).publicKey.export({
       type: "spki",

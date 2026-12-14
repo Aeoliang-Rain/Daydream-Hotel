@@ -18,14 +18,92 @@ import { parse } from "yaml";
 import { inspectPackage, safeBox } from "./box-policy.mjs";
 import { sync } from "./branch-sync.mjs";
 import { checkWorkflow, gate, oid, repository, workflows } from "./check-isolation-gate.mjs";
-import { testSteps } from "./test-ci.mjs";
+import { testDesktopSteps, testSteps } from "./test-ci.mjs";
 import { mergeOnce, verifyMerge } from "./verify-merge.mjs";
 const cwd = process.cwd();
 const temp = mkdtempSync(join(tmpdir(), "branch-tests-"));
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).trim();
 const repo = "example-org/daydream-hotel";
 try {
+  testDesktopSteps(checkWorkflow);
   await workflows();
+  let mutations = 0;
+  for (const file of ["ci.yml", "desktop-ci.yml", "desktop-release.yml"]) {
+    const original = parse(readFileSync(`.github/workflows/${file}`, "utf8"));
+    checkWorkflow(original, file);
+    if (file !== "desktop-release.yml") {
+      const rejectTrigger = (event, patch) => {
+        const copy = structuredClone(original);
+        Object.assign(copy.on[event], patch);
+        assert.throws(
+          () => checkWorkflow(copy, file),
+          `${file} ${event} accepted ${JSON.stringify(patch)}`,
+        );
+        mutations++;
+      };
+      for (const event of ["push", "pull_request"]) {
+        for (const patch of [
+          { paths: ["docs/**"] },
+          { paths: ["**", "!apps/**"] },
+          { "paths-ignore": ["**"] },
+          { "branches-ignore": ["main"] },
+          { branches: [] },
+          { branches: ["core"] },
+          { branches: [...original.on[event].branches, "!main"] },
+        ])
+          rejectTrigger(event, patch);
+      }
+      rejectTrigger("push", { branches: ["main"] });
+      rejectTrigger("push", { "branches-ignore": ["core"] });
+      rejectTrigger("push", { tags: ["v*"] });
+      const activities = original.on.pull_request.types;
+      for (const activity of activities) {
+        rejectTrigger("pull_request", { types: [activity] });
+        rejectTrigger("pull_request", { types: activities.filter((type) => type !== activity) });
+      }
+      for (const types of [[], null, "opened", ["opened", "reopened", "opened", "edited"]])
+        rejectTrigger("pull_request", { types });
+    }
+    for (const [name, job] of Object.entries(original.jobs)) {
+      const reject = (change) => {
+        const copy = structuredClone(original);
+        change(copy.jobs[name]);
+        assert.throws(() => checkWorkflow(copy, file), `${file} ${name} mutation ${mutations}`);
+        mutations++;
+      };
+      for (const value of [false, "false", "always()", "cancelled()"])
+        reject((j) => {
+          j.if = value;
+        });
+      reject((j) => {
+        j["continue-on-error"] = true;
+      });
+      for (const [i, step] of job.steps.entries()) {
+        reject((j) => j.steps.splice(i, 1));
+        for (const value of [false, "false", "failure()", "${{ false }}"])
+          reject((j) => {
+            j.steps[i].if = value;
+          });
+        reject((j) => {
+          j.steps[i]["continue-on-error"] = true;
+        });
+        if (i)
+          reject((j) => {
+            [j.steps[i - 1], j.steps[i]] = [j.steps[i], j.steps[i - 1]];
+          });
+        if (step.run) {
+          reject((j) => {
+            j.steps[i].run = `exit 0\n${step.run}`;
+          });
+          for (const line of step.run.split("\n").filter((line) => line.trim()))
+            reject((j) => {
+              j.steps[i].run = step.run.replace(line, `# ${line}`);
+            });
+        }
+      }
+    }
+  }
+  console.log("Mandatory workflow mutations rejected", mutations);
   const yaml = readFileSync(".github/workflows/ci.yml", "utf8");
   for (const bad of [
     "push:|pull_request_target:",
@@ -262,6 +340,11 @@ try {
     head,
     merge,
     workflowId: 22,
+    desktopWorkflowId: 23,
+    desktopRuns: [
+      { id: 33, attempt: 1, workflowSha: head },
+      { id: 34, attempt: 1, workflowSha: merge },
+    ],
     runs: [
       { id: 31, attempt: 2, workflowSha: head },
       { id: 32, attempt: 1, workflowSha: merge },
@@ -294,6 +377,10 @@ try {
     "collaborators?per_page=100&page=1": page(admin, 1, 2),
     "collaborators?per_page=100&page=2": page(reader, 2, 2),
   };
+  for (const file of ["ci.yml", "desktop-ci.yml"]) {
+    for (const ref of [head, merge])
+      data[`contents/.github/workflows/${file}?ref=${ref}`] = { type: "file", sha: head };
+  }
   const jobs = (id) => `actions/runs/${id}/attempts/${id === 31 ? 2 : 1}/jobs?per_page=100&page=1`;
   for (const { id, attempt, workflowSha } of lock.runs) {
     const ref = id === 31 ? "refs/heads/core" : "refs/pull/7/merge";
@@ -331,9 +418,57 @@ try {
       run_attempt: String(attempt),
     };
   }
+  for (const id of [33, 34]) {
+    const path = ".github/workflows/desktop-ci.yml";
+    data[`actions/runs/${id}`] = {
+      ...data[`actions/runs/${id - 2}`],
+      id,
+      path,
+      workflow_id: 23,
+      run_attempt: 1,
+    };
+    const items = ["windows", "android"].map((name, i) => {
+      const job = id + 200 + i * 10;
+      const original = data[id + 98];
+      data[job] = {
+        ...original,
+        job: name,
+        run_id: String(id),
+        run_attempt: "1",
+        workflow: `${repo}/${path}@${original.ref}`,
+      };
+      return { name, id: job, run_id: id, status: "completed", conclusion: "success" };
+    });
+    data[jobs(id)] = { items, total: 2, page: 1, next: null };
+  }
   const transport = (d) => ({ get: async (key) => d[key], receipt: async (id) => d[id] });
   assert.deepEqual(await verifyMerge(lock, transport(data)), { sha: head, merge_method: "squash" });
   for (const mutate of [
+    (d) => {
+      d[`contents/.github/workflows/desktop-ci.yml?ref=${merge}`].sha = base;
+    },
+    ...[33, 34].flatMap((id) => [
+      (d) => {
+        delete d[jobs(id)];
+      },
+      (d) => d[`actions/runs/${id}`].workflow_id++,
+      (d) => d[`actions/runs/${id}`].repository.id++,
+      ...[0, 1].flatMap((i) => [
+        (d) => {
+          d[jobs(id)].items.splice(i, 1);
+          d[jobs(id)].total = 1;
+        },
+        (d) => {
+          d[id + 200 + i * 10].sha = change;
+        },
+        (d) => {
+          d[id + 200 + i * 10].head = base;
+        },
+        ...["failure", "skipped", "neutral", "cancelled"].map((status) => (d) => {
+          d[jobs(id)].items[i].conclusion = status;
+        }),
+      ]),
+    ]),
     (d) => d["pulls/7"].head.repo.id++,
     (d) => d["pulls/7"].base.repo.id++,
     (d) => {

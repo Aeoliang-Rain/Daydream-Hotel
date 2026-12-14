@@ -50,25 +50,11 @@ const id = "01234567-89ab-4cde-8fab-0123456789ab";
 const file = `/api/v1/files/${id}`;
 const me = "/api/v1/auth/me";
 const json = (data) => JSON.stringify({ ok: true, data });
-let session = "old";
 let calls = 0;
 let reads = 0;
-let writes = 0;
-const config = {
-  authMode: "bearer",
-  requireBridge: true,
-  getBearerToken() {
-    reads++;
-    return session;
-  },
-  setBearerToken(v) {
-    writes++;
-    session = v;
-  },
-};
-configureDaydreamSdk(config);
+let rejected = 0;
+configureDaydreamSdk({ requireBridge: true });
 await assert.rejects(apiFetch(me));
-assert.equal(reads, 0);
 assert(!passkeyAvailable("capacitor:"));
 const answer = (value, headers = {}) => ({
   status: 200,
@@ -76,48 +62,44 @@ const answer = (value, headers = {}) => ({
   body: new TextEncoder().encode(value).buffer,
 });
 let handler = () => answer(json(1));
-const nativeA = { origin: "https://a.invalid", headerName: "X-App", connectionGeneration: 1 };
-const nativeB = { origin: "https://b.invalid", headerName: "X-App", connectionGeneration: 2 };
-const boundA = "https://a.invalid\nx-app\n1";
+
+const snapshot = (instanceId, connectionGeneration) => ({
+  instanceId,
+  connectionGeneration,
+  authenticatedUserId: "member",
+  profile: { instanceId, services: { platformOrigin: `https://${instanceId}.invalid` } },
+});
+const nativeA = snapshot("a", 1);
+const nativeB = snapshot("b", 2);
 let connection = nativeA;
-let rejected = 0;
 const native = {
-  supportsExpectedConnection: true,
-  getConnectionInfo: () => connection,
-  isGateReady: () => true,
-  request(req) {
-    const expected = req.expectedConnection;
-    const target = connection;
-    if (
-      !this.isGateReady() ||
-      expected?.connectionGeneration !== target.connectionGeneration ||
-      expected.origin !== target.origin ||
-      expected.headerName !== target.headerName.toLowerCase()
-    ) {
+  bridgeVersion: 2,
+  getConnectionSnapshot: async () => structuredClone(connection),
+  async apiRequest(req) {
+    if (req.expectedGeneration !== connection.connectionGeneration) {
       rejected++;
-      return { code: "CONNECTION_CHANGED" };
+      throw { code: "CONNECTION_CHANGED" };
     }
+    assert(!req.headers.authorization && !req.headers.cookie);
     calls++;
-    return handler(req, target);
+    reads++;
+    const reply = await handler(
+      {
+        ...req,
+        body: req.bodyBase64
+          ? Uint8Array.from(Buffer.from(req.bodyBase64, "base64")).buffer
+          : undefined,
+      },
+      connection,
+    );
+    return {
+      ...reply,
+      bodyBase64:
+        reply.body instanceof ArrayBuffer ? Buffer.from(reply.body).toString("base64") : undefined,
+    };
   },
 };
-function freshStore() {
-  const store = {
-    getItem(k) {
-      return this[k] ?? null;
-    },
-    setItem(k, v) {
-      this[k] = v;
-    },
-    removeItem(k) {
-      delete this[k];
-    },
-  };
-  window.sessionStorage = store;
-  return store;
-}
-globalThis.window = { __DAYDREAM_BRIDGE__: native };
-freshStore().setItem("dh_session_binding", boundA);
+const config = { requireBridge: true, bridge: native };
 configureDaydreamSdk(config);
 for (const url of [
   "https://foreign.invalid/api/v1/auth/me",
@@ -138,7 +120,7 @@ assert.deepEqual((await apiFetchPaginated("/api/v1/social/feed")).data, [1]);
 handler = (req) => {
   assert.equal(req.path, "/api/v1/files/upload");
   assert.equal(req.method, "POST");
-  assert.equal(req.headers.authorization, "Bearer old");
+  assert.equal(req.headers.authorization, undefined);
   assert.match(req.headers["content-type"], /^multipart\/form-data; boundary=/);
   assert(new TextDecoder().decode(req.body).includes("sample"));
   return answer(json({ id }));
@@ -249,29 +231,22 @@ for (const start of [
   (signal) => apiFetch("/api/v1/auth/login", { method: "POST", signal }),
 ]) {
   configureDaydreamSdk(config);
-  session = "current";
   const { controller, response, reply } = await dispatch(start);
   controller.abort();
-  reply.resolve(
-    answer(JSON.stringify({ ok: true, data: [], meta: { hasMore: false } }), {
-      "x-daydream-session-token": "cancelled",
-    }),
-  );
+  reply.resolve(answer(JSON.stringify({ ok: true, data: [], meta: { hasMore: false } })));
   await assert.rejects(response, { name: "AbortError" });
   assert.equal(isGateLocked(), false);
-  assert.equal(session, "current");
 }
 console.log("Bridge cancellation and stale-session mismatch checks:", badResponses.length * 4);
-
 const login = "/api/v1/auth/login";
 const verify = "/api/v1/auth/passkey/verify-authentication";
 const signIns = [login, "/api/v1/auth/register-with-invite", verify];
 const interruptions = ["pre-abort", "encoding", "dispatched", "denied"];
 const signIn = (path, signal) => apiFetch(path, { method: "POST", body: "{}", signal });
-const withToken = (value) => answer(json({}), { "x-daydream-session-token": value });
+const successfulReply = () => answer(json({}));
 
 async function interruptSignIn(path, phase) {
-  const before = { calls, writes, session };
+  const before = { calls };
   if (phase === "pre-abort" || phase === "encoding") {
     const controller = new AbortController();
     if (phase === "pre-abort") controller.abort();
@@ -291,12 +266,12 @@ async function interruptSignIn(path, phase) {
       await assert.rejects(response, { name: "DaydreamApiError", status: 401 });
     } else {
       controller.abort();
-      reply.resolve(withToken("cancelled"));
+      reply.resolve(successfulReply());
       await assert.rejects(response, { name: "AbortError" });
     }
     assert.equal(calls, before.calls + 1);
   }
-  assert.deepEqual([session, writes, isGateLocked()], [before.session, before.writes, false]);
+  assert(!isGateLocked());
 }
 
 for (const path of signIns) {
@@ -304,7 +279,6 @@ for (const path of signIns) {
     for (const read of [apiFetch, apiFetchPaginated]) {
       for (const cancel of [false, true]) {
         configureDaydreamSdk(config);
-        session = "member";
         const { controller, response, reply } = await dispatch((signal) => read(me, { signal }));
         if (cancel) controller.abort();
         await interruptSignIn(path, phase);
@@ -323,58 +297,27 @@ console.log(
   signIns.length * interruptions.length * 4,
 );
 
-// A same-session response can still deliver data without permission to renew.
-for (const phase of interruptions) {
-  configureDaydreamSdk(config);
-  session = "member";
-  const pending = await dispatch(() => apiFetch(me));
-  await interruptSignIn(login, phase);
-  pending.reply.resolve(withToken("renewed"));
-  assert.deepEqual(await pending.response, {});
-  assert.equal(session, phase === "pre-abort" ? "renewed" : "member");
-}
 configureDaydreamSdk(config);
 const older = await dispatch(() => apiFetch(me));
-handler = () => withToken("latest");
+handler = () => successfulReply();
 await apiFetch(me);
-older.reply.resolve(withToken("older"));
+older.reply.resolve(successfulReply());
 await older.response;
-assert.equal(session, "latest");
 
 for (const firstFinishesFirst of [false, true]) {
-  session = "member";
   const first = await dispatch(() => signIn(login));
   const second = await dispatch(() => signIn(verify));
   if (firstFinishesFirst) {
-    first.reply.resolve(withToken("superseded"));
+    first.reply.resolve(successfulReply());
     await assert.rejects(first.response, /已被取代/);
-    assert.equal(session, "member");
   }
-  second.reply.resolve(withToken("latest"));
+  second.reply.resolve(successfulReply());
   await second.response;
   if (!firstFinishesFirst) {
-    first.reply.resolve(withToken("superseded"));
+    first.reply.resolve(successfulReply());
     await assert.rejects(first.response, /会话已变更/);
   }
-  assert.equal(session, "latest");
 }
-
-const options = "/api/v1/auth/passkey/generate-authenticate-options";
-const challengeHeader = "x-daydream-passkey-challenge";
-const oldOptions = await dispatch(() => apiFetch(options));
-handler = () => answer(json({}), { [challengeHeader]: "current" });
-await apiFetch(options);
-oldOptions.reply.resolve(answer(json({}), { [challengeHeader]: "old" }));
-await oldOptions.response;
-const cancelled = await dispatch((signal) => apiFetch(options, { signal }));
-cancelled.controller.abort();
-cancelled.reply.resolve(answer(json({}), { [challengeHeader]: "cancelled" }));
-await assert.rejects(cancelled.response, { name: "AbortError" });
-const verification = await dispatch(() => signIn(verify));
-assert.equal(verification.request.headers[challengeHeader], "current");
-verification.reply.resolve(withToken("verified"));
-await verification.response;
-assert.equal(session, "verified");
 
 configureDaydreamSdk(config);
 let resume;
@@ -384,11 +327,10 @@ handler = () =>
   });
 const late = apiFetch(me);
 await tick();
-handler = () => answer(json({}), { "x-daydream-session-token": "new" });
+handler = () => answer(json({}));
 await apiFetch("/api/v1/auth/login", { method: "POST" });
-resume(answer(json({}), { "x-daydream-session-token": "stale" }));
+resume(answer(json({})));
 await assert.rejects(late);
-assert.equal(session, "new");
 handler = () =>
   new Promise((r) => {
     resume = r;
@@ -399,10 +341,8 @@ handler = () => {
   throw new Error("offline");
 };
 await assert.rejects(apiFetch("/api/v1/auth/logout", { method: "POST" }));
-assert.equal(session, null);
-resume(answer(json({}), { "x-daydream-session-token": "revived" }));
+resume(answer(json({})));
 await assert.rejects(lateLogout);
-assert.equal(session, null);
 const origin = "https://suite.invalid";
 const variant = `${origin}${file}?v=1`;
 const otherId = "11234567-89ab-4cde-8fab-0123456789ab";
@@ -424,7 +364,7 @@ function retain(path) {
   return { values, release, current: () => values.at(-1) };
 }
 const deleteFile = (signal) => apiFetch(variant, { method: "DELETE", signal });
-const deleted = () => answer(json({ deleted: true }), { "x-daydream-session-token": "renewed" });
+const deleted = () => answer(json({ deleted: true }));
 const assetCases = ["invalidate", "login", "logout"].map((action) => ({ action }));
 for (const action of ["delete", "cancel-delete"]) {
   assetCases.push({ action });
@@ -435,10 +375,9 @@ for (const action of ["delete", "cancel-delete"]) {
 for (const { action, path, phase } of assetCases) {
   for (const pending of [false, true]) {
     configureDaydreamSdk({ ...config, apiBaseUrl: origin });
-    session = "member";
     const delayed = [];
     handler = ({ method, path }) => {
-      if (method === "POST") return answer(json({}), { "x-daydream-session-token": "next" });
+      if (method === "POST") return answer(json({}));
       if (path === otherFile) return imageReply(otherId);
       if (pending) return new Promise((resolve) => delayed.push(resolve));
       return imageReply(id);
@@ -473,8 +412,6 @@ for (const { action, path, phase } of assetCases) {
       reply.resolve(deleted());
       if (controller.signal.aborted) await assert.rejects(response, { name: "AbortError" });
       else assert.deepEqual(await response, { deleted: true });
-      const fenced = phase && phase !== "pre-abort";
-      assert.equal(session, controller.signal.aborted || fenced ? "member" : "renewed");
       assert.equal(isGateLocked(), false);
     }
     if (action === "invalidate") invalidateAuthenticatedAsset(`${file}?v=3`);
@@ -511,13 +448,11 @@ console.log("Confirmed DELETE across interrupted sign-ins:", (assetCases.length 
 // Actual changes isolate delayed results, including a DELETE of the same file ID.
 for (const change of [...signIns, "reconfigure", "logout"]) {
   configureDaydreamSdk({ ...config, apiBaseUrl: origin });
-  session = "member";
   const staleRead = await dispatch(() => apiFetch(me));
   const staleDelete = await dispatch(deleteFile);
-  handler = () => withToken("new-member");
+  handler = () => successfulReply();
   if (change === "reconfigure") {
     configureDaydreamSdk({ ...config, apiBaseUrl: origin });
-    session = "new-member";
   } else if (change === "logout") {
     await apiFetch("/api/v1/auth/logout", { method: "POST" });
   } else await signIn(change);
@@ -530,7 +465,6 @@ for (const change of [...signIns, "reconfigure", "logout"]) {
   staleDelete.reply.resolve(deleted());
   await assert.rejects(staleDelete.response, /会话已变更/);
   assert.equal(isGateLocked(), false);
-  assert.equal(session, change === "logout" ? null : "new-member");
   assert.equal(fresh.current(), url);
   assert(resolveObjectURL(url));
   fresh.release();
@@ -579,17 +513,14 @@ for (const cancel of [false, true]) {
   await assert.rejects(response, /会话已变更/);
   assert.equal(fresh.current(), freshUrl);
   assert(resolveObjectURL(freshUrl));
-  assert.equal(session, null);
   assert.equal(isGateLocked(), false);
   fresh.release();
 }
 console.log("Failed or unconfirmed DELETE preserved images: 10/10, stale DELETE isolated: 2/2");
-globalThis.window = undefined;
 const original = fetch;
 try {
   for (const outcome of ["network", "interrupted", "confirmed"]) {
-    configureDaydreamSdk({ ...config, requireBridge: false, apiBaseUrl: origin });
-    session = "member";
+    configureDaydreamSdk({ apiBaseUrl: origin });
     const controller = new AbortController();
     globalThis.fetch = async (_url, init) => {
       const reply = init.method === "DELETE" ? deleted() : imageReply(id);
@@ -611,7 +542,6 @@ try {
     assert.equal(ref.current(), outcome === "confirmed" ? null : url);
     assert.equal(!!resolveObjectURL(url), outcome !== "confirmed");
     assert.equal(isGateLocked(), false);
-    assert.equal(session, "member");
     ref.release();
   }
 } finally {
@@ -628,10 +558,9 @@ server.listen(testPort(40), "127.0.0.1");
 await once(server, "listening");
 try {
   const url = `http://127.0.0.1:${server.address().port}`;
-  configureDaydreamSdk({ ...config, requireBridge: false, apiBaseUrl: url });
-  session = "test";
+  configureDaydreamSdk({ apiBaseUrl: url });
   globalThis.fetch = (path, init) => {
-    assert.equal(init.credentials, "omit");
+    assert.equal(init.credentials, "include");
     assert.equal(init.redirect, "error");
     return original(path, init);
   };
@@ -645,13 +574,8 @@ console.log(
   "SDK bridge, JSON, pages, multipart, four Blob types, fallback, auth and image races, redirect targets=0",
 );
 
-globalThis.window = { __DAYDREAM_BRIDGE__: native };
-freshStore().setItem("dh_session_binding", boundA);
-const {
-  openBridgeConnectionSettingsAndReset: settings,
-  readBridgeConnectionInfo: info,
-  scopeHeaders,
-} = await import("../packages/sdk/dist/host.js");
+const host = await import("../packages/sdk/dist/host.js");
+const { scopeHeaders, bindNativeHost, validateDistinctHttpsServices } = host;
 const sdk = await import("../packages/sdk/dist/index.js");
 for (const name of [
   "apiFetch",
@@ -688,325 +612,90 @@ for (const [path, method] of [
     assert(isGateLocked());
   }
 }
-for (const headerName of [
-  "authorization",
-  "X-Internal-Proxy-Secret",
-  "cookie",
-  "X-Forwarded-For",
-  "X-Daydream-Caller-Scope",
-  "bad field",
-]) {
-  native.getConnectionInfo = () => ({ ...nativeA, headerName });
-  assert.equal(await info(), null);
-}
-native.getConnectionInfo = () => ({
-  origin: "https://example.org",
-  headerName: "X-App",
-  value: "hidden",
-  connectionGeneration: 1,
-});
-assert.deepEqual(await info(), {
-  origin: "https://example.org",
-  headerName: "x-app",
-  connectionGeneration: 1,
-});
-for (const origin of [
-  "http://example.org",
-  "https://example.org/",
-  "https://u@example.org",
-  "https://example.org?x",
-]) {
-  native.getConnectionInfo = () => ({ ...nativeA, origin });
-  assert.equal(await info(), null);
-}
-native.getConnectionInfo = () => connection;
-for (const outcome of [
-  "cancelled",
-  "updated",
-  true,
-  false,
-  undefined,
-  "exception",
-  "retained",
-  "unknown",
-  "notReady",
-  "throw",
-  "noCheck",
-]) {
-  connection = nativeA;
-  freshStore().setItem("dh_session_binding", boundA);
-  configureDaydreamSdk({
-    ...config,
-    setBearerToken: (v) => {
-      if (outcome === "throw") throw Error("secret");
-      if (outcome !== "retained") session = v;
-    },
-    getBearerToken: () => {
-      reads++;
-      return outcome === "unknown" ? undefined : session;
-    },
-  });
-  native.isGateReady = () => true;
-  session = "old";
-  const panel = Promise.withResolvers();
-  native.openConnectionSettings = () => panel.promise;
-  const inFlight = await dispatch((signal) => apiFetch(me, { signal }));
-  const queued = apiFetch(me, { method: "PATCH", body: "{}" });
-  const pending = settings();
-  calls = reads = 0;
-  await assert.rejects(settings());
-  await assert.rejects(queued);
-  await assert.rejects(apiFetch(me));
-  inFlight.reply.resolve(answer(json({}), { "x-daydream-session-token": "late" }));
-  await assert.rejects(inFlight.response);
-  assert.deepEqual([reads, calls, session], [0, 0, "old"]);
-  if (outcome !== "cancelled" && outcome !== false) connection = nativeB;
-  if (outcome === "notReady") native.isGateReady = () => false;
-  if (outcome === "noCheck") native.isGateReady = undefined;
-  if (outcome === "exception") panel.reject(Error("secret"));
-  else
-    panel.resolve(
-      outcome === "updated" || outcome === "cancelled"
-        ? { status: outcome }
-        : typeof outcome === "string"
-          ? true
-          : outcome,
-    );
-  if (outcome === true || outcome === "updated") {
-    assert.deepEqual(await pending, { updated: true });
-    assert.equal(session, null);
-    handler = (r) => {
-      assert(!r.headers.authorization);
-      return answer(json({}));
-    };
-    await apiFetch(me);
-  } else if (outcome === "cancelled" || outcome === false) {
-    assert.deepEqual(await pending, { updated: false });
-    assert(!isGateLocked());
-    assert.equal(session, "old");
-  } else {
-    await assert.rejects(pending, /锁定/);
-    assert(isGateLocked());
-  }
-}
-native.isGateReady = () => true;
-native.openConnectionSettings = async () => false;
-await assert.rejects(settings());
-assert(isGateLocked());
-native.openConnectionSettings = async () => {
-  connection = { ...nativeA, connectionGeneration: 3 };
-  return true;
-};
-await settings();
-assert(!isGateLocked());
-let leaks = 0;
-for (const mode of [
-  "exception",
-  "undefined",
-  "interrupted",
-  "retained",
-  "updated",
-  "cancelled",
-  "falseCancel",
-  "changed",
-  "header",
-  "info",
-  "unready",
-  "missing",
-  "write",
-  "read",
-  "legacy",
-]) {
-  const store = freshStore();
-  connection = nativeA;
-  let opened = 0;
-  const storageConfig = {
-    ...config,
-    hasBearerToken: () => "dh_session" in store,
-    getBearerToken: () => store.getItem("dh_session"),
-    setBearerToken: (v) => (v ? store.setItem("dh_session", v) : store.removeItem("dh_session")),
-  };
-  native.getConnectionInfo = () => connection;
-  native.isGateReady = () => true;
-  native.openConnectionSettings = async () => {
-    opened++;
-    assert(store.getItem("dh_connection_pending"));
-    if (mode === "cancelled") return false;
-    connection = nativeB;
-    if (mode === "exception") throw Error();
-    if (mode === "interrupted") return new Promise(() => {});
-    if (mode === "undefined" || mode === "missing") return;
-    if (mode === "falseCancel") return { status: "cancelled" };
-    return true;
-  };
-  configureDaydreamSdk(storageConfig);
-  handler = () => answer(json({}), { "x-daydream-session-token": "A" });
-  await apiFetch("/api/v1/auth/login", { method: "POST" });
-  assert.equal(store.getItem("dh_session"), "A");
-  assert.equal(store.getItem("dh_session_binding"), boundA);
-  handler = (r) => {
-    if (connection !== nativeA && r.headers.authorization === "Bearer A") leaks++;
-    return answer(json(r.headers.authorization ?? "none"));
-  };
-  if (mode === "changed") connection = nativeB;
-  else if (mode === "header") connection = { ...nativeA, headerName: "X-Other" };
-  else if (mode === "legacy") store.removeItem("dh_session_binding");
-  else if (mode === "info")
-    native.getConnectionInfo = () => {
-      throw Error();
-    };
-  else if (mode === "unready") native.isGateReady = () => false;
-  else {
-    if (mode === "retained") store.removeItem = () => {};
-    if (mode === "write") store.setItem = () => {};
-    if (mode === "read")
-      store.getItem = () => {
-        throw Error();
-      };
-    if (mode === "interrupted") {
-      const interrupted = await import("../packages/sdk/dist/client.js?panel");
-      interrupted.configureDaydreamSdk(storageConfig);
-      void interrupted.openBridgeConnectionSettingsAndReset();
-      await tick();
-      assert.equal(opened, 1);
-    } else if (mode === "cancelled" || mode === "updated") await settings();
-    else await assert.rejects(settings());
-    if (mode === "missing") native.openConnectionSettings = undefined;
-    if (mode === "read" || mode === "write") {
-      assert.equal(opened, 0);
-      assert(isGateLocked());
-      continue;
-    }
-  }
-  configureDaydreamSdk(storageConfig);
-  calls = 0;
-  if (mode === "updated" || mode === "cancelled") {
-    assert.equal(await apiFetch(me), mode === "updated" ? "none" : "Bearer A");
-    assert.equal(store.getItem("dh_connection_pending"), null);
-  } else {
-    await assert.rejects(apiFetch(me));
-    await assert.rejects(apiFetch("/api/v1/plugins/registry"));
-    assert(isGateLocked());
-    assert.equal(calls, 0, mode);
-  }
-}
-assert.equal(leaks, 0);
-console.log("Native settings / reload: old credentials at new destination", leaks);
-// Recheck both the binding and readiness after the erase was actually observed.
-for (const fault of ["unchangedGeneration", "changedDuringErase", "unreadyAfterErase"]) {
-  const store = freshStore();
-  store.setItem("dh_session_binding", boundA);
-  connection = nativeA;
-  session = "old";
-  let ready = true;
-  native.isGateReady = () => ready;
-  native.getConnectionInfo = () => connection;
-  native.openConnectionSettings = async () => {
-    connection =
-      fault === "unchangedGeneration" ? { ...nativeB, connectionGeneration: 1 } : nativeB;
-    return true;
-  };
-  configureDaydreamSdk({
-    ...config,
-    getBearerToken() {
-      assert.equal(session, null);
-      if (fault === "changedDuringErase") connection = { ...nativeA, connectionGeneration: 3 };
-      if (fault === "unreadyAfterErase") ready = false;
-      return session;
-    },
-  });
-  await assert.rejects(settings(), /锁定/);
-  assert(isGateLocked() && store.getItem("dh_connection_pending"));
-  assert.equal(session, null);
-  calls = 0;
-  await assert.rejects(apiFetch(me));
-  assert.equal(calls, 0);
-}
-// Old clients and unbound credentials must fail before the credential getter runs.
-native.openConnectionSettings = undefined;
-native.isGateReady = () => true;
-connection = nativeA;
-const incompatible = [
-  { supportsExpectedConnection: undefined },
-  { supportsExpectedConnection: false },
-  { getConnectionInfo: undefined },
-  { isGateReady: undefined },
-  ...[undefined, null, 0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1].map(
-    (connectionGeneration) => ({
-      getConnectionInfo: () => ({ ...nativeA, connectionGeneration }),
-    }),
-  ),
-];
-const host = await import("../packages/sdk/dist/host.js");
-for (const overrides of incompatible) {
-  window.__DAYDREAM_BRIDGE__ = { ...native, ...overrides };
-  freshStore().setItem("dh_session_binding", boundA);
-  configureDaydreamSdk({ ...config, requireBridge: false });
-  session = "old";
-  calls = reads = 0;
-  await assert.rejects(apiFetch(me), /升级/);
-  assert(host.bridgeNeedsUpgrade() && isGateLocked());
-  assert.deepEqual([calls, reads, session], [0, 0, null]);
-}
-window.__DAYDREAM_BRIDGE__ = native;
-native.getConnectionInfo = () => connection;
-for (const binding of [
-  null,
-  "https://a.invalid\nx-app",
-  boundA.replace("x-app", "other"),
-  boundA.replace("a.invalid", "b.invalid"),
-  boundA.replace("1", "2"),
-]) {
-  const store = freshStore();
-  if (binding) store.setItem("dh_session_binding", binding);
-  configureDaydreamSdk({ ...config, hasBearerToken: () => true });
-  session = "old";
-  calls = reads = 0;
-  await assert.rejects(apiFetch(me), /锁定/);
-  assert.deepEqual([calls, reads, session], [0, 0, null]);
-}
 
-// Switch between a captured snapshot and native acceptance, including A -> B -> A.
-for (const target of [nativeB, { ...nativeA, connectionGeneration: 3 }]) {
-  connection = nativeA;
-  freshStore().setItem("dh_session_binding", boundA);
-  const snapshot = Promise.withResolvers();
-  native.getConnectionInfo = () => snapshot.promise;
+assert(!("bindNativeHost" in sdk));
+const services = {
+  platformOrigin: "https://app.example.test",
+  gitOrigin: "https://git.example.test",
+  authOrigin: "https://auth.example.test",
+};
+const issuer = "https://auth.example.test/auth/v1/";
+validateDistinctHttpsServices(services, issuer);
+for (const platformOrigin of [
+  "https://git.example.test:9443",
+  "https://git.example.test.",
+  "http://a.invalid",
+  "https://a.invalid/",
+  "https://u@a.invalid",
+  "https://127.1",
+  "https://localhost",
+])
+  assert.throws(() => validateDistinctHttpsServices({ ...services, platformOrigin }, issuer));
+assert.throws(() => validateDistinctHttpsServices(services, issuer.slice(0, -1)));
+for (const name of [
+  "cookie",
+  "authorization",
+  "origin",
+  "referer",
+  "sec-fetch-mode",
+  "host",
+  "x-daydream-client",
+]) {
   configureDaydreamSdk(config);
-  session = "old";
+  await assert.rejects(apiFetch(me, { headers: { [name]: "x" } }));
+}
+for (const connectionGeneration of [0, -1, null, "1", 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+  configureDaydreamSdk({
+    ...config,
+    bridge: { ...native, getConnectionSnapshot: () => snapshot("a", connectionGeneration) },
+  });
+  await assert.rejects(apiFetch(me));
+  assert(isGateLocked());
+}
+for (const next of [nativeB, snapshot("a", 3)]) {
+  connection = nativeA;
+  const delayed = Promise.withResolvers();
+  configureDaydreamSdk({
+    ...config,
+    bridge: { ...native, getConnectionSnapshot: () => delayed.promise },
+  });
   calls = rejected = 0;
   const pending = apiFetch(me);
-  connection = target;
-  snapshot.resolve(nativeA);
-  await assert.rejects(pending, /锁定/);
-  assert.deepEqual([calls, rejected, session, isGateLocked()], [0, 1, null, true]);
+  connection = next;
+  delayed.resolve(nativeA);
+  await assert.rejects(pending);
+  assert.deepEqual([calls, rejected, isGateLocked()], [0, 1, true]);
+  connection = nativeA;
+  configureDaydreamSdk(config);
+  const old = await dispatch(() => apiFetch(me));
+  connection = next;
+  old.reply.resolve(answer(json("prior")));
+  await assert.rejects(old.response);
+  assert(isGateLocked());
 }
-native.getConnectionInfo = () => connection;
 for (const stale of [false, true]) {
   connection = nativeA;
-  freshStore().setItem("dh_session_binding", boundA);
   configureDaydreamSdk(config);
-  session = "old";
   const pending = await dispatch(() => apiFetch(me));
-  if (stale) {
-    handler = () => withToken("new");
-    await apiFetch(login, { method: "POST" });
-  }
+  if (stale) configureDaydreamSdk(config);
   pending.reply.reject({ code: "CONNECTION_CHANGED" });
   await assert.rejects(pending.response);
   assert.equal(isGateLocked(), !stale);
-  assert.equal(session, stale ? "new" : null);
 }
-console.log(
-  "Native admission: incompatible",
-  incompatible.length,
-  "invalid bindings 5, stale targets 2, change errors 2",
-);
-
+for (const cancelled of [true, false]) {
+  let current = 7;
+  const cap = "a".repeat(43);
+  const bridge = bindNativeHost(cap, async (method, key, args) => {
+    assert.equal(key, cap);
+    assert.deepEqual(args, [7, "a", "platform"]);
+    assert.equal(method, "openNativeSecretHeaderEditor");
+    if (!cancelled) current++;
+    return snapshot("a", current);
+  });
+  const result = await bridge.openNativeSecretHeaderEditor(7, "a", "platform");
+  assert.equal(result.connectionGeneration, cancelled ? 7 : 8);
+}
 connection = nativeA;
-native.isGateReady = () => true;
-native.getConnectionInfo = () => connection;
-freshStore().setItem("dh_session_binding", boundA);
 configureDaydreamSdk(config);
 let authorized = true;
 handler = (req) => {
@@ -1077,4 +766,100 @@ for (const switched of [false, true]) {
 }
 console.log(
   "Four scoped endpoints, cancellation, generation receipts, cached authorization and settings passed",
+);
+
+for (const order of ["reply-first", "event-first", "lost", "late-ack"]) {
+  let g = 7;
+  let writes = 0;
+  let old;
+  let paused;
+  let serial = 0;
+  const subscriptions = new Map();
+  const rendered = [];
+  const reset = [];
+  const bridge = bindNativeHost("a".repeat(43), async (method, _cap, args, callback) => {
+    if (method === "getConnectionSnapshot") return snapshot("a", g);
+    if (method === "subscribeHostEvents") {
+      assert.equal(args[0], g);
+      const subscriptionId = `s${++serial}`;
+      subscriptions.set(subscriptionId, { g, callback });
+      if (g === 7) old = callback;
+      if (g === 8 && order === "late-ack") {
+        g = 9;
+        subscriptions.clear();
+        await tick();
+      }
+      return { subscriptionId };
+    }
+    if (method === "unsubscribeHostEvents") {
+      const [id, expected] = args;
+      await tick();
+      if (subscriptions.get(id)?.g === expected) subscriptions.delete(id);
+      else throw { code: "CONNECTION_CHANGED" };
+      return;
+    }
+    if (method === "openNativeSecretHeaderEditor") {
+      writes++;
+      assert.deepEqual(args, [7, "a", "git"]);
+      subscriptions.clear();
+      g = 8;
+      const event = {
+        kind: "connection_invalidated",
+        oldGeneration: 7,
+        newSnapshot: snapshot("a", 8),
+        reason: "profile_updated",
+      };
+      if (order === "event-first" || order === "late-ack") old(event);
+      if (order === "reply-first") paused = () => old(event);
+      if (order === "lost") {
+        g = 9;
+        throw { code: "CONNECTION_CHANGED" };
+      }
+      return snapshot("a", 8);
+    }
+    throw Error(method);
+  });
+  await host.watchNativeConnection(
+    bridge,
+    () => reset.push(g),
+    (s) => rendered.push(s.connectionGeneration),
+    assert.fail,
+  );
+  if (order === "lost")
+    await assert.rejects(bridge.openNativeSecretHeaderEditor(7, "a", "git"), {
+      code: "CONNECTION_CHANGED",
+    });
+  else await bridge.openNativeSecretHeaderEditor(7, "a", "git");
+  await tick();
+  paused?.();
+  if (g === 8) {
+    const current = [...subscriptions.values()].find((item) => item.g === 8);
+    g = 9;
+    subscriptions.clear();
+    current.callback({
+      kind: "connection_invalidated",
+      oldGeneration: 8,
+      newSnapshot: snapshot("a", 9),
+      reason: "revoked",
+    });
+  }
+  await tick();
+  old({
+    kind: "connection_invalidated",
+    oldGeneration: 7,
+    newSnapshot: snapshot("a", 8),
+    reason: "switched",
+  });
+  await tick();
+  assert.equal(writes, 1);
+  assert.equal(rendered.at(-1), 9);
+  assert.equal(rendered.filter((v) => v === 9).length, 1);
+  assert.deepEqual(
+    [...subscriptions.values()].map((item) => item.g),
+    [9],
+  );
+  assert(reset.length > 0);
+}
+console.log(
+  "Host event order, lost notifications, late acknowledgements and no write replay passed",
 );

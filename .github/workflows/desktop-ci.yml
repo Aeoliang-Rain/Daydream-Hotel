@@ -1,0 +1,145 @@
+name: Desktop
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  push:
+    branches: [main, core]
+permissions: { contents: read }
+env:
+  EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
+  LINK_HOST: ${{ vars.APP_LINK_HOST }}
+  SAME_REPO: ${{ github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id }}
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch and verify event commit
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == core && "$GITHUB_BASE_REF" == main ]]
+          else
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
+          fi
+          git init --object-format=sha256 .
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build local UI
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm exec turbo run build --filter=@daydream/sdk --filter=@daydream/ui
+          node apps/desktop/build-web.mjs
+          node scripts/test-sdk.mjs
+      - name: Test locked host and build unsigned packages
+        working-directory: apps/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          cargo fetch --locked
+          cargo check --locked --offline
+          cargo test --locked --offline
+          cargo build --release --locked --offline
+          pnpm dlx @tauri-apps/cli@2.10.0 bundle --bundles msi,nsis
+          mkdir -p ../packages
+          cp target/release/bundle/msi/*.msi ../packages/daydream.msi
+          cp target/release/bundle/nsis/*.exe ../packages/daydream.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-unsigned-${{ github.run_attempt }}
+          path: apps/desktop/packages/*
+          if-no-files-found: error
+      - name: Record verification receipt
+        run: |
+          node -e 'const e=process.env; console.log(JSON.stringify({run_id:e.GITHUB_RUN_ID,run_attempt:e.GITHUB_RUN_ATTEMPT,job:e.GITHUB_JOB,head:e.GITHUB_SHA,event:e.GITHUB_EVENT_NAME,ref:e.GITHUB_REF,workflow:e.GITHUB_WORKFLOW_REF,sha:e.GITHUB_WORKFLOW_SHA}))'
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch and verify event commit
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == core && "$GITHUB_BASE_REF" == main ]]
+          else
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
+          fi
+          git init --object-format=sha256 .
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build local UI
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm exec turbo run build --filter=@daydream/sdk --filter=@daydream/ui
+          node apps/desktop/build-web.mjs
+          node scripts/test-sdk.mjs
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Prepare Android and Linux toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -executable | sort -V | tail -1)
+          fi
+          test -x "$manager"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          curl --proto '=https' -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          echo "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6  $RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+      - name: Test locked host and build unsigned packages
+        working-directory: apps/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          cargo fetch --locked
+          cargo check --locked --offline
+          cargo test --locked --offline
+          rustup target add aarch64-linux-android
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          export CC_aarch64_linux_android=aarch64-linux-android29-clang AR_aarch64_linux_android=llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android29-clang
+          cargo rustc --lib --crate-type cdylib --target aarch64-linux-android --release --locked --offline
+          cd ../android
+          mkdir -p app/src/main/jniLibs/arm64-v8a ../packages
+          cp ../src-tauri/target/aarch64-linux-android/release/libdaydream_desktop.so app/src/main/jniLibs/arm64-v8a/
+          "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" --no-daemon :app:assembleRelease -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ../packages/daydream.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-unsigned-${{ github.run_attempt }}
+          path: apps/desktop/packages/*
+          if-no-files-found: error
+      - name: Record verification receipt
+        run: |
+          node -e 'const e=process.env; console.log(JSON.stringify({run_id:e.GITHUB_RUN_ID,run_attempt:e.GITHUB_RUN_ATTEMPT,job:e.GITHUB_JOB,head:e.GITHUB_SHA,event:e.GITHUB_EVENT_NAME,ref:e.GITHUB_REF,workflow:e.GITHUB_WORKFLOW_REF,sha:e.GITHUB_WORKFLOW_SHA}))'

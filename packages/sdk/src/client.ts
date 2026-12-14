@@ -4,50 +4,23 @@ import { clearAuthenticatedAssets, invalidateAuthenticatedAsset } from "./asset-
 import { SandboxClearRequestQuerySchema, SandboxClearResultDtoSchema } from "@daydream/contracts";
 import { DaydreamApiError } from "./public.js";
 export { DaydreamApiError };
-export interface DaydreamConnectionInfo {
-  readonly origin: string;
-  readonly headerName: string;
-  readonly connectionGeneration: number;
-}
+import type { NativeAdapter, SafeConnectionSnapshot } from "./desktop-bridge.js";
 
-export type ConnectionChanged = { code: "CONNECTION_CHANGED" };
-export interface DaydreamBridge {
-  // Only advertise this when request atomically compares and pins the connection.
-  readonly supportsExpectedConnection: true;
-  openConnectionSettings?: () => Promise<{ status: "updated" | "cancelled" } | boolean>;
-  getConnectionInfo(): DaydreamConnectionInfo | null | Promise<DaydreamConnectionInfo | null>;
-  isGateReady(): boolean;
-  request(req: {
-    expectedConnection: DaydreamConnectionInfo;
-    path: string;
-    method: string;
-    headers?: Record<string, string>;
-    body?: ArrayBuffer;
-  }): Promise<
-    ConnectionChanged | { status: number; headers: Record<string, string>; body: ArrayBuffer }
-  >;
-}
-declare global {
-  interface Window {
-    __DAYDREAM_BRIDGE__?: DaydreamBridge;
-  }
-}
 export interface SdkClientConfig {
   apiBaseUrl: string;
-  authMode?: "bearer" | "cookie";
-  allowBridge?: boolean;
+  bridge?: NativeAdapter;
   requireBridge?: boolean;
-  hasBearerToken?: () => boolean;
-  getBearerToken?: () => string | null;
-  setBearerToken?: (token: string | null) => void;
   maxUploadSizeMb?: number;
 }
 let config: SdkClientConfig = { apiBaseUrl: "" };
 let csrf: string | null = null;
 let sessionGeneration = 0;
-export const currentSession = () => sessionGeneration;
-let reconfiguring = false;
 let reconfigureEpoch = 0;
+let gateLocked = false;
+let credentialWriteSeq = 0;
+let latestAuthSeq = 0;
+let binding: string | undefined;
+export const currentSession = () => sessionGeneration;
 const resets = new Set<() => void>();
 export function onSessionReset(fn: () => void) {
   resets.add(fn);
@@ -55,221 +28,30 @@ export function onSessionReset(fn: () => void) {
     resets.delete(fn);
   };
 }
-let upgradeRequired = false;
-const activeBridge = () =>
-  config.allowBridge === false ? undefined : globalThis.window?.__DAYDREAM_BRIDGE__;
-function supportsComparison(bridge: DaydreamBridge) {
-  return (
-    bridge.supportsExpectedConnection === true &&
-    typeof bridge.getConnectionInfo === "function" &&
-    typeof bridge.isGateReady === "function" &&
-    typeof bridge.request === "function"
-  );
-}
-export function bridgeNeedsUpgrade() {
-  const bridge = activeBridge();
-  return upgradeRequired || (!!bridge && !supportsComparison(bridge));
-}
-export const supportsBridgeConnectionSettings = () =>
-  typeof activeBridge()?.openConnectionSettings === "function";
-export async function readBridgeConnectionInfo() {
-  try {
-    const bridge = activeBridge();
-    if (!bridge || !supportsComparison(bridge)) return null;
-    const value = await bridge.getConnectionInfo();
-    if (!value || typeof value.origin !== "string" || typeof value.headerName !== "string")
-      return null;
-    const { origin, connectionGeneration } = value;
-    if (!Number.isSafeInteger(connectionGeneration) || connectionGeneration < 1) {
-      if (bridge === activeBridge()) upgradeRequired = true;
-      return null;
-    }
-    const headerName = value.headerName.toLowerCase();
-    const url = new URL(origin);
-    if (
-      url.origin !== origin ||
-      !(
-        url.protocol === "https:" ||
-        (url.protocol === "http:" &&
-          ["localhost", "127.0.0.1"].includes(url.hostname) &&
-          ["localhost", "127.0.0.1"].includes(globalThis.location?.hostname))
-      ) ||
-      !/^[a-z0-9-]+$/.test(headerName) ||
-      /^(x-daydream-|x-forwarded-|(?:host|origin|cookie|set-cookie|authorization|content-type|content-length|accept|user-agent|referer|x-internal-proxy-\x73ecret|x-real-ip|connection|transfer-encoding|via|forwarded)$)/.test(
-        headerName,
-      )
-    )
-      return null;
-    return Object.freeze({ origin, headerName, connectionGeneration });
-  } catch {
-    return null;
-  }
-}
-const pendingKey = "dh_connection_pending";
-const bindingKey = "dh_session_binding";
-const fingerprint = (info: DaydreamConnectionInfo | null) =>
-  info && `${info.origin}\n${info.headerName}\n${info.connectionGeneration}`;
-function persist(store: Storage, key: string, value: string | null) {
-  if (value === null) store.removeItem(key);
-  else store.setItem(key, value);
-  if (store.getItem(key) !== value) throw Error("连接状态存储不可用");
-}
-function isolateConnection() {
-  gateLocked = true;
-  try {
-    const store = window.sessionStorage;
-    if (activeBridge() && store.getItem(pendingKey) === null) persist(store, pendingKey, "locked");
-  } catch {
-    // Storage may be inaccessible. Still retire the in-memory session.
-  }
-  try {
-    clearLocalSession();
-  } catch {
-    // A failed erase must leave the storage fence and the in-memory lock intact.
-  }
-}
+export const nativeHost = () => config.bridge;
+
 function quarantine(signal?: AbortSignal | null): never {
-  isolateConnection();
-  signal?.throwIfAborted();
-  throw Error(
-    bridgeNeedsUpgrade() ? "连接已锁定，请升级原生客户端" : "连接仍被锁定，请检查客户端配置",
-  );
-}
-function eraseCredentials() {
+  gateLocked = true;
   clearLocalSession();
-  if ((config.getBearerToken || config.setBearerToken) && config.getBearerToken?.() !== null)
-    throw Error("无法确认会话已清除");
+  return lock(signal);
 }
-
-// Notifications shorten the lifetime of stale views. Native admission remains
-// authoritative for suspended tabs, missing channels and out-of-order snapshots.
-let channel: BroadcastChannel | undefined;
-const peerPanels = new Set<string>();
-function watchConnection() {
-  channel?.close();
-  channel = undefined;
-  peerPanels.clear();
-  if (!activeBridge()) return;
-  try {
-    channel = new window.BroadcastChannel("dh_connection");
-    channel.onmessage = ({ data }) => {
-      if (!data || typeof data.id !== "string") return;
-      if (data.phase === "opening") {
-        peerPanels.add(data.id);
-        reconfigureEpoch++;
-        return;
-      }
-      peerPanels.delete(data.id);
-      try {
-        if (
-          data.binding &&
-          data.binding === window.sessionStorage.getItem(bindingKey) &&
-          (data.phase === "cancelled" || data.phase === "updated")
-        )
-          return;
-      } catch {
-        // An unverifiable binding must not keep the session alive.
-      }
-      reconfigureEpoch++;
-      isolateConnection();
-    };
-  } catch {
-    // Native WebViews can disable BroadcastChannel.
-  }
+function fingerprint(snapshot: SafeConnectionSnapshot) {
+  const { instanceId, connectionGeneration, profile } = snapshot;
+  if (
+    !Number.isSafeInteger(connectionGeneration) ||
+    connectionGeneration < 1 ||
+    !instanceId ||
+    profile.instanceId !== instanceId ||
+    !profile.services.platformOrigin.startsWith("https://") ||
+    new URL(profile.services.platformOrigin).origin !== profile.services.platformOrigin
+  )
+    throw Error();
+  return JSON.stringify([instanceId, profile.services.platformOrigin, connectionGeneration]);
 }
-function notifyPeers(
-  id: string,
-  phase: "opening" | "cancelled" | "updated" | "unknown",
-  binding?: string,
-) {
-  try {
-    channel?.postMessage({ id, phase, binding });
-  } catch {
-    // Delivery is best effort. Do not send credentials over this channel.
-  }
-}
-
-export async function openBridgeConnectionSettingsAndReset() {
-  const bridge = activeBridge();
-  if (reconfiguring || !bridge?.openConnectionSettings) throw Error("无法打开连接设置");
-  if (!supportsComparison(bridge)) return quarantine();
-  reconfiguring = true;
-  const epoch = ++reconfigureEpoch;
-  let fence: string | undefined;
-  try {
-    const store = window.sessionStorage;
-    const pending = store.getItem(pendingKey);
-    const bound = store.getItem(bindingKey);
-    fence = crypto.randomUUID();
-    persist(store, pendingKey, fence);
-    const previous = await readBridgeConnectionInfo();
-    const before = fingerprint(previous);
-    const check = () => {
-      if (
-        epoch !== reconfigureEpoch ||
-        bridge !== activeBridge() ||
-        !supportsComparison(bridge) ||
-        store.getItem(pendingKey) !== fence
-      )
-        throw Error();
-    };
-    check();
-    notifyPeers(fence, "opening");
-    const outcome = await bridge.openConnectionSettings();
-    check();
-    const current = await readBridgeConnectionInfo();
-    const after = fingerprint(current);
-    check();
-    if (!current || !after || bridge.isGateReady() !== true) throw Error();
-    if (outcome === false || (typeof outcome === "object" && outcome?.status === "cancelled")) {
-      if (
-        pending !== null ||
-        before !== after ||
-        bound !== after ||
-        store.getItem(bindingKey) !== bound
-      )
-        throw Error();
-      persist(store, pendingKey, null);
-      notifyPeers(fence, "cancelled", after);
-      return { updated: false };
-    }
-    if (outcome !== true && outcome?.status !== "updated") throw Error();
-    if (previous && current.connectionGeneration <= previous.connectionGeneration) throw Error();
-    gateLocked = true;
-    eraseCredentials();
-    check();
-    if (fingerprint(await readBridgeConnectionInfo()) !== after) throw Error();
-    check();
-    persist(store, bindingKey, after);
-    if (bridge.isGateReady() !== true) throw Error();
-    persist(store, pendingKey, null);
-    peerPanels.clear();
-    gateLocked = false;
-    notifyPeers(fence, "updated", after);
-    return { updated: true };
-  } catch {
-    if (fence) notifyPeers(fence, "unknown");
-    return quarantine();
-  } finally {
-    reconfiguring = false;
-  }
-}
-
-// Order writes by request start. A new sign-in fences older credentials
-// without retiring the active session until the sign-in actually succeeds.
-let credentialWriteSeq = 0;
-let latestAuthSeq = 0;
-let lastRenewalSeq = 0;
-let lastChallengeSeq = 0;
-let gateLocked = false;
-let challenge: string | null = null;
-let token: string | null = null;
-function replaceSession(next: string | null) {
+export function clearLocalSession() {
   sessionGeneration++;
   csrf = null;
   latestAuthSeq = ++credentialWriteSeq;
-  token = next;
-  challenge = null;
   clearAuthenticatedAssets();
   for (const fn of resets) fn();
 }
@@ -282,27 +64,22 @@ export function configureDaydreamSdk(next: Partial<SdkClientConfig>) {
     throw new Error("上传上限必须为 1 至 25 MiB 的整数");
   reconfigureEpoch++;
   config = { ...next, apiBaseUrl: base, maxUploadSizeMb: max };
-  upgradeRequired = false;
-  watchConnection();
-  replaceSession(null);
+  binding = undefined;
+  clearLocalSession();
   gateLocked = false;
 }
 export function maxUploadBytes() {
   return (config.maxUploadSizeMb ?? 15) * 1048576;
 }
-export function clearLocalSession() {
-  replaceSession(null);
-  config.setBearerToken?.(null);
-}
+
 export function passkeyAvailable(protocol = location.protocol) {
   return ["https:", "http:"].includes(protocol) && typeof PublicKeyCredential !== "undefined";
 }
 export function isGateLocked() {
-  return gateLocked || peerPanels.size > 0;
+  return gateLocked;
 }
 function lock(signal?: AbortSignal | null): never {
   gateLocked = true;
-  challenge = null;
   signal?.throwIfAborted();
   throw new Error("平台连接已锁定，请核对客户端配置后重新打开");
 }
@@ -346,46 +123,32 @@ function invalidResponseStatus(status: number) {
   );
 }
 
-function checkBinding(
-  bridge: DaydreamBridge | undefined,
-  connection: DaydreamConnectionInfo | null,
-  initialize = false,
-) {
+async function pinned(bridge: NativeAdapter, session: number, signal?: AbortSignal | null) {
   try {
-    if (config.allowBridge === false && !config.requireBridge) return;
-    if (bridge !== activeBridge()) throw Error();
-    const store = globalThis.window?.sessionStorage;
-    if (
-      bridge &&
-      (!store || !connection || !supportsComparison(bridge) || bridge.isGateReady() !== true)
-    )
-      throw Error();
-    if (!store) return;
-    if (store.getItem(pendingKey) !== null) throw Error();
-    const identity = fingerprint(connection) ?? `web\n${config.apiBaseUrl || location.origin}`;
-    const bound = store.getItem(bindingKey);
-    if (bound === identity) return;
-    // Bootstrap only an empty credential store. Never adopt an unbound session.
-    if (
-      !initialize ||
-      bound !== null ||
-      token ||
-      challenge ||
-      "dh_session" in store ||
-      (config.getBearerToken && config.hasBearerToken?.() !== false)
-    )
-      throw Error();
-    persist(store, bindingKey, identity);
+    if (bridge.bridgeVersion !== 2) throw Error();
+    const value = await bridge.getConnectionSnapshot();
+    const key = fingerprint(value);
+    if (bridge !== nativeHost() || session !== sessionGeneration) throw Error();
+    binding ??= key;
+    if (binding !== key) throw Error();
+    return value.connectionGeneration;
   } catch {
-    quarantine();
+    if (session !== sessionGeneration) throw Error("会话已变更");
+    return quarantine(signal);
   }
+}
+function encodeBody(bytes: ArrayBuffer) {
+  const input = new Uint8Array(bytes);
+  let string = "";
+  for (let i = 0; i < input.length; i += 32768)
+    string += String.fromCharCode(...input.subarray(i, i + 32768));
+  return btoa(string);
 }
 
 async function transport(input: string, init: RequestInit, kind: "json" | "pages" | "file") {
-  if (reconfiguring || peerPanels.size) throw Error("连接设置中");
   const epoch = reconfigureEpoch;
   const assertConfig = () => {
-    if (epoch !== reconfigureEpoch || reconfiguring) throw Error("连接已变更");
+    if (epoch !== reconfigureEpoch) throw Error("连接已变更");
   };
   const path = target(input);
   const route = path.split("?")[0] ?? "";
@@ -396,7 +159,7 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   if (kind === "file" && (!file || method !== "GET")) throw new Error("文件地址无效");
   const { signal } = init;
   signal?.throwIfAborted();
-  const bridge = typeof window !== "undefined" ? activeBridge() : undefined;
+  const bridge = nativeHost();
   if (gateLocked) lock();
   const generation = sessionGeneration;
   const explicit =
@@ -405,40 +168,29 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   const writeSeq = ++credentialWriteSeq;
   if (explicit || (method === "POST" && route === "/api/v1/auth/logout")) latestAuthSeq = writeSeq;
   if (config.requireBridge && !bridge) lock();
-  const connection = bridge ? await readBridgeConnectionInfo() : null;
+  const expectedGeneration = bridge ? await pinned(bridge, generation, signal) : 0;
   assertConfig();
   if (generation !== sessionGeneration) throw Error("会话已变更");
   if (gateLocked) lock();
-  checkBinding(bridge, connection, true);
+
   signal?.throwIfAborted();
-  const bearer = config.authMode === "bearer" || !!config.getBearerToken || !!bridge;
   const headers = new Headers(init.headers);
+  if (
+    bridge &&
+    [...headers.keys()].some(
+      (key) =>
+        !["content-type", "accept", "x-daydream-caller-scope", "x-daydream-sandbox-gen"].includes(
+          key,
+        ),
+    )
+  )
+    throw Error("禁止保留请求头");
   headers.delete("cookie");
   headers.delete("X-Daydream-CSRF");
-  if (!bearer && csrf && !["GET", "HEAD"].includes(method)) headers.set("X-Daydream-CSRF", csrf);
+  if (!bridge && csrf && !["GET", "HEAD"].includes(method)) headers.set("X-Daydream-CSRF", csrf);
   headers.delete("X-Daydream-Passkey-Challenge");
   if (!(init.body instanceof FormData) && !headers.has("Content-Type"))
     headers.set("Content-Type", "application/json");
-  if (bearer) {
-    headers.set("X-Daydream-Auth-Mode", "bearer");
-    let session: string | null;
-    try {
-      session = config.getBearerToken ? config.getBearerToken() : token;
-    } catch {
-      return quarantine();
-    }
-    if (session) headers.set("Authorization", `Bearer ${session}`);
-    if (
-      method === "POST" &&
-      /^\/api\/v1\/auth\/passkey\/verify-(authentication|registration)$/.test(route) &&
-      challenge
-    ) {
-      headers.set("X-Daydream-Passkey-Challenge", challenge);
-      challenge = null;
-    }
-  }
-  // Once dispatched, the session still owns gate checks and confirmed deletions
-  // even when the caller no longer wants the result or a refreshed token.
   const assertSession = () => {
     if (generation !== sessionGeneration) throw new Error("会话已变更");
   };
@@ -449,25 +201,24 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
     assertSession();
     assertConfig();
     if (gateLocked) lock();
-    if (!connection) return quarantine();
-    checkBinding(bridge, connection);
+
     signal?.throwIfAborted();
     if (explicit && writeSeq !== latestAuthSeq) throw new Error("认证请求已被取代");
     try {
-      const result = await bridge.request({
-        expectedConnection: connection,
+      const result = await bridge.apiRequest({
+        expectedGeneration,
         path,
         method,
         headers: Object.fromEntries(encoded?.headers ?? headers),
-        body,
+        bodyBase64: body ? encodeBody(body) : undefined,
       });
-      if ("code" in result) throw result;
-      const { status, headers: responseHeaders, body: bytes } = result;
+      const { status, headers: responseHeaders, bodyBase64 } = result;
+      if (typeof bodyBase64 !== "string") throw Error();
+      const bytes = Uint8Array.from(atob(bodyBase64), (ch) => ch.charCodeAt(0));
       // Even an empty ArrayBuffer counts as a body. These endpoints always
       // require an envelope or a marked download, never a bodyless response.
       if (
         invalidResponseStatus(status) ||
-        !(bytes instanceof ArrayBuffer) ||
         !responseHeaders ||
         typeof responseHeaders !== "object" ||
         Array.isArray(responseHeaders) ||
@@ -493,7 +244,7 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
       ...init,
       method,
       headers,
-      credentials: bearer ? "omit" : "include",
+      credentials: "include",
       redirect: "error",
       cache: "no-store",
     });
@@ -580,43 +331,19 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   // A request pinned to the previous connection can complete after a switch.
   // Never adopt that response under a different binding, even without notifications.
   assertConfig();
-  if (bridge) {
-    const current = await readBridgeConnectionInfo();
-    assertSession();
-    assertConfig();
-    if (fingerprint(current) !== fingerprint(connection)) return quarantine(signal);
-    checkBinding(bridge, connection);
-  }
-  if (!bearer) {
+  if (bridge) await pinned(bridge, generation, signal);
+  assertSession();
+  if (!bridge) {
     if (route === "/api/v1/auth/logout" || res.status === 401) csrf = null;
     else if (res.ok && res.headers.has("X-Daydream-CSRF"))
       csrf = res.headers.get("X-Daydream-CSRF");
   }
-  const next = res.headers.get("X-Daydream-Session-Token");
-  const expectsChallenge =
-    bearer && /^\/api\/v1\/auth\/passkey\/generate-(authenticate|register)-options$/.test(route);
-  const nextChallenge = res.headers.get("X-Daydream-Passkey-Challenge");
-  if (gateLocked || (explicit && bearer && !next) || (expectsChallenge && !nextChallenge))
-    lock(signal);
   assertConfig();
+  if (gateLocked) lock(signal);
   signal?.throwIfAborted();
   if (explicit) {
     if (writeSeq !== latestAuthSeq) throw new Error("认证请求已被取代");
-    // Cookie mode relies on the successful response. In bearer mode the
-    // configured store must accept the new token before retiring the session.
-    if (bearer) config.setBearerToken?.(next);
-    replaceSession(bearer ? next : null);
-    return result;
-  }
-  if (writeSeq <= latestAuthSeq) return result;
-  if (bearer && next && writeSeq > lastRenewalSeq) {
-    config.setBearerToken?.(next);
-    token = next;
-    lastRenewalSeq = writeSeq;
-  }
-  if (expectsChallenge && writeSeq > lastChallengeSeq) {
-    challenge = nextChallenge;
-    lastChallengeSeq = writeSeq;
+    clearLocalSession();
   }
   return result;
 }
@@ -629,7 +356,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   try {
     return (await transport(path, init, "json")) as T;
   } finally {
-    if (logout && !reconfiguring && epoch === reconfigureEpoch && generation === sessionGeneration)
+    if (logout && epoch === reconfigureEpoch && generation === sessionGeneration)
       clearLocalSession();
   }
 }

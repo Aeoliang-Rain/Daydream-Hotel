@@ -6,6 +6,42 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 
+export function testDesktopSteps(check) {
+  for (const file of ["desktop-ci.yml", "desktop-release.yml"]) {
+    const text = readFileSync(`.github/workflows/${file}`, "utf8");
+    const verify = (doc) => check(parse(doc), file);
+    verify(text);
+    const replacements =
+      file === "desktop-ci.yml"
+        ? [
+            ["contents: read", "contents: write"],
+            ["windows:", "full:"],
+            ["android:", "extra:"],
+            ["cargo test --locked --offline", "echo skipped"],
+            ["vars.APP_LINK_HOST", "secrets.PASSWORD"],
+            ["assembleRelease", "echo success"],
+            ["windows-2025", "self-hosted"],
+          ]
+        : [
+            ["release-signing", "unprotected"],
+            ["github.ref_protected", "true"],
+            ['tags: ["v*"]', "branches: [main]"],
+            ["GITHUB_WORKFLOW_SHA", "other"],
+            ["workflowRunId", "other"],
+            ["merge_commit_sha", "unreviewed"],
+            ["$a.files.$name", "other"],
+            ["Windows package changed", "git checkout"],
+            ["verify --print-certs", "echo skipped"],
+            ["ANDROID_KEYSTORE", "WINDOWS_PFX"],
+          ];
+    replacements.push(["ea165f8d65b6e75b540449e92b4886f43607fa02", "v4"]);
+    for (const [from, to] of replacements) {
+      const altered = text.replaceAll(from, to);
+      assert.notEqual(altered, text);
+      assert.throws(() => verify(altered), from);
+    }
+  }
+}
 export function testSteps(text, env, pr) {
   const workflow = parse(text);
   assert.equal(

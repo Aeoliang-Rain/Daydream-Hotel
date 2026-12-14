@@ -1,53 +1,66 @@
-import { configureDaydreamSdk, setNotificationSink } from "@daydream/sdk/host";
-import { toast } from "@daydream/ui";
+import {
+  type NativeAdapter,
+  type SafeConnectionSnapshot,
+  configureDaydreamSdk,
+  setNotificationSink,
+  watchNativeConnection,
+} from "@daydream/sdk/host";
+import { ThemeProvider, Toaster, guestTheme, toast } from "@daydream/ui";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
+import { Connection } from "./shell/Connection.js";
 import "./styles/globals.css";
 
 setNotificationSink((intent, text) => toast[intent](text));
 const uploadMb = import.meta.env.VITE_MAX_UPLOAD_SIZE_MB ?? "15";
 if (!/^(?:[1-9]|1\d|2[0-5])$/.test(uploadMb)) throw new Error("上传上限必须为 1 至 25 MiB 的整数");
-const web = ["http:", "https:"].includes(location.protocol);
-const native = !web && import.meta.env.VITE_REQUIRE_BRIDGE === "true";
-configureDaydreamSdk({
-  ...(native
-    ? {
-        authMode: "bearer" as const,
-        hasBearerToken: () => "dh_session" in sessionStorage,
-        getBearerToken: () => sessionStorage.getItem("dh_session"),
-        setBearerToken: (value: string | null) =>
-          value
-            ? sessionStorage.setItem("dh_session", value)
-            : sessionStorage.removeItem("dh_session"),
-      }
-    : { authMode: "cookie" as const }),
-  requireBridge: !web,
-  allowBridge: native,
-  maxUploadSizeMb: Number(uploadMb),
-  apiBaseUrl: "",
-});
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 15_000,
-      retry: false,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
-
-const rootEl = document.getElementById("root");
-if (!rootEl) {
-  throw new Error("Root #root container missing");
+export async function mount(bridge?: NativeAdapter) {
+  if ((import.meta.env.VITE_REQUIRE_BRIDGE === "true") !== !!bridge)
+    throw Error("HOST_UNAVAILABLE");
+  const rootEl = document.getElementById("root");
+  if (!rootEl) throw Error("Missing root");
+  const root = createRoot(rootEl);
+  let queryClient: QueryClient | undefined;
+  const reset = () => {
+    configureDaydreamSdk({ requireBridge: true });
+    queryClient?.clear();
+    root.render(null);
+  };
+  const render = (snapshot?: SafeConnectionSnapshot) => {
+    const g = snapshot?.connectionGeneration ?? 0;
+    configureDaydreamSdk({
+      bridge,
+      requireBridge: !!bridge,
+      maxUploadSizeMb: Number(uploadMb),
+      apiBaseUrl: "",
+    });
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: 15000, retry: false, refetchOnWindowFocus: false } },
+    });
+    root.render(
+      <StrictMode>
+        <QueryClientProvider key={g} client={queryClient}>
+          {snapshot && !snapshot.authenticatedUserId ? (
+            <ThemeProvider theme={guestTheme("light")}>
+              <main className="mx-auto max-w-2xl p-4">
+                <Connection />
+                <Toaster />
+              </main>
+            </ThemeProvider>
+          ) : (
+            <App />
+          )}
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+  };
+  if (!bridge) return render();
+  await watchNativeConnection(bridge, reset, render, () => {
+    reset();
+    root.render(<p role="alert">无法验证当前连接，请重新打开客户端。</p>);
+  });
 }
-
-createRoot(rootEl).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <App />
-    </QueryClientProvider>
-  </StrictMode>,
-);
+if (import.meta.env.VITE_REQUIRE_BRIDGE !== "true") void mount();
