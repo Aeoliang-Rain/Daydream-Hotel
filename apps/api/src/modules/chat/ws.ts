@@ -12,6 +12,12 @@ import { remaining, seq, uuid } from "./keys.js";
 import { events } from "./messages.js";
 import { type Actor, ChatError, type Services, rows } from "./state.js";
 
+type CloseReason = "platform" | "device" | "cursor";
+class ChatStop extends Error {
+  constructor(readonly reason: CloseReason) {
+    super(reason);
+  }
+}
 export class Outbox {
   private frames = 0;
   private size = 0;
@@ -48,7 +54,7 @@ export function attachChat(
       device: () => string;
       poll: () => Promise<void>;
       low: (n: number) => void;
-      reject: () => void;
+      reject: (reason: CloseReason) => void;
     }
   >();
   // NOTIFY is delivered after commit. Polling repairs missed notifications on reconnect.
@@ -57,7 +63,8 @@ export function attachChat(
     if (channel === "chat_revoked" && payload) {
       const { i, u, d } = JSON.parse(payload);
       for (const p of peers.values())
-        if (p.actor.instance === i && p.actor.user === u && (!d || p.device() === d)) p.reject();
+        if (p.actor.instance === i && p.actor.user === u && (!d || p.device() === d))
+          p.reject(d ? "device" : "platform");
     } else if (channel === "chat_prekey_low" && payload) {
       const { i, u, d, stock } = JSON.parse(payload);
       for (const p of peers.values())
@@ -66,7 +73,7 @@ export function attachChat(
       for (const p of peers.values()) if (p.actor.instance === payload) void p.poll();
   });
   listener?.on("error", () => {
-    for (const p of peers.values()) p.reject();
+    for (const p of peers.values()) p.reject("platform");
   });
   void listener
     ?.connect()
@@ -87,28 +94,59 @@ export function attachChat(
   timer.unref();
   server.on("upgrade", async (req, socket, head) => {
     socket.on("error", () => socket.destroy());
+    const parsed = new URL(req.url ?? "", "http://local.invalid");
+    const h = req.headers;
+    const nativeChannel = h.authorization !== undefined || h["x-daydream-client"] !== undefined;
+    const browserHeaders = Object.keys(h).some((name) => {
+      const key = name.toLowerCase();
+      return (
+        key === "cookie" || key === "origin" || key === "referer" || key.startsWith("sec-fetch-")
+      );
+    });
     if (
       !services ||
-      req.url !== "/api/v1/chat/ws" ||
-      req.headers.origin !== config.appOrigin ||
-      !req.headers.cookie ||
-      req.headers.authorization ||
-      req.headers["sec-websocket-protocol"]
+      parsed.pathname !== "/api/v1/chat/ws" ||
+      !(parsed.search === "" || /^\?lastEventSeq=\d{1,20}$/.test(parsed.search)) ||
+      h["sec-websocket-protocol"] !== undefined
+    ) {
+      socket.destroy();
+      return;
+    }
+    if (nativeChannel) {
+      if (
+        typeof h.authorization !== "string" ||
+        h["x-daydream-client"] !== "native-rust/2" ||
+        browserHeaders
+      ) {
+        socket.destroy();
+        return;
+      }
+    } else if (
+      config.singleOriginNative ||
+      h.origin !== config.appOrigin ||
+      typeof h.cookie !== "string" ||
+      h.cookie.length === 0
     ) {
       socket.destroy();
       return;
     }
     const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers))
-      if (
-        typeof v === "string" &&
-        !["connection", "upgrade", "content-length", "transfer-encoding"].includes(k)
-      )
-        headers.set(k, v);
+    const hopByHop = new Set([
+      "connection",
+      "upgrade",
+      "content-length",
+      "transfer-encoding",
+      "sec-websocket-key",
+      "sec-websocket-version",
+      "sec-websocket-extensions",
+      "sec-websocket-protocol",
+    ]);
+    for (const [k, v] of Object.entries(h))
+      if (typeof v === "string" && !hopByHop.has(k.toLowerCase())) headers.set(k, v);
     // Reuse the HTTP proxy, origin and session guards. Never send session data to the socket.
     const authenticate = async () => {
       const response = await app.request("/api/v1/chat/session", { headers });
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw new ChatStop("platform");
       const { data } = (await response.json()) as {
         data: { userId: string; instanceId: string; admin: boolean };
       };
@@ -123,7 +161,34 @@ export function attachChat(
         let busy = false;
         let lastAuth = 0;
         let water = 128;
+        let ended = false;
         const seen = new Set<string>();
+        const end = (reason: CloseReason) => {
+          if (ended) return;
+          ended = true;
+          if (reason === "device") {
+            queue.send({
+              type: "control_error",
+              code: "UNAUTHORIZED",
+              message: "DEVICE_REVOKED",
+            });
+            ws.close(1008);
+          } else if (reason === "cursor") {
+            queue.send({
+              type: "control_error",
+              code: "CURSOR_EXPIRED_RECALIBRATE",
+              message: "CURSOR_EXPIRED_RECALIBRATE",
+            });
+            ws.close(1008);
+          } else {
+            queue.send({
+              type: "control_error",
+              code: "UNAUTHORIZED",
+              message: "UNAUTHORIZED",
+            });
+            ws.close(4401);
+          }
+        };
         const low = (count: number) => {
           if (count < 32 && water !== count)
             queue.send({
@@ -134,18 +199,23 @@ export function attachChat(
           water = count;
         };
         const poll = async () => {
-          if (busy || !device || ws.readyState !== WebSocket.OPEN) return;
+          if (ended || busy || !device || ws.readyState !== WebSocket.OPEN) return;
           busy = true;
           try {
             if (Date.now() - lastAuth >= 3000) {
-              if ((await authenticate()).user !== a.user) throw new Error();
+              if ((await authenticate()).user !== a.user) throw new ChatStop("platform");
               lastAuth = Date.now();
             }
-            const live = await rows(
+            const member = await rows<{ active: boolean }>(
               db,
-              sql`select 1 from chat_device_keys d join users u on d.user_id=u.id where d.instance_id=${a.instance} and d.device_id=${device} and user_id=${a.user} and revoked_at is null and coalesce(to_jsonb(u)->>'status',case when to_jsonb(u)->>'is_active'='true' then 'active' end)='active'`,
+              sql`select coalesce(to_jsonb(u)->>'status',case when to_jsonb(u)->>'is_active'='true' then 'active' end)='active' as active from users u where u.instance_id=${a.instance} and u.id=${a.user}`,
             );
-            if (!live.length) throw new Error();
+            if (!member[0]?.active) throw new ChatStop("platform");
+            const deviceLive = await rows(
+              db,
+              sql`select 1 from chat_device_keys where instance_id=${a.instance} and user_id=${a.user} and device_id=${device} and revoked_at is null`,
+            );
+            if (!deviceLive.length) throw new ChatStop("device");
             const batch = await events(db, a, cursor);
             const incoming = await rows<{ epoch: string; device: string; user: string }>(
               db,
@@ -172,12 +242,9 @@ export function attachChat(
               cursor = e.eventSeq;
             }
           } catch (err) {
-            const code =
-              err instanceof ChatError && err.status === 409
-                ? "CURSOR_EXPIRED_RECALIBRATE"
-                : "UNAUTHORIZED";
-            queue.send({ type: "control_error", code, message: code });
-            ws.close(1008);
+            if (err instanceof ChatStop) end(err.reason);
+            else if (err instanceof ChatError && err.status === 409) end("cursor");
+            else end("platform");
           } finally {
             busy = false;
           }
@@ -187,16 +254,14 @@ export function attachChat(
           device: () => device,
           low,
           poll,
-          reject: () => {
-            queue.send({ type: "control_error", code: "UNAUTHORIZED", message: "UNAUTHORIZED" });
-            ws.close(1008);
-          },
+          reject: (reason) => end(reason),
         });
         const interval = setInterval(poll, 1000);
         const timeout = setTimeout(() => {
           if (!device) ws.terminate();
         }, 5000);
         ws.once("close", () => {
+          ended = true;
           peers.delete(ws);
           clearInterval(interval);
           clearTimeout(timeout);
@@ -235,7 +300,7 @@ export function attachChat(
   };
   stop.disconnect = (instance: string, user: string) => {
     for (const p of peers.values())
-      if (p.actor.instance === instance && p.actor.user === user) p.reject();
+      if (p.actor.instance === instance && p.actor.user === user) p.reject("platform");
   };
   return stop;
 }

@@ -1,22 +1,14 @@
 import type { CurrentUserDto, InviteGrantSummary } from "@daydream/contracts";
-import { nativeHost } from "@daydream/sdk/host";
 import {
+  type SafeConnectionSnapshot,
   apiFetch,
+  nativeHost,
   resolveApiUrl,
   useCurrentUser,
   useHostShellFileUpload,
   useMembers,
 } from "@daydream/sdk/host";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -24,23 +16,278 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  DaydreamBrandIcon,
   Input,
-  NumberStepper,
   toast,
 } from "@daydream/ui";
 import {
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Divider,
+  Field,
+  MessageBar,
+  MessageBarBody,
+  MessageBarTitle,
+  Radio,
+  RadioGroup,
+  Spinner,
+} from "@fluentui/react-components";
+import {
+  BookRegular as BookIcon,
+  BoxRegular as BoxIcon,
+  ColorRegular as ColorIcon,
+  GlobeRegular as GlobeIcon,
   SignOutRegular as LogOut,
+  PersonRegular as PersonIcon,
   ShieldCheckmarkRegular as ShieldCheck,
   ArrowUploadRegular as Upload,
   PeopleRegular as Users,
 } from "@fluentui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ChangeEvent, type FormEvent, useRef, useState } from "react";
+import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from "react";
 import { ServiceOrigins } from "./AuthGate.js";
-import { Connection } from "./Connection.js";
+import { Connection, DeveloperToolsPanel } from "./Connection.js";
 import { MemberAvatar } from "./MemberAvatar.js";
-import { formatRelativeTime } from "./queries.js";
+import { resetCatalogTrustAnchor } from "./catalog.js";
+import { exportSanitizedDiagnostics } from "./diagnostics.js";
 import { LocalPanel } from "./registry.js";
+import { useShellStore } from "./store.js";
+
+const FALLBACK_APP_VERSION = "1.2.0";
+
+const SETTINGS_SECTIONS = [
+  { id: "settings-profile", label: "个人资料", icon: PersonIcon },
+  { id: "settings-connection", label: "连接与实例", icon: GlobeIcon },
+  { id: "settings-appearance", label: "外观", icon: ColorIcon },
+  { id: "settings-members", label: "成员管理", icon: Users },
+  { id: "settings-developer", label: "开发者工具", icon: BoxIcon },
+  { id: "settings-about", label: "关于", icon: BookIcon },
+] as const;
+
+type SourceMeta = {
+  license?: string;
+  version?: string;
+  rootTreeOid?: string;
+  sha256?: string;
+  url?: string;
+};
+
+function readSourceMeta(value: unknown): SourceMeta | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const text = (key: string) =>
+    typeof record[key] === "string" ? (record[key] as string) : undefined;
+  return {
+    license: text("license"),
+    version: text("version"),
+    rootTreeOid: text("rootTreeOid"),
+    sha256: text("sha256"),
+    url: text("url"),
+  };
+}
+
+function profileErrorMessage(error: unknown, fallback: string) {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]+$/.test(code)) return fallback;
+  const message = error instanceof Error ? error.message.trim() : "";
+  if (!message) return fallback;
+  return `${fallback}：${message}`;
+}
+
+function catalogErrorMessage(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "CATALOG_TRUST_UNAVAILABLE") return "当前实例尚未配置目录信任锚点";
+  if (code === "CONNECTION_CHANGED") return "连接已变更，请重试";
+  if (code === "FORBIDDEN") return "操作被拒绝，请检查实例配置与目录公钥";
+  return "重新核对目录信任锚点失败，请检查网络与实例配置后重试";
+}
+
+function SectionHeading({ title, description }: { title: string; description: string }) {
+  return (
+    <div className="space-y-1">
+      <h2 className="text-base font-semibold tracking-[-0.012em]">{title}</h2>
+      <p className="text-xs text-muted-foreground">{description}</p>
+    </div>
+  );
+}
+
+function CatalogTrustCard({
+  snapshot,
+  loading,
+  failed,
+  onRetry,
+}: {
+  snapshot?: SafeConnectionSnapshot;
+  loading: boolean;
+  failed: boolean;
+  onRetry: () => void;
+}) {
+  const host = nativeHost();
+  const queryClient = useQueryClient();
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [trustError, setTrustError] = useState<string | null>(null);
+
+  if (!host) return null;
+
+  const pins = snapshot?.profile.catalogRootPublicKeys ?? [];
+  const instanceId = snapshot?.instanceId ?? "";
+  const displayName = snapshot?.profile.displayName ?? "";
+
+  async function handleResetTrust() {
+    if (!host || !snapshot || resetBusy) return;
+    if (!instanceId) {
+      setTrustError("当前尚未配置实例，无法重置目录信任锚点。");
+      return;
+    }
+    const generation = snapshot.connectionGeneration;
+    const nextPins = snapshot.profile.catalogRootPublicKeys ?? [];
+    setResetBusy(true);
+    setTrustError(null);
+    try {
+      await resetCatalogTrustAnchor(instanceId);
+      await host.updateCatalogTrustPins(generation, instanceId, nextPins);
+      setResetOpen(false);
+      toast.success("目录信任锚点已重新核对并重置");
+      void queryClient.invalidateQueries({ queryKey: ["settings", "native-connection-snapshot"] });
+    } catch (error) {
+      setTrustError(catalogErrorMessage(error));
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  return (
+    <Card className="p-4">
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle>大堂目录信任公钥</CardTitle>
+          <Badge variant="secondary">原生安全锚点</Badge>
+        </div>
+        <CardDescription>
+          用于校验大堂目录签名；仅在确认实例来源可信时重新核对并重置。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {loading && !snapshot ? (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Spinner size="tiny" />
+            <span>正在读取目录信任状态…</span>
+          </div>
+        ) : failed && !snapshot ? (
+          <MessageBar intent="error">
+            <MessageBarBody>
+              <MessageBarTitle>无法读取当前实例快照</MessageBarTitle>
+              <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+                重新读取
+              </Button>
+            </MessageBarBody>
+          </MessageBar>
+        ) : (
+          <>
+            <div className="space-y-2 text-xs">
+              <div className="font-medium">当前实例：{instanceId || "尚未配置"}</div>
+              {pins.length === 0 ? (
+                <p className="text-muted-foreground">尚未配置</p>
+              ) : (
+                <ul className="space-y-2">
+                  {pins.map((pin) => (
+                    <li
+                      key={`${pin.kid}-${pin.sha256Fingerprint}`}
+                      className="space-y-0.5 rounded-md bg-secondary p-2.5"
+                    >
+                      <div className="font-medium">密钥 ID：{pin.kid}</div>
+                      <div className="break-all font-mono text-muted-foreground">
+                        SHA-256 指纹：{pin.sha256Fingerprint}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            {trustError && !resetOpen && (
+              <MessageBar intent="error">
+                <MessageBarBody>{trustError}</MessageBarBody>
+              </MessageBar>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!instanceId || resetBusy}
+              onClick={() => {
+                setTrustError(null);
+                setResetOpen(true);
+              }}
+            >
+              重新核对并重置目录信任锚点
+            </Button>
+            {resetOpen && (
+              <Dialog
+                open
+                modalType="alert"
+                onOpenChange={(_, data) => {
+                  if (!data.open && !resetBusy) setResetOpen(false);
+                }}
+              >
+                <DialogSurface>
+                  <DialogBody>
+                    <DialogTitle>重新核对并重置目录信任锚点？</DialogTitle>
+                    <DialogContent>
+                      <div className="space-y-2 text-sm">
+                        <p>
+                          将清除本机缓存的目录信任状态，并重新写入当前实例已展示的目录根公钥信任锚点。
+                        </p>
+                        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                          <dt>目标实例</dt>
+                          <dd className="break-all">
+                            {displayName
+                              ? `${displayName}（${instanceId}）`
+                              : instanceId || "尚未配置"}
+                          </dd>
+                          <dt>当前指纹</dt>
+                          <dd className="break-all font-mono">
+                            {pins[0]?.sha256Fingerprint ?? "尚未配置"}
+                          </dd>
+                        </dl>
+                        <p>仅当您确认该实例来源可信时继续；重置后将刷新当前连接代次。</p>
+                        {trustError && (
+                          <MessageBar intent="error">
+                            <MessageBarBody>{trustError}</MessageBarBody>
+                          </MessageBar>
+                        )}
+                      </div>
+                    </DialogContent>
+                    <DialogActions>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={resetBusy}
+                        onClick={() => setResetOpen(false)}
+                      >
+                        取消
+                      </Button>
+                      <Button
+                        type="button"
+                        disabled={resetBusy}
+                        onClick={() => void handleResetTrust()}
+                      >
+                        {resetBusy ? "正在核对..." : "确认重置"}
+                      </Button>
+                    </DialogActions>
+                  </DialogBody>
+                </DialogSurface>
+              </Dialog>
+            )}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
 
 export function AccountView({
   onUserUpdated,
@@ -54,29 +301,44 @@ export function AccountView({
   const { upload, isUploading } = useHostShellFileUpload();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const host = nativeHost();
+  const theme = useShellStore((state) => state.theme);
+  const setTheme = useShellStore((state) => state.setTheme);
 
+  const [activeSection, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id);
   const [displayName, setDisplayName] = useState(me.displayName);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [targetHint, setTarget] = useState("");
   const [purpose, setPurpose] = useState("");
   const [issued, setIssued] = useState("");
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
+  const [inviteCopyStatus, setInviteCopyStatus] = useState<"copied" | "failed" | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [diagnosticsStatus, setDiagnosticsStatus] = useState<"idle" | "copied" | "failed">("idle");
+
   const invites = useQuery({
     queryKey: ["invites", me.id],
     enabled: me.role === "admin",
     queryFn: () => apiFetch<InviteGrantSummary[]>("/api/v1/invites"),
   });
-  async function issue(e: FormEvent) {
-    e.preventDefault();
-    try {
-      const r = await apiFetch<{ code: string }>("/api/v1/invites", {
-        method: "POST",
-        body: JSON.stringify({ targetHint, purpose }),
-      });
-      setIssued(r.code);
-      void invites.refetch();
-    } catch {
-      toast.error("无法签发邀请，请检查注册策略与主体标识");
-    }
-  }
+  const snapshotQuery = useQuery({
+    queryKey: ["settings", "native-connection-snapshot", host ? "native" : "web"],
+    enabled: Boolean(host),
+    retry: false,
+    queryFn: async () => {
+      if (!host) throw new Error("HOST_UNAVAILABLE");
+      return host.getConnectionSnapshot();
+    },
+  });
+  const sourceQuery = useQuery({
+    queryKey: ["meta", "source"],
+    enabled: host ? typeof host.apiRequest === "function" : true,
+    retry: false,
+    queryFn: () => apiFetch<SourceMeta>("/api/v1/meta/source"),
+  });
+
   const updateProfileMutation = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       apiFetch<CurrentUserDto>("/api/v1/members/me", {
@@ -90,38 +352,149 @@ export function AccountView({
       });
       void queryClient.invalidateQueries({ queryKey: ["daydream", "members"] });
     },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "资料更新失败");
-    },
   });
 
-  async function handleAvatarSelect(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  useEffect(() => {
+    setDisplayName(me.displayName);
+  }, [me.displayName]);
+
+  useEffect(() => {
+    const update = () => {
+      let current: (typeof SETTINGS_SECTIONS)[number]["id"] = SETTINGS_SECTIONS[0].id;
+      for (const section of SETTINGS_SECTIONS) {
+        const element = document.getElementById(section.id);
+        if (!element) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.height === 0 && rect.top === 0 && rect.bottom === 0) continue;
+        if (rect.top <= 160) current = section.id;
+      }
+      setActiveSection(current);
+    };
+    update();
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  const snapshot = snapshotQuery.data;
+  const sourceMeta = readSourceMeta(sourceQuery.data);
+  const channel = snapshot?.channel ?? "stable";
+  const appVersion = snapshot?.appVersion ?? FALLBACK_APP_VERSION;
+
+  function jumpToSection(id: string) {
+    setActiveSection(id);
+    const target = document.getElementById(id);
+    if (!target) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    if (typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    }
+  }
+
+  async function handleAvatarSelect(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
     if (!file) return;
+    setProfileError(null);
     try {
       const uploaded = await upload(file);
       await updateProfileMutation.mutateAsync({ avatarFileId: uploaded.id });
       toast.success("个人头像已更新（已自动压缩为 WebP）");
+    } catch (error) {
+      setProfileError(profileErrorMessage(error, "头像上传失败，请保留当前头像后重试"));
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
 
-  async function handleSaveDisplayName(e: FormEvent) {
-    e.preventDefault();
-    if (!displayName.trim()) return;
-    await updateProfileMutation.mutateAsync({ displayName: displayName.trim() });
-    toast.success("显示昵称已保存");
+  async function handleRestoreAvatar() {
+    setProfileError(null);
+    try {
+      await updateProfileMutation.mutateAsync({ avatarFileId: null });
+      toast.success("已恢复首字头像");
+    } catch (error) {
+      setProfileError(profileErrorMessage(error, "恢复首字头像失败，请重试"));
+    }
+  }
+
+  async function handleSaveDisplayName(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const next = displayName.trim();
+    if (!next) {
+      setProfileError("显示昵称不能为空");
+      return;
+    }
+    setProfileError(null);
+    try {
+      await updateProfileMutation.mutateAsync({ displayName: next });
+      setDisplayName(next);
+      toast.success("显示昵称已保存");
+    } catch (error) {
+      setProfileError(profileErrorMessage(error, "显示昵称保存失败，请保留输入后重试"));
+    }
+  }
+
+  async function issue(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (inviteBusy) return;
+    setInviteError(null);
+    setInviteBusy(true);
+    try {
+      const result = await apiFetch<{ code: string }>("/api/v1/invites", {
+        method: "POST",
+        body: JSON.stringify({ targetHint, purpose }),
+      });
+      setIssued(result.code);
+      setInviteCopyStatus(null);
+      void invites.refetch();
+    } catch (error) {
+      const message = profileErrorMessage(error, "无法签发邀请，请检查注册策略与主体标识");
+      setInviteError(message);
+      toast.error(message);
+    } finally {
+      setInviteBusy(false);
+    }
+  }
+
+  async function revokeInvite(inviteId: string) {
+    if (revokeBusyId) return;
+    setInviteError(null);
+    setRevokeBusyId(inviteId);
+    try {
+      await apiFetch(`/api/v1/invites/${inviteId}`, { method: "DELETE" });
+      void invites.refetch();
+    } catch (error) {
+      const message = profileErrorMessage(error, "无法撤销邀请，请稍后重试");
+      setInviteError(message);
+      toast.error(message);
+    } finally {
+      setRevokeBusyId(null);
+    }
+  }
+
+  async function copyInvite() {
+    if (!issued) return;
+    try {
+      await navigator.clipboard.writeText(issued);
+      setInviteCopyStatus("copied");
+      toast.success("邀请码已复制");
+    } catch {
+      setInviteCopyStatus("failed");
+      toast.error("复制失败，请手动选择邀请码复制");
+    }
   }
 
   async function handleLogout() {
-    const host = nativeHost();
+    if (loggingOut) return;
     if (host) {
+      setLoggingOut(true);
       try {
         const snapshot = await host.getConnectionSnapshot();
         await host.logout(snapshot.connectionGeneration);
       } catch (error) {
-        const code = (error as { code?: string })?.code;
+        const code = (error as { code?: string } | null)?.code;
         toast.error(
           code === "LOGOUT_UNCONFIRMED"
             ? "本机已退出，服务端注销未确认。请在当前连接重试注销。"
@@ -129,196 +502,484 @@ export function AccountView({
               ? "凭据清理未确认，请检查系统凭据库后重试"
               : "无法确认当前连接的注销状态，请重新检查账户",
         );
+      } finally {
+        setLoggingOut(false);
       }
       return;
     }
+    setLoggingOut(true);
     try {
       await apiFetch<{ loggedOut: boolean }>("/api/v1/auth/logout", { method: "POST" });
     } catch {
       toast.error("本地已退出，服务端注销失败");
     } finally {
+      setLoggingOut(false);
       onLoggedOut();
     }
   }
 
+  async function handleCopyDiagnostics() {
+    const report = exportSanitizedDiagnostics({
+      source: "settings_about",
+      instanceId: snapshot?.instanceId || null,
+      channel,
+      appVersion,
+      theme,
+    });
+    try {
+      await navigator.clipboard.writeText(report);
+      setDiagnosticsStatus("copied");
+      toast.success("脱敏诊断报告已复制");
+    } catch {
+      setDiagnosticsStatus("failed");
+      toast.error("复制失败，请检查剪贴板权限");
+    }
+  }
+
   return (
-    <div className="mx-auto max-w-2xl space-y-4">
-      <Connection signedIn />
-      <LocalPanel />
-      {/* 1. 成员档案与头像设置 */}
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3.5">
-              <MemberAvatar
-                displayName={me.displayName}
-                avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
-                size="lg"
-              />
-              <div>
-                <div className="flex items-center gap-2">
-                  <CardTitle>{me.displayName}</CardTitle>
-                  <Badge mono>@{me.username}</Badge>
-                </div>
-                <CardDescription>
-                  角色：{me.role === "admin" ? "平台管理员 (admin)" : "受邀成员 (member)"}
-                </CardDescription>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Badge variant="secondary">
-                <ShieldCheck width={13} height={13} />
-                <span>账号与安全</span>
-                <a className="underline" href="/api/v1/meta/source">
-                  关于与源码
-                </a>
-              </Badge>
-              <Button type="button" variant="outline" size="sm" onClick={handleLogout}>
-                <LogOut width={14} height={14} />
-                <span>退出登录</span>
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
-
-        <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              className="hidden"
-              onChange={handleAvatarSelect}
-            />
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={isUploading || updateProfileMutation.isPending}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload width={14} height={14} />
-              <span>{isUploading ? "处理并上传中..." : "上传新头像"}</span>
-            </Button>
-            {me.avatarFileId && (
-              <Button
+    <div className="mx-auto w-full max-w-6xl space-y-4">
+      <div className="space-y-1">
+        <h1 className="text-xl font-semibold tracking-[-0.02em]">设置</h1>
+        <p className="text-xs text-muted-foreground">
+          管理个人资料、连接实例、外观、成员与开发者工具
+        </p>
+      </div>
+      <div className="flex flex-col gap-4 md:flex-row md:items-start md:gap-6">
+        <nav
+          aria-label="设置分区"
+          className="sticky top-13 z-20 -mx-4 flex gap-1 overflow-x-auto border-b border-border bg-background px-4 py-2 md:top-4 md:mx-0 md:w-[200px] md:shrink-0 md:flex-col md:overflow-visible md:rounded-lg md:border md:bg-card md:p-2"
+        >
+          {SETTINGS_SECTIONS.map((section) => {
+            const Icon = section.icon;
+            const active = activeSection === section.id;
+            return (
+              <button
+                key={section.id}
                 type="button"
-                variant="ghost"
-                disabled={updateProfileMutation.isPending}
-                onClick={() => updateProfileMutation.mutate({ avatarFileId: null })}
+                onClick={() => jumpToSection(section.id)}
+                aria-current={active ? "true" : undefined}
+                className={`flex h-9 shrink-0 items-center gap-2 rounded-md px-3 text-left text-xs font-medium transition-colors cursor-pointer md:w-full ${
+                  active
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
+                }`}
               >
-                恢复首字头像
-              </Button>
-            )}
-          </div>
+                <Icon width={15} height={15} />
+                <span>{section.label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-          <form onSubmit={handleSaveDisplayName} className="flex gap-2">
-            <Input
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              maxLength={48}
-              placeholder="输入成员显示昵称"
-            />
-            <Button
-              type="submit"
-              disabled={
-                !displayName.trim() ||
-                displayName.trim() === me.displayName ||
-                updateProfileMutation.isPending
-              }
-              className="shrink-0"
-            >
-              保存昵称
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-
-      <ServiceOrigins />
-      {/* 3. 成员名录 */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between">
-            <CardTitle>成员名录</CardTitle>
-            <Badge variant="secondary">
-              <Users width={13} height={13} />
-              <span className="tabular-nums">{members.length} 位活跃成员</span>
-            </Badge>
-          </div>
-          <CardDescription>各小程序选人、分账与协作组件直接共享此名录</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {members.map((m) => (
-              <div
-                key={m.id}
-                className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <MemberAvatar displayName={m.displayName} avatarUrl={m.avatarUrl} size="sm" />
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-foreground">{m.displayName}</div>
-                    <div className="truncate font-mono text-muted-foreground">@{m.username}</div>
+        <div className="min-w-0 flex-1 space-y-5">
+          <section id="settings-profile" className="scroll-mt-24 space-y-3">
+            <SectionHeading title="个人资料" description="管理头像、显示昵称与账号身份信息。" />
+            <Card className="p-4">
+              <CardContent className="space-y-4 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5">
+                    <MemberAvatar
+                      displayName={me.displayName}
+                      avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
+                      size="lg"
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-base font-semibold">{me.displayName}</span>
+                        <Badge mono>@{me.username}</Badge>
+                        <Badge variant={me.role === "admin" ? "accent" : "secondary"}>
+                          {me.role === "admin" ? "平台管理员" : "成员"}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        角色：{me.role === "admin" ? "平台管理员 (admin)" : "受邀成员 (member)"}
+                      </p>
+                    </div>
                   </div>
+                  <Badge variant="secondary">
+                    <ShieldCheck width={13} height={13} />
+                    <span>账号与安全</span>
+                  </Badge>
                 </div>
-                {m.role === "admin" && <Badge variant="outline">admin</Badge>}
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-
-      {me.role === "admin" && (
-        <Card>
-          <CardHeader>
-            <CardTitle>一次性邀请</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <form onSubmit={issue} className="space-y-2">
-              <Input
-                aria-label="受邀主体"
-                value={targetHint}
-                onChange={(e) => setTarget(e.target.value)}
-                placeholder="身份服务中的主体标识"
-                required
-              />
-              <Input
-                aria-label="邀请用途"
-                value={purpose}
-                onChange={(e) => setPurpose(e.target.value)}
-                placeholder="邀请用途"
-                required
-              />
-              <Button type="submit">签发邀请</Button>
-            </form>
-            {issued && (
-              <p className="break-all">
-                仅显示一次的邀请代码 <code>{issued}</code>
-              </p>
-            )}
-            {invites.data?.map((i) => (
-              <div className="flex items-center justify-between" key={i.inviteId}>
-                {i.purpose}
-                {i.revokedAt ? (
-                  "已撤销"
-                ) : i.consumedAt ? (
-                  "已使用"
-                ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    aria-label="选择头像文件"
+                    onChange={(event) => void handleAvatarSelect(event)}
+                  />
                   <Button
-                    variant="ghost"
-                    onClick={async () => {
-                      await apiFetch(`/api/v1/invites/${i.inviteId}`, { method: "DELETE" });
-                      void invites.refetch();
-                    }}
+                    type="button"
+                    variant="secondary"
+                    disabled={isUploading || updateProfileMutation.isPending}
+                    onClick={() => fileInputRef.current?.click()}
                   >
-                    撤销
+                    <Upload width={14} height={14} />
+                    <span>{isUploading ? "处理并上传中..." : "上传新头像"}</span>
                   </Button>
+                  {me.avatarFileId && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={updateProfileMutation.isPending}
+                      onClick={() => void handleRestoreAvatar()}
+                    >
+                      恢复首字头像
+                    </Button>
+                  )}
+                </div>
+                {profileError && (
+                  <MessageBar intent="error">
+                    <MessageBarBody>{profileError}</MessageBarBody>
+                  </MessageBar>
                 )}
+                <form
+                  onSubmit={(event) => void handleSaveDisplayName(event)}
+                  className="flex flex-wrap items-end gap-2 sm:flex-nowrap"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <label htmlFor="profile-display-name" className="block text-xs font-medium">
+                      显示昵称
+                    </label>
+                    <Input
+                      id="profile-display-name"
+                      aria-label="显示昵称"
+                      value={displayName}
+                      onChange={(event) => setDisplayName(event.target.value)}
+                      maxLength={48}
+                      placeholder="输入成员显示昵称"
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={
+                      !displayName.trim() ||
+                      displayName.trim() === me.displayName ||
+                      updateProfileMutation.isPending
+                    }
+                    className="shrink-0"
+                  >
+                    保存昵称
+                  </Button>
+                </form>
+              </CardContent>
+            </Card>
+          </section>
+
+          <section id="settings-connection" className="scroll-mt-24 space-y-3">
+            <SectionHeading
+              title="连接与实例"
+              description="查看实例服务地址、实例切换、自定义请求头与目录信任锚点。"
+            />
+            <ServiceOrigins />
+            <Connection signedIn mode="settings" />
+            {host && (
+              <CatalogTrustCard
+                snapshot={snapshot}
+                loading={snapshotQuery.isLoading}
+                failed={snapshotQuery.isError}
+                onRetry={() => void snapshotQuery.refetch()}
+              />
+            )}
+            <Card className="p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold">会话与退出</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {host
+                      ? "退出后会清理本机会话并通知服务端注销。"
+                      : "退出后将清除浏览器会话并返回登录页。"}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={loggingOut}
+                  onClick={() => void handleLogout()}
+                >
+                  <LogOut width={14} height={14} />
+                  <span>{loggingOut ? "正在退出..." : "退出登录"}</span>
+                </Button>
               </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
+            </Card>
+          </section>
+
+          <section id="settings-appearance" className="scroll-mt-24 space-y-3">
+            <SectionHeading
+              title="外观"
+              description="选择界面主题，切换后立即生效并应用到整个客户端。"
+            />
+            <Card className="p-4">
+              <CardContent className="space-y-3">
+                <RadioGroup
+                  aria-label="外观主题"
+                  layout="horizontal"
+                  value={theme}
+                  onChange={(_, data) => {
+                    if (
+                      data.value === "light" ||
+                      data.value === "dark" ||
+                      data.value === "highContrast"
+                    ) {
+                      setTheme(data.value);
+                    }
+                  }}
+                >
+                  <Radio value="light" label="浅色" />
+                  <Radio value="dark" label="深色" />
+                  <Radio value="highContrast" label="高对比度" />
+                </RadioGroup>
+                <p className="text-xs text-muted-foreground">
+                  当前主题：
+                  {theme === "light" ? "浅色" : theme === "dark" ? "深色" : "高对比度"}
+                </p>
+              </CardContent>
+            </Card>
+          </section>
+
+          <section id="settings-members" className="scroll-mt-24 space-y-3">
+            <SectionHeading
+              title="成员管理"
+              description="查看活跃成员名录；管理员可签发或撤销一次性邀请。"
+            />
+            <Card className="p-4">
+              <CardContent className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users width={15} height={15} />
+                    <span className="text-sm font-semibold">成员名录</span>
+                  </div>
+                  <Badge variant="secondary">
+                    <span className="tabular-nums">{members.length} 位活跃成员</span>
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  各小程序选人、分账与协作组件直接共享此名录
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {members.map((member) => (
+                    <div
+                      key={member.id}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <MemberAvatar
+                          displayName={member.displayName}
+                          avatarUrl={member.avatarUrl}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-foreground">
+                            {member.displayName}
+                          </div>
+                          <div className="truncate font-mono text-muted-foreground">
+                            @{member.username}
+                          </div>
+                        </div>
+                      </div>
+                      <Badge variant={member.role === "admin" ? "accent" : "outline"}>
+                        {member.role === "admin" ? "管理员" : "成员"}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+            {me.role === "admin" && (
+              <Card className="p-4">
+                <CardContent className="space-y-4">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold">一次性邀请</h3>
+                    <p className="text-xs text-muted-foreground">
+                      签发仅可使用一次、绑定受邀主体的邀请代码；仅管理员可见。
+                    </p>
+                  </div>
+                  {inviteError && (
+                    <MessageBar intent="error">
+                      <MessageBarBody>{inviteError}</MessageBarBody>
+                    </MessageBar>
+                  )}
+                  <form onSubmit={(event) => void issue(event)} className="space-y-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <Field label="受邀主体" required>
+                        <Input
+                          aria-label="受邀主体"
+                          value={targetHint}
+                          onChange={(event) => setTarget(event.target.value)}
+                          placeholder="身份服务中的主体标识"
+                          required
+                        />
+                      </Field>
+                      <Field label="邀请用途" required>
+                        <Input
+                          aria-label="邀请用途"
+                          value={purpose}
+                          onChange={(event) => setPurpose(event.target.value)}
+                          placeholder="邀请用途"
+                          required
+                        />
+                      </Field>
+                    </div>
+                    <Button
+                      type="submit"
+                      disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
+                    >
+                      {inviteBusy ? "正在签发..." : "签发邀请"}
+                    </Button>
+                  </form>
+                  {issued && (
+                    <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+                      <div className="text-xs font-medium">仅显示一次的邀请代码</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code className="break-all font-mono text-xs">{issued}</code>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void copyInvite()}
+                        >
+                          复制邀请码
+                        </Button>
+                      </div>
+                      {inviteCopyStatus === "copied" && (
+                        <output className="block text-xs text-muted-foreground">
+                          已复制邀请码
+                        </output>
+                      )}
+                      {inviteCopyStatus === "failed" && (
+                        <output className="block text-xs text-destructive">
+                          复制失败，请手动选择邀请码复制
+                        </output>
+                      )}
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    {(invites.data ?? []).length === 0 ? (
+                      <p className="text-xs text-muted-foreground">暂无邀请记录</p>
+                    ) : (
+                      (invites.data ?? []).map((invite) => (
+                        <div
+                          key={invite.inviteId}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="truncate font-medium">{invite.purpose}</div>
+                            <div className="truncate font-mono text-muted-foreground">
+                              {invite.targetHint}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {invite.revokedAt ? (
+                              <Badge variant="outline">已撤销</Badge>
+                            ) : invite.consumedAt ? (
+                              <Badge variant="outline">已使用</Badge>
+                            ) : (
+                              <>
+                                <Badge variant="accent">可使用</Badge>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={revokeBusyId === invite.inviteId}
+                                  onClick={() => void revokeInvite(invite.inviteId)}
+                                >
+                                  {revokeBusyId === invite.inviteId ? "正在撤销..." : "撤销"}
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </section>
+
+          <section id="settings-developer" className="scroll-mt-24 space-y-3">
+            <SectionHeading
+              title="开发者工具"
+              description="桌面端仓库与代码托管工具，以及当前会话内的本地开发沙盒调试包管理。"
+            />
+            {host && <DeveloperToolsPanel />}
+            <LocalPanel />
+          </section>
+
+          <section id="settings-about" className="scroll-mt-24 space-y-3">
+            <SectionHeading
+              title="关于"
+              description="应用版本、开源许可、源码元信息与脱敏诊断报告。"
+            />
+            <Card className="p-4">
+              <CardContent className="space-y-4 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+                      <DaydreamBrandIcon size={20} />
+                    </div>
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold">Daydream Hotel</span>
+                        <Badge variant={channel === "preview" ? "accent" : "secondary"}>
+                          {channel === "preview" ? "Preview" : "Stable"}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground">版本 {appVersion}</p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => void handleCopyDiagnostics()}
+                  >
+                    复制脱敏诊断报告
+                  </Button>
+                </div>
+                {diagnosticsStatus === "copied" && (
+                  <MessageBar intent="success">
+                    <MessageBarBody>脱敏诊断报告已复制到剪贴板。</MessageBarBody>
+                  </MessageBar>
+                )}
+                {diagnosticsStatus === "failed" && (
+                  <MessageBar intent="error">
+                    <MessageBarBody>复制失败，请检查剪贴板权限后重试。</MessageBarBody>
+                  </MessageBar>
+                )}
+                <Divider />
+                <div className="space-y-2">
+                  <h3 className="text-sm font-semibold">开源许可与源码元信息</h3>
+                  {sourceQuery.isLoading ? (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <Spinner size="tiny" />
+                      <span>正在读取源码元信息…</span>
+                    </div>
+                  ) : sourceQuery.isError || !sourceMeta ? (
+                    <MessageBar intent="warning">
+                      <MessageBarBody>暂时无法读取源码元信息，请稍后重试。</MessageBarBody>
+                    </MessageBar>
+                  ) : (
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 break-all text-xs">
+                      <dt className="text-muted-foreground">开源许可</dt>
+                      <dd>{sourceMeta.license ?? "未知"}</dd>
+                      <dt className="text-muted-foreground">源码版本</dt>
+                      <dd>{sourceMeta.version ?? "未知"}</dd>
+                      <dt className="text-muted-foreground">源码根树</dt>
+                      <dd className="font-mono">{sourceMeta.rootTreeOid ?? "未知"}</dd>
+                      <dt className="text-muted-foreground">归档 SHA-256</dt>
+                      <dd className="font-mono">{sourceMeta.sha256 ?? "未知"}</dd>
+                      <dt className="text-muted-foreground">归档路径</dt>
+                      <dd className="font-mono">{sourceMeta.url ?? "未知"}</dd>
+                    </dl>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </section>
+        </div>
+      </div>
     </div>
   );
 }

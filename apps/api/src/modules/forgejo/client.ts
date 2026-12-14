@@ -1,7 +1,13 @@
-import type { CreateMiniAppRepoRequest, CreateMiniAppRepoResponse } from "@daydream/contracts";
+import { createHash, randomBytes } from "node:crypto";
+import type {
+  CreateMiniAppRepoRequest,
+  CreateMiniAppRepoResponse,
+  ErrorCode,
+} from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDatabase } from "../../db/index.js";
+import { AppException } from "../../lib/http.js";
 import { allPages, hash, jobSchema, rawJson, runSchema, taskSchema } from "../catalog/producer.js";
 import {
   type Principal,
@@ -24,6 +30,74 @@ const repoSchema = z.object({
   owner: actor,
   default_branch: z.string(),
 });
+const adminUserSchema = z.object({
+  id,
+  login: z.string().transform(safePart),
+  login_name: z.string().nullable().optional(),
+  source_id: z.union([z.string(), z.number(), z.null()]).optional(),
+  is_admin: z.boolean().optional(),
+});
+const reservedLogins = new Set([
+  "admin",
+  "administrator",
+  "root",
+  "git",
+  "gitea",
+  "forgejo",
+  "system",
+  "support",
+  "noreply",
+  "actions",
+  "runner",
+  "mail",
+  "webmaster",
+  "guest",
+  "users",
+  "daydream",
+  "daydream-hotel",
+  packageOrg,
+  "packages",
+  "shell",
+]);
+const forgeUnavailable = () =>
+  new AppException("FORGE_UNAVAILABLE" as ErrorCode, "代码托管服务暂不可用", undefined, 503);
+const repoAlreadyExists = () =>
+  new AppException("REPO_ALREADY_EXISTS" as ErrorCode, "同名仓库已存在", undefined, 409);
+const discard = (response: Response) => {
+  void response.body?.cancel().catch(() => {});
+};
+function generatedLogin(
+  input: { instanceId: string; userId: string; username: string },
+  attempt: number,
+) {
+  const cleaned = input.username
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[_-]+|[_-]+$/g, "");
+  let base = cleaned.slice(0, 21);
+  if (!base || !/^[a-z0-9]/.test(base) || reservedLogins.has(base)) {
+    base = `u_${createHash("sha256")
+      .update(`${input.instanceId}:${input.userId}`)
+      .digest("hex")
+      .slice(0, 18)}`;
+  }
+  if (attempt === 0) return base;
+  const suffix = createHash("sha256")
+    .update(`${input.instanceId}:${input.userId}:${attempt}`)
+    .digest("hex")
+    .slice(0, 8);
+  return `${base.slice(0, 21)}_${suffix}`;
+}
+export type EnsurePrincipalUserInput = {
+  instanceId: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  oidcSubject: string;
+  boundForgeIds: Set<string>;
+  oidcSourceId?: number;
+};
 export type ForgeSettings = {
   instanceId: string;
   gitOrigin: string;
@@ -34,6 +108,7 @@ export type ForgeSettings = {
   publisherId: string;
   builderDigest: string;
   workflowDigest: string;
+  oidcSourceId?: number;
 };
 type ReadSettings = Pick<
   ForgeSettings,
@@ -67,26 +142,51 @@ export class ForgeReader<T extends ReadSettings = ReadSettings> {
   }
   async request(path: string, token = this.config.readToken, body?: unknown) {
     ensure(path.startsWith("/") && !path.includes(".."));
-    return fetch(this.endpoint(`/api/v1${path}`), {
-      method: body ? "POST" : "GET",
-      redirect: "error",
-      headers: { Authorization: `token ${token}`, "Content-Type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(5000),
-    });
+    try {
+      return await fetch(this.endpoint(`/api/v1${path}`), {
+        method: body ? "POST" : "GET",
+        redirect: "error",
+        headers: { Authorization: `token ${token}`, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      throw forgeUnavailable();
+    }
   }
   async json(path: string, token?: string, body?: unknown) {
-    return rawJson(await bounded(await this.request(path, token, body), 4 * 1024 * 1024));
+    const response = await this.request(path, token, body);
+    if (response.status >= 500) {
+      discard(response);
+      throw forgeUnavailable();
+    }
+    return rawJson(await bounded(response, 4 * 1024 * 1024));
   }
   async live(path: string, limit = 4194304) {
     const response = await this.request(path);
+    if (response.status >= 500) {
+      discard(response);
+      throw forgeUnavailable();
+    }
     requireCurrent(response.status !== 404);
     return bounded(response, limit);
   }
   async repository(repoId: string): Promise<Repository> {
-    const r = repoSchema.parse(rawJson(await this.live(`/repositories/${decStr(repoId)}`)));
+    const response = await this.request(`/repositories/${decStr(repoId)}`);
+    if (response.status >= 500) {
+      discard(response);
+      throw forgeUnavailable();
+    }
+    requireCurrent(response.status !== 404);
+    const r = repoSchema.parse(rawJson(await bounded(response, 4194304)));
     ensure(r.id === repoId);
-    return { id: r.id, owner: r.owner.login, name: r.name, ownerId: r.owner.id };
+    return {
+      id: r.id,
+      owner: r.owner.login,
+      name: r.name,
+      ownerId: r.owner.id,
+      defaultBranch: r.default_branch,
+    };
   }
   async protectedTag(r: Repository, tag: string) {
     const path = repoPath(r);
@@ -174,7 +274,14 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
     if (user.id !== p.actorId) return false;
     if (user.id === r.ownerId) return true;
     const res = await this.request(`${repoPath(r)}/collaborators/${user.login}/permission`);
-    if (res.status === 404) return false;
+    if (res.status === 404) {
+      discard(res);
+      return false;
+    }
+    if (res.status >= 500) {
+      discard(res);
+      throw forgeUnavailable();
+    }
     const grant = z
       .object({ user: actor, permission: z.string() })
       .parse(rawJson(await bounded(res, 65536)));
@@ -187,15 +294,26 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
   }
   async create(p: Principal, input: CreateMiniAppRepoRequest): Promise<CreateMiniAppRepoResponse> {
     ensure((await this.user(p.login)).id === p.actorId && p.login.toLowerCase() !== packageOrg);
-    const r = repoSchema.parse(
-      await this.json(`/admin/users/${p.login}/repos`, this.config.adminToken, {
+    const response = await this.request(
+      `/admin/users/${safePart(p.login)}/repos`,
+      this.config.adminToken,
+      {
         name: input.slug,
         description: input.description,
         private: input.visibility !== "public",
         auto_init: true,
         default_branch: "main",
-      }),
+      },
     );
+    if (response.status === 409 || response.status === 422) {
+      discard(response);
+      throw repoAlreadyExists();
+    }
+    if (response.status >= 500) {
+      discard(response);
+      throw forgeUnavailable();
+    }
+    const r = repoSchema.parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
     ensure(r.owner.id === p.actorId && r.name === input.slug && r.owner.login === p.login);
     return {
       immutableRepoId: r.id,
@@ -204,6 +322,84 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
       cloneUrlHttps: `${this.config.gitOrigin}/${r.owner.login}/${r.name}.git`,
       defaultBranch: r.default_branch,
     };
+  }
+  private async claimPrincipalUser(
+    input: EnsurePrincipalUserInput,
+  ): Promise<{ id: string; login: string } | null> {
+    const sourceId = input.oidcSourceId;
+    if (
+      !input.oidcSubject ||
+      sourceId === undefined ||
+      !Number.isSafeInteger(sourceId) ||
+      sourceId <= 0
+    )
+      return null;
+    const query = new URLSearchParams({
+      source_id: String(sourceId),
+      login_name: input.oidcSubject,
+    });
+    const response = await this.request(`/admin/users?${query.toString()}`, this.config.adminToken);
+    if (response.status >= 500) {
+      discard(response);
+      throw forgeUnavailable();
+    }
+    if (!response.ok) {
+      discard(response);
+      return null;
+    }
+    const list = z.array(adminUserSchema).parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
+    const candidates = list.filter(
+      (user) =>
+        user.login_name === input.oidcSubject &&
+        user.source_id !== undefined &&
+        user.source_id !== null &&
+        String(user.source_id) === String(sourceId) &&
+        user.is_admin === false &&
+        user.id !== this.config.publisherId &&
+        user.login.toLowerCase() !== packageOrg &&
+        !input.boundForgeIds.has(user.id),
+    );
+    if (candidates.length !== 1) return null;
+    const candidate = candidates[0]!;
+    return { id: candidate.id, login: candidate.login };
+  }
+  async ensurePrincipalUser(
+    input: EnsurePrincipalUserInput,
+  ): Promise<{ id: string; login: string }> {
+    ensure(input.instanceId === this.config.instanceId);
+    const claimed = await this.claimPrincipalUser(input);
+    if (claimed) return claimed;
+    for (let attempt = 0; attempt <= 5; attempt++) {
+      const login = generatedLogin(input, attempt);
+      const password = randomBytes(32).toString("base64url");
+      const response = await this.request("/admin/users", this.config.adminToken, {
+        username: login,
+        email: `${login}@users.invalid`,
+        password,
+        full_name: input.displayName,
+        must_change_password: false,
+        send_notify: false,
+      });
+      if (response.status === 422) {
+        discard(response);
+        continue;
+      }
+      if (response.status >= 500) {
+        discard(response);
+        throw forgeUnavailable();
+      }
+      const created = adminUserSchema.parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
+      ensure(created.login === login);
+      const readback = await this.request(`/users/${safePart(login)}`, this.config.adminToken);
+      if (readback.status >= 500) {
+        discard(readback);
+        throw forgeUnavailable();
+      }
+      const verified = adminUserSchema.parse(rawJson(await bounded(readback, 4 * 1024 * 1024)));
+      ensure(verified.id === created.id && verified.login === login && verified.is_admin === false);
+      return { id: verified.id, login: verified.login };
+    }
+    throw forgeUnavailable();
   }
   async jobs() {
     return (

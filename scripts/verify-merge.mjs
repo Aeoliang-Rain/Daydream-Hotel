@@ -60,7 +60,7 @@ export async function verifyMerge(lock, io) {
     );
     for (const [ref, sha] of [
       ["heads/main", base],
-      ["heads/core", head],
+      ["heads/dev", head],
       [`pull/${number}/merge`, merge],
     ])
       assert.equal((await io.get(`git/ref/${ref}`)).object.sha, sha);
@@ -100,7 +100,7 @@ export async function verifyMerge(lock, io) {
     );
     for (const [i, { id, attempt, workflowSha }] of suite.entries()) {
       const event = i ? "pull_request" : "push";
-      const ref = i ? `refs/pull/${number}/merge` : "refs/heads/core";
+      const ref = i ? `refs/pull/${number}/merge` : "refs/heads/dev";
       const target = i ? merge : head;
       assert.equal(workflowSha, target);
       assert(positive(id) && positive(attempt) && oid(workflowSha));
@@ -111,7 +111,7 @@ export async function verifyMerge(lock, io) {
           r.repository.id === newRepoId &&
           r.head_repository.id === newRepoId &&
           r.event === event &&
-          r.head_branch === "core" &&
+          r.head_branch === "dev" &&
           r.workflow_id === wid &&
           r.path === path &&
           r.status === "completed" &&

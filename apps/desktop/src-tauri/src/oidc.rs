@@ -1,14 +1,14 @@
 use super::*;
+use crate::oidc_proxy;
 use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
 use sha2::Sha512;
 use tokio::net::TcpListener;
-#[path = "oidc_proxy.rs"]
-mod proxy;
 const CLIENT: &str = "daydream-native";
 const CALLBACK: &str = "/oauth/callback";
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Transaction {
+    #[allow(dead_code)]
     tx_id: String,
     instance_id: String,
     expected_connection_generation: u64,
@@ -78,10 +78,22 @@ pub(super) async fn listen() -> Res<(TcpListener, String)> {
     require(port >= 1024)?;
     Ok((l, format!("http://127.0.0.1:{port}{CALLBACK}")))
 }
-fn with_auth(req: reqwest::RequestBuilder, header: &Option<Header>) -> reqwest::RequestBuilder {
-    match header {
-        Some(header) => req.header(header.0.as_str(), header.1.as_str()),
-        None => req,
+fn with_auth(
+    mut req: reqwest::RequestBuilder,
+    headers: &[CustomHeader],
+) -> reqwest::RequestBuilder {
+    for header in headers {
+        req = req.header(header.name.as_str(), header.value.as_str());
+    }
+    req
+}
+
+fn exchange_error(error: &'static str) -> &'static str {
+    match error {
+        "UNAUTHORIZED" => "AUTH_FAILED",
+        "CONNECTION_CHANGED" | "LOGIN_CANCELLED" | "LOGIN_TIMEOUT" | "OIDC_DISCOVERY_FAILED"
+        | "AUTH_FAILED" | "GATEWAY_ERROR" => error,
+        _ => "GATEWAY_ERROR",
     }
 }
 fn parse_issuer(issuer: &str) -> Res<Url> {
@@ -226,7 +238,7 @@ impl Host {
         api.session = None;
         let p = &api.profile;
         require(id == p.instance_id)?;
-        let auth_header = self.header(p, "auth")?;
+        let auth_headers = p.service_headers("auth")?;
         // Prove that a write/read/delete round trip works before opening a window.
         let probe = random()?;
         self.os.write(&probe, Some(&probe))?;
@@ -234,31 +246,39 @@ impl Host {
         self.os.write(&probe, None)?;
         require(available?.as_ref() == Some(&probe))?;
         let issuer = &p.oidc_issuer_url;
-        let issuer_url = parse_issuer(issuer)?;
+        let issuer_url = parse_issuer(issuer).map_err(|_| "OIDC_DISCOVERY_FAILED")?;
         let auth = &self.net.auth;
         let discovery_path = format!("{}.well-known/openid-configuration", issuer_url.path());
-        let discovery_url = transport::route(&p.services.auth_origin, &discovery_path)?;
-        let discovery =
-            transport::json_response(with_auth(auth.get(discovery_url), &auth_header)).await?;
-        require(discovery["issuer"] == *issuer)?;
+        let discovery_url = transport::route(&p.services.auth_origin, &discovery_path)
+            .map_err(|_| "OIDC_DISCOVERY_FAILED")?;
+        let discovery = transport::json_response(with_auth(
+            auth.get(discovery_url),
+            &auth_headers,
+        ))
+        .await
+        .map_err(|_| "OIDC_DISCOVERY_FAILED")?;
+        require(discovery["issuer"] == *issuer).map_err(|_| "OIDC_DISCOVERY_FAILED")?;
         let (auth_declared, _) = resolve_endpoint(
             &discovery,
             "authorization_endpoint",
             &issuer_url,
             &p.services.auth_origin,
-        )?;
+        )
+        .map_err(|_| "OIDC_DISCOVERY_FAILED")?;
         let (_, token) = resolve_endpoint(
             &discovery,
             "token_endpoint",
             &issuer_url,
             &p.services.auth_origin,
-        )?;
+        )
+        .map_err(|_| "OIDC_DISCOVERY_FAILED")?;
         let (_, keys) = resolve_endpoint(
             &discovery,
             "jwks_uri",
             &issuer_url,
             &p.services.auth_origin,
-        )?;
+        )
+        .map_err(|_| "OIDC_DISCOVERY_FAILED")?;
         let mut stop = self.at(g)?.stop.subscribe();
         require(self.at(g)?.tx.is_none())?;
         let (listener, redirect_uri) = listen().await?;
@@ -277,39 +297,60 @@ impl Host {
         }
         public_origins.sort();
         public_origins.dedup();
-        let config = proxy::Config {
+        let config = oidc_proxy::Config {
             redirect_uri: redirect_uri.clone(),
             start_target,
             auth_origin: p.services.auth_origin.clone(),
             public_origin: endpoint_origin,
             public_origins,
-            auth_header: auth_header.clone(),
             state: tx.state.clone(),
             issuer: issuer.as_str().to_owned(),
             instance_id: id.to_owned(),
             client: self.net.auth.clone(),
+            mode: oidc_proxy::ProxyMode::Oidc,
+            custom_headers: auth_headers.clone(),
+            excluded_bases: Vec::new(),
         };
-        let (handle, callback) = proxy::start(listener, config).await?;
+        let (handle, callback) = oidc_proxy::start(listener, config).await?;
         {
             let mut s = self.at(g)?;
             require(s.tx.is_none())?;
             s.tx = Some(tx.clone());
         }
-        let result = match self.os.launch(handle.entry_url()) {
+        let on_exit = Arc::new(tokio::sync::Notify::new());
+        let result = match self.os.launch(handle.entry_url(), on_exit.clone()) {
             Ok(()) => tokio::select! {
                 biased;
                 _ = stop.changed() => Err(CHANGED),
                 r = tokio::time::timeout(Duration::from_secs(300), callback) => match r {
-                    Ok(Ok(value)) => value,
-                    Ok(Err(_)) | Err(_) => Err(DENY),
+                    Ok(Ok(Ok(value))) => Ok(value),
+                    Ok(Ok(Err(code))) => Err(code),
+                    Ok(Err(_)) => Err("LOGIN_CANCELLED"),
+                    Err(_) => Err("LOGIN_TIMEOUT"),
                 },
+                _ = on_exit.notified() => Err("LOGIN_CANCELLED"),
             },
             Err(error) => Err(error),
         };
         handle.shutdown().await;
+        let callback_url = match result {
+            Ok(url) => url,
+            Err(error) => {
+                if let Ok(mut s) = self.at(g) {
+                    if s.tx.as_ref() == Some(&tx) {
+                        s.tx = None;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let code = {
             let mut s = self.at(g)?;
-            tx.consume(&mut s, result.as_deref().unwrap_or(""))?
+            match tx.consume(&mut s, &callback_url) {
+                Ok(code) => code,
+                Err(error) if error == CHANGED => return Err(CHANGED),
+                Err(_) => return Err("AUTH_FAILED"),
+            }
         };
         let exchange = async {
             let data = transport::json_response(with_auth(
@@ -320,27 +361,44 @@ impl Host {
                     ("redirect_uri", &redirect_uri),
                     ("code_verifier", &tx.pkce_verifier_s256),
                 ]),
-                &auth_header,
+                &auth_headers,
             ))
-            .await?;
-            let (id_token, access) = (field(&data, "id_token")?, field(&data, "access_token")?);
-            let jwks =
-                transport::json_response(with_auth(auth.get(keys), &auth_header)).await?;
-            verify(id_token, access, &jwks, issuer, &tx.nonce)?;
-            self.at(g)?.check(g)?;
+            .await
+            .map_err(exchange_error)?;
+            let id_token = field(&data, "id_token").map_err(|_| "AUTH_FAILED")?;
+            let access = field(&data, "access_token").map_err(|_| "AUTH_FAILED")?;
+            let jwks = transport::json_response(with_auth(auth.get(keys), &auth_headers))
+                .await
+                .map_err(exchange_error)?;
+            match verify(id_token, access, &jwks, issuer, &tx.nonce) {
+                Ok(()) => {}
+                Err("TOKEN_PAIR_MISMATCH") => return Err("TOKEN_PAIR_MISMATCH"),
+                Err(_) => return Err("AUTH_FAILED"),
+            }
+            drop(self.at(g)?);
             let session = api
                 .call(
                     "POST",
                     "/api/v1/auth/native/session",
                     Some(json!({"instanceId":id,"idToken":id_token,"accessToken":access})),
                 )
-                .await?;
+                .await
+                .map_err(|error| match error {
+                    "UNAUTHORIZED" => "AUTH_FAILED",
+                    other => exchange_error(other),
+                })?;
             let user = &session["user"];
-            require(user["instanceId"] == id && user["status"] == "active")?;
+            if user["instanceId"] != id || user["status"] != "active" {
+                return Err("AUTH_FAILED");
+            }
             let login = Session {
-                user: field(user, "userId")?.into(),
-                epoch: field(user, "authzRevocationEpoch")?.into(),
-                token: field(&session, "nativeSessionToken")?.into(),
+                user: field(user, "userId").map_err(|_| "AUTH_FAILED")?.into(),
+                epoch: field(user, "authzRevocationEpoch")
+                    .map_err(|_| "AUTH_FAILED")?
+                    .into(),
+                token: field(&session, "nativeSessionToken")
+                    .map_err(|_| "AUTH_FAILED")?
+                    .into(),
             };
             let mut s = self.at(g)?;
             let stored = StoredSession {

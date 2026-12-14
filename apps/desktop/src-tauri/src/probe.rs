@@ -1,0 +1,690 @@
+use super::*;
+use reqwest::{header::HeaderMap, Client};
+use std::time::Instant;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProbeOverrides {
+    #[serde(default)]
+    auth_origin: Option<String>,
+    #[serde(default)]
+    git_origin: Option<String>,
+    #[serde(default)]
+    oidc_issuer_url: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProbeCustomHeaders {
+    #[serde(default)]
+    platform: Option<Vec<CustomHeader>>,
+    #[serde(default)]
+    auth: Option<Vec<CustomHeader>>,
+    #[serde(default)]
+    git: Option<Vec<CustomHeader>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct InstanceProbeRequest {
+    entry_url: String,
+    #[serde(default)]
+    overrides: Option<ProbeOverrides>,
+    #[serde(default)]
+    custom_headers: Option<ProbeCustomHeaders>,
+    #[serde(default)]
+    check_services: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServiceProbeStatus {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeCatalog {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_public_key: Option<Pin>,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeChecks {
+    platform: ServiceProbeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<ServiceProbeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<ServiceProbeStatus>,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InstanceProbeResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovered_services: Option<Services>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oidc_issuer_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<ProbeCatalog>,
+    checks: ProbeChecks,
+}
+
+struct ProbeHttp {
+    status: reqwest::StatusCode,
+    body: Vec<u8>,
+    latency_ms: u64,
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn status(
+    state: &'static str,
+    http_status: Option<u16>,
+    latency_ms: Option<u64>,
+    message: Option<&str>,
+) -> ServiceProbeStatus {
+    ServiceProbeStatus {
+        status: state,
+        http_status,
+        latency_ms,
+        message: message.map(str::to_owned),
+    }
+}
+
+fn has_tls_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if error.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        let text = error.to_string().to_ascii_lowercase();
+        if text.contains("tls")
+            || text.contains("ssl")
+            || text.contains("certificate")
+            || text.contains("handshake")
+            || text.contains("invalid peer")
+        {
+            return true;
+        }
+        current = std::error::Error::source(error);
+    }
+    false
+}
+
+fn classify_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "timeout"
+    } else if has_tls_source(err) {
+        "tls_error"
+    } else {
+        "network_unreachable"
+    }
+}
+
+fn error_message(state: &str) -> &'static str {
+    match state {
+        "timeout" => "请求超时，探测已中止",
+        "tls_error" => "TLS 握手或证书校验失败",
+        _ => "无法连接到目标服务",
+    }
+}
+
+fn headers_contain_token(headers: &HeaderMap, token: &str) -> bool {
+    let needle = token.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    headers.iter().any(|(name, value)| {
+        name.as_str().as_bytes().windows(needle.len()).any(|w| w == needle)
+            || value
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w == needle)
+    })
+}
+
+async fn probe_get(
+    client: &Client,
+    url: Url,
+    headers: &[CustomHeader],
+    stop: &mut watch::Receiver<bool>,
+    max_body: usize,
+    native_client: bool,
+    session_token: Option<&str>,
+) -> Res<Result<ProbeHttp, ServiceProbeStatus>> {
+    let started = Instant::now();
+    let mut req = client.get(url);
+    if native_client {
+        req = req.header("X-Daydream-Client", "native-rust/2");
+    }
+    for header in headers {
+        req = req.header(header.name.as_str(), header.value.as_str());
+    }
+    let sent = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err(CHANGED),
+        r = req.send() => r,
+    };
+    let response = match sent {
+        Ok(response) => response,
+        Err(err) => {
+            let latency = elapsed_ms(started);
+            let state = classify_error(&err);
+            return Ok(Err(status(
+                state,
+                None,
+                Some(latency),
+                Some(error_message(state)),
+            )));
+        }
+    };
+    let status_code = response.status();
+    if status_code.is_redirection() {
+        return Ok(Err(status(
+            "gateway_rejected",
+            Some(status_code.as_u16()),
+            Some(elapsed_ms(started)),
+            Some("上游返回了重定向响应"),
+        )));
+    }
+    if !status_code.is_success() {
+        return Ok(Err(status(
+            "gateway_rejected",
+            Some(status_code.as_u16()),
+            Some(elapsed_ms(started)),
+            Some("上游服务拒绝了探测请求"),
+        )));
+    }
+    if let Some(token) = session_token.filter(|token| !token.is_empty()) {
+        if headers_contain_token(response.headers(), token) {
+            return Ok(Err(status(
+                "invalid_payload",
+                Some(status_code.as_u16()),
+                Some(elapsed_ms(started)),
+                Some("响应头包含会话令牌，已拒绝"),
+            )));
+        }
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_body as u64)
+    {
+        return Ok(Err(status(
+            "invalid_payload",
+            Some(status_code.as_u16()),
+            Some(elapsed_ms(started)),
+            Some("探测响应超出体积上限"),
+        )));
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(CHANGED),
+            r = response.chunk() => r,
+        };
+        match next {
+            Ok(Some(chunk)) => {
+                if chunk.len() > max_body.saturating_sub(body.len()) {
+                    return Ok(Err(status(
+                        "invalid_payload",
+                        Some(status_code.as_u16()),
+                        Some(elapsed_ms(started)),
+                        Some("探测响应超出体积上限"),
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let latency = elapsed_ms(started);
+                let state = classify_error(&err);
+                return Ok(Err(status(
+                    state,
+                    Some(status_code.as_u16()),
+                    Some(latency),
+                    Some(error_message(state)),
+                )));
+            }
+        }
+    }
+    let latency = elapsed_ms(started);
+    if let Some(token) = session_token.filter(|token| !token.is_empty()) {
+        if body
+            .windows(token.len())
+            .any(|window| window == token.as_bytes())
+        {
+            return Ok(Err(status(
+                "invalid_payload",
+                Some(status_code.as_u16()),
+                Some(latency),
+                Some("响应体包含会话令牌，已拒绝"),
+            )));
+        }
+    }
+    Ok(Ok(ProbeHttp {
+        status: status_code,
+        body,
+        latency_ms: latency,
+    }))
+}
+
+struct ParsedPlatform {
+    instance_id: String,
+    services: Services,
+    oidc_issuer_url: String,
+    registration_policy: Option<String>,
+    catalog: Option<ProbeCatalog>,
+}
+
+fn invalid_payload(latency: u64, http_status: u16, message: &str) -> ServiceProbeStatus {
+    status(
+        "invalid_payload",
+        Some(http_status),
+        Some(latency),
+        Some(message),
+    )
+}
+
+fn parse_platform(body: &[u8], latency: u64, http_status: u16) -> Result<ParsedPlatform, ServiceProbeStatus> {
+    let invalid = |message: &str| invalid_payload(latency, http_status, message);
+    let value: Value = serde_json::from_slice(body).map_err(|_| invalid("平台响应不是有效的 JSON"))?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid("平台响应未确认探测成功"));
+    }
+    let data = value
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("平台响应缺少 data 对象"))?;
+    let instance_id = data
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| identifier(value))
+        .ok_or_else(|| invalid("平台响应中的实例标识无效"))?
+        .to_owned();
+    let services: Services = serde_json::from_value(
+        data.get("services")
+            .cloned()
+            .ok_or_else(|| invalid("平台响应缺少 services"))?,
+    )
+    .map_err(|_| invalid("平台响应中的服务配置无效"))?;
+    transport::base_url(&services.platform_origin).map_err(|_| invalid("平台服务地址无效"))?;
+    transport::base_url(&services.git_origin).map_err(|_| invalid("Git 服务地址无效"))?;
+    transport::base_url(&services.auth_origin).map_err(|_| invalid("认证服务地址无效"))?;
+    let oidc_issuer_url = data
+        .get("oidcIssuerUrl")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .ok_or_else(|| invalid("平台响应中的 OIDC 签发者无效"))?
+        .to_owned();
+    transport::base_url(&oidc_issuer_url).map_err(|_| invalid("OIDC 签发者地址无效"))?;
+    let registration_policy = match data.get("registrationPolicy") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|text| text.len() <= 128 && !text.chars().any(char::is_control))
+                .ok_or_else(|| invalid("注册策略字段无效"))?
+                .to_owned(),
+        ),
+    };
+    let catalog = match data.get("catalog") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let object = raw
+                .as_object()
+                .ok_or_else(|| invalid("目录信息格式无效"))?;
+            if object
+                .keys()
+                .any(|key| key != "enabled" && key != "rootPublicKey")
+            {
+                return Err(invalid("目录信息包含未知字段"));
+            }
+            let enabled = object
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| invalid("目录启用状态无效"))?;
+            let root_public_key = match object.get("rootPublicKey") {
+                None | Some(Value::Null) => None,
+                Some(raw) => {
+                    let pin: Pin =
+                        serde_json::from_value(raw.clone()).map_err(|_| invalid("目录根公钥格式无效"))?;
+                    pin.validate()
+                        .map_err(|_| invalid("目录根公钥校验失败"))?;
+                    Some(pin)
+                }
+            };
+            Some(ProbeCatalog {
+                enabled,
+                root_public_key,
+            })
+        }
+    };
+    Ok(ParsedPlatform {
+        instance_id,
+        services,
+        oidc_issuer_url,
+        registration_policy,
+        catalog,
+    })
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+async fn probe_auth(
+    client: &Client,
+    entry_url: &str,
+    parsed: &ParsedPlatform,
+    overrides: &ProbeOverrides,
+    headers: &[CustomHeader],
+    stop: &mut watch::Receiver<bool>,
+    session_token: Option<&str>,
+) -> Res<ServiceProbeStatus> {
+    let entry = transport::base_url(entry_url)?;
+    let raw_issuer = overrides
+        .oidc_issuer_url
+        .as_deref()
+        .unwrap_or(&parsed.oidc_issuer_url);
+    let issuer_text = if raw_issuer.ends_with('/') {
+        raw_issuer.to_owned()
+    } else {
+        format!("{raw_issuer}/")
+    };
+    let issuer = match transport::base_url(&issuer_text) {
+        Ok(url) => url,
+        Err(_) => return Ok(status("invalid_payload", None, None, Some("认证签发者 URL 无效"))),
+    };
+    let explicit = overrides.oidc_issuer_url.is_some() || overrides.auth_origin.is_some();
+    let target = if let Some(auth_origin) = overrides.auth_origin.as_deref() {
+        let path = format!("{}.well-known/openid-configuration", issuer.path());
+        match transport::route(auth_origin, &path) {
+            Ok(url) => url,
+            Err(_) => {
+                return Ok(status(
+                    "invalid_payload",
+                    None,
+                    None,
+                    Some("认证服务覆盖地址无效"),
+                ))
+            }
+        }
+    } else {
+        match issuer.join(".well-known/openid-configuration") {
+            Ok(url) => url,
+            Err(_) => {
+                return Ok(status(
+                    "invalid_payload",
+                    None,
+                    None,
+                    Some("认证发现地址无效"),
+                ))
+            }
+        }
+    };
+    if !explicit && !same_origin(&target, &entry) {
+        return Ok(status(
+            "unprobed_external_origin",
+            None,
+            None,
+            Some("认证服务位于外部源，未自动发起探测"),
+        ));
+    }
+    let fetched = match probe_get(
+        client,
+        target,
+        headers,
+        stop,
+        256 * 1024,
+        false,
+        session_token,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(failure) => return Ok(failure),
+    };
+    let code = fetched.status.as_u16();
+    let value: Value = match serde_json::from_slice(&fetched.body) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => return Ok(invalid_payload(fetched.latency_ms, code, "认证发现响应不是有效的 JSON 对象")),
+    };
+    if !value
+        .get("issuer")
+        .and_then(Value::as_str)
+        .is_some_and(|issuer| !issuer.is_empty())
+    {
+        return Ok(invalid_payload(
+            fetched.latency_ms,
+            code,
+            "认证发现响应缺少有效的签发者字段",
+        ));
+    }
+    Ok(ServiceProbeStatus {
+        status: "ok",
+        http_status: Some(code),
+        latency_ms: Some(fetched.latency_ms),
+        message: None,
+    })
+}
+
+async fn probe_git(
+    client: &Client,
+    entry_url: &str,
+    parsed: &ParsedPlatform,
+    overrides: &ProbeOverrides,
+    headers: &[CustomHeader],
+    stop: &mut watch::Receiver<bool>,
+    session_token: Option<&str>,
+) -> Res<ServiceProbeStatus> {
+    let entry = transport::base_url(entry_url)?;
+    let (raw, explicit) = match overrides.git_origin.as_deref() {
+        Some(value) => (value, true),
+        None => (parsed.services.git_origin.as_str(), false),
+    };
+    let git_url = match transport::base_url(raw) {
+        Ok(url) => url,
+        Err(_) => return Ok(status("invalid_payload", None, None, Some("Git 服务地址无效"))),
+    };
+    let target = match transport::route(raw, "/") {
+        Ok(url) => url,
+        Err(_) => return Ok(status("invalid_payload", None, None, Some("Git 服务探测地址无效"))),
+    };
+    if !explicit && !same_origin(&git_url, &entry) {
+        return Ok(status(
+            "unprobed_external_origin",
+            None,
+            None,
+            Some("Git 服务位于外部源，未自动发起探测"),
+        ));
+    }
+    let fetched = match probe_get(
+        client,
+        target,
+        headers,
+        stop,
+        256 * 1024,
+        false,
+        session_token,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(failure) => return Ok(failure),
+    };
+    Ok(ServiceProbeStatus {
+        status: "ok",
+        http_status: Some(fetched.status.as_u16()),
+        latency_ms: Some(fetched.latency_ms),
+        message: None,
+    })
+}
+
+impl Host {
+    pub(super) async fn probe_instance(
+        &self,
+        g: u64,
+        req: InstanceProbeRequest,
+    ) -> Res<InstanceProbeResult> {
+        let InstanceProbeRequest {
+            entry_url,
+            overrides,
+            custom_headers,
+            check_services,
+        } = req;
+        transport::base_url(&entry_url)?;
+        let platform_headers = transport::valid_custom_headers(
+            custom_headers
+                .as_ref()
+                .and_then(|headers| headers.platform.as_deref())
+                .unwrap_or(&[]),
+        )?;
+        let auth_headers = transport::valid_custom_headers(
+            custom_headers
+                .as_ref()
+                .and_then(|headers| headers.auth.as_deref())
+                .unwrap_or(&[]),
+        )?;
+        let git_headers = transport::valid_custom_headers(
+            custom_headers
+                .as_ref()
+                .and_then(|headers| headers.git.as_deref())
+                .unwrap_or(&[]),
+        )?;
+        let (mut stop, session_token) = {
+            let s = self.at(g)?;
+            (
+                s.stop.subscribe(),
+                s.session.as_ref().map(|session| session.token.clone()),
+            )
+        };
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| NET)?;
+        let platform_url = transport::route(&entry_url, "/api/v1/auth/instance")?;
+        let fetched = match probe_get(
+            &client,
+            platform_url,
+            &platform_headers,
+            &mut stop,
+            256 * 1024,
+            true,
+            session_token.as_deref(),
+        )
+        .await?
+        {
+            Ok(value) => value,
+            Err(failure) => {
+                return Ok(InstanceProbeResult {
+                    ok: false,
+                    instance_id: None,
+                    discovered_services: None,
+                    oidc_issuer_url: None,
+                    registration_policy: None,
+                    catalog: None,
+                    checks: ProbeChecks {
+                        platform: failure,
+                        auth: None,
+                        git: None,
+                    },
+                })
+            }
+        };
+        let code = fetched.status.as_u16();
+        let parsed = match parse_platform(&fetched.body, fetched.latency_ms, code) {
+            Ok(parsed) => parsed,
+            Err(failure) => {
+                return Ok(InstanceProbeResult {
+                    ok: false,
+                    instance_id: None,
+                    discovered_services: None,
+                    oidc_issuer_url: None,
+                    registration_policy: None,
+                    catalog: None,
+                    checks: ProbeChecks {
+                        platform: failure,
+                        auth: None,
+                        git: None,
+                    },
+                })
+            }
+        };
+        let platform_status = ServiceProbeStatus {
+            status: "ok",
+            http_status: Some(code),
+            latency_ms: Some(fetched.latency_ms),
+            message: None,
+        };
+        let mut auth_status = None;
+        let mut git_status = None;
+        if check_services.unwrap_or(false) {
+            let overrides = overrides.unwrap_or_default();
+            auth_status = Some(
+                probe_auth(
+                    &client,
+                    &entry_url,
+                    &parsed,
+                    &overrides,
+                    &auth_headers,
+                    &mut stop,
+                    session_token.as_deref(),
+                )
+                .await?,
+            );
+            git_status = Some(
+                probe_git(
+                    &client,
+                    &entry_url,
+                    &parsed,
+                    &overrides,
+                    &git_headers,
+                    &mut stop,
+                    session_token.as_deref(),
+                )
+                .await?,
+            );
+        }
+        drop(self.at(g)?);
+        Ok(InstanceProbeResult {
+            ok: true,
+            instance_id: Some(parsed.instance_id),
+            discovered_services: Some(parsed.services),
+            oidc_issuer_url: Some(parsed.oidc_issuer_url),
+            registration_policy: parsed.registration_policy,
+            catalog: parsed.catalog,
+            checks: ProbeChecks {
+                platform: platform_status,
+                auth: auth_status,
+                git: git_status,
+            },
+        })
+    }
+}

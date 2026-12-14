@@ -246,10 +246,11 @@ impl Host {
                     .map_err(|_| DENY)?,
             );
             headers.insert("x-daydream-client", "native-rust/2".parse().unwrap());
-            if let Some(h) = api.header {
+            for h in &api.custom_headers {
                 headers.insert(
-                    reqwest::header::HeaderName::try_from(h.0).map_err(|_| DENY)?,
-                    h.1.parse().map_err(|_| DENY)?,
+                    reqwest::header::HeaderName::from_bytes(h.name.as_bytes())
+                        .map_err(|_| DENY)?,
+                    h.value.parse().map_err(|_| DENY)?,
                 );
             }
             s.stop.subscribe()

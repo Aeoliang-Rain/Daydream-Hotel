@@ -116,7 +116,8 @@ export function render(env, { testPort } = {}) {
     );
     const active = template.replace(/^\s*#.*$/gm, "");
     check(
-      active.includes('proxy_set_header X-Gateway-Route "";') &&
+      active.includes("proxy_hide_header X-Content-Type-Options;") &&
+        active.includes('proxy_set_header X-Gateway-Route "";') &&
         active.includes("proxy_pass $daydream_backend$request_uri;") &&
         active.includes('map "$http_x_gateway_route:$daydream_path_route" $daydream_target {') &&
         active.includes('"~^auth:(?:git)?$" "auth";') &&

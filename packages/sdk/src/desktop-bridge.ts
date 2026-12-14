@@ -1,12 +1,22 @@
-import type { InstanceProfile } from "@daydream/contracts";
+import type {
+  AppChannel,
+  CatalogRootKeyPin,
+  InstanceProbeRequest,
+  InstanceProbeResult,
+  InstanceProfile,
+  RepoOperationProgressEvent,
+} from "@daydream/contracts";
 
 export interface SafeConnectionSnapshot {
   instanceId: string;
-  /** 单调递增正整数（每次切换实例、编辑配置、编辑秘密头、登入、登出或会话失效均在同一互斥锁内 +1） */
+  /** 单调递增正整数（每次切换实例、编辑配置、更新目录信任锚、登入、登出或会话失效均在同一互斥锁内 +1） */
   connectionGeneration: number;
-  /** 仅含公开 URL、根公钥指纹及 hasCustomHeaders 布尔摘要；严禁包含任何秘密头名、秘密头值或会话令牌！ */
+  /** 仅含公开配置、服务地址与目录根公钥信息；严禁包含任何会话令牌或运行时秘密！ */
   profile: InstanceProfile;
   authenticatedUserId: string | null;
+  channel?: AppChannel;
+  appVersion?: string;
+  migrationWarnings?: string[];
 }
 
 export interface NativeShareQuarantineTicket {
@@ -26,8 +36,15 @@ export type NativeHostInboundEvent =
       kind: "connection_invalidated";
       oldGeneration: number;
       newSnapshot: SafeConnectionSnapshot;
-      reason: "switched" | "logged_in" | "logged_out" | "revoked" | "profile_updated";
-    };
+      reason:
+        | "switched"
+        | "logged_in"
+        | "logged_out"
+        | "revoked"
+        | "profile_updated"
+        | "catalog_trust_updated";
+    }
+  | ({ kind: "repo_op_progress" } & RepoOperationProgressEvent);
 
 export interface DeclaredEgressEndpoint {
   id: string;
@@ -67,13 +84,14 @@ export interface DaydreamNativeHostBridge {
   getConnectionSnapshot(capToken: string): Promise<SafeConnectionSnapshot>;
   /** 原子比较 expectedGeneration === currentGeneration 后保存非秘密配置并升代 +1；失配返回 CONNECTION_CHANGED 零写入！ */
   saveInstanceProfile(capToken: string, expectedGeneration: number, profile: InstanceProfile): Promise<SafeConnectionSnapshot>;
-  /** 由受控原生系统级对话框/原生输入页直接录入或清空自定义网关秘密头并直写系统安全凭据库，JS 零传参、零回显秘密！ */
-  openNativeSecretHeaderEditor(
+  probeInstance(capToken: string, expectedGeneration: number, req: InstanceProbeRequest): Promise<InstanceProbeResult>;
+  updateCatalogTrustPins(
     capToken: string,
     expectedGeneration: number,
     instanceId: string,
-    service: "platform" | "git" | "auth"
+    pins: CatalogRootKeyPin[]
   ): Promise<SafeConnectionSnapshot>;
+  pickDirectory(capToken: string, expectedGeneration: number, defaultDir?: string): Promise<string | null>;
   switchInstance(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   startOidcLogin(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   logout(capToken: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
@@ -101,8 +119,17 @@ export interface DaydreamNativeHostBridge {
     capToken: string,
     expectedGeneration: number,
     slug: string,
-    targetParentDir: string
+    targetParentDir: string,
+    taskId?: string
   ): Promise<{ immutableRepoId: string; cloneUrlHttps: string; worktreePath: string }>;
+  cloneExistingMiniAppRepo(
+    capToken: string,
+    expectedGeneration: number,
+    immutableRepoId: string,
+    targetParentDir: string,
+    taskId: string
+  ): Promise<{ immutableRepoId: string; cloneUrlHttps: string; worktreePath: string }>;
+  cancelRepoOperation(capToken: string, expectedGeneration: number, taskId: string): Promise<void>;
   enableLoopbackGitRelay(
     capToken: string,
     expectedGeneration: number,
@@ -159,28 +186,48 @@ export function validateDistinctHttpsServices(
   }
 }
 
-const observers = new WeakMap<NativeAdapter, { generation: number; refresh: () => void }>();
+type ConnectionObserver = {
+  generation: number;
+  snapshot?: SafeConnectionSnapshot;
+  reconciling: number;
+  refresh: (wipeStorage?: boolean) => void;
+};
+const observers = new WeakMap<NativeAdapter, ConnectionObserver>();
 
 export function refreshNativeConnection(bridge: NativeAdapter) {
   observers.get(bridge)?.refresh();
+}
+
+function sameSessionIdentity(
+  previous: SafeConnectionSnapshot | undefined,
+  next: SafeConnectionSnapshot | undefined,
+) {
+  return (
+    !!previous &&
+    !!next &&
+    next.instanceId === previous.instanceId &&
+    !!next.authenticatedUserId &&
+    next.authenticatedUserId === previous.authenticatedUserId
+  );
 }
 
 // Only snapshots and subscriptions may be retried. An invalidation is a
 // wake-up signal, never proof that its embedded snapshot is still current.
 export async function watchNativeConnection(
   bridge: NativeAdapter,
-  reset: () => void,
+  reset: (options?: { wipeStorage: boolean }) => void,
   ready: (snapshot: SafeConnectionSnapshot) => void,
   failed: () => void,
 ) {
   let current: { id: string; generation: number } | undefined;
   let revision = 0;
   let running = false;
-  const observer = {
+  const observer: ConnectionObserver = {
     generation: 0,
-    refresh() {
+    reconciling: 0,
+    refresh(wipeStorage = true) {
       revision++;
-      reset();
+      reset({ wipeStorage });
       if (!running) void reconcile().catch(failed);
     },
   };
@@ -193,6 +240,14 @@ export async function watchNativeConnection(
         // The host already drains subscriptions when it commits a new generation.
       });
   }
+  async function readSnapshot() {
+    observer.reconciling++;
+    try {
+      return await bridge.getConnectionSnapshot();
+    } finally {
+      observer.reconciling--;
+    }
+  }
   async function reconcile() {
     running = true;
     try {
@@ -200,23 +255,31 @@ export async function watchNativeConnection(
         const start = revision;
         detach();
         try {
-          const snapshot = await bridge.getConnectionSnapshot();
+          const snapshot = await readSnapshot();
           const g = snapshot.connectionGeneration;
           if (start !== revision || g < observer.generation) continue;
           observer.generation = g;
+          observer.snapshot = snapshot;
           const handle = await bridge.subscribeHostEvents(g, (event) => {
             if (
               start === revision &&
               event.kind === "connection_invalidated" &&
               event.oldGeneration === g
-            )
-              observer.refresh();
+            ) {
+              const keepStorage =
+                event.reason === "catalog_trust_updated" ||
+                (event.reason === "profile_updated" &&
+                  sameSessionIdentity(observer.snapshot, event.newSnapshot));
+              observer.refresh(!keepStorage);
+            }
           });
           current = { id: handle.subscriptionId, generation: g };
           if (revision !== start) continue;
           // Covers an event that arrived before its subscription acknowledgement.
-          const latest = await bridge.getConnectionSnapshot();
+          const latest = await readSnapshot();
           if (revision !== start || latest.connectionGeneration !== g) continue;
+          observer.generation = latest.connectionGeneration;
+          observer.snapshot = latest;
           ready(latest);
           return;
         } catch (error) {
@@ -230,6 +293,7 @@ export async function watchNativeConnection(
       running = false;
     }
   }
+  reset({ wipeStorage: true });
   await reconcile();
 }
 
@@ -247,7 +311,9 @@ export function bindNativeHost(
   const methods = [
     "getConnectionSnapshot",
     "saveInstanceProfile",
-    "openNativeSecretHeaderEditor",
+    "probeInstance",
+    "updateCatalogTrustPins",
+    "pickDirectory",
     "switchInstance",
     "startOidcLogin",
     "logout",
@@ -259,6 +325,8 @@ export function bindNativeHost(
     "subscribeHostEvents",
     "unsubscribeHostEvents",
     "createAndCloneMiniAppRepo",
+    "cloneExistingMiniAppRepo",
+    "cancelRepoOperation",
     "enableLoopbackGitRelay",
     "openIsolatedRepoWindow",
     "generateZeroSecretAiPrompt",
@@ -273,6 +341,7 @@ export function bindNativeHost(
         const callback = method === "subscribeHostEvents" ? args.pop() : undefined;
         const observer = observers.get(adapter);
         const generation = observer?.generation;
+        const previousSnapshot = observer?.snapshot;
         const control = method === "subscribeHostEvents" || method === "unsubscribeHostEvents";
         let result: unknown;
         try {
@@ -293,14 +362,24 @@ export function bindNativeHost(
           throw error;
         }
         if (!control && observer) {
-          const next = (result as SafeConnectionSnapshot | undefined)?.connectionGeneration;
+          const resultSnapshot =
+            result && typeof result === "object" && "connectionGeneration" in result
+              ? (result as SafeConnectionSnapshot)
+              : undefined;
+          const next = resultSnapshot?.connectionGeneration;
           if (next !== undefined) {
             if (next < observer.generation) throw { code: "CONNECTION_CHANGED" };
             if (next > observer.generation) {
               const previous = observer.generation;
               observer.generation = next;
-              if (previous) observer.refresh();
-            }
+              observer.snapshot = resultSnapshot;
+              if (previous && observer.reconciling === 0) {
+                const keepStorage =
+                  (method === "updateCatalogTrustPins" || method === "saveInstanceProfile") &&
+                  sameSessionIdentity(previousSnapshot, resultSnapshot);
+                observer.refresh(!keepStorage);
+              }
+            } else if (resultSnapshot) observer.snapshot = resultSnapshot;
           } else if (observer.generation !== generation) throw { code: "CONNECTION_CHANGED" };
         }
         return result;

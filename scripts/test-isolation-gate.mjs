@@ -48,13 +48,13 @@ try {
           { "paths-ignore": ["**"] },
           { "branches-ignore": ["main"] },
           { branches: [] },
-          { branches: ["core"] },
+          { branches: ["dev"] },
           { branches: [...original.on[event].branches, "!main"] },
         ])
           rejectTrigger(event, patch);
       }
       rejectTrigger("push", { branches: ["main"] });
-      rejectTrigger("push", { "branches-ignore": ["core"] });
+      rejectTrigger("push", { "branches-ignore": ["dev"] });
       rejectTrigger("push", { tags: ["v*"] });
       const activities = original.on.pull_request.types;
       for (const activity of activities) {
@@ -230,7 +230,7 @@ try {
     number: 7,
     state: "open",
     merged: false,
-    head: { ref: "core", sha: head, repo: { id: 42 } },
+    head: { ref: "dev", sha: head, repo: { id: 42 } },
     base: { ref: "main", sha: base, repo: { id: 42 } },
   };
   const event = (s, patch = {}) => ({
@@ -240,7 +240,7 @@ try {
     GITHUB_EVENT_NAME: "push",
     EVENT_CREATED: "false",
     EVENT_DELETED: "false",
-    GITHUB_REF: "refs/heads/core",
+    GITHUB_REF: "refs/heads/dev",
     BEFORE: base,
     AFTER: s,
     TARGET_SHA: s,
@@ -252,17 +252,17 @@ try {
   const root = event(base, { BEFORE: zero, EVENT_CREATED: "true" });
   const pull = event(merge, {
     PR_BASE: base,
-    GITHUB_HEAD_REF: "core",
+    GITHUB_HEAD_REF: "dev",
     GITHUB_BASE_REF: "main",
     GITHUB_EVENT_NAME: "pull_request",
     SAME_REPO: "true",
     GITHUB_REF: "refs/pull/7/merge",
   });
   point(base);
-  for (const ref of [main, "refs/heads/core"])
-    assert.equal(await gate({ ...root, GITHUB_REF: ref }), "bootstrap-root");
+  assert.equal(await gate({ ...root, GITHUB_REF: main }), "bootstrap-root");
+  assert.equal(await gate({ ...root, GITHUB_REF: "refs/heads/dev" }), "aligned");
   for (const bad of [
-    { BOOTSTRAP_ROOT_SHA: head },
+    { GITHUB_REF: main, BOOTSTRAP_ROOT_SHA: head },
     { EXPECTED_REPO_ID: "43" },
     { EVENT_CREATED: undefined },
     { EVENT_DELETED: undefined },
@@ -276,10 +276,80 @@ try {
   assert.equal(await gate(event(zero, { EVENT_DELETED: "true" })), "deleted");
   await assert.rejects(gate(event(zero, { EVENT_DELETED: "true", BEFORE: zero })));
   point(head);
-  assert.equal(await gate(event(head)), "core");
+  assert.equal(await gate(event(head)), "dev");
   git("update-ref", `${tracking}main`, head);
   await assert.rejects(
-    gate(event(head, { EVENT_CREATED: "true", BEFORE: zero, BOOTSTRAP_ROOT_SHA: head })),
+    gate(
+      event(head, {
+        GITHUB_REF: main,
+        EVENT_CREATED: "true",
+        BEFORE: zero,
+        BOOTSTRAP_ROOT_SHA: head,
+      }),
+    ),
+  );
+  const devNext = snapshot("dev-next", [head]);
+  const devSameTree = snapshot("change", [head]);
+  point(head);
+  assert.equal(
+    await gate(
+      event(head, {
+        BEFORE: zero,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
+    "aligned",
+  );
+  point(devNext);
+  assert.equal(
+    await gate(
+      event(devNext, {
+        BEFORE: zero,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
+    "dev",
+  );
+  await assert.rejects(
+    gate(
+      event(devNext, {
+        BEFORE: head,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
+  );
+  point(base);
+  await assert.rejects(
+    gate(
+      event(base, {
+        BEFORE: zero,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
+  );
+  point(devSameTree);
+  await assert.rejects(
+    gate(
+      event(devSameTree, {
+        BEFORE: zero,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
+  );
+  point(change);
+  await assert.rejects(
+    gate(
+      event(change, {
+        BEFORE: zero,
+        EVENT_CREATED: "true",
+        GITHUB_REF: "refs/heads/dev",
+      }),
+    ),
   );
   git("update-ref", `${tracking}main`, base);
   git("update-ref", `${tracking}pr-merge`, merge);
@@ -371,7 +441,7 @@ try {
   const data = {
     "pulls/7": pr,
     "git/ref/heads/main": { object: { sha: base } },
-    "git/ref/heads/core": { object: { sha: head } },
+    "git/ref/heads/dev": { object: { sha: head } },
     "git/ref/pull/7/merge": { object: { sha: merge } },
     [`commits/${merge}`]: { parents: [{ sha: base }, { sha: head }] },
     "collaborators?per_page=100&page=1": page(admin, 1, 2),
@@ -383,7 +453,7 @@ try {
   }
   const jobs = (id) => `actions/runs/${id}/attempts/${id === 31 ? 2 : 1}/jobs?per_page=100&page=1`;
   for (const { id, attempt, workflowSha } of lock.runs) {
-    const ref = id === 31 ? "refs/heads/core" : "refs/pull/7/merge";
+    const ref = id === 31 ? "refs/heads/dev" : "refs/pull/7/merge";
     const event = id === 31 ? "push" : "pull_request";
     const path = ".github/workflows/ci.yml";
     data[`actions/runs/${id}`] = {
@@ -392,7 +462,7 @@ try {
       repository: { id: 42 },
       head_repository: { id: 42 },
       head_sha: head,
-      head_branch: "core",
+      head_branch: "dev",
       event,
       path,
       workflow_id: 22,
@@ -488,7 +558,7 @@ try {
       d["git/ref/heads/main"].object.sha = change;
     },
     (d) => {
-      d["git/ref/heads/core"].object.sha = change;
+      d["git/ref/heads/dev"].object.sha = change;
     },
     (d) => {
       d["actions/runs/32"].event = "push";
@@ -686,7 +756,7 @@ try {
             headRepositoryOwner: { login: "example-org" },
             headRepository: { name: "daydream-hotel" },
             baseRefName: "main",
-            headRefName: "core",
+            headRefName: "dev",
             headRefOid: scenario === "proof" ? change : head,
           },
         ]);
@@ -695,7 +765,7 @@ try {
         if (scenario === (rest.includes("--push") ? "push-url" : "fetch-url")) return "invalid";
         return `https://github.com/${repo}.git`;
       }
-      if (cmd === "rev-parse") return rest[0].endsWith("core") ? head : base;
+      if (cmd === "rev-parse") return rest[0].endsWith("dev") ? head : base;
       if (cmd === "ls-remote") {
         const name = rest.at(-1);
         if (name.endsWith("main")) return `${scenario === "drift" ? change : base}\t${name}`;
@@ -706,15 +776,15 @@ try {
       if (cmd === "push") {
         assert.equal(
           rest[0],
-          `--force-with-lease=refs/heads/core:${scenario === "first" ? "" : head}`,
+          `--force-with-lease=refs/heads/dev:${scenario === "first" ? "" : head}`,
         );
         if (scenario === "lease") throw Error("lease mismatch");
         pushed = true;
       }
       return "";
     };
-    if (["first", "merged"].includes(scenario)) sync("core", mock, undefined, repo);
-    else assert.throws(() => sync("core", mock, undefined, repo));
+    if (["first", "merged"].includes(scenario)) sync("dev", mock, undefined, repo);
+    else assert.throws(() => sync("dev", mock, undefined, repo));
     assert.equal(pushed, ["first", "merged"].includes(scenario));
   }
 } finally {

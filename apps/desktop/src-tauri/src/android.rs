@@ -1,4 +1,5 @@
 use super::*;
+use crate::oidc_proxy;
 use futures_util::FutureExt;
 use jni::{
     objects::{GlobalRef, JByteArray, JObject, JString, JValue},
@@ -7,8 +8,6 @@ use jni::{
 };
 use std::sync::OnceLock;
 use url::Url;
-#[path = "oidc_proxy.rs"]
-mod repo_proxy;
 fn loopback_port(url: &str) -> Res<u16> {
     require(
         url.starts_with("http://127.0.0.1:")
@@ -86,6 +85,26 @@ fn git_allowed(p: &Profile, raw: &str) -> Res<()> {
                 .any(|other| other.prefix.len() > base.prefix.len() && other.allows(raw)),
     )
 }
+fn git_excluded_bases(p: &Profile) -> Res<Vec<oidc_proxy::ExcludedBase>> {
+    let base = GitBase::parse(&p.services.git_origin)?;
+    let mut excluded = Vec::new();
+    for origin in [&p.services.platform_origin, &p.services.auth_origin] {
+        let Ok(other) = GitBase::parse(origin) else {
+            continue;
+        };
+        if other.scheme == base.scheme
+            && other.host == base.host
+            && other.port == base.port
+            && other.prefix.len() > base.prefix.len()
+            && !other.prefix.is_empty()
+        {
+            excluded.push(oidc_proxy::ExcludedBase {
+                prefix: other.prefix,
+            });
+        }
+    }
+    Ok(excluded)
+}
 fn git_target(base_origin: &str, raw: &str) -> Res<String> {
     let base = transport::base_url(base_origin)?;
     let url = Url::parse(raw).map_err(|_| DENY)?;
@@ -121,7 +140,7 @@ struct Android {
     vm: JavaVM,
     activity: GlobalRef,
     path: PathBuf,
-    repos: Mutex<Vec<repo_proxy::Handle>>,
+    repos: Mutex<Vec<oidc_proxy::Handle>>,
     git_client: OnceLock<reqwest::Client>,
 }
 impl Android {
@@ -191,19 +210,20 @@ impl Platform for Android {
     fn write(&self, k: &str, v: Option<&str>) -> Res<()> {
         require(self.call("write", json!([k, v]))? == "ok")
     }
-    fn edit(&self, k: &str) -> Res<Option<Header>> {
-        serde_json::from_str(&self.call("edit", json!(k))?).map_err(|_| DENY)
+    fn pick_directory(&self, _default_dir: Option<&str>) -> Res<Option<String>> {
+        Err("UNSUPPORTED")
     }
-    fn launch(&self, url: &str) -> Res<()> {
+    fn launch(&self, url: &str, _on_exit: Arc<tokio::sync::Notify>) -> Res<()> {
         loopback_port(url)?;
         require(self.call("launch", json!(url))? == "ok")
     }
     fn confirm(&self, msg: &str) -> bool {
         self.call("confirm", json!(msg)).as_deref() == Ok("ok")
     }
-    fn repo(&self, _: u64, p: &Profile, url: &str, header: Option<Header>) -> Res<()> {
+    fn repo(&self, _: u64, p: &Profile, url: &str, headers: Vec<CustomHeader>) -> Res<()> {
         git_allowed(p, url)?;
         let target = git_target(&p.services.git_origin, url)?;
+        let excluded_bases = git_excluded_bases(p)?;
         let base = transport::base_url(&p.services.git_origin)?;
         let public_origin = base.origin().ascii_serialization();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
@@ -211,22 +231,24 @@ impl Platform for Android {
         let addr = listener.local_addr().map_err(|_| NET)?;
         require(addr.ip().is_loopback() && addr.port() >= 1024)?;
         let port = addr.port();
-        let config = repo_proxy::Config {
+        let config = oidc_proxy::Config {
             redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
             start_target: target,
             auth_origin: p.services.git_origin.clone(),
             public_origin: public_origin.clone(),
             public_origins: vec![public_origin],
-            auth_header: header,
             state: random()?,
             issuer: String::new(),
             instance_id: p.instance_id.clone(),
             client: self.git_client()?,
+            mode: oidc_proxy::ProxyMode::Repository,
+            custom_headers: headers,
+            excluded_bases,
         };
         let started = {
             let _guard = runtime().enter();
             let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
-            repo_proxy::start(listener, config).now_or_never()
+            oidc_proxy::start(listener, config).now_or_never()
         };
         let Some(started) = started else {
             return Err(NET);

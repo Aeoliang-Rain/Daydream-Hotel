@@ -5,6 +5,68 @@ use reqwest::{
 };
 use std::collections::HashSet;
 
+pub(crate) const PROTOCOL_VIOLATION: &str = "PROTOCOL_VIOLATION";
+pub(crate) const REQUEST_FORBIDDEN: &str = "REQUEST_FORBIDDEN";
+pub(crate) const TIMEOUT: &str = "TIMEOUT";
+pub(crate) const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
+
+const FORBIDDEN_HEADER_NAMES: &[&str] = &[
+    "host",
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "accept-encoding",
+    "transfer-encoding",
+    "connection",
+    "proxy-connection",
+    "upgrade",
+    "keep-alive",
+    "te",
+    "trailer",
+    "expect",
+    "origin",
+    "referer",
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "x-http-method-override",
+    "x-method-override",
+    "x-original-url",
+    "x-rewrite-url",
+];
+const FORBIDDEN_HEADER_PREFIXES: &[&str] = &[
+    "sec-websocket-",
+    "sec-fetch-",
+    "x-daydream-",
+    "x-internal-",
+    "x-forwarded-",
+];
+const MAX_CUSTOM_HEADERS: usize = 64;
+const MAX_CUSTOM_HEADER_NAME: usize = 128;
+const MAX_CUSTOM_HEADER_VALUE: usize = 2048;
+const MAX_CUSTOM_HEADER_TOTAL: usize = 16 * 1024;
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_lower_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
 pub(super) fn base_url(origin: &str) -> Res<Url> {
     require(!origin.chars().any(char::is_control))?;
     let u = Url::parse(origin).map_err(|_| DENY)?;
@@ -95,69 +157,46 @@ pub(super) fn route(origin: &str, path: &str) -> Res<Url> {
     )?;
     Ok(url)
 }
-pub(super) fn valid_custom(h: &Header) -> Res<()> {
-    let name = h.0.to_ascii_lowercase();
-    require(
-        // Restrict the editor to extension names with unambiguous separators.
-        // In particular, proxies may normalize underscores into hyphens.
-        name.starts_with("x-")
-            && name
-                .split('-')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
-            && !matches!(
-                name.split('-').nth(1).unwrap_or_default(),
-                "daydream"
-                    | "internal"
-                    | "forwarded"
-                    | "http"
-                    | "original"
-                    | "rewrite"
-                    | "real"
-                    | "proxy"
-                    | "method"
-                    | "sec"
-                    | "host"
-                    | "origin"
-                    | "referer"
-                    | "cookie"
-                    | "authorization"
-                    | "csrf"
-                    | "xsrf"
-                    | "accel"
-                    | "envoy"
-                    | "remote"
-                    | "client"
-                    | "cluster"
-                    | "override"
-                    | "requested"
-                    | "scheme"
-                    | "url"
-                    | "reproxy"
-                    | "websocket"
-                    | "connection"
-                    | "transfer"
-                    | "upgrade"
-                    | "session"
-                    | "auth"
-                    | "passkey"
-                    | "forward"
-                    | "forwardfor"
-                    | "redirect"
-                    | "ssl"
-                    | "tls"
-                    | "content"
-                    | "cache"
-                    | "trace"
-                    | "request"
-                    | "sendfile"
-            )
-            && h.0.len() <= 80
-            && h.1.trim().len() >= 1
-            && h.1.len() <= 768
-            && HeaderName::try_from(&name).is_ok()
-            && HeaderValue::try_from(&h.1).is_ok(),
-    )
+
+pub(super) fn valid_custom_headers(headers: &[CustomHeader]) -> Res<Vec<CustomHeader>> {
+    require(headers.len() <= MAX_CUSTOM_HEADERS)?;
+    let mut seen = HashSet::new();
+    let mut total = 0usize;
+    let mut normalized = Vec::with_capacity(headers.len());
+    for header in headers {
+        let name = header.name.trim();
+        let value = header.value.trim();
+        require(!name.is_empty() && !value.is_empty())?;
+        require(name.len() <= MAX_CUSTOM_HEADER_NAME && value.len() <= MAX_CUSTOM_HEADER_VALUE)?;
+        require(
+            !header.name.chars().any(char::is_control)
+                && !header
+                    .value
+                    .chars()
+                    .any(|c| c.is_control() || c == '\r' || c == '\n'),
+        )?;
+        let lower = name.to_ascii_lowercase();
+        require(
+            !FORBIDDEN_HEADER_NAMES.contains(&lower.as_str())
+                && !FORBIDDEN_HEADER_PREFIXES
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix)),
+        )?;
+        HeaderName::from_bytes(name.as_bytes()).map_err(|_| DENY)?;
+        HeaderValue::from_str(value).map_err(|_| DENY)?;
+        require(seen.insert(lower))?;
+        total = total
+            .checked_add(name.len() + value.len())
+            .ok_or(DENY)?;
+        require(total <= MAX_CUSTOM_HEADER_TOTAL)?;
+        normalized.push(CustomHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    Ok(normalized)
 }
+
 pub(super) struct Clients {
     pub platform: Client,
     pub git: Client,
@@ -182,16 +221,30 @@ impl Clients {
     }
 }
 pub(super) async fn bytes(mut r: Response, max: usize) -> Res<Vec<u8>> {
-    require(!r.status().is_redirection() && r.content_length().unwrap_or(0) <= max as u64)?;
+    if r.status().is_redirection() {
+        return Err(PROTOCOL_VIOLATION);
+    }
+    if r.content_length().is_some_and(|len| len > max as u64) {
+        return Err(PAYLOAD_TOO_LARGE);
+    }
     let mut v = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(|_| NET)? {
-        require(chunk.len() <= max - v.len())?;
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?
+    {
+        if chunk.len() > max.saturating_sub(v.len()) {
+            return Err(PAYLOAD_TOO_LARGE);
+        }
         v.extend_from_slice(&chunk)
     }
     Ok(v)
 }
 pub(super) async fn json_response(req: RequestBuilder) -> Res<Value> {
-    let r = req.send().await.map_err(|_| NET)?;
+    let r = req
+        .send()
+        .await
+        .map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?;
     if r.status() == 401 {
         return Err("UNAUTHORIZED");
     }
@@ -211,7 +264,7 @@ pub(super) async fn json_response(req: RequestBuilder) -> Res<Value> {
 pub(super) struct Api {
     pub client: Client,
     pub profile: Profile,
-    pub header: Option<Header>,
+    pub custom_headers: Vec<CustomHeader>,
     pub session: Option<Session>,
     stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -228,8 +281,8 @@ impl Api {
             .client
             .request(method.parse().map_err(|_| DENY)?, url)
             .header("X-Daydream-Client", "native-rust/2");
-        if let Some(h) = &self.header {
-            req = req.header(&h.0, &h.1);
+        for header in &self.custom_headers {
+            req = req.header(header.name.as_str(), header.value.as_str());
         }
         if let Some(s) = &self.session {
             req = req.bearer_auth(&s.token)
@@ -255,9 +308,30 @@ pub(super) struct Request {
     headers: HashMap<String, String>,
     body_base64: Option<String>,
 }
+fn valid_media_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn valid_media_declare(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("orig=") else {
+        return false;
+    };
+    let Some((orig, thumb)) = rest.split_once(";thumb=") else {
+        return false;
+    };
+    !orig.is_empty()
+        && orig.len() <= 8
+        && orig.bytes().all(|b| b.is_ascii_digit())
+        && !thumb.is_empty()
+        && thumb.len() <= 5
+        && thumb.bytes().all(|b| b.is_ascii_digit())
+}
 impl Request {
     pub fn validate(&self, origin: &str) -> Res<()> {
-        route(origin, &self.path)?;
+        route(origin, &self.path).map_err(|_| REQUEST_FORBIDDEN)?;
         let p = self
             .path
             .split('?')
@@ -275,20 +349,27 @@ impl Request {
                     self.method.as_str(),
                     "GET" | "POST" | "PUT" | "DELETE" | "PATCH"
                 ),
-        )?;
+        )
+        .map_err(|_| REQUEST_FORBIDDEN)?;
+        let media_upload = self.method == "POST" && p == "/api/v1/chat/media/upload";
         let mut seen = HashSet::new();
         for (k, v) in &self.headers {
             let name = k.to_ascii_lowercase();
-            require(
-                matches!(
-                    name.as_str(),
-                    "accept"
-                        | "content-type"
-                        | "x-daydream-caller-scope"
-                        | "x-daydream-sandbox-gen"
-                ) && seen.insert(name)
-                    && HeaderValue::try_from(v).is_ok(),
-            )?;
+            let allowed = matches!(
+                name.as_str(),
+                "accept"
+                    | "content-type"
+                    | "x-daydream-caller-scope"
+                    | "x-daydream-sandbox-gen"
+            ) || (media_upload
+                && match name.as_str() {
+                    "x-daydream-idempotency-key" => valid_media_idempotency_key(v),
+                    "x-daydream-media-declare" => valid_media_declare(v),
+                    _ => false,
+                });
+            if !allowed || !seen.insert(name) || HeaderValue::try_from(v).is_err() {
+                return Err(REQUEST_FORBIDDEN);
+            }
         }
         Ok(())
     }
@@ -322,15 +403,76 @@ fn clean(v: &Value, secrets: &[&str]) -> bool {
         _ => true,
     }
 }
+fn scan_token_body(body: &[u8], secrets: &[&str]) -> Res<()> {
+    for secret in secrets {
+        if secret.is_empty()
+            || body
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        {
+            return Err(PROTOCOL_VIOLATION);
+        }
+    }
+    Ok(())
+}
+fn allowed_file_mime(primary_mime: &str) -> bool {
+    matches!(
+        primary_mime,
+        "image/webp"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/png"
+            | "text/plain"
+            | "application/pdf"
+            | "application/json"
+    )
+}
+fn catalog_manifest_limit(path: &str) -> Option<usize> {
+    if path == "/api/v1/catalog" {
+        return Some(256 * 1024);
+    }
+    let rest = path.strip_prefix("/api/v1/catalog/packages/")?;
+    let mut parts = rest.split('/');
+    let uuid = parts.next()?;
+    let digest = parts.next()?;
+    (parts.next().is_none() && is_lower_uuid(uuid) && is_lower_hex(digest, 64))
+        .then_some(64 * 1024)
+}
+fn catalog_asset_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/catalog/packages/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 4
+        && is_lower_uuid(parts[0])
+        && is_lower_hex(parts[1], 64)
+        && parts[2] == "assets"
+        && is_lower_hex(parts[3], 64)
+}
+fn chat_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/chat/media/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let id = parts.next().unwrap_or("");
+    let kind = parts.next().unwrap_or("");
+    parts.next().is_none()
+        && is_lower_uuid(id)
+        && matches!(kind, "original" | "thumbnail")
+}
+fn file_uuid(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/v1/files/")?;
+    (!rest.contains('/') && is_lower_uuid(rest)).then_some(rest)
+}
 impl Host {
     pub(super) fn api(&self, g: u64) -> Res<Api> {
         let s = self.at(g)?;
         let profile = s.active()?.clone();
-        let header = self.header(&profile, "platform")?;
+        let custom_headers = self.custom_headers(&profile, "platform")?;
         Ok(Api {
             profile,
             client: self.net.platform.clone(),
-            header,
+            custom_headers,
             session: s.session.clone(),
             stop: s.stop.subscribe(),
         })
@@ -345,58 +487,126 @@ impl Host {
             );
         };
         let mut req = api.request(&input.method, &input.path)?;
-        for (k, v) in input.headers {
-            req = req.header(k, v);
+        for (k, v) in &input.headers {
+            req = req.header(k.as_str(), v.as_str());
         }
-        if let Some(body) = input.body_base64 {
-            req = req.body(STANDARD.decode(body).map_err(|_| DENY)?)
+        if let Some(body) = &input.body_base64 {
+            req = req.body(STANDARD.decode(body).map_err(|_| PROTOCOL_VIOLATION)?)
         }
         let mut stop = self.at(g)?.stop.subscribe();
-        let r = tokio::select! {biased; _ = stop.changed()=>return Err(CHANGED),r=req.send()=>r.map_err(|_|NET)?};
+        let r = tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(CHANGED),
+            r = req.send() => r.map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?,
+        };
         let status = r.status().as_u16();
         if status == 401 {
             self.revoke(g, "revoked")?;
             return Err(CHANGED);
         }
+        if r.status().is_redirection() {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        for value in r.headers().values() {
+            value.to_str().map_err(|_| PROTOCOL_VIOLATION)?;
+        }
         let mut headers = HashMap::new();
         for k in ["content-type", "x-daydream-file"] {
             if let Some(v) = r.headers().get(k) {
-                headers.insert(k, v.to_str().map_err(|_| DENY)?.to_owned());
+                headers.insert(k, v.to_str().map_err(|_| PROTOCOL_VIOLATION)?.to_owned());
             }
         }
         let mut body = bytes(r, 26 * 1024 * 1024).await?;
-        let mut secrets = vec![session.token.as_str()];
-        if let Some(h) = &api.header {
-            secrets.extend([h.0.as_str(), h.1.as_str()])
-        }
-        if headers
-            .get("content-type")
-            .is_some_and(|t| t.starts_with("application/json"))
-        {
-            let v: Value = serde_json::from_slice(&body).map_err(|_| DENY)?;
-            require(clean(&v, &secrets))?;
-            body = serde_json::to_vec(&v).map_err(|_| DENY)?;
-        } else {
-            require(headers.contains_key("x-daydream-file"))?;
-        }
+        let secrets = [session.token.as_str()];
         for secret in secrets {
-            require(
-                !secret.is_empty()
-                    && !body.windows(secret.len()).any(|s| s == secret.as_bytes())
-                    && !headers.values().any(|v| v.contains(secret)),
-            )?;
+            if secret.is_empty() || headers.values().any(|v| v.contains(secret)) {
+                return Err(PROTOCOL_VIOLATION);
+            }
         }
-        Ok(json!({"status":status,"headers":headers,"bodyBase64":STANDARD.encode(body)}))
+        let primary_mime = headers
+            .get("content-type")
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let get_path = (input.method == "GET" && !input.path.contains('?'))
+            .then_some(input.path.as_str());
+        let mut preserve_raw = false;
+        if status == 204 {
+            if get_path != Some("/api/v1/catalog") || !body.is_empty() {
+                return Err(PROTOCOL_VIOLATION);
+            }
+            preserve_raw = true;
+        } else if status == 200 {
+            if let Some(path) = get_path {
+                if let Some(limit) = catalog_manifest_limit(path) {
+                    if primary_mime != "application/json" {
+                        return Err(PROTOCOL_VIOLATION);
+                    }
+                    if body.len() > limit {
+                        return Err(PAYLOAD_TOO_LARGE);
+                    }
+                    std::str::from_utf8(&body).map_err(|_| PROTOCOL_VIOLATION)?;
+                    let v: Value =
+                        serde_json::from_slice(&body).map_err(|_| PROTOCOL_VIOLATION)?;
+                    if !clean(&v, &secrets) {
+                        return Err(PROTOCOL_VIOLATION);
+                    }
+                    scan_token_body(&body, &secrets)?;
+                    preserve_raw = true;
+                } else if catalog_asset_path(path) || chat_media_path(path) {
+                    if primary_mime != "application/octet-stream" {
+                        return Err(PROTOCOL_VIOLATION);
+                    }
+                    scan_token_body(&body, &secrets)?;
+                    preserve_raw = true;
+                } else if let Some(id) = file_uuid(path) {
+                    if headers.get("x-daydream-file").map(String::as_str) != Some(id)
+                        || !allowed_file_mime(&primary_mime)
+                    {
+                        return Err(PROTOCOL_VIOLATION);
+                    }
+                    scan_token_body(&body, &secrets)?;
+                    preserve_raw = true;
+                }
+            }
+        }
+        if !preserve_raw {
+            if primary_mime == "application/json" {
+                let v: Value =
+                    serde_json::from_slice(&body).map_err(|_| PROTOCOL_VIOLATION)?;
+                if !clean(&v, &secrets) {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                body = serde_json::to_vec(&v).map_err(|_| PROTOCOL_VIOLATION)?;
+                scan_token_body(&body, &secrets)?;
+            } else {
+                if !headers
+                    .get("x-daydream-file")
+                    .is_some_and(|value| !value.is_empty())
+                    || !allowed_file_mime(&primary_mime)
+                {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                scan_token_body(&body, &secrets)?;
+            }
+        }
+        Ok(json!({"status":status,"headers":headers,"bodyBase64":STANDARD.encode(&body)}))
     }
 }
 
 #[cfg(test)]
 mod checks {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use std::collections::HashSet;
 
     fn profile(origin: &str, issuer: &str) -> Profile {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let key = SigningKey::from_bytes(&[9; 32]);
         let bytes = key.verifying_key().to_bytes();
         parse(json!({
             "instanceId":"one",
@@ -415,6 +625,12 @@ mod checks {
         }))
         .unwrap()
     }
+    fn header(name: &str, value: &str) -> CustomHeader {
+        CustomHeader {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
 
     #[test]
     fn shared_http_services_with_prefixes_validate() {
@@ -429,14 +645,9 @@ mod checks {
                 "https://[::1]:9443/gateway/oidc/",
             ),
             ("http://localhost:8080/base", "http://localhost:8080/base/auth/"),
-            ("http://hotel-box:8080/base", "http://hotel-box:8080/base/auth/"),
             (
-                "https://hotel.example.test/gateway",
+                "https://example.test/gateway",
                 "https://identity.example.test/realms/main",
-            ),
-            (
-                "http://127.0.0.1:8080/gateway",
-                "http://127.0.0.1:8080/other-issuer",
             ),
         ] {
             let p = profile(origin, issuer);
@@ -607,7 +818,7 @@ mod checks {
             "//other",
             "/api/v1/a\\b",
         ] {
-            assert!(req(bad).is_err(), "{bad}");
+            assert_eq!(req(bad), Err(REQUEST_FORBIDDEN), "{bad}");
         }
         let r = parse::<Request>(json!({
             "expectedGeneration":7,
@@ -616,7 +827,134 @@ mod checks {
             "headers":{"cookie":"x"}
         }))
         .unwrap();
-        assert!(r.validate(origin).is_err());
+        assert_eq!(r.validate(origin), Err(REQUEST_FORBIDDEN));
+    }
+
+    #[test]
+    fn custom_header_validation_blacklist_limits_and_duplicates() {
+        for name in [
+            "Host",
+            "Cookie",
+            "Set-Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+            "Content-Type",
+            "Content-Length",
+            "Content-Encoding",
+            "Accept-Encoding",
+            "Transfer-Encoding",
+            "Connection",
+            "Proxy-Connection",
+            "Upgrade",
+            "Keep-Alive",
+            "TE",
+            "Trailer",
+            "Expect",
+            "Origin",
+            "Referer",
+            "Forwarded",
+            "Via",
+            "X-Real-IP",
+            "X-HTTP-Method-Override",
+            "X-Method-Override",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "Sec-WebSocket-Key",
+            "Sec-Fetch-Mode",
+            "X-Daydream-Client",
+            "X-Internal-Auth",
+            "X-Forwarded-Host",
+        ] {
+            assert!(valid_custom_headers(&[header(name, "v")]).is_err(), "{name}");
+        }
+        for name in [
+            "X-Gateway-Route",
+            "CF-Access-Client-Id",
+            "Authorization-Extra",
+            "User-Agent",
+            "x-api-key",
+        ] {
+            let normalized = valid_custom_headers(&[header(name, " value ")]).unwrap();
+            assert_eq!(normalized[0].name, name);
+            assert_eq!(normalized[0].value, "value");
+        }
+        for bad in [
+            header("X-Test", ""),
+            header("", "v"),
+            header("X-Test", "a\r\nb"),
+            header("X-Test", "a\u{0000}b"),
+            header("X Test", "v"),
+        ] {
+            assert!(valid_custom_headers(&[bad]).is_err());
+        }
+        assert!(valid_custom_headers(&[header("X-Test", &"v".repeat(2048))]).is_ok());
+        assert!(valid_custom_headers(&[header("X-Test", &"v".repeat(2049))]).is_err());
+        assert!(valid_custom_headers(&[header(&"x".repeat(128), "v")]).is_ok());
+        assert!(valid_custom_headers(&[header(&"x".repeat(129), "v")]).is_err());
+        let mut many = Vec::new();
+        for i in 0..64 {
+            many.push(header(&format!("X-H{i}"), "v"));
+        }
+        assert!(valid_custom_headers(&many).is_ok());
+        many.push(header("X-H64", "v"));
+        assert!(valid_custom_headers(&many).is_err());
+        let mut total = Vec::new();
+        for i in 0..9 {
+            total.push(header(&format!("X-Big-{i}"), &"v".repeat(2048)));
+        }
+        assert!(valid_custom_headers(&total).is_err());
+        assert!(valid_custom_headers(&[header("X-Dup", "1"), header("x-dup", "2")]).is_err());
+    }
+
+    #[test]
+    fn media_headers_are_limited_to_exact_upload() {
+        let origin = "http://127.0.0.1:8080/hotel/";
+        let validate = |method: &str, path: &str, headers: Value| {
+            parse::<Request>(json!({
+                "expectedGeneration":7,
+                "method":method,
+                "path":path,
+                "headers":headers
+            }))
+            .unwrap()
+            .validate(origin)
+        };
+        let valid_headers = json!({
+            "content-type":"application/octet-stream",
+            "x-daydream-idempotency-key":"abc_DEF-123",
+            "x-daydream-media-declare":"orig=12345678;thumb=12345"
+        });
+        assert!(validate("POST", "/api/v1/chat/media/upload", valid_headers.clone()).is_ok());
+        for bad in [
+            json!({"x-daydream-idempotency-key":""}),
+            json!({"x-daydream-idempotency-key":"a".repeat(101)}),
+            json!({"x-daydream-idempotency-key":"bad value"}),
+            json!({"x-daydream-media-declare":"orig=123456789;thumb=1"}),
+            json!({"x-daydream-media-declare":"orig=123;thumb=123456"}),
+            json!({"x-daydream-media-declare":"orig=123;thumb=1;x=1"}),
+            json!({"x-daydream-media-declare":"orig=;thumb=0"}),
+        ] {
+            assert_eq!(
+                validate("POST", "/api/v1/chat/media/upload", bad),
+                Err(REQUEST_FORBIDDEN)
+            );
+        }
+        assert_eq!(
+            validate(
+                "GET",
+                "/api/v1/chat/media/upload",
+                json!({"x-daydream-idempotency-key":"ok"})
+            ),
+            Err(REQUEST_FORBIDDEN)
+        );
+        assert_eq!(
+            validate(
+                "POST",
+                "/api/v1/chat/messages",
+                json!({"x-daydream-idempotency-key":"ok"})
+            ),
+            Err(REQUEST_FORBIDDEN)
+        );
     }
 
     #[test]

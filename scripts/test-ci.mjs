@@ -164,7 +164,7 @@ export function testSteps(text, env, pr) {
   const del = {
     EVENT_CREATED: "false",
     EVENT_DELETED: "true",
-    GITHUB_REF: "refs/heads/core",
+    GITHUB_REF: "refs/heads/dev",
     AFTER: "0".repeat(64),
     TARGET_SHA: "0".repeat(64),
     BEFORE: env.TARGET_SHA,

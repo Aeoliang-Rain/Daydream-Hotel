@@ -33,6 +33,9 @@ export const ERROR_CODES = [
   "IDEMPOTENCY_CONFLICT",
   "RECORD_QUOTA_EXCEEDED",
   "PERMISSION_DENIED",
+  "FORGE_DISABLED",
+  "REPO_ALREADY_EXISTS",
+  "FORGE_UNAVAILABLE",
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);
@@ -74,6 +77,9 @@ export const ERROR_HTTP_STATUS: Record<
   IDEMPOTENCY_CONFLICT: 409,
   RECORD_QUOTA_EXCEEDED: 507,
   PERMISSION_DENIED: 403,
+  FORGE_DISABLED: 503,
+  REPO_ALREADY_EXISTS: 409,
+  FORGE_UNAVAILABLE: 503,
 };
 
 const count = z.number().int().nonnegative().safe();

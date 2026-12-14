@@ -59,7 +59,13 @@ export type Principal = {
   login: string;
   sessionId: string;
 };
-export type Repository = { id: string; owner: string; name: string; ownerId: string };
+export type Repository = {
+  id: string;
+  owner: string;
+  name: string;
+  ownerId: string;
+  defaultBranch?: string;
+};
 export const packageOrg = "daydream-packages";
 export function safePart(part: string) {
   ensure(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(part) && !part.endsWith(".git"));

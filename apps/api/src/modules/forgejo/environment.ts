@@ -28,6 +28,7 @@ const settings = z
         publisherId: z.string().regex(/^[1-9]\d*$/),
         builderDigest: z.string().min(1),
         workflowDigest: z.string().min(1),
+        oidcSourceId: z.number().int().positive().optional(),
       })
       .strict(),
     signerOrigin: z.string().url(),

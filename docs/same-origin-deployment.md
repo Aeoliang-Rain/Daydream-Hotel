@@ -29,6 +29,10 @@ TLS_KEY=/etc/nginx/tls/hotel.key
 
 身份库初始化仍使用 `node deploy/rauthy/bootstrap.mjs`。`PUB_URL`、`RP_ID` 与 `RP_ORIGIN` 由共同的 HTTPS 源生成；原生客户端登录回调使用 `http://127.0.0.1` 上的本机随机端口加 `/oauth/callback`，配合 PKCE，不依赖 `APP_LINK_HOST`。生产网关使用 HTTPS。原生客户端也允许配置 HTTP，在使用前会提示通信可能被窃听或篡改。
 
+## 部署建议
+
+为 Rauthy 容器设置不低于 `320m` 的内存上限，以覆盖真实登录提交密码时的内存峰值并保留余量。
+
 ## 网关
 
 使用同一渲染工具生成配置：`SINGLE_ORIGIN_NATIVE=true` 时输出单入口站点，不读取或提供 `PLATFORM_ROOT` 静态文件；未开启时保持原三主机模板。每个请求只转发到一个目标服务，且只接受下列显式路由值：
@@ -67,4 +71,4 @@ nginx -t
 
 ## 验证
 
-`node scripts/test-gateway.mjs` 同时覆盖旧三主机网关与同域单入口网关，包括正向路由、身份静态资源与 POST 头路由、Git Actions 路径兼容、缺失/未知/重复路由头拒绝或单目标转发、`X-Daydream-Route` 别名移除、平台无 Cookie、Git 白名单筛选与混合 Cookie 清除、身份服务保留多枚合法 Cookie 并拒绝任意数量混入的平台或 Git Cookie、代理密钥隔离、WebSocket 转发和上传限制。`node scripts/test-startup.mjs` 覆盖同域开关、缺省内部地址、混合源和非法内部地址的拒绝启动，以及旧模式可用性。
+`node scripts/test-gateway.mjs` 同时覆盖旧三主机网关与同域单入口网关，包括正向路由、身份静态资源与 POST 头路由、Git Actions 路径兼容、缺失/未知/重复路由头拒绝或单目标转发、`X-Daydream-Route` 别名移除、平台无 Cookie、Git 白名单筛选与混合 Cookie 清除、身份服务保留多枚合法 Cookie 并拒绝任意数量混入的平台或 Git Cookie、代理密钥隔离、WebSocket 转发和上传限制，并检查上游已返回 `X-Content-Type-Options: nosniff` 时单入口网关对外只发送一条同名响应头。`node scripts/test-startup.mjs` 覆盖同域开关、缺省内部地址、混合源和非法内部地址的拒绝启动，以及旧模式可用性。

@@ -39,7 +39,9 @@ windows = { version = "=0.62.2", features = ["Win32_System_Com","Win32_Graphics_
 
 [build-dependencies]
 tauri-build = { version = "=2.8.1", default-features = false }
+serde_json = "=1.0.157"
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+preview = []

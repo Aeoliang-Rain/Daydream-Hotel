@@ -4,6 +4,7 @@ import { clearAuthenticatedAssets, invalidateAuthenticatedAsset } from "./asset-
 import { SandboxClearRequestQuerySchema, SandboxClearResultDtoSchema } from "@daydream/contracts";
 import { DaydreamApiError } from "./public.js";
 export { DaydreamApiError };
+export type { DaydreamErrorCode } from "./public.js";
 import type { NativeAdapter, SafeConnectionSnapshot } from "./desktop-bridge.js";
 
 export interface SdkClientConfig {
@@ -21,8 +22,8 @@ let credentialWriteSeq = 0;
 let latestAuthSeq = 0;
 let binding: string | undefined;
 export const currentSession = () => sessionGeneration;
-const resets = new Set<() => void>();
-export function onSessionReset(fn: () => void) {
+const resets = new Set<(opts: { wipeStorage: boolean }) => void>();
+export function onSessionReset(fn: (opts: { wipeStorage: boolean }) => void) {
   resets.add(fn);
   return () => {
     resets.delete(fn);
@@ -65,14 +66,17 @@ function fingerprint(snapshot: SafeConnectionSnapshot) {
     throw Error();
   return JSON.stringify([instanceId, profile.services.platformOrigin, connectionGeneration]);
 }
-export function clearLocalSession() {
+export function clearLocalSession(wipeStorage = true) {
   sessionGeneration++;
   csrf = null;
   latestAuthSeq = ++credentialWriteSeq;
   clearAuthenticatedAssets();
-  for (const fn of resets) fn();
+  for (const fn of resets) fn({ wipeStorage });
 }
-export function configureDaydreamSdk(next: Partial<SdkClientConfig>) {
+export function configureDaydreamSdk(
+  next: Partial<SdkClientConfig>,
+  opts?: { wipeStorage?: boolean },
+) {
   const base = (next.apiBaseUrl ?? "").replace(/\/+$/, "");
   if (base && !validBaseUrl(base)) throw new Error("无效 API 源");
   const max = next.maxUploadSizeMb ?? 15;
@@ -81,7 +85,7 @@ export function configureDaydreamSdk(next: Partial<SdkClientConfig>) {
   reconfigureEpoch++;
   config = { ...next, apiBaseUrl: base, maxUploadSizeMb: max };
   binding = undefined;
-  clearLocalSession();
+  clearLocalSession(opts?.wipeStorage ?? true);
   gateLocked = false;
 }
 export function maxUploadBytes() {
@@ -137,6 +141,18 @@ function invalidResponseStatus(status: number) {
     status === 205 ||
     (status >= 300 && status < 400)
   );
+}
+const RECOVERABLE_BRIDGE_ERROR_MESSAGES: Record<string, string> = {
+  REQUEST_FORBIDDEN: "请求被原生宿主拒绝",
+  SERVICE_UNAVAILABLE: "服务暂时不可用，请稍后重试",
+  TIMEOUT: "请求超时，请稍后重试",
+  PAYLOAD_TOO_LARGE: "请求内容过大",
+};
+function recoverableBridgeMessage(code: unknown) {
+  return typeof code === "string" &&
+    Object.prototype.hasOwnProperty.call(RECOVERABLE_BRIDGE_ERROR_MESSAGES, code)
+    ? RECOVERABLE_BRIDGE_ERROR_MESSAGES[code]
+    : undefined;
 }
 
 async function pinned(bridge: NativeAdapter, session: number, signal?: AbortSignal | null) {
@@ -210,15 +226,18 @@ async function transport(
 
   signal?.throwIfAborted();
   const headers = new Headers(init.headers);
-  if (
-    bridge &&
-    [...headers.keys()].some(
-      (key) =>
-        !["content-type", "accept", "x-daydream-caller-scope", "x-daydream-sandbox-gen"].includes(
-          key,
-        ),
+  const mediaUpload = method === "POST" && route === "/api/v1/chat/media/upload";
+  const allowedBridgeHeader = (key: string, value: string) => {
+    if (
+      ["content-type", "accept", "x-daydream-caller-scope", "x-daydream-sandbox-gen"].includes(key)
     )
-  )
+      return true;
+    if (!mediaUpload) return false;
+    if (key === "x-daydream-idempotency-key") return /^[\w-]{1,100}$/.test(value);
+    if (key === "x-daydream-media-declare") return /^orig=\d{1,8};thumb=\d{1,5}$/.test(value);
+    return false;
+  };
+  if (bridge && [...headers.entries()].some(([key, value]) => !allowedBridgeHeader(key, value)))
     throw Error("禁止保留请求头");
   headers.delete("cookie");
   headers.delete("X-Daydream-CSRF");
@@ -239,15 +258,36 @@ async function transport(
 
     signal?.throwIfAborted();
     if (explicit && writeSeq !== latestAuthSeq) throw new Error("认证请求已被取代");
+    let bridgeResult: { status: number; headers: Record<string, string>; bodyBase64: string };
     try {
-      const result = await bridge.apiRequest({
+      bridgeResult = await bridge.apiRequest({
         expectedGeneration,
         path,
         method,
         headers: Object.fromEntries(encoded?.headers ?? headers),
         bodyBase64: body ? encodeBody(body) : undefined,
       });
-      const { status, headers: responseHeaders, bodyBase64 } = result;
+    } catch (error) {
+      // A late failure from an old session must not lock the new session.
+      assertSession();
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (code === "CONNECTION_CHANGED") return quarantine(signal);
+      if (
+        code === "REQUEST_FORBIDDEN" ||
+        code === "SERVICE_UNAVAILABLE" ||
+        code === "TIMEOUT" ||
+        code === "PAYLOAD_TOO_LARGE"
+      ) {
+        const recoverable = recoverableBridgeMessage(code);
+        if (recoverable) throw new DaydreamApiError(code, recoverable, 0);
+      }
+      lock(signal);
+    }
+    try {
+      const { status, headers: responseHeaders, bodyBase64 } = bridgeResult;
       if (typeof bodyBase64 !== "string") throw Error();
       const bytes = Uint8Array.from(atob(bodyBase64), (ch) => ch.charCodeAt(0));
       const noContent = kind === "raw" && status === 204;
@@ -265,16 +305,8 @@ async function transport(
       res = noContent
         ? new Response(null, { status, headers: responseHeaders })
         : new Response(bytes, { status, headers: responseHeaders });
-    } catch (error) {
-      // A late failure from an old session must not lock the new session.
+    } catch {
       assertSession();
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "CONNECTION_CHANGED"
-      )
-        return quarantine(signal);
       lock(signal);
     }
   } else {
@@ -287,101 +319,121 @@ async function transport(
       cache: "no-store",
     });
   }
-  assertSession();
-  const rawNoContent = kind === "raw" && res.status === 204;
-  if (res.redirected || (invalidResponseStatus(res.status) && !rawNoContent)) lock(signal);
-  const mime = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   let result: unknown;
-  if (kind === "raw") {
-    if (rawNoContent) {
-      result = new Uint8Array();
-    } else if (res.status === 200) {
-      const length = res.headers.get("content-length");
-      if (length !== null && (!/^(?:0|[1-9]\d*)$/.test(length) || Number(length) > maxBytes))
-        throw new Error("CATALOG_UNAVAILABLE");
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      if (bytes.length > maxBytes) throw new Error("CATALOG_UNAVAILABLE");
-      result = bytes;
-    } else {
-      throw new Error("CATALOG_UNAVAILABLE");
-    }
-  } else if (kind === "chat" && res.ok) {
-    if (mime !== "application/octet-stream") lock(signal);
-    result = await res.blob();
-  } else if (kind === "file" && res.ok) {
-    if (
-      res.headers.get("X-Daydream-File") !== file ||
-      !mime ||
-      ![
-        "image/webp",
-        "image/jpeg",
-        "image/gif",
-        "image/png",
-        "text/plain",
-        "application/pdf",
-        "application/json",
-      ].includes(mime)
-    )
-      lock(signal);
-    result = await res.blob();
-  } else {
-    const payload: ApiEnvelope<unknown> | null =
-      mime === "application/json"
-        ? await res.json().catch((error) => {
-            // A fetch body can disconnect after headers. A complete but invalid reply still locks.
-            if (!bridge) {
-              signal?.throwIfAborted();
-              if (error instanceof TypeError) throw error;
-            }
-            return null;
-          })
-        : null;
+  try {
     assertSession();
-    if (!payload || typeof payload !== "object" || payload.ok !== res.ok) lock(signal);
-    if (!payload.ok) {
-      if (typeof payload.error?.code !== "string" || typeof payload.error.message !== "string")
+    const rawNoContent = kind === "raw" && res.status === 204;
+    if (res.redirected || (invalidResponseStatus(res.status) && !rawNoContent)) lock(signal);
+    const mime = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (kind === "raw") {
+      if (rawNoContent) {
+        result = new Uint8Array();
+      } else if (res.status === 200) {
+        const length = res.headers.get("content-length");
+        if (length !== null && (!/^(?:0|[1-9]\d*)$/.test(length) || Number(length) > maxBytes))
+          throw new Error("CATALOG_UNAVAILABLE");
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length > maxBytes) throw new Error("CATALOG_UNAVAILABLE");
+        result = bytes;
+      } else {
+        throw new Error("CATALOG_UNAVAILABLE");
+      }
+    } else if (kind === "chat" && res.ok) {
+      if (mime !== "application/octet-stream") lock(signal);
+      result = await res.blob();
+    } else if (kind === "file" && res.ok) {
+      if (
+        res.headers.get("X-Daydream-File") !== file ||
+        !mime ||
+        ![
+          "image/webp",
+          "image/jpeg",
+          "image/gif",
+          "image/png",
+          "text/plain",
+          "application/pdf",
+          "application/json",
+        ].includes(mime)
+      )
         lock(signal);
-      signal?.throwIfAborted();
-      throw new DaydreamApiError(
-        payload.error.code,
-        payload.error.message,
-        res.status,
-        payload.error.details,
-      );
+      result = await res.blob();
+    } else {
+      const payload: ApiEnvelope<unknown> | null =
+        mime === "application/json"
+          ? await res.json().catch((error) => {
+              // A fetch body can disconnect after headers. A complete but invalid reply still locks.
+              if (!bridge) {
+                signal?.throwIfAborted();
+                if (error instanceof TypeError) throw error;
+              }
+              return null;
+            })
+          : null;
+      assertSession();
+      if (!payload || typeof payload !== "object" || payload.ok !== res.ok) lock(signal);
+      if (!payload.ok) {
+        if (typeof payload.error?.code !== "string" || typeof payload.error.message !== "string")
+          lock(signal);
+        signal?.throwIfAborted();
+        throw new DaydreamApiError(
+          payload.error.code,
+          payload.error.message,
+          res.status,
+          payload.error.details,
+        );
+      }
+      if (!("data" in payload) || kind === "file" || kind === "chat") lock(signal);
+      if (
+        kind === "pages" &&
+        (!Array.isArray(payload.data) || !("meta" in payload) || !payload.meta)
+      )
+        lock(signal);
+      result = kind === "pages" ? payload : payload.data;
     }
-    if (!("data" in payload) || kind === "file" || kind === "chat") lock(signal);
-    if (kind === "pages" && (!Array.isArray(payload.data) || !("meta" in payload) || !payload.meta))
-      lock(signal);
-    result = kind === "pages" ? payload : payload.data;
-  }
-  if (method === "DELETE" && file) {
-    if (!result || typeof result !== "object" || !("deleted" in result) || result.deleted !== true)
-      lock(signal);
-    invalidateAuthenticatedAsset(path);
-  }
-  assertSession();
-  if (method === "DELETE" && route.startsWith("/api/v1/storage/sandbox/")) {
-    const dto = SandboxClearResultDtoSchema.safeParse(result);
-    const query = new URL(path, "https://local.invalid").searchParams;
-    const expected = Number(query.get("expectedGeneration"));
-    if (
-      !dto.success ||
-      dto.data.targetSlug !== route.split("/").pop() ||
-      (dto.data.partitionKey === null
-        ? expected !== 1 ||
-          dto.data.generation !== 0 ||
-          dto.data.deletedFileIds.length !== 0 ||
-          headers.get("X-Daydream-Caller-Scope") !== dto.data.targetSlug
-        : dto.data.partitionKey !== headers.get("X-Daydream-Caller-Scope") ||
-          dto.data.generation !== expected + 1) ||
-      expected !== Number(headers.get("X-Daydream-Sandbox-Gen")) ||
-      query.size !== 2 ||
-      !SandboxClearRequestQuerySchema.safeParse(Object.fromEntries(query)).success ||
-      String(expected) !== headers.get("X-Daydream-Sandbox-Gen") ||
-      new Set(dto.data.deletedFileIds).size !== dto.data.deletedFileIds.length
-    )
-      lock(signal);
-    for (const id of dto.data.deletedFileIds) invalidateAuthenticatedAsset(`/api/v1/files/${id}`);
+    if (method === "DELETE" && file) {
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !("deleted" in result) ||
+        result.deleted !== true
+      )
+        lock(signal);
+      invalidateAuthenticatedAsset(path);
+    }
+    assertSession();
+    if (method === "DELETE" && route.startsWith("/api/v1/storage/sandbox/")) {
+      const dto = SandboxClearResultDtoSchema.safeParse(result);
+      const query = new URL(path, "https://local.invalid").searchParams;
+      const expected = Number(query.get("expectedGeneration"));
+      if (
+        !dto.success ||
+        dto.data.targetSlug !== route.split("/").pop() ||
+        (dto.data.partitionKey === null
+          ? expected !== 1 ||
+            dto.data.generation !== 0 ||
+            dto.data.deletedFileIds.length !== 0 ||
+            headers.get("X-Daydream-Caller-Scope") !== dto.data.targetSlug
+          : dto.data.partitionKey !== headers.get("X-Daydream-Caller-Scope") ||
+            dto.data.generation !== expected + 1) ||
+        expected !== Number(headers.get("X-Daydream-Sandbox-Gen")) ||
+        query.size !== 2 ||
+        !SandboxClearRequestQuerySchema.safeParse(Object.fromEntries(query)).success ||
+        String(expected) !== headers.get("X-Daydream-Sandbox-Gen") ||
+        new Set(dto.data.deletedFileIds).size !== dto.data.deletedFileIds.length
+      )
+        lock(signal);
+      for (const id of dto.data.deletedFileIds) invalidateAuthenticatedAsset(`/api/v1/files/${id}`);
+    }
+  } catch (error) {
+    if (!bridge || error instanceof DaydreamApiError) throw error;
+    if (kind === "raw" && error instanceof Error && error.message === "CATALOG_UNAVAILABLE")
+      throw error;
+    if (signal?.aborted && error === signal.reason && !gateLocked) {
+      assertSession();
+      throw error;
+    }
+    assertSession();
+    lock(signal);
   }
   // A request pinned to the previous connection can complete after a switch.
   // Never adopt that response under a different binding, even without notifications.

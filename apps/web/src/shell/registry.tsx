@@ -38,6 +38,7 @@ import {
   UtensilsMiniAppIcon,
   toast,
 } from "@daydream/ui";
+import { MessageBar, MessageBarBody, Switch } from "@fluentui/react-components";
 import {
   PulseRegular as Activity,
   ArchiveRegular as Archive,
@@ -377,26 +378,34 @@ export function LocalPanel() {
   }
   return (
     <Card className="space-y-3 p-4">
-      <label className="flex items-center gap-2 text-sm font-medium">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => useLocal.setState({ enabled: e.target.checked })}
-        />
-        开发者模式
-      </label>
-      {enabled && (
-        <>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold">本地开发沙盒</h3>
           <p className="text-xs text-muted-foreground">
-            开发沙盒仅在本次登录中加载，最多 5 个包，共 16 MiB（含已校验的 WASM
+            在当前登录会话内加载本地调试包，不写入远程目录。最多 5 个包，共 16 MiB（含已校验的 WASM
             模块）。卸载后保留沙盒数据。
           </p>
+        </div>
+        <Switch
+          checked={enabled}
+          onChange={(_, data) => useLocal.setState({ enabled: data.checked })}
+          label="开发者模式"
+        />
+      </div>
+      {enabled && (
+        <div className="space-y-3">
+          <MessageBar intent="info">
+            <MessageBarBody>
+              在当前登录会话内加载本地调试包，不写入远程目录。最多 5 个包，共 16 MiB（含已校验的
+              WASM 模块），卸载后保留沙盒数据。
+            </MessageBarBody>
+          </MessageBar>
           <input
             aria-label="导入调试包"
             type="file"
             className="w-full text-xs"
             multiple
-            accept=".json,.js,.css,.wasm"
+            accept=".ddapp.json,.json,.js,.css,.wasm"
             onChange={(e) => {
               const list = Array.from(e.target.files ?? []);
               e.target.value = "";
@@ -406,54 +415,64 @@ export function LocalPanel() {
             }}
           />
           {boxes.map((b) => (
-            <div key={b.item.slug} className="flex flex-wrap items-center gap-2 text-xs">
-              <strong className="font-medium">{b.item.name}</strong>
-              <Button
-                disabled={!!b.clear || !!b.partition.pendingDeletes}
-                onClick={() => navigate(`/app/${b.item.slug}?sandbox=1`)}
-              >
-                开发沙盒
-              </Button>
-              {b.clear ? (
-                <>
-                  {b.clear.state === "conflict" && (
-                    <output>分区已更新，原清空操作已失效。同步后保留最新数据。</output>
-                  )}
-                  <Button disabled={busy} variant="outline" onClick={() => clear(b)}>
-                    {b.clear.state === "conflict" ? "同步最新分区状态" : "重试清空"}
+            <div
+              key={b.item.slug}
+              className="space-y-2 rounded-md border border-border p-3 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong className="font-medium">{b.item.name}</strong>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    disabled={!!b.clear || !!b.partition.pendingDeletes}
+                    onClick={() => navigate(`/app/${b.item.slug}?sandbox=1`)}
+                  >
+                    开发沙盒
                   </Button>
-                </>
-              ) : (
-                <AlertDialog>
-                  <AlertDialogTrigger asChild>
-                    <Button disabled={busy} variant="outline">
-                      清空沙盒数据重测
-                    </Button>
-                  </AlertDialogTrigger>
-                  <AlertDialogContent>
-                    <AlertDialogHeader>
-                      <AlertDialogTitle>清空「{b.item.name}」的沙盒数据？</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        将删除第 {b.partition.generation} 代沙盒数据和附件，无法撤销。
-                      </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                      <AlertDialogCancel>取消</AlertDialogCancel>
-                      <AlertDialogAction onClick={() => clear(b)}>确认清空</AlertDialogAction>
-                    </AlertDialogFooter>
-                  </AlertDialogContent>
-                </AlertDialog>
+                  {!b.clear && (
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <Button disabled={busy} variant="outline">
+                          清空沙盒数据重测
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>清空「{b.item.name}」的沙盒数据？</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            将删除第 {b.partition.generation} 代沙盒数据和附件，无法撤销。
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>取消</AlertDialogCancel>
+                          <AlertDialogAction onClick={() => clear(b)}>确认清空</AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
+                  <Button
+                    disabled={!!b.clear}
+                    variant="ghost"
+                    onClick={() => useLocal.setState({ boxes: boxes.filter((x) => x !== b) })}
+                  >
+                    卸载本地测试包
+                  </Button>
+                </div>
+              </div>
+              {b.clear?.state === "conflict" && (
+                <MessageBar intent="warning">
+                  <MessageBarBody>
+                    分区已更新，原清空操作已失效。同步后保留最新数据。
+                  </MessageBarBody>
+                </MessageBar>
               )}
-              <Button
-                disabled={!!b.clear}
-                variant="ghost"
-                onClick={() => useLocal.setState({ boxes: boxes.filter((x) => x !== b) })}
-              >
-                卸载本地测试包
-              </Button>
+              {b.clear && (
+                <Button disabled={busy} variant="outline" onClick={() => clear(b)}>
+                  {b.clear.state === "conflict" ? "同步最新分区状态" : "重试清空"}
+                </Button>
+              )}
             </div>
           ))}
-        </>
+        </div>
       )}
     </Card>
   );

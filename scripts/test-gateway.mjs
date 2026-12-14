@@ -37,6 +37,7 @@ async function upstream(log) {
     log.push({ body, headers: req.headers, url: req.url });
     res.writeHead(403, {
       "content-type": "application/json",
+      "x-content-type-options": "nosniff",
       "set-cookie": "test=ok; Secure; HttpOnly; Path=/; SameSite=Strict",
     });
     res.end('{"ok":false,"error":{"code":"FORBIDDEN_ROLE","message":"denied"}}');
@@ -80,6 +81,7 @@ function sendTo(targetPort, path, headers, method, body) {
         resolve({
           status: res.statusCode,
           headers: res.headers,
+          rawHeaders: res.rawHeaders,
           body: Buffer.concat(chunks).toString(),
         });
       },
@@ -89,6 +91,12 @@ function sendTo(targetPort, path, headers, method, body) {
   });
 }
 const send = (path, headers, method, body) => sendTo(port, path, headers, method, body);
+const rawHeaderCount = (rawHeaders, name) => {
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2)
+    if (rawHeaders[i].toLowerCase() === name.toLowerCase()) count++;
+  return count;
+};
 const nginxAt = (dir, ...args) =>
   spawnSync("nginx", ["-p", `${dir}/`, "-c", "nginx.conf", ...args], {
     cwd: dir,
@@ -312,6 +320,8 @@ ${singleSite}
     assert.equal(platformResponse.status, 403);
     assert.equal(JSON.parse(platformResponse.body).error.code, "FORBIDDEN_ROLE");
     assert.match(platformResponse.headers["cache-control"], /no-store/);
+    assert.equal(rawHeaderCount(platformResponse.rawHeaders, "X-Content-Type-Options"), 1);
+    assert.equal(platformResponse.headers["x-content-type-options"], "nosniff");
     assert.equal(platformLog.length, 1);
     let h = platformLog[0].headers;
     assert.equal(platformLog[0].url, "/api/v1/health");

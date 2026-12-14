@@ -46,7 +46,11 @@
 .dh-surface {
   min-height: 100dvh;
 }
-.dh-surface :focus-visible,
+.fui-Input input:focus-visible,
+.fui-Textarea textarea:focus-visible,
+.fui-Select select:focus-visible {
+  outline: none;
+}
 .fui-FluentProvider [role="menuitemradio"]:focus-visible {
   outline: var(--strokeWidthThick) solid var(--colorStrokeFocus2);
   outline-offset: var(--spacingHorizontalXXS);
@@ -54,6 +58,12 @@
 @media (forced-colors: active) {
   .fui-FluentProvider :focus-visible {
     outline-color: Highlight;
+  }
+  .fui-Input input:focus-visible,
+  .fui-Textarea textarea:focus-visible,
+  .fui-Select select:focus-visible {
+    outline: var(--strokeWidthThick) solid Highlight;
+    outline-offset: var(--spacingHorizontalXXS);
   }
   .fui-Card,
   .fui-DialogSurface,

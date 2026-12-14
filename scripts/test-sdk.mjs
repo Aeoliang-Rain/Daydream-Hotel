@@ -170,6 +170,26 @@ const badResponses = [
       throw new Error("bridge failure");
     },
   ],
+  [
+    "protocol violation",
+    async () => {
+      throw { code: "PROTOCOL_VIOLATION" };
+    },
+  ],
+  [
+    "bridge forbidden",
+    async () => {
+      throw { code: "FORBIDDEN" };
+    },
+  ],
+  [
+    "secure storage unavailable",
+    async () => {
+      throw { code: "SECURE_STORAGE_UNAVAILABLE" };
+    },
+  ],
+  ["redirect", () => ({ ...answer(json(1)), status: 302 })],
+  ["redirect status", () => ({ ...answer(json(1)), status: 308 })],
 ];
 for (const [name, respond] of badResponses) {
   for (const read of [
@@ -190,6 +210,88 @@ for (const [name, respond] of badResponses) {
   }
 }
 console.log("Bridge mismatches locked before retry:", badResponses.length * 3);
+
+const recoverableBridgeCodes = [
+  "REQUEST_FORBIDDEN",
+  "SERVICE_UNAVAILABLE",
+  "TIMEOUT",
+  "PAYLOAD_TOO_LARGE",
+];
+for (const code of recoverableBridgeCodes) {
+  configureDaydreamSdk(config);
+  calls = reads = 0;
+  handler = async () => {
+    throw { code };
+  };
+  await assert.rejects(apiFetch(me), { name: "DaydreamApiError", code, status: 0 });
+  assert.equal(isGateLocked(), false, code);
+  handler = (req) => {
+    assert.equal(req.path, "/api/v1/members/me");
+    assert.equal(req.method, "PATCH");
+    return answer(json("ok"));
+  };
+  assert.equal(await apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), "ok");
+  assert.equal(isGateLocked(), false, code);
+}
+console.log("Recoverable bridge errors preserved session:", recoverableBridgeCodes.length);
+
+configureDaydreamSdk(config);
+calls = reads = 0;
+const mediaHeaders = {
+  "X-Daydream-Idempotency-Key": "media-upload_1",
+  "X-Daydream-Media-Declare": "orig=1024;thumb=128",
+};
+handler = (req) => {
+  assert.equal(req.path, "/api/v1/chat/media/upload");
+  assert.equal(req.method, "POST");
+  assert.equal(
+    req.headers["x-daydream-idempotency-key"],
+    mediaHeaders["X-Daydream-Idempotency-Key"],
+  );
+  assert.equal(req.headers["x-daydream-media-declare"], mediaHeaders["X-Daydream-Media-Declare"]);
+  return answer(json({ uploaded: true }));
+};
+assert.equal(
+  (
+    await apiFetch("/api/v1/chat/media/upload", {
+      method: "POST",
+      headers: mediaHeaders,
+      body: "{}",
+    })
+  ).uploaded,
+  true,
+);
+assert.equal(isGateLocked(), false);
+for (const [path, method, headers, body] of [
+  [me, "GET", { "X-Daydream-Idempotency-Key": "media-upload_1" }],
+  [me, "GET", { "X-Daydream-Media-Declare": "orig=1024;thumb=128" }],
+  ["/api/v1/chat/media/upload", "GET", { "X-Daydream-Idempotency-Key": "media-upload_1" }],
+  ["/api/v1/members/me", "POST", { "X-Daydream-Idempotency-Key": "media-upload_1" }, "{}"],
+  ["/api/v1/chat/media/upload", "POST", { "X-Daydream-Idempotency-Key": "bad key!" }, "{}"],
+  ["/api/v1/chat/media/upload", "POST", { "X-Daydream-Idempotency-Key": "a".repeat(101) }, "{}"],
+  [
+    "/api/v1/chat/media/upload",
+    "POST",
+    { "X-Daydream-Media-Declare": "orig=123456789;thumb=1" },
+    "{}",
+  ],
+  [
+    "/api/v1/chat/media/upload",
+    "POST",
+    { "X-Daydream-Media-Declare": "orig=1;thumb=123456" },
+    "{}",
+  ],
+  ["/api/v1/chat/media/upload", "POST", { "X-Daydream-Media-Declare": "thumb=1;orig=1" }, "{}"],
+]) {
+  const beforeCalls = calls;
+  await assert.rejects(
+    apiFetch(path, { method, headers, ...(body !== undefined ? { body } : {}) }),
+    /禁止保留请求头/,
+  );
+  assert.equal(calls, beforeCalls);
+}
+assert.equal(isGateLocked(), false);
+console.log("Media upload bridge headers whitelisted: 10/10");
 
 // Hold the reply until the bridge has actually accepted this request.
 async function dispatch(start) {
@@ -733,18 +835,73 @@ for (const stale of [false, true]) {
   await assert.rejects(pending.response);
   assert.equal(isGateLocked(), !stale);
 }
-for (const cancelled of [true, false]) {
-  let current = 7;
+{
   const cap = "a".repeat(43);
+  const recorded = [];
+  const probeRequest = {
+    entryUrl: services.platformOrigin,
+    overrides: {
+      authOrigin: services.authOrigin,
+      gitOrigin: services.gitOrigin,
+      oidcIssuerUrl: issuer,
+    },
+    checkServices: true,
+  };
+  const probeResult = {
+    ok: true,
+    instanceId: "a",
+    discoveredServices: services,
+    oidcIssuerUrl: issuer,
+    catalog: { enabled: false },
+    checks: {
+      platform: { status: "ok", httpStatus: 200 },
+      auth: { status: "ok", httpStatus: 200 },
+      git: { status: "ok", httpStatus: 200 },
+    },
+  };
+  const pins = [
+    {
+      kid: "root-1",
+      publicKeyBase64: "A".repeat(44),
+      sha256Fingerprint: "0".repeat(64),
+    },
+  ];
+  const cloned = {
+    immutableRepoId: "repo-1",
+    cloneUrlHttps: "https://git.example.test/org/repo-1",
+    worktreePath: "C:\\work\\repo-1",
+  };
   const bridge = bindNativeHost(cap, async (method, key, args) => {
     assert.equal(key, cap);
-    assert.deepEqual(args, [7, "a", "platform"]);
-    assert.equal(method, "openNativeSecretHeaderEditor");
-    if (!cancelled) current++;
-    return snapshot("a", current);
+    recorded.push([method, args]);
+    if (method === "probeInstance") return probeResult;
+    if (method === "updateCatalogTrustPins") return snapshot("a", 8);
+    if (method === "pickDirectory") return "C:\\work";
+    if (method === "cancelRepoOperation") return undefined;
+    if (method === "cloneExistingMiniAppRepo") return cloned;
+    if (method === "createAndCloneMiniAppRepo") return cloned;
+    throw Error(method);
   });
-  const result = await bridge.openNativeSecretHeaderEditor(7, "a", "platform");
-  assert.equal(result.connectionGeneration, cancelled ? 7 : 8);
+  assert.equal("openNativeSecretHeaderEditor" in bridge, false);
+  assert.equal(await bridge.probeInstance(7, probeRequest), probeResult);
+  assert.equal((await bridge.updateCatalogTrustPins(7, "a", pins)).connectionGeneration, 8);
+  assert.equal(await bridge.pickDirectory(7, "C:\\default"), "C:\\work");
+  assert.equal(await bridge.pickDirectory(7), "C:\\work");
+  assert.equal(await bridge.cancelRepoOperation(7, "task-1"), undefined);
+  assert.deepEqual(
+    await bridge.cloneExistingMiniAppRepo(7, "repo-1", "C:\\work", "task-2"),
+    cloned,
+  );
+  assert.deepEqual(await bridge.createAndCloneMiniAppRepo(7, "slug", "C:\\work", "task-3"), cloned);
+  assert.deepEqual(recorded, [
+    ["probeInstance", [7, probeRequest]],
+    ["updateCatalogTrustPins", [7, "a", pins]],
+    ["pickDirectory", [7, "C:\\default"]],
+    ["pickDirectory", [7]],
+    ["cancelRepoOperation", [7, "task-1"]],
+    ["cloneExistingMiniAppRepo", [7, "repo-1", "C:\\work", "task-2"]],
+    ["createAndCloneMiniAppRepo", [7, "slug", "C:\\work", "task-3"]],
+  ]);
 }
 connection = nativeA;
 configureDaydreamSdk(config);
@@ -849,16 +1006,16 @@ for (const order of ["reply-first", "event-first", "lost", "late-ack"]) {
       else throw { code: "CONNECTION_CHANGED" };
       return;
     }
-    if (method === "openNativeSecretHeaderEditor") {
+    if (method === "updateCatalogTrustPins") {
       writes++;
-      assert.deepEqual(args, [7, "a", "git"]);
+      assert.deepEqual(args, [7, "a", []]);
       subscriptions.clear();
       g = 8;
       const event = {
         kind: "connection_invalidated",
         oldGeneration: 7,
         newSnapshot: snapshot("a", 8),
-        reason: "profile_updated",
+        reason: "catalog_trust_updated",
       };
       if (order === "event-first" || order === "late-ack") old(event);
       if (order === "reply-first") paused = () => old(event);
@@ -872,15 +1029,15 @@ for (const order of ["reply-first", "event-first", "lost", "late-ack"]) {
   });
   await host.watchNativeConnection(
     bridge,
-    () => reset.push(g),
+    (options) => reset.push(options),
     (s) => rendered.push(s.connectionGeneration),
     assert.fail,
   );
   if (order === "lost")
-    await assert.rejects(bridge.openNativeSecretHeaderEditor(7, "a", "git"), {
+    await assert.rejects(bridge.updateCatalogTrustPins(7, "a", []), {
       code: "CONNECTION_CHANGED",
     });
-  else await bridge.openNativeSecretHeaderEditor(7, "a", "git");
+  else await bridge.updateCatalogTrustPins(7, "a", []);
   await tick();
   paused?.();
   if (g === 8) {
@@ -910,6 +1067,10 @@ for (const order of ["reply-first", "event-first", "lost", "late-ack"]) {
     [9],
   );
   assert(reset.length > 0);
+  assert(reset.every((options) => options && typeof options.wipeStorage === "boolean"));
+  assert.deepEqual(reset[0], { wipeStorage: true });
+  if (order === "lost") assert(reset.every((options) => options.wipeStorage === true));
+  else assert(reset.some((options) => options.wipeStorage === false));
 }
 console.log(
   "Host event order, lost notifications, late acknowledgements and no write replay passed",
@@ -1018,4 +1179,17 @@ handler = () => ({ status: 204, headers: {}, body: new ArrayBuffer(0) });
 assert.equal((await apiFetchBytes("/api/v1/catalog", 16)).length, 0);
 connection = nativeA;
 configureDaydreamSdk(config);
+const resetEvents = [];
+const stopResetEvents = host.onSessionReset((options) => resetEvents.push(options));
+configureDaydreamSdk(config);
+configureDaydreamSdk(config, { wipeStorage: false });
+clearLocalSession();
+clearLocalSession(false);
+stopResetEvents();
+assert.deepEqual(resetEvents, [
+  { wipeStorage: true },
+  { wipeStorage: false },
+  { wipeStorage: true },
+  { wipeStorage: false },
+]);
 console.log("Native HTTP(S) prefixes, private addresses, catalog bytes and isolation passed");

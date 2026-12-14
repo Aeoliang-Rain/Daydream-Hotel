@@ -5,7 +5,7 @@ import { getCookie } from "hono/cookie";
 import { z } from "zod";
 import type { AppConfig } from "../../config.js";
 import type { AppDatabase } from "../../db/index.js";
-import { mac, sessionCookie } from "../../lib/auth.js";
+import { mac, matches, nativeMarker, sessionCookie } from "../../lib/auth.js";
 import { ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
@@ -50,17 +50,31 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         "FORBIDDEN_ROLE",
       );
       const origin = req.headers.get("origin");
-      requireThat(
-        session &&
-          session.channel === "web_cookie" &&
-          !req.headers.has("authorization") &&
-          (!origin || origin === config.appOrigin),
-        403,
-        "FORBIDDEN_ROLE",
-      );
-      const token = getCookie(c, sessionCookie);
-      requireThat(token, 403, "FORBIDDEN_ROLE");
-      const csrf = mac(config.authSecret, `csrf:${token}`);
+      requireThat(session, 403, "FORBIDDEN_ROLE");
+      const activeSession = session;
+      const isNative = activeSession.channel === "native_rust";
+      const browserContextFree = ![...req.headers.keys()].some((name) => {
+        const key = name.toLowerCase();
+        return (
+          key === "cookie" || key === "origin" || key === "referer" || key.startsWith("sec-fetch-")
+        );
+      });
+      let csrf: string | null = null;
+      if (isNative) {
+        requireThat(nativeMarker(req.headers) && browserContextFree, 403, "FORBIDDEN_ROLE");
+      } else {
+        requireThat(
+          activeSession.channel === "web_cookie" &&
+            !config.singleOriginNative &&
+            !req.headers.has("authorization") &&
+            (!origin || origin === config.appOrigin),
+          403,
+          "FORBIDDEN_ROLE",
+        );
+        const token = getCookie(c, sessionCookie);
+        requireThat(token, 403, "FORBIDDEN_ROLE");
+        csrf = mac(config.authSecret, `csrf:${token}`);
+      }
       const write = <T>(f: (tx: Tx, s: State) => Promise<T>) =>
         db.transaction(async (tx) => {
           const s = await state(tx, i);
@@ -74,7 +88,14 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           await write(async (tx, s) => {
             if (await expired(tx, s)) await rotate(tx, s, false);
           });
-          return ok(c, { instanceId: i, userId: user.id, admin: a.admin, csrf });
+          const historyKeyTag = mac(config.authSecret, `chat-history:${activeSession.id}`);
+          return ok(c, {
+            instanceId: i,
+            userId: user.id,
+            admin: a.admin,
+            historyKeyTag,
+            csrf: isNative ? null : csrf,
+          });
         }
         if (path === "recalibrate") return ok(c, await recalibrate(db, a));
         if (kind === "events" && !action) return ok(c, await events(db, a, seq.parse(id)));
@@ -175,13 +196,18 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         }
         throw new ChatError(404, "RESOURCE_NOT_FOUND");
       }
-      requireThat(
-        req.method === "POST" &&
-          origin === config.appOrigin &&
-          req.headers.get("X-Daydream-CSRF") === csrf,
-        403,
-        "FORBIDDEN_ROLE",
-      );
+      requireThat(req.method === "POST", 403, "FORBIDDEN_ROLE");
+      if (isNative) {
+        requireThat(nativeMarker(req.headers) && browserContextFree, 403, "FORBIDDEN_ROLE");
+      } else {
+        requireThat(
+          csrf !== null &&
+            origin === config.appOrigin &&
+            matches(csrf, req.headers.get("X-Daydream-CSRF") ?? ""),
+          403,
+          "FORBIDDEN_ROLE",
+        );
+      }
       if (path === "media/upload") {
         const response = await upload(db, a, req, join(config.uploadDir, "chat"), q);
         return ok(c, response);

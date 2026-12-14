@@ -1,5 +1,6 @@
 import type {
   GuestErrorCode as ContractGuestErrorCode,
+  ErrorCode,
   GuestErrorPayload,
 } from "@daydream/contracts";
 
@@ -10,6 +11,13 @@ export type GuestErrorCode =
   | "NET_TIMEOUT"
   | "NET_RESPONSE_TOO_LARGE"
   | "NET_UPSTREAM_ERROR";
+
+type StructuredErrorCode =
+  | ErrorCode
+  | GuestErrorCode
+  | "REQUEST_FORBIDDEN"
+  | "SERVICE_UNAVAILABLE"
+  | "TIMEOUT";
 
 /** A single validation issue attached to a structured guest error. */
 export interface GuestErrorIssue {
@@ -58,13 +66,13 @@ function defaultRetryable(
 
 /** Structured error thrown by every SDK call that fails. */
 export class DaydreamError extends Error {
-  readonly code: GuestErrorCode;
+  readonly code: StructuredErrorCode;
   readonly status?: number;
   readonly retryable: boolean;
   readonly retryAfterMs?: number;
   readonly details?: GuestErrorDetails;
 
-  constructor(code: GuestErrorCode, message: string, options: DaydreamErrorOptions = {}) {
+  constructor(code: StructuredErrorCode, message: string, options: DaydreamErrorOptions = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "DaydreamError";
     this.code = code;

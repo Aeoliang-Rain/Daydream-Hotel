@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { oid, repository } from "./check-isolation-gate.mjs";
 export function sync(branch, run, evidence, repo = process.env.GITHUB_REPOSITORY) {
-  assert(branch === "core" && repository(repo));
+  assert(branch === "dev" && repository(repo));
   const git = (...args) => run("git", ...args);
   const [owner, project] = repo.split("/");
   assert(
