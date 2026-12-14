@@ -35,6 +35,66 @@ try {
     const [a, b] = bad.split("|");
     assert.throws(() => checkWorkflow(parse(yaml.replace(a, b))));
   }
+  for (const ref of ["v6", "a".repeat(39), "b".repeat(41), "g".repeat(40), "f".repeat(64)]) {
+    const candidate = parse(yaml);
+    candidate.jobs.deleted.steps.push({ uses: `example/tool@${ref}` });
+    assert.throws(() => checkWorkflow(candidate));
+  }
+  assert.throws(() =>
+    checkWorkflow(parse(yaml.replace("249970729cb0ef3589644e2896645e5dc5ba9c38", "f".repeat(40)))),
+  );
+  checkWorkflow(parse(yaml));
+  for (const mutate of [
+    (d) => {
+      d.env.GITHUB_EVENT_CREATED = "false";
+    },
+    (d) => {
+      d.env.GITHUB_TOKEN = "token";
+    },
+    (d) => {
+      d.env = {};
+    },
+    (d) => {
+      d.env = [];
+    },
+    (d) => {
+      d.env = null;
+    },
+    (d) => {
+      d.ENV = { FOO: "bar" };
+    },
+    (d) => {
+      d.jobs.full.env.GITHUB_TOKEN = "token";
+    },
+    (d) => {
+      d.jobs.deleted.env = { github_flag: "1" };
+    },
+    (d) => {
+      d.jobs.full.env = {};
+    },
+    (d) => {
+      d.jobs.full.steps[0].env.GITHUB_CUSTOM = "1";
+    },
+    (d) => {
+      d.jobs.full.steps[0].env.github_token = "token";
+    },
+    (d) => {
+      d.jobs.deleted.steps[0].env = { Github_Token: "token" };
+    },
+    (d) => {
+      d.jobs.deleted.steps[0].env = {};
+    },
+    (d) => {
+      d.jobs.deleted.steps[0].env = "invalid";
+    },
+    (d) => {
+      d.jobs.deleted.steps[0].ENV = { GITHUB_CUSTOM: "1" };
+    },
+  ]) {
+    const candidate = parse(yaml);
+    mutate(candidate);
+    assert.throws(() => checkWorkflow(candidate));
+  }
   const rules = JSON.parse(readFileSync("deploy/github/main-branch-ruleset.json"));
   assert.deepEqual(rules.conditions, { ref_name: { include: ["refs/heads/main"], exclude: [] } });
   assert.deepEqual(rules.bypass_actors, []);
@@ -100,8 +160,8 @@ try {
     EXPECTED_REPO_ID: "42",
     GITHUB_REPOSITORY_ID: "42",
     GITHUB_EVENT_NAME: "push",
-    GITHUB_EVENT_CREATED: "false",
-    GITHUB_EVENT_DELETED: "false",
+    EVENT_CREATED: "false",
+    EVENT_DELETED: "false",
     GITHUB_REF: "refs/heads/core",
     BEFORE: base,
     AFTER: s,
@@ -111,7 +171,7 @@ try {
     ...patch,
   });
   const main = "refs/heads/main";
-  const root = event(base, { BEFORE: zero, GITHUB_EVENT_CREATED: "true" });
+  const root = event(base, { BEFORE: zero, EVENT_CREATED: "true" });
   const pull = event(merge, {
     PR_BASE: base,
     GITHUB_HEAD_REF: "core",
@@ -126,28 +186,29 @@ try {
   for (const bad of [
     { BOOTSTRAP_ROOT_SHA: head },
     { EXPECTED_REPO_ID: "43" },
-    { GITHUB_EVENT_CREATED: undefined },
-    { GITHUB_EVENT_DELETED: undefined },
-    { GITHUB_EVENT_CREATED: "false" },
+    { EVENT_CREATED: undefined },
+    { EVENT_DELETED: undefined },
+    { EVENT_CREATED: "false" },
     { BEFORE: head },
     { AFTER: head },
     { GITHUB_REF: "refs/heads/test" },
   ])
     await assert.rejects(gate({ ...root, ...bad }));
   assert.equal(await gate(event(base, { BEFORE: head })), "aligned");
-  assert.equal(await gate(event(zero, { GITHUB_EVENT_DELETED: "true" })), "deleted");
-  await assert.rejects(gate(event(zero, { GITHUB_EVENT_DELETED: "true", BEFORE: zero })));
+  assert.equal(await gate(event(zero, { EVENT_DELETED: "true" })), "deleted");
+  await assert.rejects(gate(event(zero, { EVENT_DELETED: "true", BEFORE: zero })));
   point(head);
   assert.equal(await gate(event(head)), "core");
   git("update-ref", `${tracking}main`, head);
   await assert.rejects(
-    gate(event(head, { GITHUB_EVENT_CREATED: "true", BEFORE: zero, BOOTSTRAP_ROOT_SHA: head })),
+    gate(event(head, { EVENT_CREATED: "true", BEFORE: zero, BOOTSTRAP_ROOT_SHA: head })),
   );
   git("update-ref", `${tracking}main`, base);
   git("update-ref", `${tracking}pr-merge`, merge);
   await assert.rejects(gate(pull, pr));
   point(merge);
   assert.equal(await gate(pull, pr), "merge");
+  assert.equal(await gate({ ...pull, AFTER: head }, pr), "merge");
   for (const patch of [
     { SAME_REPO: "false" },
     { PR_BASE: change },

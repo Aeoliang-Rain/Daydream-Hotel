@@ -9,11 +9,43 @@ import {
   authenticatedBlob,
   clearLocalSession,
   configureDaydreamSdk,
+  createSocialActions,
   invalidateAuthenticatedAsset,
   isGateLocked,
   passkeyAvailable,
   retainAuthenticatedAsset,
 } from "../packages/sdk/dist/host.js";
+import { testPort } from "./test-ports.mjs";
+for (const drawer of [true, { deprecated: true, code: "DEPRECATED_COMMENT_DRAWER" }]) {
+  const actions = createSocialActions(async (op, args) => {
+    assert.equal(op, "drawer");
+    assert.deepEqual(args, {});
+    return drawer;
+  });
+  assert.deepEqual(await actions.openCommentDrawer(), drawer);
+}
+const card = { title: "Example", summary: "A summary" };
+for (const reply of [
+  { ok: true, messageId: "m", eventSeq: "9007199254740993" },
+  ...[
+    "SHARE_FORBIDDEN_UNPUBLISHED",
+    "SHARE_CANCELLED",
+    "SHARE_RATE_LIMITED",
+    "CONNECTION_CHANGED",
+    "CHAT_UNAVAILABLE",
+  ].map((code) => ({ ok: false, code })),
+]) {
+  const actions = createSocialActions(async (op, args) => {
+    assert.equal(op, "requestShareCard");
+    assert.deepEqual(args, card);
+    return reply;
+  });
+  assert.deepEqual(await actions.requestShareCard(card), reply);
+}
+const invalidActions = createSocialActions(async () => ({ ok: true }));
+await assert.rejects(invalidActions.openCommentDrawer());
+await assert.rejects(invalidActions.requestShareCard(card));
+
 const id = "01234567-89ab-4cde-8fab-0123456789ab";
 const file = `/api/v1/files/${id}`;
 const me = "/api/v1/auth/me";
@@ -592,7 +624,7 @@ const server = createServer((req, res) => {
   res.writeHead(Number(req.url.split("/").pop()) || 200, { location: "/target" });
   res.end();
 });
-server.listen(0, "127.0.0.1");
+server.listen(testPort(40), "127.0.0.1");
 await once(server, "listening");
 try {
   const url = `http://127.0.0.1:${server.address().port}`;

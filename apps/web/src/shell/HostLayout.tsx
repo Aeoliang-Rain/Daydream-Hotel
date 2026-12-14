@@ -1,20 +1,18 @@
 import { resolveApiUrl, useCurrentUser, useMembers } from "@daydream/sdk/host";
-import { Button, DaydreamBrandIcon } from "@daydream/ui";
+import { DaydreamBrandIcon } from "@daydream/ui";
 import {
-  Activity,
-  ChevronRight,
-  LayoutGrid,
-  Moon,
-  ShieldCheck,
-  Sun,
-  UserRound,
-} from "lucide-react";
+  PulseRegular as Activity,
+  ChevronRightRegular as ChevronRight,
+  AppsRegular as LayoutGrid,
+  ShieldCheckmarkRegular as ShieldCheck,
+  PersonRegular as UserRound,
+} from "@fluentui/react-icons";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { MemberAvatar } from "./MemberAvatar.js";
+import { ThemeMenu } from "./ThemeMenu.js";
 import { formatRelativeTime, useActivityFeedQuery } from "./queries.js";
 import { useRegistry } from "./registry.js";
-import { useShellStore } from "./store.js";
 
 const NAV_ITEMS = [
   { path: "/", label: "灵感大堂", icon: LayoutGrid },
@@ -29,7 +27,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
   const registry = useRegistry();
   const getMiniAppBySlug = (slug: string) => registry.data?.plugins.find((p) => p.slug === slug);
   const navigate = useNavigate();
-  const { theme, toggleTheme } = useShellStore();
+
   const feedQuery = useActivityFeedQuery(6);
   const recentFeed = feedQuery.data?.pages[0]?.data ?? [];
   const isLobbyRoute = location.pathname === "/";
@@ -51,19 +49,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={toggleTheme}
-            aria-label={theme === "dark" ? "切换至浅色模式" : "切换至深色模式"}
-          >
-            {theme === "dark" ? (
-              <Sun size={16} strokeWidth={1.75} />
-            ) : (
-              <Moon size={16} strokeWidth={1.75} />
-            )}
-          </Button>
+          <ThemeMenu compact />
           <button
             type="button"
             onClick={() => navigate("/account")}
@@ -111,7 +97,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
                       : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
                   }`}
                 >
-                  <IconComp size={16} strokeWidth={1.75} />
+                  <IconComp width={16} height={16} />
                   <span>{item.label}</span>
                 </button>
               );
@@ -120,21 +106,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
         </div>
 
         <div className="space-y-3 border-t border-border pt-3">
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="flex h-9 w-full items-center justify-between rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-2">
-              {theme === "dark" ? (
-                <Sun size={15} strokeWidth={1.75} />
-              ) : (
-                <Moon size={15} strokeWidth={1.75} />
-              )}
-              <span>{theme === "dark" ? "当前深色主题" : "当前浅色主题"}</span>
-            </span>
-            <span className="text-xs text-muted-foreground">切换</span>
-          </button>
+          <ThemeMenu />
 
           <div className="flex items-center justify-between gap-2 px-1">
             <button
@@ -155,7 +127,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
               </div>
             </button>
             <span className="text-muted-foreground" title="成员鉴权已开启">
-              <ShieldCheck size={15} strokeWidth={1.75} />
+              <ShieldCheck width={15} height={15} />
             </span>
           </div>
         </div>
@@ -175,7 +147,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
               className="inline-flex items-center gap-0.5 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
             >
               <span>全部</span>
-              <ChevronRight size={13} strokeWidth={1.75} />
+              <ChevronRight width={13} height={13} />
             </button>
           </div>
 
@@ -233,7 +205,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
                 active ? "text-accent" : "text-muted-foreground"
               }`}
             >
-              <IconComp size={18} strokeWidth={1.75} />
+              <IconComp width={18} height={18} />
               <span>{item.label}</span>
             </button>
           );

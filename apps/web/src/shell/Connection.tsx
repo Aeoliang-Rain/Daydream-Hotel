@@ -18,13 +18,19 @@ import {
   Button,
   toast,
 } from "@daydream/ui";
+import { MessageBar, MessageBarBody, Text } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 export function Connection({ signedIn = false }: { signedIn?: boolean }) {
   const [info, set] = useState<DaydreamConnectionInfo | null>(null);
   useEffect(() => {
     if (supportsBridgeConnectionSettings()) void readBridgeConnectionInfo().then(set);
   }, []);
-  if (bridgeNeedsUpgrade()) return <p role="alert">连接已锁定，请升级原生客户端。</p>;
+  if (bridgeNeedsUpgrade())
+    return (
+      <MessageBar intent="error">
+        <MessageBarBody>连接已锁定，请升级原生客户端。</MessageBarBody>
+      </MessageBar>
+    );
   if (!supportsBridgeConnectionSettings()) return null;
   const change = async () => {
     try {
@@ -43,7 +49,7 @@ export function Connection({ signedIn = false }: { signedIn?: boolean }) {
   );
   return (
     <div className="space-y-2 py-3 text-xs">
-      <p>{info ? `${info.origin} · ${info.headerName}` : "请在客户端配置连接"}</p>
+      <Text block>{info ? `${info.origin} · ${info.headerName}` : "请在客户端配置连接"}</Text>
       {signedIn ? (
         <AlertDialog>
           <AlertDialogTrigger asChild>{action}</AlertDialogTrigger>

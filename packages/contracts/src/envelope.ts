@@ -23,10 +23,12 @@ export function apiPaginatedSuccessSchema<T extends z.ZodTypeAny>(itemSchema: T)
   });
 }
 
-export const ApiErrorEnvelopeSchema = z.object({
-  ok: z.literal(false),
-  error: ApiErrorBodySchema,
-});
+export const ApiErrorEnvelopeSchema = z
+  .object({
+    ok: z.literal(false),
+    error: ApiErrorBodySchema,
+  })
+  .strict();
 
 export interface ApiSuccess<T> {
   ok: true;

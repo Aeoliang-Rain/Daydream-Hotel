@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { bundleMeta, describePlugin, registryDigest } from "../packages/contracts/dist/index.js";
+import { testPort } from "./test-ports.mjs";
 
 import { compileBox } from "./plugin-build.mjs";
 import { sessions } from "./test-sessions.mjs";
@@ -34,14 +35,22 @@ const classes =
 const source = `import * as R from "react"
 import * as DOM from "react-dom"
 import * as SDK from "@daydream/sdk"
-import {Heart} from "lucide-react"
+import {HeartRegular as Heart} from "@fluentui/react-icons"
 let counter=0
 export default function Room(){
  const [count,set]=R.useState(0)
  const [show,toggle]=R.useState(true)
+ const social=SDK.useSocialActions()
+ R.useLayoutEffect(()=>{
+ if(!window.firstTheme){
+ const el=document.querySelector(".dh-surface")
+ window.firstTheme=[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()]
+ social.requestShareCard({title:"Room",summary:"Test"}).then(result=>window.share=result.code)
+ }
+ },[])
  const kv=SDK.useMiniAppKV("probe",{defaultValue:null})
  return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
- R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{strokeWidth:1.75})),
+ R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),
  R.createElement("button",{id:"submit"},"ok"+count),
  R.createElement("button",{type:"button",id:"hide",onClick:()=>toggle(false)},"hide"),
  show&&R.createElement(SDK.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
@@ -52,10 +61,7 @@ async function compileFixture() {
   const entry = join(dir, "index.tsx");
   try {
     writeFileSync(entry, source);
-    writeFileSync(
-      join(dir, "style.css"),
-      "body{color:rgb(12, 13, 14)} .dark body{color:rgb(200, 201, 202)}",
-    );
+    writeFileSync(join(dir, "style.css"), "#probe-style{color:var(--colorNeutralForeground1)}");
     const result = await compileBox({ dir, sources: [entry], deps: [] });
     for (const token of classes.split(" "))
       assert(result.css.includes(`.${token.replaceAll(":", "\\:")}`), token);
@@ -272,6 +278,18 @@ const trap = createServer((req, res) => {
   unauthorized.push(req.url);
   res.end();
 });
+const discussion = {
+  appSlug: "probe",
+  targetKey: "root",
+  reactions: { counts: { flame: 1, sparkles: 2, thumb_up: 3, heart: 4 }, viewerReacted: [] },
+  comments: Array.from({ length: 32 }, (_, i) => ({
+    id: crypto.randomUUID(),
+    author: user,
+    content: `留言 ${i + 1}`,
+    createdAt: user.createdAt,
+    canDelete: false,
+  })),
+};
 const site = createServer(async (req, res) => {
   const url = req.url;
   requests.push(url);
@@ -316,7 +334,7 @@ const site = createServer(async (req, res) => {
               : url.includes("/kv/")
                 ? { value: keep, version: 1 }
                 : url.includes("summary")
-                  ? { comments: [], reactions: { counts: {}, viewerReacted: [] } }
+                  ? discussion
                   : [];
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, data, meta: { hasMore: false, nextCursor: null } }));
@@ -337,7 +355,7 @@ const site = createServer(async (req, res) => {
   res.end(readFileSync(join(useNative ? process.env.TEST_NATIVE_DIR : "apps/web/dist", path)));
 });
 for (const server of [site, trap]) {
-  server.listen(0, "127.0.0.1");
+  server.listen(testPort(server === site ? 50 : 52), "127.0.0.1");
   await once(server, "listening");
 }
 const base = `http://127.0.0.1:${site.address().port}`;
@@ -349,6 +367,7 @@ const browser =
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
   ].find(existsSync);
+const debugPort = testPort(51);
 const child = spawn(
   browser,
   [
@@ -359,33 +378,105 @@ const child = spawn(
     "--disable-background-networking",
     "--disable-sync",
     "--no-first-run",
-    "--remote-debugging-port=0",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--no-default-browser-check",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--disable-extensions",
+    "--disable-component-update",
+    "--no-service-autorun",
+    "--edge-skip-compat-layer-relaunch",
+    "--disable-features=msForceBrowserSignIn,Translate,MediaRouter,OptimizationHints",
+    `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profile}`,
     "about:blank",
   ],
-  { windowsHide: true, stdio: "ignore" },
+  { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
 );
+let spawnError = null;
+child.on("error", (err) => {
+  spawnError = err;
+});
+let launchPhase = true;
+let launchStderr = "";
+let stderrPort = null;
+child.stderr?.setEncoding("utf8");
+child.stderr?.on("data", (chunk) => {
+  if (!launchPhase) return;
+  launchStderr = (launchStderr + chunk).slice(-8192);
+  if (!stderrPort) {
+    const match = launchStderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (parsed > 0 && parsed <= 65535) stderrPort = parsed;
+    }
+  }
+});
 let ws;
 let step = "launch";
 try {
-  const poll = async (fn) => {
-    for (let i = 0; i < 150; i++) {
+  const poll = async (fn, limit = 150) => {
+    for (let i = 0; i < limit; i++) {
       const result = await fn();
       if (result) return result;
       await sleep(60);
     }
+    if (step === "launch" && launchStderr.trim()) console.error(launchStderr.trim());
     throw Error(`timeout ${step}`);
   };
-  const port = await poll(() => {
+  const port = await poll(async () => {
+    if (spawnError) throw spawnError;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      if (child.stderr && !child.stderr.readableEnded) {
+        const ac = new AbortController();
+        await Promise.race([
+          new Promise((resolve) => child.stderr.once("end", resolve)),
+          sleep(100, undefined, { signal: ac.signal }).catch(() => {}),
+        ]);
+        ac.abort();
+      }
+      const detail = launchStderr.trim();
+      throw Error(
+        `browser exited during launch (code=${child.exitCode}, signal=${child.signalCode})${detail ? `\n${detail}` : ""}`,
+      );
+    }
+    let candidatePort = debugPort;
+    if (!candidatePort) {
+      try {
+        const line = readFileSync(join(profile, "DevToolsActivePort"), "utf8")
+          .split(/\r?\n/)[0]
+          ?.trim();
+        if (line && /^\d+$/.test(line)) {
+          const parsed = Number(line);
+          if (parsed > 0 && parsed <= 65535) candidatePort = parsed;
+        }
+      } catch {
+        /* DevToolsActivePort may not exist yet */
+      }
+      if (!candidatePort && stderrPort) candidatePort = stderrPort;
+    }
+    if (!candidatePort) return null;
     try {
-      return readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0];
+      const response = await fetch(`http://127.0.0.1:${candidatePort}/json/list`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      if (!response.ok) return null;
+      const list = await response.json();
+      return Array.isArray(list) && list.some((page) => page.type === "page")
+        ? candidatePort
+        : null;
     } catch {
       return null;
     }
-  });
+  }, 250);
   const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
   await once(ws, "open");
+  launchPhase = false;
+  launchStderr = "";
   let id = 0;
   let frame;
   let session;
@@ -501,6 +592,38 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await navigate("/");
   await poll(() => evaluate('document.body.innerText.includes("Test Room")'));
   assert(!network.some((p) => /guest-runtime|password-|\/bundle|\/assets\/miniapps/.test(p)));
+  const press = async (key, code) => {
+    for (const type of ["keyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", {
+        type,
+        key,
+        code: key,
+        windowsVirtualKeyCode: code,
+        ...(type === "keyDown" && key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
+      });
+  };
+  const menuButton = '[aria-label="选择主题"]';
+  const themeState = `(()=>{const e=document.querySelector(".dh-surface");const s=getComputedStyle(e);
+    return [e.dataset.theme,...["colorBrandBackground","colorNeutralBackground1","colorNeutralForeground1","fontFamilyBase","borderRadiusMedium","shadow4"].map(k=>s.getPropertyValue("--"+k).trim())]})()`;
+  const chooseTheme = async (mode) => {
+    await evaluate(
+      `[...document.querySelectorAll('${menuButton}')].find(b=>b.getClientRects().length).click()`,
+    );
+    await poll(() => evaluate('!!document.querySelector("[role=menuitemradio]")'));
+    assert(
+      await evaluate(`(()=>{const m=document.querySelector("[role=menu]");const r=m.getBoundingClientRect();
+    return !!m.closest(".fui-MenuPopover")&&!document.querySelector("#root").contains(m)&&!!m.closest(".fui-FluentProvider")&&m.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})()`),
+    );
+    await evaluate(
+      `[...document.querySelectorAll("[role=menuitemradio]")].find(i=>i.innerText.trim()==="${{ light: "浅色", dark: "深色", highContrast: "高对比度" }[mode]}").click()`,
+    );
+    await poll(() =>
+      evaluate(
+        `document.documentElement.dataset.theme==="${mode}"&&!document.querySelector("[role=menu]")`,
+      ),
+    );
+  };
+  await chooseTheme("light");
   async function rendered() {
     await poll(() =>
       guest(
@@ -513,8 +636,20 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     );
     assert(
       await guest(
-        `(()=>{const e=document.querySelector("#probe-style"),s=getComputedStyle(e);return s.display==="grid"&&s.gap==="12px"&&s.padding==="16px"&&s.fontSize==="14px"&&s.fontWeight==="600"&&s.alignItems==="center"&&e.querySelector("svg").getAttribute("stroke-width")==="1.75"})()`,
+        `(()=>{const e=document.querySelector("#probe-style"),s=getComputedStyle(e);return s.display==="grid"&&s.gap==="12px"&&s.padding==="16px"&&s.fontSize==="14px"&&s.fontWeight==="600"&&s.alignItems==="center"&&!!e.querySelector("svg path")})()`,
       ),
+    );
+    const state = await evaluate(themeState);
+    assert(state.slice(1).every(Boolean));
+    assert.match(state[4], /Microsoft YaHei UI.*PingFang SC/);
+    assert.deepEqual(await guest("firstTheme"), state.slice(0, 2));
+    assert.deepEqual(await guest(themeState), state);
+    await poll(() => guest("window.share!==undefined"));
+    assert.equal(
+      await guest("window.share"),
+      (await evaluate("location.search.includes('sandbox')"))
+        ? "SHARE_FORBIDDEN_UNPUBLISHED"
+        : "CHAT_UNAVAILABLE",
     );
     assert.equal(await guest("typeof __DAYDREAM_BRIDGE__"), "undefined");
     assert(
@@ -526,7 +661,130 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   step = "official";
   await navigate("/app/probe");
   await rendered();
-  const policy = await evaluate('document.querySelector("iframe").srcdoc');
+  step = "live themes";
+  const colors = new Set();
+  for (const mode of ["light", "dark", "highContrast", "light"]) {
+    await chooseTheme(mode);
+    const state = await evaluate(themeState);
+    await poll(async () => JSON.stringify(await guest(themeState)) === JSON.stringify(state));
+    colors.add(state.slice(1, 4).join());
+    assert.equal(await guest("firstTheme[0]"), "light");
+    assert.equal(await evaluate("transfers"), 1);
+  }
+  assert.equal(colors.size, 3);
+  await send("Emulation.setEmulatedMedia", {
+    features: [{ name: "forced-colors", value: "active" }],
+  });
+  await poll(() =>
+    evaluate(
+      'matchMedia("(forced-colors: active)").matches&&document.documentElement.dataset.theme==="highContrast"',
+    ),
+  );
+  await poll(() => guest('document.documentElement.dataset.theme==="highContrast"'));
+  await send("Emulation.setEmulatedMedia", { features: [] });
+  await poll(() => guest('document.documentElement.dataset.theme==="light"'));
+  for (const width of [360, 767, 768, 1280]) {
+    step = `drawer ${width}x800`;
+    const mobile = width < 768;
+    await send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile,
+    });
+    await send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 24 } });
+    await poll(() =>
+      evaluate(
+        `innerWidth===${width}&&innerHeight===800&&document.documentElement.scrollWidth<=innerWidth`,
+      ),
+    );
+    if (width === 360) {
+      await chooseTheme("dark");
+      await chooseTheme("light");
+    }
+    await evaluate(
+      `window.drawerButton=document.querySelector('[aria-label="展开或收起评论与表态抽屉"]'); drawerButton.focus()`,
+    );
+    await press("Enter", 13);
+    await poll(() =>
+      evaluate(`!!document.activeElement.closest(".fui-OverlayDrawer")&&
+      document.querySelector('[aria-label="成员留言"]')?.innerText.includes("留言 32")`),
+    );
+    await evaluate(`window.panel=document.querySelector(".fui-OverlayDrawer");
+      window.list=panel.querySelector('[aria-label="成员留言"]');
+      window.editor=panel.querySelector("form input");
+      window.dismiss=panel.querySelector('[aria-label="关闭互动抽屉"]');
+      window.submitComment=panel.querySelector("form button");
+      Promise.all(panel.getAnimations().map(a=>a.finished)).then(()=>true)`);
+    const bounds =
+      await evaluate(`(()=>{const r=panel.getBoundingClientRect(),s=getComputedStyle(panel);
+      return [r.left,r.top,r.width,r.height,r.right,r.bottom,parseFloat(s.paddingBottom),s.maxHeight]})()`);
+    const [left, top, w, h, right, bottom, padding, maxHeight] = bounds;
+    assert.equal(right, width);
+    assert.equal(bottom, 800);
+    if (mobile) {
+      assert.equal(left, 0);
+      assert.equal(w, width);
+      assert(top >= 160 && h > 0 && h <= 640);
+      assert.equal(maxHeight, "640px");
+      assert.equal(padding, 24);
+    } else {
+      assert.equal(left, width - 320);
+      assert.equal(w, 320);
+      assert.equal(top, 0);
+      assert.equal(h, 800);
+      assert.equal(padding, 0);
+    }
+    const usable = `(()=>{const hit=e=>{const r=e.getBoundingClientRect();
+      return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight-${padding}&&
+        e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))};
+      return !document.querySelector("#root").contains(panel)&&
+        [dismiss,editor,submitComment,...panel.querySelectorAll('button[type="button"]')].every(hit)&&
+        list.clientHeight>0&&list.scrollHeight>list.clientHeight&&getComputedStyle(list).overflowY==="auto"&&
+        list.getBoundingClientRect().bottom<=editor.getBoundingClientRect().top})()`;
+    await press("Tab", 9);
+    assert(await evaluate("panel.contains(document.activeElement)"));
+    await evaluate("editor.focus(); editor.select()");
+    await send("Input.insertText", { text: `反馈${width}` });
+    await poll(() =>
+      evaluate(
+        `document.activeElement===editor&&editor.value==="反馈${width}"&&!submitComment.disabled`,
+      ),
+    );
+    assert(await evaluate(usable), step);
+    await evaluate("list.scrollTop=list.scrollHeight");
+    await poll(() =>
+      evaluate("list.scrollTop>0&&list.scrollTop+list.clientHeight>=list.scrollHeight-1"),
+    );
+    assert(await evaluate(usable), step);
+    if (width === 360 || width === 768) await press("Escape", 27);
+    else await evaluate("dismiss.click()");
+    await poll(() =>
+      evaluate(
+        '!document.querySelector(".fui-OverlayDrawer")&&document.activeElement===drawerButton',
+      ),
+    );
+    console.log(
+      step,
+      mobile ? "bottom" : "end",
+      JSON.stringify(bounds),
+      "scroll, input, focus and close verified",
+    );
+  }
+  await send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  await send("Emulation.clearDeviceMetricsOverride");
+  console.log(
+    "Fluent menu portal, fonts, 360px, forced colors, initial and live guest tokens verified",
+  );
+  const policy = await guest(
+    'document.querySelector("meta[http-equiv=Content-Security-Policy]").content',
+  );
+  assert.equal(
+    await guest(
+      "(()=>{try{new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));return true}catch{return false}})()",
+    ),
+    false,
+  );
   for (const item of ["connect-src 'none'", "form-action 'none'", "worker-src 'none'"])
     assert(policy.includes(item));
   assert(!policy.includes("unsafe-eval"));
@@ -638,7 +896,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     assert.equal(writes.at(-1)["x-daydream-sandbox-gen"], "1");
     await evaluate('document.querySelector("[aria-label=关闭小程序返回大堂]").click()');
     await poll(() => evaluate('!document.querySelector("iframe")'));
-    await evaluate('document.querySelector("[aria-label^=切换至]").click()');
+    await chooseTheme(single ? "dark" : "light");
     await click("开发沙盒");
     await rendered();
     assert.equal(
@@ -647,6 +905,34 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     );
   }
   await account();
+  step = "dialog focus";
+  await evaluate(
+    `window.openerButton=[...document.querySelectorAll("button")].find(b=>b.innerText==="清空沙盒数据重测");openerButton.focus()`,
+  );
+  assert(await evaluate("document.activeElement===openerButton"));
+  await press("Enter", 13);
+  await poll(() => enabled("确认清空"));
+  await poll(() => evaluate('!!document.activeElement.closest("[role=alertdialog]")'));
+  assert(
+    await evaluate(`(()=>{const d=document.querySelector("[role=alertdialog]");const r=d.getBoundingClientRect();
+    window.firstControl=document.activeElement;
+    return d.classList.contains("fui-DialogSurface")&&!document.querySelector("#root").contains(d)&&d.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})()`),
+  );
+  step = "dialog Tab";
+  await press("Tab", 9);
+  await poll(() =>
+    evaluate(
+      `(()=>{const a=document.activeElement,s=getComputedStyle(a);return a!==firstControl&&!!a.closest("[role=alertdialog]")&&a.matches(":focus-visible")&&(s.outlineStyle!=="none"||getComputedStyle(a,"::after").borderTopStyle!=="none")})()`,
+    ),
+  );
+  step = "dialog restore";
+  await click("取消");
+  await poll(() =>
+    evaluate(
+      '!document.querySelector("[role=alertdialog]")&&document.activeElement===openerButton',
+    ),
+  );
+  console.log("Fluent dialog portal, top hit, keyboard focus and restoration verified");
   const samePage = await evaluate("performance.timeOrigin");
   for (const mode of ["competing", "expired", "lost", "pending"]) {
     step = `clear ${mode}`;
@@ -909,8 +1195,31 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   throw e;
 } finally {
   ws?.close();
-  child.kill();
-  if (child.exitCode === null && child.signalCode === null) await once(child, "exit");
+  try {
+    child.kill();
+  } catch {}
+  if (!spawnError && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise((resolve) => child.once("exit", () => resolve("exit")));
+    const ac = new AbortController();
+    const outcome = await Promise.race([
+      exited,
+      sleep(2000, "timeout", { signal: ac.signal }).catch(() => "aborted"),
+    ]);
+    ac.abort();
+    if (outcome === "timeout" && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        const killAc = new AbortController();
+        await Promise.race([
+          exited,
+          sleep(2000, "timeout", { signal: killAc.signal }).catch(() => "aborted"),
+        ]);
+        killAc.abort();
+      }
+    }
+  }
   for (const server of [site, trap]) {
     server.closeAllConnections();
     server.close();

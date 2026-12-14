@@ -10,8 +10,8 @@ import type {
 } from "@daydream/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { toast } from "sonner";
 import { rpc } from "./guest.js";
+import { toast } from "./notifications.js";
 import { DaydreamApiError, maxUploadBytes, resolveFileUrl as resolveApiUrl } from "./public.js";
 function bound(extra: unknown[], options?: unknown) {
   if (
@@ -320,7 +320,7 @@ export function useSocialActions(...extra: []) {
   const queryClient = useQueryClient();
 
   function openCommentDrawer(params?: OpenCommentDrawerParams) {
-    host.openCommentDrawer(params);
+    return host.openCommentDrawer(params);
   }
 
   async function announceToLobby(
@@ -335,6 +335,7 @@ export function useSocialActions(...extra: []) {
 
   return {
     openCommentDrawer,
+    requestShareCard: host.requestShareCard,
     announceToLobby,
   };
 }

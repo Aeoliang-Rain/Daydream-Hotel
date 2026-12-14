@@ -1,10 +1,12 @@
-import { configureDaydreamSdk } from "@daydream/sdk/host";
+import { configureDaydreamSdk, setNotificationSink } from "@daydream/sdk/host";
+import { toast } from "@daydream/ui";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import "./styles/globals.css";
 
+setNotificationSink((intent, text) => toast[intent](text));
 const uploadMb = import.meta.env.VITE_MAX_UPLOAD_SIZE_MB ?? "15";
 if (!/^(?:[1-9]|1\d|2[0-5])$/.test(uploadMb)) throw new Error("上传上限必须为 1 至 25 MiB 的整数");
 const web = ["http:", "https:"].includes(location.protocol);

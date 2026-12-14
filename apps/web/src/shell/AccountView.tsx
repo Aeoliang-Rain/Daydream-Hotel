@@ -29,21 +29,21 @@ import {
   toast,
 } from "@daydream/ui";
 import {
+  CopyRegular as Copy,
+  FingerprintRegular as Fingerprint,
+  KeyRegular as KeyRound,
+  SignOutRegular as LogOut,
+  AddRegular as Plus,
+  ShieldCheckmarkRegular as ShieldCheck,
+  DeleteRegular as Trash2,
+  ArrowUploadRegular as Upload,
+  PeopleRegular as Users,
+} from "@fluentui/react-icons";
+import {
   type PublicKeyCredentialCreationOptionsJSON,
   startRegistration,
 } from "@simplewebauthn/browser";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Copy,
-  Fingerprint,
-  KeyRound,
-  LogOut,
-  Plus,
-  ShieldCheck,
-  Trash2,
-  Upload,
-  Users,
-} from "lucide-react";
 import { type ChangeEvent, type FormEvent, useRef, useState } from "react";
 import { Connection } from "./Connection.js";
 import { MemberAvatar } from "./MemberAvatar.js";
@@ -255,14 +255,14 @@ export function AccountView({
 
             <div className="flex items-center gap-2">
               <Badge variant="secondary">
-                <ShieldCheck size={13} strokeWidth={1.75} />
+                <ShieldCheck width={13} height={13} />
                 <span>账号与安全</span>
                 <a className="underline" href="/api/v1/meta/source">
                   关于与源码
                 </a>
               </Badge>
               <Button type="button" variant="outline" size="sm" onClick={handleLogout}>
-                <LogOut size={14} strokeWidth={1.75} />
+                <LogOut width={14} height={14} />
                 <span>退出登录</span>
               </Button>
             </div>
@@ -284,7 +284,7 @@ export function AccountView({
               disabled={isUploading || updateProfileMutation.isPending}
               onClick={() => fileInputRef.current?.click()}
             >
-              <Upload size={14} strokeWidth={1.75} />
+              <Upload width={14} height={14} />
               <span>{isUploading ? "处理并上传中..." : "上传新头像"}</span>
             </Button>
             {me.avatarFileId && (
@@ -344,7 +344,7 @@ export function AccountView({
                 onClick={handleBindPasskey}
                 className="shrink-0"
               >
-                <Fingerprint size={15} strokeWidth={1.75} />
+                <Fingerprint width={15} height={15} />
                 <span>{isBindingPasskey ? "等待设备确认..." : "绑定当前设备 Passkey"}</span>
               </Button>
             </div>
@@ -370,7 +370,7 @@ export function AccountView({
                           size="icon"
                           aria-label={`解绑 ${pk.name}`}
                         >
-                          <Trash2 size={15} strokeWidth={1.75} />
+                          <Trash2 width={15} height={15} />
                         </Button>
                       </AlertDialogTrigger>
                       <AlertDialogContent>
@@ -419,7 +419,7 @@ export function AccountView({
                 !currentPassword || newPassword.length < 8 || updateProfileMutation.isPending
               }
             >
-              <KeyRound size={14} strokeWidth={1.75} />
+              <KeyRound width={14} height={14} />
               <span>更新密码</span>
             </Button>
           </form>
@@ -432,7 +432,7 @@ export function AccountView({
           <div className="flex items-center justify-between">
             <CardTitle>成员名录</CardTitle>
             <Badge variant="secondary">
-              <Users size={13} strokeWidth={1.75} />
+              <Users width={13} height={13} />
               <span className="tabular-nums">{members.length} 位活跃成员</span>
             </Badge>
           </div>
@@ -499,7 +499,7 @@ export function AccountView({
                   placeholder="备注（如：新成员）"
                 />
                 <Button type="submit" className="shrink-0">
-                  <Plus size={15} strokeWidth={1.75} />
+                  <Plus width={15} height={15} />
                   <span>签发邀请码</span>
                 </Button>
               </div>
@@ -535,7 +535,7 @@ export function AccountView({
                         toast.success(`已复制邀请码 ${inv.code}`);
                       }}
                     >
-                      <Copy size={13} strokeWidth={1.75} />
+                      <Copy width={13} height={13} />
                       <span>复制</span>
                     </Button>
                     {inv.isUsable && (

@@ -28,10 +28,7 @@ describe("Daydream Hotel Web Host & MiniApp Registry Specification", () => {
     expect(REACTION_TYPES).toEqual(["flame", "sparkles", "thumb_up", "heart"]);
     for (const preset of MINIAPP_ACCENT_PRESETS) {
       const token = ACCENT_PRESET_TOKENS[preset];
-      expect(token.fgLight).toMatch(/^#[0-9A-F]{6}$/i);
-      expect(token.fgDark).toMatch(/^#[0-9A-F]{6}$/i);
-      expect(token.bgLight).toContain("rgba(");
-      expect(token.bgDark).toContain("rgba(");
+      for (const value of Object.values(token)) expect(value).toMatch(/^var\(--colorPalette\w+\)$/);
     }
   });
 

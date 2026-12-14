@@ -1,6 +1,12 @@
 import { REACTION_LABELS, REACTION_TYPES } from "@daydream/contracts";
 import { AppIconContainer, Badge, Card, Input, ReactionSvgIcon, Skeleton } from "@daydream/ui";
-import { ArrowUpRight, Bookmark, Compass, MessageCircle, Search } from "lucide-react";
+import {
+  ArrowUpRightRegular as ArrowUpRight,
+  BookmarkRegular as Bookmark,
+  CompassNorthwestRegular as Compass,
+  ChatRegular as MessageCircle,
+  SearchRegular as Search,
+} from "@fluentui/react-icons";
 import { useNavigate } from "react-router";
 import {
   useLobbyMetaQuery,
@@ -59,8 +65,8 @@ export function LobbyView() {
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <div className="relative min-w-48 flex-1 sm:w-56">
             <Search
-              size={15}
-              strokeWidth={1.75}
+              width={15}
+              height={15}
               className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
             />
             <Input
@@ -124,7 +130,7 @@ export function LobbyView() {
       ) : orderedApps.length === 0 ? (
         <Card className="flex flex-col items-center justify-center gap-2.5 p-10 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
-            <Compass size={24} strokeWidth={1.75} />
+            <Compass width={24} height={24} />
           </div>
           <p className="text-sm font-medium">
             {MINIAPP_LIST.length ? "未找到匹配的小程序" : "暂时没有上架的房间"}
@@ -185,8 +191,8 @@ export function LobbyView() {
                         }`}
                       >
                         <Bookmark
-                          size={15}
-                          strokeWidth={1.75}
+                          width={15}
+                          height={15}
                           fill={isPinned ? "currentColor" : "none"}
                         />
                       </button>
@@ -224,14 +230,14 @@ export function LobbyView() {
                     })}
 
                     <span className="inline-flex h-7 items-center gap-1 px-1.5 text-xs text-muted-foreground tabular-nums">
-                      <MessageCircle size={13} strokeWidth={1.75} />
+                      <MessageCircle width={13} height={13} />
                       <span>{commentCount}</span>
                     </span>
                   </div>
 
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
                     <span>打开</span>
-                    <ArrowUpRight size={14} strokeWidth={1.75} />
+                    <ArrowUpRight width={14} height={14} />
                   </span>
                 </div>
               </Card>

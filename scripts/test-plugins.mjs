@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +20,7 @@ import {
   describePlugin,
   verifyBundle,
 } from "../packages/contracts/dist/index.js";
+import { compileBox } from "./plugin-build.mjs";
 import { fixture } from "./plugin-fixtures.mjs";
 import { publish } from "./plugin-publish.mjs";
 
@@ -51,6 +54,17 @@ try {
   writeFileSync(join(temp, "pnpm-lock.yaml"), "");
   cpSync("templates", join(temp, "templates"), { recursive: true });
   cpSync("templates/miniapp-starter", sample, { recursive: true });
+  const entry = join(sample, "index.tsx");
+  const box = { dir: sample, sources: [entry], deps: [] };
+  const starter = readFileSync(entry);
+  writeFileSync(entry, "export default () => <div style={{fontSize: (16 satisfies number)}}/>");
+  await assert.rejects(compileBox(box), /USE-TOKEN/);
+  writeFileSync(entry, starter);
+  const css = join(sample, "style.css");
+  writeFileSync(css, "div{border:1px solid red}");
+  await assert.rejects(compileBox(box), /USE-TOKEN/);
+  writeFileSync(css, "div{border:var(--strokeWidthThin) solid CanvasText}");
+  assert((await compileBox(box)).css.includes("solid CanvasText"));
   for (const args of [[], ["--miniapp", "sample"]]) {
     const guard = () =>
       spawnSync(process.execPath, [resolve("scripts/check-guards.mjs"), ...args], {
@@ -65,6 +79,250 @@ try {
     const bad = guard();
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /\[ZERO-EMOJI\] miniapps\/sample\/manifest.json/);
+  }
+  // Run the real CLI in a disposable workspace, with the same compiler and
+  // declarations as the host. A positive control catches unrelated CLI failures.
+  writeFileSync(join(sample, "manifest.json"), JSON.stringify(room));
+  cpSync("tsconfig.base.json", join(temp, "tsconfig.base.json"));
+  for (const path of [
+    "node_modules",
+    "packages/ui/node_modules",
+    "packages/sdk/node_modules",
+    "packages/contracts/node_modules",
+    "packages/ui/dist",
+    "packages/sdk/dist",
+    "packages/contracts/dist",
+  ]) {
+    mkdirSync(join(temp, path, ".."), { recursive: true });
+    symlinkSync(resolve(path), join(temp, path), "junction");
+  }
+  const packed = join(temp, "dist-plugins-pack", "sample", "sample.ddapp.json");
+  const data = join(sample, "panel.json");
+  const helper = join(sample, "panel.ts");
+  writeFileSync(helper, 'export {default as panel} from "./panel.json"');
+  const template = `import {panel} from "./panel";\n${starter.toString().replace("<h1 ", "<h1 style={panel.style} ")}`;
+  const goodData =
+    '{"style":{"color":"var(--colorNeutralForeground1)","fontSize":"var(--fontSizeBase300)"}}';
+  function exercise(
+    name,
+    reason,
+    setup = "",
+    styles = "",
+    json = goodData,
+    expression = JSON.stringify(JSON.parse(goodData).style),
+  ) {
+    let page = Object.hasOwn(JSON.parse(json), "classes")
+      ? template.replace('className="text-lg font-semibold"', "className={panel.classes}")
+      : template;
+    page = page.replace("style={panel.style}", `style={${expression}}`);
+    rmSync(packed, { force: true });
+    writeFileSync(entry, [setup, page].join("\n"));
+    writeFileSync(css, styles);
+    writeFileSync(data, json);
+    const statuses = [];
+    for (const [script, ...args] of [
+      ["check-guards.mjs"],
+      ["check-guards.mjs", "--miniapp", "sample"],
+      ["miniapp-cli.mjs", "check", "sample"],
+      ["miniapp-cli.mjs", "pack", "sample"],
+    ]) {
+      assert(!existsSync(packed));
+      const result = spawnSync(process.execPath, [resolve("scripts", script), ...args], {
+        cwd: temp,
+        encoding: "utf8",
+      });
+      assert.equal(
+        result.status,
+        reason ? 1 : 0,
+        `${name} ${script} ${result.stdout} ${result.stderr}`,
+      );
+      if (reason && script === "check-guards.mjs") assert.match(result.stderr, reason);
+      assert.equal(existsSync(packed), !reason && args[0] === "pack");
+      statuses.push(result.status);
+    }
+    console.log(
+      name,
+      "all/single/check/pack",
+      statuses.join("/"),
+      "packages",
+      Number(existsSync(packed)),
+    );
+    if (!reason) {
+      const bytes = readFileSync(packed);
+      rmSync(packed);
+      const bundle = JSON.parse(bytes);
+      if (name === "computed token") assert.match(bundle.code, /--fui-font-size-300/);
+      else assert.match(bundle.code, /fontSizeBase300/);
+      if (name === "semantic layout") assert.match(bundle.css, /width:\s*27px/);
+      if (name === "method tokens") assert.match(bundle.css, /font-size:\s*var\(--copy\)/);
+      console.log(name, "SHA256", createHash("sha256").update(bytes).digest("hex"));
+      return bytes;
+    }
+  }
+  const keys = 'const KEYS=Object.freeze({size:"fontSize",tone:"color"} as const);';
+  const arrayRule = (value) =>
+    `${keys}const rules=[{[KEYS.size]:"${value}",color:"var(--colorBrandForeground1)"}] as const; const rule=rules[0];`;
+  const boundRule = (value) =>
+    `${keys}const {item:rule}={item:{[KEYS.tone]:"${value}",fontSize:"var(--fontSizeBase300)"}};`;
+  const border = (value) =>
+    `h1{--fui-color-brand-foreground-1:var(--colorBrandForeground1);border-inline-start:4px solid;-webkit-border-start-color:${value}}`;
+  const emphasis = (value) =>
+    `h1{--fui-color-brand-foreground-1:var(--colorBrandForeground1);text-emphasis-style:filled dot;-webkit-text-emphasis-color:${value}}`;
+  const tone = "var(--fui-color-brand-foreground-1)";
+  const controls = [
+    ["readonly token", arrayRule("var(--fontSizeBase300)"), "", goodData, "rule"],
+    ["destructured token", boundRule("var(--colorBrandForeground1)"), "", goodData, "rule"],
+    ["border alias token", "", border(tone)],
+    ["emphasis alias token", "", emphasis(tone)],
+    [
+      "Fluent",
+      "",
+      ":root{--size:var(--fontSizeBase300)}h1{font-size:var(--size);color:CanvasText}",
+    ],
+    [
+      "semantic layout",
+      "",
+      '@property --gap{syntax:"<length>";inherits:false;initial-value:8px}h1{gap:var(--gap);padding:18px}',
+      JSON.stringify({
+        ...JSON.parse(goodData),
+        classes:
+          "text-sm text-foreground md:hover:[color:CanvasText] [width:27px] h-[32px] gap-[7px] p-[12px]",
+        data: { size: 28, tone: "teal" },
+      }),
+    ],
+    [
+      "computed token",
+      'const KEYS=Object.freeze({text:{size:"fontSize",tone:"color"}} as const); const rule={[KEYS.text.size]:"var(--fui-font-size-300)",[KEYS["text"].tone]:"var(--colorNeutralForeground1)"};',
+      "h1{--fui-font-size-300:var(--fontSizeBase300)}",
+      goodData,
+      "rule",
+    ],
+    [
+      "method tokens",
+      'const s=document.body.style;const put=s.setProperty.bind(s,"font-size");put("var(--fontSizeBase300)");Element.prototype.setAttribute.call(document.body,"style","color:CanvasText");',
+      ":root{--copy:var(--fontSizeBase300)}",
+      JSON.stringify({
+        ...JSON.parse(goodData),
+        classes: "text-(length:--copy) bg-(--colorBrandBackground) rounded-(--borderRadiusMedium)",
+      }),
+    ],
+  ];
+  const positive = () => controls.map(([name, ...args]) => exercise(name, null, ...args));
+  const before = positive();
+  const nested = join(temp, "apps", "web", "src");
+  mkdirSync(nested, { recursive: true });
+  const workspaceData = join(nested, "theme.json");
+  writeFileSync(workspaceData, '{"style":{"fontSize":23}}');
+  const workspace = spawnSync(process.execPath, [resolve("scripts/check-guards.mjs")], {
+    cwd: temp,
+    encoding: "utf8",
+  });
+  assert.equal(workspace.status, 1);
+  assert.match(workspace.stderr, /USE-TOKEN.*apps\/web\/src\/theme\.json/);
+  rmSync(workspaceData);
+  exercise("JSON size", /USE-TOKEN/, "", "", '{"style":{"fontSize":23}}');
+  exercise("JSON color", /USE-TOKEN/, "", "", '{"style":{"color":"tomato"}}');
+  exercise("JSON escape", /ZERO-EMOJI/, "", "", '{"style":{},"icon":"\\uD83C\\uDF75"}');
+  exercise("CSS size", /USE-TOKEN/, "", ":root{--x:19px}h1{font-size:var(--x)}");
+  exercise("CSS color", /USE-TOKEN/, "", "h1{--ink:salmon;color:var(--ink)}");
+  exercise(
+    "inline size",
+    /USE-TOKEN/,
+    'const view=<div style={{"--x":"19px",fontSize:"var(--x)"}}/>',
+  );
+  exercise(
+    "inline color",
+    /USE-TOKEN/,
+    'const view=<div style={{"--x":"navy",color:"var(--x)"}}/>',
+  );
+  exercise("setProperty", /USE-TOKEN/, 'document.body.style["setProperty"]("font-size","21px")');
+  exercise("setAttribute", /USE-TOKEN/, 'document.body["setAttribute"]("style","font-size:21px")');
+  exercise("override", /USE-TOKEN/, 'document.body.style.setProperty("--fontSizeBase300","21px")');
+  for (const [name, setup, style] of [
+    ["typed size", "const view=<div style={{fontSize:18 satisfies number}}/>"],
+    ["border shorthand", 'const view=<div style={{border:"1px solid red"}}/>'],
+    ["const size", "const fontSize=18 as const; const view=<div style={{fontSize}}/>"],
+    ["const color", 'const ink="rebeccapurple"; const view=<div style={{color:ink}}/>'],
+    ["css border", "", "p{border-left:1px solid darkslategrey}"],
+    ["css gradient", "", "p{background:linear-gradient(0deg,white,blue)}"],
+    ["indexed write", 'document.body.style["fontSize"]="19px"'],
+    ["arbitrary size", 'const view=<div className="[font-size:27px]"/>'],
+    ["arbitrary color", 'const view=<div className="[color:tomato]"/>'],
+    ["typed variable", 'const view=<div className="text-(length:--size)"/>', ":root{--size:29px}"],
+    [
+      "registered token",
+      "",
+      '@property --fui-font-size-300{syntax:"<length>";inherits:false;initial-value:31px}h1{font-size:var(--fui-font-size-300)}',
+    ],
+    [
+      "computed size",
+      'const KEYS={size:"fontSize"} as const;const view=<div style={{[KEYS.size]:"26px"}}/>',
+    ],
+    [
+      "computed tone",
+      'const KEYS={tone:"color"} as const;const view=<div style={{[KEYS.tone]:"teal"}}/>',
+    ],
+    ["explicit receiver", 'const s=document.body.style;s.setProperty.call(s,"font-size","24px")'],
+    [
+      "bound receiver",
+      'const s=document.body.style;const fn=s.setProperty.bind(s);fn("font-size","25px")',
+    ],
+    ["compiled utility", 'const view=<div className="dark:hover:text-4xl"/>'],
+  ])
+    exercise(name, /USE-TOKEN/, setup, style);
+  exercise(
+    "JSON classes",
+    /USE-TOKEN/,
+    "",
+    "",
+    JSON.stringify({ ...JSON.parse(goodData), classes: "[font-size:28px] [color:indigo]" }),
+  );
+  for (const [name, setup] of [
+    ["readonly index", arrayRule("26px")],
+    ["local destructuring", boundRule("teal")],
+    ["direct size", `${keys}const rule={[KEYS.size]:"26px",color:"var(--colorBrandForeground1)"}`],
+    ["direct tone", `${keys}const rule={[KEYS.tone]:"teal",fontSize:"var(--fontSizeBase300)"}`],
+  ])
+    exercise(name, /USE-TOKEN/, setup, "", goodData, "rule");
+  for (const [name, css] of [
+    ["border alias", border("tomato")],
+    ["emphasis alias", emphasis("teal")],
+    [
+      "standard border",
+      border("tomato").replace("-webkit-border-start-color", "border-inline-start-color"),
+    ],
+    [
+      "standard emphasis",
+      emphasis("teal").replace("-webkit-text-emphasis-color", "text-emphasis-color"),
+    ],
+  ])
+    exercise(name, /USE-TOKEN/, "", css);
+  exercise("opaque style", /USE-TOKEN/, "", "", goodData, "panel.style");
+  assert.deepEqual(positive(), before);
+
+  // Mutate files after synchronous inspection, before esbuild's async onLoad.
+  // Every link in the graph must still read from the original snapshot.
+  const chain = ["index.tsx", "a.ts", "b.jsx", "c.js", "d.mjs", "e.cjs", "panel.json", "panel.css"];
+  const files = chain.map((name) => join(sample, name));
+  for (const [i, file] of files.slice(0, 6).entries())
+    writeFileSync(file, `export { default } from "./${chain[i + 1]}"; import "./panel.css";`);
+  writeFileSync(data, '{"label":"checked-value"}');
+  writeFileSync(files.at(-1), ".checked{color:CanvasText}");
+  const snapshot = compileBox({ ...box, sources: files });
+  for (const file of files) writeFileSync(file, "unverified!");
+  const result = await snapshot;
+  assert.match(result.code, /checked-value/);
+  assert.match(result.css, /\.checked/);
+  assert.equal(result.inputs.filter((file) => files.includes(resolve(file))).length, files.length);
+  for (const path of [
+    "./package.json",
+    "./tsconfig.json",
+    "./README.md",
+    "../outside.js",
+    "./missing.json",
+  ]) {
+    writeFileSync(entry, `export {default} from "${path}"`);
+    await assert.rejects(compileBox(box));
   }
   const expected = await publish({ root: seed, entries: [original, other], full: true });
   assert.equal((await store.current()).registry.plugins.length, 2);

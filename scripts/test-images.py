@@ -73,7 +73,7 @@ def save(path, config, layers, tags):
 def main(tmp):
     original = Path(os.environ["RELEASE_IMAGE_DIR"]).resolve()
     pins = json.loads(Path("deploy/images.lock.json").read_bytes())
-    for key in ("node", "postgres"):
+    for key in pins:
         src = original / (key + "-dir")
         dst = tmp / src.name
         dst.mkdir()
@@ -91,6 +91,14 @@ def main(tmp):
         if reason:
             assert reason in result.stderr, result.stderr
 
+    for key, pin in pins.items():
+        if key != "postgres" and "image" not in pin:
+            continue
+        result = subprocess.run(["node", "scripts/image-plugins.mjs",
+                                 str(original / (key + ".tar")), key],
+                                env=dict(os.environ, RELEASE_IMAGE_DIR=str(tmp)), check=False)
+        assert result.returncode == 0, key
+
     with tarfile.open(original / "api.tar") as src:
         item, = json.load(src.extractfile("manifest.json"))
         cfg = json.load(src.extractfile(item["Config"]))
@@ -102,9 +110,12 @@ def main(tmp):
     base, app = layers[:count], layers[count:]
     save(archive, cfg, layers, item["RepoTags"])
     run("control")
-    for key in ("node", "postgres"):
+    for key in pins:
         root = tmp / (key + "-dir")
-        for label, name in [("manifest", "manifest.json"), ("config", pins[key]["configDigest"][7:])]:
+        checks = [("manifest", "manifest.json"), ("config", pins[key]["configDigest"][7:])]
+        if "indexDigest" in pins[key]:
+            checks.append(("index", "index.json"))
+        for label, name in checks:
             path = root / name
             target = path.readlink()
             raw = path.read_bytes()

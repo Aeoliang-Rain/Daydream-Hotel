@@ -1,4 +1,9 @@
-import { type CursorPaginationMeta, ERROR_HTTP_STATUS, type ErrorCode } from "@daydream/contracts";
+import {
+  ApiErrorBodySchema,
+  type CursorPaginationMeta,
+  ERROR_HTTP_STATUS,
+  type ErrorCode,
+} from "@daydream/contracts";
 import type { Context, TypedResponse } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { JSONParsed } from "hono/utils/types";
@@ -65,17 +70,18 @@ export function fail(
   statusOverride?: ContentfulStatusCode,
 ) {
   const status = statusOverride ?? ERROR_HTTP_STATUS[code];
-  return c.json(
-    {
-      ok: false as const,
-      error: {
-        code,
-        message,
-        ...(details ? { details } : {}),
-      },
-    },
-    status,
-  );
+  // A conflict may contain the entire stored document. Return only its version counters.
+  const safeDetails =
+    code === "CONFLICT_VERSION" && details
+      ? { currentVersion: details.currentVersion, expectedVersion: details.expectedVersion }
+      : details;
+  const result = ApiErrorBodySchema.safeParse({
+    code,
+    message,
+    ...(safeDetails ? { details: safeDetails } : {}),
+  });
+  const error = result.success ? result.data : { code, message: "请求未完成" };
+  return c.json({ ok: false as const, error }, status);
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

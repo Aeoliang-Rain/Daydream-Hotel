@@ -1,3 +1,4 @@
+import { webLightTheme } from "@fluentui/react-components";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
@@ -6,6 +7,13 @@ import { VitePWA } from "vite-plugin-pwa";
 export default defineConfig({
   plugins: [
     react(),
+    {
+      name: "theme-color",
+      transformIndexHtml: {
+        order: "pre",
+        handler: (html) => html.replace("%DH_THEME_COLOR%", webLightTheme.colorNeutralBackground1),
+      },
+    },
     tailwindcss(),
     process.env.VITE_ENABLE_PWA === "true" &&
       VitePWA({
@@ -15,8 +23,8 @@ export default defineConfig({
           name: "Daydream Hotel",
           short_name: "Daydream",
           description: "可自托管的跨平台创意小程序平台",
-          theme_color: "#18181B",
-          background_color: "#FAFAFA",
+          theme_color: webLightTheme.colorNeutralBackground1,
+          background_color: webLightTheme.colorNeutralBackground2,
           display: "standalone",
           start_url: "/",
           icons: [
@@ -46,6 +54,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes("@fluentui/") || id.includes("@griffel/")) return "fluent";
           if (id.includes("@zxcvbn-ts")) return "password-dictionaries";
           if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
           if (id.includes("node_modules/zod/")) return "schemas";

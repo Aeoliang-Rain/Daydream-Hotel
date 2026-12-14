@@ -1,12 +1,19 @@
 import type { SocialSummaryDto } from "@daydream/contracts";
 import { apiFetch, currentSession, scopeHeaders, useCurrentUser } from "@daydream/sdk/host";
 import { AppIconContainer, Badge, Button, Card, Skeleton } from "@daydream/ui";
+import {
+  ArrowLeftRegular as ArrowLeft,
+  BookmarkRegular as Bookmark,
+  CompassNorthwestRegular as Compass,
+  ChatRegular as MessageCircle,
+  DismissRegular as X,
+} from "@fluentui/react-icons";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Bookmark, Compass, MessageCircle, X } from "lucide-react";
 import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useSearchParams } from "react-router";
 import { PluginFrame } from "./PluginFrame.js";
+import { ThemeMenu } from "./ThemeMenu.js";
 import { pluginIcon, useLocal, useRegistry } from "./registry.js";
 let mountSeq = 0;
 import { MiniAppErrorBoundary } from "./MiniAppErrorBoundary.js";
@@ -41,6 +48,7 @@ function HostCapsuleBar({
       aria-label="小程序宿主胶囊栏"
       className="inline-flex h-8 shrink-0 items-center rounded-full bg-card/92 px-1 shadow-[var(--shadow-capsule)] backdrop-blur-md"
     >
+      <ThemeMenu compact />
       <button
         type="button"
         onClick={onToggleDrawer}
@@ -49,7 +57,7 @@ function HostCapsuleBar({
           drawerActive ? "bg-accent/14 text-accent" : "text-foreground hover:bg-secondary"
         }`}
       >
-        <MessageCircle size={14} strokeWidth={1.75} />
+        <MessageCircle width={14} height={14} />
         <span>{commentCount}</span>
       </button>
 
@@ -66,7 +74,7 @@ function HostCapsuleBar({
             : "text-muted-foreground hover:bg-secondary hover:text-foreground"
         }`}
       >
-        <Bookmark size={14} strokeWidth={1.75} fill={isPinned ? "currentColor" : "none"} />
+        <Bookmark width={14} height={14} fill={isPinned ? "currentColor" : "none"} />
       </button>
 
       <span className="h-3.5 w-px bg-border" aria-hidden="true" />
@@ -77,7 +85,7 @@ function HostCapsuleBar({
         aria-label="关闭小程序返回大堂"
         className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-secondary cursor-pointer"
       >
-        <X size={15} strokeWidth={1.75} />
+        <X width={15} height={15} />
         <span className="hidden sm:inline">大堂</span>
       </button>
     </div>
@@ -132,7 +140,7 @@ export function MiniAppHostContainer() {
       <div className="flex min-h-dvh items-center justify-center bg-background p-4">
         <Card className="flex max-w-md flex-col items-center gap-3 p-8 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
-            <Compass size={24} strokeWidth={1.75} />
+            <Compass width={24} height={24} />
           </div>
           <h1 className="text-base font-semibold">
             {sandbox ? (box ? "清空尚未完成" : "本地包已卸载或未启用") : "房间尚未上架或已下架"}
@@ -141,7 +149,7 @@ export function MiniAppHostContainer() {
             {sandbox ? "请在账户中查看调试包和清空进度。" : "请返回大堂查看当前可用的房间。"}
           </p>
           <Button type="button" onClick={() => navigate("/")} className="mt-1">
-            <ArrowLeft size={14} strokeWidth={1.75} />
+            <ArrowLeft width={14} height={14} />
             <span>返回灵感大堂</span>
           </Button>
         </Card>
@@ -193,7 +201,7 @@ export function MiniAppHostContainer() {
       "--dh-safe-right": "env(safe-area-inset-right, 0px)",
       "--dh-safe-bottom": "env(safe-area-inset-bottom, 0px)",
       "--dh-capsule-safe-top": "calc(env(safe-area-inset-top, 0px) + 52px)",
-      "--dh-capsule-safe-right": "calc(env(safe-area-inset-right, 0px) + 148px)",
+      "--dh-capsule-safe-right": "calc(env(safe-area-inset-right, 0px) + 184px)",
     } as CSSProperties;
 
     return (

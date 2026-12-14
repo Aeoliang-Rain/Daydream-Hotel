@@ -10,8 +10,10 @@ import * as sdk from "@daydream/sdk";
 import {
   DaydreamHostProvider,
   MiniAppScopeProvider,
+  createSocialActions,
   dropGuestAssets,
   setGuestRpc,
+  setNotificationSink,
 } from "@daydream/sdk/host";
 import * as ui from "@daydream/ui";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -49,7 +51,23 @@ const pending = new Map<
   { op: keyof typeof guestResults; resolve: (v: unknown) => void; reject: (e: Error) => void }
 >();
 let seq = 0;
-const theme = z.enum(["dark", "light"]);
+setNotificationSink((intent, text) => ui.toast[intent](text));
+const theme = contracts.GuestThemeSchema.transform(ui.validateGuestTheme);
+let current: contracts.GuestTheme;
+const listeners = new Set<() => void>();
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+function GuestSurface({ children }: { children: React.ReactNode }) {
+  const value = React.useSyncExternalStore(subscribe, () => current);
+  return (
+    <ui.ThemeProvider theme={value}>
+      {children}
+      <ui.Toaster />
+    </ui.ThemeProvider>
+  );
+}
 const initial = z
   .object({
     type: z.literal("init"),
@@ -60,8 +78,11 @@ const initial = z
     theme,
   })
   .strict();
-function setTheme(t: string) {
-  document.documentElement.classList.toggle("dark", t === "dark");
+function setTheme(t: contracts.GuestTheme) {
+  current = t;
+  document.documentElement.dataset.theme = t.mode;
+  document.documentElement.classList.toggle("dark", t.mode === "dark");
+  for (const fn of listeners) fn();
 }
 function connect(event: MessageEvent) {
   if (event.source !== parent || event.ports.length !== 1 || event.data !== bootNonce) return;
@@ -111,14 +132,13 @@ function connect(event: MessageEvent) {
             <DaydreamHostProvider
               value={{
                 user: msg.user,
-                openCommentDrawer: (params) => {
-                  void call("drawer", params ?? {});
-                },
+                ...createSocialActions(call),
               }}
             >
               <MiniAppScopeProvider slug="bound">
-                <App />
-                <ui.Toaster theme={msg.theme} />
+                <GuestSurface>
+                  <App />
+                </GuestSurface>
               </MiniAppScopeProvider>
             </DaydreamHostProvider>
           </QueryClientProvider>,
@@ -143,7 +163,6 @@ function connect(event: MessageEvent) {
     const r = ReplySchema.parse(data);
     const p = pending.get(r.id);
     if (!p) throw Error();
-    pending.delete(r.id);
     if (r.type === "result") p.resolve(guestResults[p.op].parse(r.data));
     else
       p.reject(
@@ -153,6 +172,7 @@ function connect(event: MessageEvent) {
           r.conflict ? 409 : 400,
         ),
       );
+    pending.delete(r.id);
   }
   port.onmessage = (e) => {
     void receive(e.data).catch(close);
