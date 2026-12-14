@@ -8,5 +8,11 @@
   "description": "新房间",
   "icon": "Box",
   "displayMode": "standard",
-  "accentPreset": "indigo"
+  "accentPreset": "indigo",
+  "sdk": ">=2.0.0 <3.0.0",
+  "wasiVersion": "none",
+  "permissions": {
+    "kv": true,
+    "members": true
+  }
 }

@@ -23,6 +23,12 @@
       "@daydream/sdk": [
         "../../packages/sdk/dist/index.d.ts"
       ],
+      "@daydream/sdk/react": [
+        "../../packages/sdk/dist/react.d.ts"
+      ],
+      "@daydream/sdk/testing": [
+        "../../packages/sdk/dist/testing.d.ts"
+      ],
       "@daydream/ui": [
         "../../packages/ui/dist/index.d.ts"
       ]
