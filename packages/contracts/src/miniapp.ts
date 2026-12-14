@@ -36,21 +36,21 @@ export const ACCENT_PRESET_TOKENS: Record<MiniAppAccentPreset, AccentPresetColor
 };
 export const ThemeModeSchema = z.enum(["light", "dark", "highContrast"]);
 export type ThemeMode = z.infer<typeof ThemeModeSchema>;
-const token = z.string().min(1).max(256);
+const themeToken = z.string().min(1).max(256);
 export const GuestThemeSchema = z
   .object({
     mode: ThemeModeSchema,
     tokens: z
       .object({
-        colorNeutralBackground1: token,
-        colorNeutralForeground1: token,
-        colorBrandBackground: token,
-        colorBrandForeground1: token,
-        colorNeutralStroke1: token,
-        fontFamilyBase: token,
-        fontSizeBase300: token,
-        borderRadiusMedium: token,
-        shadow4: token,
+        colorNeutralBackground1: themeToken,
+        colorNeutralForeground1: themeToken,
+        colorBrandBackground: themeToken,
+        colorBrandForeground1: themeToken,
+        colorNeutralStroke1: themeToken,
+        fontFamilyBase: themeToken,
+        fontSizeBase300: themeToken,
+        borderRadiusMedium: themeToken,
+        shadow4: themeToken,
       })
       .strict(),
   })
@@ -314,3 +314,166 @@ export const SandboxClearResultDtoSchema = z
   })
   .strict();
 export type SandboxClearResultDto = z.infer<typeof SandboxClearResultDtoSchema>;
+
+export const PACKAGE_BUDGETS = Object.freeze({
+  MAX_JS_SINGLE_BYTES: 786432,
+  MAX_JS_TOTAL_BYTES: 786432,
+  MAX_CSS_SINGLE_BYTES: 262144,
+  MAX_CSS_TOTAL_BYTES: 262144,
+  MAX_WASM_TOTAL_BYTES: 4194304,
+  MAX_WASM_MEMORY_PAGES: 1024,
+  MAX_PACKAGE_COMPRESSED_BYTES: 4194304,
+  MAX_PACKAGE_UNCOMPRESSED_BYTES: 8388608,
+  MAX_WASI_VFS_WORKING_SET_BYTES: 16777216,
+  MAX_TIER1_CATALOG_BYTES: 262144,
+  MAX_TIER1_ITEM_BYTES: 2800,
+  MAX_TIER2_MANIFEST_BYTES: 65536,
+  MAX_SIGNING_SERVICE_REQUEST_BYTES: 524288,
+});
+const wireSize = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
+const unique = <T>(xs: T[]) => new Set(xs).size === xs.length;
+const token = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/);
+const label = (n: number) =>
+  z
+    .string()
+    .refine(
+      (s) =>
+        [...s].length <= n &&
+        !/[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u.test(
+          s,
+        ),
+    );
+const common = {
+  sourceId: token,
+  localAppUuid: z
+    .string()
+    .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+  version: MiniAppPluginManifestSchema.shape.version,
+  platforms: z
+    .array(z.enum(["web", "pwa", "windows", "android", "ios-pwa"]))
+    .nonempty()
+    .refine(unique),
+  formFactors: z
+    .array(z.enum(["desktop", "mobile", "tablet"]))
+    .nonempty()
+    .refine(unique),
+  capabilities: z
+    .object({ required: z.array(token), optional: z.array(token) })
+    .strict()
+    .refine((c) => unique([...c.required, ...c.optional])),
+  wasiVersion: z.enum(["none", "0.2", "preview1"]),
+};
+function matchesRuntime(v: {
+  capabilities: { required: string[]; optional: string[] };
+  wasiVersion: string;
+}) {
+  return (
+    [...v.capabilities.required, ...v.capabilities.optional].includes("wasi.compute") ===
+    (v.wasiVersion !== "none")
+  );
+}
+export const CatalogTier1ItemSchema = z
+  .object({
+    ...common,
+    immutableUpstreamAppId: token,
+    slug: PluginAppSlugSchema,
+    name: label(64).refine((s) => !!s.trim()),
+    summary: label(80).refine((s) => wireSize(s) <= 240),
+    iconPaths: z
+      .array(z.string().regex(/^[Mm][MmZzLlHhVvCcSsQqTtAa0-9., +\-]+$/))
+      .max(4)
+      .refine((paths) => wireSize(paths) <= 1536),
+    packageManifestDigest: digest,
+    packageManifestSize: z.number().int().positive().max(65536),
+  })
+  .strict()
+  .refine(matchesRuntime)
+  .refine((item) => wireSize(item) <= 2800);
+export const CatalogTier1Schema = z
+  .object({
+    instanceId: token,
+    catalogSequence: z.number().int().positive().safe(),
+    issuedAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    kid: token,
+    revokedKids: z.array(token).refine(unique),
+    items: z.array(CatalogTier1ItemSchema).max(64),
+  })
+  .strict()
+  .refine(
+    ({ items, ...header }) =>
+      wireSize({ ...header, items: [] }) <= 512 &&
+      unique(items.map((i) => i.localAppUuid)) &&
+      unique(items.map((i) => i.slug)) &&
+      unique(items.map((i) => JSON.stringify([i.sourceId, i.immutableUpstreamAppId]))),
+  );
+export const PackageTier2Schema = z
+  .object({
+    ...common,
+    instanceId: token,
+    kid: token,
+    description: label(300),
+    assets: z
+      .array(
+        z
+          .object({
+            path: z
+              .string()
+              .max(256)
+              .regex(/^(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/),
+            kind: z.enum(["js", "css", "wasm", "asset"]),
+            size: z.number().int().positive().max(8388608),
+            sha256: digest,
+            wasmMaxPages: z.number().int().min(0).max(1024).optional(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict()
+  .refine(matchesRuntime)
+  .refine(({ assets, wasiVersion, capabilities }) => {
+    if (!unique(assets.map((a) => a.path))) return false;
+    let js = 0;
+    let css = 0;
+    let wasm = 0;
+    let total = 0;
+    let pages = 0;
+    for (const a of assets) {
+      total += a.size;
+      if ((a.kind === "wasm") !== (a.wasmMaxPages !== undefined)) return false;
+      if (a.kind === "wasm") {
+        wasm += a.size;
+        pages += a.wasmMaxPages ?? 0;
+      }
+      if (a.kind === "js") js += a.size;
+      if (a.kind === "css") css += a.size;
+      if (a.kind === "asset" && /\.(?:[cm]?js|css|wasm)$/i.test(a.path)) return false;
+    }
+    return (
+      total <= 8388608 &&
+      js <= 786432 &&
+      css <= 262144 &&
+      wasm <= 4194304 &&
+      pages <= 1024 &&
+      wasm > 0 === (wasiVersion !== "none") &&
+      (!capabilities.optional.includes("wasi.compute") || js > 0)
+    );
+  })
+  .refine((v) => wireSize(v) <= 65536);
+export const KeyRotationSchema = z
+  .object({
+    instanceId: token,
+    oldKid: token,
+    oldPubKeySha256: digest,
+    newKid: token,
+    newPubKeyBytes: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+    issuedAt: z.string().datetime(),
+    notBefore: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+  })
+  .strict();

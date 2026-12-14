@@ -8,6 +8,7 @@ import {
   SearchRegular as Search,
 } from "@fluentui/react-icons";
 import { useNavigate } from "react-router";
+import { currentGrants, grantCapabilities } from "./catalog.js";
 import {
   useLobbyMetaQuery,
   useToggleFavoriteMutation,
@@ -152,7 +153,8 @@ export function LobbyView() {
             return (
               <Card
                 key={app.slug}
-                onClick={() => navigate(`/app/${app.slug}`)}
+                aria-disabled={app.disabled}
+                onClick={() => !app.disabled && navigate(`/app/${app.slug}`)}
                 className="group flex cursor-pointer flex-col justify-between gap-4 p-4 hover:shadow-[var(--shadow-card-hover)] sm:p-5"
               >
                 <div className="space-y-3">
@@ -199,6 +201,39 @@ export function LobbyView() {
                     </div>
                   </div>
 
+                  <div className="flex flex-wrap items-center gap-2 text-xs empty:hidden">
+                    {" "}
+                    {app.disabledReason && <output>{app.disabledReason}</output>}
+                    {[
+                      ...app.summaryItem.capabilities.required,
+                      ...app.summaryItem.capabilities.optional,
+                    ]
+                      .filter((c) => c === "wasi.compute" || c === "wasi.vfs")
+                      .map((c) => {
+                        const id = app.summaryItem.localAppUuid;
+                        const selected = currentGrants(id).has(c);
+                        return (
+                          <button
+                            type="button"
+                            key={c}
+                            className="rounded-lg border px-2 py-1"
+                            aria-pressed={selected}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!e.nativeEvent.isTrusted) return;
+                              const next = new Set(currentGrants(id));
+                              if (selected) next.delete(c);
+                              else next.add(c);
+                              grantCapabilities(id, [...next]);
+                              void registry.refetch();
+                            }}
+                          >
+                            {selected ? "撤销" : "允许"}
+                            {c === "wasi.compute" ? "计算" : "虚拟目录"}
+                          </button>
+                        );
+                      })}
+                  </div>
                   <p className="text-xs leading-relaxed text-muted-foreground">{app.description}</p>
                 </div>
 

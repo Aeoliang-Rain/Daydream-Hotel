@@ -1,0 +1,5 @@
+FROM node:24-bookworm-slim@sha256:65b4e651c713ffbc5b2d28fad41a99e6c23ef4c94a2a085f712b1bae7a5f8bb9
+COPY sign.mjs /sign.mjs
+USER node
+ENTRYPOINT ["node","/sign.mjs"]
+CMD []

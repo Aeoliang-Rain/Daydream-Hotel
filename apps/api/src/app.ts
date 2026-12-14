@@ -16,11 +16,13 @@ import {
 } from "./middlewares/boundary.js";
 import { createLimiters } from "./middlewares/rate-limit.js";
 import { createAuthModule } from "./modules/auth/index.js";
+import { catalogRoutes, internalDraft } from "./modules/catalog/index.js";
 import { createFilesModule } from "./modules/files/index.js";
+import { forgeRoutes } from "./modules/forgejo/access.js";
+import type { startForge } from "./modules/forgejo/index.js";
 import { createMiniAppsModule } from "./modules/miniapps/index.js";
 import { createOidcModule } from "./modules/oidc/index.js";
 import { Revocations } from "./modules/oidc/revocation.js";
-import { createPluginsModule } from "./modules/plugins.js";
 import { StorageQuota } from "./modules/quota/index.js";
 import { createSandboxModule } from "./modules/sandbox.js";
 import { createSnapshotsModule } from "./modules/snapshots/index.js";
@@ -30,6 +32,7 @@ import { registerSource } from "./source.js";
 export interface CreateAppOptions {
   db: AppDatabase;
   config: AppConfig;
+  forge?: Awaited<ReturnType<typeof startForge>>;
   revocations?: Revocations;
   quota?: StorageQuota;
   maintainers?: AppMaintainerResolver;
@@ -41,6 +44,7 @@ export function createApp({
   revocations = new Revocations(db, config),
   quota = new StorageQuota(db, config.uploadDir, config.instanceTimezone),
   maintainers,
+  forge,
 }: CreateAppOptions) {
   const app = createOpenApiRouter();
 
@@ -54,12 +58,33 @@ export function createApp({
     await next();
   });
 
+  if (forge)
+    app.post("/api/v1/internal/catalog/provenance-drafts", (c) =>
+      forge.internal(c.req.raw) ? internalDraft(forge.coordinator, c.req.raw) : c.body(null, 403),
+    );
   app.use(
     "/api/*",
     authHeaderFinalizerMiddleware,
     internalProxyGuardMiddleware,
     bodyLimitMiddleware,
   );
+  if (forge) {
+    app.all("/internal/git/*", async (c) => {
+      if (!forge.internal(c.req.raw)) return c.body(null, 403);
+      const url = new URL(c.req.url);
+      url.pathname = url.pathname.slice("/internal/git".length);
+      return forge.gateway.handle(new Request(url, c.req.raw));
+    });
+    app.post("/internal/pre-receive", async (c) => {
+      if (!forge.internal(c.req.raw)) return c.body(null, 403);
+      const { ticket, repoId, refs } = z
+        .object({ ticket: z.string(), repoId: z.string(), refs: z.array(z.string()).min(1) })
+        .strict()
+        .parse(await c.req.json());
+      await forge.gateway.preReceive(ticket, repoId, refs);
+      return c.body(null, 204);
+    });
+  }
   app.use("/api/*", authGuardMiddleware);
   // 公开最小化健康探针（不暴露版本号与内部拓扑）
   const v1 = createOpenApiRouter();
@@ -90,7 +115,10 @@ export function createApp({
   v1.route("/", createFilesModule());
   v1.route("/", createSocialModule());
   v1.route("/", createSandboxModule());
-  v1.route("/", createPluginsModule(config));
+  if (forge) {
+    v1.route("/", forgeRoutes(db, forge.client, forge.allocate));
+    v1.route("/", catalogRoutes(forge.coordinator, forge.sources));
+  }
 
   app.route("/api/v1", v1);
   registerSource(app);

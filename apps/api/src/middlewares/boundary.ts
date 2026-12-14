@@ -115,6 +115,12 @@ export async function readBounded(
 export const bodyLimitMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   const limit = transportLimit(c.req.method, c.req.path);
   const req = c.req.raw;
+  if (
+    limit === null &&
+    Number(req.headers.get("content-length")) > 16777216 &&
+    c.req.path.startsWith("/api/v1/catalog/")
+  )
+    throw new AppException("PAYLOAD_TOO_LARGE", "文件过大");
   if (limit !== null && (req.body || req.headers.has("content-length"))) {
     if (limit > 327680) {
       if (Number(req.headers.get("content-length")) > limit)

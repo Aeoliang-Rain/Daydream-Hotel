@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   cpSync,
   createReadStream,
   existsSync,
@@ -83,6 +84,86 @@ function evidence() {
     rmSync(tmp, { recursive: true, force: true });
   }
 }
+function offlineBuild(path, file, image, expected) {
+  const component = file.slice(0, -4);
+  const base = ["api", "signer"].includes(component) ? "node" : component;
+  const temp = mkdtempSync(join(tmpdir(), "image-build-"));
+  try {
+    let spec = null;
+    if (component === "api" || component === "signer") {
+      const api = component === "api";
+      if (api) {
+        for (const name of [
+          "package.json",
+          "apps/api/package.json",
+          "packages/contracts/package.json",
+          "pnpm-workspace.yaml",
+          "pnpm-lock.yaml",
+        ])
+          cpSync(name, join(temp, name));
+        const command = [
+          "install",
+          "--offline",
+          "--frozen-lockfile",
+          "--prod",
+          "--ignore-scripts",
+          "--config.package-import-method=copy",
+        ];
+        const js = /\.[cm]?js$/.test(pnpm);
+        execFileSync(js ? process.execPath : pnpm, js ? [pnpm, ...command] : command, {
+          cwd: temp,
+          stdio: "inherit",
+        });
+        checkNotices(temp, true);
+      }
+      const runtime = api
+        ? {
+            User: "node",
+            WorkingDir: "/app",
+            Cmd: ["node", "apps/api/dist/index.js"],
+            ExposedPorts: { "3000/tcp": {} },
+            Env: [
+              ...bases.node.config.config.Env,
+              "NODE_ENV=production",
+              "DEPLOYMENT_RUNTIME=docker",
+              "BUILTIN_PLUGIN_DIR=/app/plugins-builtin",
+              "PLUGIN_DIR=/data/plugins",
+            ],
+            Healthcheck: {
+              Test: [
+                "CMD",
+                "node",
+                "-e",
+                "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+              ],
+              Interval: 15000000000,
+              Timeout: 4000000000,
+              StartPeriod: 30000000000,
+            },
+          }
+        : { User: "node", Entrypoint: ["node", "/sign.mjs"], Cmd: [] };
+      const files = api
+        ? [...expected].map(([path, entry]) => ({ path, ...entry }))
+        : [
+            {
+              path: "sign.mjs",
+              type: "file",
+              sha256: createHash("sha256")
+                .update(readFileSync("deploy/forgejo/sign.mjs"))
+                .digest("hex"),
+            },
+          ];
+      spec = { runtime, files, deps: temp };
+    }
+    execFileSync(
+      "python3",
+      ["deploy/forgejo/assemble.py", base, join(local, `${base}-dir`), path, image],
+      { input: JSON.stringify(spec), stdio: ["pipe", "inherit", "inherit"] },
+    );
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
 const bases = evidence();
 checkNotices(".", false);
 const pnpm = process.env.npm_execpath ?? "pnpm";
@@ -113,6 +194,9 @@ try {
   writeFileSync(join(stage, "identity-files.json"), JSON.stringify(identityFiles(stage), null, 2));
   cpSync("dist-plugins", join(stage, "plugins-init"), { recursive: true });
   cpSync("apps/web/dist", join(stage, "web-dist"), { recursive: true });
+  cpSync("deploy/forgejo", join(stage, "deploy/forgejo"), { recursive: true });
+  for (const name of ["submit", "pre-receive"])
+    chmodSync(join(stage, "deploy/forgejo", name), 0o755);
   const ids = [];
   for (const component of targets) {
     const { key, base, file, image, dockerfile } = component;
@@ -130,7 +214,16 @@ try {
     }
     if (!local) {
       if (dockerfile)
-        run("docker", ["build", "--platform", platform, "-t", image, "-f", dockerfile, "."]);
+        run("docker", [
+          "build",
+          "--platform",
+          platform,
+          "-t",
+          image,
+          "-f",
+          dockerfile,
+          key === "signer" ? "deploy/forgejo" : ".",
+        ]);
       else {
         const pinned = `${repository(base)}@${pins[base].manifestDigest}`;
         run("docker", ["pull", "--platform", platform, pinned]);
@@ -138,7 +231,7 @@ try {
       }
     }
     const path = join(stage, file);
-    if (local) cpSync(join(local, file), path);
+    if (local) offlineBuild(path, file, image, expected);
     else run("docker", ["save", "-o", path, image]);
     const id = verifyArchive(path, image, platform, bases, expected);
     if (!local)

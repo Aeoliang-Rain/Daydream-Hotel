@@ -102,5 +102,57 @@
       "sha256:1c2ebbc2155bfd55dc7a2fe434b8eaef30a9a9265f369e5f1401d56a45bd9936",
       "sha256:4e2c77afd20c04fd766d9490aa8ae3e509a8cbf5ac0004f04efde2606e8f4fa7"
     ]
+  },
+  "forgejo": {
+    "repository": "code.forgejo.org/forgejo/forgejo",
+    "image": "code.forgejo.org/forgejo/forgejo:15.0.13",
+    "version": "15.0.13",
+    "platform": "linux/amd64",
+    "indexDigest": "sha256:a05953aea0bb35ddd226309964ce06adf8d2eaba0efe31f3583a0c1eed483a48",
+    "manifestDigest": "sha256:68970fbcab770120e532735becab348958926fce087184c798e0cc956e33e2f8",
+    "configDigest": "sha256:ca7503e9ff8e087c23ae05200393c0e89712035c89ada13716e7a90c490671ed",
+    "compressedLayers": [
+      "sha256:74c614fb2c68574f50c582dcc9c18c46618bd6ff2019768190aacfb861ce51d2",
+      "sha256:aa23fe3522f462a87d14db7619d508e8318d75b2d06ad1fcc4c893e2d3448c1d",
+      "sha256:7ff869893ea3d3e5ccd5381dde658af3781d1e823d785e61d749e44b16cfbe31",
+      "sha256:4868d9becc8f63113c863c677b8994053bd236e26c553f6b06f28977eac6b972",
+      "sha256:cb49e7fb92ffffcc68cf2914345d8cfdfdcda9d59d9c665013faf94b0d3bb9fc",
+      "sha256:bbe164b1d5576f148c11c16e78c8cd1ac0bd656dce5b6689f43290ad061a152e",
+      "sha256:41eebadc458769611f7f652cfbb12914fce65d9aab04d56cbb7d148424b3c951",
+      "sha256:4a99ec687982b5921e96fe40a358796ae57ebc962198ace2aacd6710ccaa1441",
+      "sha256:8a0229a5cd0639170f4557d3e10dfc818ba1c6101920b1eeec3d805af6df4564"
+    ],
+    "diffIds": [
+      "sha256:7900194cf2429d4e860306cd85f7b1d04154ef522ab603ff058bd8221b0cee62",
+      "sha256:de281a1ade8508314544f820e83d5f884381b56c4b34d548f88fea358dda1b87",
+      "sha256:91dcf4030b9116f93488b5cc611380e8d75db708e0cae99039807ee95b3e86c8",
+      "sha256:2d6fc1dcd8a18523d9a7e03bacccc0f4d60b49dd1f83d46f4636f57a1f48684d",
+      "sha256:d78a00e0fd60cbc7a46402d80e48349218ce6932c9620ed48bd14d34fbfd763a",
+      "sha256:880860b2af285da594bb3893a27e84cf3a3974eb36a6604bbeb2dc5e775912fa",
+      "sha256:00a811205adac6aa077b961e68bf060d367f9ab8dd908c4e2122656508aeed64",
+      "sha256:f44ca1a8951956a82604b05db3b453d5a11c7e691596c226ab0fdd941eb086bf",
+      "sha256:71d5e27d4a93b8e364850fe329258e85c7e99a8adbda23dd79b432130387e584"
+    ]
+  },
+  "runner": {
+    "repository": "code.forgejo.org/forgejo/runner",
+    "image": "code.forgejo.org/forgejo/runner:13.3.0",
+    "version": "13.3.0",
+    "platform": "linux/amd64",
+    "indexDigest": "sha256:99467ac759767c1e47088d766dc452d70a64cd737b077e9a374cf97927c2f015",
+    "manifestDigest": "sha256:dfed1649a5ab391f3d62089314e463937f4fb8075f29b1f4bd1d2ca73186ad65",
+    "configDigest": "sha256:5e6fdf081bf693506cf50591ded027bc23a9e6f7c926bca9ba270e8b99a2d743",
+    "compressedLayers": [
+      "sha256:881fc932939efef04ca120ad44bbd2c0917851eb247aa4995428afb1e80ede17",
+      "sha256:18bfaec5c5fc825385acd7defcd6bad0178978df7f8b84b2c1a1e7cd5f68ed77",
+      "sha256:a1c2a94457dd716a31019d6a779efd0128c16467a497cd7e4b643341edce893a",
+      "sha256:f4f69d2b5dc799be9f70767f9e796d9ce50f31347c9f70a12ae7b1ed0c398510"
+    ],
+    "diffIds": [
+      "sha256:75f1d9657d880da5f75298e8f40e9928bb6e260c50d26f97af196845307e3064",
+      "sha256:f47fa09231c34803ef4aaf81e278118424b2f486c9ce50ef08a9b63288b5398b",
+      "sha256:7ce194382e48e2b9e763bc2092d197b535e49443ec99d44ca67d97dc0f152a37",
+      "sha256:d0865e89125c04c5180bddd0c779d458f34ac657da45b994f9dc54f29000741e"
+    ]
   }
 }

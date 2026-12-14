@@ -27,7 +27,7 @@
     "lint:fix": "biome check --write apps packages/sdk packages/ui scripts && biome check --formatter-enabled=false --write packages/contracts && biome format --write packages/contracts/src/auth.ts packages/contracts/src/envelope.ts packages/contracts/src/errors.ts packages/contracts/src/files.ts packages/contracts/src/index.ts packages/contracts/src/miniapp.ts packages/contracts/src/password-policy.ts packages/contracts/src/plugin-rpc.ts packages/contracts/src/plugins.ts packages/contracts/src/social.ts && node scripts/check-guards.mjs",
     "check:guards": "node scripts/check-guards.mjs",
     "check:notices": "node scripts/check-notices.mjs",
-    "test": "node scripts/check-notices.mjs && node scripts/check-guards.mjs && turbo run test && node scripts/test-contracts.mjs && node scripts/test-sdk.mjs && node scripts/test-isolation-gate.mjs && node scripts/test-plugins.mjs",
+    "test": "node scripts/check-notices.mjs && node scripts/check-guards.mjs && turbo run test && node scripts/test-contracts.mjs && node scripts/test-sdk.mjs && node scripts/test-isolation-gate.mjs && node scripts/test-plugins.mjs && node scripts/test-wasi-supervisor.mjs",
     "db:generate": "pnpm --filter @daydream/api db:generate",
     "db:migrate": "pnpm --filter @daydream/api db:migrate",
     "db:seed": "pnpm --filter @daydream/api db:seed",

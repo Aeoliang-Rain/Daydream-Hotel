@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+# The authenticated backend sets these values. No Git push options are trusted.
+: "${DAYDREAM_TICKET:?}" "${GITEA_REPO_ID:?}" "${DAYDREAM_CHECK_URL:?}" "${DAYDREAM_AUTH_HEADERS:?}"
+set --
+while read -r old new ref
+do
+  case "$ref" in
+    refs/heads/*|refs/tags/*) ;;
+    *) exit 1 ;;
+  esac
+  git check-ref-format "$ref" || exit 1
+  set -- "$@" "$ref"
+done
+[ "$#" -gt 0 ]
+status=$(jq -cn --arg ticket "$DAYDREAM_TICKET" --arg repoId "$GITEA_REPO_ID" '$ARGS.named + {refs:$ARGS.positional}' --args "$@" |
+  curl --max-time 5 --silent --fail --header "@$DAYDREAM_AUTH_HEADERS" --header 'Content-Type: application/json' --data-binary @- --output /dev/null --write-out '%{http_code}' "$DAYDREAM_CHECK_URL")
+[ "$status" = 204 ]

@@ -1,0 +1,15 @@
+name: Publish
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    enable-openid-connect: true
+    runs-on: daydream-release
+    steps:
+      - name: Build and submit
+        env:
+          SOURCE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: /opt/daydream/submit

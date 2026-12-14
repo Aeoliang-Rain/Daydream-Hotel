@@ -1,0 +1,11 @@
+runner:
+  capacity: 1
+  timeout: 6m
+  labels:
+    - daydream-release:host
+cache:
+  enabled: false
+container:
+  privileged: false
+  valid_volumes: []
+  docker_host: "-"

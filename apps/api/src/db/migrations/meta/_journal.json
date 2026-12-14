@@ -29,6 +29,13 @@
       "when": 1797006500003,
       "tag": "0003_stage1_oidc_snapshots_quota",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797006500004,
+      "tag": "0004_stage1_forgejo_catalog_wasi",
+      "breakpoints": true
     }
   ]
 }

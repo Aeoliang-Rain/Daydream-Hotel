@@ -72,7 +72,7 @@ const initial = z
   .object({
     type: z.literal("init"),
     user: CurrentUserDtoSchema.strict(),
-    code: z.string().min(1).max(524288),
+    code: z.string().min(1).max(786432),
     css: z.string().max(262144),
     limit: z.number().int().positive().max(26214400),
     theme,
@@ -88,6 +88,15 @@ function connect(event: MessageEvent) {
   if (event.source !== parent || event.ports.length !== 1 || event.data !== bootNonce) return;
   window.removeEventListener("message", connect);
   const port = event.ports[0]!;
+  const compute = new Map<string, (value: unknown) => void>();
+  document.addEventListener("daydream:wasi", (event) => {
+    if (!started || closed || compute.size >= 16) return;
+    const { detail } = event as CustomEvent;
+    event.preventDefault();
+    const id = crypto.randomUUID();
+    detail.reply = new Promise((resolve) => compute.set(id, resolve));
+    port.postMessage({ type: "compute", id, name: detail.exportName, args: detail.args });
+  });
   let started = false;
   let closed = false;
   function close() {
@@ -125,6 +134,12 @@ function connect(event: MessageEvent) {
         const App = (await import(/* @vite-ignore */ url)).default;
         if (closed) return;
         const root = createRoot(document.getElementById("canvas")!, { onUncaughtError: close });
+        function Mounted() {
+          React.useLayoutEffect(() => {
+            if (!closed) port.postMessage({ type: "mounted" });
+          }, []);
+          return null;
+        }
         root.render(
           <QueryClientProvider
             client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -138,6 +153,7 @@ function connect(event: MessageEvent) {
               <MiniAppScopeProvider slug="bound">
                 <GuestSurface>
                   <App />
+                  <Mounted />
                 </GuestSurface>
               </MiniAppScopeProvider>
             </DaydreamHostProvider>
@@ -149,6 +165,16 @@ function connect(event: MessageEvent) {
       return;
     }
     checkMessage(data, 56 * 1048576);
+    const completed = z
+      .object({ type: z.literal("computed"), id: z.string().uuid(), result: z.unknown() })
+      .strict()
+      .safeParse(data);
+    if (completed.success) {
+      const { id, result } = completed.data;
+      compute.get(id)?.(result);
+      compute.delete(id);
+      return;
+    }
     const control = z
       .discriminatedUnion("type", [
         z.object({ type: z.literal("theme"), theme }).strict(),
