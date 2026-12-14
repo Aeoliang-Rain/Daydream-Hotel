@@ -22,6 +22,13 @@
       "when": 1797006500002,
       "tag": "0002_sandbox_partitions",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797006500003,
+      "tag": "0003_stage1_oidc_snapshots_quota",
+      "breakpoints": true
     }
   ]
 }

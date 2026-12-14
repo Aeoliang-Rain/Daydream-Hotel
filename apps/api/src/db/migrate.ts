@@ -7,7 +7,7 @@ async function run() {
   const handle = createDatabase(config.databaseUrl);
   try {
     console.log("[db:migrate] Running PostgreSQL migrations...");
-    await handle.migrate();
+    await handle.migrate(config);
     await ensureBootstrapAdmin(handle.db, config);
     await assertAdminReady(handle.db, config);
     console.log("[db:migrate] Migrations applied successfully.");
@@ -17,6 +17,8 @@ async function run() {
 }
 
 run().catch(() => {
-  console.error("[db:migrate] Migration failed. Check database connectivity and migration state.");
+  console.error(
+    "[db:migrate] Migration failed. Check connectivity, migration state and explicit OIDC subject bindings.",
+  );
   process.exit(1);
 });

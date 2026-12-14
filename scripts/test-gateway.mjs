@@ -37,6 +37,9 @@ const port = free.address().port;
 free.close();
 const env = {
   APP_ORIGIN: "https://unit.invalid",
+  AUTH_ORIGIN: "https://auth.unit.invalid",
+  GIT_ORIGIN: "https://git.unit.invalid",
+  OIDC_ISSUER_URL: "https://auth.unit.invalid/auth/v1/",
   INTERNAL_PROXY_SECRET: internal,
   AUTH_SECRET: auth,
   PLATFORM_ROOT: `${work}/platform`,
@@ -153,6 +156,18 @@ ${site}
     for (const response of [page, good, gateway])
       assert(!("access-control-expose-headers" in response.headers));
     assert.equal(platform.length, 1);
+    assert.equal((await send("/_share-target", valid, "POST", "")).status, 405);
+    assert.equal(
+      (await send("/api/v1/internal/catalog/provenance-drafts", valid, "POST", "")).status,
+      404,
+    );
+    for (const [path, size] of [
+      ["/api/v1/chat/media/upload", 11],
+      ["/api/v1/catalog/packages/quarantine-upload", 16],
+    ]) {
+      assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576))).status, 403);
+      assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576 + 1))).status, 413);
+    }
     console.log("Nginx configuration, SPA, cookies, forwarding, API 403 and gateway 413 passed");
   } finally {
     nginx("-s", "stop");

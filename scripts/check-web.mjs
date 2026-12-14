@@ -15,7 +15,7 @@ const entry = statSync(join(dir, graph["index.html"].file)).size;
 assert(entry < 500000);
 assert(Object.keys(graph).some((k) => k.includes("guest-runtime") && graph[k].isDynamicEntry));
 assert(readFileSync(join(dir, "index.html"), "utf8").includes("frame-src 'none'"));
-assert(Object.keys(graph).some((k) => k.includes("password-dictionaries")));
+assert(!Object.keys(graph).some((k) => /password-dictionaries|zxcvbn/.test(k)));
 const sw = existsSync(join(dir, "sw.js"));
 assert.equal(sw, process.env.VITE_ENABLE_PWA === "true");
 for (const file of readdirSync(dir, { recursive: true })) {

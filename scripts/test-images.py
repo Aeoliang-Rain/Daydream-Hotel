@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -73,6 +74,25 @@ def save(path, config, layers, tags):
 def main(tmp):
     original = Path(os.environ["RELEASE_IMAGE_DIR"]).resolve()
     pins = json.loads(Path("deploy/images.lock.json").read_bytes())
+    release = Path("dist-release")
+    verify = ["node", "scripts/image-plugins.mjs", "--verify-identity"]
+    subprocess.run(verify, check=True)
+    sample = tmp / "distribution"
+    shutil.copytree(release / "deploy/rauthy", sample / "deploy/rauthy")
+    shutil.copyfile(release / "identity-files.json", sample / "identity-files.json")
+    subprocess.run([*verify, sample], check=True)
+    for path in sorted((sample / "deploy/rauthy").iterdir()):
+        raw = path.read_bytes()
+        for case in ("missing", "substitute", "tamper"):
+            path.unlink()
+            if case == "substitute":
+                path.write_bytes(b"substituted")
+            if case == "tamper":
+                path.write_bytes(raw + b"\\n")
+            result = subprocess.run([*verify, sample], capture_output=True, check=False)
+            print(path.name, case, result.returncode, flush=True)
+            assert result.returncode == 1, path
+            path.write_bytes(raw)
     for key in pins:
         src = original / (key + "-dir")
         dst = tmp / src.name
@@ -80,6 +100,39 @@ def main(tmp):
         for file in src.iterdir():
             if file.is_file():
                 (dst / file.name).symlink_to(file)
+    for name in ("rauthy","postgres","api"):
+        subprocess.run(["node", "scripts/image-plugins.mjs", release / (name + ".tar"), name], check=True)
+        assert sha((original / (name + ".tar")).read_bytes()) == sha((release / (name + ".tar")).read_bytes())
+    for asset in ("init.sh", "config.toml", "bootstrap.mjs", "verifier.mjs",
+                  "init-verifier.sql", "password-guard.mjs"):
+        assert (Path("deploy/rauthy") / asset).is_file()
+    for compose in ("docker-compose.yml", "docker-compose.dev.yml"):
+        services = json.loads(subprocess.check_output([
+            "node", "--input-type=module", "-e",
+            'import {parse} from "yaml";import {readFileSync} from "node:fs";'
+            'console.log(JSON.stringify(parse(readFileSync(process.argv[1],"utf8")).services))',
+            compose,
+        ]))
+        assert services["rauthy"]["env_file"] == ["./data/rauthy-public.env"]
+        assert not {"RP_ID", "PUB_URL", "RP_ORIGIN"}.intersection(services["rauthy"]["environment"])
+        service = services["rauthy-revocation-verifier"]
+        for name, source, mount in (
+            ("rauthy", "config.toml", "/app/config.toml"),
+            ("rauthy-db", "init.sh", "/docker-entrypoint-initdb.d/01-init.sh"),
+            ("rauthy-password-guard", "password-guard.mjs", "/app/apps/api/password-guard.mjs"),
+            ("rauthy-revocation-verifier", "verifier.mjs", "/app/apps/api/verifier.mjs"),
+        ):
+            assert f"./deploy/rauthy/{source}:{mount}:ro" in services[name]["volumes"]
+        assert "./deploy/rauthy/init-verifier.sql:/verifier.sql:ro" in services["rauthy-verifier-grants"]["volumes"]
+        assert service["networks"] == ["auth"] and service["user"] == "node"
+        assert "ports" not in service and service["expose"] == ["9091"]
+        assert set(service["environment"]) == {"PGPASSWORD", "RAUTHY_REVOCATION_VERIFIER_TOKEN"}
+        assert "RAUTHY_RO_PASSWORD" in service["environment"]["PGPASSWORD"]
+        assert service["depends_on"]["rauthy-verifier-grants"]["condition"] == "service_completed_successfully"
+        assert "ports" not in services["rauthy-db"] and "ports" not in services["rauthy"]
+        assert "identity-socket:/var/run/postgresql:ro" in service["volumes"]
+        assert set(services["rauthy-db"]["networks"]).isdisjoint(services.get("api", {}).get("networks", []))
+        assert not services["rauthy-password-guard"].get("environment")
     archive = tmp / "test.tar"
 
     def run(label, reason=None, platform="linux/amd64"):

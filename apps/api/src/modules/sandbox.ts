@@ -10,6 +10,7 @@ import {
 import { createRoute, z } from "@hono/zod-openapi";
 import { and, count, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { AppDatabase } from "../db/index.js";
+import { first } from "../db/index.js";
 import {
   activityEvents,
   files,
@@ -28,6 +29,7 @@ import { createOpenApiRouter, openApiErrorResponses } from "../lib/openapi.js";
 import { assertScope, conflict, denyScope } from "../lib/scope.js";
 import { requireAuthUser } from "../middlewares/auth-guard.js";
 import { storedFilePath } from "./files/index.js";
+import { StorageQuota } from "./quota/index.js";
 
 async function finish(db: AppDatabase, dir: string, op: typeof receipts.$inferSelect, limit = 100) {
   const match = and(
@@ -42,9 +44,12 @@ async function finish(db: AppDatabase, dir: string, op: typeof receipts.$inferSe
     for (const f of batch) {
       try {
         const path = await storedFilePath(dir, { ...f, id: f.fileId });
-        await unlink(path).catch((e: NodeJS.ErrnoException) => {
-          if (e.code !== "ENOENT") throw e;
-        });
+        const blob = await first(db, sql`SELECT 1 FROM physical_blobs WHERE blob_id=${f.fileId}`);
+        if (blob) await new StorageQuota(db, dir).confirmPhysicalUnlinkAndRelease(f.fileId);
+        else
+          await unlink(path).catch((e: NodeJS.ErrnoException) => {
+            if (e.code !== "ENOENT") throw e;
+          });
         await db.delete(pending).where(and(match, eq(pending.fileId, f.fileId)));
       } catch {
         failed = true;
@@ -229,6 +234,14 @@ export function createSandboxModule() {
             .update(users)
             .set({ avatarFileId: null })
             .where(inArray(users.avatarFileId, deletedFileIds));
+          for (const id of deletedFileIds)
+            await c.get("quota").unlinkReference(tx, {
+              instanceId: c.get("config").instanceId,
+              authDomain: `app:${partitionKey}:user:${ownerUserId}`,
+              refKind: "user_file",
+              refId: id,
+              blobId: id,
+            });
           await tx
             .insert(pending)
             .values(list.map((f) => ({ ...f, ownerUserId, opId, partitionKey })));

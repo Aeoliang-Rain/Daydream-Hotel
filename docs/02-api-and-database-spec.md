@@ -19,10 +19,7 @@
 
 ### 1.2 认证凭证传递
 
-阶段 0 采用邀请码、Argon2id 口令与 WebAuthn Passkey。独立 OIDC 与三种注册策略属于阶段 1 路线。
-
-1. 生产先校验内部代理凭据，错误或缺失返回 403。只有精确 GET /api/v1/health 的无转发头回环探针例外。
-2. 生产强制 `cookie_only`。拒绝 Bearer 与混合凭据。会话 `__Host-dh_session` 和仪式关联 `__Host-dh_passkey_challenge` 采用 HttpOnly、Secure、SameSite=Strict、Path=/，不设 Domain。写请求的 Origin 须精确命中可信源。注销销毁数据库会话并清除 Cookie。公开源码元数据与归档见部署手册。
+平台使用独立 OIDC 身份源。Web 会话仅接受同源 Cookie，原生会话仅接受带专用客户端标记的 Bearer 请求。禁止混合凭据。除精确的本机健康检查外，生产 API 必须通过受信代理。
 
 ### 1.3 统一响应信封（Response Envelope）
 
@@ -80,7 +77,7 @@
 | `413` | `PAYLOAD_TOO_LARGE` | 普通正文 262144 字节，三条存储写正文 327680 字节，业务值 262144 字节，上传另计。网关原生 413 不含应用信封 |
 | `429` | `RATE_LIMITED` | `Retry-After` 为至少 1 秒的整数，上传排队已满时为 3 |
 | `500` | `INTERNAL_ERROR` | 未预期异常返回通用提示和 `error.details.requestId`。全局异常日志仅输出 `[API_ERROR][requestId=<UUID>]`，不记录异常原文、堆栈、凭证或敏感明文 |
-六组独立固定窗口每组最多 4096 个 SHA-256 键。公开认证 IP 每 5 分钟 60 次、同 IP 账号登录 12 次、Passkey 20 次、用户上传 30 次。邀请注册 IP 每 10 分钟 5 次、用户改密 8 次。满表先清过期，仍满拒绝新键，等待不超过 60 秒。
+身份入口按来源地址每 5 分钟限 60 次，上传每 5 分钟限 30 次。每组固定窗口最多保留 4096 个 SHA-256 键。
 
 ---
 
@@ -192,7 +189,7 @@ erDiagram
 
 ### 2.2 Drizzle Schema 核心表定义参考（`apps/api/src/db/schema/`）
 
-除 `Better Auth` 自动管理的会话与 Passkey 凭证表（`sessions`、`accounts`、`passkeys`）外，平台业务核心表严格按以下约束建表：
+身份、会话、授权与配额表由迁移 0003 管理。下文描述平台业务表。
 
 ```typescript
 import {
@@ -328,42 +325,14 @@ export const activityEvents = pgTable('activity_events', {
 
 ## 3. 四大底座模块接口规范
 
-### 3.1 模块一：身份认证、Passkey 与成员管理
+### 3.1 身份、成员与快照
 
-#### 1) 凭邀请码注册账号
-- **路径**：`POST /api/v1/auth/register-with-invite`（公开白名单，含 IP 限流 `5 次/10 分钟`）
-- **请求体**：
-  ```json
-  {
-    "inviteCode": "DH-TEST-INVITE",
-    "username": "member_alpha",
-    "displayName": "成员甲",
-    "password": "correct-horse-battery-staple"
-  }
-  ```
-- 注册、改密与生产引导统一先检查 8 至 128 个 UTF-16 码元和 512 UTF-8 字节，再以离线 zxcvbn 得分至少 3 判定。核心与 common 为 3.0.4，en 为 3.0.2，覆盖常见泄露口令、英文、键盘、重复、序列、日期、L33t 和账号昵称及应用名。注册预检后才哈希，事务内复核并原子核销。改密拒绝新旧相同。登录保留存量弱哈希兼容。
-
-#### 2) 账号密码登录 / 退出 / 当前会话查询
-- `POST /api/v1/auth/login` 用户名 trim 后 1 至 128 码元，登录或当前密码 1 至 1024 码元。成功返回成员信息并设置会话 Cookie。
-- `POST /api/v1/auth/logout` 销毁服务端会话。失败时客户端也清除本地状态并提示。
-- `GET /api/v1/auth/me`：返回当前登录成员详情及已绑定的 Passkey 设备列表。
-
-#### 3) WebAuthn Passkey 免密指纹 / 面容登录与绑定
-由 `Better Auth` Passkey 插件提供标准端点：
-- `GET|POST /api/v1/auth/passkey/generate-register-options` 需登录。公开 challenge 交给 WebAuthn API，关联状态由 HttpOnly Cookie 传递。完成验证或注销时清除关联 Cookie。
-- `POST /api/v1/auth/passkey/verify-registration`（完成设备公钥登记）
-- `GET|POST /api/v1/auth/passkey/generate-authenticate-options` 支持 query 或 JSON 中最多 128 码元的 username。`POST /api/v1/auth/passkey/verify-authentication` 完成登录。
-
-#### 4) 成员名录与个人资料（供小程序选人组件直接复用，如分组选取参与者）
-- `GET /api/v1/members`（需登录）：返回全部活跃成员简表 `[{ "id", "username", "displayName", "avatarUrl", "role" }]`。
-- `PATCH /api/v1/members/me`（需登录）：修改本人 `displayName`、`avatarFileId` 或密码。
-
-#### 5) 邀请码管理（仅 `admin` 可调用）
-- `POST /api/v1/invites`：传入 `{ "maxUses": 4, "expiresInHours": 72, "note": "新成员" }`，生成邀请码。
-- `GET /api/v1/invites`：查看邀请码列表及核销状态。
-- `DELETE /api/v1/invites/:id`：立即作废指定邀请码。
-
----
+- `GET /api/v1/auth/instance` 提供实例标识、三个 HTTPS 源、完整 issuer 和注册策略。Web 从 `GET /api/v1/auth/oidc/login` 顶层跳转。`GET /api/v1/auth/oidc/callback` 一次核销事务，校验授权码、PKCE 和 nonce 后设置 `__Host-dh_session`。登录事务 300 秒，平台会话滑动 7 天，绝对 30 天。
+- `POST /api/v1/auth/native/session` 仅接收 `instanceId`、`idToken`、`accessToken`。必须携带 `X-Daydream-Client: native-rust/2`，严禁浏览器来源头。两枚 JWT 同时验签配对，实时内省后一次兑换。
+- `GET /api/v1/auth/me` 返回当前成员信息。Web 写请求带精确 Origin 及响应头提供的 `X-Daydream-CSRF`。`POST /api/v1/auth/logout` 销毁当前会话。`GET /api/v1/members` 列出活动成员。`PATCH /api/v1/members/me` 仅更新显示名和头像文件。
+- 管理员以 `POST /api/v1/invites` 指定 `targetHint`、`purpose` 和可选 `expiresInHours`。目标是完整 OIDC 主体。原始码只返回一次。`GET /api/v1/invites` 读取状态，`DELETE /api/v1/invites/:id` 撤回。用户在登录页提交邀请码，授权成功后按主体原子核销。
+- `POST /api/v1/admin/users/:userId/deactivate` 停用并撤销全部会话。节点、身份源或代码托管回执未齐时返回 503 和 `REVOCATION_INCOMPLETE`，在 `error.details` 读取原单。重试不会重复推进纪元。`POST /api/v1/admin/users/:userId/reactivate` 在撤权完成后按身份源读回结果复启。
+- `POST /api/v1/snapshots/grants` 接受独立的字段与附件白名单。维护者通过 `GET /api/v1/snapshots/:id` 获得只读基线、副本和附件新标识，`PUT /api/v1/snapshots/:id/copy` 仅更新副本。`POST /api/v1/snapshots/:id/reset` 使用 UUID 格式的 `Idempotency-Key`。撤回使用 `DELETE /api/v1/snapshots/grants/:id`。最长授权 7 天，读取与每块附件下载均复核权限。
 
 ### 3.2 模块二：小程序目录与免写后台通用 JSONB 存储
 

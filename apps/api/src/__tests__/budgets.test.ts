@@ -1,5 +1,4 @@
 import { Readable } from "node:stream";
-import { LoginRequestSchema, UpdateProfileRequestSchema } from "@daydream/contracts";
 import { checkPasswordBounds, strongPassword } from "@daydream/contracts/password-policy";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
@@ -98,38 +97,34 @@ describe("resource budgets", () => {
     expect(checkPasswordBounds("测试管理员测试管理员测试管理员", { maxUtf8Bytes: 22 })).toBe(false);
     expect(strongPassword("测试管理员测试管理员测试管理员", "admin", "测试管理员")).toBe(false);
     expect(strongPassword("orchidcoralvioletwilderness", "admin", "测试管理员")).toBe(true);
-    expect(
-      LoginRequestSchema.safeParse({ username: "u".repeat(128), password: "x".repeat(1024) })
-        .success,
-    ).toBe(true);
-    expect(LoginRequestSchema.safeParse({ username: "u".repeat(129), password: "p" }).success).toBe(
-      false,
-    );
-    expect(
-      UpdateProfileRequestSchema.safeParse({ currentPassword: "x".repeat(1025) }).success,
-    ).toBe(false);
   });
   it("checks production boundaries without exposing inputs", () => {
     const base = loadConfig({
       isProduction: true,
       bootstrapAdminUsername: "admin",
       bootstrapAdminDisplayName: "测试管理员",
-      appOrigin: "https://suite.invalid",
+      appOrigin: "https://suite.example.org",
+      gitOrigin: "https://git.example.org",
+      authOrigin: "https://auth.example.org",
+      oidcIssuerUrl: "https://auth.example.org/auth/v1/",
+      instanceId: "be62a173-c47a-4cff-a05a-0e95999a63bf",
+      webClientSecret: "C".repeat(64),
+      introspectionSecret: "D".repeat(64),
+      rauthyAdminKey: "E".repeat(64),
+      verifierToken: "F".repeat(64),
+      verifierUrl: "http://rauthy-revocation-verifier:9091",
       databaseUrl: "postgres://member:unique@localhost:5432/test",
       authSecret: "A".repeat(32),
       internalProxySecret: "B".repeat(32),
     });
     assertValidConfig(base, {});
     for (const patch of [
-      { authChannelPolicy: "dual" as const },
+      { gitOrigin: "https://suite.example.org:8443" },
       { databaseUrl: "pglite://memory" },
       { apiHost: "0.0.0.0" },
-      { passkeyOrigins: new Set(["https://foreign.invalid"]) },
-      { trustedOrigins: new Set(["https://site.invalid/"]) },
-      { bootstrapAdminPassword: "测试管理员测试管理员测试管理员" },
+      { oidcIssuerUrl: `${base.authOrigin}/auth/v1` },
+      { instanceTimezone: "Bad/Zone" },
       { bootstrapAdminUsername: " " },
-      { authChannelPolicy: "bearer_only" as const },
-      { isProduction: false, bootstrapAdminUsername: "", bootstrapAdminPassword: "valid" },
       { internalProxySecret: base.authSecret },
       ...[0, 1.5, 26].map((maxUploadSizeMb) => ({ maxUploadSizeMb })),
     ]) {

@@ -68,6 +68,51 @@ export const ERROR_HTTP_STATUS: Record<
   SHARE_FORBIDDEN_UNPUBLISHED: 403,
 };
 
+const count = z.number().int().nonnegative().safe();
+const binding = {
+  opId: z.string().uuid(),
+  instanceId: z.string().uuid(),
+  userId: z.string().uuid(),
+  targetUserEpoch: z.string().regex(/^[0-9]{1,20}$/),
+};
+
+// Only return the allowlisted pending receipt. An unavailable provider has no receipt.
+const pendingRevocation = z
+  .object({
+    ...binding,
+    completed: z.literal(false),
+    status: z.literal("disabled"),
+    globalRevocationSeq: binding.targetUserEpoch,
+    coordinationState: z.enum(["pending_forge_confirmation", "pending_node_or_idp_ack"]),
+    ackedNodeIds: z.array(z.string().min(1).max(256)),
+    idpReceipt: z
+      .object({
+        ...binding,
+        oidcIssuer: z.string().url(),
+        oidcSubject: z.string().min(1).max(255),
+        revocationMethod: z.literal("admin_disable_and_revoke_all_user_sessions_and_tokens"),
+        userDisabledInIdp: z.literal(true),
+        activeSessionsCount: z.literal(0),
+        activeRefreshTokensCount: z.literal(0),
+        verifiedAt: z.string().datetime(),
+      })
+      .strict()
+      .nullable(),
+    forgeReceipt: z
+      .object({
+        ...binding,
+        revokedWebSessions: count,
+        revokedAccessTokens: count,
+        revokedOAuthGrants: count,
+        cancelledPendingBuilds: count,
+        revokedShortGitCredentials: count,
+        verifiedRemainingActiveCount: z.literal(0),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
 export const ApiErrorBodySchema = z
   .object({
     code: ErrorCodeSchema,
@@ -96,6 +141,15 @@ export const ApiErrorBodySchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .or(
+    z
+      .object({
+        code: z.literal("REVOCATION_INCOMPLETE"),
+        message: z.string().min(1).max(512),
+        details: pendingRevocation,
+      })
+      .strict(),
+  );
 
 export type ApiErrorBody = z.infer<typeof ApiErrorBodySchema>;

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
 import { AppSlugSchema, UploadedFileDtoSchema, apiSuccessSchema } from "@daydream/contracts";
@@ -239,12 +239,33 @@ export function createFilesModule() {
           storagePath: relativeStoragePath,
           mimeType: finalMime,
         });
+        const quota = c.get("quota");
+        const db = c.get("db");
+        const authDomain = `app:${parsedSlug.data}:user:${user.id}`;
+        const receipt = await db.transaction(async (tx) => {
+          const lease = await quota.reserveBeforeWrite(tx, {
+            instanceId: config.instanceId,
+            userId: user.id,
+            authDomain,
+            bucket: "user_files",
+            idempotencyKey: fileId,
+            worstCaseFinalBytes: finalBuffer.length,
+            worstCaseStagingBytes: 0,
+          });
+          await tx.execute(
+            sql`UPDATE write_leases SET storage_path=${relativeStoragePath} WHERE receipt_id=${lease.receiptId}`,
+          );
+          return lease;
+        });
         try {
-          await writeFile(fullPath, finalBuffer, { signal });
+          await quota.writeReservedFile(receipt, () =>
+            writeFile(fullPath, finalBuffer, { signal, flag: "wx" }),
+          );
 
           const safeOriginalName = sanitizeFilename(fileField.name || `upload${ext}`);
 
-          const [created] = await scoped(c, parsedSlug.data, async (tx) => {
+          const [created] = await db.transaction(async (tx) => {
+            await lockScope(c, tx, parsedSlug.data);
             if (parsedSlug.data.startsWith("sbx-")) {
               // Serialise the quota check after the shared generation lock.
               await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${parsedSlug.data}))`);
@@ -256,6 +277,20 @@ export function createFilesModule() {
                 throw new AppException("PAYLOAD_TOO_LARGE", "沙盒附件已满");
             }
             signal.throwIfAborted();
+            await quota.finalizeWrite(tx, receipt.receiptId, receipt.fencingToken, {
+              primaryBlob: {
+                blobId: fileId,
+                contentSha256: createHash("sha256").update(finalBuffer).digest("hex"),
+                actualDiskBytes: finalBuffer.length,
+                deduplicatedExistingBlob: false,
+                initialRef: {
+                  instanceId: config.instanceId,
+                  authDomain,
+                  refKind: "user_file",
+                  refId: fileId,
+                },
+              },
+            });
             return tx
               .insert(schema.files)
               .values({
@@ -291,7 +326,15 @@ export function createFilesModule() {
             201,
           );
         } catch (e) {
-          await unlink(fullPath).catch(ignoreMissing);
+          const state = await db.transaction((tx) =>
+            quota.fenceAndDrainWrite(tx, receipt.receiptId, "aborted"),
+          );
+          if (state === "FENCED_DRAINING") {
+            await db.transaction((tx) =>
+              quota.confirmDrainedToPendingDelete(tx, receipt.receiptId, receipt.fencingToken),
+            );
+            await quota.confirmPhysicalUnlinkAndRelease(receipt.receiptId);
+          }
           throw e;
         }
       });
@@ -345,7 +388,7 @@ export function createFilesModule() {
               and(
                 eq(schema.users.id, record.uploaderId),
                 eq(schema.users.avatarFileId, fileId),
-                eq(schema.users.isActive, true),
+                eq(schema.users.status, "active"),
               ),
             )
             .limit(1)
@@ -364,7 +407,24 @@ export function createFilesModule() {
       const dispositionType = isInlineSafe ? "inline" : "attachment";
       const encodedName = encodeURIComponent(record.originalName);
 
-      const nodeStream = createReadStream(fullPath);
+      const quota = c.get("quota");
+      const lease = await db.transaction((tx) =>
+        quota.acquireReadLease(
+          tx,
+          config.instanceId,
+          `app:${record.appSlug}:user:${record.uploaderId}`,
+          record.id,
+        ),
+      );
+      if (!lease) throw new AppException("RESOURCE_NOT_FOUND", "附件已失效");
+      const nodeStream = createReadStream(fullPath, { signal: lease.signal });
+      nodeStream.once(
+        "close",
+        () =>
+          void quota
+            .releaseReadLease(lease.leaseId)
+            .catch(() => console.error("Read lease release failed")),
+      );
       const webStream = downloadStream(nodeStream, c.req.raw.signal);
 
       return new Response(webStream, {
@@ -431,16 +491,24 @@ export function createFilesModule() {
         if (record.uploaderId !== user.id && user.role !== "admin") {
           throw new AppException("FORBIDDEN_ROLE", "仅文件上传者本人或管理员可删除该文件");
         }
-        const fullPath = await storedFilePath(config.uploadDir, record);
+        const path = await storedFilePath(config.uploadDir, record);
+        const st = await lstat(path).catch(ignoreMissing);
+        if (st && !st.isFile()) throw new AppException("INTERNAL_ERROR", "附件存储类型异常");
         await tx
           .update(schema.users)
           .set({ avatarFileId: null, updatedAt: new Date() })
           .where(eq(schema.users.avatarFileId, fileId));
 
         await tx.delete(schema.files).where(eq(schema.files.id, fileId));
-        // Keep the record and avatar retryable if the filesystem refuses deletion.
-        await unlink(fullPath).catch(ignoreMissing);
+        await c.get("quota").unlinkReference(tx, {
+          instanceId: config.instanceId,
+          authDomain: `app:${record.appSlug}:user:${record.uploaderId}`,
+          refKind: "user_file",
+          refId: fileId,
+          blobId: fileId,
+        });
       });
+      await c.get("quota").confirmPhysicalUnlinkAndRelease(fileId);
 
       return ok(c, { deleted: true as const });
     },

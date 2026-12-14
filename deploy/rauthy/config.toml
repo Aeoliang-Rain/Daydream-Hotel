@@ -1,0 +1,42 @@
+[server]
+scheme = "http"
+pub_url = "auth.example.test"
+proxy_mode = true
+trusted_proxies = ["127.0.0.1/32"]
+http_workers = 2
+metrics_enable = false
+swagger_ui_enable = false
+
+[database]
+hiqlite = false
+pg_host = "rauthy-db"
+pg_port = 5432
+pg_db_name = "rauthy"
+pg_user = "rauthy"
+pg_max_conn = 8
+
+[cluster]
+node_id = 1
+nodes = ["1 localhost:8100 localhost:8200"]
+
+[access]
+rfc_8252_enable = true
+danger_disable_introspect_auth = false
+token_revoke_on_logout = true
+token_revoke_device_tokens = true
+cookie_mode = "host"
+
+[auth_headers]
+enable = false
+[dynamic_clients]
+enable = false
+[ephemeral_clients]
+enable = false
+[user_registration]
+enable = false
+
+[bootstrap]
+bootstrap_dir = "bootstrap"
+[webauthn]
+rp_id = "auth.example.test"
+rp_origin = "https://auth.example.test:443"

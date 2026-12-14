@@ -1,64 +1,24 @@
 import { timingSafeEqual } from "node:crypto";
-import { and, eq, gt } from "drizzle-orm";
 import { createMiddleware } from "hono/factory";
-import { sessions } from "../db/schema/index.js";
-import { clearCeremony } from "../lib/auth.js";
-import { challengeRoute, resolveAuthChannel } from "../lib/auth.js";
+import { browserContext, nativeMarker } from "../lib/auth.js";
 import { AppException, fail } from "../lib/http.js";
 import type { ApiEnv } from "../types.js";
 import { peer } from "./rate-limit.js";
 
 export const authHeaderFinalizerMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
-  await next();
-  const h = c.res.headers;
-  h.set("Cache-Control", "private, no-store");
-  h.set("X-Content-Type-Options", "nosniff");
-  if (c.get("config").authChannelPolicy === "cookie_only") {
-    h.delete("Access-Control-Expose-Headers");
-    h.delete("X-Session-Token");
-  }
-  h.delete("X-Daydream-Session-Token");
-  h.delete("X-Daydream-Passkey-Challenge");
-  if (resolveAuthChannel(c) === "cookie") {
-    const logout =
-      c.req.method === "POST" && c.req.path.replace(/\/+$/, "") === "/api/v1/auth/logout";
-    const verify =
-      c.req.method === "POST" &&
-      /^\/api\/v1\/auth\/passkey\/verify-(registration|authentication)\/?$/.test(c.req.path);
-    if ((logout || verify) && c.get("config").trustedOrigins.has(c.req.header("origin") ?? ""))
-      clearCeremony(c);
-    const pending = c.get("pendingCookie");
-    const identity = c.get("session");
-    if (
-      !logout &&
-      identity &&
-      pending &&
-      c.res.ok &&
-      !h.getSetCookie().some((v) => /^(?:__Host-)?dh_session=/.test(v))
-    ) {
-      const [live] = await c
-        .get("db")
-        .select({ id: sessions.id })
-        .from(sessions)
-        .where(and(eq(sessions.id, identity.id), gt(sessions.expiresAt, new Date())));
-      if (live) h.append("Set-Cookie", pending);
-    }
-    return;
-  }
-  h.delete("Set-Cookie");
-  const origin = c.req.header("origin");
+  const h = c.req.raw.headers;
+  if (c.req.path === "/api/v1/auth/native/session" && (browserContext(h) || !nativeMarker(h)))
+    return fail(c, "FORBIDDEN_BROWSER_CONTEXT", "仅允许原生客户端");
   if (
-    !c.res.ok ||
-    c.get("suppressBearerExport") ||
-    (origin !== undefined && !c.get("config").trustedOrigins.has(origin))
+    h.has("x-daydream-auth-mode") ||
+    ((h.has("authorization") || h.has("x-daydream-client")) && browserContext(h))
   )
-    return;
-  const session = c.get("pendingExplicitSessionToken") ?? c.get("pendingRenewedSessionToken");
-  const challenge = c.get("pendingPasskeyChallengeValue");
-  if (session) h.set("X-Daydream-Session-Token", session);
-  if (challenge && challengeRoute(c)) h.set("X-Daydream-Passkey-Challenge", challenge);
+    return fail(c, "AUTH_REQUIRED", "混合凭据");
+  c.header("Cache-Control", "private, no-store");
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("X-Content-Type-Options", "nosniff");
+  await next();
 });
-
 export const internalProxyGuardMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   const key = c.get("config").internalProxySecret;
   const input = c.req.header("x-internal-proxy-secret");
@@ -91,6 +51,15 @@ export const internalProxyGuardMiddleware = createMiddleware<ApiEnv>(async (c, n
 
 export function transportLimit(method: string, path: string) {
   if (method === "POST" && path === "/api/v1/files/upload") return null;
+  if (
+    method === "POST" &&
+    [
+      "/api/v1/catalog/packages/quarantine-upload",
+      "/api/v1/internal/catalog/provenance-drafts",
+    ].includes(path)
+  )
+    return 16 * 1024 * 1024;
+  if (method === "POST" && path === "/api/v1/chat/media/upload") return 11 * 1024 * 1024;
   const storage =
     (method === "PUT" && /^\/api\/v1\/storage\/[^/]+\/kv\/[^/]+$/.test(path)) ||
     (method === "POST" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+$/.test(path)) ||
@@ -98,7 +67,11 @@ export function transportLimit(method: string, path: string) {
   return storage ? 327680 : 262144;
 }
 
-export async function readBounded(req: Request, maxBytes: number, signal = req.signal) {
+export async function readBounded(
+  req: Request | Response,
+  maxBytes: number,
+  signal = "signal" in req ? req.signal : new AbortController().signal,
+) {
   const tooLarge = () =>
     new AppException("PAYLOAD_TOO_LARGE", "请求正文超出传输限制", { layer: "transport", maxBytes });
   if (Number(req.headers.get("content-length")) > maxBytes) throw tooLarge();
@@ -143,6 +116,25 @@ export const bodyLimitMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   const limit = transportLimit(c.req.method, c.req.path);
   const req = c.req.raw;
   if (limit !== null && (req.body || req.headers.has("content-length"))) {
+    if (limit > 327680) {
+      if (Number(req.headers.get("content-length")) > limit)
+        throw new AppException("PAYLOAD_TOO_LARGE", "请求过大");
+      let used = 0;
+      if (req.body)
+        c.req.raw = new Request(req, {
+          body: req.body.pipeThrough(
+            new TransformStream({
+              transform(chunk, controller) {
+                used += chunk.byteLength;
+                if (used > limit) throw new AppException("PAYLOAD_TOO_LARGE", "请求过大");
+                controller.enqueue(chunk);
+              },
+            }),
+          ),
+          duplex: "half",
+        } as RequestInit);
+      return next();
+    }
     const bytes = await readBounded(req, limit);
     if (req.body)
       c.req.raw = new Request(req.url, {

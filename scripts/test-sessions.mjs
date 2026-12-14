@@ -1,431 +1,222 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
-import { createServer } from "node:https";
-import { createServer as freePort } from "node:net";
-import { join } from "node:path";
+import { createServer } from "node:http";
+import { request } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
-import { testPort } from "./test-ports.mjs";
-let sessionPort = 30;
-const local = "127.0.0.1";
-const secret = () => randomBytes(32).toString("hex");
-const session = "__Host-dh_session";
-const ceremony = "__Host-dh_passkey_challenge";
-const credentials = { username: "admin", password: secret() };
-export async function sessions({ send, evaluate, poll, profile }) {
-  const url = new URL(process.env.STARTUP_TEST_URL);
-  assert(url.hostname === local && url.pathname === "/startup" && !url.search);
-  const db = new pg.Client({ connectionString: url.href });
-  await db.connect();
-  const name = `browser_${secret().slice(0, 16)}`;
-  const version = await db.query("show server_version_num");
-  assert.equal(Math.trunc(Number(version.rows[0].server_version_num) / 10000), 17);
-  await db.query(`create database ${name}`);
-  url.pathname = `/${name}`;
-  const inspect = new pg.Client({ connectionString: url.href });
-  let api;
-  let site;
-  let release;
-  const log = [];
-  const observed = [];
-  const sensitive = new Set();
-  try {
-    await inspect.connect();
-    const reserve = freePort();
-    reserve.listen(testPort(sessionPort++), local);
-    await once(reserve, "listening");
-    const port = reserve.address().port;
-    reserve.close();
-    await once(reserve, "close");
-    const internal = secret();
-    const apiBase = `http://127.0.0.1:${port}`;
-    let dir = process.env.TEST_WEB;
-    let old = false;
-    let held = false;
-    let lateCookie;
-    let problem;
-    let firstParty = 0;
-    let responses = 0;
-    const checked = (r) => {
-      for (const key of [
-        "access-control-expose-headers",
-        "x-session-token",
-        "x-daydream-session-token",
-        "x-daydream-passkey-challenge",
-      ])
-        assert(!r.headers.has(key), key);
-      responses++;
-      return r;
-    };
-    const forward = async (req, res) => {
-      const path = req.url.split("?")[0];
-      if (!path.startsWith("/api/")) {
-        res.setHeader("cache-control", "no-store");
-        if (path === "/old") {
-          res.setHeader("content-type", "text/html");
-          res.end("<title>upgrade</title>");
-          return;
-        }
-        if (path === "/sw.js" && old) {
-          res.setHeader("content-type", "application/javascript");
-          res.end(
-            "self.oninstall=()=>self.skipWaiting();self.onactivate=e=>e.waitUntil(self.clients.claim());self.onmessage=e=>e.source.postMessage('previous')",
-          );
-          return;
-        }
-        assert(/^\/(?:[\w.-]+\/)*[\w.-]*$/.test(path) && !path.includes(".."));
-        const file = path === "/" ? "index.html" : path.slice(1);
-        res.setHeader(
-          "content-type",
-          file.endsWith(".js")
-            ? "application/javascript"
-            : file.endsWith(".css")
-              ? "text/css"
-              : file.endsWith(".svg")
-                ? "image/svg+xml"
-                : file.endsWith(".webmanifest")
-                  ? "application/manifest+json"
-                  : "text/html; charset=utf-8",
-        );
-        try {
-          res.end(readFileSync(join(dir, file)));
-        } catch {
-          res.writeHead(404);
-          res.end();
-        }
-        return;
-      }
-      const headers = new Headers({
-        "x-internal-proxy-secret": internal,
-        "x-real-ip": dir === process.env.TEST_PWA ? "127.0.0.2" : local,
-      });
-      for (const key of [
-        "origin",
-        "cookie",
-        "authorization",
-        "content-type",
-        "x-daydream-auth-mode",
-        "x-daydream-passkey-challenge",
-      ])
-        if (req.headers[key]) headers.set(key, req.headers[key]);
-      if (req.url.endsWith("?slow"))
-        await new Promise((ok) => {
-          release = ok;
-          held = true;
-        });
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const r = await fetch(apiBase + req.url, {
-        method: req.method,
-        headers,
-        body: chunks.length ? Buffer.concat(chunks) : undefined,
-      });
-      const body = Buffer.from(await r.arrayBuffer());
-      checked(r);
-      const cookies = r.headers.getSetCookie();
-      for (const line of cookies) {
-        const pair = line.split(";")[0];
-        assert(pair.startsWith(`${session}=`) || pair.startsWith(`${ceremony}=`));
-        for (const re of [
-          /;\s*Secure\b/i,
-          /;\s*HttpOnly\b/i,
-          /;\s*SameSite=Strict\b/i,
-          /;\s*Path=\/(?:;|$)/i,
-        ])
-          assert(re.test(line), "Cookie attributes");
-        assert(!/;\s*domain=/i.test(line));
-        const value = pair.slice(pair.indexOf("=") + 1);
-        if (value)
-          for (const item of [
-            value,
-            decodeURIComponent(value),
-            decodeURIComponent(value).split(".")[0],
-          ])
-            sensitive.add(item);
-      }
-      if (req.url.includes("logout") && r.ok)
-        for (const key of [session, ceremony])
-          assert(
-            cookies.some((c) => c.startsWith(`${key}=`) && /max-age=0/i.test(c)),
-            "logout expiry",
-          );
-      if (req.url.endsWith("?slow")) assert(!cookies.length);
-      if (req.url.endsWith("?late")) {
-        assert(r.ok && cookies.length === 1);
-        lateCookie = cookies[0].split(";")[0].slice(session.length + 1);
-        await new Promise((ok) => {
-          release = ok;
-          held = true;
-        });
-      }
-      if (path.endsWith("/auth/me")) firstParty++;
-      observed.push(
-        body.toString(),
-        JSON.stringify([...r.headers].filter(([k]) => k !== "set-cookie")),
-      );
-      res.writeHead(r.status, {
-        "content-type": r.headers.get("content-type") ?? "application/octet-stream",
-        ...Object.fromEntries(
-          [...r.headers].filter(([k]) => ["x-daydream-file", "retry-after"].includes(k)),
-        ),
-        "cache-control": "no-store",
-        "set-cookie": cookies,
-      });
-      res.end(body);
-    };
-    site = createServer(
-      { cert: readFileSync(process.env.TEST_CERT), key: readFileSync(process.env.TEST_KEY) },
-      (req, res) =>
-        forward(req, res).catch((e) => {
-          problem = e;
-          res.destroy();
-        }),
-    );
-    site.listen(testPort(sessionPort++), local);
-    await once(site, "listening");
-    const origin = `https://app.example.test:${site.address().port}`;
-    api = spawn(process.execPath, ["apps/api/dist/index.js"], {
-      windowsHide: true,
-      env: {
-        ...process.env,
-        NODE_ENV: "production",
-        AUTH_CHANNEL_POLICY: "cookie_only",
-        DATABASE_URL: url.href,
-        API_HOST: local,
-        API_PORT: String(port),
-        APP_ORIGIN: origin,
-        APP_RP_ID: "app.example.test",
-        BOOTSTRAP_ADMIN_USERNAME: credentials.username,
-        BOOTSTRAP_ADMIN_INIT_PASSWORD: credentials.password,
-        INTERNAL_PROXY_SECRET: internal,
-        AUTH_SECRET: secret(),
-        UPLOAD_DIR: profile,
-      },
-    });
-    for (const stream of [api.stdout, api.stderr]) stream.on("data", (b) => log.push(b.toString()));
-    for (let i = 0; i < 200; i++) {
-      if (api.exitCode !== null) throw Error("Session API failed to start");
-      if (
-        await fetch(`${apiBase}/api/v1/health`)
-          .catch(() => null)
-          .then((r) => r && checked(r).ok)
-      )
-        break;
-      await sleep(100);
-    }
-    const source = await fetch(`${apiBase}/api/v1/meta/source`, {
-      headers: { "x-internal-proxy-secret": internal },
-    });
-    const meta = await checked(source).json();
-    assert.deepEqual(meta, JSON.parse(readFileSync("apps/api/dist/source.json")));
-    const archive = await fetch(apiBase + meta.url, {
-      headers: { "x-internal-proxy-secret": internal },
-    });
-    assert(
-      Buffer.from(await checked(archive).arrayBuffer()).equals(
-        readFileSync(`corresponding-source/${meta.rootTreeOid}.tar`),
-      ),
-    );
-    console.log("Retrieved", meta.license, meta.version, meta.rootTreeOid, meta.sha256);
-    for (const originHeader of [undefined, "null", `${origin}/`, "https://other.invalid"]) {
-      const reply = await fetch(`${apiBase}/api/v1/auth/login`, {
+import { pathToFileURL } from "node:url";
+const random = () => randomBytes(32).toString("base64url");
+const env = process.env;
+const app = env.APP_ORIGIN;
+const issuer = env.OIDC_ISSUER_URL;
+const api = "/api/v1/auth/";
+export function nativeRequest(path, body, token, extra = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      app + api + path,
+      {
         method: "POST",
         headers: {
-          "x-internal-proxy-secret": internal,
-          ...(originHeader ? { origin: originHeader } : {}),
+          "X-Daydream-Client": "native-rust/2",
+          "Content-Type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...extra,
         },
-      });
-      assert.equal(checked(reply).status, 403);
-      assert(!reply.headers.has("set-cookie"));
-    }
-    const init = await send("Page.addScriptToEvaluateOnNewDocument", {
-      source:
-        "window.bridgeReads=0;Object.defineProperty(window,'__DAYDREAM_BRIDGE__',{get(){bridgeReads++;return {supportsExpectedConnection:true}}})",
-    });
-    const go = async (path) => {
-      await send("Page.navigate", { url: origin + path });
-      await poll(() =>
-        evaluate(
-          `location.href===${JSON.stringify(origin + path)}&&document.readyState==='complete'`,
-        ).catch(() => false),
-      );
-    };
-    const req = (path, body, headers = {}) =>
-      `fetch('/api/v1/${path}',${JSON.stringify({
-        method: body ? "POST" : "GET",
-        body: body ? JSON.stringify(body) : undefined,
-        headers: { "content-type": "application/json", ...headers },
-      })}).then(r=>r.status)`;
-    const status = (...args) => evaluate(req(...args));
-    const jar = async () => (await send("Network.getCookies", { urls: [origin] })).cookies;
-    const check = async (key) => {
-      const c = (await jar()).find((c) => c.name === key);
-      assert(
-        c?.httpOnly &&
-          c.secure &&
-          c.sameSite === "Strict" &&
-          c.path === "/" &&
-          c.domain === "app.example.test",
-        key,
-      );
-      return c.value;
-    };
-    const count = async () =>
-      Number((await inspect.query("select count(*) from sessions")).rows[0].count);
-    for (const pwa of [false, true]) {
-      const initial = firstParty;
-      const before = responses;
-      if (pwa) {
-        dir = process.env.TEST_PWA;
-        await go("/");
-        await poll(() => evaluate("navigator.serviceWorker.controller?.state==='activated'"));
-        assert(
-          await evaluate(
-            "navigator.serviceWorker.ready.then(r=>r.active.state==='activated' && r.unregister())",
-          ),
-        );
-        console.log("PWA fresh install and controller verified");
-        old = true;
-        await go("/old");
-        console.log("Install previous worker");
-        await evaluate(
-          "navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>true)",
-        );
-        await poll(() => evaluate("navigator.serviceWorker.controller?.state==='activated'"));
-        assert.equal(
-          await evaluate(
-            "new Promise(ok=>{navigator.serviceWorker.onmessage=e=>ok(e.data);navigator.serviceWorker.controller.postMessage('version')})",
-          ),
-          "previous",
-        );
-        old = false;
-        console.log("Upgrade active worker");
-        await evaluate(
-          "window.previous=navigator.serviceWorker.controller;navigator.serviceWorker.ready.then(r=>r.update()).then(()=>true)",
-        );
-        await poll(() =>
-          evaluate(
-            "!!navigator.serviceWorker.controller&&navigator.serviceWorker.controller!==previous&&navigator.serviceWorker.controller.state==='activated'",
-          ),
-        );
-      }
-      await go("/");
-      await poll(() => evaluate("!!document.querySelector('#login-username')"));
-      assert(firstParty > initial);
-      assert.equal(await evaluate("bridgeReads"), 0);
-      assert.equal(await evaluate("!!navigator.serviceWorker.controller"), pwa);
-      assert.equal(
-        await evaluate(`(async () => {
-        const response = await fetch("/api/v1/meta/source");
-        const info = await response.json();
-        if (!response.ok || info.url !== "/api/v1/meta/source/archive" || info.rootTreeOid !== "${meta.rootTreeOid}") return false;
-        const body = await fetch(info.url);
-        const digest = await crypto.subtle.digest("SHA-256", await body.arrayBuffer());
-        return body.ok && Array.from(new Uint8Array(digest), x=>x.toString(16).padStart(2,"0")).join("") === "${meta.sha256}";
-      })()`),
-        true,
-      );
-      if (pwa) assert(await evaluate("caches.keys().then(ks=>ks.some(k=>k.includes('precache')))"));
-      assert.equal(
-        await evaluate(`fetch("/api/v1/auth/login",{method:"OPTIONS"}).then(r=>r.status)`),
-        204,
-      );
-      assert(
-        await evaluate(`(async()=>{
-        const attempt=()=>fetch("/api/v1/auth/register-with-invite",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
-        for(let i=0;i<5;i++)if((await attempt()).status===429)return false;
-        const limited=await attempt();
-        const retry=Number(limited.headers.get("retry-after"));
-        return limited.status===429 && Number.isInteger(retry) && retry>0 && (await attempt()).status===429;
-      })()`),
-      );
-      for (const late of [false, true]) {
-        assert.equal(await status("auth/login", credentials), 200);
-        const value = await check(session);
-        assert(
-          await evaluate(`(async()=>{
-          const form=new FormData();
-          form.set("file",new Blob(["attachment"],{type:"text/plain"}),"read.txt");
-          const upload=await fetch("/api/v1/files/upload",{method:"POST",body:form});
-          if(upload.status!==201)return false;
-          const {data}=await upload.json();
-          const file=await fetch(data.url);
-          return file.ok && file.headers.get("x-daydream-file")===data.id && await file.text()==="attachment";
-        })()`),
-        );
-        assert.equal(await status("auth/me", null, { authorization: `Bearer ${value}` }), 401);
-        assert.equal(await count(), 1);
-        assert.equal(await status("auth/me"), 200);
-        for (const h of [
-          { "x-daydream-auth-mode": "bearer" },
-          { authorization: "Bearer synthetic" },
-          { "x-daydream-passkey-challenge": "synthetic" },
-        ])
-          assert.equal(await status("auth/me", null, h), 401);
-        const challenge = await evaluate(
-          "fetch('/api/v1/auth/passkey/generate-authenticate-options',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(r=>r.json()).then(x=>x.data?.challenge)",
-        );
-        assert(challenge && challenge !== (await check(ceremony)));
-        await inspect.query("update sessions set expires_at=now()+interval '1 day'");
-        held = false;
-        await evaluate(`window.delayed=${req(`auth/me?${late ? "late" : "slow"}`)};true`);
-        await poll(() => {
-          if (problem) throw problem;
-          return held;
+      },
+      (res) => {
+        const data = [];
+        res.on("data", (chunk) => data.push(chunk));
+        res.on("end", () => {
+          try {
+            resolve({ status: res.statusCode, ...JSON.parse(Buffer.concat(data)) });
+          } catch {
+            reject(Error("Missing native response"));
+          }
         });
-        assert.equal(await status("auth/logout", {}), 200);
-        assert.equal(await count(), 0);
-        assert.equal((await jar()).length, 0);
-        release();
-        assert.equal(await evaluate("delayed"), late ? 200 : 401);
-        if (late) assert(value === lateCookie && value === (await check(session)));
-        else assert.equal((await jar()).length, 0);
-        assert.equal(await status("auth/me"), 401);
-        assert.equal(await status("members"), 401);
-        assert.equal(await evaluate("!!navigator.serviceWorker.controller"), pwa);
-        observed.push(
-          await evaluate("JSON.stringify([sessionStorage,localStorage,document.cookie])"),
-        );
-        assert(
-          await evaluate(
-            "(async()=>{for(const k of await caches.keys())for(const r of await(await caches.open(k)).keys())if(new URL(r.url).pathname.startsWith('/api/'))return false;return !(await indexedDB.databases()).some(d=>!d.name.startsWith('workbox'))})()",
-          ),
-        );
-        console.log(
-          pwa ? "PWA upgraded and controlled" : "Web SW off",
-          late ? "late cookie restored" : "jar empty, no slow renewal",
-          "sessions=0, me=401, members=401",
-        );
-        await send("Network.clearBrowserCookies");
-      }
-      console.log(
-        pwa ? "PWA" : "Web",
-        "API responses",
-        responses - before,
-        "expose=0 session=0 challenge=0 OPTIONS=204 file=ok retry=429",
+      },
+    );
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
+}
+export async function sessions({ send, evaluate, poll }) {
+  assert(env.TEST_LOGIN && env.TEST_LOGIN_EMAIL && issuer && env.INSTANCE_ID);
+  assert.equal(new URL(issuer).origin, env.AUTH_ORIGIN);
+  assert.equal(
+    new Set([app, env.AUTH_ORIGIN, env.GIT_ORIGIN].map((u) => new URL(u).hostname)).size,
+    3,
+  );
+  const dom = async (expr) => poll(() => evaluate(expr).catch(() => false));
+  async function login(url) {
+    await send("Network.clearBrowserCookies");
+    await send("Page.navigate", { url });
+    for (const [type, value] of [
+      ["email", env.TEST_LOGIN_EMAIL],
+      ["password", env.TEST_LOGIN],
+    ]) {
+      const selector = `input[type=${type}][name=${type}]`;
+      await dom(
+        `location.origin===${JSON.stringify(env.AUTH_ORIGIN)} && !!document.querySelector('${selector}')?.offsetWidth`,
       );
-    }
-    await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: init.identifier });
-    const captured = observed.concat(log).join("");
-    for (const v of [...sensitive, internal, credentials.password])
-      assert(v && !captured.includes(v), "Credential disclosure");
-    if (problem) throw problem;
-  } finally {
-    release?.();
-    site?.closeAllConnections();
-    site?.close();
-    if (api && api.exitCode === null) {
-      api.kill();
-      if (api.exitCode === null && api.signalCode === null) await once(api, "exit");
-    }
-    await inspect.end();
-    try {
-      await db.query(`drop database ${name} with (force)`);
-    } finally {
-      await db.end();
+      await evaluate(`document.querySelector('${selector}').focus()`);
+      await send("Input.insertText", { text: value });
+      await sleep(200);
+      await evaluate('document.querySelector("button[type=submit]").click()');
     }
   }
+  const metaResponse = await fetch(`${app}/api/v1/meta/source`);
+  assert.equal(metaResponse.status, 200);
+  const source = await metaResponse.json();
+  assert.equal(source.license, "AGPL-3.0-only");
+  assert.match(source.rootTreeOid, /^[0-9a-f]{64}$/);
+  assert(source.version);
+  if (env.TEST_LOCAL_IDENTITY === "true") {
+    assert.equal((await fetch(`${env.GIT_ORIGIN}/health`)).status, 200);
+    const { readFileSync } = await import("node:fs");
+    assert.deepEqual(source, JSON.parse(readFileSync("apps/api/dist/source.json")));
+  }
+  assert.equal(source.url, "/api/v1/meta/source/archive");
+  const archive = await fetch(app + source.url);
+  assert.equal(archive.status, 200);
+  const bytes = Buffer.from(await archive.arrayBuffer());
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), source.sha256);
+  for (const value of [
+    env.TEST_LOGIN,
+    env.INTERNAL_PROXY_SECRET,
+    env.AUTH_SECRET,
+    env.RAUTHY_ADMIN_KEY,
+    env.OIDC_WEB_CLIENT_SECRET,
+  ].filter(Boolean))
+    assert(!bytes.includes(value));
+  for (const route of [
+    "/api/v1/meta/source/private",
+    "/api/v1/members",
+    "/api/v1/auth/login",
+    "/api/docs",
+    "/api/openapi.json",
+  ])
+    assert([401, 403, 404].includes((await fetch(app + route)).status), route);
+  console.log("Anonymous source", source.version, source.rootTreeOid, source.sha256);
+  await login(`${app + api}oidc/login`);
+  await dom(
+    `location.origin===${JSON.stringify(app)} && location.pathname==="/" && document.readyState==="complete"`,
+  );
+  const cookies = (await send("Network.getCookies", { urls: [app] })).cookies;
+  const session = cookies.find((c) => c.name === "__Host-dh_session");
+  assert(
+    session?.secure &&
+      session.httpOnly &&
+      session.sameSite === "Strict" &&
+      session.path === "/" &&
+      session.domain === new URL(app).hostname,
+  );
+  assert(!cookies.some((c) => c.name === "__Host-dh_oidc_tx"));
+  for (const origin of [env.AUTH_ORIGIN, env.GIT_ORIGIN])
+    assert(
+      !(await send("Network.getCookies", { urls: [origin] })).cookies.some((c) =>
+        c.name.startsWith("__Host-dh_"),
+      ),
+    );
+  const statuses = await evaluate(`(async()=>{
+ const me=await fetch("/api/v1/auth/me");
+ const csrf=me.headers.get("X-Daydream-CSRF");
+ const logout=async headers=>(await fetch("/api/v1/auth/logout",{method:"POST",headers})).status;
+ return [me.status,!!csrf,await logout({}),await logout({"X-Daydream-CSRF":csrf}),(await fetch("/api/v1/auth/me")).status];
+ })()`);
+  assert.deepEqual(statuses, [200, true, 403, 200, 401]);
+  console.log("OIDC Web TLS, host isolation, CSRF, logout OK");
+  const meta = await (
+    await fetch(`${issuer.slice(0, -1)}/.well-known/openid-configuration`)
+  ).json();
+  assert.equal(meta.issuer, issuer);
+  async function pair(port) {
+    const verifier = random();
+    const state = random();
+    const nonce = random();
+    const redirect = `http://127.0.0.1:${port}/oauth/callback`;
+    let accept;
+    const callback = new Promise((res) => {
+      accept = res;
+    });
+    const server = createServer((req, res) => {
+      const u = new URL(req.url, redirect);
+      if (
+        req.headers.host !== new URL(redirect).host ||
+        u.pathname !== "/oauth/callback" ||
+        u.searchParams.get("state") !== state
+      ) {
+        res.writeHead(400).end();
+        return;
+      }
+      res.end("Authorization received");
+      accept(u.searchParams.get("code"));
+    });
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+    const url = new URL(meta.authorization_endpoint);
+    url.search = new URLSearchParams({
+      response_type: "code",
+      client_id: "daydream-native",
+      scope: "openid profile email",
+      redirect_uri: redirect,
+      state,
+      nonce,
+      code_challenge_method: "S256",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    });
+    try {
+      await login(url.href);
+      const code = await Promise.race([callback, sleep(15000, undefined, { ref: false })]);
+      assert(code, "Missing loopback authorization code");
+      const response = await fetch(meta.token_endpoint, {
+        method: "POST",
+        body: new URLSearchParams({
+          client_id: "daydream-native",
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: redirect,
+        }),
+      });
+      assert.equal(response.status, 200);
+      const { id_token: idToken, access_token: accessToken } = await response.json();
+      const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url"));
+      assert.equal(claims.iss, issuer);
+      assert.equal(JSON.parse(Buffer.from(accessToken.split(".")[1], "base64url")).iss, issuer);
+      assert.equal(claims.nonce, nonce);
+      assert(!claims.jti);
+      return { idToken, accessToken, instanceId: env.INSTANCE_ID };
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  }
+  const start = Number(env.DAYDREAM_TEST_PORT_BASE ?? 42000);
+  const a = await pair(start + 100 + randomBytes(1)[0]);
+  const b = await pair(start + 400 + randomBytes(1)[0]);
+  const exchange = (body) => nativeRequest("native/session", body);
+  for (const h of ["Cookie", "Referer", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Test"]) {
+    const r = await nativeRequest("native/session", a, null, { [h]: "test" });
+    assert.equal(r.error?.code, "FORBIDDEN_BROWSER_CONTEXT");
+  }
+  assert.equal((await exchange({ ...a, idToken: `${a.idToken}xx` })).status, 401);
+  assert.equal((await exchange({ ...a, accessToken: `${a.accessToken}xx` })).status, 401);
+  assert.equal(
+    (await exchange({ ...a, accessToken: b.accessToken })).error?.code,
+    "TOKEN_PAIR_MISMATCH",
+  );
+  const exchanged = await exchange(a);
+  assert.equal(exchanged.status, 200, exchanged.error?.code);
+  assert.equal((await exchange(a)).error?.code, "NATIVE_PROOF_REPLAYED");
+  assert.equal((await nativeRequest("logout", {}, exchanged.data.nativeSessionToken)).status, 200);
+  assert.equal((await nativeRequest("logout", {}, exchanged.data.nativeSessionToken)).status, 401);
+  console.log("OIDC native PKCE, paired signatures, introspection, sha256 replay, logout OK");
+  if (env.TEST_REVOCATION === "true") {
+    const { testRevocation } = await import("./test-revocation.mjs");
+    await testRevocation(b, nativeRequest);
+  }
+  return b;
 }
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)
+  await import("./test-browser-sandbox.mjs");

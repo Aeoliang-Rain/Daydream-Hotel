@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   index,
@@ -15,7 +16,26 @@ import {
   varchar,
 } from "drizzle-orm/pg-core";
 
-// 1. 成员表（映射 Better Auth 核心 user 语义，统一内部用户名准入）
+export const instances = pgTable("instances", {
+  instanceId: uuid("instance_id").primaryKey(),
+  oidcIssuer: text("oidc_issuer").notNull(),
+  platformOrigin: text("platform_origin").notNull(),
+  gitOrigin: text("git_origin").notNull(),
+  authOrigin: text("auth_origin").notNull(),
+  timezone: text("timezone").notNull(),
+  initializedAt: timestamp("initialized_at", { withTimezone: true }),
+});
+export const appIdentities = pgTable("app_identities", {
+  localAppUuid: uuid("local_app_uuid").defaultRandom().primaryKey(),
+  instanceId: uuid("instance_id")
+    .notNull()
+    .references(() => instances.instanceId),
+  appSlug: text("app_slug").notNull(),
+  trustedSourceId: text("trusted_source_id").notNull(),
+  immutableUpstreamAppId: text("immutable_upstream_app_id").notNull(),
+  immutableRepoId: text("immutable_repo_id"),
+  dataSchema: jsonb("data_schema").notNull().default({}),
+});
 export const users = pgTable("users", {
   id: uuid("id").defaultRandom().primaryKey(),
   username: varchar("username", { length: 32 }).notNull().unique(),
@@ -25,35 +45,16 @@ export const users = pgTable("users", {
   emailVerified: boolean("email_verified").notNull().default(true),
   avatarFileId: uuid("avatar_file_id"),
   role: varchar("role", { length: 16 }).$type<"admin" | "member">().notNull().default("member"),
-  isActive: boolean("is_active").notNull().default(true),
+  instanceId: uuid("instance_id"),
+  oidcIssuer: text("oidc_issuer"),
+  oidcSubject: text("oidc_subject"),
+  status: text("status").$type<"active" | "disabled">().notNull().default("active"),
+  authzRevocationEpoch: bigint("authz_revocation_epoch", { mode: "bigint" }).notNull().default(0n),
+  lastDeactivatedAt: timestamp("last_deactivated_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-// 2. 认证账号凭证表（统一存储 Argon2id 密码哈希，关联 users.id）
-export const accounts = pgTable(
-  "accounts",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: uuid("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    accountId: varchar("account_id", { length: 128 }).notNull(),
-    providerId: varchar("provider_id", { length: 64 }).notNull().default("credential"),
-    accessToken: text("access_token"),
-    refreshToken: text("refresh_token"),
-    idToken: text("id_token"),
-    accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true }),
-    refreshTokenExpiresAt: timestamp("refresh_token_expires_at", { withTimezone: true }),
-    scope: text("scope"),
-    passwordHash: text("password_hash"),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [unique("uq_accounts_provider_user").on(t.providerId, t.userId)],
-);
-
-// 3. 会话表（生产仅使用 HttpOnly Cookie，30 天有效期 + 7 天滑动续期）
 export const sessions = pgTable(
   "sessions",
   {
@@ -61,7 +62,10 @@ export const sessions = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
-    token: varchar("token", { length: 128 }).notNull().unique(),
+    channel: text("channel").$type<"web_cookie" | "native_rust">().notNull(),
+    sessionEpoch: bigint("session_epoch", { mode: "bigint" }).notNull(),
+    absoluteExpiresAt: timestamp("absolute_expires_at", { withTimezone: true }).notNull(),
+    tokenDigest: varchar("token_digest", { length: 128 }).notNull().unique(),
     ipAddress: varchar("ip_address", { length: 64 }),
     userAgent: text("user_agent"),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
@@ -70,59 +74,6 @@ export const sessions = pgTable(
   },
   (t) => [index("idx_sessions_user").on(t.userId)],
 );
-
-// 4. WebAuthn 一次性挑战校验表（verification 短期挑战落点）
-export const verifications = pgTable(
-  "verifications",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    identifier: varchar("identifier", { length: 128 }).notNull(),
-    value: text("value").notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [
-    index("idx_verifications_expires").on(t.expiresAt),
-    index("idx_verifications_identifier").on(t.identifier),
-  ],
-);
-
-// 5. WebAuthn Passkey 硬件密钥登记表
-export const passkeys = pgTable(
-  "passkeys",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: uuid("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    name: varchar("name", { length: 120 }).notNull().default("生物识别通行密钥"),
-    credentialId: text("credential_id").notNull().unique(),
-    publicKey: text("public_key").notNull(),
-    counter: integer("counter").notNull().default(0),
-    deviceType: varchar("device_type", { length: 32 }).notNull().default("multiDevice"),
-    backedUp: boolean("backed_up").notNull().default(false),
-    transports: text("transports"),
-    aaguid: varchar("aaguid", { length: 64 }),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [index("idx_passkeys_user").on(t.userId)],
-);
-
-// 6. 邀请码表
-export const inviteCodes = pgTable("invite_codes", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  code: varchar("code", { length: 32 }).notNull().unique(),
-  note: varchar("note", { length: 120 }),
-  createdBy: uuid("created_by")
-    .notNull()
-    .references(() => users.id),
-  maxUses: integer("max_uses").notNull().default(1),
-  usedCount: integer("used_count").notNull().default(0),
-  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-  revokedAt: timestamp("revoked_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
 
 // 7. 大堂常用小程序收藏表
 export const miniappFavorites = pgTable(

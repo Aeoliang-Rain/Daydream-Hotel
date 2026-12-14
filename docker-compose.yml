@@ -29,6 +29,7 @@ services:
     init: true
     restart: unless-stopped
     logging: *logs
+    networks: [default, auth]
     depends_on:
       postgres:
         condition: service_healthy
@@ -44,20 +45,130 @@ services:
       DEPLOYMENT_RUNTIME: "docker"
       API_HOST: "0.0.0.0"
       API_PORT: "3000"
-      AUTH_CHANNEL_POLICY: cookie_only
       APP_ORIGIN: ${APP_ORIGIN:?required}
-      APP_RP_ID: ${APP_RP_ID:?required}
+      INSTANCE_ID: ${INSTANCE_ID:?required}
+      INSTANCE_TIMEZONE: ${INSTANCE_TIMEZONE:-UTC}
+      API_NODE_ID: ${API_NODE_ID:-gateway}
+      GIT_ORIGIN: ${GIT_ORIGIN:?required}
+      AUTH_ORIGIN: ${AUTH_ORIGIN:?required}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?required}
+      REGISTRATION_POLICY: ${REGISTRATION_POLICY:-closed}
+      OIDC_WEB_CLIENT_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
+      OIDC_INTROSPECTION_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
+      RAUTHY_ADMIN_KEY: ${RAUTHY_ADMIN_KEY:?required}
+      RAUTHY_REVOCATION_VERIFIER_TOKEN: ${RAUTHY_REVOCATION_VERIFIER_TOKEN:?required}
+      BOOTSTRAP_ADMIN_OIDC_SUBJECT: ${BOOTSTRAP_ADMIN_OIDC_SUBJECT:-}
+      OIDC_SUBJECT_BINDINGS: ${OIDC_SUBJECT_BINDINGS:-}
       APP_NAME: ${APP_NAME:-Daydream Hotel}
       DATABASE_URL: ${DATABASE_URL:?required}
       AUTH_SECRET: ${AUTH_SECRET:?required}
       INTERNAL_PROXY_SECRET: ${INTERNAL_PROXY_SECRET:?required}
-      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-${APP_ORIGIN}}
-      PASSKEY_ORIGINS: ${PASSKEY_ORIGINS:-${APP_ORIGIN}}
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
       BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:?required}
       BOOTSTRAP_ADMIN_DISPLAY_NAME: ${BOOTSTRAP_ADMIN_DISPLAY_NAME:-}
-      BOOTSTRAP_ADMIN_INIT_PASSWORD: ${BOOTSTRAP_ADMIN_INIT_PASSWORD:-}
       UPLOAD_DIR: /data/uploads
       PLUGIN_DIR: /data/plugins
       BUILTIN_PLUGIN_DIR: /app/plugins-builtin
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}
+
+  rauthy-db:
+    image: postgres:17-alpine
+    pull_policy: never
+    restart: unless-stopped
+    networks: [rauthy-store]
+    environment:
+      POSTGRES_PASSWORD: ${RAUTHY_PG_ROOT_PASSWORD:?required}
+      POSTGRES_DB: rauthy
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+      RAUTHY_DB_PASSWORD: ${RAUTHY_DB_PASSWORD:?required}
+      RAUTHY_RO_PASSWORD: ${RAUTHY_RO_PASSWORD:?required}
+    volumes:
+      - identity-socket:/var/run/postgresql
+      - ./data/identity-db:/var/lib/postgresql/data
+      - ./deploy/rauthy/init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "rauthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  rauthy:
+    image: ghcr.io/sebadob/rauthy:0.38.3
+    pull_policy: never
+    restart: unless-stopped
+    user: "10001:10001"
+    networks: [rauthy-store, identity]
+    depends_on:
+      rauthy-db: { condition: service_healthy }
+    volumes:
+      - ./deploy/rauthy/config.toml:/app/config.toml:ro
+      - ./data/identity-bootstrap:/app/bootstrap:ro
+      - ./data/identity-cache:/app/data
+    # RP_ID, PUB_URL and RP_ORIGIN derived from the canonical HTTPS origin.
+    env_file: [./data/rauthy-public.env]
+    environment:
+      PG_PASSWORD: ${RAUTHY_DB_PASSWORD:?required}
+      ENC_KEYS: ${RAUTHY_ENC_KEYS:?required}
+      ENC_KEY_ACTIVE: ${RAUTHY_KEY_ACTIVE:?required}
+      HQL_SECRET_RAFT: ${RAUTHY_RAFT_SECRET:?required}
+      HQL_SECRET_API: ${RAUTHY_API_SECRET:?required}
+      TRUSTED_PROXIES: ${RAUTHY_TRUSTED_PROXY:?required}
+      OPEN_USER_REG: ${RAUTHY_OPEN_REGISTRATION:-false}
+  rauthy-password-guard:
+    image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
+    pull_policy: never
+    entrypoint: ["node", "/app/apps/api/password-guard.mjs"]
+    healthcheck: { disable: true }
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    networks: [identity]
+    depends_on: [rauthy]
+    ports:
+      - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
+    volumes:
+      - ./deploy/rauthy/password-guard.mjs:/app/apps/api/password-guard.mjs:ro
+  rauthy-verifier-grants:
+    image: postgres:17-alpine
+    pull_policy: never
+    networks: [rauthy-store]
+    depends_on: [rauthy]
+    restart: on-failure
+    environment:
+      PGHOST: rauthy-db
+      PGUSER: rauthy
+      PGDATABASE: rauthy
+      PGPASSWORD: ${RAUTHY_DB_PASSWORD:?required}
+    volumes:
+      - ./deploy/rauthy/init-verifier.sql:/verifier.sql:ro
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/verifier.sql"]
+  rauthy-revocation-verifier:
+    cpus: "0.10"
+    mem_limit: 64m
+    image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
+    pull_policy: never
+    healthcheck: { disable: true }
+    entrypoint: ["node", "/app/apps/api/verifier.mjs"]
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    networks: [auth]
+    expose: ["9091"]
+    depends_on:
+      rauthy-verifier-grants: { condition: service_completed_successfully }
+    volumes:
+      - identity-socket:/var/run/postgresql:ro
+      - ./deploy/rauthy/verifier.mjs:/app/apps/api/verifier.mjs:ro
+    environment:
+      RAUTHY_REVOCATION_VERIFIER_TOKEN: ${RAUTHY_REVOCATION_VERIFIER_TOKEN:?required}
+      PGPASSWORD: ${RAUTHY_RO_PASSWORD:?required}
+networks:
+  auth:
+    internal: true
+  rauthy-store:
+    internal: true
+  identity: {}
+
+volumes:
+  identity-socket:

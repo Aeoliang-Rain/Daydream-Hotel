@@ -17,14 +17,13 @@ import type {
   CollectionRecordDto,
   CommentDto,
   CurrentUserDto,
-  InviteCodeDto,
   KvValueDto,
   LobbyMetaDto,
   ReactionSummaryDto,
   SocialSummaryDto,
   UploadedFileDto,
 } from "@daydream/contracts";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import pg from "pg";
 import sharp from "sharp";
 import { vi } from "vitest";
@@ -32,10 +31,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { apiFetch, configureDaydreamSdk } from "../../../../packages/sdk/dist/client.js";
 import { createApp } from "../app.js";
 import { loadConfig } from "../config.js";
-import { type DatabaseHandle, createDatabase, ensureBootstrapAdmin } from "../db/index.js";
+import { type DatabaseHandle, createDatabase, ensureBootstrapAdmin, first } from "../db/index.js";
 import * as schema from "../db/schema/index.js";
-import { hashPasswordArgon2id } from "../lib/crypto.js";
+import { digest, mac, randomToken } from "../lib/auth.js";
 import { UploadAdmissionGate } from "../modules/files/index.js";
+import { StorageQuota } from "../modules/quota/index.js";
 import { sweepIncompleteSandboxClears } from "../modules/sandbox.js";
 
 interface OkBox<T> {
@@ -59,166 +59,6 @@ interface ErrBox {
 async function readJson<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
-
-/**
- * 构造符合 WebAuthn P-256 COSE 规范的最小化纯软件认证器，用于端到端验证 @simplewebauthn/server 注册与断言签名校验
- */
-function buildSoftwarePasskeyFixtures(rpId: string, origin: string) {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", {
-    namedCurve: "P-256",
-  });
-  const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
-  const xBytes = Buffer.from(jwk.x, "base64url");
-  const yBytes = Buffer.from(jwk.y, "base64url");
-  const credentialIdBytes = Buffer.from(`daydream-${rpId}`, "utf8");
-  const credentialIdB64Url = credentialIdBytes.toString("base64url");
-
-  const coseKey = Buffer.concat([
-    Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
-    xBytes,
-    Buffer.from([0x22, 0x58, 0x20]),
-    yBytes,
-  ]);
-
-  function encodeAttestationObject(authData: Buffer): Buffer {
-    const header = Buffer.from([
-      0xa3,
-      0x63,
-      0x66,
-      0x6d,
-      0x74,
-      0x64,
-      0x6e,
-      0x6f,
-      0x6e,
-      0x65,
-      0x67,
-      0x61,
-      0x74,
-      0x74,
-      0x53,
-      0x74,
-      0x6d,
-      0x74,
-      0xa0,
-      0x68,
-      0x61,
-      0x75,
-      0x74,
-      0x68,
-      0x44,
-      0x61,
-      0x74,
-      0x61,
-      0x58,
-      authData.length,
-    ]);
-    return Buffer.concat([header, authData]);
-  }
-
-  function createRegistrationResponse(challenge: string) {
-    const rpIdHash = createHash("sha256").update(rpId, "utf8").digest();
-    const flags = Buffer.from([0x45]);
-    const signCount = Buffer.alloc(4);
-    signCount.writeUInt32BE(1, 0);
-    const aaguid = Buffer.alloc(16, 0);
-    const credLen = Buffer.alloc(2);
-    credLen.writeUInt16BE(credentialIdBytes.length, 0);
-
-    const authData = Buffer.concat([
-      rpIdHash,
-      flags,
-      signCount,
-      aaguid,
-      credLen,
-      credentialIdBytes,
-      coseKey,
-    ]);
-
-    const clientDataJSON = Buffer.from(
-      JSON.stringify({
-        type: "webauthn.create",
-        challenge,
-        origin,
-        crossOrigin: false,
-      }),
-      "utf8",
-    ).toString("base64url");
-
-    const attestationObject = encodeAttestationObject(authData).toString("base64url");
-
-    return {
-      id: credentialIdB64Url,
-      rawId: credentialIdB64Url,
-      type: "public-key",
-      clientExtensionResults: {},
-      authenticatorAttachment: "platform",
-      response: {
-        clientDataJSON,
-        attestationObject,
-        transports: ["internal"],
-      },
-    };
-  }
-
-  function createAuthenticationResponse(challenge: string) {
-    const rpIdHash = createHash("sha256").update(rpId, "utf8").digest();
-    const flags = Buffer.from([0x05]);
-    const signCount = Buffer.alloc(4);
-    signCount.writeUInt32BE(2, 0);
-    const authData = Buffer.concat([rpIdHash, flags, signCount]);
-
-    const clientDataBuf = Buffer.from(
-      JSON.stringify({
-        type: "webauthn.get",
-        challenge,
-        origin,
-        crossOrigin: false,
-      }),
-      "utf8",
-    );
-    const clientDataHash = createHash("sha256").update(clientDataBuf).digest();
-    const signedPayload = Buffer.concat([authData, clientDataHash]);
-    const derSignature = sign("sha256", signedPayload, privateKey);
-
-    return {
-      id: credentialIdB64Url,
-      rawId: credentialIdB64Url,
-      type: "public-key",
-      clientExtensionResults: {},
-      authenticatorAttachment: "platform",
-      response: {
-        authenticatorData: authData.toString("base64url"),
-        clientDataJSON: clientDataBuf.toString("base64url"),
-        signature: derSignature.toString("base64url"),
-      },
-    };
-  }
-
-  return {
-    credentialIdB64Url,
-    createRegistrationResponse,
-    createAuthenticationResponse,
-  };
-}
-
-function challengeCookie(res: Response) {
-  const cookie = res.headers
-    .getSetCookie()
-    .find((value) => value.startsWith("better-auth.better-auth-passkey="));
-  if (!cookie) throw new Error("Missing WebAuthn challenge cookie");
-  return cookie.split(";")[0]!;
-}
-
-function extractSessionCookie(res: Response): string {
-  const raw = res.headers.get("set-cookie") ?? "";
-  const match = raw.match(/dh_session=([^;]+)/);
-  if (!match?.[1]) {
-    throw new Error("Missing session cookie");
-  }
-  return `dh_session=${match[1]}`;
-}
-
 describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
   let uploadTmpDir: string;
   let dbHandle: DatabaseHandle;
@@ -228,14 +68,21 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
   let memberCookie = "";
   let memberUserId = "";
 
-  const testOrigin = "http://localhost:5173";
+  const testOrigin = "https://app.example.test";
   const fromApp = (url: string | Request, init?: RequestInit) => {
     const headers = new Headers(
       init?.headers ?? (url instanceof Request ? url.headers : undefined),
     );
+    const token = headers.get("cookie")?.split("=")[1];
+    if (token)
+      headers.set(
+        "X-Daydream-CSRF",
+        mac("integration-test-high-entropy-secret-32-bytes", `csrf:${token}`),
+      );
     if (!headers.has("origin")) headers.set("origin", testOrigin);
     if (url instanceof Request) {
       if (!url.headers.has("origin")) url.headers.set("origin", testOrigin);
+      headers.forEach((v, k) => url.headers.set(k, v));
       return app.request(url);
     }
     return app.request(url, { ...init, headers });
@@ -244,14 +91,18 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
 
   beforeAll(async () => {
     uploadTmpDir = await mkdtemp(join(tmpdir(), "daydream-uploads-test-"));
-    const dbUrl = process.env.TEST_DATABASE_URL ?? "pglite://memory";
+    const dbUrl = process.env.TEST_DATABASE_URL!;
     const config = loadConfig({
       appOrigin: testOrigin,
-      appRpId: testRpId,
+      instanceId: "be62a173-c47a-4cff-a05a-0e95999a63bf",
+      gitOrigin: "https://git.example.test",
+      authOrigin: "https://auth.example.test",
+      oidcIssuerUrl: "https://auth.example.test/auth/v1/",
+      internalProxySecret: null,
       databaseUrl: dbUrl,
       authSecret: "integration-test-high-entropy-secret-32-bytes",
       bootstrapAdminUsername: "admin",
-      bootstrapAdminPassword: "InitialAdminPassword123!",
+      bootstrapAdminSubject: "admin-subject",
       uploadDir: uploadTmpDir,
       maxUploadSizeMb: 5,
       isProduction: false,
@@ -260,6 +111,35 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     dbHandle = createDatabase(config.databaseUrl);
     await dbHandle.migrate();
     await ensureBootstrapAdmin(dbHandle.db, config);
+    const db = dbHandle.db;
+    const [admin] = await db.select().from(schema.users).where(eq(schema.users.role, "admin"));
+    const [member] = await db
+      .insert(schema.users)
+      .values({
+        instanceId: config.instanceId,
+        oidcSubject: "member-subject",
+        oidcIssuer: config.oidcIssuerUrl,
+        username: "member_alpha",
+        displayName: "成员甲",
+        email: "member@example.test",
+      })
+      .returning();
+    async function fixture(userId: string) {
+      const token = randomToken();
+      await db.insert(schema.sessions).values({
+        userId,
+        tokenDigest: digest(token),
+        sessionEpoch: 0n,
+        channel: "web_cookie",
+        expiresAt: new Date(Date.now() + 86400000),
+        absoluteExpiresAt: new Date(Date.now() + 86400000),
+      });
+      return `__Host-dh_session=${token}`;
+    }
+    adminUserId = admin!.id;
+    memberUserId = member!.id;
+    adminCookie = await fixture(adminUserId);
+    memberCookie = await fixture(memberUserId);
     app = createApp({ db: dbHandle.db, config });
   });
 
@@ -270,199 +150,34 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     }
   });
 
-  it("1. enforces pure internal default-deny security boundary & whitelist", async () => {
-    const healthRes = await fromApp("/api/v1/health");
-    expect(healthRes.status).toBe(200);
-    expect(await readJson<{ status: string }>(healthRes)).toEqual({ status: "ok" });
-
-    for (const protectedPath of [
-      "/api/v1/auth/me",
-      "/api/v1/members",
-      "/api/v1/miniapps/lobby-meta",
-      "/api/openapi.json",
-      "/api/docs",
-      "/api/v1/files/00000000-0000-4000-8000-000000000001",
-      "/api/v1/auth/passkey/generate-register-options",
-    ]) {
-      const res = await fromApp(protectedPath);
-      expect(res.status, `Expected 401 on ${protectedPath}`).toBe(401);
-      const body = await readJson<ErrBox>(res);
-      expect(body.ok).toBe(false);
-      expect(body.error.code).toBe("AUTH_REQUIRED");
+  it("rejects removed credential routes and mixed browser proofs before parsing", async () => {
+    for (const path of ["login", "register-with-invite", "passkey/verify-authentication"]) {
+      expect(
+        (
+          await fromApp(`/api/v1/auth/${path}`, {
+            method: "POST",
+            headers: { Cookie: adminCookie },
+          })
+        ).status,
+      ).toBe(404);
     }
-
-    const getAuthOpt = await fromApp("/api/v1/auth/passkey/generate-authenticate-options");
-    expect(getAuthOpt.status).toBe(200);
-    const getAuthBody = await readJson<OkBox<{ challenge: string }>>(getAuthOpt);
-    expect(getAuthBody.ok).toBe(true);
-    expect(typeof getAuthBody.data.challenge).toBe("string");
-
-    const postAuthOpt = await fromApp("/api/v1/auth/passkey/generate-authenticate-options", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "admin" }),
-    });
-    expect(postAuthOpt.status).toBe(200);
+    for (const header of [
+      "cookie",
+      "origin",
+      "referer",
+      "sec-fetch-site",
+      "sec-fetch-random",
+      "",
+    ]) {
+      const res = await app.request("/api/v1/auth/native/session", {
+        method: "POST",
+        headers: header ? { [header]: "", "X-Daydream-Client": "native-rust/2" } : {},
+        body: "{",
+      });
+      expect(res.status).toBe(403);
+      expect((await readJson<ErrBox>(res)).error.code).toBe("FORBIDDEN_BROWSER_CONTEXT");
+    }
   });
-
-  it("2. unifies Argon2id login, invite transactionality, password change, Bearer auth, CSRF check & full Passkey WebAuthn flow", async () => {
-    const loginRes = await fromApp("/api/v1/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: testOrigin },
-      body: JSON.stringify({
-        username: "admin",
-        password: "InitialAdminPassword123!",
-      }),
-    });
-    expect(loginRes.status).toBe(200);
-    adminCookie = extractSessionCookie(loginRes);
-    const loginBody = await readJson<OkBox<CurrentUserDto>>(loginRes);
-    expect(loginBody.ok).toBe(true);
-    expect(loginBody.data.role).toBe("admin");
-    adminUserId = loginBody.data.id;
-
-    const csrfRes = await fromApp("/api/v1/invites", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: adminCookie,
-        Origin: "https://evil-attacker.example.com",
-      },
-      body: JSON.stringify({ maxUses: 1, expiresInHours: 24 }),
-    });
-    expect(csrfRes.status).toBe(403);
-
-    const invRes = await fromApp("/api/v1/invites", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: adminCookie,
-        Origin: testOrigin,
-      },
-      body: JSON.stringify({ maxUses: 1, expiresInHours: 24, note: "成员甲专属邀请" }),
-    });
-    expect(invRes.status).toBe(201);
-    const inviteCode = (await readJson<OkBox<InviteCodeDto>>(invRes)).data.code;
-
-    const regRes = await fromApp("/api/v1/auth/register-with-invite", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: testOrigin },
-      body: JSON.stringify({
-        inviteCode,
-        username: "member_alpha",
-        displayName: "成员甲",
-        password: "AlphaPassword123!",
-      }),
-    });
-    expect(regRes.status).toBe(201);
-    memberCookie = extractSessionCookie(regRes);
-    const regBody = await readJson<OkBox<CurrentUserDto>>(regRes);
-    memberUserId = regBody.data.id;
-    expect(regBody.data.role).toBe("member");
-
-    const exhaustedRes = await fromApp("/api/v1/auth/register-with-invite", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: testOrigin },
-      body: JSON.stringify({
-        inviteCode,
-        username: "member_beta",
-        displayName: "成员乙",
-        password: "BetaPassword123!",
-      }),
-    });
-    expect(exhaustedRes.status).toBe(403);
-    expect((await readJson<ErrBox>(exhaustedRes)).error.code).toBe("INVITE_INVALID");
-
-    const memberCreateInv = await fromApp("/api/v1/invites", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
-      body: JSON.stringify({ maxUses: 2, expiresInHours: 24 }),
-    });
-    expect(memberCreateInv.status).toBe(403);
-
-    const changePwRes = await fromApp("/api/v1/members/me", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
-      body: JSON.stringify({
-        currentPassword: "AlphaPassword123!",
-        newPassword: "AlphaNewPassword456!",
-      }),
-    });
-    expect(changePwRes.status).toBe(200);
-
-    const oldLoginRes = await fromApp("/api/v1/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "member_alpha", password: "AlphaPassword123!" }),
-    });
-    expect(oldLoginRes.status).toBe(401);
-
-    const newLoginRes = await fromApp("/api/v1/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "member_alpha", password: "AlphaNewPassword456!" }),
-    });
-    expect(newLoginRes.status).toBe(200);
-    memberCookie = extractSessionCookie(newLoginRes);
-
-    const bearerRaw = memberCookie.slice("dh_session=".length);
-    const bearerMeRes = await fromApp("/api/v1/auth/me", {
-      headers: { Authorization: `Bearer ${bearerRaw}` },
-    });
-    expect(bearerMeRes.status).toBe(200);
-    expect((await readJson<OkBox<CurrentUserDto>>(bearerMeRes)).data.id).toBe(memberUserId);
-
-    const fiveDaysFromNow = new Date(Date.now() + 5 * 24 * 3600 * 1000);
-    await dbHandle.db
-      .update(schema.sessions)
-      .set({ expiresAt: fiveDaysFromNow })
-      .where(eq(schema.sessions.userId, memberUserId));
-    const slidingRes = await fromApp("/api/v1/auth/me", { headers: { Cookie: memberCookie } });
-    expect(slidingRes.status).toBe(200);
-    expect(slidingRes.headers.get("set-cookie")).toContain("dh_session=");
-
-    const pkFixtures = buildSoftwarePasskeyFixtures(testRpId, testOrigin);
-
-    const regOptRes = await fromApp("/api/v1/auth/passkey/generate-register-options", {
-      headers: { Cookie: memberCookie },
-    });
-    expect(regOptRes.status).toBe(200);
-    const regChallenge = (await readJson<OkBox<{ challenge: string }>>(regOptRes)).data.challenge;
-
-    const verifyRegRes = await fromApp("/api/v1/auth/passkey/verify-registration", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: [memberCookie, challengeCookie(regOptRes)].join("; "),
-      },
-      body: JSON.stringify({
-        name: "成员甲的 iPhone FaceID",
-        response: pkFixtures.createRegistrationResponse(regChallenge),
-      }),
-    });
-    expect(verifyRegRes.status).toBe(201);
-
-    const authOptRes = await fromApp(
-      "/api/v1/auth/passkey/generate-authenticate-options?username=member_alpha",
-    );
-    expect(authOptRes.status).toBe(200);
-    const authChallenge = (await readJson<OkBox<{ challenge: string }>>(authOptRes)).data.challenge;
-
-    const verifyAuthRes = await fromApp("/api/v1/auth/passkey/verify-authentication", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: challengeCookie(authOptRes) },
-      body: JSON.stringify({
-        response: pkFixtures.createAuthenticationResponse(authChallenge),
-      }),
-    });
-    expect(verifyAuthRes.status).toBe(200);
-    const pkLoginCookie = extractSessionCookie(verifyAuthRes);
-    const verifyAuthBody = await readJson<OkBox<CurrentUserDto>>(verifyAuthRes);
-    expect(verifyAuthBody.data.id).toBe(memberUserId);
-    expect(verifyAuthBody.data.passkeys).toHaveLength(1);
-    expect(pkLoginCookie).toContain("dh_session=");
-  });
-
   it("preserves newer sandbox writes across competing clears, lost responses and expired receipts", async () => {
     const slug = "generation-recovery";
     const partition = async () => {
@@ -1299,263 +1014,6 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     expect(await docsRes.text()).toContain("Daydream Hotel API Reference");
   });
 
-  it("enforces isolated development bearer, signed challenges, expiry, replay, suppression and late errors", async () => {
-    const origin = "https://suite.invalid";
-    const key = "P".repeat(40);
-    const development = {
-      isProduction: false,
-      authChannelPolicy: "bearer_only" as const,
-      appOrigin: origin,
-      internalProxySecret: key,
-      authSecret: "S".repeat(40),
-    };
-    const withDocs = (value: string | undefined) => {
-      vi.stubEnv("ENABLE_API_DOCS", value);
-      try {
-        return createApp({ db: dbHandle.db, config: loadConfig(development) });
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    };
-    const service = withDocs("true");
-    const call = async (
-      path: string,
-      body?: unknown,
-      token?: string,
-      challenge?: string,
-      extra: Record<string, string> = {},
-    ) => {
-      const response = await service.request(`/api/v1/${path}`, {
-        method: body ? "POST" : "GET",
-        headers: {
-          "x-internal-proxy-secret": key,
-          Origin: origin,
-          "content-type": "application/json",
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
-          ...(challenge ? { "x-daydream-passkey-challenge": challenge } : {}),
-          ...extra,
-        },
-        body: JSON.stringify(body),
-      });
-      expect(response.headers.has("set-cookie")).toBe(false);
-      if (!response.ok)
-        for (const h of ["x-daydream-session-token", "x-daydream-passkey-challenge"])
-          expect(response.headers.has(h)).toBe(false);
-      return response;
-    };
-    const session = "x-daydream-session-token";
-    const pk = "x-daydream-passkey-challenge";
-    const credentials = { username: "admin", password: "InitialAdminPassword123!" };
-    const login = await call("auth/login", credentials);
-    const token = login.headers.get(session) ?? "";
-    expect(token).toBeTruthy();
-    const defaults = withDocs(undefined);
-    const disabled = withDocs("false");
-    for (const path of ["/api/openapi.json", "/api/docs"]) {
-      const proxy = { "x-internal-proxy-secret": key, Origin: origin };
-      const headers = { ...proxy, authorization: `Bearer ${token}` };
-      expect((await defaults.request(path, { headers })).status).toBe(200);
-      expect((await disabled.request(path, { headers })).status).toBe(404);
-      expect((await service.request(path, { headers: proxy })).status).toBe(401);
-      expect((await service.request(path, { headers })).status).toBe(200);
-    }
-    expect(
-      (
-        await call("auth/me", undefined, undefined, undefined, {
-          cookie: `dh_session=${token}`,
-          "x-daydream-auth-mode": "cookie",
-        })
-      ).status,
-    ).toBe(401);
-    expect((await call("auth/me", undefined, token)).status).toBe(200);
-    const expireSoon = () =>
-      dbHandle.db
-        .update(schema.sessions)
-        .set({ expiresAt: new Date(Date.now() + 86400000) })
-        .where(eq(schema.sessions.userId, adminUserId));
-    await expireSoon();
-    expect((await call("auth/me", undefined, token)).headers.get(session)).toBeTruthy();
-    await expireSoon();
-    const other = await call(
-      "auth/login",
-      { username: "member_alpha", password: "AlphaNewPassword456!" },
-      token,
-    );
-    const next = other.headers.get(session) ?? "";
-    expect(next).toBeTruthy();
-    expect(
-      (await readJson<OkBox<CurrentUserDto>>(await call("auth/me", undefined, next))).data.id,
-    ).toBe(memberUserId);
-    await expireSoon();
-    expect((await call("missing", undefined, token)).status).toBe(404);
-    await expireSoon();
-    expect(
-      (
-        await call("auth/me", undefined, token, undefined, { Origin: "https://other.invalid" })
-      ).headers.has(session),
-    ).toBe(false);
-    await dbHandle.db
-      .update(schema.sessions)
-      .set({ expiresAt: new Date(Date.now() + 86400000) })
-      .where(eq(schema.sessions.userId, memberUserId));
-    expect((await call("invites", {}, next)).status).toBe(403);
-    await expireSoon();
-    const error = vi.spyOn(dbHandle.db, "insert").mockImplementationOnce(() => {
-      throw new Error(`sensitive fixture ${credentials.password} ${token}`);
-    });
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const failed = await call("invites", {}, token);
-      expect(failed.status).toBe(500);
-      const body = await readJson<ErrBox>(failed);
-      const requestId = body.error.details?.requestId;
-      expect(requestId).toMatch(/^[a-f0-9-]{36}$/);
-      expect(body).toEqual({
-        ok: false,
-        error: {
-          code: "INTERNAL_ERROR",
-          message: "服务端内部处理异常，请稍后重试",
-          details: { requestId },
-        },
-      });
-      expect(logged.mock.calls).toEqual([[`[API_ERROR][requestId=${requestId}]`]]);
-    } finally {
-      logged.mockRestore();
-      error.mockRestore();
-    }
-    const fixtures = buildSoftwarePasskeyFixtures("suite.invalid", origin);
-    await dbHandle.db
-      .insert(schema.verifications)
-      .values({ identifier: "obsolete", value: "{}", expiresAt: new Date(1) });
-    const reg = await call("auth/passkey/generate-register-options", undefined, token);
-    expect(
-      await dbHandle.db
-        .select()
-        .from(schema.verifications)
-        .where(eq(schema.verifications.identifier, "obsolete")),
-    ).toHaveLength(0);
-    const challenge = reg.headers.get(pk) ?? "";
-    expect(challenge).toBeTruthy();
-    const proof = {
-      response: fixtures.createRegistrationResponse(
-        (await readJson<OkBox<{ challenge: string }>>(reg)).data.challenge,
-      ),
-    };
-    const verify = "auth/passkey/verify-registration";
-    expect(
-      (
-        await call(verify, proof, token, undefined, {
-          cookie: `better-auth.better-auth-passkey=${challenge}`,
-        })
-      ).status,
-    ).toBe(400);
-    for (const bad of [
-      `name=${challenge}`,
-      `${challenge};dh_session=a`,
-      `${challenge},${challenge}`,
-      `${challenge} x`,
-      "x".repeat(4097),
-      "a.b",
-    ]) {
-      expect((await call(verify, proof, token, bad)).status).toBeGreaterThanOrEqual(400);
-    }
-    expect((await call(verify, proof, token, challenge)).status).toBe(201);
-    const gen = "auth/passkey/generate-authenticate-options";
-    expect((await call(`${gen}?username=${"a".repeat(129)}`)).status).toBe(400);
-    expect((await call(gen, { username: "a".repeat(129) })).status).toBe(400);
-    for (const expired of [true, false]) {
-      const generated = await call(gen, { username: "admin" });
-      const body = {
-        response: fixtures.createAuthenticationResponse(
-          (await readJson<OkBox<{ challenge: string }>>(generated)).data.challenge,
-        ),
-      };
-      if (expired) await dbHandle.db.update(schema.verifications).set({ expiresAt: new Date(1) });
-      const authenticate = () =>
-        call(
-          "auth/passkey/verify-authentication",
-          body,
-          undefined,
-          generated.headers.get(pk) ?? "",
-        );
-      const result = await authenticate();
-      if (expired) expect(result.status).toBeGreaterThanOrEqual(400);
-      else {
-        expect(result.status).toBe(200);
-        expect(result.headers.get(session)).toBeTruthy();
-        expect((await authenticate()).status).toBeGreaterThanOrEqual(400);
-      }
-    }
-    await expireSoon();
-    const logout = await call("auth/logout", {}, token);
-    expect(logout.status).toBe(200);
-    expect(logout.headers.has(session)).toBe(false);
-    expect((await call("auth/me", undefined, token)).status).toBe(401);
-  }, 30000);
-
-  it("rejects weak or reused passwords without changing credentials, sessions or invite counts, permits legacy login", async () => {
-    const headers = { Cookie: adminCookie, "Content-Type": "application/json" };
-    const invite = await readJson<OkBox<InviteCodeDto>>(
-      await fromApp("/api/v1/invites", { headers, method: "POST", body: "{}" }),
-    );
-    const snapshot = async () =>
-      JSON.stringify([
-        await dbHandle.db.select().from(schema.accounts),
-        await dbHandle.db.select().from(schema.inviteCodes),
-        await dbHandle.db.select().from(schema.sessions),
-      ]);
-    const prior = await snapshot();
-    for (const password of ["password", "测试管理员测试管理员测试管理员"]) {
-      const response = await fromApp("/api/v1/auth/register-with-invite", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          username: "tester",
-          displayName: "测试管理员",
-          password,
-          inviteCode: invite.data.code,
-        }),
-      });
-      expect(response.status).toBe(400);
-      expect(await response.text()).not.toContain(password);
-    }
-    for (const newPassword of ["password", "InitialAdminPassword123!"]) {
-      const response = await fromApp("/api/v1/members/me", {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({ currentPassword: "InitialAdminPassword123!", newPassword }),
-      });
-      expect(response.status).toBe(400);
-      expect(await response.text()).not.toContain(newPassword);
-    }
-    expect(await snapshot()).toEqual(prior);
-    const [member] = await dbHandle.db
-      .insert(schema.users)
-      .values({
-        username: "legacy",
-        displayName: "legacy",
-        email: "legacy@daydream.internal",
-        emailVerified: true,
-      })
-      .returning();
-    if (!member) throw new Error();
-    await dbHandle.db.insert(schema.accounts).values({
-      accountId: member.id,
-      userId: member.id,
-      providerId: "credential",
-      passwordHash: await hashPasswordArgon2id("password"),
-    });
-    expect(
-      (
-        await fromApp("/api/v1/auth/login", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ username: "legacy", password: "password" }),
-        })
-      ).status,
-    ).toBe(200);
-  });
-
   it("limits raw transport after proxy identity and before body reads, including bare health", async () => {
     const key = "trusted";
     const svc = createApp({ db: dbHandle.db, config: loadConfig({ internalProxySecret: key }) });
@@ -1630,9 +1088,6 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
         expect(op.responses[429]?.headers?.["Retry-After"], path).toBeDefined();
       }
     }
-    expect(
-      Object.keys(spec.paths["/api/v1/auth/passkey/generate-authenticate-options"] ?? {}).sort(),
-    ).toEqual(["get", "post"]);
     configureDaydreamSdk({ apiBaseUrl: "" });
     for (const length of [false, true]) {
       const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async (path, init) => {
@@ -1750,7 +1205,7 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     const form = new FormData();
     form.set("file", new Blob(["sample"], { type: "text/plain" }), "sample.txt");
     const before = await readdir(uploadTmpDir, { recursive: true });
-    const broken = vi.spyOn(dbHandle.db, "insert").mockImplementationOnce(() => {
+    const broken = vi.spyOn(StorageQuota.prototype, "finalizeWrite").mockImplementationOnce(() => {
       throw new Error("fixture");
     });
     const result = await fromApp(path, { method: "POST", headers, body: form });
@@ -1763,5 +1218,15 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     const file = await fromApp(ok.data.url, { headers });
     expect(file.headers.get("cache-control")).toBe("private, no-store");
     expect(await file.text()).toBe("sample");
+    const cancelled = await fromApp(ok.data.url, { headers });
+    await cancelled.body!.cancel();
+    await vi.waitFor(async () => {
+      expect(
+        await first(
+          dbHandle.db,
+          sql`SELECT active_readers FROM physical_blobs WHERE blob_id=${ok.data.id}`,
+        ),
+      ).toEqual({ active_readers: 0 });
+    });
   }, 15000);
 });
