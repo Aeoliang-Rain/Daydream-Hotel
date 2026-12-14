@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { CatalogRootKeyPin } from "@daydream/contracts";
 import { and, eq, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { getCookie } from "hono/cookie";
@@ -149,7 +150,7 @@ async function exchange(
     };
   });
 }
-export function createOidcModule() {
+export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   const r = createOpenApiRouter();
   r.get("/auth/instance", (c) => {
     const { instanceId, platformOrigin, gitOrigin, authOrigin, oidcIssuerUrl, registrationPolicy } =
@@ -159,6 +160,9 @@ export function createOidcModule() {
       services: { platformOrigin, gitOrigin, authOrigin },
       oidcIssuerUrl,
       registrationPolicy,
+      catalog: options?.catalogPin
+        ? { enabled: true as const, rootPublicKey: options.catalogPin }
+        : { enabled: false as const },
     });
   });
   r.get("/auth/oidc/login", async (c) => {

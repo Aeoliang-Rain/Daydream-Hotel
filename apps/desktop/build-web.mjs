@@ -3,6 +3,13 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../web/", import.meta.url));
 const outDir = fileURLToPath(new URL("./dist/", import.meta.url));
+const channelArg = process.argv
+  .slice(2)
+  .find((arg) => arg.startsWith("--channel="))
+  ?.slice("--channel=".length);
+const channel = channelArg ?? process.env.DAYDREAM_CHANNEL ?? "stable";
+if (channel !== "stable" && channel !== "preview") throw Error("Invalid desktop channel");
+process.env.VITE_APP_CHANNEL = channel;
 process.chdir(root);
 await import("../web/build-guest.mjs");
 process.env.VITE_REQUIRE_BRIDGE = "true";
@@ -48,8 +55,10 @@ await vite.build({
   build: { outDir, emptyOutDir: true, rollupOptions: { input: `${root}native.html` } },
 });
 if (!zodErrorUtilPatched) throw Error("Missing zod errorUtil module");
+const nativeHtml = readFileSync(`${outDir}native.html`, "utf8");
 if (
-  !readFileSync(`${outDir}native.html`, "utf8").includes('type="module"') ||
+  !nativeHtml.includes('type="module"') ||
+  /manifest\.webmanifest|registerSW|serviceWorker/i.test(nativeHtml) ||
   readdirSync(outDir).some((n) => /^(sw\.js|workbox|manifest\.webmanifest)/.test(n))
 )
   throw Error("Invalid native bundle");

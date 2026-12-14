@@ -190,10 +190,46 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
   const router = createOpenApiRouter();
   const { instanceId, gitOrigin } = client.config;
   router.post("/forgejo/repos", async (c) => {
+    noBrowser(c.req.raw);
+    ensure(c.req.header("x-daydream-client") === "native-rust/2");
     const user = requireAuthUser(c);
     const session = c.get("session");
     ensure(session);
+    ensure(session.channel === "native_rust");
     const input = createSchema.parse(await c.req.json());
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended('forge_principal:' || ${instanceId}::text || ':' || ${user.id}::text, 0))`,
+      );
+      const live = await rows<{ id: string }>(
+        tx,
+        sql`select u.id from users u where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
+ and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${session.id} and s.channel='native_rust' and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())
+ for share of u`,
+      );
+      requireCurrent(live.length === 1);
+      const existing = await rows<{ login: string }>(
+        tx,
+        sql`select login from forge_principals where instance_id=${instanceId} and user_id=${user.id}`,
+      );
+      if (existing.length) return;
+      const bound = await rows<{ id: string }>(
+        tx,
+        sql`select forge_id::text as id from forge_principals where instance_id=${instanceId}`,
+      );
+      const identity = await client.ensurePrincipalUser({
+        instanceId,
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        oidcSubject: user.oidcSubject ?? "",
+        boundForgeIds: new Set(bound.map((row) => row.id)),
+        oidcSourceId: client.config.oidcSourceId,
+      });
+      await tx.execute(
+        sql`insert into forge_principals(instance_id, user_id, login, forge_id) values(${instanceId}, ${user.id}, ${identity.login}, ${identity.id}) on conflict do nothing`,
+      );
+    });
     const result = await db.transaction(async (tx) => {
       const p = await principal(tx, instanceId, user.id, session.id, true);
       const r = await client.create(p, input);
@@ -204,6 +240,73 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
       return r;
     });
     return ok(c, result, 201);
+  });
+  router.get("/forgejo/repos", async (c) => {
+    const user = requireAuthUser(c);
+    const session = c.get("session");
+    ensure(session);
+    const expiresAt: unknown = session.expiresAt;
+    const expiry =
+      expiresAt instanceof Date
+        ? expiresAt.getTime()
+        : typeof expiresAt === "string" || typeof expiresAt === "number"
+          ? new Date(expiresAt).getTime()
+          : Number.NaN;
+    ensure(Number.isFinite(expiry) && expiry > Date.now());
+    const bound = await rows<{
+      instanceId: string;
+      userId: string;
+      epoch: string;
+      subject: string;
+      actorId: string | null;
+      login: string | null;
+      sessionId: string;
+    }>(
+      db,
+      sql`select u.instance_id as "instanceId",u.id as "userId",u.oidc_subject as subject,u.authz_revocation_epoch::text as epoch,
+ p.forge_id::text as "actorId",p.login,''::text as "sessionId"
+ from users u left join forge_principals p on p.user_id=u.id and p.instance_id=u.instance_id
+ where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
+ and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${session.id} and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())`,
+    );
+    requireCurrent(bound.length === 1);
+    const mapped = bound[0]!;
+    if (!mapped.actorId || !mapped.login) return ok(c, []);
+    const p: Principal = {
+      ...mapped,
+      actorId: mapped.actorId,
+      login: mapped.login,
+    };
+    const records = await rows<{ immutableRepoId: string; slug: string }>(
+      db,
+      sql`select immutable_repo_id::text as "immutableRepoId", slug from forge_repositories where instance_id=${instanceId} order by immutable_repo_id`,
+    );
+    const repositories: {
+      immutableRepoId: string;
+      slug: string;
+      owner: string;
+      repoName: string;
+      cloneUrlHttps: string;
+      defaultBranch: string;
+    }[] = [];
+    for (const record of records) {
+      try {
+        const repo = await client.repository(record.immutableRepoId);
+        if (repo.owner.toLowerCase() === packageOrg) continue;
+        if (!(await client.can(p, repo, false))) continue;
+        repositories.push({
+          immutableRepoId: record.immutableRepoId,
+          slug: record.slug,
+          owner: repo.owner,
+          repoName: repo.name,
+          cloneUrlHttps: `${gitOrigin}/${repo.owner}/${repo.name}.git`,
+          defaultBranch: repo.defaultBranch ?? "main",
+        });
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === "FORGE_UNAVAILABLE") throw error;
+      }
+    }
+    return ok(c, repositories);
   });
   router.post("/forgejo/repos/:immutableRepoId/git-credentials", async (c) => {
     noBrowser(c.req.raw);

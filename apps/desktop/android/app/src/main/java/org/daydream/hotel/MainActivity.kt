@@ -9,12 +9,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.security.keystore.*
-import android.text.InputType
 import android.util.Base64
 import android.webkit.*
 import android.widget.*
 import androidx.webkit.*
-import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.concurrent.CompletableFuture
@@ -186,37 +184,15 @@ class MainActivity : Activity() {
         cipher.updateAAD(name.toByteArray())
         return String(cipher.doFinal(sealed, 12, sealed.size - 12), Charsets.UTF_8)
     }
-    private fun dialog(title: String, edit: Boolean): String {
+    private fun dialog(title: String): String {
         val answer = CompletableFuture<String>()
         runOnUiThread {
-            val name = EditText(this).apply {
-                hint = "请求头名称"
-                importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-                isSaveEnabled = false
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            }
-            val secret = EditText(this).apply {
-                hint = "请求头值"
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-                isSaveEnabled = false
-            }
             val builder = AlertDialog.Builder(this).setTitle(title)
                 .setNegativeButton("取消") { _, _ -> answer.complete("null") }
                 .setOnCancelListener { answer.complete("null") }
-                .setPositiveButton("确认") { _, _ ->
-                    if (edit && name.text.isEmpty() && secret.text.isEmpty()) answer.complete("null")
-                    else answer.complete(if (edit) JSONArray(listOf(name.text.toString(), secret.text.toString())).toString() else "ok")
-                    secret.text.clear()
-                }
-            if (edit) builder.setView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(name)
-                addView(secret)
-            }).setNeutralButton("清除") { _, _ -> answer.complete("[\"\",\"\"]") }
+                .setPositiveButton("确认") { _, _ -> answer.complete("ok") }
             val dialog = builder.create()
             dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            dialog.setOnDismissListener { name.text.clear(); secret.text.clear() }
             dialog.show()
         }
         return answer.get(180, TimeUnit.SECONDS)
@@ -234,8 +210,7 @@ class MainActivity : Activity() {
             "takeShare" -> if (inbox.take(message.getString("data"), active && online())) "ok" else "denied"
             "read" -> vault(message.getString("data"), false, null)
             "write" -> vault(data!!.getString(0), true, if (data.isNull(1)) null else data.getString(1))
-            "edit" -> dialog(message.getString("data"), true)
-            "confirm" -> dialog(message.getString("data"), false)
+            "confirm" -> dialog(message.getString("data"))
             "launch" -> {
                 val url = message.getString("data")
                 check(loopbackPort(url) != null)

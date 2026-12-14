@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::TIMEOUT;
 use reqwest::{
     header::HeaderValue,
     Method, Response,
@@ -19,35 +20,49 @@ const CALLBACK_PATH: &str = "/oauth/callback";
 const COOKIE_NAME: &str = "dh_auth_session";
 const COOKIE_AGE: u64 = 300;
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_BODY: usize = 1024 * 1024;
-const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const MAX_BODY_OIDC: usize = 1024 * 1024;
+const MAX_BODY_REPOSITORY: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_OIDC: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_REPOSITORY: usize = 64 * 1024 * 1024;
 const MAX_HEADER_VALUE: usize = 4096;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_REQUESTS: usize = 256;
 const MAX_COOKIES: usize = 32;
 const MAX_COOKIE_BYTES: usize = 8192;
-// Longer values are treated as opaque credentials; short route markers may occur naturally in markup.
-const MIN_REDACT_LEN: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) struct Config {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProxyMode {
+    Oidc,
+    Repository,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExcludedBase {
+    pub prefix: String,
+}
+
+pub struct Config {
     pub redirect_uri: String,
     pub start_target: String,
     pub auth_origin: String,
     pub public_origin: String,
     pub public_origins: Vec<String>,
-    pub auth_header: Option<Header>,
     pub state: String,
     pub issuer: String,
     pub instance_id: String,
     pub client: reqwest::Client,
+    pub mode: ProxyMode,
+    pub custom_headers: Vec<CustomHeader>,
+    pub excluded_bases: Vec<ExcludedBase>,
 }
 
-pub(super) struct Handle {
+pub struct Handle {
     entry_url: String,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    inner: Arc<Inner>,
 }
 
 impl Handle {
@@ -62,6 +77,10 @@ impl Handle {
     pub async fn shutdown(mut self) {
         self.stop();
         let _ = (&mut self.task).await;
+    }
+
+    pub async fn download_bytes(&self, target_path_and_query: &str) -> Res<Vec<u8>> {
+        self.inner.download_bytes(target_path_and_query).await
     }
 }
 
@@ -311,9 +330,8 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.bootstrap.zeroize();
-        if let Some(header) = &mut self.config.auth_header {
-            header.0.zeroize();
-            header.1.zeroize();
+        for header in &mut self.config.custom_headers {
+            header.value.zeroize();
         }
         if let Ok(mut session) = self.session.lock() {
             let _ = session.take();
@@ -324,10 +342,91 @@ impl Drop for Inner {
     }
 }
 
+impl Inner {
+    async fn download_bytes(&self, target: &str) -> Res<Vec<u8>> {
+        require(self.config.mode == ProxyMode::Repository)?;
+        require(
+            !target.is_empty()
+                && target.starts_with('/')
+                && !target.contains(['#', '\\'])
+                && !target
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+        )?;
+        let upstream = transport::route(&self.config.auth_origin, target)?;
+        require(!excluded_hit(&self.config.excluded_bases, upstream.path()))?;
+        let active = match self.session.lock() {
+            Ok(mut session) => match session.as_mut() {
+                Some(current) if time_now() < current.expires => {
+                    current.expires = time_now() + Duration::from_secs(COOKIE_AGE);
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        require(active)?;
+        let cookie = match self.jar.lock() {
+            Ok(mut jar) => jar.header_for(upstream.path(), time_now()),
+            Err(_) => Err(DENY),
+        }?;
+        let mut req = self
+            .config
+            .client
+            .get(upstream.clone())
+            .timeout(Duration::from_secs(120))
+            .header("accept-encoding", "identity");
+        for header in &self.config.custom_headers {
+            req = req.header(header.name.as_str(), header.value.as_str());
+        }
+        if let Some(cookie) = cookie {
+            req = req.header("cookie", cookie.as_str());
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?;
+        let status = response.status();
+        require(status.is_success() && !status.is_redirection())?;
+        let set_cookies: Vec<HeaderValue> = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        let body = read_upstream(response, MAX_RESPONSE_REPOSITORY).await?;
+        if let Ok(mut jar) = self.jar.lock() {
+            if jar
+                .update(upstream.path(), &set_cookies, time_now())
+                .is_err()
+            {
+                jar.clear();
+                return Err(DENY);
+            }
+        }
+        Ok(body)
+    }
+}
+
 pub(super) async fn start(
     listener: TcpListener,
-    config: Config,
+    mut config: Config,
 ) -> Res<(Handle, oneshot::Receiver<Res<String>>)> {
+    let normalized_headers = transport::valid_custom_headers(&config.custom_headers)?;
+    config.custom_headers = normalized_headers;
+    if config.mode == ProxyMode::Repository {
+        for base in &config.excluded_bases {
+            require(
+                !base.prefix.is_empty()
+                    && base.prefix.starts_with('/')
+                    && !base.prefix.contains(['?', '#', '\\'])
+                    && !base
+                        .prefix
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace()),
+            )?;
+        }
+    }
     let local = listener.local_addr().map_err(|_| NET)?;
     require(local.ip().is_loopback() && local.port() >= 1024)?;
     let addr = local.to_string();
@@ -350,6 +449,7 @@ pub(super) async fn start(
         shutdown: shutdown.clone(),
         rewrite,
     });
+    let handle_inner = inner.clone();
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let task_inner = inner;
     let task = tokio::spawn(async move {
@@ -370,7 +470,9 @@ pub(super) async fn start(
             if !peer.ip().is_loopback() {
                 continue;
             }
-            if task_inner.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS {
+            if task_inner.config.mode == ProxyMode::Oidc
+                && task_inner.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS
+            {
                 task_inner.shutdown.send_replace(true);
                 break;
             }
@@ -401,6 +503,7 @@ pub(super) async fn start(
         entry_url,
         shutdown: shutdown.clone(),
         task,
+        inner: handle_inner,
     };
     Ok((handle, rx))
 }
@@ -447,12 +550,7 @@ impl ResponseMsg {
     }
 }
 
-fn page(status: u16, message: &str) -> ResponseMsg {
-    let title = if status == 200 {
-        "Sign-in complete"
-    } else {
-        "Sign-in unavailable"
-    };
+fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><p>{message}</p></body></html>"
     );
@@ -474,15 +572,25 @@ fn page(status: u16, message: &str) -> ResponseMsg {
 }
 
 fn completion_page() -> ResponseMsg {
-    page(200, "Sign-in complete. You can close this window.")
+    page(200, "登录完成", "登录已完成，可以关闭此窗口。")
 }
 
 fn error_page(status: u16) -> ResponseMsg {
-    page(status, "Sign-in could not be completed.")
+    let (title, message) = match status {
+        400 => ("请求无效", "请求参数无效，请返回应用重试。"),
+        403 => ("访问被拒绝", "请求被拒绝或本地会话已失效，请返回应用重试。"),
+        405 => ("请求方法不允许", "当前操作不被允许，请返回应用重试。"),
+        413 => ("请求内容过大", "请求内容超出允许的大小限制。"),
+        431 => ("请求头过大", "请求头超出允许的大小限制。"),
+        500 => ("本地代理错误", "本地代理暂时无法处理该请求，请稍后重试。"),
+        502 => ("上游服务不可用", "上游服务暂时不可用或返回了不受信任的响应。"),
+        _ => ("操作未能完成", "请求无法完成，请返回应用重试。"),
+    };
+    page(status, title, message)
 }
 
 async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome {
-    let request = match read_request(&mut stream).await {
+    let request = match read_request(&mut stream, inner.config.mode).await {
         Ok(request) => request,
         Err(status) => {
             let _ = write_response(&mut stream, error_page(status)).await;
@@ -566,7 +674,24 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
         let _ = write_response(&mut stream, error_page(403)).await;
         return Outcome::Continue;
     }
-    if request.path == CALLBACK_PATH {
+    if inner.config.mode == ProxyMode::Repository {
+        let refreshed = match inner.session.lock() {
+            Ok(mut session) => {
+                if let Some(current) = session.as_mut() {
+                    current.expires = time_now() + Duration::from_secs(COOKIE_AGE);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !refreshed {
+            let _ = write_response(&mut stream, error_page(403)).await;
+            return Outcome::Continue;
+        }
+    }
+    if inner.config.mode == ProxyMode::Oidc && request.path == CALLBACK_PATH {
         if request.method != "GET" {
             let _ = write_response(&mut stream, error_page(405)).await;
             return Outcome::Continue;
@@ -584,10 +709,18 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
                 )
             });
         if !valid {
+            let denied = query.is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(key, value)| key == "error" && value == "access_denied")
+            });
             let sender = inner.reply.lock().ok().and_then(|mut r| r.take());
             let _ = write_response(&mut stream, error_page(400)).await;
             if let Some(sender) = sender {
-                let _ = sender.send(Err(DENY));
+                let _ = sender.send(Err(if denied {
+                    "LOGIN_CANCELLED"
+                } else {
+                    "AUTH_FAILED"
+                }));
             }
             return Outcome::Finish;
         }
@@ -652,7 +785,7 @@ fn inspect_callback(query: &str, expected_state: &str, issuer: &str, instance_id
             .is_none_or(|value| value.as_str() == instance_id)
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
+async fn read_request(stream: &mut TcpStream, mode: ProxyMode) -> Result<Request, u16> {
     let mut buf = Vec::new();
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -681,9 +814,14 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
     if parts.next().is_some() || version != "HTTP/1.1" {
         return Err(400);
     }
-    let canon = match method {
-        "GET" => "GET",
-        "POST" => "POST",
+    let canon = match (mode, method) {
+        (_, "GET") => "GET",
+        (ProxyMode::Oidc, "POST") => "POST",
+        (ProxyMode::Repository, "POST") => "POST",
+        (ProxyMode::Repository, "HEAD") => "HEAD",
+        (ProxyMode::Repository, "PUT") => "PUT",
+        (ProxyMode::Repository, "PATCH") => "PATCH",
+        (ProxyMode::Repository, "DELETE") => "DELETE",
         _ => return Err(405),
     };
     if !target.starts_with('/')
@@ -713,9 +851,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
         }
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         if name.is_empty()
-            || !name.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-            })
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         {
             return Err(400);
         }
@@ -736,18 +874,32 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
         }
     }
     let mut rest = buf[header_end + 4..].to_vec();
-    let body = if canon == "POST" {
+    let max_body = match mode {
+        ProxyMode::Oidc => MAX_BODY_OIDC,
+        ProxyMode::Repository => MAX_BODY_REPOSITORY,
+    };
+    let allow_body = match mode {
+        ProxyMode::Oidc => canon == "POST",
+        ProxyMode::Repository => matches!(canon, "POST" | "PUT" | "PATCH" | "DELETE"),
+    };
+    let body = if allow_body {
         if headers.contains_key("transfer-encoding") {
             return Err(400);
         }
-        let raw_len = headers.get("content-length").ok_or(411u16)?;
-        if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(400);
-        }
-        let n = raw_len.parse::<usize>().map_err(|_| 400u16)?;
-        if n > MAX_BODY {
-            return Err(413);
-        }
+        let n = match headers.get("content-length") {
+            Some(raw_len) => {
+                if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(400);
+                }
+                let n = raw_len.parse::<usize>().map_err(|_| 400u16)?;
+                if n > max_body {
+                    return Err(413);
+                }
+                n
+            }
+            None if mode == ProxyMode::Oidc => return Err(411),
+            None => 0,
+        };
         if rest.len() > n {
             return Err(400);
         }
@@ -786,9 +938,25 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
     })
 }
 
+fn excluded_hit(bases: &[ExcludedBase], path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    bases.iter().any(|base| {
+        let prefix = base.prefix.trim_end_matches('/');
+        if prefix.is_empty() {
+            return false;
+        }
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    })
+}
+
 async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<ResponseMsg, u16> {
     let upstream =
         transport::route(&inner.config.auth_origin, &request.target).map_err(|_| 403u16)?;
+    if inner.config.mode == ProxyMode::Repository
+        && excluded_hit(&inner.config.excluded_bases, upstream.path())
+    {
+        return Err(403);
+    }
     let mut forward: Vec<(String, String)> = Vec::new();
     for name in [
         "accept",
@@ -804,6 +972,9 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         "x-csrf-token-auth",
         "x-xsrf-token",
         "x-requested-with",
+        "if-none-match",
+        "if-modified-since",
+        "range",
     ] {
         if let Some(value) = request.headers.get(name) {
             if value.len() > MAX_HEADER_VALUE || !valid_header_value(value) {
@@ -842,18 +1013,21 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         Err(_) => Err(DENY),
     }
     .map_err(|_| 502u16)?;
-    let is_post = request.method == "POST";
+    let method = Method::from_bytes(request.method.as_bytes()).map_err(|_| 400u16)?;
+    let send_body = match inner.config.mode {
+        ProxyMode::Oidc => request.method == "POST",
+        ProxyMode::Repository => {
+            matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        }
+    };
     let mut req = inner
         .config
         .client
-        .request(
-            if is_post { Method::POST } else { Method::GET },
-            upstream.clone(),
-        )
+        .request(method, upstream.clone())
         .timeout(UPSTREAM_TIMEOUT)
         .header("accept-encoding", "identity");
-    if let Some(header) = &inner.config.auth_header {
-        req = req.header(header.0.as_str(), header.1.as_str());
+    for header in &inner.config.custom_headers {
+        req = req.header(header.name.as_str(), header.value.as_str());
     }
     for (name, value) in forward {
         req = req.header(name.as_str(), value.as_str());
@@ -861,7 +1035,7 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     if let Some(cookie) = upstream_cookie {
         req = req.header("cookie", cookie.as_str());
     }
-    if is_post {
+    if send_body {
         req = req.body(std::mem::take(&mut request.body));
     }
     let response = req.send().await.map_err(|_| 502u16)?;
@@ -880,8 +1054,7 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     let content_language = response_header(&headers, "content-language").map_err(|_| 502u16)?;
     let csp = response_header(&headers, "content-security-policy").map_err(|_| 502u16)?;
     let frame = response_header(&headers, "x-frame-options").map_err(|_| 502u16)?;
-    let ctype_options =
-        response_header(&headers, "x-content-type-options").map_err(|_| 502u16)?;
+    let ctype_options = response_header_nosniff(&headers).map_err(|_| 502u16)?;
     let referrer = response_header(&headers, "referrer-policy").map_err(|_| 502u16)?;
     let permissions = response_header(&headers, "permissions-policy").map_err(|_| 502u16)?;
     let mut csrf_headers: Vec<(&str, String)> = Vec::new();
@@ -902,7 +1075,11 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         .iter()
         .cloned()
         .collect();
-    let body = read_upstream(response, MAX_RESPONSE)
+    let max_response = match inner.config.mode {
+        ProxyMode::Oidc => MAX_RESPONSE_OIDC,
+        ProxyMode::Repository => MAX_RESPONSE_REPOSITORY,
+    };
+    let body = read_upstream(response, max_response)
         .await
         .map_err(|_| 502u16)?;
     match inner.jar.lock() {
@@ -923,70 +1100,41 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     };
     let mut out_headers: Vec<(String, String)> = Vec::new();
     if let Some(v) = content_type {
-        out_headers.push(("Content-Type".into(), clean_header(v, &inner.config.auth_header)));
+        out_headers.push(("Content-Type".into(), v));
     }
     if let Some(v) = content_language {
-        out_headers.push((
-            "Content-Language".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Content-Language".into(), v));
     }
     if let Some(v) = csp {
-        let rewritten = rewrite_csp(
-            &v,
-            &inner.local_origin,
-            &inner.rewrite,
-            &inner.config.auth_header,
-        );
+        let rewritten = rewrite_csp(&v, &inner.local_origin, &inner.rewrite);
         if !rewritten.is_empty() {
             out_headers.push(("Content-Security-Policy".into(), rewritten));
         }
     }
     if let Some(v) = frame {
-        out_headers.push((
-            "X-Frame-Options".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("X-Frame-Options".into(), v));
     }
     out_headers.push((
         "X-Content-Type-Options".into(),
-        ctype_options
-            .map(|v| clean_header(v, &inner.config.auth_header))
-            .unwrap_or_else(|| "nosniff".into()),
+        ctype_options.unwrap_or_else(|| "nosniff".into()),
     ));
     out_headers.push((
         "Referrer-Policy".into(),
-        referrer
-            .map(|v| clean_header(v, &inner.config.auth_header))
-            .unwrap_or_else(|| "no-referrer".into()),
+        referrer.unwrap_or_else(|| "no-referrer".into()),
     ));
     if let Some(v) = permissions {
-        out_headers.push((
-            "Permissions-Policy".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Permissions-Policy".into(), v));
     }
     for (name, v) in csrf_headers {
-        out_headers.push((
-            name.into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push((name.into(), v));
     }
     if let Some(v) = location {
-        out_headers.push((
-            "Location".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Location".into(), v));
     }
     out_headers.push(("Cache-Control".into(), "no-store".into()));
     let mut body = body;
     if textual {
         body = rewrite_origins(body, inner.local_origin.as_bytes(), &inner.rewrite);
-    }
-    if let Some(header) = &inner.config.auth_header {
-        if header.1.len() >= MIN_REDACT_LEN {
-            body = replace_bytes(&body, header.1.as_bytes(), b"", false);
-        }
     }
     Ok(ResponseMsg::new(status.as_u16(), out_headers, body))
 }
@@ -1011,6 +1159,28 @@ fn response_header(
     Ok(Some(value.to_owned()))
 }
 
+fn response_header_nosniff(headers: &reqwest::header::HeaderMap) -> Res<Option<String>> {
+    let values: Vec<&HeaderValue> = headers
+        .get_all("x-content-type-options")
+        .iter()
+        .collect();
+    if values.is_empty() {
+        return Ok(None);
+    }
+    for value in values {
+        let text = value.to_str().map_err(|_| DENY)?;
+        require(
+            text.len() <= MAX_HEADER_VALUE
+                && !text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+        )?;
+        for part in text.split(',') {
+            let part = part.trim();
+            require(!part.is_empty() && part.eq_ignore_ascii_case("nosniff"))?;
+        }
+    }
+    Ok(Some("nosniff".to_owned()))
+}
+
 async fn read_upstream(mut response: Response, max: usize) -> Res<Vec<u8>> {
     require(response.content_length().unwrap_or(0) <= max as u64)?;
     let mut body = Vec::new();
@@ -1019,13 +1189,6 @@ async fn read_upstream(mut response: Response, max: usize) -> Res<Vec<u8>> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn clean_header(value: String, header: &Option<Header>) -> String {
-    match header {
-        Some(header) if header.1.len() >= MIN_REDACT_LEN => value.replace(header.1.as_str(), ""),
-        _ => value,
-    }
 }
 
 fn text_content(content_type: Option<&str>) -> bool {
@@ -1131,7 +1294,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
     let origin = resolved.origin().ascii_serialization();
     let target = path_query(&resolved)?;
     if origin == inner.local_origin {
-        if resolved.path() == CALLBACK_PATH {
+        if inner.config.mode == ProxyMode::Oidc && resolved.path() == CALLBACK_PATH {
             require(resolved.fragment().is_none())?;
             return Ok(format!("{}{}", inner.local_origin, target));
         }
@@ -1150,7 +1313,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
             .iter()
             .any(|allowed| allowed == &origin),
     )?;
-    if resolved.path() == CALLBACK_PATH {
+    if inner.config.mode == ProxyMode::Oidc && resolved.path() == CALLBACK_PATH {
         require(resolved.fragment().is_none())?;
         return Ok(format!("{}{}", inner.local_origin, target));
     }
@@ -1163,12 +1326,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
     Ok(out)
 }
 
-fn rewrite_csp(
-    value: &str,
-    local_origin: &str,
-    origins: &[Vec<u8>],
-    header: &Option<Header>,
-) -> String {
+fn rewrite_csp(value: &str, local_origin: &str, origins: &[Vec<u8>]) -> String {
     let rewritten = rewrite_origins(value.as_bytes().to_vec(), local_origin.as_bytes(), origins);
     let Ok(text) = String::from_utf8(rewritten) else {
         return String::new();
@@ -1178,7 +1336,7 @@ fn rewrite_csp(
         .map(str::trim)
         .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("upgrade-insecure-requests"))
         .collect();
-    clean_header(filtered.join("; "), header)
+    filtered.join("; ")
 }
 
 async fn write_response(

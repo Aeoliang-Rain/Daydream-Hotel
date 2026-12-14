@@ -1,4 +1,5 @@
 use super::*;
+use crate::persist;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 
@@ -17,6 +18,19 @@ fn seed(os: &Harness, p: &Profile) {
         .insert(p.key("session"), json!(stored).to_string());
 }
 
+fn seed_profiles(os: &Harness, p: &Profile) {
+    std::fs::create_dir_all(os.path()).unwrap();
+    let mut profiles = Profiles::default();
+    profiles.active = p.instance_id.clone();
+    profiles.entries.insert(p.instance_id.clone(), p.clone());
+    persist(
+        &os.path(),
+        "profiles.json",
+        &serde_json::to_vec(&profiles).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn resume_only_once_and_never_after_failed_erasure() {
     for reason in ["logged_out", "revoked", "profile_updated"] {
@@ -28,14 +42,12 @@ async fn resume_only_once_and_never_after_failed_erasure() {
         assert_eq!(resumed.lock().snapshot()["authenticatedUserId"], "member");
         os.refuse_delete.store(true, Ordering::SeqCst);
         if reason == "profile_updated" {
-            // Persist the requirement, then interrupt the vault write.
-            *os.edit.lock().unwrap() = Some(Header("X-Gateway-Key".into(), "example".into()));
-            let edit = message(
-                &resumed,
-                "openNativeSecretHeaderEditor",
-                json!([1, "one", "git"]),
-            );
-            assert_eq!(resumed.execute(1, &edit).await, Err(STORE));
+            let mut changed = profile();
+            changed.custom_headers.platform = vec![CustomHeader {
+                name: "X-Gateway-Route".into(),
+                value: "platform".into(),
+            }];
+            assert_eq!(resumed.update(1, changed, "profile_updated"), Err(STORE));
         } else {
             assert_eq!(resumed.revoke(1, reason), Err(STORE));
         }
@@ -45,7 +57,13 @@ async fn resume_only_once_and_never_after_failed_erasure() {
         assert!(cold.lock().session.is_none());
         assert!(cold.api(1).unwrap().session.is_none());
         if reason == "profile_updated" {
-            assert!(cold.lock().active().unwrap().has_custom_headers["git"]);
+            assert!(!cold
+                .lock()
+                .active()
+                .unwrap()
+                .custom_headers
+                .platform
+                .is_empty());
         }
         os.refuse_delete.store(false, Ordering::SeqCst);
         assert!(Host::new(os.clone()).unwrap().lock().session.is_none());
@@ -118,150 +136,126 @@ async fn logout_reaches_server_on_delete_failure_and_retries_only_revocation() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delayed_repo_and_header_grants_cannot_cross_invalidation() {
-    for reason in ["logged_out", "revoked", "switched", "roundtrip"] {
-        let (h, os) = fixture();
-        os.written.lock().unwrap().insert(
-            profile().key("git"),
-            json!(["X-Gateway-Key", "example"]).to_string(),
-        );
-        let open = message(&h, "openIsolatedRepoWindow", json!([7]));
-        h.execute(7, &open).await.unwrap();
-        assert!(os.live.load(Ordering::SeqCst));
-        let (started, seen) = std::sync::mpsc::channel();
-        let (go, wait) = std::sync::mpsc::channel();
-        *os.pause_git.lock().unwrap() = Some((started, wait));
-        let host = h.clone();
-        let pending = tokio::spawn(async move { host.execute(7, &open).await });
-        seen.recv_timeout(Duration::from_secs(3)).unwrap();
-        if matches!(reason, "switched" | "roundtrip") {
-            let mut other = profile();
-            other.instance_id = "two".into();
-            h.update(7, other, "switched").unwrap();
-            if reason == "roundtrip" {
-                h.update(8, profile(), "switched").unwrap();
-            }
-        } else {
-            h.revoke(7, reason).unwrap();
-        }
-        go.send(()).unwrap();
-        assert_eq!(pending.await.unwrap(), Err(CHANGED));
-        assert!(!os.live.load(Ordering::SeqCst));
-        assert_eq!(*os.opened.lock().unwrap(), vec![7]);
-        assert_eq!(
-            h.with_repo(7, |_, _| panic!("delivered stale header")),
-            Err::<(), _>(CHANGED)
-        );
-        let current = h.lock().generation;
-        assert!(h.with_repo(current, |_, _| Ok(())).is_err());
+#[tokio::test]
+async fn repo_window_uses_profile_custom_headers_and_stale_generation_is_rejected() {
+    let (h, os) = fixture();
+    let mut p = profile();
+    p.custom_headers.git = vec![CustomHeader {
+        name: "X-Gateway-Route".into(),
+        value: "git".into(),
+    }];
+    h.update(7, p, "profile_updated").unwrap();
+    {
+        let mut s = h.lock();
+        s.generation = 8;
+        s.session = Some(Session {
+            user: "member".into(),
+            epoch: "0".into(),
+            token: "test-canary".into(),
+        });
     }
+    let open = message(&h, "openIsolatedRepoWindow", json!([8]));
+    h.execute(8, &open).await.unwrap();
+    assert!(os.live.load(Ordering::SeqCst));
+    assert_eq!(*os.opened.lock().unwrap(), vec![8]);
+    assert_eq!(
+        os.repo_headers.lock().unwrap()[0][0].name,
+        "X-Gateway-Route"
+    );
+    assert_eq!(os.repo_headers.lock().unwrap()[0][0].value, "git");
+    h.update(8, profile(), "switched").unwrap();
+    assert!(!os.live.load(Ordering::SeqCst));
+    assert_eq!(
+        h.with_repo(8, |_, _| -> Res<()> { panic!("delivered stale header") }),
+        Err(CHANGED)
+    );
+    let current = h.lock().generation;
+    assert!(h
+        .with_repo(current, |_, _| -> Res<()> { panic!("no active session") })
+        .is_err());
 }
 
 #[tokio::test]
-async fn gateway_requirements_survive_missing_and_unreadable_entries() {
-    for service in ["auth", "git", "platform"] {
-        let (h, os) = fixture();
-        let p = profile();
-        h.lock()
-            .profiles
-            .entries
-            .get_mut("one")
-            .unwrap()
-            .has_custom_headers
-            .insert(service.into(), true);
-        for fault in [Some(p.key(service)), None] {
-            *os.missing.lock().unwrap() = fault;
-            let mut edited = profile();
-            edited.has_custom_headers.insert(service.into(), false);
-            assert_eq!(h.update(7, edited, "profile_updated"), Err(STORE));
-            assert_eq!(
-                h.execute(7, &message(&h, "switchInstance", json!(["one", 7])))
-                    .await,
-                Err(STORE)
-            );
-            assert!(h.lock().active().unwrap().has_custom_headers[service]);
-            match service {
-                "platform" => assert!(h.api(7).is_err()),
-                "git" => assert!(h
-                    .with_repo::<()>(7, |_, _| panic!("unprotected request"))
-                    .is_err()),
-                _ => assert!(h.login(7, "one").await.is_err()),
-            }
-        }
-        let editor = message(
-            &h,
-            "openNativeSecretHeaderEditor",
-            json!([7, "one", service]),
-        );
-        assert_eq!(h.execute(7, &editor).await.unwrap().0, 7);
-        *os.edit.lock().unwrap() = Some(Header("".into(), "".into()));
-        assert_eq!(h.execute(7, &editor).await.unwrap().0, 8);
-        assert!(
-            !Host::new(os.clone())
-                .unwrap()
-                .lock()
-                .active()
-                .unwrap()
-                .has_custom_headers[service]
-        );
-        os.written.lock().unwrap().insert(
-            p.key(service),
-            json!(["X-Gateway-Key", "test-canary"]).to_string(),
-        );
-        let snap = h.update(8, p, "switched").unwrap();
-        assert_eq!(snap["profile"]["hasCustomHeaders"][service], true);
-        assert!(!snap.to_string().contains("test-canary"));
-    }
-}
-
-#[test]
-fn reserved_header_families_and_gateway_allowlist() {
-    for k in [
-        "x-InTerNal-PrOxY-SeCrEt",
-        "X-Internal-Auth",
-        "X_Forwarded_For",
-        "X-Forwarded-Host",
-        "X-Original-URL",
-        "X-Rewrite-Url",
-        "X-Real-IP",
-        "X-HTTP-Method-Override",
-        "x-Daydream-Client",
-        "X-Proxy-Authorization",
-        "X-Sec-Fetch-Site",
-        "X-Accel-Redirect",
-        "X-CSRF-Token",
-        "Cookie2",
-        "set-cookie",
-        "sec-ch-ua",
-        "Sec-WebSocket-Key",
-        "Sec-Fetch-X",
-        "Origin",
-        "Referer",
-        "User-Agent",
-        "Via",
-        "DNT",
-        "Connection",
-        "Host",
-        "TE",
-        "Trailer",
-        "Transfer-Encoding",
-        "Upgrade",
-        "Authorization",
-        "Proxy-Authenticate",
-        "content-length",
-        "Accept-Encoding",
-        "Access-Control-Request-Method",
+async fn blocked_share_cannot_outlive_its_session_or_deadline() {
+    for reason in [
+        "offline",
+        "logout",
+        "switch",
+        "generation",
+        "cancel",
+        "destroy",
+        "expiry",
+        "user",
+        "epoch",
+        "inactive",
+        "instance",
+        "lost_at_handoff",
+        "expired_during_copy",
     ] {
-        assert!(
-            transport::valid_custom(&Header(k.into(), "x".into())).is_err(),
-            "{k}"
-        );
-        let req:transport::Request=parse(json!({"method":"GET","path":"/api/v1/auth/me","expectedGeneration":7,"headers":{(k):"v"}})).unwrap();
-        assert!(req.validate("https://app.example.test").is_err(), "{k}");
-    }
-    for name in ["X-Gateway-Key", "X-Access-Token", "x-api-key"] {
-        transport::valid_custom(&Header(name.into(), "value".into())).unwrap();
+        let (h, os) = fixture();
+        h.begin_share("old", 7, "image/png", 300_000).unwrap();
+        assert!(h.begin_share("old", 7, "image/png", 300_000).is_err());
+        let (release, blocked) = std::sync::mpsc::channel();
+        let reader = h.clone();
+        let clock = os.clone();
+        let worker = std::thread::spawn(move || {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            reader.finish_share("old", || {
+                if reason == "expired_during_copy" {
+                    clock.elapsed.store(300_000, Ordering::SeqCst);
+                }
+                Ok(vec![1, 2, 3])
+            })
+        });
+        match reason {
+            "offline" => h.lock().clear_shares(),
+            "logout" => {
+                let _ = tokio::time::timeout(Duration::from_millis(50), h.logout(7)).await;
+            }
+            "switch" => {
+                let mut p = profile();
+                p.instance_id = "two".into();
+                h.update(7, p, "switched").unwrap();
+            }
+            "generation" => {
+                h.lock().invalidate(&*os, "profile_updated");
+            }
+            "cancel" => {
+                let m = message(&h, "discardQuarantinedShare", json!(["old", 7]));
+                h.execute(7, &m).await.unwrap();
+            }
+            "destroy" => {
+                let _ = h.shutdown();
+            }
+            "expiry" => {
+                os.elapsed.store(300_000, Ordering::SeqCst);
+                h.lock().prune();
+            }
+            "user" => h.lock().session.as_mut().unwrap().user = "other".into(),
+            "epoch" => h.lock().session.as_mut().unwrap().epoch = "1".into(),
+            "inactive" => h.lock().session = None,
+            "instance" => h.lock().profiles.active = "two".into(),
+            "lost_at_handoff" => os.offline.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        if matches!(
+            reason,
+            "offline" | "logout" | "switch" | "generation" | "cancel" | "destroy" | "expiry"
+        ) {
+            assert!(h.lock().share_reads.is_empty());
+            assert_eq!(*os.cancelled.lock().unwrap(), ["old"]);
+        }
+        let empty = || {
+            let s = h.lock();
+            assert!(s.queue.is_empty() && s.shares.is_empty(), "{reason}");
+            assert!(os.events.lock().unwrap().is_empty());
+        };
+        empty();
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap().is_err(), "{reason}");
+        assert!(h.lock().share_reads.is_empty());
+        assert!(h.finish_share("old", || panic!("second copy")).is_err());
+        empty();
     }
 }
 
@@ -320,91 +314,6 @@ async fn rejected_expired_cancelled_and_offline_shares_leave_no_event() {
             .unwrap()
             .iter()
             .any(|p| p.to_string().contains("bytesBase64")));
-    }
-}
-
-#[tokio::test]
-async fn blocked_share_cannot_outlive_its_session_or_deadline() {
-    for reason in [
-        "offline",
-        "logout",
-        "switch",
-        "generation",
-        "cancel",
-        "destroy",
-        "expiry",
-        "user",
-        "epoch",
-        "inactive",
-        "instance",
-        "lost_at_handoff",
-        "expired_during_copy",
-    ] {
-        let (h, os) = fixture();
-        h.begin_share("old", 7, "image/png", 300_000).unwrap();
-        assert!(h.begin_share("old", 7, "image/png", 300_000).is_err());
-        let (release, blocked) = std::sync::mpsc::channel();
-        let reader = h.clone();
-        let clock = os.clone();
-        let worker = std::thread::spawn(move || {
-            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-            reader.finish_share("old", || {
-                if reason == "expired_during_copy" {
-                    clock.elapsed.store(300_000, Ordering::SeqCst);
-                }
-                Ok(vec![1, 2, 3])
-            })
-        });
-        match reason {
-            "offline" => h.lock().clear_shares(),
-            "logout" => {
-                // Only exercise local invalidation here. No network response is required.
-                let _ = tokio::time::timeout(Duration::from_millis(50), h.logout(7)).await;
-            }
-            "switch" => {
-                let mut p = profile();
-                p.instance_id = "two".into();
-                h.update(7, p, "switched").unwrap();
-            }
-            "generation" => {
-                h.lock().invalidate(&*os, "profile_updated");
-            }
-            "cancel" => {
-                let m = message(&h, "discardQuarantinedShare", json!(["old", 7]));
-                h.execute(7, &m).await.unwrap();
-            }
-            "destroy" => {
-                let _ = h.shutdown();
-            }
-            "expiry" => {
-                os.elapsed.store(300_000, Ordering::SeqCst);
-                h.lock().prune();
-            }
-            "user" => h.lock().session.as_mut().unwrap().user = "other".into(),
-            "epoch" => h.lock().session.as_mut().unwrap().epoch = "1".into(),
-            "inactive" => h.lock().session = None,
-            "instance" => h.lock().profiles.active = "two".into(),
-            "lost_at_handoff" => os.offline.store(true, Ordering::SeqCst),
-            _ => {}
-        }
-        if matches!(
-            reason,
-            "offline" | "logout" | "switch" | "generation" | "cancel" | "destroy" | "expiry"
-        ) {
-            assert!(h.lock().share_reads.is_empty());
-            assert_eq!(*os.cancelled.lock().unwrap(), ["old"]);
-        }
-        let empty = || {
-            let s = h.lock();
-            assert!(s.queue.is_empty() && s.shares.is_empty(), "{reason}");
-            assert!(os.events.lock().unwrap().is_empty());
-        };
-        empty();
-        release.send(()).unwrap();
-        assert!(worker.join().unwrap().is_err(), "{reason}");
-        assert!(h.lock().share_reads.is_empty());
-        assert!(h.finish_share("old", || panic!("second copy")).is_err());
-        empty();
     }
 }
 
@@ -484,111 +393,135 @@ async fn subscription_handles_are_bound_to_their_generation() {
 }
 
 #[tokio::test]
-async fn changed_address_reads_only_new_keys_and_keeps_unchanged_requirements() {
-    let (h, os) = fixture();
-    let old = profile();
-    os.written.lock().unwrap().insert(
-        old.key("git"),
-        json!(["X-Gateway-Key", "old-git"]).to_string(),
+async fn profile_updates_round_trip_custom_headers_and_keep_only_legacy_markers() {
+    let (h, _os) = fixture();
+    let mut p = profile();
+    p.custom_headers.platform = vec![CustomHeader {
+        name: "X-Gateway-Route".into(),
+        value: "platform".into(),
+    }];
+    let snap = h.update(7, p.clone(), "profile_updated").unwrap();
+    assert_eq!(snap["connectionGeneration"], 8);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], true);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], false);
+    assert_eq!(
+        snap["profile"]["customHeaders"]["platform"][0]["value"],
+        "platform"
     );
-    let snap = h.update(7, old.clone(), "profile_updated").unwrap();
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], false);
-    let mut unchanged = old.clone();
-    unchanged.has_custom_headers.insert("git".into(), false);
-    let snap = h.update(8, unchanged, "profile_updated").unwrap();
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
-    assert_eq!(h.header(&old, "git").unwrap().unwrap().1, "old-git");
-
-    seed(&os, &old);
-    let mut moved = old.clone();
-    moved.services.git_origin = "https://git2.example.test".into();
-    moved.has_custom_headers.insert("git".into(), false);
-    os.written.lock().unwrap().insert(
-        moved.key("git"),
-        json!(["X-Gateway-Key", "new-git"]).to_string(),
-    );
-    let stale = StoredSession {
-        nonce: random().unwrap(),
-        session: Session {
-            user: "member".into(),
-            epoch: "0".into(),
-            token: "stale-canary".into(),
-        },
-    };
-    os.written
-        .lock()
+    let mut cleared = p.clone();
+    cleared.custom_headers = ServiceCustomHeaders::default();
+    cleared.has_custom_headers = HasCustomHeaders::default();
+    let snap = h.update(8, cleared, "profile_updated").unwrap();
+    for service in ["platform", "auth", "git"] {
+        assert_eq!(snap["profile"]["hasCustomHeaders"][service], false);
+    }
+    h.lock()
+        .profiles
+        .entries
+        .get_mut("one")
         .unwrap()
-        .insert(moved.key("session"), json!(stale).to_string());
-    let snap = h.update(9, moved.clone(), "profile_updated").unwrap();
-    assert_eq!(snap["connectionGeneration"], 10);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], false);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], false);
-    assert_eq!(h.header(&moved, "git").unwrap().unwrap().1, "new-git");
-    assert!(h.header(&moved, "platform").unwrap().is_none());
-    assert!(h.header(&moved, "auth").unwrap().is_none());
-    assert!(h.lock().session.is_none());
-    assert!(os.read(&old.key("session")).unwrap().is_none());
-    assert!(os.read(&moved.key("session")).unwrap().is_none());
-    assert_eq!(h.header(&old, "git").unwrap().unwrap().1, "old-git");
-    assert!(!json!(snap).to_string().contains("stale-canary"));
-
-    let mut moved_again = moved.clone();
-    moved_again.services.platform_origin = "https://app2.example.test".into();
-    moved_again.has_custom_headers.insert("git".into(), true);
-    let snap = h.update(10, moved_again, "profile_updated").unwrap();
+        .has_custom_headers
+        .auth = true;
+    let snap = h.update(9, profile(), "profile_updated").unwrap();
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], true);
+    let mut moved = profile();
+    moved.services.platform_origin = "https://app2.example.test".into();
+    let snap = h.update(10, moved, "profile_updated").unwrap();
     assert_eq!(snap["connectionGeneration"], 11);
     for service in ["platform", "auth", "git"] {
         assert_eq!(snap["profile"]["hasCustomHeaders"][service], false);
     }
+    assert!(h.lock().session.is_none());
+    assert!(!json!(snap).to_string().contains("test-canary"));
 }
 
-#[tokio::test]
-async fn same_address_role_keys_are_isolated() {
-    let (h, os) = fixture();
+#[cfg(not(feature = "preview"))]
+#[test]
+fn v11_migration_persists_before_deleting_old_keys_and_migrates_headers() {
+    let os = harness();
     let p = profile();
-    assert_ne!(p.key("platform"), p.key("auth"));
-    assert_ne!(p.key("auth"), p.key("git"));
-    assert_ne!(p.key("platform"), p.key("git"));
-    for service in ["platform", "auth", "git"] {
-        assert!(p.key(service).ends_with(&format!("-{service}")));
-        os.written.lock().unwrap().insert(
-            p.key(service),
-            json!(["X-Gateway-Key", format!("value-{service}")]).to_string(),
-        );
-    }
-    let snap = h.update(7, p.clone(), "profile_updated").unwrap();
-    let active = h.lock().active().unwrap().clone();
-    for service in ["platform", "auth", "git"] {
-        assert_eq!(snap["profile"]["hasCustomHeaders"][service], true);
-        assert_eq!(
-            h.header(&active, service).unwrap().unwrap().1,
-            format!("value-{service}")
-        );
-    }
-    *os.edit.lock().unwrap() = Some(Header("".into(), "".into()));
-    let editor = message(
-        &h,
-        "openNativeSecretHeaderEditor",
-        json!([8, "one", "git"]),
+    let mut legacy = p.clone();
+    legacy.has_custom_headers.git = true;
+    seed_profiles(&os, &legacy);
+    os.written.lock().unwrap().insert(
+        p.key("git"),
+        json!(["X-Gateway-Key", "old-git"]).to_string(),
     );
-    let snap = h.execute(8, &editor).await.unwrap().1;
-    assert_eq!(snap["connectionGeneration"], 9);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], false);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], true);
-    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], true);
+    let tmp = os.path().join("profiles.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert_eq!(Host::new(os.clone()).err(), Some(STORE));
+    assert!(os.read(&p.key("git")).unwrap().is_some());
+    std::fs::remove_dir(&tmp).unwrap();
+    let h = Host::new(os.clone()).unwrap();
+    {
+        let s = h.lock();
+        let active = s.active().unwrap();
+        assert_eq!(active.custom_headers.git.len(), 1);
+        assert_eq!(active.custom_headers.git[0].name, "X-Gateway-Key");
+        assert_eq!(active.custom_headers.git[0].value, "old-git");
+        assert!(!active.has_custom_headers.git);
+        assert!(active.migration_warnings.is_empty());
+    }
     assert!(os.read(&p.key("git")).unwrap().is_none());
-    let active = h.lock().active().unwrap().clone();
-    assert!(h.header(&active, "git").unwrap().is_none());
-    assert_eq!(
-        h.header(&active, "platform").unwrap().unwrap().1,
-        "value-platform"
+    let stored = std::fs::read_to_string(os.path().join("profiles.json")).unwrap();
+    assert!(stored.contains("X-Gateway-Key") && stored.contains("old-git"));
+    let cold = Host::new(os.clone()).unwrap();
+    assert_eq!(cold.lock().active().unwrap().custom_headers.git[0].value, "old-git");
+}
+
+#[cfg(not(feature = "preview"))]
+#[tokio::test]
+async fn v11_migration_missing_credential_keeps_flag_and_warns() {
+    let os = harness();
+    let p = profile();
+    let mut legacy = p.clone();
+    legacy.has_custom_headers.auth = true;
+    seed_profiles(&os, &legacy);
+    let h = Host::new(os.clone()).unwrap();
+    {
+        let s = h.lock();
+        let active = s.active().unwrap();
+        assert!(active.has_custom_headers.auth);
+        assert!(active.custom_headers.auth.is_empty());
+        assert!(!active.migration_warnings.is_empty());
+        let warning = active.migration_warnings.join(" ");
+        assert!(warning.contains("One") && warning.contains("auth"));
+        assert_eq!(active.service_headers("auth"), Err(STORE));
+    }
+    let snapshot = h.lock().snapshot();
+    let warnings = snapshot["migrationWarnings"].as_array().unwrap();
+    assert!(!warnings.is_empty());
+    let warning_text = warnings[0].as_str().unwrap();
+    assert!(warning_text.contains("One") && warning_text.contains("auth"));
+    assert_eq!(snapshot["profile"]["hasCustomHeaders"]["auth"], true);
+    let stored = std::fs::read_to_string(os.path().join("profiles.json")).unwrap();
+    assert!(stored.contains("migrationWarnings"));
+    let submitted = profile();
+    let snap = h.update(1, submitted, "profile_updated").unwrap();
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], true);
+}
+
+#[cfg(feature = "preview")]
+#[test]
+fn preview_never_reads_stable_legacy_credentials() {
+    let os = harness();
+    let p = profile();
+    let mut legacy = p.clone();
+    legacy.has_custom_headers.git = true;
+    seed_profiles(&os, &legacy);
+    os.written.lock().unwrap().insert(
+        p.key("git"),
+        json!(["X-Gateway-Key", "stable-only"]).to_string(),
     );
-    assert_eq!(
-        h.header(&active, "auth").unwrap().unwrap().1,
-        "value-auth"
-    );
+    let h = Host::new(os.clone()).unwrap();
+    {
+        let s = h.lock();
+        let active = s.active().unwrap();
+        assert!(active.has_custom_headers.git);
+        assert!(active.custom_headers.git.is_empty());
+        assert!(active.migration_warnings.is_empty());
+    }
+    assert!(os.read(&p.key("git")).unwrap().is_some());
 }
 
 #[test]

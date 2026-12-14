@@ -62,14 +62,8 @@ function exercise() {
         case "unsubscribeHostEvents":
           if (live.get(args[0]) === args[1]) live.delete(args[0]);
           return setTimeout(() => reply(null), 100);
-        case "openNativeSecretHeaderEditor": {
-          if (
-            args.length !== 3 ||
-            args[0] !== generation ||
-            args[1] !== "one" ||
-            args[2] !== "platform"
-          )
-            throw Error();
+        case "startOidcLogin": {
+          if (args.length !== 2 || args[0] !== "one" || args[1] !== generation) throw Error();
           writes++;
           if (writes === 1) return reply(snapshot());
           const subscriptionId = [...live.keys()][0];
@@ -101,9 +95,7 @@ function exercise() {
   const timer = setInterval(() => {
     const visible = (g) => document.body?.innerText.includes(`Profile ${g}`);
     const click = () =>
-      [...document.querySelectorAll("button")]
-        .find((b) => b.innerText.includes("设置平台网关凭据"))
-        ?.click();
+      [...document.querySelectorAll("button")].find((b) => b.innerText.includes("登录"))?.click();
     if (stage === 0 && visible(7)) {
       stage++;
       click();

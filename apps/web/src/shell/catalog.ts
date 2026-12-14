@@ -4,6 +4,7 @@ import {
   type CatalogTier1Payload,
   type CatalogTrust,
   type CatalogWatermark,
+  type InstanceProfile,
   type PluginBundleDto,
   type PluginRegistryItem,
   bytesDigest,
@@ -13,7 +14,7 @@ import {
   verifyCatalog,
   verifyPackage,
 } from "@daydream/contracts";
-import { apiFetchBytes, onSessionReset } from "@daydream/sdk/host";
+import { apiFetchBytes, nativeHost, onSessionReset } from "@daydream/sdk/host";
 import { WasiSupervisorFrame } from "./WasiSupervisorFrame.js";
 type Policy = () => readonly [
   ReadonlySet<string>,
@@ -22,6 +23,55 @@ type Policy = () => readonly [
   ReadonlySet<string>,
 ];
 type Runtime = { trust: CatalogTrust; policy: (id: string) => Policy; versions: string[] };
+export type CatalogErrorCode =
+  | "CATALOG_TRUST_UNAVAILABLE"
+  | "CATALOG_DISABLED_ON_SERVER"
+  | "CATALOG_SIGNATURE_INVALID"
+  | "CATALOG_NETWORK_UNAVAILABLE";
+export class CatalogError extends Error {
+  readonly code: CatalogErrorCode;
+  constructor(code: CatalogErrorCode, message: string = code) {
+    super(message);
+    this.name = "CatalogError";
+    this.code = code;
+  }
+}
+export function catalogErrorCode(error: unknown) {
+  if (error instanceof CatalogError) return error.code;
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+  )
+    return (error as { code: string }).code;
+  if (error instanceof Error && /^CATALOG_[A-Z0-9_]+$/.test(error.message)) return error.message;
+  return undefined;
+}
+function isAbortError(error: unknown) {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    (("name" in error && (error as { name?: unknown }).name === "AbortError") ||
+      ("code" in error && (error as { code?: unknown }).code === "ABORT_ERR"))
+  );
+}
+function normalizeSignatureError(error: unknown): unknown {
+  if (error instanceof CatalogError || isAbortError(error)) return error;
+  const code = catalogErrorCode(error);
+  const message = error instanceof Error ? error.message : undefined;
+  if (
+    code === "CONNECTION_CHANGED" ||
+    message === "ANCHOR_RESET_REQUIRED" ||
+    message === "KEY_PIN_MISMATCH" ||
+    message === "CONNECTION_CHANGED" ||
+    message === "CATALOG_EXPIRED" ||
+    message === "CATALOG_CHANGED" ||
+    message === "CAPABILITY_UNAVAILABLE"
+  )
+    return error;
+  return new CatalogError("CATALOG_SIGNATURE_INVALID", message || "CATALOG_SIGNATURE_INVALID");
+}
 type Entry = PluginRegistryItem & {
   disabled: boolean;
   summaryItem: CatalogTier1Item;
@@ -38,8 +88,10 @@ const instanceCaps = new Set<string>(
 );
 const device = () => {
   const caps = new Set(defaults);
+  const chromium = /(?:Chrome|Edg)\/(\d+)\./.exec(navigator.userAgent);
   if (
-    /(?:Chrome|Edg)\/159\./.test(navigator.userAgent) &&
+    chromium &&
+    Number.parseInt(chromium[1] ?? "0", 10) >= 130 &&
     !/(?:Android|OPR|SamsungBrowser|Brave|wv)/.test(navigator.userAgent) &&
     window.isSecureContext &&
     typeof WebAssembly === "object" &&
@@ -77,10 +129,49 @@ export function configureCatalog(next?: Runtime) {
   vfs.clear();
   runtime = next;
 }
-onSessionReset(() => configureCatalog(runtime));
+const nativeMode = () => typeof nativeHost === "function" && !!nativeHost();
+onSessionReset(() => {
+  if (nativeMode()) configureCatalog(undefined);
+  else configureCatalog(runtime);
+});
+export function configureCatalogFromProfile(profile?: InstanceProfile) {
+  if (
+    profile?.instanceId &&
+    Array.isArray(profile.catalogRootPublicKeys) &&
+    profile.catalogRootPublicKeys.length > 0
+  ) {
+    configureCatalog({
+      trust: {
+        instanceId: profile.instanceId,
+        roots: profile.catalogRootPublicKeys,
+        endorsements: [],
+      },
+      policy: platformPolicy,
+      versions: ["preview1", "0.2"],
+    });
+  } else {
+    configureCatalog(undefined);
+  }
+}
+export async function resetCatalogTrustAnchor(instanceId: string) {
+  if (!instanceId) throw new CatalogError("CATALOG_TRUST_UNAVAILABLE");
+  const base = `daydream.catalog.v2.${instanceId}`;
+  await navigator.locks.request(base, async () => {
+    localStorage.removeItem(`${base}.trust`);
+    localStorage.removeItem(base);
+    configureCatalog(undefined);
+  });
+}
 export function revokeCompute(id: string) {
   grants.delete(id);
   for (const frame of frames) if (frame.localAppUuid === id) frame.terminate("permission_revoked");
+}
+function platformMatched(item: CatalogTier1Item) {
+  const platforms: readonly string[] = item.platforms;
+  if (nativeMode()) {
+    return ["windows", "android", "web", "pwa"].some((platform) => platforms.includes(platform));
+  }
+  return platforms.includes(matchMedia("(display-mode: standalone)").matches ? "pwa" : "web");
 }
 function decisions(env: Runtime, item: CatalogTier1Item) {
   const declared = new Set([...item.capabilities.required, ...item.capabilities.optional]);
@@ -95,9 +186,7 @@ function decisions(env: Runtime, item: CatalogTier1Item) {
     ] as const;
   };
   const device = {
-    platformMatched: item.platforms.includes(
-      matchMedia("(display-mode: standalone)").matches ? "pwa" : "web",
-    ),
+    platformMatched: platformMatched(item),
     formFactorMatched: item.formFactors.includes(innerWidth < 768 ? "mobile" : "desktop"),
     supportedCapabilities: [...declared].filter((cap) => allowed().every((s) => s.has(cap))),
     verifiedWasiVersions: env.versions,
@@ -105,17 +194,48 @@ function decisions(env: Runtime, item: CatalogTier1Item) {
   return { launch: evaluateLaunch(item, device), allowed };
 }
 async function bytes(path: string, max: number, signal?: AbortSignal) {
-  if (typeof apiFetchBytes === "function")
-    return apiFetchBytes(`/api/v1/catalog${path}`, max, signal);
-  const r = await fetch(`/api/v1/catalog${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    redirect: "error",
-    signal,
-  });
+  if (typeof apiFetchBytes === "function") {
+    try {
+      return await apiFetchBytes(`/api/v1/catalog${path}`, max, signal);
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      const code = catalogErrorCode(error);
+      if (
+        code === "CATALOG_DISABLED_ON_SERVER" ||
+        code === "CATALOG_TRUST_UNAVAILABLE" ||
+        code === "CATALOG_NETWORK_UNAVAILABLE"
+      )
+        throw new CatalogError(code);
+      if (
+        error instanceof Error &&
+        (error.message === "CATALOG_UNAVAILABLE" || error.message === "CATALOG_DISABLED_ON_SERVER")
+      )
+        throw new CatalogError("CATALOG_DISABLED_ON_SERVER", error.message);
+      throw new CatalogError(
+        "CATALOG_NETWORK_UNAVAILABLE",
+        error instanceof Error && error.message ? error.message : "CATALOG_NETWORK_UNAVAILABLE",
+      );
+    }
+  }
+  let r: Response;
+  try {
+    r = await fetch(`/api/v1/catalog${path}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    throw new CatalogError(
+      "CATALOG_NETWORK_UNAVAILABLE",
+      error instanceof Error && error.message ? error.message : "CATALOG_NETWORK_UNAVAILABLE",
+    );
+  }
   if (!path && r.status === 204) return new Uint8Array();
+  if (r.status === 404 || r.status === 410) throw new CatalogError("CATALOG_DISABLED_ON_SERVER");
   if (!r.ok || !r.body || Number(r.headers.get("content-length")) > max)
-    throw Error("CATALOG_UNAVAILABLE");
+    throw new CatalogError("CATALOG_NETWORK_UNAVAILABLE");
   const reader = r.body.getReader();
   const out = new Uint8Array(max);
   let size = 0;
@@ -126,6 +246,12 @@ async function bytes(path: string, max: number, signal?: AbortSignal) {
       out.set(value, size);
       size += value.length;
     }
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    throw new CatalogError(
+      "CATALOG_NETWORK_UNAVAILABLE",
+      error instanceof Error && error.message ? error.message : "CATALOG_NETWORK_UNAVAILABLE",
+    );
   } finally {
     await reader.cancel();
   }
@@ -158,17 +284,24 @@ async function authenticate(env: Runtime, raw: Uint8Array) {
     ) &&
     active.tier1RawEnvelopeSha256 === (await bytesDigest(raw))
   ) {
-    const verified = await verifyCatalog(
-      raw,
-      { ...env.trust, endorsements: [] },
-      active,
-      Date.now(),
-      { ...prior, anchor: active.anchor },
-    );
+    let verified: Awaited<ReturnType<typeof verifyCatalog>>;
+    try {
+      verified = await verifyCatalog(raw, { ...env.trust, endorsements: [] }, active, Date.now(), {
+        ...prior,
+        anchor: active.anchor,
+      });
+    } catch (error) {
+      throw normalizeSignatureError(error);
+    }
     if (runtime !== env) throw Error("CONNECTION_CHANGED");
     return verified;
   }
-  const result = await verifyCatalog(raw, env.trust, active, Date.now(), prior);
+  let result: Awaited<ReturnType<typeof verifyCatalog>>;
+  try {
+    result = await verifyCatalog(raw, env.trust, active, Date.now(), prior);
+  } catch (error) {
+    throw normalizeSignatureError(error);
+  }
   if (runtime !== env) throw Error("CONNECTION_CHANGED");
   const { anchor, verificationKeys, revokedKids } = result.watermark;
   const record = JSON.stringify({ anchor, verificationKeys, revokedKids });
@@ -178,7 +311,7 @@ async function authenticate(env: Runtime, raw: Uint8Array) {
 }
 export async function loadCatalog(signal = new AbortController().signal) {
   const env = runtime;
-  if (!env) throw Error("CATALOG_TRUST_UNAVAILABLE");
+  if (!env) throw new CatalogError("CATALOG_TRUST_UNAVAILABLE");
   const raw = await bytes("", 262144, signal);
   const verified = await navigator.locks.request(key(env), { signal }, async () => {
     if (!raw.length && !last(env)) return;

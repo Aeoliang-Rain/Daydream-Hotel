@@ -11,8 +11,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { Connection, needsHttpConfirmation } from "./shell/Connection.js";
+import { configureCatalogFromProfile } from "./shell/catalog.js";
+import { installGlobalDiagnosticHooks } from "./shell/diagnostics.js";
 import "./styles/globals.css";
 
+installGlobalDiagnosticHooks();
 setNotificationSink((intent, text) => toast[intent](text));
 const uploadMb = import.meta.env.VITE_MAX_UPLOAD_SIZE_MB ?? "15";
 if (!/^(?:[1-9]|1\d|2[0-5])$/.test(uploadMb)) throw new Error("上传上限必须为 1 至 25 MiB 的整数");
@@ -24,19 +27,30 @@ export async function mount(bridge?: NativeAdapter) {
   if (!rootEl) throw Error("Missing root");
   const root = createRoot(rootEl);
   let queryClient: QueryClient | undefined;
-  const reset = () => {
-    configureDaydreamSdk({ requireBridge: true });
-    queryClient?.clear();
-    root.render(null);
+  let pendingWipeStorage: boolean | undefined;
+  const reset = (options?: { wipeStorage?: boolean }) => {
+    const wipeStorage = options?.wipeStorage ?? true;
+    pendingWipeStorage = wipeStorage;
+    configureDaydreamSdk({ requireBridge: true }, { wipeStorage });
+    if (wipeStorage) {
+      queryClient?.clear();
+      root.render(null);
+    }
   };
   const render = (snapshot?: SafeConnectionSnapshot) => {
+    const wipeStorage = pendingWipeStorage ?? true;
+    pendingWipeStorage = undefined;
     const g = snapshot?.connectionGeneration ?? 0;
-    configureDaydreamSdk({
-      bridge,
-      requireBridge: !!bridge,
-      maxUploadSizeMb: Number(uploadMb),
-      apiBaseUrl: snapshot?.profile.services.platformOrigin ?? "",
-    });
+    configureDaydreamSdk(
+      {
+        bridge,
+        requireBridge: !!bridge,
+        maxUploadSizeMb: Number(uploadMb),
+        apiBaseUrl: snapshot?.profile.services.platformOrigin ?? "",
+      },
+      { wipeStorage },
+    );
+    if (bridge) configureCatalogFromProfile(snapshot?.profile);
     queryClient = new QueryClient({
       defaultOptions: { queries: { staleTime: 15000, retry: false, refetchOnWindowFocus: false } },
     });

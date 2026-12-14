@@ -96,6 +96,7 @@ server {
     proxy_intercept_errors off;
     proxy_cache off;
     proxy_hide_header Cache-Control;
+    proxy_hide_header X-Content-Type-Options;
     add_header Cache-Control "private, no-store" always;
     add_header X-Content-Type-Options nosniff always;
     proxy_set_header Host $daydream_host;

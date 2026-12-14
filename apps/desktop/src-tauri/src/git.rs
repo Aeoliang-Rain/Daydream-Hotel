@@ -14,6 +14,8 @@ pub(super) struct Repo {
     repo_name: String,
     clone_url_https: String,
     default_branch: String,
+    #[serde(default)]
+    slug: Option<String>,
 }
 impl Repo {
     pub fn clone_url(&self, p: &Profile) -> Res<Url> {
@@ -64,6 +66,10 @@ impl Repo {
                 && !self.owner.eq_ignore_ascii_case("daydream-packages")
                 && identifier(slug)
                 && self.repo_name == slug
+                && self
+                    .slug
+                    .as_deref()
+                    .is_none_or(|value| value == self.repo_name)
                 && identifier(&self.default_branch),
         )?;
         self.clone_url(p)?;
@@ -142,16 +148,17 @@ pub(super) fn checkout(
                 {
                     return Err("invalid destination".into());
                 }
-                h.0.with_repo(h.1, |_, header| {
+                h.0.with_repo(h.1, |_, headers| {
                     if closed.load(Ordering::SeqCst) {
                         return Err(CHANGED);
                     }
                     req.headers_mut()
                         .insert("authorization", token.parse().map_err(|_| DENY)?);
-                    if let Some(header) = header {
+                    for header in &headers {
                         req.headers_mut().insert(
-                            reqwest::header::HeaderName::try_from(&header.0).map_err(|_| DENY)?,
-                            header.1.parse().map_err(|_| DENY)?,
+                            reqwest::header::HeaderName::from_bytes(header.name.as_bytes())
+                                .map_err(|_| DENY)?,
+                            header.value.parse().map_err(|_| DENY)?,
                         );
                     }
                     Ok(())
@@ -187,7 +194,77 @@ pub(super) fn checkout(
             && !cfg.to_lowercase().contains("credential"),
     )
 }
+fn ensure_writable_dir(dir: &Path) -> Res<()> {
+    std::fs::create_dir_all(dir).map_err(|_| DENY)?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| DENY)?;
+    require(meta.is_dir() && !meta.file_type().is_symlink())?;
+    let probe = dir.join(format!(".daydream-write-probe-{}", random()?));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|_| DENY)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+fn prepare_parent_dir(host: &Host, parent: &str, allow_default: bool) -> Res<PathBuf> {
+    let target = if parent.is_empty() && allow_default {
+        host.os.path().join("repositories")
+    } else {
+        PathBuf::from(parent)
+    };
+    require(target.is_absolute())?;
+    ensure_writable_dir(&target)?;
+    target.canonicalize().map_err(|_| DENY)
+}
+
+fn prepare_child_path(parent: &Path, slug: &str) -> Res<PathBuf> {
+    require(identifier(slug))?;
+    let path = parent.join(slug);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            require(meta.is_dir() && !meta.file_type().is_symlink())?;
+            let mut entries = std::fs::read_dir(&path).map_err(|_| DENY)?;
+            require(entries.next().is_none())?;
+            drop(entries);
+            std::fs::remove_dir(&path).map_err(|_| DENY)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(DENY),
+    }
+    Ok(path)
+}
+
+fn repo_task_id(task_id: Option<&str>) -> Res<String> {
+    match task_id {
+        Some(id) => {
+            require(identifier(id))?;
+            Ok(id.to_owned())
+        }
+        None => random(),
+    }
+}
+
 impl Host {
+    fn register_repo_task(&self, g: u64, task_id: &str) -> Res<Arc<AtomicBool>> {
+        let mut s = self.at(g)?;
+        require(s.session.is_some())?;
+        require(identifier(task_id) && !s.repo_tasks.contains_key(task_id))?;
+        let flag = Arc::new(AtomicBool::new(false));
+        s.repo_tasks.insert(task_id.to_owned(), flag.clone());
+        Ok(flag)
+    }
+
+    pub(super) fn cancel_repo_operation(&self, g: u64, task_id: &str) -> Res<()> {
+        let s = self.at(g)?;
+        if let Some(flag) = s.repo_tasks.get(task_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     pub(super) async fn issue(
         &self,
         g: u64,
@@ -256,54 +333,550 @@ impl Host {
             }
         }
     }
+    async fn clone_with_lease(
+        self: &Arc<Self>,
+        g: u64,
+        task_id: &str,
+        flag: &Arc<AtomicBool>,
+        repo: &Repo,
+        path: &Path,
+        url: &str,
+    ) -> Res<Value> {
+        let worktree = path.display().to_string();
+        let repo_id = repo.immutable_repo_id.as_str();
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                Some(repo_id),
+                Some(worktree.as_str()),
+            );
+            return Err("CANCELLED");
+        }
+        self.repo_progress(
+            g,
+            task_id,
+            "issuing_credential",
+            Some("正在签发临时仓库凭据"),
+            None,
+            Some(repo_id),
+            Some(worktree.as_str()),
+        );
+        let (lease, cred) = match self.issue(g, repo, false, None).await {
+            Ok(value) => value,
+            Err(error) => {
+                if error == CHANGED {
+                    return Err(CHANGED);
+                }
+                let cancelled = flag.load(Ordering::SeqCst) || error == "CANCELLED";
+                self.repo_progress(
+                    g,
+                    task_id,
+                    if cancelled { "cancelled" } else { "failed" },
+                    Some(if cancelled {
+                        "仓库操作已取消"
+                    } else {
+                        "临时仓库凭据签发失败"
+                    }),
+                    Some(if cancelled { "CANCELLED" } else { error }),
+                    Some(repo_id),
+                    Some(worktree.as_str()),
+                );
+                return Err(if cancelled { "CANCELLED" } else { error });
+            }
+        };
+        let outcome: Res<()> = async {
+            if flag.load(Ordering::SeqCst) {
+                return Err("CANCELLED");
+            }
+            self.repo_progress(
+                g,
+                task_id,
+                "cloning",
+                Some("正在克隆仓库"),
+                None,
+                Some(repo_id),
+                Some(worktree.as_str()),
+            );
+            let halt = flag.clone();
+            let dir = path.to_owned();
+            let branch = repo.default_branch.clone();
+            let git_url = url.to_owned();
+            let host = self.clone();
+            let joined = tokio::task::spawn_blocking(move || {
+                checkout(&git_url, &dir, &branch, cred.auth, (host, g), halt)
+            })
+            .await
+            .map_err(|_| NET)?;
+            joined?;
+            Ok(())
+        }
+        .await;
+        self.repo_progress(
+            g,
+            task_id,
+            "revoking_credential",
+            Some("正在回收临时仓库凭据"),
+            None,
+            Some(repo_id),
+            Some(worktree.as_str()),
+        );
+        let revoked = lease.revoke().await;
+        self.lock().readers.remove(&lease.id);
+        if self.at(g).is_err() {
+            return Err(CHANGED);
+        }
+        if let Err(error) = revoked {
+            self.repo_progress(
+                g,
+                task_id,
+                "failed",
+                Some("临时仓库凭据回收失败"),
+                Some(error),
+                Some(repo_id),
+                Some(worktree.as_str()),
+            );
+            return Err(error);
+        }
+        if let Err(error) = outcome {
+            if error == CHANGED {
+                return Err(CHANGED);
+            }
+            let cancelled = error == "CANCELLED" || flag.load(Ordering::SeqCst);
+            self.repo_progress(
+                g,
+                task_id,
+                if cancelled { "cancelled" } else { "failed" },
+                Some(if cancelled {
+                    "仓库操作已取消"
+                } else {
+                    "仓库克隆失败"
+                }),
+                Some(if cancelled { "CANCELLED" } else { error }),
+                Some(repo_id),
+                Some(worktree.as_str()),
+            );
+            return Err(if cancelled { "CANCELLED" } else { error });
+        }
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                Some(repo_id),
+                Some(worktree.as_str()),
+            );
+            return Err("CANCELLED");
+        }
+        let value = json!({
+            "immutableRepoId": repo.immutable_repo_id,
+            "cloneUrlHttps": url,
+            "worktreePath": worktree,
+        });
+        self.repo_progress(
+            g,
+            task_id,
+            "done",
+            Some("仓库克隆完成"),
+            None,
+            Some(repo_id),
+            Some(worktree.as_str()),
+        );
+        Ok(value)
+    }
+
     pub(super) async fn clone_repo(
         self: &Arc<Self>,
         g: u64,
         slug: &str,
         parent: &str,
+        task_id: Option<&str>,
     ) -> Res<Value> {
         require(identifier(slug) && !slug.starts_with('-'))?;
-        let target = if parent.is_empty() {
-            self.os.path().join("repositories")
-        } else {
-            PathBuf::from(parent)
-        };
-        require(
-            target.is_absolute()
-                && self
-                    .os
-                    .confirm(&format!("Create {slug} in {}?", target.display())),
-        )?;
-        std::fs::create_dir_all(&target).map_err(|_| DENY)?;
-        let path = target.canonicalize().map_err(|_| DENY)?.join(slug);
-        require(!path.exists())?;
+        let task_id = repo_task_id(task_id)?;
         let api = self.api(g)?;
         require(api.session.is_some())?;
-        let repo: Repo = parse(
-            api.call("POST", "/api/v1/forgejo/repos", Some(json!({"slug":slug})))
-                .await?,
+        let flag = self.register_repo_task(g, &task_id)?;
+        let result = self
+            .clone_repo_inner(g, &task_id, &flag, api, slug, parent)
+            .await;
+        self.lock().repo_tasks.remove(&task_id);
+        result
+    }
+
+    async fn clone_repo_inner(
+        self: &Arc<Self>,
+        g: u64,
+        task_id: &str,
+        flag: &Arc<AtomicBool>,
+        api: transport::Api,
+        slug: &str,
+        parent: &str,
+    ) -> Res<Value> {
+        self.repo_progress(
+            g,
+            task_id,
+            "provisioning",
+            Some("正在准备本地仓库目录"),
+            None,
+            None,
+            None,
+        );
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                None,
+                None,
+            );
+            return Err("CANCELLED");
+        }
+        let parent_dir = match prepare_parent_dir(self, parent, true) {
+            Ok(value) => value,
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("目标目录不可用或不可写"),
+                    Some(error),
+                    None,
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        let path = match prepare_child_path(&parent_dir, slug) {
+            Ok(value) => value,
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("目标子目录不可用或非空"),
+                    Some(error),
+                    None,
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        let worktree = path.display().to_string();
+        self.repo_progress(
+            g,
+            task_id,
+            "creating_remote",
+            Some("正在创建远程仓库"),
+            None,
+            None,
+            Some(worktree.as_str()),
+        );
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                None,
+                Some(worktree.as_str()),
+            );
+            return Err("CANCELLED");
+        }
+        let created = match api
+            .call("POST", "/api/v1/forgejo/repos", Some(json!({"slug": slug})))
+            .await
+        {
+            Ok(value) => parse::<Repo>(value),
+            Err(error) => Err(error),
+        };
+        let repo = match created {
+            Ok(repo) => repo,
+            Err(error) => {
+                if error == CHANGED {
+                    return Err(CHANGED);
+                }
+                let cancelled = flag.load(Ordering::SeqCst) || error == "CANCELLED";
+                self.repo_progress(
+                    g,
+                    task_id,
+                    if cancelled { "cancelled" } else { "failed" },
+                    Some(if cancelled {
+                        "仓库操作已取消"
+                    } else {
+                        "创建远程仓库失败"
+                    }),
+                    Some(if cancelled { "CANCELLED" } else { error }),
+                    None,
+                    Some(worktree.as_str()),
+                );
+                return Err(if cancelled { "CANCELLED" } else { error });
+            }
+        };
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                Some(repo.immutable_repo_id.as_str()),
+                Some(worktree.as_str()),
+            );
+            return Err("CANCELLED");
+        }
+        if let Err(error) = repo.validate(&api.profile, slug) {
+            self.repo_progress(
+                g,
+                task_id,
+                "failed",
+                Some("远程仓库信息校验失败"),
+                Some(error),
+                Some(repo.immutable_repo_id.as_str()),
+                Some(worktree.as_str()),
+            );
+            return Err(error);
+        }
+        {
+            let mut s = self.at(g)?;
+            s.repos
+                .insert(repo.immutable_repo_id.clone(), repo.clone());
+        }
+        let url = match repo.clone_url(&api.profile) {
+            Ok(url) => url.to_string(),
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("克隆地址不可用"),
+                    Some(error),
+                    Some(repo.immutable_repo_id.as_str()),
+                    Some(worktree.as_str()),
+                );
+                return Err(error);
+            }
+        };
+        self.clone_with_lease(g, task_id, flag, &repo, &path, &url)
+            .await
+    }
+
+    pub(super) async fn clone_existing_repo(
+        self: &Arc<Self>,
+        g: u64,
+        immutable_repo_id: &str,
+        parent: &str,
+        task_id: &str,
+    ) -> Res<Value> {
+        require(
+            immutable_repo_id
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == immutable_repo_id)
+                && identifier(task_id),
         )?;
-        repo.validate(&api.profile, slug)?;
-        self.at(g)?
-            .repos
-            .insert(repo.immutable_repo_id.clone(), repo.clone());
-        let (lease, cred) = self.issue(g, &repo, false, None).await?;
-        let halt = lease.halt.clone();
-        let url = repo.clone_url(&api.profile)?.to_string();
-        let (dir, branch) = (path.clone(), repo.default_branch);
-        let host = self.clone();
-        let outcome = tokio::task::spawn_blocking({
-            let url = url.clone();
-            move || checkout(&url, &dir, &branch, cred.auth, (host, g), halt)
-        })
-        .await;
-        let revoked = lease.revoke().await;
-        self.at(g)?.readers.remove(&lease.id);
-        revoked?;
-        outcome.map_err(|_| NET)??;
-        Ok(
-            json!({"immutableRepoId":repo.immutable_repo_id,"cloneUrlHttps":url,"worktreePath":path}),
-        )
+        let api = self.api(g)?;
+        require(api.session.is_some())?;
+        let flag = self.register_repo_task(g, task_id)?;
+        let result = self
+            .clone_existing_inner(g, task_id, &flag, api, immutable_repo_id, parent)
+            .await;
+        self.lock().repo_tasks.remove(task_id);
+        result
+    }
+
+    async fn clone_existing_inner(
+        self: &Arc<Self>,
+        g: u64,
+        task_id: &str,
+        flag: &Arc<AtomicBool>,
+        api: transport::Api,
+        immutable_repo_id: &str,
+        parent: &str,
+    ) -> Res<Value> {
+        self.repo_progress(
+            g,
+            task_id,
+            "provisioning",
+            Some("正在准备目标目录并读取远程仓库列表"),
+            None,
+            Some(immutable_repo_id),
+            None,
+        );
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                Some(immutable_repo_id),
+                None,
+            );
+            return Err("CANCELLED");
+        }
+        let parent_dir = match prepare_parent_dir(self, parent, false) {
+            Ok(value) => value,
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("目标目录不可用或不可写"),
+                    Some(error),
+                    Some(immutable_repo_id),
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        let listed: Res<Vec<Value>> = match api.call("GET", "/api/v1/forgejo/repos", None).await {
+            Ok(Value::Array(items)) => Ok(items),
+            Ok(_) => Err(DENY),
+            Err(error) => Err(error),
+        };
+        let items = match listed {
+            Ok(items) => items,
+            Err(error) => {
+                if error == CHANGED {
+                    return Err(CHANGED);
+                }
+                let cancelled = flag.load(Ordering::SeqCst) || error == "CANCELLED";
+                self.repo_progress(
+                    g,
+                    task_id,
+                    if cancelled { "cancelled" } else { "failed" },
+                    Some(if cancelled {
+                        "仓库操作已取消"
+                    } else {
+                        "读取远程仓库列表失败"
+                    }),
+                    Some(if cancelled { "CANCELLED" } else { error }),
+                    Some(immutable_repo_id),
+                    None,
+                );
+                return Err(if cancelled { "CANCELLED" } else { error });
+            }
+        };
+        if flag.load(Ordering::SeqCst) {
+            self.repo_progress(
+                g,
+                task_id,
+                "cancelled",
+                Some("仓库操作已取消"),
+                Some("CANCELLED"),
+                Some(immutable_repo_id),
+                None,
+            );
+            return Err("CANCELLED");
+        }
+        let mut found: Option<Repo> = None;
+        for item in items {
+            if item.get("immutableRepoId").and_then(Value::as_str) == Some(immutable_repo_id) {
+                match parse::<Repo>(item) {
+                    Ok(repo) => {
+                        found = Some(repo);
+                        break;
+                    }
+                    Err(error) => {
+                        self.repo_progress(
+                            g,
+                            task_id,
+                            "failed",
+                            Some("远程仓库信息格式无效"),
+                            Some(error),
+                            Some(immutable_repo_id),
+                            None,
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let repo = match found {
+            Some(repo) => repo,
+            None => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("未找到指定的远程仓库"),
+                    Some(DENY),
+                    Some(immutable_repo_id),
+                    None,
+                );
+                return Err(DENY);
+            }
+        };
+        if repo.immutable_repo_id.as_str() != immutable_repo_id {
+            self.repo_progress(
+                g,
+                task_id,
+                "failed",
+                Some("远程仓库标识不匹配"),
+                Some(DENY),
+                Some(immutable_repo_id),
+                None,
+            );
+            return Err(DENY);
+        }
+        if let Err(error) = repo.validate(&api.profile, &repo.repo_name) {
+            self.repo_progress(
+                g,
+                task_id,
+                "failed",
+                Some("远程仓库信息校验失败"),
+                Some(error),
+                Some(immutable_repo_id),
+                None,
+            );
+            return Err(error);
+        }
+        let path = match prepare_child_path(&parent_dir, &repo.repo_name) {
+            Ok(path) => path,
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("目标目录不可用或非空"),
+                    Some(error),
+                    Some(immutable_repo_id),
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        let worktree = path.display().to_string();
+        {
+            let mut s = self.at(g)?;
+            s.repos
+                .insert(repo.immutable_repo_id.clone(), repo.clone());
+        }
+        let url = match repo.clone_url(&api.profile) {
+            Ok(url) => url.to_string(),
+            Err(error) => {
+                self.repo_progress(
+                    g,
+                    task_id,
+                    "failed",
+                    Some("克隆地址不可用"),
+                    Some(error),
+                    Some(immutable_repo_id),
+                    Some(worktree.as_str()),
+                );
+                return Err(error);
+            }
+        };
+        self.clone_with_lease(g, task_id, flag, &repo, &path, &url)
+            .await
     }
     pub(super) async fn relay(
         self: &Arc<Self>,
@@ -319,7 +892,13 @@ impl Host {
         } else {
             mode == "read" && prefix.is_none()
         })?;
-        require(self.os.confirm(&format!("Allow one local {mode} operation on {} ({})? Other processes under this system account must be trusted.",repo.repo_name,prefix.unwrap_or("read only"))))?;
+        if write {
+            require(self.os.confirm(&format!(
+                "是否允许本地进程对仓库 {} 执行一次写操作（仅允许推送前缀 {}）？同一系统账户下的其他进程必须可信。",
+                repo.repo_name,
+                prefix.unwrap_or("")
+            )))?;
+        }
         let listener = exclusive()?;
         let host = listener.local_addr().map_err(|_| NET)?.to_string();
         let key = format!("/{}/{}.git", random()?, id);
@@ -377,7 +956,7 @@ impl Host {
                             "git-upload-pack"
                         };
                         let host_ref = weak.upgrade().ok_or(CHANGED)?;
-                        let req = host_ref.with_repo(g, |p, header| {
+                        let req = host_ref.with_repo(g, |p, headers| {
                             if lease.halt.load(Ordering::SeqCst) {
                                 return Err(CHANGED);
                             }
@@ -393,12 +972,11 @@ impl Host {
                             } else {
                                 client.get(url)
                             };
-                            let req = req.header("authorization", &cred.auth);
-                            Ok(if let Some(h) = header {
-                                req.header(h.0, h.1)
-                            } else {
-                                req
-                            })
+                            let mut req = req.header("authorization", &cred.auth);
+                            for header in &headers {
+                                req = req.header(header.name.as_str(), header.value.as_str());
+                            }
+                            Ok(req)
                         })?;
                         let r = req.send().await.map_err(|_| NET)?;
                         if matches!(r.status().as_u16(), 401 | 403) {

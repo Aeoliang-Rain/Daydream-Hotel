@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createRoute, z } from "@hono/zod-openapi";
 import { apiReference } from "@scalar/hono-api-reference";
 
-import type { AppMaintainerResolver } from "@daydream/contracts";
+import type { AppMaintainerResolver, ErrorCode } from "@daydream/contracts";
 import { HTTPException } from "hono/http-exception";
 import type { AppConfig } from "./config.js";
 import type { AppDatabase } from "./db/index.js";
@@ -110,7 +110,7 @@ export function createApp({
   );
 
   v1.route("/", createAuthModule(revocations));
-  v1.route("/", createOidcModule());
+  v1.route("/", createOidcModule({ catalogPin: forge?.coordinator.signer.pin }));
   v1.route("/", createSnapshotsModule(maintainers));
   v1.route("/", createMiniAppsModule());
   v1.route("/", createFilesModule());
@@ -120,6 +120,19 @@ export function createApp({
   if (forge) {
     v1.route("/", forgeRoutes(db, forge.client, forge.allocate));
     v1.route("/", catalogRoutes(forge.coordinator, forge.sources));
+  } else {
+    v1.all("/forgejo/*", (c) =>
+      c.json(
+        {
+          ok: false as const,
+          error: {
+            code: "FORGE_DISABLED" as ErrorCode,
+            message: "当前实例未启用代码托管服务",
+          },
+        },
+        503,
+      ),
+    );
   }
 
   app.route("/api/v1", v1);
@@ -157,6 +170,16 @@ export function createApp({
     if (err instanceof AppException) {
       if (err.code === "RATE_LIMITED")
         c.header("Retry-After", String(err.details?.retryAfterSeconds ?? 1));
+      if (
+        ["FORGE_UNAVAILABLE", "REPO_ALREADY_EXISTS", "FORGE_DISABLED"].includes(err.code as string)
+      )
+        return c.json(
+          {
+            ok: false as const,
+            error: { code: err.code as ErrorCode, message: err.message },
+          },
+          err.status,
+        );
       return fail(c, err.code, err.message, err.details, err.status);
     }
     if (err instanceof HTTPException && err.status === 400)

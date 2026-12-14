@@ -310,9 +310,7 @@ export function Connection({
                     variant="outline"
                     type="button"
                     disabled={busy || oldHttpUnconfirmed}
-                    onClick={() =>
-                      run(() => host.openNativeSecretHeaderEditor(g, instanceId, service))
-                    }
+                    onClick={() => toast.error("请在桌面客户端的连接配置中管理网关凭据")}
                   >
                     {profile.hasCustomHeaders?.[service] ? "管理" : "设置"}
                     {names[service]}网关凭据

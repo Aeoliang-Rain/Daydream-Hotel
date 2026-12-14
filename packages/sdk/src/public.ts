@@ -1,10 +1,16 @@
 import type { ErrorCode } from "@daydream/contracts";
+export type DaydreamErrorCode = ErrorCode | "REQUEST_FORBIDDEN" | "SERVICE_UNAVAILABLE" | "TIMEOUT";
 export class DaydreamApiError extends Error {
-  public readonly code: ErrorCode;
+  public readonly code: DaydreamErrorCode;
   public readonly status: number;
   public readonly details?: Record<string, unknown>;
 
-  constructor(code: ErrorCode, message: string, status: number, details?: Record<string, unknown>) {
+  constructor(
+    code: DaydreamErrorCode,
+    message: string,
+    status: number,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "DaydreamApiError";
     this.code = code;
