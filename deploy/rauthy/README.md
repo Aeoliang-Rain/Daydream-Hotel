@@ -1,6 +1,6 @@
 # Rauthy 0.38.3 初始化
 
-平台、代码托管与身份服务各自使用独立 HTTPS 主机。证书应覆盖三个主机，平台和客户端的 issuer 必须与发现文档逐字一致，保留 `/auth/v1/`。先核对 `deploy/images.lock.json` 中的架构、清单、配置和各层，再导入离线归档。
+默认部署中平台、代码托管与身份服务各自使用独立 HTTPS 主机，证书应覆盖三个主机。显式开启 `SINGLE_ORIGIN_NATIVE=true` 时，三个公开源可共用一个 HTTPS 主机并由网关按路由请求头分流；身份服务的 `AUTH_ORIGIN` 等于共同源，`OIDC_ISSUER_URL` 为其后追加 `/auth/v1/`，内部后端源为 `AUTH_INTERNAL_ORIGIN`。平台和客户端的 issuer 必须与发现文档逐字一致，保留 `/auth/v1/`。先核对 `deploy/images.lock.json` 中的架构、清单、配置和各层，再导入离线归档。
 
 ## 首次启动
 
@@ -9,7 +9,7 @@
 3. 在部署根目录运行 `node deploy/rauthy/bootstrap.mjs`。该命令以独占方式写入 `data/identity-bootstrap`。让容器内 UID 10001 可读取其内容并可写 `data/identity-cache`。保持引导文件私有，切勿将数据目录纳入源码或构建上下文。首次启动 Rauthy 时通过受保护的运维通道设置并保管其管理员凭据。
 4. 先运行 `docker compose up -d rauthy rauthy-verifier-grants rauthy-revocation-verifier`，等待迁移完成。在持有临时策略凭据的运维终端执行 `docker compose run --rm -e RAUTHY_POLICY_KEY rauthy-password-guard --install-policy`。该命令只在初始化时使用 Secrets 更新权限。独立入口按 15 至 128 个 Unicode 码点检查新口令，原样保留空格和非 BMP 字符，按整串核对弱口令。Rauthy 0.38.3 后端按 UTF-8 字节计数，故其字节限制设为 15 至 512。开启身份入口并从 Rauthy 管理界面撤销临时策略密钥，再清除环境中的临时凭据和引导目录内的明文文件。已初始化的实例无需重新生成引导文件。
 5. 核对两个客户端仅允许 S256 和登记的回调。Windows 用无端口的回环登记，授权与兑换使用同一随机端口。Android 在平台主机发布与正式包及签名指纹相符的 Digital Asset Links，在系统确认链接验证成功后使用 `/.well-known/daydream-native-oidc/callback`。禁止以自定义 URI 作为回退。
-6. 在身份源确认首位管理员的稳定主体或旧库逐人绑定清单。配置好平台后运行 `docker compose up -d --pull never`。部署多节点时为每个 API 设置唯一持久节点 ID。启动前确认网关能正确路由三个主机，且仅身份入口可访问 Rauthy 用户接口。
+6. 在身份源确认首位管理员的稳定主体或旧库逐人绑定清单。配置好平台后运行 `docker compose up -d --pull never`。部署多节点时为每个 API 设置唯一持久节点 ID。启动前确认网关能正确路由三个主机（同域模式确认 `auth` 路由值与 `/auth/v1/` 路径规则、浏览器授权跳转和 127.0.0.1 随机端口回环回调），且仅身份入口可访问 Rauthy 用户接口。
 
 ## 撤权与恢复
 
@@ -19,7 +19,7 @@
 
 ## 身份域名与端口
 
-两份 Compose 文件均从 `data/rauthy-public.env` 加载三个公开参数。首次引导和 `node scripts/preflight.mjs` 会生成该文件。开发环境或仅变更地址时，在部署根目录先执行 `node --env-file=.env deploy/rauthy/public-url.mjs`，再启动 Compose。勿手工覆盖生成值。`AUTH_HOST` 仅填写主机名，`AUTH_ORIGIN` 使用规范 HTTPS 源，`OIDC_ISSUER_URL` 在该源后追加 `/auth/v1/`。身份代理的内部监听端口独立配置。
+两份 Compose 文件均从 `data/rauthy-public.env` 加载三个公开参数。首次引导和 `node scripts/preflight.mjs` 会生成该文件。开发环境或仅变更地址时，在部署根目录先执行 `node --env-file=.env deploy/rauthy/public-url.mjs`，再启动 Compose。勿手工覆盖生成值。`AUTH_HOST` 仅填写主机名，`AUTH_ORIGIN` 使用规范 HTTPS 源，`OIDC_ISSUER_URL` 在该源后追加 `/auth/v1/`；同域模式使用共同公开源时上述规则不变。身份代理的内部监听端口独立配置。
 
 | AUTH_ORIGIN | RP_ID | PUB_URL | RP_ORIGIN |
 | --- | --- | --- | --- |

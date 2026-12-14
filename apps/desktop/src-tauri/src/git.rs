@@ -16,6 +16,45 @@ pub(super) struct Repo {
     default_branch: String,
 }
 impl Repo {
+    pub fn clone_url(&self, p: &Profile) -> Res<Url> {
+        require(identifier(&self.owner) && identifier(&self.repo_name))?;
+        transport::route(
+            &p.services.git_origin,
+            &format!("/{}/{}.git", self.owner, self.repo_name),
+        )
+    }
+    fn clone_base(&self) -> Res<Url> {
+        require(identifier(&self.owner) && identifier(&self.repo_name))?;
+        let raw = self.clone_url_https.as_str();
+        require(
+            !raw.contains(['@', '?', '#', '\\', '%'])
+                && !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+        )?;
+        let parsed = transport::clean_http_url(raw)?;
+        let (_, rest) = raw.split_once("://").ok_or(DENY)?;
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, String::new()),
+        };
+        let suffix = format!("/{}/{}.git", self.owner, self.repo_name);
+        require(
+            !authority.is_empty()
+                && path.starts_with('/')
+                && path.ends_with(&suffix)
+                && !path.contains("//")
+                && path
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+                && parsed.path() == path.as_str(),
+        )?;
+        let prefix = &path[..path.len() - suffix.len()];
+        let base = format!("{}://{}{}", parsed.scheme(), authority, prefix);
+        transport::base_url(&base)
+    }
+    pub(super) fn smart_origin_matches(&self, origin: &str) -> Res<bool> {
+        transport::same_base(origin, self.clone_base()?.as_str())
+    }
     pub fn validate(&self, p: &Profile, slug: &str) -> Res<()> {
         require(
             self.immutable_repo_id
@@ -25,10 +64,11 @@ impl Repo {
                 && !self.owner.eq_ignore_ascii_case("daydream-packages")
                 && identifier(slug)
                 && self.repo_name == slug
-                && identifier(&self.default_branch)
-                && self.clone_url_https
-                    == format!("{}/{}/{}.git", p.services.git_origin, self.owner, slug),
-        )
+                && identifier(&self.default_branch),
+        )?;
+        self.clone_url(p)?;
+        self.clone_base()?;
+        Ok(())
     }
 }
 #[derive(Clone)]
@@ -192,7 +232,7 @@ impl Host {
                 expires > now()
                     && expires <= now() + ttl
                     && data["boundUserEpoch"] == *epoch
-                    && data["gitSmartHttpOrigin"] == api.profile.services.git_origin
+                    && repo.smart_origin_matches(field(&data, "gitSmartHttpOrigin")?)?
                     && data["immutableRepoId"] == repo.immutable_repo_id
                     && data["instanceId"] == api.profile.instance_id
                     && data["mode"] == mode
@@ -249,22 +289,20 @@ impl Host {
             .insert(repo.immutable_repo_id.clone(), repo.clone());
         let (lease, cred) = self.issue(g, &repo, false, None).await?;
         let halt = lease.halt.clone();
-        let (url, dir, branch) = (
-            repo.clone_url_https.clone(),
-            path.clone(),
-            repo.default_branch,
-        );
+        let url = repo.clone_url(&api.profile)?.to_string();
+        let (dir, branch) = (path.clone(), repo.default_branch);
         let host = self.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            checkout(&url, &dir, &branch, cred.auth, (host, g), halt)
+        let outcome = tokio::task::spawn_blocking({
+            let url = url.clone();
+            move || checkout(&url, &dir, &branch, cred.auth, (host, g), halt)
         })
         .await;
         let revoked = lease.revoke().await;
         self.at(g)?.readers.remove(&lease.id);
         revoked?;
-        result.map_err(|_| NET)??;
+        outcome.map_err(|_| NET)??;
         Ok(
-            json!({"immutableRepoId":repo.immutable_repo_id,"cloneUrlHttps":repo.clone_url_https,"worktreePath":path}),
+            json!({"immutableRepoId":repo.immutable_repo_id,"cloneUrlHttps":url,"worktreePath":path}),
         )
     }
     pub(super) async fn relay(
@@ -300,7 +338,6 @@ impl Host {
             });
         }
         let result = json!({"loopbackUrl":format!("http://{host}{key}"),"expiresAt":iso(expires)?});
-        let upstream = repo.clone_url_https;
         let client = self.net.git.clone();
         let allowed = prefix.map(str::to_owned);
         let weak = Arc::downgrade(self);
@@ -339,19 +376,23 @@ impl Host {
                         } else {
                             "git-upload-pack"
                         };
-                        let url = format!("{upstream}{path}");
-                        let req = if let Some(body) = body {
-                            client
-                                .post(url)
-                                .header("content-type", format!("application/x-{service}-request"))
-                                .body(body)
-                        } else {
-                            client.get(url)
-                        };
-                        let req = weak.upgrade().ok_or(CHANGED)?.with_repo(g, |_, header| {
+                        let host_ref = weak.upgrade().ok_or(CHANGED)?;
+                        let req = host_ref.with_repo(g, |p, header| {
                             if lease.halt.load(Ordering::SeqCst) {
                                 return Err(CHANGED);
                             }
+                            let url = transport::route(
+                                &p.services.git_origin,
+                                &format!("/{}/{}.git{path}", repo.owner, repo.repo_name),
+                            )?;
+                            let req = if let Some(body) = body {
+                                client
+                                    .post(url)
+                                    .header("content-type", format!("application/x-{service}-request"))
+                                    .body(body)
+                            } else {
+                                client.get(url)
+                            };
                             let req = req.header("authorization", &cred.auth);
                             Ok(if let Some(h) = header {
                                 req.header(h.0, h.1)
@@ -522,4 +563,143 @@ pub(super) async fn incoming(
         refs(&data, p)?;
     }
     Ok((format!("/{service}"), Some(data)))
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+
+    fn profile(git: &str) -> Profile {
+        parse(json!({
+            "instanceId":"one",
+            "displayName":"One",
+            "services":{
+                "platformOrigin":"http://127.0.0.1:8080/hotel/",
+                "gitOrigin":git,
+                "authOrigin":"http://127.0.0.1:8080/hotel/"
+            },
+            "oidcIssuerUrl":"http://127.0.0.1:8080/hotel/auth/v1/",
+            "catalogRootPublicKeys":[]
+        }))
+        .unwrap()
+    }
+
+    fn repo(clone: &str) -> Repo {
+        parse(json!({
+            "immutableRepoId":"42",
+            "owner":"alice",
+            "repoName":"hello-app",
+            "defaultBranch":"main",
+            "cloneUrlHttps":clone
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clone_target_always_uses_configured_git_origin() {
+        let p = profile("http://127.0.0.1:8080/hotel/git/");
+        let good = repo("http://127.0.0.1:8080/hotel/alice/hello-app.git");
+        good.validate(&p, "hello-app").unwrap();
+        assert_eq!(
+            good.clone_url(&p).unwrap().as_str(),
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git"
+        );
+        assert!(good
+            .smart_origin_matches("http://127.0.0.1:8080/hotel")
+            .unwrap());
+        assert!(!good
+            .smart_origin_matches("http://127.0.0.1:8080/hotel/git")
+            .unwrap());
+    }
+
+    #[test]
+    fn independent_service_base_and_path_alias() {
+        let p = profile("http://proxy.alias.test:9443/custom/git-entry/");
+        let good = repo("https://git.internal.example:8443/forge/base/alice/hello-app.git");
+        good.validate(&p, "hello-app").unwrap();
+        assert_eq!(
+            good.clone_url(&p).unwrap().as_str(),
+            "http://proxy.alias.test:9443/custom/git-entry/alice/hello-app.git"
+        );
+        assert!(good
+            .smart_origin_matches("https://git.internal.example:8443/forge/base")
+            .unwrap());
+        assert!(good
+            .smart_origin_matches("https://git.internal.example:8443/forge/base/")
+            .unwrap());
+        assert!(!good
+            .smart_origin_matches("https://git.internal.example:8443/forge")
+            .unwrap());
+        assert!(!good
+            .smart_origin_matches("http://proxy.alias.test:9443/custom/git-entry")
+            .unwrap());
+
+        let bare = repo("http://git.internal.example/alice/hello-app.git");
+        bare.validate(&p, "hello-app").unwrap();
+        assert!(bare
+            .smart_origin_matches("http://git.internal.example")
+            .unwrap());
+        assert!(bare
+            .smart_origin_matches("http://git.internal.example/")
+            .unwrap());
+        assert!(!bare
+            .smart_origin_matches("http://proxy.alias.test:9443/custom/git-entry")
+            .unwrap());
+
+        let https_route = profile("https://proxy.alias.test/git-prefix");
+        let http_response = repo("http://git.internal.example/base/alice/hello-app.git");
+        http_response.validate(&https_route, "hello-app").unwrap();
+        assert_eq!(
+            http_response.clone_url(&https_route).unwrap().as_str(),
+            "https://proxy.alias.test/git-prefix/alice/hello-app.git"
+        );
+    }
+
+    #[test]
+    fn clone_url_rejects_unsafe_or_wrong_repository_paths() {
+        let p = profile("http://127.0.0.1:8080/hotel/git/");
+        let good = repo("http://127.0.0.1:8080/hotel/git/alice/hello-app.git");
+        good.validate(&p, "hello-app").unwrap();
+        for bad in [
+            "http://127.0.0.1:8080/hotel/git//alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/./alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/alice/../alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/alice/../bob/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/%2e%2e/alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git/",
+            "http://127.0.0.1:8080/hotel/git/alice/other.git",
+            "http://127.0.0.1:8080/hotel/git/bob/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/Alice/hello-app.git",
+            "http://alice:secret@127.0.0.1:8080/hotel/git/alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git?token=1",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git?",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git#x",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git#",
+            "http://127.0.0.1:8080/hotel/git\\alice/hello-app.git",
+            "ftp://127.0.0.1:8080/hotel/git/alice/hello-app.git",
+            "file:///hotel/git/alice/hello-app.git",
+            "http://127.0.0.1:8080/hotel/git/alice/hello-app.git/extra",
+        ] {
+            assert!(repo(bad).validate(&p, "hello-app").is_err(), "{bad}");
+            assert!(
+                repo(bad)
+                    .smart_origin_matches("http://127.0.0.1:8080/hotel/git")
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_fields_and_package_owner_are_enforced() {
+        let p = profile("http://127.0.0.1:8080/hotel/git/");
+        let good = repo("http://127.0.0.1:8080/hotel/git/alice/hello-app.git");
+        assert!(good.validate(&p, "other-app").is_err());
+        let mut package = repo("http://127.0.0.1:8080/hotel/git/daydream-packages/hello-app.git");
+        package.owner = "daydream-packages".into();
+        assert!(package.validate(&p, "hello-app").is_err());
+        let mut invalid_id = good.clone();
+        invalid_id.immutable_repo_id = "042".into();
+        assert!(invalid_id.validate(&p, "hello-app").is_err());
+    }
 }

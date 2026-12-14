@@ -55,7 +55,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   assert.equal(sha(readFileSync(new URL("release.yml", import.meta.url))), expected);
   const config = JSON.parse(readFileSync(process.env.DISPATCH_CONFIG, "utf8"));
   assert(config.gitOrigin && config.readToken?.length >= 32 && process.env.FORGE_DATABASE_URL);
-  const client = new ForgeReader({ ...config, workflowDigest: expected });
+  const internalOrigin = process.env.GIT_INTERNAL_ORIGIN || config.internalOrigin;
+  const client = new ForgeReader({
+    ...config,
+    ...(internalOrigin ? { internalOrigin } : {}),
+    workflowDigest: expected,
+  });
   await db.query(readFileSync(new URL("dispatch.sql", import.meta.url), "utf8"));
   for (;;) {
     await admit(db, client);

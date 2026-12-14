@@ -144,6 +144,7 @@ export class Coordinator {
     const jwt = await actionsIdentity(
       config.gitOrigin,
       req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] ?? "",
+      config.internalOrigin,
     );
     const actor = await this.client.user(jwt.actor);
     const binding = await one<{

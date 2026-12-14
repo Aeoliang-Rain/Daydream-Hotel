@@ -13,7 +13,7 @@ import {
   verifyCatalog,
   verifyPackage,
 } from "@daydream/contracts";
-import { onSessionReset } from "@daydream/sdk/host";
+import { apiFetchBytes, onSessionReset } from "@daydream/sdk/host";
 import { WasiSupervisorFrame } from "./WasiSupervisorFrame.js";
 type Policy = () => readonly [
   ReadonlySet<string>,
@@ -105,6 +105,8 @@ function decisions(env: Runtime, item: CatalogTier1Item) {
   return { launch: evaluateLaunch(item, device), allowed };
 }
 async function bytes(path: string, max: number, signal?: AbortSignal) {
+  if (typeof apiFetchBytes === "function")
+    return apiFetchBytes(`/api/v1/catalog${path}`, max, signal);
   const r = await fetch(`/api/v1/catalog${path}`, {
     credentials: "same-origin",
     cache: "no-store",

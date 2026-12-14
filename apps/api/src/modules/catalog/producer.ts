@@ -26,9 +26,20 @@ export const hash = (b: Uint8Array | string) => createHash("sha256").update(b).d
 export function rawJson(bytes: Uint8Array) {
   return parseWireJson(new TextDecoder("utf8", { fatal: true }).decode(bytes), true);
 }
-export async function actionsIdentity(origin: string, token: string) {
+export async function actionsIdentity(origin: string, token: string, internalOrigin?: string) {
   ensure(
     new URL(origin).origin === origin && origin.startsWith("https://") && token.length < 16384,
+  );
+  const rawInternal = internalOrigin ?? origin;
+  const internal = rawInternal.endsWith("/") ? rawInternal.slice(0, -1) : rawInternal;
+  const internalUrl = new URL(internal);
+  ensure(
+    ["http:", "https:"].includes(internalUrl.protocol) &&
+      internalUrl.origin === internal &&
+      !internalUrl.username &&
+      !internalUrl.password &&
+      !internalUrl.search &&
+      !internalUrl.hash,
   );
   const parts = token.split(".");
   ensure(parts.length === 3 && parts.every((s) => /^[\w-]+$/.test(s)));
@@ -46,10 +57,16 @@ export async function actionsIdentity(origin: string, token: string) {
     );
   const discovery = z
     .object({ issuer: z.literal(issuer), jwks_uri: z.string() })
-    .parse(await read(`${issuer}/.well-known/openid-configuration`));
+    .parse(await read(`${internal}/api/actions/.well-known/openid-configuration`));
+  const jwks = new URL(discovery.jwks_uri);
   ensure(
-    discovery.jwks_uri.startsWith(`${issuer}/`) && new URL(discovery.jwks_uri).origin === origin,
+    discovery.jwks_uri.startsWith(`${issuer}/`) &&
+      jwks.href === discovery.jwks_uri &&
+      jwks.origin === origin &&
+      !jwks.search &&
+      !jwks.hash,
   );
+  const jwksUrl = internal === origin ? discovery.jwks_uri : `${internal}${jwks.pathname}`;
   const keys = z
     .object({
       keys: z.array(
@@ -58,7 +75,7 @@ export async function actionsIdentity(origin: string, token: string) {
           .passthrough(),
       ),
     })
-    .parse(await read(discovery.jwks_uri));
+    .parse(await read(jwksUrl));
   const matching = keys.keys.filter(
     (k) => k.kid === kid && (!k.alg || k.alg === alg) && (!k.use || k.use === "sig"),
   );

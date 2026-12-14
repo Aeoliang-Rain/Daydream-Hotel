@@ -13,9 +13,13 @@ FORGE_DB_HOST, FORGE_DB_NAME, FORGE_DB_USER, and data/secrets/forge_database.
 Set INSTANCE_ID, INSTANCE_TIMEZONE, GIT_ORIGIN and SIGNING_KID. Supply a PEM
 Ed25519 private key in data/secrets/signing_key and a separate random bearer
 secret in data/secrets/signing_token. Restrict these files to the service
-accounts. Start the forge profile and provision read, provisioning and package
-publisher accounts. Reserve the private daydream-packages organization for
-the publisher. Set up the instance identity provider before enabling sign-in.
+accounts. For a shared single-origin deployment keep GIT_ORIGIN as the public
+shared origin and set GIT_INTERNAL_ORIGIN to the trusted internal Git backend
+used by server-to-server API, dispatcher and build requests (Compose uses
+http://forgejo:3000). Start the forge profile and provision read,
+provisioning and package publisher accounts. Reserve the private
+daydream-packages organization for the publisher. Set up the instance
+identity provider before enabling sign-in.
 
 Run the Git bridge from apps/api/dist/modules/forgejo/bridge.js as a dedicated
 user with Git, jq and curl, access to the repository volume, and access to the
@@ -77,10 +81,12 @@ offline as UID 65534 and receives only a read-only source tree.
 
 Install executor.service as a user unit. In ~/.config/daydream/executor.env
 set REQUEST_DIRECTORY to the absolute host path of data/requests, GIT_ORIGIN,
-INGEST_ORIGIN and INGEST_SERVICE_TOKEN (the API inboundToken). Restrict the
-file to its owner. Start the service before allowing release jobs. Commit
-release.yml byte-for-byte as .forgejo/workflows/release.yml and restrict
-v* tags to approved maintainers.
+INGEST_ORIGIN and INGEST_SERVICE_TOKEN (the API inboundToken). In a
+single-origin deployment also set GIT_INTERNAL_ORIGIN to the trusted internal
+Git backend for source fetches and Actions token requests while keeping the
+public GIT_ORIGIN and issuer unchanged. Restrict the file to its owner. Start
+the service before allowing release jobs. Commit release.yml byte-for-byte as
+.forgejo/workflows/release.yml and restrict v* tags to approved maintainers.
 
 For an offline build set RELEASE_IMAGE_DIR to a verified cache containing
 node-dir, postgres-dir, forgejo-dir and runner-dir. Preserve manifest.json,

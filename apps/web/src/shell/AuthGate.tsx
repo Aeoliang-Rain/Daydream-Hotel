@@ -3,8 +3,8 @@ import type {
   InstanceServiceOrigins,
   RegistrationPolicy,
 } from "@daydream/contracts";
-import { apiFetch } from "@daydream/sdk/host";
-import { Button, Card, CardContent, CardHeader, CardTitle, Input } from "@daydream/ui";
+import { apiFetch, nativeHost } from "@daydream/sdk/host";
+import { Button, Card, CardContent, CardHeader, CardTitle, Input, toast } from "@daydream/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Connection } from "./Connection.js";
@@ -14,10 +14,12 @@ function useServices() {
     queryKey: ["instance", location.origin],
     queryFn: async () => {
       const profile = await apiFetch<{
+        instanceId: string;
         services: InstanceServiceOrigins;
         oidcIssuerUrl: string;
         registrationPolicy: RegistrationPolicy;
       }>("/api/v1/auth/instance");
+      if (nativeHost()) return profile;
       const { platformOrigin, authOrigin, gitOrigin } = profile.services;
       const hosts = [platformOrigin, authOrigin, gitOrigin].map((value) => {
         const u = new URL(value);
@@ -60,7 +62,33 @@ export function ServiceOrigins() {
 }
 export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => void }) {
   const { data } = useServices();
+  const host = nativeHost();
   const [invite, setInvite] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function login() {
+    if (!data || busy) return;
+    if (!host) {
+      if (window.top === window)
+        location.assign(
+          `/api/v1/auth/oidc/login${invite ? `?invite=${encodeURIComponent(invite.trim())}` : ""}`,
+        );
+      return;
+    }
+    setBusy(true);
+    try {
+      const snapshot = await host.getConnectionSnapshot();
+      await host.startOidcLogin(snapshot.instanceId, snapshot.connectionGeneration);
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      toast.error(
+        code === "EXTERNAL_BROWSER_INCOMPATIBLE"
+          ? "当前身份源配置不支持在客户端内完成登录。"
+          : "登录未完成，请检查实例配置和系统凭据库",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center gap-4 px-4 py-8">
       <Connection signedIn={false} />
@@ -82,13 +110,8 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
           )}
           <Button
             className="w-full"
-            disabled={!data || window.top !== window}
-            onClick={() => {
-              if (data && window.top === window)
-                location.assign(
-                  `/api/v1/auth/oidc/login${invite ? `?invite=${encodeURIComponent(invite.trim())}` : ""}`,
-                );
-            }}
+            disabled={!data || busy || (!host && window.top !== window)}
+            onClick={() => void login()}
           >
             前往身份服务登录
           </Button>

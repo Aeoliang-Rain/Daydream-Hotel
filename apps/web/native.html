@@ -9,50 +9,64 @@
 <body class="bg-background text-foreground antialiased">
 <div id="root" role="main">正在验证原生连接…</div>
 <script type="module">
-import {bindNativeHost,refreshNativeConnection} from "@daydream/sdk/host";
-import {mount} from "./src/main.tsx";
+const root=document.getElementById("root");
+const fail=text=>{if(root) root.textContent=text};
 async function start(){
-  if(window!==top || import.meta.env.VITE_REQUIRE_BRIDGE!=="true") throw Error();
-  const android=window.daydreamHostBridge;
-  const port=android ?? window.chrome?.webview;
-  if(!port) throw Error();
-  const pending=new Map(), subscriptions=new Map();
-  const receive=({data})=>{
-    const packet=typeof data==="string" ? JSON.parse(data) : data;
-    if(packet.error==="CONNECTION_CHANGED" && packet.subscriptionId){
-      if(subscriptions.get(packet.subscriptionId)?.generation===packet.oldGeneration &&
-        subscriptions.delete(packet.subscriptionId)) refreshNativeConnection(bridge);
-      return;
+  try{
+    if(window!==top || import.meta.env.VITE_REQUIRE_BRIDGE!=="true") throw Error("HOST_UNAVAILABLE");
+    let sdk,ui;
+    try{
+      [sdk,ui]=await Promise.all([import("@daydream/sdk/host"),import("./src/main.tsx")]);
+    }catch{
+      throw Error("UI_LOAD_FAILED");
     }
-    if(packet.event){
-      const entry=subscriptions.get(packet.subscriptionId);
-      if(!entry || entry.generation!==(packet.event.oldGeneration ?? packet.event.generation)) return;
-      if(packet.event.kind==="connection_invalidated") subscriptions.delete(packet.subscriptionId);
-      entry.callback(packet.event);
-      return;
-    }
-    const call=pending.get(packet.id);
-    if(!call) return;
-    pending.delete(packet.id);
-    if(packet.error) return call.reject({code:packet.error});
-    if(call.callback) subscriptions.set(packet.result.subscriptionId,{callback:call.callback,generation:call.generation});
-    call.resolve(packet.result);
-  };
-  if(android) port.onmessage=receive;
-  else port.addEventListener("message",receive);
-  const send=(method,capToken,args,callback)=>new Promise((resolve,reject)=>{
-    const id=crypto.randomUUID();
-    const timer=setTimeout(()=>{pending.delete(id);reject(Error("HOST_TIMEOUT"))},method==="hello"?5000:310000);
-    pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)},callback,generation:args[0]});
-    port.postMessage(JSON.stringify({id,method,capToken,args}));
-  });
-  const capToken=await send("hello",null,[]);
-  const bridge=bindNativeHost(capToken,async (method,cap,args,callback)=>{
-    if(method==="unsubscribeHostEvents" && subscriptions.get(args[0])?.generation===args[1])
-      subscriptions.delete(args[0]);
-    return send(method,cap,args,callback);
-  });
-  await mount(bridge);
+    const {bindNativeHost,refreshNativeConnection}=sdk;
+    const {mount}=ui;
+    const android=window.daydreamHostBridge;
+    const port=android ?? window.chrome?.webview;
+    if(!port) throw Error("HOST_UNAVAILABLE");
+    const pending=new Map(), subscriptions=new Map();
+    const receive=({data})=>{
+      const packet=typeof data==="string" ? JSON.parse(data) : data;
+      if(packet.error==="CONNECTION_CHANGED" && packet.subscriptionId){
+        if(subscriptions.get(packet.subscriptionId)?.generation===packet.oldGeneration &&
+          subscriptions.delete(packet.subscriptionId)) refreshNativeConnection(bridge);
+        return;
+      }
+      if(packet.event){
+        const entry=subscriptions.get(packet.subscriptionId);
+        if(!entry || entry.generation!==(packet.event.oldGeneration ?? packet.event.generation)) return;
+        if(packet.event.kind==="connection_invalidated") subscriptions.delete(packet.subscriptionId);
+        entry.callback(packet.event);
+        return;
+      }
+      const call=pending.get(packet.id);
+      if(!call) return;
+      pending.delete(packet.id);
+      if(packet.error) return call.reject({code:packet.error});
+      if(call.callback) subscriptions.set(packet.result.subscriptionId,{callback:call.callback,generation:call.generation});
+      call.resolve(packet.result);
+    };
+    if(android) port.onmessage=receive;
+    else port.addEventListener("message",receive);
+    const send=(method,capToken,args,callback)=>new Promise((resolve,reject)=>{
+      const id=crypto.randomUUID();
+      const timer=setTimeout(()=>{pending.delete(id);reject(Error("HOST_TIMEOUT"))},method==="hello"?5000:310000);
+      pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)},callback,generation:args[0]});
+      port.postMessage(JSON.stringify({id,method,capToken,args}));
+    });
+    const capToken=await send("hello",null,[]);
+    const bridge=bindNativeHost(capToken,async (method,cap,args,callback)=>{
+      if(method==="unsubscribeHostEvents" && subscriptions.get(args[0])?.generation===args[1])
+        subscriptions.delete(args[0]);
+      return send(method,cap,args,callback);
+    });
+    await mount(bridge);
+  }catch(error){
+    fail(error?.message==="UI_LOAD_FAILED"
+      ? "原生界面加载失败。请更新客户端和系统 WebView 后重试。"
+      : "无法验证原生宿主。请更新客户端和系统 WebView 后重试。");
+  }
 }
-start().catch(()=>{document.getElementById("root").textContent="无法验证原生宿主。请更新客户端和系统 WebView 后重试。"});
+void start();
 </script></body></html>

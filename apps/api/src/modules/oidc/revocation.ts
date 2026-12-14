@@ -10,6 +10,7 @@ import { z } from "zod";
 import type { AppConfig } from "../../config.js";
 import { type Tx, first, rows } from "../../db/index.js";
 import { AppException } from "../../lib/http.js";
+import { internalServiceUrl } from "../../lib/internal-url.js";
 import { readBounded } from "../../middlewares/boundary.js";
 
 type Binding = Pick<
@@ -32,7 +33,8 @@ function bound(o: Op): Binding {
 }
 async function admin(c: AppConfig, path: string, method = "GET", data?: unknown) {
   ensure(c.rauthyAdminKey);
-  const r = await fetch(c.oidcIssuerUrl + path, {
+  const url = internalServiceUrl(c.authOrigin, c.authInternalOrigin, c.oidcIssuerUrl + path);
+  const r = await fetch(url, {
     method,
     headers: { authorization: `API-Key ${c.rauthyAdminKey}`, "content-type": "application/json" },
     body: JSON.stringify(data),

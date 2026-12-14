@@ -9,7 +9,8 @@ use std::{
 struct Harness {
     dir: PathBuf,
     events: Mutex<Vec<Value>>,
-    browser: Mutex<Option<std::sync::mpsc::Sender<HashMap<String, String>>>>,
+    storage: AtomicBool,
+    launch_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     written: Mutex<HashMap<String, String>>,
     refuse_delete: AtomicBool,
     missing: Mutex<Option<String>>,
@@ -55,7 +56,7 @@ impl Platform for Harness {
     }
     fn write(&self, key: &str, value: Option<&str>) -> Res<()> {
         if let Some(value) = value {
-            if self.browser.lock().unwrap().is_none() {
+            if !self.storage.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(STORE);
             }
             self.written
@@ -79,32 +80,23 @@ impl Platform for Harness {
         true
     }
     fn launch(&self, url: &str) -> Res<()> {
-        let url = Url::parse(url).unwrap();
-        assert_eq!(url.domain(), Some("auth.example.test"));
-        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(query["client_id"], "daydream-native");
-        assert_eq!(query["code_challenge_method"], "S256");
-        assert!(!query.contains_key("code_verifier"));
-        let redirect = Url::parse(&query["redirect_uri"]).unwrap();
-        assert_eq!(redirect.host_str(), Some("127.0.0.1"));
-        assert_eq!(redirect.path(), "/oauth/callback");
-        assert!(redirect.port().unwrap() >= 1024);
-        let mut stream =
-            std::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).unwrap();
-        write!(
-            stream,
-            "GET /oauth/callback?code=once&state={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-            query["state"],
-            redirect.port().unwrap()
-        )
-        .unwrap();
-        self.browser
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("unexpected browser")
-            .send(query)
-            .unwrap();
+        let parsed = Url::parse(url).map_err(|_| DENY)?;
+        let token = parsed.path().strip_prefix('/').ok_or(DENY)?;
+        require(
+            parsed.scheme() == "http"
+                && parsed.host_str() == Some("127.0.0.1")
+                && parsed.port().is_some_and(|port| port >= 1024)
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && !token.is_empty()
+                && !token.contains('/')
+                && token.len() >= 32,
+        )?;
+        if let Some(tx) = self.launch_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(url.to_owned());
+        }
         Ok(())
     }
     fn close_repos(&self) {
@@ -128,7 +120,8 @@ fn fixture() -> (Arc<Host>, Arc<Harness>) {
     let os = Arc::new(Harness {
         dir: std::env::temp_dir().join(random().unwrap()),
         events: Default::default(),
-        browser: Default::default(),
+        storage: Default::default(),
+        launch_tx: Default::default(),
         written: Default::default(),
         refuse_delete: Default::default(),
         missing: Default::default(),
@@ -153,6 +146,13 @@ fn fixture() -> (Arc<Host>, Arc<Harness>) {
         });
     }
     (h, os)
+}
+fn login_channel(os: &Harness) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    os.storage
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    *os.launch_tx.lock().unwrap() = Some(tx);
+    rx
 }
 fn main_frame() -> Frame {
     Frame {
@@ -291,29 +291,51 @@ async fn dispatch_commits_and_isolates() {
         .unwrap()
         .has_custom_headers
         .insert("auth".into(), true);
-    assert_eq!(h.execute(9, &m).await, Err("EXTERNAL_BROWSER_INCOMPATIBLE"));
+    assert_eq!(h.execute(9, &m).await, Err(STORE));
 }
 #[test]
 fn topology_headers_and_paths() {
     let p = profile();
     p.validate().unwrap();
+    let mut same_https = p.clone();
+    same_https.services.platform_origin = "https://git.example.test:9443".into();
+    same_https.validate().unwrap();
+    let mut same_http = p.clone();
+    same_http.services.platform_origin = "http://svc.example.test:8081".into();
+    same_http.services.auth_origin = "http://svc.example.test:8082".into();
+    same_http.services.git_origin = "http://svc.example.test:8083".into();
+    same_http.oidc_issuer_url = "http://svc.example.test:8082/auth/v1/".into();
+    same_http.validate().unwrap();
+    let mut prefixed = p.clone();
+    prefixed.services.platform_origin = "https://app.example.test/".into();
+    prefixed.services.git_origin = "https://git.example.test/base".into();
+    prefixed.validate().unwrap();
+    let mut cross_origin = p.clone();
+    cross_origin.services.auth_origin = "http://svc.example.test:8082/auth".into();
+    cross_origin.oidc_issuer_url = "https://id.example.test/auth/v1/".into();
+    cross_origin.validate().unwrap();
     for v in [
-        "https://git.example.test:9443",
         "https://git.example.test.",
-        "https://user@app.example.test",
-        "https://app.example.test/",
-        "http://http.test",
         "https://127.1",
         "https://[::1]",
         "https://localhost",
+    ] {
+        let mut good = p.clone();
+        good.services.platform_origin = v.into();
+        good.validate().unwrap();
+    }
+    for v in [
+        "https://user@app.example.test",
+        "ftp://app.example.test",
+        "file:///etc/app",
     ] {
         let mut bad = p.clone();
         bad.services.platform_origin = v.into();
         assert!(bad.validate().is_err(), "{v}");
     }
-    let mut bad = p.clone();
-    bad.oidc_issuer_url.pop();
-    assert!(bad.validate().is_err());
+    let mut no_slash = p.clone();
+    no_slash.oidc_issuer_url.pop();
+    no_slash.validate().unwrap();
     let send = |path: &str, k: &str| {
         parse::<transport::Request>(
             json!({"method":"GET","expectedGeneration":7,"path":path,"headers":{(k):"x"}}),
@@ -351,6 +373,50 @@ fn topology_headers_and_paths() {
     for k in ["new-miniapp", "wasi-worker"] {
         let text = git::prompt(k).unwrap().to_string();
         assert!(!text.contains("test-canary") && !text.contains("example.test"));
+    }
+}
+#[test]
+fn oidc_endpoints_route_to_fixed_auth_entry() {
+    let issuer = Url::parse("https://id.example.test/auth/v1/").unwrap();
+    let entry = "https://edge.example.test:9443";
+    let discovery = json!({
+        "authorization_endpoint": "https://id.example.test/auth/v1/authorize",
+        "token_endpoint": "https://id.example.test/auth/v1/token",
+        "jwks_uri": "https://id.example.test/auth/v1/keys"
+    });
+    for (key, suffix) in [
+        ("authorization_endpoint", "authorize"),
+        ("token_endpoint", "token"),
+        ("jwks_uri", "keys"),
+    ] {
+        let (declared, actual) =
+            oidc::resolve_endpoint(&discovery, key, &issuer, entry).unwrap();
+        assert_eq!(
+            declared.as_str(),
+            format!("https://id.example.test/auth/v1/{suffix}")
+        );
+        assert_eq!(
+            actual.as_str(),
+            format!("https://edge.example.test:9443/auth/v1/{suffix}")
+        );
+    }
+    let local_entry = json!({
+        "token_endpoint": "https://edge.example.test:9443/auth/v1/token"
+    });
+    let (_, actual) =
+        oidc::resolve_endpoint(&local_entry, "token_endpoint", &issuer, entry).unwrap();
+    assert_eq!(actual.as_str(), "https://edge.example.test:9443/auth/v1/token");
+    for bad in [
+        json!({"token_endpoint":"https://evil.example.test/auth/v1/token"}),
+        json!({"token_endpoint":"https://id.example.test/other/token"}),
+        json!({"token_endpoint":"https://id.example.test/auth/v1/token?x=1"}),
+        json!({"token_endpoint":"https://id.example.test/auth/v1/token#x"}),
+        json!({"token_endpoint":"https://user@id.example.test/auth/v1/token"}),
+        json!({"token_endpoint":"https://id.example.test/auth/v1/%74oken"}),
+        json!({"token_endpoint":"https://id.example.test/auth/v1/../token"}),
+        json!({}),
+    ] {
+        assert!(oidc::resolve_endpoint(&bad, "token_endpoint", &issuer, entry).is_err());
     }
 }
 #[tokio::test]
@@ -696,9 +762,9 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
     let (h, os, p, config, l) = tls_fixture(Duration::from_secs(8));
     let origin = p.services.git_origin.clone();
     let issuer = p.oidc_issuer_url.clone();
+    let issuer_origin = Url::parse(&issuer).unwrap().origin().ascii_serialization();
     let session_key = p.key("session");
-    let (send, receive) = std::sync::mpsc::channel();
-    *os.browser.lock().unwrap() = Some(send);
+    let mut launch_rx = login_channel(&os);
     h.update(1, p, "switched").unwrap();
     {
         let mut s = h.lock();
@@ -706,7 +772,10 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
         s.issued = true;
         s.subscriptions.push("first".into());
     }
+    let server_issuer = issuer.clone();
     let server = std::thread::spawn(move || {
+        let issuer = server_issuer;
+        let public_origin = Url::parse(&issuer).unwrap().origin().ascii_serialization();
         let key = SigningKey::from_bytes(&[11; 32]);
         let sign = |payload: Value| {
             let raw = format!(
@@ -721,8 +790,12 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
             )
         };
         let mut pair = Value::Null;
+        let mut authorize_query: HashMap<String, String> = HashMap::new();
         for step in [
             "discovery",
+            "authorize",
+            "asset",
+            "login",
             "token",
             "jwks",
             "exchange",
@@ -751,101 +824,431 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
                 tls.read_exact(&mut b).unwrap();
                 buf.push(b[0]);
             }
-            let head = String::from_utf8(buf).unwrap().to_lowercase();
-            assert!(
-                !head.contains("cookie:")
-                    && !head.contains("origin:")
-                    && !head.contains("referer:")
-            );
-            assert!(!head.contains("sec-fetch-"));
-            if matches!(step, "discovery" | "token" | "jwks") {
-                assert!(head.contains("host: auth.example.test"));
-                assert!(!head.contains("authorization:") && !head.contains("x-daydream-client:"));
-            } else if step == "exchange" {
-                assert!(head.starts_with("post /api/v1/auth/native/session "));
-                assert!(
-                    head.contains("host: app.example.test")
-                        && head.contains("x-daydream-client: native-rust/2")
-                );
-                assert!(!head.contains("authorization:"));
-            } else if matches!(step, "advertise" | "push") {
-                assert!(
-                    !head.contains("synthetic-session")
-                        && head.contains("authorization: basic ")
-                        && head.contains("host: git.example.test")
-                );
-            } else {
-                assert!(
-                    head.contains("authorization: bearer synthetic-session")
-                        && head.contains("x-daydream-client: native-rust/2")
-                        && head.contains("host: app.example.test")
-                );
+            let raw_head = String::from_utf8(buf).unwrap();
+            let head = raw_head.to_lowercase();
+            let mut lines = raw_head.split("\r\n");
+            let request_line = lines.next().unwrap().to_owned();
+            let request_target = request_line.split(' ').nth(1).unwrap().to_owned();
+            let mut request_headers: HashMap<String, String> = HashMap::new();
+            for line in lines.filter(|line| !line.is_empty()) {
+                let (name, value) = line.split_once(':').unwrap();
+                request_headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
             }
             let mut body = vec![
                 0;
-                head.lines()
-                    .find_map(|s| s.strip_prefix("content-length: "))
-                    .unwrap_or("0")
-                    .parse()
-                    .unwrap()
+                request_headers
+                    .get("content-length")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0)
             ];
             tls.read_exact(&mut body).unwrap();
-            let response=match step{
- "discovery"=>{
-    assert!(head.starts_with("get /auth/v1/.well-known/openid-configuration "));
-    json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}authorize"),"token_endpoint":format!("{issuer}token"),"jwks_uri":format!("{issuer}keys")})
- }
- "token"=>{
-    assert!(head.starts_with("post /auth/v1/token "));
-    let params:HashMap<String,String>=url::form_urlencoded::parse(&body).into_owned().collect();
-    let query=receive.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(params["code"],"once");
-    assert_eq!(params["redirect_uri"],query["redirect_uri"]);
-    assert_eq!(B64.encode(Sha256::digest(params["code_verifier"].as_bytes())),query["code_challenge"]);
-    let mut claims=json!({"iss":issuer,"iat":now(),"exp":now()+120,"sub":"member","aud":"daydream-native"});
-    let access=sign(claims.clone());
-    claims["nonce"]=json!(query["nonce"]);
-    claims["at_hash"]=json!(B64.encode(&Sha512::digest(&access)[..32]));
-    pair=json!({"id_token":sign(claims),"access_token":access});
-    pair.clone()
- }
- "jwks"=>json!({"keys":[{"kty":"OKP","kid":"one","crv":"Ed25519","x":B64.encode(key.verifying_key().to_bytes())}]}),
- "exchange"=>{
-    let proof:Value=serde_json::from_slice(&body).unwrap();
-    assert_eq!(proof,json!({"instanceId":"one","idToken":pair["id_token"],"accessToken":pair["access_token"]}));
-    json!({"ok":true,"data":{"user":{"instanceId":"one","userId":"member","status":"active","authzRevocationEpoch":"0"},"nativeSessionToken":"synthetic-session"}})
- }
- "me"=>json!({"ok":true,"data":{"userId":"member","authzRevocationEpoch":"0"}}),
- "private"=>json!({"ok":true,"data":{"nativeSessionToken":"synthetic-session"}}),
- "create"=>json!({"immutableRepoId":"42","owner":"alice","repoName":"hello-app","cloneUrlHttps":format!("{origin}/alice/hello-app.git"),"defaultBranch":"main"}),
- "read"|"write"=>{
- assert!(head.starts_with("post /api/v1/forgejo/repos/42/git-credentials "));
- let v:Value=serde_json::from_slice(&body).unwrap();
- let ttl=if step=="read"{300}else{900};assert_eq!(v["mode"],step);assert_eq!(v["ttlSeconds"],ttl);
- json!({"instanceId":"one","immutableRepoId":"42","gitSmartHttpOrigin":origin,"mode":step,"credentialId":step,"allowedRefPrefix":v["allowedRefPrefix"],"boundUserEpoch":"0","httpBasicUsername":"member","ephemeralSecret":"synthetic-git","expiresAt":iso(now()+ttl).unwrap()})
- }
- "delete-write"|"delete-read"=>{assert!(head.starts_with(&format!("delete /api/v1/forgejo/git-credentials/{} ",&step[7..])));json!({"ok":true})}
- "advertise"=>{assert!(head.starts_with("get /alice/hello-app.git/info/refs?service=git-receive-pack "));json!(true)}
- "push"=>{assert!(head.starts_with("post /alice/hello-app.git/git-receive-pack "));git::refs(&body,"refs/heads/feat/").unwrap();json!(true)}
- _=>json!({"ok":false})
- }.to_string();
+            assert!(!head.contains("dh_auth_session"));
+            let proxy_step = matches!(step, "authorize" | "asset" | "login");
+            if proxy_step {
+                assert!(head.contains("host: auth.example.test"));
+                assert!(!head.contains("x-daydream-client:"));
+                if step == "authorize" {
+                    assert!(!request_headers.contains_key("cookie"));
+                } else {
+                    assert!(request_headers
+                        .get("cookie")
+                        .is_some_and(|value| value.contains("rauthy_session=tls-upstream")));
+                }
+                if step == "asset" {
+                    assert!(request_headers
+                        .get("referer")
+                        .is_some_and(|value| value.starts_with(public_origin.as_str())));
+                }
+                if step == "login" {
+                    assert_eq!(
+                        request_headers.get("origin").map(String::as_str),
+                        Some(public_origin.as_str())
+                    );
+                    assert!(request_headers
+                        .get("content-type")
+                        .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded")));
+                    assert!(request_headers
+                        .get("referer")
+                        .is_some_and(|value| value.starts_with(public_origin.as_str())));
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(&body).into_owned().collect();
+                    assert_eq!(form.get("csrf").map(String::as_str), Some("tls-csrf"));
+                    assert_eq!(form.get("email").map(String::as_str), Some("member"));
+                }
+            } else {
+                assert!(
+                    !head.contains("cookie:")
+                        && !head.contains("origin:")
+                        && !head.contains("referer:")
+                        && !head.contains("sec-fetch-")
+                );
+                if matches!(step, "discovery" | "token" | "jwks") {
+                    assert!(head.contains("host: auth.example.test"));
+                    assert!(
+                        !head.contains("authorization:") && !head.contains("x-daydream-client:")
+                    );
+                } else if step == "exchange" {
+                    assert!(head.starts_with("post /api/v1/auth/native/session "));
+                    assert!(
+                        head.contains("host: app.example.test")
+                            && head.contains("x-daydream-client: native-rust/2")
+                    );
+                    assert!(!head.contains("authorization:"));
+                } else if matches!(step, "advertise" | "push") {
+                    assert!(
+                        !head.contains("synthetic-session")
+                            && head.contains("authorization: basic ")
+                            && head.contains("host: git.example.test")
+                    );
+                } else {
+                    assert!(
+                        head.contains("authorization: bearer synthetic-session")
+                            && head.contains("x-daydream-client: native-rust/2")
+                            && head.contains("host: app.example.test")
+                    );
+                }
+            }
+            let (status, content_type, extra_headers, response) = match step {
+                "discovery" => {
+                    assert!(
+                        head.starts_with("get /auth/v1/.well-known/openid-configuration ")
+                    );
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::<(String, String)>::new(),
+                        json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}authorize"),"token_endpoint":format!("{issuer}token"),"jwks_uri":format!("{issuer}keys")}).to_string(),
+                    )
+                }
+                "authorize" => {
+                    assert!(head.starts_with("get /auth/v1/authorize?"));
+                    let query_text = request_target.split_once('?').unwrap().1;
+                    authorize_query = url::form_urlencoded::parse(query_text.as_bytes())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(authorize_query["client_id"], "daydream-native");
+                    assert_eq!(authorize_query["response_type"], "code");
+                    assert_eq!(authorize_query["scope"], "openid profile");
+                    assert_eq!(authorize_query["code_challenge_method"], "S256");
+                    assert!(!authorize_query.contains_key("code_verifier"));
+                    let redirect = Url::parse(&authorize_query["redirect_uri"]).unwrap();
+                    assert_eq!(redirect.scheme(), "http");
+                    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+                    assert_eq!(redirect.path(), "/oauth/callback");
+                    assert!(redirect.port().unwrap() >= 1024);
+                    let page = format!(
+                        "<form method=\"post\" action=\"{issuer}login?next=1\"><input name=\"csrf\" value=\"tls-csrf\"></form><script src=\"{issuer}static/app.js?v=1\"></script>"
+                    );
+                    (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        vec![(
+                            "Set-Cookie".into(),
+                            "rauthy_session=tls-upstream; Path=/; HttpOnly; Secure; SameSite=Lax"
+                                .into(),
+                        )],
+                        page,
+                    )
+                }
+                "asset" => {
+                    assert!(head.starts_with("get /auth/v1/static/app.js?v=1 "));
+                    (
+                        "200 OK",
+                        "application/javascript",
+                        Vec::new(),
+                        format!("fetch(\"{issuer}authorize?step=2\");"),
+                    )
+                }
+                "login" => {
+                    assert!(head.starts_with("post /auth/v1/login?next=1 "));
+                    let location = format!(
+                        "{}?code=once&state={}",
+                        authorize_query["redirect_uri"], authorize_query["state"]
+                    );
+                    (
+                        "302 Found",
+                        "text/plain",
+                        vec![("Location".into(), location)],
+                        String::new(),
+                    )
+                }
+                "token" => {
+                    assert!(head.starts_with("post /auth/v1/token "));
+                    let params: HashMap<String, String> =
+                        url::form_urlencoded::parse(&body).into_owned().collect();
+                    assert_eq!(params["grant_type"], "authorization_code");
+                    assert_eq!(params["client_id"], "daydream-native");
+                    assert_eq!(params["code"], "once");
+                    assert_eq!(params["redirect_uri"], authorize_query["redirect_uri"]);
+                    assert_eq!(
+                        B64.encode(Sha256::digest(params["code_verifier"].as_bytes())),
+                        authorize_query["code_challenge"]
+                    );
+                    let mut claims = json!({"iss":issuer,"iat":now(),"exp":now()+120,"sub":"member","aud":"daydream-native"});
+                    let access = sign(claims.clone());
+                    claims["nonce"] = json!(authorize_query["nonce"]);
+                    claims["at_hash"] = json!(B64.encode(&Sha512::digest(&access)[..32]));
+                    pair = json!({"id_token":sign(claims),"access_token":access});
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        pair.to_string(),
+                    )
+                }
+                "jwks" => (
+                    "200 OK",
+                    "application/json",
+                    Vec::new(),
+                    json!({"keys":[{"kty":"OKP","kid":"one","crv":"Ed25519","x":B64.encode(key.verifying_key().to_bytes())}]}).to_string(),
+                ),
+                "exchange" => {
+                    let proof: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        proof,
+                        json!({"instanceId":"one","idToken":pair["id_token"],"accessToken":pair["access_token"]})
+                    );
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        json!({"ok":true,"data":{"user":{"instanceId":"one","userId":"member","status":"active","authzRevocationEpoch":"0"},"nativeSessionToken":"synthetic-session"}}).to_string(),
+                    )
+                }
+                "me" => (
+                    "200 OK",
+                    "application/json",
+                    Vec::new(),
+                    json!({"ok":true,"data":{"userId":"member","authzRevocationEpoch":"0"}}).to_string(),
+                ),
+                "private" => (
+                    "200 OK",
+                    "application/json",
+                    Vec::new(),
+                    json!({"ok":true,"data":{"nativeSessionToken":"synthetic-session"}}).to_string(),
+                ),
+                "create" => (
+                    "200 OK",
+                    "application/json",
+                    Vec::new(),
+                    json!({"immutableRepoId":"42","owner":"alice","repoName":"hello-app","cloneUrlHttps":format!("{origin}/alice/hello-app.git"),"defaultBranch":"main"}).to_string(),
+                ),
+                "read" | "write" => {
+                    assert!(head.starts_with("post /api/v1/forgejo/repos/42/git-credentials "));
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let ttl = if step == "read" { 300 } else { 900 };
+                    assert_eq!(v["mode"], step);
+                    assert_eq!(v["ttlSeconds"], ttl);
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        json!({"instanceId":"one","immutableRepoId":"42","gitSmartHttpOrigin":origin,"mode":step,"credentialId":step,"allowedRefPrefix":v["allowedRefPrefix"],"boundUserEpoch":"0","httpBasicUsername":"member","ephemeralSecret":"synthetic-git","expiresAt":iso(now()+ttl).unwrap()}).to_string(),
+                    )
+                }
+                "delete-write" | "delete-read" => {
+                    assert!(head.starts_with(&format!(
+                        "delete /api/v1/forgejo/git-credentials/{} ",
+                        &step[7..]
+                    )));
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        json!({"ok":true}).to_string(),
+                    )
+                }
+                "advertise" => {
+                    assert!(head.starts_with(
+                        "get /alice/hello-app.git/info/refs?service=git-receive-pack "
+                    ));
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        json!(true).to_string(),
+                    )
+                }
+                "push" => {
+                    assert!(head.starts_with("post /alice/hello-app.git/git-receive-pack "));
+                    git::refs(&body, "refs/heads/feat/").unwrap();
+                    (
+                        "200 OK",
+                        "application/json",
+                        Vec::new(),
+                        json!(true).to_string(),
+                    )
+                }
+                _ => (
+                    "200 OK",
+                    "application/json",
+                    Vec::new(),
+                    json!({"ok":false}).to_string(),
+                ),
+            };
             let status = if step == "revoked" {
                 "401 Unauthorized"
             } else {
-                "200 OK"
+                status
             };
-            write!(tls,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nSet-Cookie: hidden=synthetic-session\r\nX-Private: synthetic-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+            let extra: String = extra_headers
+                .into_iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
+            write!(
+                tls,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Set-Cookie: hidden=synthetic-session\r\nX-Private: synthetic-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
             tls.flush().unwrap();
         }
     });
     let login =
         json!({"method":"startOidcLogin","id":"login","capToken":h.lock().cap,"args":["one",7]});
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        h.clone().dispatch(main_frame(), login.to_string()),
-    )
-    .await
-    .unwrap();
+    let host = h.clone();
+    let login_task = tokio::spawn(async move {
+        host.dispatch(main_frame(), login.to_string()).await;
+    });
+    let browser_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let entry = tokio::time::timeout(Duration::from_secs(5), launch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry_url = Url::parse(&entry).unwrap();
+    assert_eq!(entry_url.scheme(), "http");
+    assert_eq!(entry_url.host_str(), Some("127.0.0.1"));
+    assert_eq!(entry_url.query(), None);
+    let proxy_port = entry_url.port().unwrap();
+    assert!(proxy_port >= 1024);
+    assert!(entry_url.path().trim_start_matches('/').len() >= 32);
+    let r = browser_http.get(entry.as_str()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    let set_cookie = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_owned();
+    assert!(set_cookie.starts_with("dh_auth_session="));
+    assert!(
+        set_cookie.contains("Path=/")
+            && set_cookie.contains("HttpOnly")
+            && set_cookie.contains("SameSite=Lax")
+    );
+    let local_cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let local_origin = format!("http://127.0.0.1:{proxy_port}");
+    let authorize_local =
+        Url::parse(r.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(authorize_local.origin().ascii_serialization(), local_origin);
+    assert_eq!(authorize_local.path(), "/auth/v1/authorize");
+    let query: HashMap<String, String> = authorize_local.query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], "daydream-native");
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(query["scope"], "openid profile");
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(
+        query["redirect_uri"],
+        format!("{local_origin}/oauth/callback")
+    );
+    assert!(!query.contains_key("code_verifier"));
+    assert!(
+        query["state"].len() >= 32
+            && query["nonce"].len() >= 32
+            && query["code_challenge"].len() >= 32
+    );
+    let local_authorize = authorize_local.as_str().to_owned();
+    let replay = browser_http.get(entry.as_str()).send().await.unwrap();
+    assert_eq!(replay.status().as_u16(), 403);
+    assert!(replay.headers().get("set-cookie").is_none());
+    let r = browser_http
+        .get(local_authorize.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.to_str().unwrap().starts_with("text/html")));
+    assert!(r.headers().get("set-cookie").is_none());
+    assert!(r.headers().get("x-private").is_none());
+    let html = r.text().await.unwrap();
+    assert!(html.contains(&local_origin) && !html.contains(&issuer_origin));
+    let attr = |text: &str, name: &str| -> String {
+        let marker = format!("{name}=\"");
+        let start = text.find(&marker).unwrap() + marker.len();
+        let rest = &text[start..];
+        rest[..rest.find('"').unwrap()].to_owned()
+    };
+    let action = attr(&html, "action");
+    let script = attr(&html, "src");
+    assert!(
+        action.starts_with(&local_origin)
+            && action.ends_with("/auth/v1/login?next=1")
+            && !action.contains(&issuer_origin)
+    );
+    assert!(script.starts_with(&local_origin) && !script.contains(&issuer_origin));
+    let r = browser_http
+        .get(script.as_str())
+        .header("cookie", &local_cookie)
+        .header("referer", &local_authorize)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.to_str().unwrap().contains("javascript")));
+    assert!(r.headers().get("set-cookie").is_none());
+    let js = r.text().await.unwrap();
+    assert!(js.contains(&local_origin) && !js.contains(&issuer_origin));
+    let r = browser_http
+        .post(action.as_str())
+        .header("cookie", &local_cookie)
+        .header("origin", &local_origin)
+        .header("referer", &local_authorize)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=tls-csrf&email=member&password=test-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 302);
+    assert!(r.headers().get("set-cookie").is_none());
+    let callback =
+        Url::parse(r.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(callback.origin().ascii_serialization(), local_origin);
+    assert_eq!(callback.path(), "/oauth/callback");
+    let callback_query: HashMap<String, String> = callback.query_pairs().into_owned().collect();
+    assert_eq!(callback_query["code"], "once");
+    assert_eq!(callback_query["state"], query["state"]);
+    let r = browser_http
+        .get(callback.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers().get("set-cookie").is_none());
+    let complete = r.text().await.unwrap();
+    assert!(complete.to_lowercase().contains("complete"));
+    assert!(
+        !complete.contains("once")
+            && !complete.contains(&query["state"])
+            && !complete.contains("code=")
+    );
+    let replay = browser_http
+        .get(callback.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await;
+    assert!(replay.is_err() || replay.unwrap().status().as_u16() >= 400);
+    tokio::time::timeout(Duration::from_secs(10), login_task)
+        .await
+        .unwrap()
+        .unwrap();
     {
         let events = os.events.lock().unwrap();
         assert_eq!(
@@ -927,6 +1330,698 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
     assert!(os.read(&session_key).unwrap().is_none());
     assert!(h.lock().session.is_none());
     server.join().unwrap();
+}
+
+struct TestRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+fn read_test_request(stream: &mut std::net::TcpStream) -> TestRequest {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+        assert!(buf.len() <= 64 * 1024);
+    };
+    let head = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let line = lines.next().unwrap();
+    let mut parts = line.split(' ');
+    let method = parts.next().unwrap().to_owned();
+    let target = parts.next().unwrap().to_owned();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').unwrap();
+        assert!(!headers.contains_key(&name.to_ascii_lowercase()));
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let len = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    TestRequest {
+        method,
+        target,
+        headers,
+        body,
+    }
+}
+fn write_test_response(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    extra: &[(String, String)],
+    body: &str,
+) {
+    let mut out = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n");
+    for (name, value) in extra {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!(
+        "Set-Cookie: hidden=plain-upstream\r\nX-Private: plain-upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(out.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+#[tokio::test]
+async fn http_same_domain_login_isolates_credentials_and_auth_header() {
+    let (mut h, os) = fixture();
+    let platform_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let auth_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let _git_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let platform_port = platform_l.local_addr().unwrap().port();
+    let auth_port = auth_l.local_addr().unwrap().port();
+    let git_port = _git_l.local_addr().unwrap().port();
+    let resolve_client = |port: u16| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .resolve(
+                "svc.example.test",
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            )
+            .build()
+            .unwrap()
+    };
+    {
+        let net = &mut Arc::get_mut(&mut h).unwrap().net;
+        net.platform = resolve_client(platform_port);
+        net.auth = resolve_client(auth_port);
+        net.git = resolve_client(git_port);
+    }
+    let mut p = profile();
+    p.services.platform_origin = format!("http://svc.example.test:{platform_port}");
+    p.services.auth_origin = format!("http://svc.example.test:{auth_port}");
+    p.services.git_origin = format!("http://svc.example.test:{git_port}");
+    p.oidc_issuer_url = format!("{}/auth/v1/", p.services.auth_origin);
+    let issuer = p.oidc_issuer_url.clone();
+    let issuer_origin = Url::parse(&issuer).unwrap().origin().ascii_serialization();
+    let header_name = "X-Gateway-Route";
+    let header_value = "auth";
+    let header_key = header_name.to_ascii_lowercase();
+    let platform_header_name = "X-Gateway-Key";
+    let platform_header_value = "platform-canary";
+    let platform_header_key = platform_header_name.to_ascii_lowercase();
+    let session_key = p.key("session");
+    {
+        let mut written = os.written.lock().unwrap();
+        written.insert(
+            p.key("platform"),
+            json!([platform_header_name, platform_header_value]).to_string(),
+        );
+        written.insert(
+            p.key("auth"),
+            json!([header_name, header_value]).to_string(),
+        );
+    }
+    let mut launch_rx = login_channel(&os);
+    h.update(7, p, "switched").unwrap();
+    {
+        let mut s = h.lock();
+        s.generation = 7;
+        s.issued = true;
+        s.session = None;
+    }
+    let auth_issuer = issuer.clone();
+    let auth_host = format!("svc.example.test:{auth_port}");
+    let auth_header_key = header_key.clone();
+    let auth_header_value = header_value.to_owned();
+    let auth_platform_header_key = platform_header_key.clone();
+    let auth_server = std::thread::spawn(move || {
+        let key = SigningKey::from_bytes(&[13; 32]);
+        let sign = |payload: Value| {
+            let raw = format!(
+                "{}.{}",
+                B64.encode(br#"{"alg":"EdDSA","kid":"one"}"#),
+                B64.encode(payload.to_string())
+            );
+            format!(
+                "{}.{}",
+                raw,
+                B64.encode(key.sign(raw.as_bytes()).to_bytes())
+            )
+        };
+        let mut auth_query: HashMap<String, String> = HashMap::new();
+        let issuer_origin = Url::parse(&auth_issuer).unwrap().origin().ascii_serialization();
+        for step in [
+            "discovery",
+            "authorize",
+            "asset",
+            "login",
+            "token",
+            "jwks",
+        ] {
+            let (mut stream, _) = auth_l.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let req = read_test_request(&mut stream);
+            assert_eq!(
+                req.headers.get(&auth_header_key).map(String::as_str),
+                Some(auth_header_value.as_str())
+            );
+            assert!(!req.headers.contains_key(&auth_platform_header_key));
+            assert_eq!(
+                req.headers.get("host").map(String::as_str),
+                Some(auth_host.as_str())
+            );
+            assert!(!req
+                .headers
+                .get("cookie")
+                .is_some_and(|value| value.contains("dh_auth_session")));
+            match step {
+                "discovery" => {
+                    assert_eq!(req.method, "GET");
+                    assert_eq!(req.target, "/auth/v1/.well-known/openid-configuration");
+                    assert!(!req.headers.contains_key("cookie"));
+                    let body = json!({
+                        "issuer": auth_issuer,
+                        "authorization_endpoint": format!("{auth_issuer}authorize"),
+                        "token_endpoint": format!("{auth_issuer}token"),
+                        "jwks_uri": format!("{auth_issuer}keys")
+                    })
+                    .to_string();
+                    write_test_response(&mut stream, "200 OK", "application/json", &[], &body);
+                }
+                "authorize" => {
+                    assert_eq!(req.method, "GET");
+                    assert!(req.target.starts_with("/auth/v1/authorize?"));
+                    assert!(!req.headers.contains_key("cookie"));
+                    let query = req.target.split_once('?').unwrap().1;
+                    auth_query = url::form_urlencoded::parse(query.as_bytes())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(auth_query["client_id"], "daydream-native");
+                    assert_eq!(auth_query["response_type"], "code");
+                    assert_eq!(auth_query["scope"], "openid profile");
+                    assert_eq!(auth_query["code_challenge_method"], "S256");
+                    assert!(!auth_query.contains_key("code_verifier"));
+                    assert!(auth_query["state"].len() >= 32);
+                    assert!(auth_query["nonce"].len() >= 32);
+                    let redirect = Url::parse(&auth_query["redirect_uri"]).unwrap();
+                    assert_eq!(redirect.scheme(), "http");
+                    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+                    assert_eq!(redirect.path(), "/oauth/callback");
+                    assert!(redirect.port().unwrap() >= 1024);
+                    let body = format!(
+                        "<form method=\"post\" action=\"{auth_issuer}authorize?next=1\"><input type=\"hidden\" name=\"csrf_token\" value=\"plain-csrf\"></form><script src=\"{auth_issuer}static/app.js?v=9\"></script>"
+                    );
+                    write_test_response(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        &[
+                            (
+                                "Set-Cookie".into(),
+                                "rauthy_session=plain-upstream; Path=/; HttpOnly; Secure; SameSite=Lax"
+                                    .into(),
+                            ),
+                            (
+                                "Content-Security-Policy".into(),
+                                format!(
+                                    "default-src 'self' {issuer_origin}; form-action {issuer_origin}"
+                                ),
+                            ),
+                        ],
+                        &body,
+                    );
+                }
+                "asset" => {
+                    assert_eq!(req.method, "GET");
+                    assert_eq!(req.target, "/auth/v1/static/app.js?v=9");
+                    assert!(req
+                        .headers
+                        .get("cookie")
+                        .is_some_and(|value| value.contains("rauthy_session=plain-upstream")));
+                    assert!(req
+                        .headers
+                        .get("referer")
+                        .is_some_and(|value| value.starts_with(issuer_origin.as_str())));
+                    let body = format!("fetch(\"{auth_issuer}authorize?next=1\");");
+                    write_test_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/javascript",
+                        &[],
+                        &body,
+                    );
+                }
+                "login" => {
+                    assert_eq!(req.method, "POST");
+                    assert_eq!(req.target, "/auth/v1/authorize?next=1");
+                    assert!(req
+                        .headers
+                        .get("content-type")
+                        .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded")));
+                    assert_eq!(
+                        req.headers.get("origin").map(String::as_str),
+                        Some(issuer_origin.as_str())
+                    );
+                    assert!(req
+                        .headers
+                        .get("referer")
+                        .is_some_and(|value| value.starts_with(issuer_origin.as_str())));
+                    assert!(req
+                        .headers
+                        .get("cookie")
+                        .is_some_and(|value| value.contains("rauthy_session=plain-upstream")));
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(&req.body).into_owned().collect();
+                    assert_eq!(
+                        form.get("csrf_token").map(String::as_str),
+                        Some("plain-csrf")
+                    );
+                    assert_eq!(form.get("email").map(String::as_str), Some("member"));
+                    assert_eq!(form.get("password").map(String::as_str), Some("test-only"));
+                    let location = format!(
+                        "{}?code=once&state={}",
+                        auth_query["redirect_uri"], auth_query["state"]
+                    );
+                    write_test_response(
+                        &mut stream,
+                        "302 Found",
+                        "text/plain",
+                        &[("Location".into(), location)],
+                        "",
+                    );
+                }
+                "token" => {
+                    assert_eq!(req.method, "POST");
+                    assert_eq!(req.target, "/auth/v1/token");
+                    assert!(
+                        !req.headers.contains_key("cookie")
+                            && !req.headers.contains_key("origin")
+                            && !req.headers.contains_key("referer")
+                    );
+                    let params: HashMap<String, String> =
+                        url::form_urlencoded::parse(&req.body).into_owned().collect();
+                    assert_eq!(params["grant_type"], "authorization_code");
+                    assert_eq!(params["client_id"], "daydream-native");
+                    assert_eq!(params["code"], "once");
+                    assert_eq!(params["redirect_uri"], auth_query["redirect_uri"]);
+                    assert_eq!(
+                        B64.encode(Sha256::digest(params["code_verifier"].as_bytes())),
+                        auth_query["code_challenge"]
+                    );
+                    let mut claims = json!({"iss":auth_issuer,"iat":now(),"exp":now()+120,"sub":"member","aud":"daydream-native"});
+                    let access = sign(claims.clone());
+                    claims["nonce"] = json!(auth_query["nonce"]);
+                    claims["at_hash"] = json!(B64.encode(&Sha512::digest(&access)[..32]));
+                    let pair = json!({"id_token":sign(claims),"access_token":access});
+                    write_test_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &[],
+                        &pair.to_string(),
+                    );
+                }
+                "jwks" => {
+                    assert_eq!(req.method, "GET");
+                    assert_eq!(req.target, "/auth/v1/keys");
+                    assert!(
+                        !req.headers.contains_key("cookie")
+                            && !req.headers.contains_key("origin")
+                            && !req.headers.contains_key("referer")
+                    );
+                    let body = json!({"keys":[{"kty":"OKP","kid":"one","crv":"Ed25519","x":B64.encode(key.verifying_key().to_bytes())}]}).to_string();
+                    write_test_response(&mut stream, "200 OK", "application/json", &[], &body);
+                }
+                _ => unreachable!(),
+            }
+        }
+    });
+    let platform_host = format!("svc.example.test:{platform_port}");
+    let platform_custom_key = platform_header_key.clone();
+    let platform_custom_value = platform_header_value.to_owned();
+    let platform_auth_key = header_key.clone();
+    let platform_server = std::thread::spawn(move || {
+        let (mut stream, _) = platform_l.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let req = read_test_request(&mut stream);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/api/v1/auth/native/session");
+        assert_eq!(
+            req.headers.get("host").map(String::as_str),
+            Some(platform_host.as_str())
+        );
+        assert_eq!(
+            req.headers.get("x-daydream-client").map(String::as_str),
+            Some("native-rust/2")
+        );
+        assert!(!req.headers.contains_key("authorization"));
+        assert_eq!(
+            req.headers.get(&platform_custom_key).map(String::as_str),
+            Some(platform_custom_value.as_str())
+        );
+        assert!(!req.headers.contains_key(&platform_auth_key));
+        assert!(!req.headers.contains_key("cookie"));
+        let proof: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(proof["instanceId"], "one");
+        assert!(proof["idToken"]
+            .as_str()
+            .is_some_and(|value| value.matches('.').count() == 2));
+        assert!(proof["accessToken"]
+            .as_str()
+            .is_some_and(|value| value.matches('.').count() == 2));
+        let body = json!({"ok":true,"data":{"user":{"instanceId":"one","userId":"member","status":"active","authzRevocationEpoch":"0"},"nativeSessionToken":"plain-native-session"}}).to_string();
+        write_test_response(&mut stream, "200 OK", "application/json", &[], &body);
+    });
+    let host = h.clone();
+    let login_task = tokio::spawn(async move { host.login(7, "one").await });
+    let browser_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let entry = tokio::time::timeout(Duration::from_secs(5), launch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry_url = Url::parse(&entry).unwrap();
+    assert_eq!(entry_url.scheme(), "http");
+    assert_eq!(entry_url.host_str(), Some("127.0.0.1"));
+    assert_eq!(entry_url.query(), None);
+    let proxy_port = entry_url.port().unwrap();
+    assert!(proxy_port >= 1024);
+    assert!(entry_url.path().trim_start_matches('/').len() >= 32);
+    let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .unwrap();
+    let bad_host = format!(
+        "GET {} HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        entry_url.path()
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut raw, bad_host.as_bytes())
+        .await
+        .unwrap();
+    let mut raw_reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut raw, &mut raw_reply)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(raw_reply)
+        .unwrap()
+        .starts_with("HTTP/1.1 403 "));
+    let r = browser_http.get(entry.as_str()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    let set_cookie = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_owned();
+    assert!(set_cookie.starts_with("dh_auth_session="));
+    assert!(
+        set_cookie.contains("Path=/")
+            && set_cookie.contains("HttpOnly")
+            && set_cookie.contains("SameSite=Lax")
+    );
+    let local_cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let local_origin = format!("http://127.0.0.1:{proxy_port}");
+    let authorize_local =
+        Url::parse(r.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(authorize_local.origin().ascii_serialization(), local_origin);
+    assert_eq!(authorize_local.path(), "/auth/v1/authorize");
+    let query: HashMap<String, String> = authorize_local.query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], "daydream-native");
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(query["scope"], "openid profile");
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(
+        query["redirect_uri"],
+        format!("{local_origin}/oauth/callback")
+    );
+    assert!(!query.contains_key("code_verifier"));
+    let local_authorize = authorize_local.as_str().to_owned();
+    let replay = browser_http.get(entry.as_str()).send().await.unwrap();
+    assert_eq!(replay.status().as_u16(), 403);
+    assert!(replay.headers().get("set-cookie").is_none());
+    let r = browser_http
+        .get(local_authorize.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r
+        .headers()
+        .get("content-type")
+        .is_some_and(|value| value.to_str().unwrap().starts_with("text/html")));
+    assert!(r.headers().get("set-cookie").is_none());
+    assert!(r.headers().get("x-private").is_none());
+    let csp = r
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(csp.contains(&local_origin) && !csp.contains(&issuer_origin));
+    let html = r.text().await.unwrap();
+    assert!(html.contains(&local_origin) && !html.contains(&issuer_origin));
+    assert!(!html.contains("plain-upstream"));
+    let attr = |text: &str, name: &str| -> String {
+        let marker = format!("{name}=\"");
+        let start = text.find(&marker).unwrap() + marker.len();
+        let rest = &text[start..];
+        rest[..rest.find('"').unwrap()].to_owned()
+    };
+    let action = attr(&html, "action");
+    let script = attr(&html, "src");
+    assert!(action.starts_with(&local_origin) && !action.contains(&issuer_origin));
+    assert!(script.starts_with(&local_origin) && !script.contains(&issuer_origin));
+    let r = browser_http
+        .get(script.as_str())
+        .header("cookie", &local_cookie)
+        .header("referer", &local_authorize)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r
+        .headers()
+        .get("content-type")
+        .is_some_and(|value| value.to_str().unwrap().contains("javascript")));
+    assert!(r.headers().get("set-cookie").is_none());
+    let js = r.text().await.unwrap();
+    assert!(js.contains(&local_origin) && !js.contains(&issuer_origin));
+    let r = browser_http
+        .post(action.as_str())
+        .header("cookie", &local_cookie)
+        .header("origin", &local_origin)
+        .header("referer", &local_authorize)
+        .header("content-type", "application/x-www-form-urlencoded; charset=UTF-8")
+        .body("csrf_token=plain-csrf&email=member&password=test-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 302);
+    assert!(r.headers().get("set-cookie").is_none());
+    let callback =
+        Url::parse(r.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(callback.origin().ascii_serialization(), local_origin);
+    assert_eq!(callback.path(), "/oauth/callback");
+    let callback_query: HashMap<String, String> = callback.query_pairs().into_owned().collect();
+    assert_eq!(callback_query["code"], "once");
+    assert_eq!(callback_query["state"], query["state"]);
+    let r = browser_http
+        .get(callback.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert!(r.headers().get("x-private").is_none());
+    let complete = r.text().await.unwrap();
+    assert!(complete.to_lowercase().contains("complete"));
+    assert!(
+        !complete.contains("once")
+            && !complete.contains(&query["state"])
+            && !complete.contains("code=")
+            && !complete.contains(header_name)
+            && !complete.contains(header_value)
+            && !complete.contains(platform_header_name)
+            && !complete.contains(platform_header_value)
+            && !complete.contains("plain-upstream")
+    );
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), login_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot["authenticatedUserId"], "member");
+    let platform_value_lower = platform_header_value.to_ascii_lowercase();
+    assert!(os
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| {
+            let text = event.to_string().to_ascii_lowercase();
+            !text.contains(header_key.as_str())
+                && !text.contains(platform_header_key.as_str())
+                && !text.contains(platform_value_lower.as_str())
+        }));
+    let stored = os.read(&session_key).unwrap().unwrap();
+    let stored_lower = stored.to_ascii_lowercase();
+    assert!(
+        stored.contains("plain-native-session")
+            && !stored_lower.contains(header_key.as_str())
+            && !stored_lower.contains(platform_header_key.as_str())
+            && !stored_lower.contains(platform_value_lower.as_str())
+    );
+    assert!(h
+        .lock()
+        .session
+        .as_ref()
+        .is_some_and(|session| session.token == "plain-native-session"));
+    assert!(browser_http
+        .get(local_authorize.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .is_err());
+    auth_server.join().unwrap();
+    platform_server.join().unwrap();
+}
+
+#[tokio::test]
+async fn switching_instance_stops_login_proxy_and_destroys_session() {
+    let (mut h, os) = fixture();
+    let auth_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let _platform_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let _git_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let platform_port = _platform_l.local_addr().unwrap().port();
+    let auth_port = auth_l.local_addr().unwrap().port();
+    let git_port = _git_l.local_addr().unwrap().port();
+    let auth_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve(
+            "svc.example.test",
+            std::net::SocketAddr::from(([127, 0, 0, 1], auth_port)),
+        )
+        .build()
+        .unwrap();
+    Arc::get_mut(&mut h).unwrap().net.auth = auth_client;
+    let mut p = profile();
+    p.services.platform_origin = format!("http://svc.example.test:{platform_port}");
+    p.services.auth_origin = format!("http://svc.example.test:{auth_port}");
+    p.services.git_origin = format!("http://svc.example.test:{git_port}");
+    p.oidc_issuer_url = format!("{}/auth/v1/", p.services.auth_origin);
+    let issuer = p.oidc_issuer_url.clone();
+    let mut launch_rx = login_channel(&os);
+    h.update(7, p.clone(), "switched").unwrap();
+    {
+        let mut s = h.lock();
+        s.generation = 7;
+        s.issued = true;
+        s.session = None;
+    }
+    let auth_server = std::thread::spawn(move || {
+        let expected_host = format!("svc.example.test:{auth_port}");
+        for step in ["discovery", "authorize"] {
+            let (mut stream, _) = auth_l.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let req = read_test_request(&mut stream);
+            assert_eq!(
+                req.headers.get("host").map(String::as_str),
+                Some(expected_host.as_str())
+            );
+            if step == "discovery" {
+                assert_eq!(req.target, "/auth/v1/.well-known/openid-configuration");
+                let body = json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}authorize"),
+                    "token_endpoint": format!("{issuer}token"),
+                    "jwks_uri": format!("{issuer}keys")
+                })
+                .to_string();
+                write_test_response(&mut stream, "200 OK", "application/json", &[], &body);
+            } else {
+                assert!(req.target.starts_with("/auth/v1/authorize?"));
+                let body = "<form method=\"post\" action=\"/auth/v1/authorize\"><input name=\"csrf\" value=\"cancel\"></form>";
+                write_test_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[],
+                    body,
+                );
+            }
+        }
+    });
+    let host = h.clone();
+    let login_task = tokio::spawn(async move { host.login(7, "one").await });
+    let browser_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let entry = tokio::time::timeout(Duration::from_secs(5), launch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry_url = Url::parse(&entry).unwrap();
+    let proxy_port = entry_url.port().unwrap();
+    let r = browser_http.get(entry.as_str()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    let set_cookie = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_owned();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
+    let local_cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let authorize_local =
+        Url::parse(r.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    let r = browser_http
+        .get(authorize_local.as_str())
+        .header("cookie", &local_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let mut other = p;
+    other.instance_id = "two".into();
+    h.update(7, other, "switched").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), login_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(CHANGED));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(h.lock().tx.is_none());
+    assert!(h.lock().session.is_none());
+    auth_server.join().unwrap();
 }
 
 mod recovery;

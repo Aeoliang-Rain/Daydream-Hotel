@@ -10,7 +10,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
-import { Connection } from "./shell/Connection.js";
+import { Connection, needsHttpConfirmation } from "./shell/Connection.js";
 import "./styles/globals.css";
 
 setNotificationSink((intent, text) => toast[intent](text));
@@ -35,18 +35,23 @@ export async function mount(bridge?: NativeAdapter) {
       bridge,
       requireBridge: !!bridge,
       maxUploadSizeMb: Number(uploadMb),
-      apiBaseUrl: "",
+      apiBaseUrl: snapshot?.profile.services.platformOrigin ?? "",
     });
     queryClient = new QueryClient({
       defaultOptions: { queries: { staleTime: 15000, retry: false, refetchOnWindowFocus: false } },
     });
+    const confirmHttp = snapshot ? needsHttpConfirmation(snapshot.profile) : false;
+    const connection = snapshot && (!snapshot.authenticatedUserId || confirmHttp) ? snapshot : null;
     root.render(
       <StrictMode>
         <QueryClientProvider key={g} client={queryClient}>
-          {snapshot && !snapshot.authenticatedUserId ? (
+          {connection ? (
             <ThemeProvider theme={guestTheme("light")}>
               <main className="mx-auto max-w-2xl p-4">
-                <Connection />
+                <Connection
+                  signedIn={!!connection.authenticatedUserId}
+                  onHttpConfirmed={confirmHttp ? () => render(connection) : undefined}
+                />
                 <Toaster />
               </main>
             </ThemeProvider>

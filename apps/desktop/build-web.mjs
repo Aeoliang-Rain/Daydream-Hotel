@@ -16,6 +16,7 @@ const vite = await import(
     ),
   )
 );
+let zodErrorUtilPatched = 0;
 await vite.build({
   root,
   envFile: false,
@@ -31,9 +32,22 @@ await vite.build({
         return code.replace(/\bBrowserRouter\b/g, "MemoryRouter");
       },
     },
+    {
+      name: "native-zod-error-util",
+      enforce: "pre",
+      transform(code, id) {
+        const normalized = id.replaceAll("\\", "/").split("?")[0];
+        if (!normalized.endsWith("/node_modules/zod/v3/helpers/errorUtil.js")) return;
+        const marker = "(errorUtil = {})";
+        if (code.split(marker).length !== 2) throw Error("Unexpected zod errorUtil module content");
+        zodErrorUtilPatched++;
+        return { code: code.replace(marker, "(errorUtil = Object.create(null))"), map: null };
+      },
+    },
   ],
   build: { outDir, emptyOutDir: true, rollupOptions: { input: `${root}native.html` } },
 });
+if (!zodErrorUtilPatched) throw Error("Missing zod errorUtil module");
 if (
   !readFileSync(`${outDir}native.html`, "utf8").includes('type="module"') ||
   readdirSync(outDir).some((n) => /^(sw\.js|workbox|manifest\.webmanifest)/.test(n))

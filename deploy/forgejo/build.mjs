@@ -77,12 +77,23 @@ function inspectSource(dir) {
 // credentials or .git metadata enter the bind mount.
 export async function buildEvent({
   GIT_ORIGIN: origin,
+  GIT_INTERNAL_ORIGIN: rawInternal,
   GITHUB_REPOSITORY: repo,
   GITHUB_SHA: sha,
   SOURCE_TOKEN: token,
 }) {
   const url = new URL(origin);
   assert(url.protocol === "https:" && url.origin === origin);
+  const internal = rawInternal ?? origin;
+  const internalUrl = new URL(internal);
+  assert(
+    ["http:", "https:"].includes(internalUrl.protocol) &&
+      internalUrl.origin === internal &&
+      !internalUrl.username &&
+      !internalUrl.password &&
+      !internalUrl.search &&
+      !internalUrl.hash,
+  );
   assert(/^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(repo) && !repo.includes(".."));
   assert(
     /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) && typeof token === "string" && token.length > 0,
@@ -95,7 +106,7 @@ export async function buildEvent({
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
-    GIT_ALLOW_PROTOCOL: "https",
+    GIT_ALLOW_PROTOCOL: internalUrl.protocol.slice(0, -1),
     GIT_SSL_CAINFO: process.env.GIT_SSL_CAINFO,
   };
   function git(args, extra = {}) {
@@ -115,7 +126,14 @@ export async function buildEvent({
     mkdirSync(tree, { mode: 0o755 });
     git(["init", "--bare", `--object-format=${sha.length === 40 ? "sha1" : "sha256"}`, "."]);
     git(
-      ["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", `${origin}/${repo}.git`, sha],
+      [
+        "fetch",
+        "--depth=1",
+        "--no-tags",
+        "--no-recurse-submodules",
+        `${internal}/${repo}.git`,
+        sha,
+      ],
       {
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "http.extraHeader",
@@ -329,6 +347,16 @@ export async function submit(env) {
   assert.equal(origin.protocol, "https:");
   assert.equal(url.origin, env.GIT_ORIGIN);
   assert(url.pathname.startsWith("/api/actions/") && !url.username && !url.password);
+  const internal = env.GIT_INTERNAL_ORIGIN ?? env.GIT_ORIGIN;
+  const internalUrl = new URL(internal);
+  assert(
+    ["http:", "https:"].includes(internalUrl.protocol) &&
+      internalUrl.origin === internal &&
+      !internalUrl.username &&
+      !internalUrl.password &&
+      !internalUrl.search &&
+      !internalUrl.hash,
+  );
   const ingest = new URL(env.INGEST_ORIGIN);
   assert(
     ingest.origin === env.INGEST_ORIGIN &&
@@ -337,7 +365,9 @@ export async function submit(env) {
   );
   const { data } = await freeze(await buildEvent(env));
   url.searchParams.set("audience", "daydream-package-ingest");
-  const response = await fetch(url, {
+  const tokenUrl =
+    internal === env.GIT_ORIGIN ? url : new URL(`${internal}${url.pathname}${url.search}`);
+  const response = await fetch(tokenUrl, {
     redirect: "error",
     headers: { Authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
     signal: AbortSignal.timeout(5000),
