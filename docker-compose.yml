@@ -29,7 +29,7 @@ services:
     init: true
     restart: unless-stopped
     logging: *logs
-    networks: [default, auth, signing]
+    networks: [default, auth, auth-backend, signing]
     depends_on:
       postgres:
         condition: service_healthy
@@ -55,6 +55,9 @@ services:
       GIT_ORIGIN: ${GIT_ORIGIN:?required}
       AUTH_ORIGIN: ${AUTH_ORIGIN:?required}
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?required}
+      SINGLE_ORIGIN_NATIVE: ${SINGLE_ORIGIN_NATIVE:-false}
+      AUTH_INTERNAL_ORIGIN: "http://rauthy-password-guard:8080"
+      GIT_INTERNAL_ORIGIN: "http://forgejo:3000"
       REGISTRATION_POLICY: ${REGISTRATION_POLICY:-closed}
       OIDC_WEB_CLIENT_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
       OIDC_INTROSPECTION_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
@@ -125,7 +128,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     restart: unless-stopped
-    networks: [identity]
+    networks: [identity, auth-backend]
     depends_on: [rauthy]
     ports:
       - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
@@ -179,6 +182,8 @@ services:
       FORGEJO__database__USER: ${FORGE_DB_USER:-forgejo}
       FORGEJO__database__PASSWD__FILE: /run/secrets/forge_database
       FORGEJO__server__ROOT_URL: ${GIT_ORIGIN:-}/
+    ports:
+      - "127.0.0.1:${GIT_LISTEN_PORT:-13002}:3000"
     secrets: [forge_database]
     volumes:
       - ./data/forgejo:/data
@@ -200,6 +205,7 @@ services:
     environment:
       FORGE_DATABASE_URL: ${FORGE_DATABASE_URL:-}
       DISPATCH_CONFIG: /run/dispatcher/settings.json
+      GIT_INTERNAL_ORIGIN: "http://forgejo:3000"
     volumes:
       - ./deploy/forgejo:/app/deploy/forgejo:ro
       - ./data/dispatcher:/run/dispatcher:ro
@@ -274,6 +280,8 @@ services:
     logging: *logs
 networks:
   auth:
+    internal: true
+  auth-backend:
     internal: true
   rauthy-store:
     internal: true

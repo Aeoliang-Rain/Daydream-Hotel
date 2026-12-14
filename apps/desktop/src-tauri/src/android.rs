@@ -1,16 +1,153 @@
 use super::*;
+use futures_util::FutureExt;
 use jni::{
     objects::{GlobalRef, JByteArray, JObject, JString, JValue},
     sys::{jboolean, jlong},
     JNIEnv, JavaVM,
 };
 use std::sync::OnceLock;
+use url::Url;
+#[path = "oidc_proxy.rs"]
+mod repo_proxy;
+fn loopback_port(url: &str) -> Res<u16> {
+    require(
+        url.starts_with("http://127.0.0.1:")
+            && !url.contains('\\')
+            && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+    )?;
+    let parsed = Url::parse(url).map_err(|_| DENY)?;
+    let port = parsed.port().ok_or(DENY)?;
+    require(
+        port >= 1024
+            && parsed.scheme() == "http"
+            && parsed.host_str() == Some("127.0.0.1")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.fragment().is_none()
+            && parsed.path().len() > 1
+            && parsed.origin().ascii_serialization() == format!("http://127.0.0.1:{port}"),
+    )?;
+    Ok(port)
+}
+#[derive(Clone)]
+struct GitBase {
+    scheme: String,
+    host: String,
+    port: u16,
+    prefix: String,
+}
+impl GitBase {
+    fn parse(raw: &str) -> Res<Self> {
+        let url = transport::base_url(raw)?;
+        let host = url.host_str().ok_or(DENY)?;
+        let prefix = url.path().trim_end_matches('/').to_owned();
+        require(prefix.is_empty() || prefix.starts_with('/'))?;
+        Ok(Self {
+            scheme: url.scheme().into(),
+            host: host.into(),
+            port: url.port_or_known_default().ok_or(DENY)?,
+            prefix,
+        })
+    }
+    fn allows(&self, raw: &str) -> bool {
+        let Ok(url) = Url::parse(raw) else {
+            return false;
+        };
+        let path = url.path();
+        let lower = path.to_ascii_lowercase();
+        url.scheme() == self.scheme
+            && url.host_str() == Some(self.host.as_str())
+            && url.port_or_known_default() == Some(self.port)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !path.contains('\\')
+            && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !lower.contains("%2f")
+            && !lower.contains("%5c")
+            && !lower.contains("%2e")
+            && (self.prefix.is_empty()
+                || path == self.prefix
+                || path.starts_with(&format!("{}/", self.prefix)))
+    }
+}
+fn git_allowed(p: &Profile, raw: &str) -> Res<()> {
+    let base = GitBase::parse(&p.services.git_origin)?;
+    let others: Vec<_> = [&p.services.platform_origin, &p.services.auth_origin]
+        .into_iter()
+        .filter_map(|origin| GitBase::parse(origin).ok())
+        .filter(|other| {
+            other.scheme == base.scheme && other.host == base.host && other.port == base.port
+        })
+        .collect();
+    require(
+        base.allows(raw)
+            && !others
+                .iter()
+                .any(|other| other.prefix.len() > base.prefix.len() && other.allows(raw)),
+    )
+}
+fn git_target(base_origin: &str, raw: &str) -> Res<String> {
+    let base = transport::base_url(base_origin)?;
+    let url = Url::parse(raw).map_err(|_| DENY)?;
+    require(
+        url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+    )?;
+    let prefix = base.path().trim_end_matches('/');
+    let path = url.path();
+    let suffix = if prefix.is_empty() {
+        path.to_owned()
+    } else if path == prefix {
+        "/".to_owned()
+    } else if let Some(rest) = path.strip_prefix(prefix) {
+        require(rest.starts_with('/'))?;
+        rest.to_owned()
+    } else {
+        return Err(DENY);
+    };
+    require(suffix.starts_with('/'))?;
+    let target = match url.query() {
+        Some(query) => format!("{suffix}?{query}"),
+        None => suffix,
+    };
+    transport::route(base_origin, &target)?;
+    Ok(target)
+}
 struct Android {
     vm: JavaVM,
     activity: GlobalRef,
     path: PathBuf,
+    repos: Mutex<Vec<repo_proxy::Handle>>,
+    git_client: OnceLock<reqwest::Client>,
 }
 impl Android {
+    fn git_client(&self) -> Res<reqwest::Client> {
+        if let Some(client) = self.git_client.get() {
+            return Ok(client.clone());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|_| NET)?;
+        let _ = self.git_client.set(client.clone());
+        Ok(client)
+    }
+    fn stop_repos(&self) {
+        let handles = match self.repos.lock() {
+            Ok(mut repos) => std::mem::take(&mut *repos),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for handle in handles {
+            handle.stop();
+        }
+    }
     fn call(&self, op: &str, data: Value) -> Res<String> {
         let mut e = self.vm.attach_current_thread().map_err(|_| STORE)?;
         let msg = e
@@ -58,19 +195,60 @@ impl Platform for Android {
         serde_json::from_str(&self.call("edit", json!(k))?).map_err(|_| DENY)
     }
     fn launch(&self, url: &str) -> Res<()> {
+        loopback_port(url)?;
         require(self.call("launch", json!(url))? == "ok")
     }
     fn confirm(&self, msg: &str) -> bool {
         self.call("confirm", json!(msg)).as_deref() == Ok("ok")
     }
-    fn repo(&self, _: u64, _: &Profile, url: &str, header: Option<Header>) -> Res<()> {
-        if header.is_some() {
-            return Err("DESKTOP_REPOSITORY_REQUIRED");
+    fn repo(&self, _: u64, p: &Profile, url: &str, header: Option<Header>) -> Res<()> {
+        git_allowed(p, url)?;
+        let target = git_target(&p.services.git_origin, url)?;
+        let base = transport::base_url(&p.services.git_origin)?;
+        let public_origin = base.origin().ascii_serialization();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
+        listener.set_nonblocking(true).map_err(|_| NET)?;
+        let addr = listener.local_addr().map_err(|_| NET)?;
+        require(addr.ip().is_loopback() && addr.port() >= 1024)?;
+        let port = addr.port();
+        let config = repo_proxy::Config {
+            redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
+            start_target: target,
+            auth_origin: p.services.git_origin.clone(),
+            public_origin: public_origin.clone(),
+            public_origins: vec![public_origin],
+            auth_header: header,
+            state: random()?,
+            issuer: String::new(),
+            instance_id: p.instance_id.clone(),
+            client: self.git_client()?,
+        };
+        let started = {
+            let _guard = runtime().enter();
+            let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
+            repo_proxy::start(listener, config).now_or_never()
+        };
+        let Some(started) = started else {
+            return Err(NET);
+        };
+        let (handle, _callback) = started?;
+        let entry = handle.entry_url().to_owned();
+        let origin = format!("http://127.0.0.1:{port}");
+        {
+            let mut repos = self.repos.lock().map_err(|_| STORE)?;
+            for old in repos.drain(..) {
+                old.stop();
+            }
+            repos.push(handle);
         }
-        self.launch(url)
+        let result = self.call("repository", json!({"url": entry, "origin": origin}));
+        if result.as_deref() != Ok("ok") {
+            self.stop_repos();
+        }
+        require(result? == "ok")
     }
-    fn app_link(&self) -> Res<String> {
-        self.call("appLink", Value::Null)
+    fn close_repos(&self) {
+        self.stop_repos();
     }
     fn post(&self, packet: Value, generation: u64) {
         let _ = self.call("reply", json!([generation, packet]));
@@ -98,6 +276,8 @@ pub extern "system" fn Java_org_daydream_hotel_MainActivity_start(
             path: path.into(),
             vm: env.get_java_vm().ok()?,
             activity: env.new_global_ref(&a).ok()?,
+            repos: Mutex::new(Vec::new()),
+            git_client: OnceLock::new(),
         };
         Host::new(Arc::new(platform)).ok()
     };
@@ -137,18 +317,6 @@ pub extern "system" fn Java_org_daydream_hotel_MainActivity_generation(
     a: JObject,
 ) -> jlong {
     host(&env, &a).map_or(0, |h| h.lock().generation as jlong)
-}
-#[no_mangle]
-pub extern "system" fn Java_org_daydream_hotel_MainActivity_callback(
-    mut env: JNIEnv,
-    a: JObject,
-    data: JString,
-) {
-    if let (Some(h), Ok(uri)) = (host(&env, &a), env.get_string(&data)) {
-        if let Some(send) = h.callback.lock().unwrap().take() {
-            let _ = send.send(uri.into());
-        }
-    }
 }
 #[no_mangle]
 pub extern "system" fn Java_org_daydream_hotel_MainActivity_beginShare(

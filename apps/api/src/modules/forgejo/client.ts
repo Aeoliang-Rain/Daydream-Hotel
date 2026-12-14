@@ -27,6 +27,7 @@ const repoSchema = z.object({
 export type ForgeSettings = {
   instanceId: string;
   gitOrigin: string;
+  internalOrigin?: string;
   readToken: string;
   adminToken: string;
   publisherToken: string;
@@ -34,17 +35,39 @@ export type ForgeSettings = {
   builderDigest: string;
   workflowDigest: string;
 };
-type ReadSettings = Pick<ForgeSettings, "gitOrigin" | "readToken" | "workflowDigest">;
+type ReadSettings = Pick<
+  ForgeSettings,
+  "gitOrigin" | "internalOrigin" | "readToken" | "workflowDigest"
+>;
 export class ForgeReader<T extends ReadSettings = ReadSettings> {
   constructor(readonly config: T) {
     const url = new URL(config.gitOrigin);
     ensure(
       url.origin === config.gitOrigin && url.protocol === "https:" && config.readToken.length >= 32,
     );
+    const internal = config.internalOrigin ?? config.gitOrigin;
+    const parsed = new URL(internal);
+    const normalized = internal.endsWith("/") ? internal.slice(0, -1) : internal;
+    ensure(
+      ["http:", "https:"].includes(parsed.protocol) &&
+        parsed.origin === normalized &&
+        !parsed.username &&
+        !parsed.password &&
+        !parsed.search &&
+        !parsed.hash,
+    );
+  }
+  get serviceOrigin() {
+    const internal = this.config.internalOrigin ?? this.config.gitOrigin;
+    return internal.endsWith("/") ? internal.slice(0, -1) : internal;
+  }
+  endpoint(path: string) {
+    ensure(path.startsWith("/") && !path.includes(".."));
+    return `${this.serviceOrigin}${path}`;
   }
   async request(path: string, token = this.config.readToken, body?: unknown) {
     ensure(path.startsWith("/") && !path.includes(".."));
-    return fetch(`${this.config.gitOrigin}/api/v1${path}`, {
+    return fetch(this.endpoint(`/api/v1${path}`), {
       method: body ? "POST" : "GET",
       redirect: "error",
       headers: { Authorization: `token ${token}`, "Content-Type": "application/json" },

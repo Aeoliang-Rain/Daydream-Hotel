@@ -12,6 +12,17 @@ for (const address of [process.env.INGEST_ORIGIN, process.env.GIT_ORIGIN]) {
   const url = new URL(address);
   assert(url.origin === address && url.protocol === "https:");
 }
+if (process.env.GIT_INTERNAL_ORIGIN) {
+  const url = new URL(process.env.GIT_INTERNAL_ORIGIN);
+  assert(
+    url.origin === process.env.GIT_INTERNAL_ORIGIN &&
+      ["http:", "https:"].includes(url.protocol) &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash,
+  );
+}
 const root = await realpath(process.env.REQUEST_DIRECTORY);
 for (;;) {
   for (const name of await readdir(root)) {

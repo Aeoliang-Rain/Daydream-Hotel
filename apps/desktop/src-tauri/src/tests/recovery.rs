@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 
 fn seed(os: &Harness, p: &Profile) {
@@ -480,4 +481,166 @@ async fn subscription_handles_are_bound_to_their_generation() {
         os.events.lock().unwrap().last().unwrap()["subscriptionId"],
         latest["subscriptionId"]
     );
+}
+
+#[tokio::test]
+async fn changed_address_reads_only_new_keys_and_keeps_unchanged_requirements() {
+    let (h, os) = fixture();
+    let old = profile();
+    os.written.lock().unwrap().insert(
+        old.key("git"),
+        json!(["X-Gateway-Key", "old-git"]).to_string(),
+    );
+    let snap = h.update(7, old.clone(), "profile_updated").unwrap();
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], false);
+    let mut unchanged = old.clone();
+    unchanged.has_custom_headers.insert("git".into(), false);
+    let snap = h.update(8, unchanged, "profile_updated").unwrap();
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
+    assert_eq!(h.header(&old, "git").unwrap().unwrap().1, "old-git");
+
+    seed(&os, &old);
+    let mut moved = old.clone();
+    moved.services.git_origin = "https://git2.example.test".into();
+    moved.has_custom_headers.insert("git".into(), false);
+    os.written.lock().unwrap().insert(
+        moved.key("git"),
+        json!(["X-Gateway-Key", "new-git"]).to_string(),
+    );
+    let stale = StoredSession {
+        nonce: random().unwrap(),
+        session: Session {
+            user: "member".into(),
+            epoch: "0".into(),
+            token: "stale-canary".into(),
+        },
+    };
+    os.written
+        .lock()
+        .unwrap()
+        .insert(moved.key("session"), json!(stale).to_string());
+    let snap = h.update(9, moved.clone(), "profile_updated").unwrap();
+    assert_eq!(snap["connectionGeneration"], 10);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], true);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], false);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], false);
+    assert_eq!(h.header(&moved, "git").unwrap().unwrap().1, "new-git");
+    assert!(h.header(&moved, "platform").unwrap().is_none());
+    assert!(h.header(&moved, "auth").unwrap().is_none());
+    assert!(h.lock().session.is_none());
+    assert!(os.read(&old.key("session")).unwrap().is_none());
+    assert!(os.read(&moved.key("session")).unwrap().is_none());
+    assert_eq!(h.header(&old, "git").unwrap().unwrap().1, "old-git");
+    assert!(!json!(snap).to_string().contains("stale-canary"));
+
+    let mut moved_again = moved.clone();
+    moved_again.services.platform_origin = "https://app2.example.test".into();
+    moved_again.has_custom_headers.insert("git".into(), true);
+    let snap = h.update(10, moved_again, "profile_updated").unwrap();
+    assert_eq!(snap["connectionGeneration"], 11);
+    for service in ["platform", "auth", "git"] {
+        assert_eq!(snap["profile"]["hasCustomHeaders"][service], false);
+    }
+}
+
+#[tokio::test]
+async fn same_address_role_keys_are_isolated() {
+    let (h, os) = fixture();
+    let p = profile();
+    assert_ne!(p.key("platform"), p.key("auth"));
+    assert_ne!(p.key("auth"), p.key("git"));
+    assert_ne!(p.key("platform"), p.key("git"));
+    for service in ["platform", "auth", "git"] {
+        assert!(p.key(service).ends_with(&format!("-{service}")));
+        os.written.lock().unwrap().insert(
+            p.key(service),
+            json!(["X-Gateway-Key", format!("value-{service}")]).to_string(),
+        );
+    }
+    let snap = h.update(7, p.clone(), "profile_updated").unwrap();
+    let active = h.lock().active().unwrap().clone();
+    for service in ["platform", "auth", "git"] {
+        assert_eq!(snap["profile"]["hasCustomHeaders"][service], true);
+        assert_eq!(
+            h.header(&active, service).unwrap().unwrap().1,
+            format!("value-{service}")
+        );
+    }
+    *os.edit.lock().unwrap() = Some(Header("".into(), "".into()));
+    let editor = message(
+        &h,
+        "openNativeSecretHeaderEditor",
+        json!([8, "one", "git"]),
+    );
+    let snap = h.execute(8, &editor).await.unwrap().1;
+    assert_eq!(snap["connectionGeneration"], 9);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["git"], false);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["platform"], true);
+    assert_eq!(snap["profile"]["hasCustomHeaders"]["auth"], true);
+    assert!(os.read(&p.key("git")).unwrap().is_none());
+    let active = h.lock().active().unwrap().clone();
+    assert!(h.header(&active, "git").unwrap().is_none());
+    assert_eq!(
+        h.header(&active, "platform").unwrap().unwrap().1,
+        "value-platform"
+    );
+    assert_eq!(
+        h.header(&active, "auth").unwrap().unwrap().1,
+        "value-auth"
+    );
+}
+
+#[test]
+fn profile_keys_keep_legacy_format_and_disambiguate_pipe_fields() {
+    let p = profile();
+    let legacy = format!(
+        "{}|{}|{}|{}|{}",
+        p.instance_id,
+        p.services.platform_origin,
+        p.services.git_origin,
+        p.services.auth_origin,
+        p.oidc_issuer_url
+    );
+    for service in ["platform", "auth", "git", "session"] {
+        assert_eq!(
+            p.key(service),
+            format!("{:x}-{service}", Sha256::digest(legacy.as_bytes()))
+        );
+    }
+    let mut a = profile();
+    a.services.platform_origin = "https://a.example.test|https://b.example.test".into();
+    a.services.git_origin = "https://c.example.test".into();
+    a.services.auth_origin = "https://d.example.test".into();
+    a.oidc_issuer_url = "https://e.example.test/auth/v1/".into();
+    let mut b = a.clone();
+    b.services.platform_origin = "https://a.example.test".into();
+    b.services.git_origin = "https://b.example.test|https://c.example.test".into();
+    let joined = |v: &Profile| {
+        format!(
+            "{}|{}|{}|{}|{}",
+            v.instance_id,
+            v.services.platform_origin,
+            v.services.git_origin,
+            v.services.auth_origin,
+            v.oidc_issuer_url
+        )
+    };
+    assert_eq!(joined(&a), joined(&b));
+    let legacy_hash = format!("{:x}", Sha256::digest(joined(&a).as_bytes()));
+    for service in ["platform", "auth", "git", "session"] {
+        assert_ne!(a.key(service), b.key(service));
+        assert_ne!(a.key(service), format!("{legacy_hash}-{service}"));
+        assert_ne!(b.key(service), format!("{legacy_hash}-{service}"));
+    }
+    let mut c = profile();
+    c.instance_id = "one|https://a.example.test".into();
+    c.services.platform_origin = "https://b.example.test".into();
+    c.services.git_origin = "https://c.example.test".into();
+    c.services.auth_origin = "https://d.example.test".into();
+    c.oidc_issuer_url = "https://e.example.test/auth/v1/".into();
+    let d = a.clone();
+    assert_eq!(joined(&c), joined(&d));
+    assert_ne!(c.key("git"), d.key("git"));
+    assert_ne!(c.key("session"), d.key("session"));
 }

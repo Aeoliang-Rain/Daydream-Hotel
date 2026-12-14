@@ -99,33 +99,28 @@ export function validateDistinctHttpsServices(
   services: InstanceProfile["services"],
   oidcIssuerUrl: string,
 ) {
-  const hosts = new Set<string>();
-  for (const origin of [services.platformOrigin, services.gitOrigin, services.authOrigin]) {
-    const url = new URL(origin);
-    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  for (const raw of [
+    services.platformOrigin,
+    services.gitOrigin,
+    services.authOrigin,
+    oidcIssuerUrl,
+  ]) {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw Error("INVALID_INSTANCE_TOPOLOGY");
+    }
     if (
-      url.protocol !== "https:" ||
-      origin !== url.origin ||
-      !host.includes(".") ||
-      /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
-      /(^127\.|^10\.|^0\.|^169\.254\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|\.localhost$|\.local$|\.\.|\.$)/.test(
-        host,
-      )
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      /[\p{Cc}?#]/u.test(raw)
     )
       throw Error("INVALID_INSTANCE_TOPOLOGY");
-    hosts.add(host);
   }
-  const issuer = new URL(oidcIssuerUrl);
-  if (
-    hosts.size !== 3 ||
-    issuer.origin !== services.authOrigin ||
-    issuer.username ||
-    issuer.password ||
-    issuer.href !== oidcIssuerUrl ||
-    /[?#]/.test(oidcIssuerUrl) ||
-    !oidcIssuerUrl.endsWith("/")
-  )
-    throw Error("INVALID_INSTANCE_TOPOLOGY");
 }
 
 const observers = new WeakMap<NativeAdapter, { generation: number; refresh: () => void }>();

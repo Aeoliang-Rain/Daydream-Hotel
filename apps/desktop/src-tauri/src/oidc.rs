@@ -1,11 +1,9 @@
 use super::*;
 use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
 use sha2::Sha512;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
-};
+use tokio::net::TcpListener;
+#[path = "oidc_proxy.rs"]
+mod proxy;
 const CLIENT: &str = "daydream-native";
 const CALLBACK: &str = "/oauth/callback";
 
@@ -59,7 +57,7 @@ impl Transaction {
                 && !callback.contains('#'),
         )?;
         let url = Url::parse(callback).map_err(|_| DENY)?;
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, String> = HashMap::new();
         for (k, v) in url.query_pairs() {
             require(map.insert(k.into_owned(), v.into_owned()).is_none())?
         }
@@ -80,29 +78,61 @@ pub(super) async fn listen() -> Res<(TcpListener, String)> {
     require(port >= 1024)?;
     Ok((l, format!("http://127.0.0.1:{port}{CALLBACK}")))
 }
-async fn receive(l: TcpListener) -> Res<String> {
-    let addr = l.local_addr().map_err(|_| NET)?;
-    let (mut stream, peer) = l.accept().await.map_err(|_| NET)?;
-    require(peer.ip().is_loopback())?;
-    let mut data = Vec::new();
-    while !data.ends_with(b"\r\n\r\n") {
-        require(data.len() < 8192)?;
-        data.push(stream.read_u8().await.map_err(|_| NET)?);
+fn with_auth(req: reqwest::RequestBuilder, header: &Option<Header>) -> reqwest::RequestBuilder {
+    match header {
+        Some(header) => req.header(header.0.as_str(), header.1.as_str()),
+        None => req,
     }
-    let mut lines = std::str::from_utf8(&data).map_err(|_| DENY)?.split("\r\n");
-    let path = lines
-        .next()
-        .and_then(|s| s.strip_prefix("GET "))
-        .and_then(|s| s.strip_suffix(" HTTP/1.1"))
-        .ok_or(DENY)?;
-    let hosts: Vec<_> = lines
-        .filter_map(|s| s.split_once(':'))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v.trim())
-        .collect();
-    require(hosts == [addr.to_string()] && path.starts_with("/oauth/callback?"))?;
-    let _=stream.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\nReturn to the app.").await;
-    Ok(format!("http://{addr}{path}"))
+}
+fn parse_issuer(issuer: &str) -> Res<Url> {
+    let url = Url::parse(issuer).map_err(|_| DENY)?;
+    require(
+        url.as_str() == issuer
+            && issuer.ends_with('/')
+            && matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+    )?;
+    Ok(url)
+}
+fn url_target(url: &Url) -> Res<String> {
+    let path = url.path();
+    require(path.starts_with('/') && !path.contains(['\r', '\n', '\\', '#']))?;
+    let mut target = path.to_owned();
+    if let Some(query) = url.query() {
+        require(!query.chars().any(|c| c.is_control() || c == '#'))?;
+        target.push('?');
+        target.push_str(query);
+    }
+    Ok(target)
+}
+pub(super) fn resolve_endpoint(
+    discovery: &Value,
+    key: &str,
+    issuer: &Url,
+    auth_origin: &str,
+) -> Res<(Url, Url)> {
+    let raw = field(discovery, key)?;
+    let declared = Url::parse(raw).map_err(|_| DENY)?;
+    let auth = Url::parse(auth_origin).map_err(|_| DENY)?;
+    let origin = declared.origin().ascii_serialization();
+    require(
+        raw == declared.as_str()
+            && matches!(declared.scheme(), "http" | "https")
+            && declared.username().is_empty()
+            && declared.password().is_none()
+            && declared.query().is_none()
+            && declared.fragment().is_none()
+            && !declared.path().contains('%')
+            && declared.path().starts_with(issuer.path())
+            && (origin == issuer.origin().ascii_serialization()
+                || origin == auth.origin().ascii_serialization()),
+    )?;
+    let actual = transport::route(auth_origin, declared.path())?;
+    Ok((declared, actual))
 }
 fn decode(s: &str) -> Res<Vec<u8>> {
     B64.decode(s).map_err(|_| DENY)
@@ -196,93 +226,107 @@ impl Host {
         api.session = None;
         let p = &api.profile;
         require(id == p.instance_id)?;
-        if p.has_custom_headers.get("auth") == Some(&true) || self.header(p, "auth")?.is_some() {
-            return Err("EXTERNAL_BROWSER_INCOMPATIBLE");
-        }
-        // Prove that a write/read/delete round trip works before opening a browser.
+        let auth_header = self.header(p, "auth")?;
+        // Prove that a write/read/delete round trip works before opening a window.
         let probe = random()?;
         self.os.write(&probe, Some(&probe))?;
         let available = self.os.read(&probe);
         self.os.write(&probe, None)?;
         require(available?.as_ref() == Some(&probe))?;
         let issuer = &p.oidc_issuer_url;
+        let issuer_url = parse_issuer(issuer)?;
         let auth = &self.net.auth;
-        let discovery = transport::json_response(auth.get(format!(
-            "{}/.well-known/openid-configuration",
-            issuer.strip_suffix('/').ok_or(DENY)?
-        )))
-        .await?;
+        let discovery_path = format!("{}.well-known/openid-configuration", issuer_url.path());
+        let discovery_url = transport::route(&p.services.auth_origin, &discovery_path)?;
+        let discovery =
+            transport::json_response(with_auth(auth.get(discovery_url), &auth_header)).await?;
         require(discovery["issuer"] == *issuer)?;
-        let endpoint = |k| -> Res<Url> {
-            let raw = field(&discovery, k)?;
-            let url = Url::parse(raw).map_err(|_| DENY)?;
-            require(
-                raw.starts_with(issuer)
-                    && url.as_str() == raw
-                    && url.origin().ascii_serialization() == p.services.auth_origin
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && !url.path().contains('%'),
-            )?;
-            Ok(url)
-        };
-        let token = endpoint("token_endpoint")?;
-        let keys = endpoint("jwks_uri")?;
+        let (auth_declared, _) = resolve_endpoint(
+            &discovery,
+            "authorization_endpoint",
+            &issuer_url,
+            &p.services.auth_origin,
+        )?;
+        let (_, token) = resolve_endpoint(
+            &discovery,
+            "token_endpoint",
+            &issuer_url,
+            &p.services.auth_origin,
+        )?;
+        let (_, keys) = resolve_endpoint(
+            &discovery,
+            "jwks_uri",
+            &issuer_url,
+            &p.services.auth_origin,
+        )?;
         let mut stop = self.at(g)?.stop.subscribe();
-        let mut android_callback = None;
-        let (tx, callback) = if cfg!(target_os = "android") {
-            let uri = self.os.app_link()?;
-            let u = Url::parse(&uri).map_err(|_| DENY)?;
-            require(
-                uri == format!("{}{CALLBACK}", u.origin().ascii_serialization())
-                    && u.scheme() == "https",
-            )?;
-            let (send, rx) = oneshot::channel();
-            android_callback = Some(send);
-            (
-                Transaction::new(id.into(), g, uri)?,
-                Box::pin(async { rx.await.map_err(|_| DENY) })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = Res<String>> + Send>>,
-            )
-        } else {
-            let (l, uri) = listen().await?;
-            (
-                Transaction::new(id.into(), g, uri)?,
-                Box::pin(receive(l))
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = Res<String>> + Send>>,
-            )
+        require(self.at(g)?.tx.is_none())?;
+        let (listener, redirect_uri) = listen().await?;
+        let tx = Transaction::new(id.into(), g, redirect_uri.clone())?;
+        let authorize_url = tx.authorization(auth_declared.clone());
+        let authorize_url = Url::parse(&authorize_url).map_err(|_| DENY)?;
+        let start_target = url_target(&authorize_url)?;
+        let auth_origin_url = Url::parse(&p.services.auth_origin).map_err(|_| DENY)?;
+        let mut public_origins = vec![
+            issuer_url.origin().ascii_serialization(),
+            auth_origin_url.origin().ascii_serialization(),
+        ];
+        let endpoint_origin = auth_declared.origin().ascii_serialization();
+        if !public_origins.contains(&endpoint_origin) {
+            public_origins.push(endpoint_origin.clone());
+        }
+        public_origins.sort();
+        public_origins.dedup();
+        let config = proxy::Config {
+            redirect_uri: redirect_uri.clone(),
+            start_target,
+            auth_origin: p.services.auth_origin.clone(),
+            public_origin: endpoint_origin,
+            public_origins,
+            auth_header: auth_header.clone(),
+            state: tx.state.clone(),
+            issuer: issuer.as_str().to_owned(),
+            instance_id: id.to_owned(),
+            client: self.net.auth.clone(),
         };
-        let url = tx.authorization(endpoint("authorization_endpoint")?);
+        let (handle, callback) = proxy::start(listener, config).await?;
         {
             let mut s = self.at(g)?;
             require(s.tx.is_none())?;
-            *self.callback.lock().map_err(|_| DENY)? = android_callback;
             s.tx = Some(tx.clone());
         }
-        let result = match self.os.launch(&url) {
+        let result = match self.os.launch(handle.entry_url()) {
             Ok(()) => tokio::select! {
                 biased;
                 _ = stop.changed() => Err(CHANGED),
-                r = tokio::time::timeout(Duration::from_secs(300), callback) => r.map_err(|_| DENY).and_then(|v|v)
+                r = tokio::time::timeout(Duration::from_secs(300), callback) => match r {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(_)) | Err(_) => Err(DENY),
+                },
             },
             Err(error) => Err(error),
         };
+        handle.stop();
+        drop(handle);
         let code = {
             let mut s = self.at(g)?;
-            self.callback.lock().map_err(|_| DENY)?.take();
             tx.consume(&mut s, result.as_deref().unwrap_or(""))?
         };
         let exchange = async {
-            let data = transport::json_response(auth.post(token).form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", CLIENT),
-                ("code", &code),
-                ("redirect_uri", &tx.exact_redirect_uri),
-                ("code_verifier", &tx.pkce_verifier_s256),
-            ]))
+            let data = transport::json_response(with_auth(
+                auth.post(token).form(&[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", CLIENT),
+                    ("code", &code),
+                    ("redirect_uri", &redirect_uri),
+                    ("code_verifier", &tx.pkce_verifier_s256),
+                ]),
+                &auth_header,
+            ))
             .await?;
             let (id_token, access) = (field(&data, "id_token")?, field(&data, "access_token")?);
-            let jwks = transport::json_response(auth.get(keys)).await?;
+            let jwks =
+                transport::json_response(with_auth(auth.get(keys), &auth_header)).await?;
             verify(id_token, access, &jwks, issuer, &tx.nonce)?;
             self.at(g)?.check(g)?;
             let session = api

@@ -5,21 +5,24 @@ import { domainToASCII } from "node:url";
 import type { InstanceServiceOrigins, RegistrationPolicy } from "@daydream/contracts";
 import { UsernameSchema } from "@daydream/contracts";
 
+function publicHost(raw: string) {
+  const u = new URL(raw);
+  const host = domainToASCII(u.hostname).toLowerCase();
+  if (
+    raw !== u.origin ||
+    u.protocol !== "https:" ||
+    isIP(host) ||
+    !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]+$/.test(host) ||
+    /(?:^|\.)(localhost|local|internal)$/.test(host)
+  )
+    throw Error();
+  return { url: u, host };
+}
 export function validateDistinctHttpsServices(services: InstanceServiceOrigins, issuer: string) {
   try {
-    const hosts = [services.platformOrigin, services.gitOrigin, services.authOrigin].map((raw) => {
-      const u = new URL(raw);
-      const host = domainToASCII(u.hostname).toLowerCase();
-      if (
-        raw !== u.origin ||
-        u.protocol !== "https:" ||
-        isIP(host) ||
-        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]+$/.test(host) ||
-        /(?:^|\.)(localhost|local|internal)$/.test(host)
-      )
-        throw Error();
-      return host;
-    });
+    const hosts = [services.platformOrigin, services.gitOrigin, services.authOrigin].map(
+      (raw) => publicHost(raw).host,
+    );
     const u = new URL(issuer);
     if (
       new Set(hosts).size !== 3 ||
@@ -35,6 +38,50 @@ export function validateDistinctHttpsServices(services: InstanceServiceOrigins, 
       throw Error();
   } catch {
     throw new Error("INVALID_INSTANCE_TOPOLOGY");
+  }
+}
+export function validateSingleOriginNativeServices(
+  services: InstanceServiceOrigins,
+  issuer: string,
+) {
+  try {
+    const origins = [services.platformOrigin, services.gitOrigin, services.authOrigin];
+    for (const raw of origins) publicHost(raw);
+    const u = new URL(issuer);
+    if (
+      new Set(origins).size !== 1 ||
+      u.origin !== services.authOrigin ||
+      u.username ||
+      u.password ||
+      u.href !== issuer ||
+      u.search ||
+      u.hash ||
+      u.pathname !== "/auth/v1/" ||
+      !issuer.endsWith("/") ||
+      /[?#]/.test(issuer)
+    )
+      throw Error();
+  } catch {
+    throw new Error("INVALID_INSTANCE_TOPOLOGY");
+  }
+}
+export function normalizeInternalOrigin(raw: string | null | undefined, key: string) {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    const normalized = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    if (
+      !["http:", "https:"].includes(u.protocol) ||
+      u.origin !== normalized ||
+      u.username ||
+      u.password ||
+      u.search ||
+      u.hash
+    )
+      throw Error();
+    return u.origin;
+  } catch {
+    throw new Error(`配置无效 ${key}`);
   }
 }
 export interface AppConfig extends InstanceServiceOrigins {
@@ -69,6 +116,9 @@ export interface AppConfig extends InstanceServiceOrigins {
   uploadDir: string;
   maxUploadSizeMb: number;
   isProduction: boolean;
+  singleOriginNative: boolean;
+  authInternalOrigin: string | null;
+  gitInternalOrigin: string | null;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -111,6 +161,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     pluginSigningPublicKey: e.PLUGIN_SIGNING_PUBLIC_KEY,
     uploadDir: resolve(e.UPLOAD_DIR ?? "./data/uploads"),
     maxUploadSizeMb: Number(e.MAX_UPLOAD_SIZE_MB ?? 15),
+    singleOriginNative: e.SINGLE_ORIGIN_NATIVE === "true",
+    authInternalOrigin: e.AUTH_INTERNAL_ORIGIN?.trim() || null,
+    gitInternalOrigin: e.GIT_INTERNAL_ORIGIN?.trim() || null,
     ...overrides,
   };
 }
@@ -126,7 +179,23 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
     }
   };
 
-  validateDistinctHttpsServices(c, c.oidcIssuerUrl);
+  check(
+    rawEnv.SINGLE_ORIGIN_NATIVE === undefined ||
+      rawEnv.SINGLE_ORIGIN_NATIVE === "" ||
+      rawEnv.SINGLE_ORIGIN_NATIVE === "true" ||
+      rawEnv.SINGLE_ORIGIN_NATIVE === "false",
+    "SINGLE_ORIGIN_NATIVE",
+  );
+  if (c.singleOriginNative) validateSingleOriginNativeServices(c, c.oidcIssuerUrl);
+  else validateDistinctHttpsServices(c, c.oidcIssuerUrl);
+  const authInternalOrigin = normalizeInternalOrigin(c.authInternalOrigin, "AUTH_INTERNAL_ORIGIN");
+  const gitInternalOrigin = normalizeInternalOrigin(c.gitInternalOrigin, "GIT_INTERNAL_ORIGIN");
+  check(
+    !c.singleOriginNative || (authInternalOrigin !== null && gitInternalOrigin !== null),
+    "INTERNAL_ORIGIN",
+  );
+  c.authInternalOrigin = authInternalOrigin;
+  c.gitInternalOrigin = gitInternalOrigin;
   check(
     c.appOrigin === c.platformOrigin &&
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.instanceId),

@@ -77,23 +77,39 @@ async function run(entry, env, ok = false) {
   return output;
 }
 try {
+  const singleOrigins = {
+    APP_ORIGIN: "https://suite.invalid",
+    AUTH_ORIGIN: "https://suite.invalid",
+    GIT_ORIGIN: "https://suite.invalid",
+    OIDC_ISSUER_URL: "https://suite.invalid/auth/v1/",
+  };
+  const invalidPatches = [
+    { GIT_ORIGIN: "https://suite.invalid:8443" },
+    { OIDC_ISSUER_URL: "https://auth.suite.invalid/auth/v1" },
+    { BOOTSTRAP_ADMIN_USERNAME: "" },
+    { BOOTSTRAP_ADMIN_USERNAME: "", BOOTSTRAP_ADMIN_OIDC_SUBJECT: "" },
+    { INSTANCE_TIMEZONE: "Bad/Zone" },
+    { BOOTSTRAP_ADMIN_USERNAME: "?" },
+    { DATABASE_URL: "pglite://memory" },
+    { SINGLE_ORIGIN_NATIVE: "yes" },
+    { SINGLE_ORIGIN_NATIVE: "true" },
+    { SINGLE_ORIGIN_NATIVE: "true", ...singleOrigins },
+    {
+      SINGLE_ORIGIN_NATIVE: "true",
+      ...singleOrigins,
+      AUTH_INTERNAL_ORIGIN: "http://rauthy:8080",
+      GIT_INTERNAL_ORIGIN: "http://forgejo:3000/path",
+    },
+  ];
   await Promise.all(
     ["index", "db/migrate", "db/seed"].map(async (entry) => {
-      for (const patch of [
-        { GIT_ORIGIN: "https://suite.invalid:8443" },
-        { OIDC_ISSUER_URL: "https://auth.suite.invalid/auth/v1" },
-        { BOOTSTRAP_ADMIN_USERNAME: "" },
-        { BOOTSTRAP_ADMIN_USERNAME: "", BOOTSTRAP_ADMIN_OIDC_SUBJECT: "" },
-        { INSTANCE_TIMEZONE: "Bad/Zone" },
-        { BOOTSTRAP_ADMIN_USERNAME: "?" },
-        { DATABASE_URL: "pglite://memory" },
-      ])
-        await run(entry, patch);
+      for (const patch of invalidPatches) await run(entry, patch);
     }),
   );
   await run("db/seed", {});
   assert.equal(hits, 0);
-  console.log("22 invalid startup cases, zero connections, no credentials logged");
+  const invalidCount = 3 * invalidPatches.length + 1;
+  console.log(`${invalidCount} invalid startup cases, zero connections, no credentials logged`);
   if (process.env.STARTUP_TEST_URL) {
     const url = new URL(process.env.STARTUP_TEST_URL);
     assert.equal(url.hostname, local);

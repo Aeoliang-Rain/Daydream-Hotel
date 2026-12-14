@@ -76,3 +76,65 @@ export function validateDistinctHttpsServices(
     !oidcIssuerUrl.endsWith("/")
   ) invalid();
 }
+
+/** 同域单入口原生模式：三个服务共用一个规范 HTTPS 源，issuer 固定保留 /auth/v1/ 与尾斜杠 */
+export function validateSingleOriginNativeServices(
+  services: InstanceServiceOrigins,
+  oidcIssuerUrl: string,
+  allowTestHosts = false,
+): void {
+  const invalid = () => {
+    throw new Error("INVALID_INSTANCE_TOPOLOGY");
+  };
+  function parse(input: string) {
+    try {
+      const url = new URL(input);
+      if (
+        url.protocol !== "https:" ||
+        url.username ||
+        url.password ||
+        /[?#\\\s]/.test(input)
+      ) return invalid();
+      return url;
+    } catch {
+      return invalid();
+    }
+  }
+  if (!services) invalid();
+  const origins = [services.platformOrigin, services.gitOrigin, services.authOrigin];
+  if (new Set(origins).size !== 1) invalid();
+  const parsed = origins.map((raw) => {
+    const url = parse(raw);
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (raw !== url.origin || url.pathname !== "/" || !host || host.endsWith(".")) return invalid();
+    if (!allowTestHosts) {
+      if (host.startsWith("[")) {
+        if (!/^\[[23][0-9a-f]{3}:/.test(host) || host.startsWith("[2001:db8:")) return invalid();
+      } else if (/^\d+(\.\d+){3}$/.test(host)) {
+        const [a = 0, b = 0] = host.split(".").map(Number);
+        if (
+          [0, 10, 127].includes(a) ||
+          a >= 224 ||
+          (a === 100 && b >= 64 && b < 128) ||
+          (a === 169 && b === 254) ||
+          (a === 172 && b >= 16 && b < 32) ||
+          (a === 192 && b === 168) ||
+          (a === 198 && (b === 18 || b === 19))
+        )
+          return invalid();
+      } else if (!host.includes(".") || /\.(localhost|local|internal|test)$/.test(host)) {
+        return invalid();
+      }
+    }
+    return host;
+  });
+  const issuer = parse(oidcIssuerUrl);
+  if (
+    parsed.length !== 3 ||
+    issuer.origin !== services.authOrigin ||
+    issuer.href !== oidcIssuerUrl ||
+    issuer.pathname !== "/auth/v1/" ||
+    !oidcIssuerUrl.endsWith("/")
+  )
+    invalid();
+}

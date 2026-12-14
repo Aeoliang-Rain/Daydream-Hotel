@@ -21,6 +21,7 @@ const settings = z
       .object({
         instanceId: z.string().uuid(),
         gitOrigin: z.string().url(),
+        internalOrigin: z.string().url().optional(),
         readToken: secret,
         adminToken: secret,
         publisherToken: secret,
@@ -78,8 +79,13 @@ export async function environmentBindings(db: AppDatabase, config: AppConfig) {
     revocations: typeof revocations;
     quota: typeof quota;
   } = { revocations, quota };
+  const internalOrigin = config.gitInternalOrigin ?? input.config.internalOrigin;
   const control: ForgeControl = {
     ...input,
+    config: {
+      ...input.config,
+      ...(internalOrigin ? { internalOrigin } : {}),
+    },
     directory: config.uploadDir,
     quota,
     sources: input.sources as ForgeControl["sources"],

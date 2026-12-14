@@ -151,7 +151,9 @@ export function forgePackagePublisher(
       .object({ id: z.string().transform(decStr) })
       .parse(await api.json(`/orgs/${packageOrg}`, config.publisherToken));
     ensure(owner.id === orgId);
-    const url = `${config.gitOrigin}/api/packages/${packageOrg}/generic/${safePart(slug)}/${encodeURIComponent(version)}/${digest}.json`;
+    const url = api.endpoint(
+      `/api/packages/${packageOrg}/generic/${safePart(slug)}/${encodeURIComponent(version)}/${digest}.json`,
+    );
     const request = (method: string) =>
       fetch(url, {
         method,

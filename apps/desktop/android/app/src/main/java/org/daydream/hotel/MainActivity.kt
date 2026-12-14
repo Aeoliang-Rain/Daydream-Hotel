@@ -3,12 +3,9 @@ package org.daydream.hotel
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.verify.domain.DomainVerificationManager
-import android.content.pm.verify.domain.DomainVerificationUserState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.security.keystore.*
@@ -40,7 +37,6 @@ class MainActivity : Activity() {
     private external fun beginShare(id: String, generation: Long, mime: String, deadline: Long): Boolean
     private external fun finishShare(id: String, data: ByteArray?)
     private external fun expireShares()
-    private external fun callback(url: String)
     private external fun offline()
     private external fun stop()
     private val networkListener = object : ConnectivityManager.NetworkCallback() {
@@ -107,15 +103,6 @@ class MainActivity : Activity() {
         handle(intent, savedInstanceState != null)
     }
 
-    private fun appLink(): String {
-        check(Build.VERSION.SDK_INT >= 31)
-        val domain = BuildConfig.APP_LINK_HOST
-        val state = getSystemService(DomainVerificationManager::class.java).getDomainVerificationUserState(packageName)
-        check(!domain.endsWith(".invalid") && state?.isLinkHandlingAllowed == true &&
-            state.hostToStateMap[domain] == DomainVerificationUserState.DOMAIN_STATE_VERIFIED)
-        return "https://$domain/oauth/callback"
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (active) handle(intent)
@@ -125,10 +112,6 @@ class MainActivity : Activity() {
         return cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
     }
     private fun handle(input: Intent, restored: Boolean = false) {
-        if (input.action == Intent.ACTION_VIEW) {
-            val url = input.dataString ?: return
-            if (runCatching { url.substringBefore('?') == appLink() }.getOrDefault(false)) callback(url)
-        }
         if (input.action != Intent.ACTION_SEND) return
         val task = inbox.receive(input,
             restored || input.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)
@@ -254,14 +237,25 @@ class MainActivity : Activity() {
             "edit" -> dialog(message.getString("data"), true)
             "confirm" -> dialog(message.getString("data"), false)
             "launch" -> {
-                val uri = Uri.parse(message.getString("data"))
-                check(uri.scheme == "https")
-                val browser = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
-                val target = browser.resolveActivity(packageManager) ?: error("Browser unavailable")
-                startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(target.packageName).addCategory(Intent.CATEGORY_BROWSABLE))
+                val url = message.getString("data")
+                check(loopbackPort(url) != null)
+                val intent = Intent(this, AuthLoginActivity::class.java)
+                    .putExtra(AuthLoginActivity.EXTRA_URL, url)
+                runOnUiThread { runCatching { startActivity(intent) } }
                 "ok"
             }
-            "appLink" -> appLink()
+            "repository" -> {
+                val payload = message.getJSONObject("data")
+                val url = payload.getString("url")
+                val origin = payload.getString("origin")
+                val port = loopbackPort(url) ?: error("Invalid repository origin")
+                check(origin == "http://127.0.0.1:$port" && sameLoopback(url, port))
+                val intent = Intent(this, RepositoryActivity::class.java)
+                    .putExtra(RepositoryActivity.EXTRA_URL, url)
+                    .putExtra(RepositoryActivity.EXTRA_ORIGIN, origin)
+                runOnUiThread { runCatching { startActivity(intent) } }
+                "ok"
+            }
             "reply" -> {
                 val g = data!!.getLong(0)
                 val packet = data.getJSONObject(1)

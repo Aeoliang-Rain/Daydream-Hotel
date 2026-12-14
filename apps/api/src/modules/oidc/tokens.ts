@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AppConfig } from "../../config.js";
 import { matches } from "../../lib/auth.js";
 import { AppException } from "../../lib/http.js";
+import { internalServiceUrl } from "../../lib/internal-url.js";
 export const web = "daydream-web",
   native = "daydream-native";
 export const rejected = () => new AppException("AUTH_REQUIRED", "无法验证身份凭据");
@@ -20,6 +21,9 @@ export async function request(url: string, init: RequestInit = {}) {
     throw rejected();
   }
 }
+export function authEndpoint(c: Pick<AppConfig, "authOrigin" | "authInternalOrigin">, url: string) {
+  return internalServiceUrl(c.authOrigin, c.authInternalOrigin, url);
+}
 export async function discover(c: AppConfig) {
   const issuer = c.oidcIssuerUrl;
   const meta = z
@@ -29,18 +33,37 @@ export async function discover(c: AppConfig) {
       token_endpoint: z.string(),
       jwks_uri: z.string(),
       introspection_endpoint: z.literal(`${issuer}oidc/introspect`),
+      userinfo_endpoint: z.string().optional(),
+      end_session_endpoint: z.string().optional(),
+      revocation_endpoint: z.string().optional(),
     })
-    .safeParse(await request(`${issuer.replace(/\/$/, "")}/.well-known/openid-configuration`));
+    .safeParse(
+      await request(
+        authEndpoint(c, `${issuer.replace(/\/$/, "")}/.well-known/openid-configuration`),
+      ),
+    );
   if (!meta.success) throw rejected();
-  for (const url of [
+  const endpoints = [
     meta.data.authorization_endpoint,
     meta.data.token_endpoint,
     meta.data.jwks_uri,
-  ]) {
+    meta.data.userinfo_endpoint,
+    meta.data.end_session_endpoint,
+    meta.data.revocation_endpoint,
+  ].filter((url): url is string => url !== undefined);
+  for (const url of endpoints) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw rejected();
+    }
     if (
       !url.startsWith(issuer) ||
-      new URL(url).href !== url ||
-      new URL(url).origin !== c.authOrigin
+      parsed.href !== url ||
+      parsed.origin !== c.authOrigin ||
+      parsed.search ||
+      parsed.hash
     )
       throw rejected();
   }
@@ -54,8 +77,10 @@ export async function verifyPair(
   idToken: string,
   accessToken: string,
   nonce?: string,
+  c?: Pick<AppConfig, "authOrigin" | "authInternalOrigin">,
 ) {
-  const keys = createRemoteJWKSet(new URL(meta.jwks_uri), { timeoutDuration: 5000 });
+  const jwksUrl = new URL(c ? authEndpoint(c, meta.jwks_uri) : meta.jwks_uri);
+  const keys = createRemoteJWKSet(jwksUrl, { timeoutDuration: 5000 });
   async function verify(token: string, use: "Id" | "Bearer") {
     try {
       const { payload: p, protectedHeader } = await jwtVerify(token, keys, {
@@ -112,7 +137,7 @@ export async function introspect(
   subject: string,
   last: Date | null,
 ) {
-  const body = await request(meta.introspection_endpoint, {
+  const body = await request(authEndpoint(c, meta.introspection_endpoint), {
     method: "POST",
     headers: { authorization: basic(c.introspectionClientId, c.introspectionSecret) },
     body: new URLSearchParams({ token }),

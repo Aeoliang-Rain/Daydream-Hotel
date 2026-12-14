@@ -99,19 +99,16 @@ export async function promote(
       Buffer.from("0000"),
       pack,
     ]);
-    const response = await fetch(
-      `${client.config.gitOrigin + path.slice(6)}.git/git-receive-pack`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(30000),
-        redirect: "error",
-        headers: {
-          "Content-Type": "application/x-git-receive-pack-request",
-          Authorization: `Basic ${Buffer.from(`x-access-token:${client.config.adminToken}`).toString("base64")}`,
-        },
-        body: new Uint8Array(input),
+    const response = await fetch(`${client.serviceOrigin}${path.slice(6)}.git/git-receive-pack`, {
+      method: "POST",
+      signal: AbortSignal.timeout(30000),
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/x-git-receive-pack-request",
+        Authorization: `Basic ${Buffer.from(`x-access-token:${client.config.adminToken}`).toString("base64")}`,
       },
-    );
+      body: new Uint8Array(input),
+    });
     const report = lines(await bounded(response, 65536));
     ensure(report.length === 2 && report[0] === "unpack ok" && report[1] === `ok ${target}`);
     return { sha, ref: target };

@@ -1,27 +1,162 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Child, Command, Stdio},
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_runtime_wry::{tao, wry};
 use webview2_com::{
-    take_pwstr, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
+    take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     core::{w, HSTRING, PWSTR},
     Win32::{
         Security::Credentials::*,
-        UI::{Controls::Dialogs::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+        UI::{Controls::Dialogs::*, WindowsAndMessaging::*},
     },
 };
 use wry::WebViewExtWindows;
 const DOCUMENT: &str = "http://tauri.localhost/native.html";
+const AUTH_CALLBACK: &str = "/oauth/callback";
+#[derive(Clone)]
+struct WebBase {
+    scheme: String,
+    host: String,
+    port: u16,
+    prefix: String,
+}
+impl WebBase {
+    fn parse(raw: &str) -> Res<Self> {
+        let url = transport::base_url(raw)?;
+        let host = url.host_str().ok_or(DENY)?;
+        let prefix = url.path().trim_end_matches('/').to_owned();
+        require(prefix.is_empty() || prefix.starts_with('/'))?;
+        Ok(Self {
+            scheme: url.scheme().into(),
+            host: host.into(),
+            port: url.port_or_known_default().ok_or(DENY)?,
+            prefix,
+        })
+    }
+    fn same_origin(&self, other: &Self) -> bool {
+        self.scheme == other.scheme && self.host == other.host && self.port == other.port
+    }
+    fn allows_url(&self, raw: &str) -> Option<Url> {
+        let url = Url::parse(raw).ok()?;
+        let path = url.path();
+        let lower = path.to_ascii_lowercase();
+        if url.scheme() != self.scheme
+            || url.host_str()? != self.host
+            || url.port_or_known_default() != Some(self.port)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || path.contains('\\')
+            || path.chars().any(|c| c.is_control() || c.is_whitespace())
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower.contains("%2e")
+        {
+            return None;
+        }
+        if !self.prefix.is_empty()
+            && path != self.prefix
+            && !path.starts_with(&format!("{}/", self.prefix))
+        {
+            return None;
+        }
+        Some(url)
+    }
+    fn allows(&self, raw: &str) -> bool {
+        self.allows_url(raw).is_some()
+    }
+}
+fn git_scope(p: &Profile) -> Res<(WebBase, Vec<WebBase>)> {
+    let base = WebBase::parse(&p.services.git_origin)?;
+    let others = [&p.services.platform_origin, &p.services.auth_origin]
+        .into_iter()
+        .filter_map(|raw| WebBase::parse(raw).ok())
+        .filter(|other| other.same_origin(&base))
+        .collect();
+    Ok((base, others))
+}
+fn git_allowed(base: &WebBase, others: &[WebBase], raw: &str) -> bool {
+    base.allows(raw)
+        && !others
+            .iter()
+            .any(|other| other.prefix.len() > base.prefix.len() && other.allows(raw))
+}
+fn plain_url(raw: &str) -> bool {
+    !raw.contains('\\') && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+fn loopback_origin(url: &str) -> Res<String> {
+    require(url.starts_with("http://127.0.0.1:") && plain_url(url))?;
+    let parsed = Url::parse(url).map_err(|_| DENY)?;
+    let port = parsed.port().ok_or(DENY)?;
+    let origin = format!("http://127.0.0.1:{port}");
+    require(
+        port >= 1024
+            && parsed.scheme() == "http"
+            && parsed.host_str() == Some("127.0.0.1")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.fragment().is_none()
+            && parsed.path().len() > 1
+            && parsed.origin().ascii_serialization() == origin,
+    )?;
+    Ok(origin)
+}
+fn same_loopback(raw: &str, origin: &str) -> bool {
+    plain_url(raw)
+        && Url::parse(raw).is_ok_and(|url| {
+            url.origin().ascii_serialization() == origin
+                && url.scheme() == "http"
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+fn is_callback(raw: &str, origin: &str) -> bool {
+    plain_url(raw)
+        && Url::parse(raw).is_ok_and(|url| {
+            url.origin().ascii_serialization() == origin
+                && url.scheme() == "http"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == AUTH_CALLBACK
+        })
+}
+fn cleanup_profile(path: &std::path::Path) {
+    for _ in 0..40 {
+        if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+struct AuthChild {
+    child: Arc<Mutex<Child>>,
+    _input: Mutex<ChildStdin>,
+    profile: PathBuf,
+}
 struct Windows {
     app: tauri::AppHandle,
     dir: PathBuf,
     repos: Mutex<Vec<Arc<Mutex<Child>>>>,
+    auth: Mutex<Vec<Arc<AuthChild>>>,
+}
+impl Windows {
+    fn close_auth(&self) {
+        let children: Vec<_> = self.auth.lock().unwrap().drain(..).collect();
+        for slot in children {
+            terminate(&slot.child);
+            cleanup_profile(&slot.profile);
+        }
+    }
 }
 fn terminate(child: &Mutex<Child>) {
     let mut child = child.lock().unwrap();
@@ -105,14 +240,69 @@ impl Platform for Windows {
         }
     }
     fn launch(&self, url: &str) -> Res<()> {
-        require(url.starts_with("https://"))?;
-        require(
-            unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOW) }.0
-                as isize
-                > 32,
-        )
+        let _ = loopback_origin(url)?;
+        self.close_auth();
+        let root = self.dir.join("auth-webview-profiles");
+        std::fs::create_dir_all(&root).map_err(|_| STORE)?;
+        let profile = root.join(random()?);
+        let profile_text = profile.to_str().ok_or(STORE)?.to_owned();
+        std::fs::create_dir_all(&profile).map_err(|_| STORE)?;
+        let mut child = match Command::new(std::env::current_exe().map_err(|_| DENY)?)
+            .arg("--auth")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                cleanup_profile(&profile);
+                return Err(DENY);
+            }
+        };
+        let Some(mut input) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup_profile(&profile);
+            return Err(DENY);
+        };
+        if writeln!(input, "{}", json!({"url": url, "profile": profile_text})).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup_profile(&profile);
+            return Err(DENY);
+        }
+        let slot = Arc::new(AuthChild {
+            child: Arc::new(Mutex::new(child)),
+            _input: Mutex::new(input),
+            profile,
+        });
+        self.auth.lock().unwrap().push(slot.clone());
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || loop {
+            let exited = {
+                let mut child = slot.child.lock().unwrap();
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => true,
+                    Ok(None) => false,
+                }
+            };
+            if exited {
+                cleanup_profile(&slot.profile);
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(300) {
+                terminate(&slot.child);
+                cleanup_profile(&slot.profile);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        Ok(())
     }
     fn repo(&self, g: u64, p: &Profile, url: &str, _: Option<Header>) -> Res<()> {
+        let (scope, others) = git_scope(p)?;
+        require(git_allowed(&scope, &others, url))?;
         let mut child = Command::new(std::env::current_exe().map_err(|_| DENY)?)
             .arg("--repository")
             .stdin(Stdio::piped())
@@ -172,6 +362,7 @@ impl Platform for Windows {
         for child in self.repos.lock().unwrap().drain(..) {
             terminate(&child);
         }
+        self.close_auth();
     }
     fn post(&self, packet: Value, g: u64) {
         let Some(main) = self.app.get_webview_window("main") else {
@@ -247,12 +438,17 @@ pub fn run() {
         let _ = repository();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--auth") {
+        let _ = auth_window();
+        return;
+    }
     let app = tauri::Builder::default()
         .setup(|app| {
             let os = Arc::new(Windows {
                 app: app.handle().clone(),
                 dir: app.path().app_local_data_dir()?,
                 repos: Default::default(),
+                auth: Default::default(),
             });
             let host = Host::new(os.clone())?;
             app.manage(host.clone());
@@ -329,7 +525,17 @@ fn download(url: String) -> Res<()> {
         .map_err(|_| DENY)?;
     let rt = tokio::runtime::Runtime::new().map_err(|_| NET)?;
     let bytes = rt.block_on(async {
-        let request = transport::Clients::new()?.git.get(url);
+        let client = if url.starts_with("https://") {
+            transport::Clients::new()?.git
+        } else {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .map_err(|_| NET)?
+        };
+        let request = client.get(url.as_str());
         let request = granted("request", |header| match header {
             Some(h) => request.header(h.0, h.1),
             None => request,
@@ -348,18 +554,17 @@ fn repository() -> Res<()> {
     std::io::stdin().read_line(&mut init).map_err(|_| DENY)?;
     let (p, url): (Profile, String) = serde_json::from_str(&init).map_err(|_| DENY)?;
     p.validate()?;
-    let origin = p.services.git_origin;
-    let allowed = move |s: &str| {
-        Url::parse(s).is_ok_and(|u| {
-            u.origin().ascii_serialization() == origin
-                && u.username().is_empty()
-                && u.password().is_none()
-        })
-    };
-    require(allowed(&url))?;
+    let (base, others) = git_scope(&p)?;
+    require(git_allowed(&base, &others, &url))?;
+    let allowed = move |raw: &str| git_allowed(&base, &others, raw);
+    let scope = format!(
+        "{:x}",
+        Sha256::digest(format!("{}|{}", p.instance_id, p.services.git_origin))
+    );
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(STORE)?)
         .join("DaydreamHotel/git-webview-profiles")
-        .join(p.instance_id);
+        .join(p.instance_id.as_str())
+        .join(scope);
     std::fs::create_dir_all(&dir).map_err(|_| STORE)?;
     let mut context = wry::WebContext::new(Some(dir));
     let loop_ = tao::event_loop::EventLoop::new();
@@ -430,6 +635,171 @@ fn repository() -> Res<()> {
             }
         ) {
             *flow = tao::event_loop::ControlFlow::Exit;
+        }
+    })
+}
+fn auth_window() -> Res<()> {
+    // Standalone restricted Wry window: no Tauri, IPC, bridge or injected script.
+    let mut init = String::new();
+    std::io::stdin().read_line(&mut init).map_err(|_| DENY)?;
+    let input: Value = serde_json::from_str(&init).map_err(|_| DENY)?;
+    init.zeroize();
+    let url = input["url"].as_str().ok_or(DENY)?;
+    let entry = url.to_owned();
+    let origin = loopback_origin(url)?;
+    let cancel_url = format!("{origin}/oauth/callback?error=access_denied");
+    // Closing the inherited stdin pipe means the parent is gone: fail closed.
+    std::thread::spawn(|| {
+        let mut sink = [0u8; 64];
+        loop {
+            match std::io::stdin().read(&mut sink) {
+                Ok(0) | Err(_) => std::process::exit(1),
+                Ok(_) => {}
+            }
+        }
+    });
+    let profile = PathBuf::from(input["profile"].as_str().ok_or(DENY)?);
+    require(
+        profile.is_absolute()
+            && profile
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                == Some("auth-webview-profiles")
+            && profile.components().all(|part| {
+                !matches!(
+                    part,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            }),
+    )?;
+    std::fs::create_dir_all(&profile).map_err(|_| STORE)?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let finished = closed.clone();
+    let callback_seen = Arc::new(AtomicBool::new(false));
+    let callback_started = callback_seen.clone();
+    let callback_done = callback_seen.clone();
+    let callback_watch = callback_seen.clone();
+    let cancel_mode = Arc::new(AtomicBool::new(false));
+    let cancel_check = cancel_mode.clone();
+    let entry_ready = Arc::new(AtomicBool::new(false));
+    let entry_nav = entry_ready.clone();
+    let callback_origin = origin.clone();
+    let callback_check = origin.clone();
+    let resources_origin = origin;
+    let navigation = move |raw: &str| {
+        if is_callback(raw, &callback_origin) {
+            callback_started.store(true, Ordering::SeqCst);
+        } else if raw != entry && same_loopback(raw, &callback_origin) {
+            entry_nav.store(true, Ordering::SeqCst);
+        }
+        same_loopback(raw, &callback_origin)
+    };
+    let resources = move |raw: &str| same_loopback(raw, &resources_origin);
+    let mut context = wry::WebContext::new(Some(profile));
+    let loop_ = tao::event_loop::EventLoop::new();
+    let window = tao::window::WindowBuilder::new()
+        .with_title("Daydream Hotel")
+        .with_inner_size(tao::dpi::LogicalSize::new(520.0, 720.0))
+        .build(&loop_)
+        .map_err(|_| DENY)?;
+    let view = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_devtools(false)
+        .with_navigation_handler(move |target| navigation(&target))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .build(&window)
+        .map_err(|_| DENY)?;
+    let core = view.webview();
+    let mut resource_token = 0;
+    let mut navigation_token = 0;
+    unsafe {
+        core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+            .map_err(|_| DENY)?;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, event| {
+                let result = (|| -> windows::core::Result<()> {
+                    let Some(event) = event else {
+                        std::process::exit(1);
+                    };
+                    let request = event.Request()?;
+                    let mut uri = PWSTR::null();
+                    request.Uri(&mut uri)?;
+                    if !resources(&take_pwstr(uri)) {
+                        request.SetUri(w!("about:blank"))?;
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    std::process::exit(1);
+                }
+                Ok(())
+            })),
+            &mut resource_token,
+        )
+        .map_err(|_| DENY)?;
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
+                let loaded = sender.as_ref().is_some_and(|sender| {
+                    source(sender).is_ok_and(|uri| is_callback(&uri, &callback_check))
+                });
+                if loaded
+                    || (!cancel_check.load(Ordering::SeqCst)
+                        && callback_done.load(Ordering::SeqCst))
+                {
+                    finished.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            })),
+            &mut navigation_token,
+        )
+        .map_err(|_| DENY)?;
+    }
+    view.load_url(url).map_err(|_| DENY)?;
+    let mut cancel_started: Option<std::time::Instant> = None;
+    let mut cancel_sent = false;
+    let mut drain_started: Option<std::time::Instant> = None;
+    loop_.run(move |event, _, flow| {
+        let _keep = (&window, &view, &context);
+        *flow = tao::event_loop::ControlFlow::Wait;
+        if closed.load(Ordering::SeqCst) {
+            *flow = tao::event_loop::ControlFlow::Exit;
+            return;
+        }
+        if matches!(
+            event,
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::CloseRequested,
+                ..
+            }
+        ) {
+            let now = std::time::Instant::now();
+            if cancel_started.is_none() && drain_started.is_none() {
+                if callback_watch.load(Ordering::SeqCst) {
+                    drain_started = Some(now);
+                } else {
+                    cancel_mode.store(true, Ordering::SeqCst);
+                    cancel_started = Some(now);
+                }
+            }
+        }
+        if cancel_started.is_some() && !cancel_sent && entry_ready.load(Ordering::SeqCst) {
+            cancel_sent = true;
+            if view.load_url(&cancel_url).is_err() {
+                *flow = tao::event_loop::ControlFlow::Exit;
+                return;
+            }
+        }
+        let now = std::time::Instant::now();
+        let deadline = cancel_started
+            .or(drain_started)
+            .map(|started| started + Duration::from_secs(2));
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            *flow = tao::event_loop::ControlFlow::Exit;
+        } else if deadline.is_some() || callback_watch.load(Ordering::SeqCst) {
+            *flow = tao::event_loop::ControlFlow::WaitUntil(
+                now + Duration::from_millis(50),
+            );
         }
     })
 }

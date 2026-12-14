@@ -35,6 +35,24 @@ function quarantine(signal?: AbortSignal | null): never {
   clearLocalSession();
   return lock(signal);
 }
+function validBaseUrl(raw: string) {
+  if (!raw || /[\p{Cc}?#]/u.test(raw)) return;
+  try {
+    const url = new URL(raw);
+    if (
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      !url.hostname ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      return;
+    return url;
+  } catch {
+    return;
+  }
+}
 function fingerprint(snapshot: SafeConnectionSnapshot) {
   const { instanceId, connectionGeneration, profile } = snapshot;
   if (
@@ -42,8 +60,7 @@ function fingerprint(snapshot: SafeConnectionSnapshot) {
     connectionGeneration < 1 ||
     !instanceId ||
     profile.instanceId !== instanceId ||
-    !profile.services.platformOrigin.startsWith("https://") ||
-    new URL(profile.services.platformOrigin).origin !== profile.services.platformOrigin
+    !validBaseUrl(profile.services.platformOrigin)
   )
     throw Error();
   return JSON.stringify([instanceId, profile.services.platformOrigin, connectionGeneration]);
@@ -56,9 +73,8 @@ export function clearLocalSession() {
   for (const fn of resets) fn();
 }
 export function configureDaydreamSdk(next: Partial<SdkClientConfig>) {
-  const base = (next.apiBaseUrl ?? "").replace(/\/$/, "");
-  if (base && (new URL(base).origin !== base || !/^https?:\/\//.test(base)))
-    throw new Error("无效 API 源");
+  const base = (next.apiBaseUrl ?? "").replace(/\/+$/, "");
+  if (base && !validBaseUrl(base)) throw new Error("无效 API 源");
   const max = next.maxUploadSizeMb ?? 15;
   if (!Number.isInteger(max) || max < 1 || max > 25)
     throw new Error("上传上限必须为 1 至 25 MiB 的整数");
@@ -148,7 +164,8 @@ function encodeBody(bytes: ArrayBuffer) {
 async function transport(
   input: string,
   init: RequestInit,
-  kind: "json" | "pages" | "file" | "chat",
+  kind: "json" | "pages" | "file" | "chat" | "raw",
+  maxBytes = 0,
 ) {
   const epoch = reconfigureEpoch;
   const assertConfig = () => {
@@ -167,6 +184,14 @@ async function transport(
   )
     throw new Error("聊天媒体地址无效");
   if (kind === "file" && (!file || method !== "GET")) throw new Error("文件地址无效");
+  if (
+    kind === "raw" &&
+    (method !== "GET" ||
+      !/^\/api\/v1\/catalog(?:\/|$)/.test(route) ||
+      !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 1)
+  )
+    throw new Error("目录地址无效");
   const { signal } = init;
   signal?.throwIfAborted();
   const bridge = nativeHost();
@@ -225,10 +250,11 @@ async function transport(
       const { status, headers: responseHeaders, bodyBase64 } = result;
       if (typeof bodyBase64 !== "string") throw Error();
       const bytes = Uint8Array.from(atob(bodyBase64), (ch) => ch.charCodeAt(0));
+      const noContent = kind === "raw" && status === 204;
       // Even an empty ArrayBuffer counts as a body. These endpoints always
       // require an envelope or a marked download, never a bodyless response.
       if (
-        invalidResponseStatus(status) ||
+        (invalidResponseStatus(status) && !noContent) ||
         !responseHeaders ||
         typeof responseHeaders !== "object" ||
         Array.isArray(responseHeaders) ||
@@ -236,7 +262,9 @@ async function transport(
       ) {
         throw new Error("无效的原生桥响应");
       }
-      res = new Response(bytes, { status, headers: responseHeaders });
+      res = noContent
+        ? new Response(null, { status, headers: responseHeaders })
+        : new Response(bytes, { status, headers: responseHeaders });
     } catch (error) {
       // A late failure from an old session must not lock the new session.
       assertSession();
@@ -260,10 +288,24 @@ async function transport(
     });
   }
   assertSession();
-  if (res.redirected || invalidResponseStatus(res.status)) lock(signal);
+  const rawNoContent = kind === "raw" && res.status === 204;
+  if (res.redirected || (invalidResponseStatus(res.status) && !rawNoContent)) lock(signal);
   const mime = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   let result: unknown;
-  if (kind === "chat" && res.ok) {
+  if (kind === "raw") {
+    if (rawNoContent) {
+      result = new Uint8Array();
+    } else if (res.status === 200) {
+      const length = res.headers.get("content-length");
+      if (length !== null && (!/^(?:0|[1-9]\d*)$/.test(length) || Number(length) > maxBytes))
+        throw new Error("CATALOG_UNAVAILABLE");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length > maxBytes) throw new Error("CATALOG_UNAVAILABLE");
+      result = bytes;
+    } else {
+      throw new Error("CATALOG_UNAVAILABLE");
+    }
+  } else if (kind === "chat" && res.ok) {
     if (mime !== "application/octet-stream") lock(signal);
     result = await res.blob();
   } else if (kind === "file" && res.ok) {
@@ -375,6 +417,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 }
 export async function apiFetchPaginated<T>(path: string, init: RequestInit = {}) {
   return (await transport(path, init, "pages")) as Pick<ApiPaginatedSuccess<T>, "data" | "meta">;
+}
+export async function apiFetchBytes(path: string, maxBytes: number, signal?: AbortSignal) {
+  return (await transport(path, { signal }, "raw", maxBytes)) as Uint8Array;
 }
 export type AssetOptions = {
   callerScope?: string;

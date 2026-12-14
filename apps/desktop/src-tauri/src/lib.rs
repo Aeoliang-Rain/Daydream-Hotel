@@ -115,18 +115,28 @@ impl Profile {
         Ok(())
     }
     fn key(&self, service: &str) -> String {
-        format!(
-            "{:x}-{}",
+        let fields = [
+            self.instance_id.as_str(),
+            self.services.platform_origin.as_str(),
+            self.services.git_origin.as_str(),
+            self.services.auth_origin.as_str(),
+            self.oidc_issuer_url.as_str(),
+        ];
+        let digest = if fields.iter().any(|field| field.contains('|')) {
+            let mut hash = Sha256::new();
+            hash.update(b"daydream.profile-key.v2\0");
+            for field in fields {
+                hash.update((field.len() as u64).to_be_bytes());
+                hash.update(field.as_bytes());
+            }
+            hash.finalize()
+        } else {
             Sha256::digest(format!(
                 "{}|{}|{}|{}|{}",
-                self.instance_id,
-                self.services.platform_origin,
-                self.services.git_origin,
-                self.services.auth_origin,
-                self.oidc_issuer_url
-            )),
-            service
-        )
+                fields[0], fields[1], fields[2], fields[3], fields[4]
+            ))
+        };
+        format!("{:x}-{}", digest, service)
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -190,9 +200,6 @@ trait Platform: Send + Sync {
     fn launch(&self, url: &str) -> Res<()>;
     fn repo(&self, g: u64, p: &Profile, url: &str, header: Option<Header>) -> Res<()>;
     fn post(&self, packet: Value, generation: u64);
-    fn app_link(&self) -> Res<String> {
-        Err(DENY)
-    }
 }
 #[derive(Clone)]
 struct Frame {
@@ -336,7 +343,6 @@ impl State {
     }
 }
 struct Host {
-    callback: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
     os: Arc<dyn Platform>,
     state: Mutex<State>,
     net: transport::Clients,
@@ -385,7 +391,6 @@ impl Host {
             }
         }
         Ok(Arc::new(Self {
-            callback: Mutex::new(None),
             os,
             net: transport::Clients::new()?,
             state: Mutex::new(State {
@@ -472,16 +477,24 @@ impl Host {
         let mut profiles = s.profiles.clone();
         let mut p = profile;
         p.validate()?;
-        // Never let JS or a missing entry erase a native requirement.
+        // Never let JS or a missing entry erase a native requirement. A changed
+        // credential key starts with fresh requirements from its own entries.
         let previous = profiles.entries.get(&p.instance_id);
         let mut flags = HashMap::new();
         for service in ["platform", "auth", "git"] {
-            if previous.is_some_and(|v| v.has_custom_headers.get(service) == Some(&true)) {
-                p.has_custom_headers.insert(service.into(), true);
+            let same_key = previous.is_some_and(|v| v.key(service) == p.key(service));
+            if same_key {
+                if previous.is_some_and(|v| v.has_custom_headers.get(service) == Some(&true)) {
+                    p.has_custom_headers.insert(service.into(), true);
+                }
+            } else {
+                p.has_custom_headers.remove(service);
             }
             flags.insert(service.into(), self.header(&p, service)?.is_some());
         }
         p.has_custom_headers = flags;
+        let old_key = s.active().ok().map(|v| v.key("session"));
+        let new_key = p.key("session");
         profiles.active = p.instance_id.clone();
         profiles.entries.insert(profiles.active.clone(), p);
         persist(
@@ -489,19 +502,30 @@ impl Host {
             "profiles.json",
             &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
         )?;
-        let erased = self.erase_session(&mut s);
+        let erased = self.erase_session(&mut s).and_then(|()| {
+            if old_key.as_deref() == Some(new_key.as_str())
+                || self.os.read(&new_key)?.is_none()
+            {
+                Ok(())
+            } else {
+                self.erase_session_key(&new_key)
+            }
+        });
         s.profiles = profiles;
         let snap = s.invalidate(&*self.os, reason);
         erased.map(|_| snap)
     }
+    fn erase_session_key(&self, key: &str) -> Res<()> {
+        self.os.write(key, None)?;
+        if self.os.read(key)?.is_some() {
+            return Err(STORE);
+        }
+        Ok(())
+    }
     fn erase_session(&self, s: &mut State) -> Res<()> {
         s.session = None;
         if let Ok(p) = s.active() {
-            let key = p.key("session");
-            self.os.write(&key, None)?;
-            if self.os.read(&key)?.is_some() {
-                return Err(STORE);
-            }
+            self.erase_session_key(&p.key("session"))?;
         }
         Ok(())
     }

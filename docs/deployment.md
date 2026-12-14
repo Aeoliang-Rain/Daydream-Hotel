@@ -16,7 +16,7 @@
 
 使用 Docker Engine 28 或更新版本及 Compose v2。将 .env.example 复制为仅部署账号可读的 .env。配置以下字段。
 
-- `APP_ORIGIN`、`GIT_ORIGIN`、`AUTH_ORIGIN` 使用三个不同的 HTTPS 主机。`AUTH_HOST` 等于身份服务的主机名。`OIDC_ISSUER_URL` 必须完整保留路径和尾斜杠，例如 `https://auth.example.test/auth/v1/`。固定 `INSTANCE_ID` 为实例 UUID，账日按 `INSTANCE_TIMEZONE` 划分，默认 UTC。
+- 默认三域部署下 `APP_ORIGIN`、`GIT_ORIGIN`、`AUTH_ORIGIN` 使用三个不同的 HTTPS 主机。`AUTH_HOST` 等于身份服务的主机名。`OIDC_ISSUER_URL` 必须完整保留路径和尾斜杠，例如 `https://auth.example.test/auth/v1/`。固定 `INSTANCE_ID` 为实例 UUID，账日按 `INSTANCE_TIMEZONE` 划分，默认 UTC。显式设置 `SINGLE_ORIGIN_NATIVE=true` 可启用同域单入口原生模式，此时三个公开源相同、服务端使用 `AUTH_INTERNAL_ORIGIN` 与 `GIT_INTERNAL_ORIGIN` 访问内部后端，浏览器 Web 登录与 Cookie 会话被禁止，详见[同域单入口原生部署](same-origin-deployment.md)。
 - 数据库、代理、认证、Web 客户端和只读核验器分别使用独立的高熵秘密。将数据库口令按 URL 编码填入连接串。平台与 Rauthy 使用独立 PostgreSQL 17 数据卷及账号。新实例先按 [身份服务初始化](../deploy/rauthy/README.md) 建立身份源和两个客户端。
 - 空库启动时提供 `BOOTSTRAP_ADMIN_USERNAME` 与受控的 `BOOTSTRAP_ADMIN_OIDC_SUBJECT`，完成后移除引导主体。旧库升级前先完整备份。`OIDC_SUBJECT_BINDINGS` 是平台用户 UUID 到已核实 OIDC 主体字符串的 JSON 对象，必须逐人提供。升级会清空旧会话、凭据和邀请码。迁移在同一事务内锁定用户表，检查映射覆盖所有用户、无未知用户、主体有效且唯一、存在活动管理员后才清空旧认证数据。前检失败时原表和迁移记录保留，修正后重试。迁移已提交后的引导重试只补做绑定。如需回退整个数据库，停止服务，恢复升级前同批数据库、上传卷和原版应用，在隔离环境核对后再接流量。
 - `REGISTRATION_POLICY` 取 `closed`、`invite_only` 或 `open`。仅开放注册时启用 `RAUTHY_OPEN_REGISTRATION`。邀请绑定已在身份源登记的主体，默认 72 小时有效。每台网关设置稳定且唯一的 `API_NODE_ID`。
@@ -24,11 +24,11 @@
 
 ## HTTPS 网关
 
-在宿主机配置 Nginx 的 mime.types、日志目录、证书和密钥。PLATFORM_ROOT 指向 web-dist 的绝对路径。使用受保护的进程环境加载渲染变量，设置 umask 077。以 1000:1000 执行 `node scripts/preflight.mjs` 检查上传目录和网关参数。执行 `node scripts/render-nginx-conf.mjs` 将标准输出重定向至受限站点配置，作为 http 上下文下的完整 server 引入。配置内含代理密钥，禁止输出到日志。用 `node scripts/render-nginx-conf.mjs --check <配置文件>`、`nginx -t` 校验，确认没有其他转发入口后重载。
+在宿主机配置 Nginx 的 mime.types、日志目录、证书和密钥。PLATFORM_ROOT 指向 web-dist 的绝对路径（旧三域模式）。使用受保护的进程环境加载渲染变量，设置 umask 077。以 1000:1000 执行 `node scripts/preflight.mjs` 检查上传目录和网关参数。执行 `node scripts/render-nginx-conf.mjs` 将标准输出重定向至受限站点配置，作为 http 上下文下的完整 server 引入。配置内含代理密钥，禁止输出到日志。用 `node scripts/render-nginx-conf.mjs --check <配置文件>`、`nginx -t` 校验，确认没有其他转发入口后重载。同域单入口模式渲染单站点配置，不提供平台 Web 静态文件，按 `X-Gateway-Route` 请求头将原生请求分别转发到平台、身份和 Git 服务，详见[同域单入口原生部署](same-origin-deployment.md)。
 
-反代覆盖客户端 IP、协议、主机和内部代理密钥，删除 Forwarded 与 Via，保留真实 Cookie 和 Origin。API 独立校验代理、来源、请求体和限流。除本机健康探针外，禁止直接连接容器端口。普通页面与 PWA 一律使用同源 Cookie。会话 Cookie 使用 Strict，限时 300 秒的授权事务 Cookie 使用 Lax。两者均带 HttpOnly、Secure、Path=/，不设 Domain。Web 写入要求精确来源和当前会话的 CSRF 校验。原生客户端须通过系统浏览器和 PKCE 完成授权，凭据仅在原生宿主保管。
+反代覆盖客户端 IP、协议、主机和内部代理密钥，删除 Forwarded 与 Via，保留真实 Cookie 和 Origin。API 独立校验代理、来源、请求体和限流。除本机健康探针外，禁止直接连接容器端口。普通页面与 PWA 一律使用同源 Cookie。会话 Cookie 使用 Strict，限时 300 秒的授权事务 Cookie 使用 Lax。两者均带 HttpOnly、Secure、Path=/，不设 Domain。Web 写入要求精确来源和当前会话的 CSRF 校验。Windows 和 Android 在应用内的独立登录窗口完成授权码与 PKCE 流程。客户端只在登录期间监听本机随机端口，凭据由原生宿主保管。
 
-运行 `docker compose up -d --pull never`。通过浏览器验证顶层 OIDC 跳转、上传下载与注销。检查 `/api/v1/meta/source` 与其中的相对归档路径，确认匿名访问可以获取当前构建的对应源码。
+运行 `docker compose up -d --pull never`。三域部署通过浏览器验证顶层 OIDC 跳转、上传下载与注销。同域部署请在原生客户端验证登录、上传下载与注销。检查 `/api/v1/meta/source` 与其中的相对归档路径，确认匿名访问可以获取当前构建的对应源码。
 
 ## 插件与恢复
 

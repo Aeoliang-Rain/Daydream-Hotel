@@ -134,6 +134,20 @@ impl State {
         Ok(value)
     }
 }
+fn socket_url(origin: &str, seq: Option<&str>) -> Res<Url> {
+    let mut url = transport::route(origin, "/api/v1/chat/ws")?;
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Err(DENY),
+    };
+    url.set_scheme(scheme).map_err(|_| DENY)?;
+    if let Some(seq) = seq {
+        require(!seq.is_empty() && seq.len() <= 20 && seq.bytes().all(|v| v.is_ascii_digit()))?;
+        url.query_pairs_mut().append_pair("lastEventSeq", seq);
+    }
+    Ok(url)
+}
 impl Host {
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn begin_share(
@@ -219,12 +233,7 @@ impl Host {
     }
     pub(super) async fn open_socket(self: &Arc<Self>, g: u64, seq: Option<&str>) -> Res<Value> {
         let api = self.api(g)?;
-        let mut url = transport::route(&api.profile.services.platform_origin, "/api/v1/chat/ws")?;
-        url.set_scheme("wss").map_err(|_| DENY)?;
-        if let Some(seq) = seq {
-            require(!seq.is_empty() && seq.len() <= 20 && seq.bytes().all(|v| v.is_ascii_digit()))?;
-            url.query_pairs_mut().append_pair("lastEventSeq", seq);
-        }
+        let url = socket_url(&api.profile.services.platform_origin, seq)?;
         let mut request = url.as_str().into_client_request().map_err(|_| DENY)?;
         let mut stop = {
             let s = self.at(g)?;
@@ -297,5 +306,26 @@ impl Host {
             }
         });
         Ok(json!({"socketId":id}))
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+
+    #[test]
+    fn websocket_url_matches_platform_role_and_prefix() {
+        assert_eq!(
+            socket_url("http://127.0.0.1:8080/hotel/", None)
+                .unwrap()
+                .as_str(),
+            "ws://127.0.0.1:8080/hotel/api/v1/chat/ws"
+        );
+        let u = socket_url("https://[::1]:9443/prefix", Some("42")).unwrap();
+        assert_eq!(u.scheme(), "wss");
+        assert_eq!(u.path(), "/prefix/api/v1/chat/ws");
+        assert_eq!(u.query(), Some("lastEventSeq=42"));
+        assert!(socket_url("https://host/prefix/", Some("x")).is_err());
+        assert!(socket_url("http://host/prefix/", Some("")).is_err());
     }
 }

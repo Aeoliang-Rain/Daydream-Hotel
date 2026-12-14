@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { setImmediate as tick } from "node:timers/promises";
 import {
   apiFetch,
+  apiFetchBytes,
   apiFetchPaginated,
   authenticatedBlob,
   clearLocalSession,
@@ -13,6 +14,8 @@ import {
   invalidateAuthenticatedAsset,
   isGateLocked,
   passkeyAvailable,
+  resolveApiUrl,
+  resolveFileUrl,
   retainAuthenticatedAsset,
 } from "../packages/sdk/dist/host.js";
 import { testPort } from "./test-ports.mjs";
@@ -621,17 +624,65 @@ const services = {
 };
 const issuer = "https://auth.example.test/auth/v1/";
 validateDistinctHttpsServices(services, issuer);
-for (const platformOrigin of [
-  "https://git.example.test:9443",
+const sharedHttp = {
+  platformOrigin: "http://127.0.0.1:8080/prefix",
+  gitOrigin: "http://127.0.0.1:8080/prefix",
+  authOrigin: "http://127.0.0.1:8080/prefix",
+};
+validateDistinctHttpsServices(sharedHttp, "http://127.0.0.1:8080/prefix/auth/v1/");
+for (const prefix of [
+  "http://LOCAL:8080/一个 前缀/",
+  "HTTP://LOCAL:8080/一个 前缀/",
+  "HtTpS://LOCAL:8443/一个 前缀;v=1/",
+  "http://127.0.0.1:8080/a%20b/",
+  "http://LOCAL:8080/a\\b/",
+]) {
+  validateDistinctHttpsServices(
+    { platformOrigin: prefix, gitOrigin: prefix, authOrigin: prefix },
+    `${prefix.replace(/\/+$/, "")}/auth/v1/`,
+  );
+}
+validateDistinctHttpsServices(
+  { ...services, platformOrigin: "https://app.example.test/prefix/" },
+  "https://auth.example.test/custom/oidc/",
+);
+for (const value of [
+  "https://git.example.test:9443/prefix",
   "https://git.example.test.",
   "http://a.invalid",
-  "https://a.invalid/",
-  "https://u@a.invalid",
-  "https://127.1",
-  "https://localhost",
+  "http://localhost:3000/base",
+  "http://10.0.0.5:8080/prefix",
+  "https://[::1]:9443/base/",
 ])
-  assert.throws(() => validateDistinctHttpsServices({ ...services, platformOrigin }, issuer));
-assert.throws(() => validateDistinctHttpsServices(services, issuer.slice(0, -1)));
+  validateDistinctHttpsServices({ ...services, platformOrigin: value }, issuer);
+for (const invalid of [
+  "",
+  "not a url",
+  "ftp://example.test",
+  "file:///tmp/x",
+  "https://u@a.invalid/path",
+  "https://u:p@a.invalid/path",
+  "https://a.invalid/prefix?x",
+  "https://a.invalid/prefix#x",
+  "https://a.invalid/prefix?",
+  "https://a.invalid/prefix#",
+  "https://a.invalid/prefix\n",
+  "https://a.invalid/pre\tfix",
+  "https://a.invalid/pre\u0000fix",
+]) {
+  assert.throws(
+    () => validateDistinctHttpsServices({ ...services, platformOrigin: invalid }, issuer),
+    /INVALID_INSTANCE_TOPOLOGY/,
+  );
+  assert.throws(
+    () => validateDistinctHttpsServices({ ...services, authOrigin: invalid }, issuer),
+    /INVALID_INSTANCE_TOPOLOGY/,
+  );
+  assert.throws(
+    () => validateDistinctHttpsServices(services, invalid),
+    /INVALID_INSTANCE_TOPOLOGY/,
+  );
+}
 for (const name of [
   "cookie",
   "authorization",
@@ -863,3 +914,108 @@ for (const order of ["reply-first", "event-first", "lost", "late-ack"]) {
 console.log(
   "Host event order, lost notifications, late acknowledgements and no write replay passed",
 );
+
+const httpSnapshot = (platformOrigin, connectionGeneration = 1) => ({
+  instanceId: "a",
+  connectionGeneration,
+  authenticatedUserId: "member",
+  profile: {
+    instanceId: "a",
+    displayName: "HTTP",
+    services: {
+      platformOrigin,
+      gitOrigin: "http://10.0.0.5:3000/git",
+      authOrigin: "http://127.0.0.1:8081/auth",
+    },
+    oidcIssuerUrl: "http://127.0.0.1:8081/auth/v1/",
+    catalogRootPublicKeys: [],
+  },
+});
+for (const platformOrigin of [
+  "http://192.168.0.5:8080/prefix",
+  "http://127.0.0.1:3000",
+  "https://[::1]:9443/base/",
+  "https://app.example.test/prefix/",
+  "http://LOCAL:8080/一个 前缀/",
+  "HTTP://LOCAL:8080/prefix/",
+  "HtTpS://LOCAL:8443/一个 前缀;v=1/",
+  "http://127.0.0.1:8080/a%20b/",
+  "http://LOCAL:8080/a\\b/",
+]) {
+  connection = httpSnapshot(platformOrigin);
+  handler = (req) => {
+    assert.equal(req.path, me);
+    return answer(json(1));
+  };
+  configureDaydreamSdk(config);
+  assert.equal(await apiFetch(me), 1);
+}
+for (const platformOrigin of [
+  "ftp://host/path",
+  "http://u:p@host/path",
+  "not a url",
+  "http://host/prefix?x",
+  "http://host/prefix#x",
+  "http://host/prefix?",
+  "http://host/prefix#",
+  "http://host/prefix\n",
+  "http://host/pre\tfix",
+  "http://host/pre\u0000fix",
+]) {
+  configureDaydreamSdk({
+    ...config,
+    bridge: { ...native, getConnectionSnapshot: async () => httpSnapshot(platformOrigin) },
+  });
+  calls = 0;
+  await assert.rejects(apiFetch(me), /平台连接已锁定/);
+  assert.equal(calls, 0);
+}
+connection = httpSnapshot("http://192.168.1.20:8080/prefix-a");
+handler = () => answer(json(1));
+configureDaydreamSdk(config);
+assert.equal(await apiFetch(me), 1);
+calls = 0;
+connection = httpSnapshot("http://192.168.1.20:8080/prefix-b");
+await assert.rejects(apiFetch(me), /平台连接已锁定/);
+assert.equal(calls, 0);
+configureDaydreamSdk({ apiBaseUrl: "http://127.0.0.1:8080/prefix/" });
+assert.equal(resolveApiUrl(me), "http://127.0.0.1:8080/prefix/api/v1/auth/me");
+assert.equal(resolveFileUrl(file), `http://127.0.0.1:8080/prefix${file}`);
+for (const [base, expected] of [
+  ["http://LOCAL:8080/一个 前缀/", "http://LOCAL:8080/一个 前缀"],
+  ["HTTP://LOCAL:8080/prefix/", "HTTP://LOCAL:8080/prefix"],
+  ["HtTpS://LOCAL:8443/一个 前缀;v=1/", "HtTpS://LOCAL:8443/一个 前缀;v=1"],
+  ["http://127.0.0.1:8080/a%20b/", "http://127.0.0.1:8080/a%20b"],
+  ["http://LOCAL:8080/a\\b/", "http://LOCAL:8080/a\\b"],
+]) {
+  configureDaydreamSdk({ apiBaseUrl: base });
+  assert.equal(resolveApiUrl(me), `${expected}${me}`);
+  assert.equal(resolveFileUrl(file), `${expected}${file}`);
+}
+for (const invalid of [
+  "ftp://host/prefix",
+  "https://u@host/prefix",
+  "https://host/prefix?x",
+  "https://host/prefix#x",
+  "https://host/prefix?",
+  "https://host/prefix#",
+  "https://host/prefix\n",
+  "https://host/pre\tfix",
+  "https://host/pre\u0000fix",
+])
+  assert.throws(() => configureDaydreamSdk({ apiBaseUrl: invalid }), /无效 API 源/);
+connection = httpSnapshot("http://192.168.1.20:8080/prefix");
+handler = (req) => {
+  assert.equal(req.path, "/api/v1/catalog");
+  assert.equal(req.method, "GET");
+  return answer("catalog", { "content-type": "application/json" });
+};
+configureDaydreamSdk(config);
+calls = 0;
+assert.equal(new TextDecoder().decode(await apiFetchBytes("/api/v1/catalog", 16)), "catalog");
+assert.equal(calls, 1);
+handler = () => ({ status: 204, headers: {}, body: new ArrayBuffer(0) });
+assert.equal((await apiFetchBytes("/api/v1/catalog", 16)).length, 0);
+connection = nativeA;
+configureDaydreamSdk(config);
+console.log("Native HTTP(S) prefixes, private addresses, catalog bytes and isolation passed");

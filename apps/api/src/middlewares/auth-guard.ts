@@ -25,12 +25,19 @@ export const authGuardMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   const { path, method } = c.req;
   const config = c.get("config");
   const h = c.req.raw.headers;
+  if (
+    config.singleOriginNative &&
+    (path === "/api/v1/auth/oidc/login" || path === "/api/v1/auth/oidc/callback")
+  )
+    return fail(c, "FORBIDDEN_ROLE", "当前部署模式不支持浏览器会话");
   if (isPublicWhitelistedRoute(method, path)) {
     if (path.startsWith("/api/v1/auth/"))
       c.get("limits").ipAuthBurstLimiter.consume(extractClientIp(c));
     return next();
   }
   const native = h.has("authorization") || h.has("x-daydream-client");
+  if (config.singleOriginNative && !native)
+    return fail(c, "AUTH_REQUIRED", "当前部署模式仅支持原生会话");
   const token = native
     ? nativeMarker(h) && /^Bearer ([\w-]{43})$/.exec(h.get("authorization") ?? "")?.[1]
     : getCookie(c, sessionCookie);

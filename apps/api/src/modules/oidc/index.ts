@@ -18,6 +18,7 @@ import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import type { ApiEnv } from "../../types.js";
 import {
+  authEndpoint,
   basic,
   checkTime,
   discover,
@@ -43,7 +44,14 @@ async function exchange(
   const config = c.get("config");
   const instanceId = config.instanceId;
   const isWeb = nonce !== undefined;
-  const { id, access } = await verifyPair(meta, isWeb ? web : native, idToken, accessToken, nonce);
+  const { id, access } = await verifyPair(
+    meta,
+    isWeb ? web : native,
+    idToken,
+    accessToken,
+    nonce,
+    config,
+  );
   return c.get("db").transaction(async (tx) => {
     const oidcSubject = id.sub;
     const oidcIssuer = meta.issuer;
@@ -195,7 +203,7 @@ export function createOidcModule() {
     );
     if (!tx || !code || (iss !== undefined && iss !== config.oidcIssuerUrl)) throw rejected();
     const meta = await discover(config);
-    const pair = await request(meta.token_endpoint, {
+    const pair = await request(authEndpoint(config, meta.token_endpoint), {
       method: "POST",
       headers: { authorization: basic(web, config.webClientSecret) },
       body: new URLSearchParams({

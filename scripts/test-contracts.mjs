@@ -6,6 +6,7 @@ import {
   GuestRequestSchema,
   guestResults,
   validateDistinctHttpsServices,
+  validateSingleOriginNativeServices,
 } from "../packages/contracts/dist/index.js";
 import { guardSource, guardSources } from "./check-guards.mjs";
 import { testPort } from "./test-ports.mjs";
@@ -54,6 +55,38 @@ for (const host of [
       },
       `https://${host}/auth/v1/`,
     ),
+  );
+const single = {
+  platformOrigin: "https://hotel.example.test",
+  gitOrigin: "https://hotel.example.test",
+  authOrigin: "https://hotel.example.test",
+};
+const singleIssuer = "https://hotel.example.test/auth/v1/";
+validateSingleOriginNativeServices(single, singleIssuer, true);
+assert.throws(
+  () => validateSingleOriginNativeServices(single, singleIssuer),
+  /INVALID_INSTANCE_TOPOLOGY/,
+);
+for (const issuer of [
+  singleIssuer.slice(0, -1),
+  `${singleIssuer}?x`,
+  singleIssuer.replace("/auth/v1/", "/other/"),
+  singleIssuer.replace("https:", "http:"),
+])
+  assert.throws(
+    () => validateSingleOriginNativeServices(single, issuer, true),
+    /INVALID_INSTANCE_TOPOLOGY/,
+  );
+for (const services of [
+  { ...single, gitOrigin: "https://git.example.test" },
+  { ...single, authOrigin: "https://auth.example.test" },
+  { ...single, platformOrigin: "http://hotel.example.test" },
+  { ...single, platformOrigin: "https://hotel.example.test:8443" },
+  { ...single, gitOrigin: "https://hotel.example.test/path" },
+])
+  assert.throws(
+    () => validateSingleOriginNativeServices(services, singleIssuer, true),
+    /INVALID_INSTANCE_TOPOLOGY/,
   );
 const codes = {
   400: ["INVALID_INSTANCE_TOPOLOGY"],
