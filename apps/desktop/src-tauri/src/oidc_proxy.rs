@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{oneshot, watch, Semaphore},
+    task::JoinHandle,
 };
 use zeroize::Zeroize;
 
@@ -46,6 +47,7 @@ pub(super) struct Config {
 pub(super) struct Handle {
     entry_url: String,
     shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
 }
 
 impl Handle {
@@ -55,6 +57,11 @@ impl Handle {
 
     pub fn stop(&self) {
         self.shutdown.send_replace(true);
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stop();
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -343,13 +350,9 @@ pub(super) async fn start(
         shutdown: shutdown.clone(),
         rewrite,
     });
-    let handle = Handle {
-        entry_url,
-        shutdown: shutdown.clone(),
-    };
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let task_inner = inner;
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut stop = task_inner.shutdown.subscribe();
         loop {
             if *stop.borrow() {
@@ -394,6 +397,11 @@ pub(super) async fn start(
             });
         }
     });
+    let handle = Handle {
+        entry_url,
+        shutdown: shutdown.clone(),
+        task,
+    };
     Ok((handle, rx))
 }
 

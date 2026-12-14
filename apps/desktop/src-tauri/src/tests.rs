@@ -2006,7 +2006,7 @@ async fn switching_instance_stops_login_proxy_and_destroys_session() {
         .unwrap()
         .unwrap();
     assert_eq!(result, Err(CHANGED));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
                 .await

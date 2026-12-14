@@ -306,8 +306,7 @@ impl Host {
             },
             Err(error) => Err(error),
         };
-        handle.stop();
-        drop(handle);
+        handle.shutdown().await;
         let code = {
             let mut s = self.at(g)?;
             tx.consume(&mut s, result.as_deref().unwrap_or(""))?
