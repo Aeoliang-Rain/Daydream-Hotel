@@ -9,7 +9,7 @@ function requireValid(ok) {
 const hex = /^[a-f0-9]{64}$/;
 const id = /^[1-9][0-9]*$/;
 function jcs(v) {
-  if (typeof v === "number") requireValid(Number.isSafeInteger(v));
+  if (typeof v === "number") requireValid(Number.isSafeInteger(v) && !Object.is(v, -0));
   if (typeof v === "string") requireValid(!/[\ud800-\udfff]/u.test(v));
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return `[${v.map(jcs).join(",")}]`;
@@ -124,16 +124,41 @@ export function signer({ key, token, kid, instanceId }) {
               item.packageManifestSize <= 65536,
           );
       } else {
+        const requiredKeys = [
+          "sourceId",
+          "localAppUuid",
+          "version",
+          "platforms",
+          "formFactors",
+          "capabilities",
+          "wasiVersion",
+          "instanceId",
+          "kid",
+          "description",
+          "assets",
+          "sdkRange",
+          "permissions",
+        ];
+        const allowedKeys = new Set([...requiredKeys, "sourceCommitSha"]);
         requireValid(
-          Object.keys(payload).length === 11 &&
+          Object.keys(payload).every((key) => allowedKeys.has(key)) &&
+            requiredKeys.every((key) => Object.hasOwn(payload, key)) &&
             (imported
               ? payload.localAppUuid === proof.local_app_uuid &&
                 payload.sourceId === proof.source_id &&
                 payload.version === proof.version
-              : payload.sourceId === "self" && payload.version === proof.full_ref.slice(11)) &&
+              : payload.sourceId === "self" &&
+                payload.version === proof.full_ref.slice(11) &&
+                typeof payload.sourceCommitSha === "string" &&
+                payload.sourceCommitSha === proof.resolved_commit_sha) &&
             Array.isArray(payload.assets) &&
             payload.assets.length === Object.keys(proof.artifact_sha256_map).length,
         );
+        if (Object.hasOwn(payload, "sourceCommitSha"))
+          requireValid(
+            typeof payload.sourceCommitSha === "string" &&
+              /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(payload.sourceCommitSha),
+          );
         let size = 0;
         const paths = new Set();
         for (const asset of payload.assets) {

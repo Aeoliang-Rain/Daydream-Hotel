@@ -169,7 +169,9 @@ export async function buildEvent({
       digest(readFileSync(join(tree, ".forgejo/workflows/release.yml"))),
       digest(readFileSync(join(root, "deploy/forgejo/release.yml"))),
     );
-    return await isolatedBuild(tree);
+    const bytes = await isolatedBuild(tree);
+    Object.defineProperty(bytes, "sourceCommitSha", { value: sha, enumerable: false });
+    return bytes;
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -276,7 +278,7 @@ export async function lowerComponent(component) {
   assert.equal(modules.length, 1);
   for (const path of output.imports)
     assert(
-      /^wasi:(?:random\/random|clocks\/(?:monotonic-clock|wall-clock)|cli\/environment|io\/streams|filesystem\/(?:preopens|types))(?:@0\.2\.\d+)?$/.test(
+      /^wasi:(?:random\/random|clocks\/(?:monotonic-clock|wall-clock)|cli\/(?:environment|stdin|stdout|stderr|exit)|io\/(?:streams|error)|filesystem\/(?:preopens|types))(?:@0\.2\.\d+)?$/.test(
         path,
       ),
     );
@@ -285,8 +287,11 @@ export async function lowerComponent(component) {
   assert(WebAssembly.validate(core));
   return Buffer.from(core);
 }
-export async function freeze(bytes) {
+export async function freeze(bytes, sourceCommitSha) {
   assert(bytes.length <= 16777216);
+  const verifiedCommitSha = sourceCommitSha ?? bytes.sourceCommitSha;
+  if (verifiedCommitSha !== undefined)
+    assert(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(verifiedCommitSha));
   const result = parseWireJson(new TextDecoder("utf8", { fatal: true }).decode(bytes));
   const item = CatalogTier1ItemSchema.parse({
     ...result.item,
@@ -319,7 +324,13 @@ export async function freeze(bytes) {
     total += a.size;
     parts.push(raw);
   }
-  const manifest = PackageTier2Schema.parse({ ...result.manifest, assets });
+  const { sourceCommitSha: _ignored, ...manifestBase } = result.manifest;
+  const manifestInput = {
+    ...manifestBase,
+    assets,
+    ...(verifiedCommitSha !== undefined ? { sourceCommitSha: verifiedCommitSha } : {}),
+  };
+  const manifest = PackageTier2Schema.parse(manifestInput);
   for (const field of [
     "sourceId",
     "localAppUuid",
@@ -328,6 +339,7 @@ export async function freeze(bytes) {
     "formFactors",
     "capabilities",
     "wasiVersion",
+    "sdkRange",
   ])
     assert.deepEqual(item[field], manifest[field]);
   const pack = Buffer.concat([Buffer.from(`${JSON.stringify({ item, manifest })}\n`), ...parts]);
@@ -363,7 +375,7 @@ export async function submit(env) {
       ingest.protocol === "https:" &&
       env.INGEST_SERVICE_TOKEN?.length >= 32,
   );
-  const { data } = await freeze(await buildEvent(env));
+  const { data } = await freeze(await buildEvent(env), env.GITHUB_SHA);
   url.searchParams.set("audience", "daydream-package-ingest");
   const tokenUrl =
     internal === env.GIT_ORIGIN ? url : new URL(`${internal}${url.pathname}${url.search}`);

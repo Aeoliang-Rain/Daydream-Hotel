@@ -1,143 +1,232 @@
 import { z } from "zod";
-import { MemberSummarySchema } from "./auth.js";
+import { CurrentUserDtoSchema, MemberSummarySchema } from "./auth.js";
+import {
+  EGRESS_RECEIVES_TYPES,
+  EgressMethodSchema,
+  MAX_NET_REQUEST_BYTES,
+  MAX_NET_RESPONSE_BYTES,
+  MAX_NET_TIMEOUT_MS,
+  NetEndpointPathSchema,
+} from "./egress.js";
 import { CursorPaginationMetaSchema } from "./envelope.js";
+import { ErrorCodeSchema } from "./errors.js";
 import { UploadedFileDtoSchema } from "./files.js";
 import {
+  CollectionBatchRequestSchema,
   CollectionCreateRequestSchema,
+  CollectionEventSchema,
   CollectionNameSchema,
+  CollectionOrderBySchema,
+  CollectionOrderSchema,
   CollectionPatchRequestSchema,
   CollectionRecordDtoSchema,
+  CollectionSortTypeSchema,
+  ConsentDecisionSchema,
+  GuestThemeSchema,
   KvKeySchema,
+  KvListItemSchema,
+  KvListQuerySchema,
   KvPutRequestSchema,
   KvScopeSchema,
   KvValueDtoSchema,
+  MiniAppAccentPresetSchema,
+  MiniAppDisplayModeSchema,
 } from "./miniapp.js";
-import { ActivityEventDtoSchema, AnnounceFeedRequestSchema, TargetKeySchema } from "./social.js";
+import { ActivityEventDtoSchema, AnnounceFeedRequestSchema } from "./social.js";
+
 const id = z.number().int().positive().safe();
 const fileId = z.string().uuid();
 const empty = z.object({}).strict();
 const collection = CollectionNameSchema;
 const key = KvKeySchema;
-const kv = z.object({ key, scope: KvScopeSchema }).strict();
+const kv = z.object({ key, scope: KvScopeSchema.default("user") }).strict();
 const deleted = z.object({ deleted: z.boolean() }).strict();
 const request = <K extends string, T extends z.ZodTypeAny>(op: K, args: T) =>
   z.object({ type: z.literal("request"), id, op: z.literal(op), args }).strict();
-export const GuestRequestSchema = z.discriminatedUnion("op", [
-  request("members", empty),
-  request(
-    "requestShareCard",
-    z
-      .object({
-        title: z.string().trim().min(1).max(128),
-        summary: z.string().max(512),
-        deepLinkState: z.record(z.unknown()).optional(),
-      })
-      .strict() satisfies z.ZodType<ShareCardRpcInput>,
-  ),
-  request("asset", z.object({ fileId }).strict()),
-  request(
-    "upload",
-    z
-      .object({
-        file: z.custom<File>(
-          (v) =>
-            typeof File !== "undefined" &&
-            v instanceof File &&
-            v.name.length <= 255 &&
-            v.size <= 25 * 1048576,
-        ),
-      })
-      .strict(),
-  ),
-  request(
-    "drawer",
-    z
-      .object({ targetKey: TargetKeySchema.optional(), title: z.string().max(80).optional() })
-      .strict(),
-  ),
-  request("announce", AnnounceFeedRequestSchema.omit({ appSlug: true }).strict()),
-  request("read", kv),
-  request("remove", kv),
-  request("write", z.object({ key, body: KvPutRequestSchema.strict() }).strict()),
-  request(
-    "list",
-    z
-      .object({
-        collection,
-        limit: z.number().int().min(1).max(200),
-        order: z.enum(["asc", "desc"]),
-        mineOnly: z.boolean(),
-        filter: z.string().max(8192),
-        cursor: z.string().max(2048).nullable(),
-      })
-      .strict(),
-  ),
-  request(
-    "create",
-    z.object({ collection, body: CollectionCreateRequestSchema.strict() }).strict(),
-  ),
-  request(
-    "patch",
-    z.object({ collection, id: fileId, body: CollectionPatchRequestSchema.strict() }).strict(),
-  ),
-  request("delete", z.object({ collection, id: fileId }).strict()),
+
+export const GuestErrorCodeSchema = z.union([
+  ErrorCodeSchema,
+  z.enum([
+    "NET_BLOCKED",
+    "NET_NOT_DECLARED",
+    "NET_CONSENT_REQUIRED",
+    "NET_CONSENT_REVOKED",
+    "COMMAND_CONSENT_REQUIRED",
+    "COMMAND_CONSENT_REVOKED",
+    "COMMAND_NOT_FOUND",
+    "COMMAND_TIMEOUT",
+    "COMMAND_CANCELLED",
+    "COMMAND_FAILED",
+    "INVALID_COMMAND_ARGS",
+    "OUTPUT_LIMIT_EXCEEDED",
+    "CONSENT_REQUIRED",
+    "CONSENT_DENIED",
+    "NOT_IMPLEMENTED",
+  ]),
 ]);
-export type GuestRequest = z.infer<typeof GuestRequestSchema>;
-export const guestResults = {
-  members: z.array(MemberSummarySchema.strict()),
-  asset: z.custom<Blob>((v) => v instanceof Blob && v.size <= 25 * 1048576),
-  upload: UploadedFileDtoSchema.strict(),
-  drawer: z.union([
-    z.literal(true),
-    z
-      .object({ deprecated: z.literal(true), code: z.literal("DEPRECATED_COMMENT_DRAWER") })
-      .strict(),
-  ]) satisfies z.ZodType<CommentDrawerRpcResult>,
-  requestShareCard: z.discriminatedUnion("ok", [
-    z
-      .object({
-        ok: z.literal(true),
-        messageId: z.string().min(1).max(128),
-        eventSeq: z.string().regex(/^[1-9][0-9]*$/),
-      })
-      .strict(),
-    z
-      .object({
-        ok: z.literal(false),
-        code: z.enum([
-          "SHARE_FORBIDDEN_UNPUBLISHED",
-          "SHARE_CANCELLED",
-          "SHARE_RATE_LIMITED",
-          "CONNECTION_CHANGED",
-          "CHAT_UNAVAILABLE",
-        ]),
-      })
-      .strict(),
-  ]) satisfies z.ZodType<ShareCardRpcResult>,
-  announce: ActivityEventDtoSchema.strict(),
-  read: KvValueDtoSchema.strict(),
-  write: KvValueDtoSchema.strict(),
-  remove: deleted,
-  list: z
-    .object({
-      data: z.array(CollectionRecordDtoSchema.strict()).max(200),
-      meta: CursorPaginationMetaSchema.strict(),
-    })
-    .strict(),
-  create: CollectionRecordDtoSchema.strict(),
-  patch: CollectionRecordDtoSchema.strict(),
-  delete: deleted,
-};
+export type GuestErrorCode = z.infer<typeof GuestErrorCodeSchema>;
+
+export const GuestErrorPayloadSchema = z
+  .object({
+    code: GuestErrorCodeSchema,
+    message: z.string().min(1).max(512),
+    status: z.number().int().min(400).max(599).optional(),
+    retryAfterSeconds: z.number().int().min(0).optional(),
+    conflict: z.boolean().optional(),
+    issues: z
+      .array(
+        z
+          .object({
+            path: z.array(z.union([z.string().max(128), z.number().int()])).max(16),
+            message: z.string().max(256),
+          })
+          .strict(),
+      )
+      .max(32)
+      .optional(),
+    details: z.record(z.unknown()).optional(),
+  })
+  .strict();
+export type GuestErrorPayload = z.infer<typeof GuestErrorPayloadSchema>;
+
 export const ReplySchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("result"), id, data: z.unknown() }).strict(),
-  z.object({ type: z.literal("error"), id, conflict: z.boolean() }).strict(),
+  z
+    .object({
+      type: z.literal("error"),
+      id,
+      error: GuestErrorPayloadSchema,
+      conflict: z.boolean().optional(),
+    })
+    .strict(),
 ]);
-export function checkMessage(value: unknown, max = 327680) {
-  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > max) throw Error("消息超限");
-}
+export type Reply = z.infer<typeof ReplySchema>;
 
-// 互动抽屉退役兼容与小程序卡片分享 RPC 结果联合（保持既有 MessagePort 通道兼容）
-export type CommentDrawerRpcResult = true | { deprecated: true; code: "DEPRECATED_COMMENT_DRAWER" };
+const capabilityToken = z.string().min(1).max(64);
+export const GuestCapabilitiesSchema = z.union([
+  z.array(capabilityToken).max(64),
+  z
+    .object({
+      required: z.array(capabilityToken).default([]),
+      optional: z.array(capabilityToken).default([]),
+    })
+    .passthrough(),
+]);
+export type GuestCapabilities = z.infer<typeof GuestCapabilitiesSchema>;
+
+export const GuestEnvSchema = z
+  .object({
+    formFactor: z.enum(["mobile", "tablet", "desktop"]),
+  })
+  .passthrough();
+export type GuestEnv = z.infer<typeof GuestEnvSchema>;
+
+export const GuestLimitsSchema = z
+  .object({
+    maxUploadBytes: z.number().int().min(1).max(26214400).optional(),
+    maxRequestBytes: z.number().int().min(1).max(67108864).optional(),
+    maxMessageBytes: z.number().int().min(1).max(67108864).optional(),
+    maxResponseBytes: z.number().int().min(1).max(67108864).optional(),
+    maxNetRequestBytes: z.number().int().min(1).max(MAX_NET_REQUEST_BYTES).optional(),
+    maxNetResponseBytes: z.number().int().min(1).max(MAX_NET_RESPONSE_BYTES).optional(),
+    maxNetTimeoutMs: z.number().int().min(1).max(MAX_NET_TIMEOUT_MS).optional(),
+    maxNetConcurrency: z.number().int().min(1).max(16).optional(),
+    maxNetRatePerMin: z.number().int().min(1).max(600).optional(),
+    maxCommandTimeoutMs: z.number().int().min(100).max(30000).optional(),
+    maxConcurrentCommands: z.number().int().min(1).max(16).optional(),
+    maxKvBytes: z.number().int().min(1).max(262144).optional(),
+    maxCollectionRecords: z.number().int().min(1).max(1000000).optional(),
+  })
+  .passthrough();
+export type GuestLimits = z.infer<typeof GuestLimitsSchema>;
+
+export const GuestAppSchema = z
+  .object({
+    slug: z.string().min(1).max(64),
+    name: z.string().min(1).max(64).optional(),
+    version: z.string().min(1).max(64).optional(),
+    localAppUuid: z.string().uuid().optional(),
+    displayMode: MiniAppDisplayModeSchema.optional(),
+    accentPreset: MiniAppAccentPresetSchema.optional(),
+    category: z.string().max(32).optional(),
+  })
+  .passthrough();
+export type GuestApp = z.infer<typeof GuestAppSchema>;
+
+export const GuestLaunchSchema = z.union([z.record(z.unknown()), z.string().max(256)]);
+export type GuestLaunch = z.infer<typeof GuestLaunchSchema>;
+
+export const GuestInitSchema = z
+  .object({
+    type: z.literal("init").optional(),
+    protocol: z.literal(2),
+    sdkVersion: z.string().min(1).max(64),
+    app: GuestAppSchema,
+    user: CurrentUserDtoSchema,
+    env: GuestEnvSchema,
+    launch: GuestLaunchSchema,
+    capabilities: GuestCapabilitiesSchema,
+    limits: GuestLimitsSchema,
+    code: z.string().min(1).max(786432),
+    css: z.string().max(262144),
+    theme: GuestThemeSchema.optional(),
+  })
+  .strict();
+export type GuestInit = z.infer<typeof GuestInitSchema>;
+
+export const GuestControlMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("theme"), theme: GuestThemeSchema }).strict(),
+  z
+    .object({
+      type: z.literal("env"),
+      env: GuestEnvSchema.optional(),
+      formFactor: z.enum(["mobile", "tablet", "desktop"]).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("visibility"),
+      visible: z.boolean().optional(),
+      state: z.enum(["visible", "hidden"]).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("beforeUnmount"),
+      reason: z.string().min(1).max(64).optional(),
+      timeoutMs: z.number().int().min(0).max(30000).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("collectionEvent"),
+      collection,
+      event: CollectionEventSchema.optional(),
+      eventType: z.enum(["created", "updated", "deleted"]).optional(),
+      recordId: z.string().uuid().optional(),
+      version: z.number().int().min(1).optional(),
+      updatedAt: z.string().datetime().optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("computeProgress"),
+      callId: z.string().uuid().optional(),
+      execGeneration: z.number().int().min(0).optional(),
+      slotId: z.string().min(1).max(64).optional(),
+      commandId: z.string().min(1).max(64).optional(),
+      phase: z.string().max(64).optional(),
+      progress: z.unknown().optional(),
+      exitCode: z.number().int().min(0).max(255).optional(),
+      stdoutBytes: z.number().int().min(0).optional(),
+      stderrText: z.string().max(65536).optional(),
+      elapsedMs: z.number().int().min(0).optional(),
+      timeoutMs: z.number().int().min(0).max(30000).optional(),
+    })
+    .passthrough(),
+  z.object({ type: z.literal("invalidate"), fileId }).strict(),
+]);
+export type GuestControlMessage = z.infer<typeof GuestControlMessageSchema>;
 
 export interface ShareCardRpcInput {
   title: string;
@@ -156,3 +245,486 @@ export type ShareCardRpcResult =
         | "CONNECTION_CHANGED"
         | "CHAT_UNAVAILABLE";
     };
+
+const shareCardInput = z
+  .object({
+    title: z.string().trim().min(1).max(128),
+    summary: z.string().max(512),
+    deepLinkState: z.record(z.unknown()).optional(),
+  })
+  .strict();
+
+const shareCardResult = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      messageId: z.string().min(1).max(128),
+      eventSeq: z.string().regex(/^[1-9][0-9]*$/),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      code: z.enum([
+        "SHARE_FORBIDDEN_UNPUBLISHED",
+        "SHARE_CANCELLED",
+        "SHARE_RATE_LIMITED",
+        "CONNECTION_CHANGED",
+        "CHAT_UNAVAILABLE",
+      ]),
+    })
+    .strict(),
+]);
+
+const collectionListArgs = z
+  .object({
+    collection,
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+    order: CollectionOrderSchema.default("desc"),
+    orderBy: CollectionOrderBySchema.default("createdAt"),
+    sortType: CollectionSortTypeSchema.default("string"),
+    mineOnly: z.boolean().default(false),
+    filter: z.union([z.string().max(8192), z.record(z.unknown())]).optional(),
+    cursor: z.string().max(2048).nullable().optional(),
+    query: z.record(z.unknown()).optional(),
+  })
+  .strict();
+
+const collectionCountArgs = z
+  .object({
+    collection,
+    filter: z.union([z.string().max(8192), z.record(z.unknown())]).optional(),
+    mineOnly: z.boolean().default(false),
+  })
+  .strict();
+
+const collectionArgs = z.object({ collection }).strict();
+const collectionIdArgs = z.object({ collection, id: fileId }).strict();
+const collectionCreateArgs = z.object({ collection, body: CollectionCreateRequestSchema }).strict();
+const collectionUpdateArgs = z
+  .object({ collection, id: fileId, body: CollectionPatchRequestSchema })
+  .strict();
+const collectionDeleteArgs = z
+  .object({ collection, id: fileId, expectedVersion: z.number().int().min(1).optional() })
+  .strict();
+const collectionBatchArgs = z.object({ collection, body: CollectionBatchRequestSchema }).strict();
+
+const uploadedBlob = z.custom<Blob>(
+  (v) => typeof Blob !== "undefined" && v instanceof Blob && v.size <= 25 * 1048576,
+);
+
+const pickedFileSchema = z
+  .object({
+    handleId: z.string().uuid(),
+    name: z.string().min(1).max(255),
+    mimeType: z.string().min(1).max(128),
+    sizeBytes: z
+      .number()
+      .int()
+      .min(0)
+      .max(25 * 1048576),
+    lastModified: z.number().int().min(0).optional(),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(25 * 1048576)
+      .optional(),
+  })
+  .strict();
+export type PickedFile = z.infer<typeof pickedFileSchema>;
+
+const filePickArgs = z
+  .object({
+    accept: z.array(z.string().min(1).max(64)).max(16).optional(),
+    multiple: z.boolean().default(false),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(25 * 1048576)
+      .default(25 * 1048576),
+  })
+  .strict();
+
+const handleArgs = z
+  .object({
+    handleId: z.string().uuid(),
+    name: z.string().trim().min(1).max(255).optional(),
+  })
+  .strict();
+const fileSaveHandleArgs = z
+  .object({
+    name: z.string().trim().min(1).max(255),
+    mimeType: z.string().min(1).max(128).default("application/octet-stream"),
+    blob: uploadedBlob,
+  })
+  .strict();
+
+const ackSchema = z.union([z.literal(true), z.object({ ok: z.literal(true) }).strict()]);
+
+const hostSetCapsuleArgs = z
+  .object({
+    visible: z.boolean().optional(),
+    title: z.string().trim().min(1).max(80).optional(),
+    actions: z
+      .array(
+        z
+          .object({
+            id: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),
+            label: z.string().trim().min(1).max(32),
+            icon: z.string().min(1).max(64).optional(),
+          })
+          .strict(),
+      )
+      .max(4)
+      .optional(),
+  })
+  .passthrough();
+
+const hostConfirmArgs = z
+  .object({
+    title: z.string().trim().min(1).max(80).optional(),
+    message: z.string().trim().min(1).max(512).optional(),
+    body: z.string().trim().min(1).max(512).optional(),
+    confirmText: z.string().trim().min(1).max(32).optional(),
+    cancelText: z.string().trim().min(1).max(32).optional(),
+    confirmLabel: z.string().trim().min(1).max(32).optional(),
+    cancelLabel: z.string().trim().min(1).max(32).optional(),
+    destructive: z.boolean().optional(),
+  })
+  .passthrough();
+
+const hostOpenExternalArgs = z
+  .object({
+    url: z
+      .string()
+      .max(2048)
+      .url()
+      .refine((value) => {
+        try {
+          return new URL(value).protocol === "https:";
+        } catch {
+          return false;
+        }
+      }, "仅支持 HTTPS 链接"),
+  })
+  .strict();
+
+const hostClipboardWriteArgs = z.object({ text: z.string().max(8192) }).strict();
+
+const netRequestAccessArgs = z
+  .object({
+    endpointIds: z
+      .array(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/))
+      .max(8)
+      .optional(),
+    endpointId: z
+      .string()
+      .regex(/^[a-z][a-z0-9_-]{0,63}$/)
+      .optional(),
+    reason: z.string().max(256).optional(),
+  })
+  .passthrough();
+const computeRequestAccessArgs = z
+  .object({
+    commandIds: z.array(z.string().min(1).max(64)).max(16).optional(),
+    commandId: z.string().min(1).max(64).optional(),
+    reason: z.string().max(256).optional(),
+  })
+  .passthrough();
+
+const netRequestArgs = z
+  .object({
+    endpointId: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+    path: NetEndpointPathSchema,
+    method: EgressMethodSchema.default("GET"),
+    headers: z.record(z.string().max(512)).optional(),
+    query: z.record(z.string().max(512)).optional(),
+    body: z
+      .union([z.string().max(MAX_NET_REQUEST_BYTES), z.record(z.unknown()), z.array(z.unknown())])
+      .optional(),
+    bodyBase64: z
+      .string()
+      .max(Math.ceil(MAX_NET_REQUEST_BYTES / 3) * 4)
+      .optional(),
+    contentType: z.string().min(1).max(128).optional(),
+    timeoutMs: z.number().int().min(100).max(MAX_NET_TIMEOUT_MS).default(10000),
+  })
+  .strict();
+
+const netResponseSchema = z
+  .object({
+    status: z.number().int().min(100).max(599),
+    statusText: z.string().max(128).optional(),
+    headers: z.record(z.string()).optional(),
+    contentType: z.string().max(128).optional(),
+    bodyType: z.enum(EGRESS_RECEIVES_TYPES).optional(),
+    body: z.unknown().optional(),
+    json: z.unknown().optional(),
+    text: z.string().max(MAX_NET_RESPONSE_BYTES).optional(),
+    base64: z
+      .string()
+      .max(Math.ceil(MAX_NET_RESPONSE_BYTES / 3) * 4)
+      .optional(),
+    bytes: z.number().int().min(0).max(MAX_NET_RESPONSE_BYTES).optional(),
+  })
+  .strict();
+export type NetResponse = z.infer<typeof netResponseSchema>;
+
+const consentAckSchema = z
+  .object({
+    decision: ConsentDecisionSchema.optional(),
+    granted: z.boolean().optional(),
+    consent: ConsentDecisionSchema.nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.decision !== undefined || value.granted !== undefined || value.consent !== undefined,
+  );
+
+const netStatusSchema = z
+  .object({
+    available: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    granted: z.boolean().optional(),
+    consent: ConsentDecisionSchema.nullable().optional(),
+    decision: ConsentDecisionSchema.nullable().optional(),
+    endpoints: z
+      .array(z.union([z.string().min(1).max(64), z.record(z.unknown())]))
+      .max(8)
+      .optional(),
+    maxRequestBytes: z.number().int().min(1).optional(),
+    maxResponseBytes: z.number().int().min(1).optional(),
+    maxTimeoutMs: z.number().int().min(1).optional(),
+    maxConcurrency: z.number().int().min(1).optional(),
+    maxRatePerMin: z.number().int().min(1).optional(),
+    requestBytes: z.number().int().min(0).optional(),
+    responseBytes: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+const computeStatusSchema = z
+  .object({
+    available: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    granted: z.boolean().optional(),
+    consent: ConsentDecisionSchema.nullable().optional(),
+    decision: ConsentDecisionSchema.nullable().optional(),
+    wasiVersion: z.enum(["none", "0.2", "preview1"]).optional(),
+    commands: z
+      .array(z.union([z.string().min(1).max(64), z.record(z.unknown())]))
+      .max(16)
+      .optional(),
+    maxTimeoutMs: z.number().int().min(1).optional(),
+    maxConcurrency: z.number().int().min(1).optional(),
+    maxOutputBytes: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+const computeRunArgs = z
+  .object({
+    commandId: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+    args: z.record(z.unknown()).default({}),
+    stdin: z
+      .union([z.string().max(1048576), z.record(z.unknown()), z.array(z.unknown())])
+      .optional(),
+    stdinText: z.string().max(1048576).optional(),
+    stdinBase64: z
+      .string()
+      .max(Math.ceil(1048576 / 3) * 4)
+      .optional(),
+    slotId: z.string().min(1).max(64).optional(),
+    timeoutMs: z.number().int().min(100).max(30000).optional(),
+  })
+  .strict();
+
+const computeOutputSchema = z
+  .object({
+    name: z.string().min(1).max(64).optional(),
+    virtualPath: z.string().min(1).max(256).optional(),
+    handleId: z.string().uuid().optional(),
+    bytes: z.number().int().min(0).max(16777216).optional(),
+    sizeBytes: z.number().int().min(0).max(16777216).optional(),
+    size: z.number().int().min(0).max(16777216).optional(),
+    mimeType: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+const computeRunResultSchema = z
+  .object({
+    ok: z.boolean().optional(),
+    degraded: z.boolean().optional(),
+    code: z.string().min(1).max(64).optional(),
+    commandId: z.string().min(1).max(64).optional(),
+    callId: z.string().uuid().optional(),
+    execGeneration: z.number().int().min(0).optional(),
+    slotId: z.string().min(1).max(64).optional(),
+    exitCode: z.number().int().min(0).max(255),
+    stdout: z.string().max(1048576).optional(),
+    stdoutText: z.string().max(1048576).optional(),
+    stdoutBytes: z.number().int().min(0).max(8388608).default(0),
+    stderrText: z.string().max(65536).default(""),
+    outputs: z.array(computeOutputSchema).max(16).default([]),
+    durationMs: z.number().int().min(0).max(30000).optional(),
+    timeoutMs: z.number().int().min(100).max(30000).optional(),
+  })
+  .strict();
+
+const computeCancelArgs = z
+  .object({
+    callId: z.string().uuid().optional(),
+    runId: z.string().uuid().optional(),
+    jobId: z.string().min(1).max(128).optional(),
+    slotId: z.string().min(1).max(64).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.callId !== undefined ||
+      value.runId !== undefined ||
+      value.jobId !== undefined ||
+      value.slotId !== undefined,
+  );
+
+export const GuestRequestSchema = z.discriminatedUnion("op", [
+  request("members.list", empty),
+  request("kv.get", kv),
+  request("kv.set", z.object({ key, body: KvPutRequestSchema }).strict()),
+  request("kv.delete", kv),
+  request("kv.list", KvListQuerySchema),
+  request("collection.list", collectionListArgs),
+  request("collection.get", collectionIdArgs),
+  request("collection.count", collectionCountArgs),
+  request("collection.create", collectionCreateArgs),
+  request("collection.update", collectionUpdateArgs),
+  request("collection.delete", collectionDeleteArgs),
+  request("collection.batch", collectionBatchArgs),
+  request("collection.subscribe", collectionArgs),
+  request("collection.unsubscribe", collectionArgs),
+  request(
+    "files.upload",
+    z
+      .object({
+        file: z.custom<File>(
+          (v) =>
+            typeof File !== "undefined" &&
+            v instanceof File &&
+            v.name.length <= 255 &&
+            v.size <= 25 * 1048576,
+        ),
+      })
+      .strict(),
+  ),
+  request("files.asset", z.object({ fileId }).strict()),
+  request("files.pick", filePickArgs),
+  request("files.readHandle", handleArgs),
+  request("files.saveHandle", fileSaveHandleArgs),
+  request("files.uploadHandle", handleArgs),
+  request("social.requestShareCard", shareCardInput satisfies z.ZodType<ShareCardRpcInput>),
+  request("social.announce", AnnounceFeedRequestSchema.omit({ appSlug: true }).strict()),
+  request("host.setTitle", z.object({ title: z.string().trim().min(1).max(80) }).strict()),
+  request("host.setCapsule", hostSetCapsuleArgs),
+  request("host.confirm", hostConfirmArgs),
+  request("host.openExternal", hostOpenExternalArgs),
+  request("host.clipboardWrite", hostClipboardWriteArgs),
+  request("host.close", empty),
+  request("net.status", empty),
+  request("net.requestAccess", netRequestAccessArgs),
+  request("net.request", netRequestArgs),
+  request("compute.status", empty),
+  request("compute.requestAccess", computeRequestAccessArgs),
+  request("compute.run", computeRunArgs),
+  request("compute.cancel", computeCancelArgs),
+]);
+export type GuestRequest = z.infer<typeof GuestRequestSchema>;
+
+const collectionPageSchema = z
+  .object({
+    data: z.array(CollectionRecordDtoSchema.strict()).max(200),
+    meta: CursorPaginationMetaSchema.strict(),
+  })
+  .strict();
+
+const kvListResultSchema = z
+  .object({
+    data: z.array(KvListItemSchema.strict()).max(100),
+    meta: CursorPaginationMetaSchema.strict(),
+  })
+  .strict();
+
+const collectionBatchResultSchema = z.union([
+  z.object({ results: z.array(z.unknown()).max(50) }).strict(),
+  z.array(z.unknown()).max(50),
+]);
+
+const collectionSubscribeResultSchema = z.union([
+  z.object({ subscribed: z.boolean() }).strict(),
+  z.literal(true),
+]);
+
+export const guestResults = {
+  "members.list": z.array(MemberSummarySchema.strict()),
+  "kv.get": KvValueDtoSchema.strict(),
+  "kv.set": KvValueDtoSchema.strict(),
+  "kv.delete": deleted,
+  "kv.list": kvListResultSchema,
+  "collection.list": collectionPageSchema,
+  "collection.get": CollectionRecordDtoSchema.strict(),
+  "collection.count": z.object({ count: z.number().int().min(0) }).strict(),
+  "collection.create": CollectionRecordDtoSchema.strict(),
+  "collection.update": CollectionRecordDtoSchema.strict(),
+  "collection.delete": deleted,
+  "collection.batch": collectionBatchResultSchema,
+  "collection.subscribe": collectionSubscribeResultSchema,
+  "collection.unsubscribe": collectionSubscribeResultSchema,
+  "files.upload": UploadedFileDtoSchema.strict(),
+  "files.asset": uploadedBlob,
+  "files.pick": z.union([
+    z.object({ files: z.array(pickedFileSchema).max(8) }).strict(),
+    z.array(pickedFileSchema).max(8),
+    pickedFileSchema,
+  ]),
+  "files.readHandle": z.union([
+    uploadedBlob,
+    z
+      .object({
+        handleId: z.string().uuid().optional(),
+        name: z.string().min(1).max(255).optional(),
+        mimeType: z.string().min(1).max(128).optional(),
+        sizeBytes: z.number().int().min(0).optional(),
+        text: z.string().max(1048576).optional(),
+        base64: z.string().max(5592408).optional(),
+      })
+      .strict(),
+  ]),
+  "files.saveHandle": pickedFileSchema,
+  "files.uploadHandle": UploadedFileDtoSchema.strict(),
+  "social.requestShareCard": shareCardResult satisfies z.ZodType<ShareCardRpcResult>,
+  "social.announce": ActivityEventDtoSchema.strict(),
+  "host.setTitle": ackSchema,
+  "host.setCapsule": ackSchema,
+  "host.confirm": z.union([z.object({ confirmed: z.boolean() }).strict(), z.boolean()]),
+  "host.openExternal": ackSchema,
+  "host.clipboardWrite": ackSchema,
+  "host.close": ackSchema,
+  "net.status": netStatusSchema,
+  "net.requestAccess": consentAckSchema,
+  "net.request": netResponseSchema,
+  "compute.status": computeStatusSchema,
+  "compute.requestAccess": consentAckSchema,
+  "compute.run": computeRunResultSchema,
+  "compute.cancel": z.union([
+    z.object({ cancelled: z.boolean() }).strict(),
+    z.object({ canceled: z.boolean() }).strict(),
+  ]),
+} as const;
+
+export type GuestResultMap = {
+  [K in keyof typeof guestResults]: z.infer<(typeof guestResults)[K]>;
+};
+
+export function checkMessage(value: unknown, max = 327680) {
+  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > max) throw Error("消息超限");
+}

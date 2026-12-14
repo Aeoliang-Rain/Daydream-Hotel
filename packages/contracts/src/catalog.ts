@@ -1,3 +1,9 @@
+import type {
+  MiniAppAccentPreset,
+  MiniAppDisplayMode,
+  MiniAppPermissions,
+} from "./miniapp.js";
+
 export type TargetPlatform = "web" | "pwa" | "windows" | "android" | "ios-pwa";
 export type TargetFormFactor = "desktop" | "mobile" | "tablet";
 export type WasiRuntimeVersion = "none" | "0.2" | "preview1";
@@ -33,6 +39,10 @@ export interface CatalogTier1Item {
   formFactors: TargetFormFactor[];
   capabilities: { required: string[]; optional: string[] };
   wasiVersion: WasiRuntimeVersion;
+  sdkRange: string;
+  displayMode: MiniAppDisplayMode;
+  accentPreset: MiniAppAccentPreset;
+  category: string;
   packageManifestDigest: string; // 二级原始信封 UTF-8 字节的 SHA-256（64 hex）
   packageManifestSize: number;
 }
@@ -48,7 +58,7 @@ export interface CatalogTier1Payload {
   items: CatalogTier1Item[];
 }
 
-/** 二级包清单唯一 11 字段已签载荷（先验未解析原始信封字节长度与 SHA-256 === item.packageManifestDigest，再验签 "daydream-pkg-manifest-v2\0" + JCS(payload)） */
+/** 二级包清单已签载荷（先验未解析原始信封字节长度与 SHA-256 === item.packageManifestDigest，再验签 "daydream-pkg-manifest-v2\0" + JCS(payload)） */
 export interface PackageTier2Payload {
   instanceId: string;
   sourceId: string;
@@ -59,6 +69,9 @@ export interface PackageTier2Payload {
   formFactors: TargetFormFactor[];
   capabilities: { required: string[]; optional: string[] };
   wasiVersion: WasiRuntimeVersion;
+  sdkRange: string;
+  permissions: MiniAppPermissions;
+  sourceCommitSha?: string;
   description: string;
   assets: Array<{
     path: string;
