@@ -1,30 +1,26 @@
 import type {
-  CommentDrawerRpcResult,
+  CurrentUserDto,
+  MiniAppManifest,
   ShareCardRpcInput,
   ShareCardRpcResult,
 } from "@daydream/contracts";
-import { type CurrentUserDto, type MiniAppManifest, guestResults } from "@daydream/contracts";
-import { type ReactNode, createContext, useContext } from "react";
-
-export interface OpenCommentDrawerParams {
-  targetKey?: string;
-  title?: string;
-}
+import { guestResults } from "@daydream/contracts";
+import { type ReactElement, type ReactNode, createContext, useContext } from "react";
 
 export interface DaydreamHostContextValue {
   user: CurrentUserDto;
-  openCommentDrawer: (params?: OpenCommentDrawerParams) => Promise<CommentDrawerRpcResult>;
   requestShareCard: (input: ShareCardRpcInput) => Promise<ShareCardRpcResult>;
+  [key: string]: unknown;
 }
 
 export function createSocialActions(
-  invoke: (op: "drawer" | "requestShareCard", args: unknown) => Promise<unknown>,
-): Omit<DaydreamHostContextValue, "user"> {
+  invoke: (op: string, args: unknown) => Promise<unknown>,
+): Pick<DaydreamHostContextValue, "requestShareCard"> {
   return {
-    openCommentDrawer: async (params) =>
-      guestResults.drawer.parse(await invoke("drawer", params ?? {})),
     requestShareCard: async (input) =>
-      guestResults.requestShareCard.parse(await invoke("requestShareCard", input)),
+      guestResults["social.requestShareCard"].parse(
+        await invoke("requestShareCard", input),
+      ) as ShareCardRpcResult,
   };
 }
 
@@ -41,7 +37,7 @@ export function DaydreamHostProvider({
 }: {
   value: DaydreamHostContextValue;
   children: ReactNode;
-}) {
+}): ReactElement {
   return <HostContext.Provider value={value}>{children}</HostContext.Provider>;
 }
 
@@ -51,14 +47,14 @@ export function MiniAppScopeProvider({
 }: {
   slug: string;
   children: ReactNode;
-}) {
+}): ReactElement {
   return <MiniAppSlugContext.Provider value={slug}>{children}</MiniAppSlugContext.Provider>;
 }
 
 export function useCurrentUser(): CurrentUserDto {
   const ctx = useContext(HostContext);
   if (!ctx) {
-    throw new Error("useCurrentUser 必须在已登录的 DaydreamHostProvider 内部调用");
+    throw new Error("useCurrentUser must be called inside DaydreamHostProvider");
   }
   return ctx.user;
 }
@@ -66,16 +62,15 @@ export function useCurrentUser(): CurrentUserDto {
 export function useDaydreamHost(): DaydreamHostContextValue {
   const ctx = useContext(HostContext);
   if (!ctx) {
-    throw new Error("useDaydreamHost 必须在 DaydreamHostProvider 内部调用");
+    throw new Error("useDaydreamHost must be called inside DaydreamHostProvider");
   }
   return ctx;
 }
 
 export function useMiniAppSlug(): string {
-  const ctxSlug = useContext(MiniAppSlugContext);
-  const resolved = ctxSlug;
-  if (!resolved) {
-    throw new Error("未检测到当前小程序 slug 上下文，请在 MiniAppScopeProvider 内使用");
+  const slug = useContext(MiniAppSlugContext);
+  if (!slug) {
+    throw new Error("useMiniAppSlug must be called inside MiniAppScopeProvider");
   }
-  return resolved;
+  return slug;
 }

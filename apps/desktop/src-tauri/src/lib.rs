@@ -18,6 +18,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{mpsc, watch};
 use url::Url;
 use zeroize::Zeroize;
+mod egress;
 mod events;
 mod git;
 mod oidc;
@@ -268,9 +269,11 @@ impl State {
         let argc = m.args.len();
         require(match m.method.as_str() {
             "getConnectionSnapshot" => argc == 0,
-            "logout" | "subscribeHostEvents" | "listPendingQuarantinedShares" | "apiRequest" => {
-                argc == 1
-            }
+            "logout"
+            | "subscribeHostEvents"
+            | "listPendingQuarantinedShares"
+            | "apiRequest"
+            | "miniappEgressRequest" => argc == 1,
             "openNativeSecretHeaderEditor" | "sendChatSocket" | "createAndCloneMiniAppRepo" => {
                 argc == 3
             }
@@ -284,7 +287,7 @@ impl State {
                 require(m.args.is_empty())?;
                 return Ok(self.generation);
             }
-            "apiRequest" => {
+            "apiRequest" | "miniappEgressRequest" => {
                 require(m.args.len() == 1)?;
                 self.check(m.args[0]["expectedGeneration"].as_u64().ok_or(DENY)?)?;
                 return Ok(self.generation);
@@ -346,6 +349,7 @@ struct Host {
     os: Arc<dyn Platform>,
     state: Mutex<State>,
     net: transport::Clients,
+    egress: egress::EgressLimiter,
 }
 impl Host {
     fn new(os: Arc<dyn Platform>) -> Res<Arc<Self>> {
@@ -393,6 +397,7 @@ impl Host {
         Ok(Arc::new(Self {
             os,
             net: transport::Clients::new()?,
+            egress: egress::EgressLimiter::new(),
             state: Mutex::new(State {
                 generation: 1,
                 profiles,
@@ -673,6 +678,7 @@ impl Host {
             "startOidcLogin" => return updated(self.login(g, arg(0)?).await?),
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,
+            "miniappEgressRequest" => self.miniapp_egress(g, parse(a[0].clone())?).await?,
             "createAndCloneMiniAppRepo" => self.clone_repo(g, arg(1)?, arg(2)?).await?,
             "enableLoopbackGitRelay" => {
                 self.relay(g, arg(1)?, arg(2)?, a.get(3).and_then(Value::as_str))

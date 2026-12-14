@@ -1,0 +1,42 @@
+{
+  ".": [
+    "DaydreamError",
+    "PROTOCOL_VERSION",
+    "SDK_VERSION",
+    "collection",
+    "compute",
+    "env",
+    "files",
+    "host",
+    "isDaydreamError",
+    "kv",
+    "members",
+    "net",
+    "social",
+    "user"
+  ],
+  "./react": [
+    "AuthenticatedImage",
+    "useAuthenticatedAsset",
+    "useBeforeUnmount",
+    "useCapabilities",
+    "useCollection",
+    "useCollectionCount",
+    "useCommand",
+    "useCurrentUser",
+    "useEnv",
+    "useFilePicker",
+    "useFileUpload",
+    "useHost",
+    "useKV",
+    "useLaunch",
+    "useMembers",
+    "useNet",
+    "useRecord",
+    "useSafeArea",
+    "useSocial",
+    "useTheme",
+    "useVisibility"
+  ],
+  "./testing": ["MockHostProvider", "createMockHost"]
+}
