@@ -1,19 +1,13 @@
-import { REACTION_LABELS, REACTION_TYPES } from "@daydream/contracts";
-import { AppIconContainer, Badge, Card, Input, ReactionSvgIcon, Skeleton } from "@daydream/ui";
+import { AppIconContainer, Badge, Card, Input, Skeleton } from "@daydream/ui";
 import {
   ArrowUpRightRegular as ArrowUpRight,
   BookmarkRegular as Bookmark,
   CompassNorthwestRegular as Compass,
-  ChatRegular as MessageCircle,
   SearchRegular as Search,
 } from "@fluentui/react-icons";
 import { useNavigate } from "react-router";
 import { currentGrants, grantCapabilities } from "./catalog.js";
-import {
-  useLobbyMetaQuery,
-  useToggleFavoriteMutation,
-  useToggleRootReactionMutation,
-} from "./queries.js";
+import { useLobbyMetaQuery, useToggleFavoriteMutation } from "./queries.js";
 import { pluginIcon, useLocal, useRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
@@ -27,10 +21,8 @@ export function LobbyView() {
 
   const lobbyMeta = useLobbyMetaQuery();
   const toggleFav = useToggleFavoriteMutation();
-  const toggleReaction = useToggleRootReactionMutation();
 
   const favorites = lobbyMeta.data?.favorites ?? [];
-  const appsMeta = lobbyMeta.data?.apps ?? {};
 
   const filteredApps = MINIAPP_LIST.filter((app) => {
     if (lobbyFilter === "pinned" && !favorites.includes(app.slug)) {
@@ -147,8 +139,6 @@ export function LobbyView() {
           {orderedApps.map((app) => {
             const IconComp = pluginIcon(app);
             const isPinned = favorites.includes(app.slug);
-            const social = appsMeta[app.slug];
-            const commentCount = social?.commentCount ?? 0;
 
             return (
               <Card
@@ -238,38 +228,6 @@ export function LobbyView() {
                 </div>
 
                 <div className="flex items-center justify-between gap-2 border-t border-border pt-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {REACTION_TYPES.map((type) => {
-                      const count = social?.reactions.counts[type] ?? 0;
-                      const active = social?.reactions.viewerReacted.includes(type) ?? false;
-                      if (count === 0 && !active) return null;
-                      return (
-                        <button
-                          key={type}
-                          type="button"
-                          title={REACTION_LABELS[type]}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleReaction.mutate({ appSlug: app.slug, reactionType: type });
-                          }}
-                          className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
-                            active
-                              ? "bg-accent/14 text-accent ring-1 ring-accent"
-                              : "bg-secondary text-secondary-foreground hover:bg-secondary/80"
-                          }`}
-                        >
-                          <ReactionSvgIcon type={type} size={13} />
-                          <span>{count}</span>
-                        </button>
-                      );
-                    })}
-
-                    <span className="inline-flex h-7 items-center gap-1 px-1.5 text-xs text-muted-foreground tabular-nums">
-                      <MessageCircle width={13} height={13} />
-                      <span>{commentCount}</span>
-                    </span>
-                  </div>
-
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
                     <span>打开</span>
                     <ArrowUpRight width={14} height={14} />

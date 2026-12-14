@@ -51,6 +51,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   registrationPolicy: RegistrationPolicy;
   bootstrapAdminSubject: string;
   subjectBindings: string;
+  chat?: import("./modules/chat/state.js").Services;
   appOrigin: string;
   appName: string;
   apiPort: number;

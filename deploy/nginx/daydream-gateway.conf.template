@@ -35,6 +35,25 @@ server {
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
+    location = /api/v1/chat/ws {
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 90s;
+        proxy_intercept_errors off;
+        proxy_cache off;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "private, no-store" always;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
+        proxy_set_header Via "";
+        proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        proxy_pass http://127.0.0.1:@@PORT@@;
+    }
     location = /api/v1/chat/media/upload {
         client_max_body_size 11M;
         proxy_intercept_errors off;

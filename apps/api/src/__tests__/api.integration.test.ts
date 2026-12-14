@@ -15,12 +15,8 @@ import { basename, join } from "node:path";
 import type {
   ActivityEventDto,
   CollectionRecordDto,
-  CommentDto,
   CurrentUserDto,
   KvValueDto,
-  LobbyMetaDto,
-  ReactionSummaryDto,
-  SocialSummaryDto,
   UploadedFileDto,
 } from "@daydream/contracts";
 import { eq, sql } from "drizzle-orm";
@@ -291,9 +287,8 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     expect((await write(headers)).status).toBe(200);
     const prefix = `social/apps/${key}`;
     const comment = await request(`${prefix}/comments`, "POST", headers, { content: "isolated" });
-    expect(comment.status).toBe(201);
-    const commentId = (await readJson<OkBox<CommentDto>>(comment)).data.id;
-    expect((await request(`${prefix}/summary`, "GET", scope(b.partitionKey))).status).toBe(403);
+    expect(comment.status).toBe(410);
+    expect((await request(`${prefix}/summary`, "GET", scope(b.partitionKey))).status).toBe(410);
     expect(
       (await request(`miniapps/${key}/favorite`, "POST", headers, { pinned: true })).status,
     ).toBe(403);
@@ -324,7 +319,6 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     ] as Record<string, string>[]) {
       for (const method of ["GET", "DELETE"])
         expect((await request(`files/${ids[0]}`, method, h)).status).toBe(403);
-      expect((await request(`social/comments/${commentId}`, "DELETE", h)).status).toBe(403);
     }
     expect((await request("members/me", "PATCH", {}, { avatarFileId: ids[0] })).status).toBe(403);
     const rows = await db.select().from(schema.files).where(eq(schema.files.appSlug, key));
@@ -931,74 +925,19 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     await expectRemoved(file, path, adminCookie);
   });
 
-  it("6. rejects Emoji reactions, links root comments across drawer/lobby/feed, cascades soft-delete, and serves gated OpenAPI 3.1", async () => {
-    const emojiRes = await fromApp("/api/v1/social/apps/sample-room-1/reactions/toggle", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
-      body: JSON.stringify({ targetKey: "root", reactionType: "fire_emoji_not_allowed" }),
-    });
-    expect(emojiRes.status).toBe(400);
-
-    const toggleOn = await fromApp("/api/v1/social/apps/sample-room-1/reactions/toggle", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
-      body: JSON.stringify({ targetKey: "root", reactionType: "sparkles" }),
-    });
-    expect(toggleOn.status).toBe(200);
-    expect((await readJson<OkBox<ReactionSummaryDto>>(toggleOn)).data.counts.sparkles).toBe(1);
-
-    const specialContent = '测试特殊字符 <script>&"合成消息"</script>';
-    const commentRes = await fromApp("/api/v1/social/apps/sample-room-1/comments", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
-      body: JSON.stringify({ targetKey: "root", content: specialContent }),
-    });
-    expect(commentRes.status).toBe(201);
-    const commentId = (await readJson<OkBox<CommentDto>>(commentRes)).data.id;
-
-    const summary1 = await readJson<OkBox<SocialSummaryDto>>(
-      await fromApp("/api/v1/social/apps/sample-room-1/summary?targetKey=root", {
-        headers: { Cookie: adminCookie },
-      }),
-    );
-    expect(summary1.data.comments).toHaveLength(1);
-    expect(summary1.data.comments[0]?.content).toBe(specialContent);
-
-    const lobby1 = await readJson<OkBox<LobbyMetaDto>>(
-      await fromApp("/api/v1/miniapps/lobby-meta", { headers: { Cookie: adminCookie } }),
-    );
-    expect(lobby1.data.apps["sample-room-1"]?.commentCount).toBe(1);
-
-    const feed1 = await readJson<OkBox<ActivityEventDto[]>>(
+  it("6. retires comments and reactions while preserving the feed and gated API docs", async () => {
+    for (const route of ["reactions/toggle", "comments"]) {
+      const res = await fromApp(`/api/v1/social/apps/sample-room-1/${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: memberCookie },
+        body: "{}",
+      });
+      expect(res.status).toBe(410);
+    }
+    const feed = await readJson<OkBox<ActivityEventDto[]>>(
       await fromApp("/api/v1/social/feed", { headers: { Cookie: adminCookie } }),
     );
-    expect(
-      feed1.data.some((e) => e.eventType === "comment_posted" && e.summary === specialContent),
-    ).toBe(true);
-
-    const delComment = await fromApp(`/api/v1/social/comments/${commentId}`, {
-      method: "DELETE",
-      headers: { Cookie: memberCookie },
-    });
-    expect(delComment.status).toBe(200);
-
-    const summary2 = await readJson<OkBox<SocialSummaryDto>>(
-      await fromApp("/api/v1/social/apps/sample-room-1/summary?targetKey=root", {
-        headers: { Cookie: adminCookie },
-      }),
-    );
-    expect(summary2.data.comments).toHaveLength(0);
-
-    const lobby2 = await readJson<OkBox<LobbyMetaDto>>(
-      await fromApp("/api/v1/miniapps/lobby-meta", { headers: { Cookie: adminCookie } }),
-    );
-    expect(lobby2.data.apps["sample-room-1"]?.commentCount ?? 0).toBe(0);
-
-    const feed2 = await readJson<OkBox<ActivityEventDto[]>>(
-      await fromApp("/api/v1/social/feed", { headers: { Cookie: adminCookie } }),
-    );
-    expect(feed2.data.some((e) => e.summary === specialContent)).toBe(false);
-
+    expect(feed.data.some((e) => e.eventType === "comment_posted")).toBe(false);
     const openApiRes = await fromApp("/api/openapi.json", {
       headers: { Cookie: adminCookie },
     });

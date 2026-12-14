@@ -1,5 +1,4 @@
-import type { SocialSummaryDto } from "@daydream/contracts";
-import { apiFetch, currentSession, scopeHeaders, useCurrentUser } from "@daydream/sdk/host";
+import { currentSession, useCurrentUser } from "@daydream/sdk/host";
 import { AppIconContainer, Badge, Button, Card, Skeleton } from "@daydream/ui";
 import {
   ArrowLeftRegular as ArrowLeft,
@@ -17,27 +16,24 @@ import { ThemeMenu } from "./ThemeMenu.js";
 import { pluginIcon, useLocal, useRegistry } from "./registry.js";
 let mountSeq = 0;
 import { MiniAppErrorBoundary } from "./MiniAppErrorBoundary.js";
-import { SocialDrawer } from "./SocialDrawer.js";
 import { useLobbyMetaQuery, useToggleFavoriteMutation } from "./queries.js";
 import { useShellStore } from "./store.js";
 
 /**
  * 32px 标准高度三段式宿主胶囊栏（DH-SPEC-01 section 6.3）：
- * [评论互动抽屉] | [常用收藏] | [关闭返回大堂]
+ * [加密公屏] | [常用收藏] | [关闭返回大堂]
  */
 function HostCapsuleBar({
-  commentCount,
   isPinned,
-  drawerActive,
-  onToggleDrawer,
+
+  onOpenChat,
   onTogglePin,
   sandbox,
   onCloseApp,
 }: {
-  commentCount: number;
   isPinned: boolean;
-  drawerActive: boolean;
-  onToggleDrawer: () => void;
+
+  onOpenChat: () => void;
   sandbox: boolean;
   onTogglePin: () => void;
   onCloseApp: () => void;
@@ -51,14 +47,12 @@ function HostCapsuleBar({
       <ThemeMenu compact />
       <button
         type="button"
-        onClick={onToggleDrawer}
-        aria-label="展开或收起评论与表态抽屉"
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
-          drawerActive ? "bg-accent/14 text-accent" : "text-foreground hover:bg-secondary"
-        }`}
+        onClick={onOpenChat}
+        aria-label="打开加密公屏"
+        className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs hover:bg-secondary"
       >
         <MessageCircle width={14} height={14} />
-        <span>{commentCount}</span>
+        <span>公屏</span>
       </button>
 
       <span className="h-3.5 w-px bg-border" aria-hidden="true" />
@@ -109,18 +103,7 @@ export function MiniAppHostContainer() {
     () => ({ identity: [slug, seq, user.id, sandbox].join(":"), used: false }),
     [slug, seq, user.id, sandbox],
   );
-  const summary = useQuery({
-    queryKey: ["daydream", "social-summary", bound, "root", generation],
-    enabled: !!box && !box.clear && !box.partition.pendingDeletes,
-    queryFn: ({ signal }) =>
-      apiFetch<SocialSummaryDto>(`/api/v1/social/apps/${bound}/summary?targetKey=root`, {
-        signal,
-        headers: scopeHeaders({ callerScope: bound, sandboxGeneration: generation }),
-      }),
-  });
-
-  const { theme, drawerOpen, drawerTargetKey, drawerTitle, closeDrawer, toggleRootDrawer } =
-    useShellStore();
+  const { theme, closeDrawer } = useShellStore();
   const isDark = theme === "dark";
 
   const lobbyMeta = useLobbyMetaQuery();
@@ -185,9 +168,6 @@ export function MiniAppHostContainer() {
   const IconComp = pluginIcon(app);
   const displayMode = app.displayMode ?? "standard";
   const isPinned = !sandbox && !!lobbyMeta.data?.favorites.includes(app.slug);
-  const commentCount = sandbox
-    ? (summary.data?.comments.length ?? 0)
-    : (lobbyMeta.data?.apps[app.slug]?.commentCount ?? 0);
 
   const handleCloseApp = () => {
     closeDrawer();
@@ -216,10 +196,8 @@ export function MiniAppHostContainer() {
           >
             <HostCapsuleBar
               sandbox={sandbox}
-              commentCount={commentCount}
               isPinned={isPinned}
-              drawerActive={drawerOpen}
-              onToggleDrawer={toggleRootDrawer}
+              onOpenChat={() => navigate("/chat")}
               onTogglePin={() => toggleFav.mutate({ appSlug: app.slug, pinned: !isPinned })}
               onCloseApp={handleCloseApp}
             />
@@ -227,17 +205,6 @@ export function MiniAppHostContainer() {
 
           {sandbox && <Badge className="fixed left-3 bottom-3 z-40">开发沙盒</Badge>}
           {frame}
-
-          <SocialDrawer
-            open={drawerOpen}
-            key={instanceKey}
-            appSlug={bound}
-            generation={generation}
-            appName={app.name}
-            targetKey={drawerTargetKey}
-            targetTitle={drawerTitle}
-            onClose={closeDrawer}
-          />
         </div>
       </>
     );
@@ -262,10 +229,8 @@ export function MiniAppHostContainer() {
 
             <HostCapsuleBar
               sandbox={sandbox}
-              commentCount={commentCount}
               isPinned={isPinned}
-              drawerActive={drawerOpen}
-              onToggleDrawer={toggleRootDrawer}
+              onOpenChat={() => navigate("/chat")}
               onTogglePin={() => toggleFav.mutate({ appSlug: app.slug, pinned: !isPinned })}
               onCloseApp={handleCloseApp}
             />
@@ -276,17 +241,6 @@ export function MiniAppHostContainer() {
           {sandbox && <Badge className="fixed left-3 bottom-3 z-40">开发沙盒</Badge>}
           {frame}
         </main>
-
-        <SocialDrawer
-          open={drawerOpen}
-          key={instanceKey}
-          appSlug={bound}
-          generation={generation}
-          appName={app.name}
-          targetKey={drawerTargetKey}
-          targetTitle={drawerTitle}
-          onClose={closeDrawer}
-        />
       </div>
     </>
   );

@@ -155,48 +155,7 @@ export const files = pgTable("files", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-// 11. 通用评论表
-export const miniappComments = pgTable(
-  "miniapp_comments",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    appSlug: varchar("app_slug", { length: 64 }).notNull(),
-    targetKey: varchar("target_key", { length: 128 }).notNull().default("root"),
-    authorId: uuid("author_id")
-      .notNull()
-      .references(() => users.id),
-    content: text("content").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    deletedAt: timestamp("deleted_at", { withTimezone: true }),
-  },
-  (t) => [index("idx_comments_app_target").on(t.appSlug, t.targetKey, t.createdAt)],
-);
-
-// 12. 通用纯 SVG 表态表（严格限定 4 种标准枚举，拒绝 Emoji 脏数据）
-export const miniappReactions = pgTable(
-  "miniapp_reactions",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    appSlug: varchar("app_slug", { length: 64 }).notNull(),
-    targetKey: varchar("target_key", { length: 128 }).notNull().default("root"),
-    userId: uuid("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    reactionType: varchar("reaction_type", { length: 24 })
-      .$type<"flame" | "sparkles" | "thumb_up" | "heart">()
-      .notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [
-    uniqueIndex("uq_reaction_user").on(t.appSlug, t.targetKey, t.userId, t.reactionType),
-    check(
-      "chk_reaction_type",
-      sql`${t.reactionType} IN ('flame', 'sparkles', 'thumb_up', 'heart')`,
-    ),
-  ],
-);
-
-// 13. 大堂共创动态流表（关联 commentId 支持根评论软删除后自动隐藏对应动态）
+// Independent activity feed
 export const activityEvents = pgTable(
   "activity_events",
   {
@@ -205,12 +164,10 @@ export const activityEvents = pgTable(
       .notNull()
       .references(() => users.id),
     appSlug: varchar("app_slug", { length: 64 }).notNull(),
-    eventType: varchar("event_type", { length: 32 })
-      .$type<"app_updated" | "comment_posted" | "milestone">()
-      .notNull(),
+    eventType: varchar("event_type", { length: 32 }).$type<"app_updated" | "milestone">().notNull(),
     summary: varchar("summary", { length: 280 }).notNull(),
     payload: jsonb("payload").$type<Record<string, unknown> | null>(),
-    commentId: uuid("comment_id").references(() => miniappComments.id, { onDelete: "cascade" }),
+    commentId: uuid("comment_id"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

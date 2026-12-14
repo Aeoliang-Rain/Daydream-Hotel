@@ -36,6 +36,13 @@
       "when": 1797006500004,
       "tag": "0004_stage1_forgejo_catalog_wasi",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797159600005,
+      "tag": "0005_stage3_e2ee_public_chat",
+      "breakpoints": true
     }
   ]
 }

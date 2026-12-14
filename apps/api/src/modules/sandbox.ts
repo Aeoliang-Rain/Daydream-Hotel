@@ -14,10 +14,8 @@ import { first } from "../db/index.js";
 import {
   activityEvents,
   files,
-  miniappComments,
   miniappFavorites,
   miniappKv,
-  miniappReactions,
   miniappRecords,
   miniappSandboxPartitions as partitions,
   sandboxPendingFileDeletes as pending,
@@ -246,15 +244,7 @@ export function createSandboxModule() {
             .insert(pending)
             .values(list.map((f) => ({ ...f, ownerUserId, opId, partitionKey })));
         }
-        for (const table of [
-          activityEvents,
-          miniappFavorites,
-          miniappReactions,
-          miniappComments,
-          miniappKv,
-          miniappRecords,
-          files,
-        ])
+        for (const table of [activityEvents, miniappFavorites, miniappKv, miniappRecords, files])
           await tx.delete(table).where(eq(table.appSlug, partitionKey));
         return op;
       });

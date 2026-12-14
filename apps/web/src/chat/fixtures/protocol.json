@@ -1,0 +1,255 @@
+{
+  "domainPrefixesWithTrailingNulHex": {
+    "preKeySign": {
+      "asciiWithNul": "daydream-chat-prekey-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d7072656b65792d763100"
+    },
+    "safetyNumberSeed": {
+      "asciiWithNul": "daydream-chat-safety-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d7361666574792d763100"
+    },
+    "hpkeInfo": {
+      "asciiWithNul": "daydream-chat-hpke-info-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d68706b652d696e666f2d763100"
+    },
+    "hpkeSealAad": {
+      "asciiWithNul": "daydream-chat-sk-aad-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d736b2d6161642d763100"
+    },
+    "senderKeyEnvelopeSign": {
+      "asciiWithNul": "daydream-chat-sk-sig-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d736b2d7369672d763100"
+    },
+    "messageAad": {
+      "asciiWithNul": "daydream-chat-e2ee-msg-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d653265652d6d73672d763100"
+    },
+    "messageSign": {
+      "asciiWithNul": "daydream-chat-e2ee-sig-v1\\0",
+      "utf8Hex": "646179647265616d2d636861742d653265652d7369672d763100"
+    }
+  },
+  "devices": {
+    "aliceSender": {
+      "userId": "user-alice-0001",
+      "deviceId": "11111111-1111-4111-8111-111111111111",
+      "identitySignPrivHex": "110102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "identitySignPubKeyBase64": "g7cwMdp0B2q0mWdAFqTPdmwKOvDyqfXtPd4u/b1UIzU=",
+      "identityDhPrivHex": "210102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "identityDhPubKeyBase64": "80yZy6v2V41fvR5NmCgKrgvxtuQXo5+v7jmc579c4Es="
+    },
+    "bobRecipient": {
+      "userId": "user-bob-0002",
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "identitySignPrivHex": "310102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "identitySignPubKeyBase64": "s0w1aV2YYBdNcIPFZtTA8smwONuv/8u/6b+W6Q2UxA8=",
+      "identityDhPrivHex": "410102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "identityDhPubKeyBase64": "QROKEJzmRbhtdJleQSlp1HgZi1Tm6HcTgAtO8Q38Vhw=",
+      "oneTimePreKey1001": {
+        "preKeyId": 1001,
+        "preKeyKind": "one_time",
+        "privHex": "510102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "pubBase64": "NCikBmzUPODv/PVTFEOthCLAz1vsxIQ1t/nnlnXTkQY=",
+        "signedPayload": {
+          "deviceId": "22222222-2222-4222-8222-222222222222",
+          "expiresAt": "2027-01-13T08:00:00Z",
+          "identityDhPubKeyBase64": "QROKEJzmRbhtdJleQSlp1HgZi1Tm6HcTgAtO8Q38Vhw=",
+          "instanceId": "inst-example-0001",
+          "issuedAt": "2026-12-13T08:00:00Z",
+          "preKeyDhPubKeyBase64": "NCikBmzUPODv/PVTFEOthCLAz1vsxIQ1t/nnlnXTkQY=",
+          "preKeyId": 1001,
+          "preKeyKind": "one_time",
+          "userId": "user-bob-0002"
+        },
+        "signingInputByteLength": 384,
+        "signingInputSha256": "979fd68836fd57a62b333f0ab615542a33c9086850d894ae98a789b0af68bb59",
+        "signatureBase64": "ZFiEPaZz050TCedNnDUO78BhTG2Lpl7nqPQxRJjx6fkd/As2XnuvNGdxjjyWHLjn2kU0keg4A2SzDONg9Kl3CQ=="
+      }
+    },
+    "bobSecondDeviceForOrderTest": {
+      "deviceId": "19999999-2222-4222-8222-222222222222",
+      "identityDhPubKeyBase64": "0kPYP0YDnGSKxW2fetrHpbxxdFraA/fC8B9APdlRMg8=",
+      "identitySignPubKeyBase64": "HSQalvOvEqeEtoLAWtEWipORW1mGNcex9M2UFWHEXpA="
+    }
+  },
+  "keyTransparencyChain": [
+    {
+      "entryCore": {
+        "action": "register_device",
+        "createdAt": "2026-12-13T08:00:00Z",
+        "deviceId": "11111111-1111-4111-8111-111111111111",
+        "identityDhPubKeyBase64": "80yZy6v2V41fvR5NmCgKrgvxtuQXo5+v7jmc579c4Es=",
+        "identitySignPubKeyBase64": "g7cwMdp0B2q0mWdAFqTPdmwKOvDyqfXtPd4u/b1UIzU=",
+        "instanceId": "inst-example-0001",
+        "ktSeq": "1",
+        "userId": "user-alice-0001"
+      },
+      "prevEntrySha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "entryCoreJcs": "{\"action\":\"register_device\",\"createdAt\":\"2026-12-13T08:00:00Z\",\"deviceId\":\"11111111-1111-4111-8111-111111111111\",\"identityDhPubKeyBase64\":\"80yZy6v2V41fvR5NmCgKrgvxtuQXo5+v7jmc579c4Es=\",\"identitySignPubKeyBase64\":\"g7cwMdp0B2q0mWdAFqTPdmwKOvDyqfXtPd4u/b1UIzU=\",\"instanceId\":\"inst-example-0001\",\"ktSeq\":\"1\",\"userId\":\"user-alice-0001\"}",
+      "entrySha256": "2326f8f8faead8b4e18416bb55634a9152fdfd352eb2414962850a14af14a714"
+    },
+    {
+      "entryCore": {
+        "action": "register_device",
+        "createdAt": "2026-12-13T08:00:00Z",
+        "deviceId": "22222222-2222-4222-8222-222222222222",
+        "identityDhPubKeyBase64": "QROKEJzmRbhtdJleQSlp1HgZi1Tm6HcTgAtO8Q38Vhw=",
+        "identitySignPubKeyBase64": "s0w1aV2YYBdNcIPFZtTA8smwONuv/8u/6b+W6Q2UxA8=",
+        "instanceId": "inst-example-0001",
+        "ktSeq": "2",
+        "userId": "user-bob-0002"
+      },
+      "prevEntrySha256": "2326f8f8faead8b4e18416bb55634a9152fdfd352eb2414962850a14af14a714",
+      "entryCoreJcs": "{\"action\":\"register_device\",\"createdAt\":\"2026-12-13T08:00:00Z\",\"deviceId\":\"22222222-2222-4222-8222-222222222222\",\"identityDhPubKeyBase64\":\"QROKEJzmRbhtdJleQSlp1HgZi1Tm6HcTgAtO8Q38Vhw=\",\"identitySignPubKeyBase64\":\"s0w1aV2YYBdNcIPFZtTA8smwONuv/8u/6b+W6Q2UxA8=\",\"instanceId\":\"inst-example-0001\",\"ktSeq\":\"2\",\"userId\":\"user-bob-0002\"}",
+      "entrySha256": "2bb9880ac1d1409d983b5616e4d73bf36297cb3486424d985ca14445583de99f"
+    }
+  ],
+  "safetyNumberVerification": {
+    "algorithm": "Per-user 30-digit block from 5200 rounds of SHA-512 over seed = UTF8(\u0027daydream-chat-safety-v1\\0\u0027 + JCS({ devices: activeDevicesSortedByDeviceIdAsc, instanceId, userId })) where H_0 = SHA-512(seed) and H_r = SHA-512(H_{r-1} || seed) for r=1..5199; first six 5-byte big-endian u40 chunks modulo 100000 zero-padded to 5 digits; concatenate two users\u0027 30-digit blocks sorted by userId UTF-8 byte order ascending",
+    "aliceHalf": {
+      "userId": "user-alice-0001",
+      "fpObject": {
+        "devices": [
+          {
+            "deviceId": "11111111-1111-4111-8111-111111111111",
+            "identityDhPubKeyBase64": "80yZy6v2V41fvR5NmCgKrgvxtuQXo5+v7jmc579c4Es=",
+            "identitySignPubKeyBase64": "g7cwMdp0B2q0mWdAFqTPdmwKOvDyqfXtPd4u/b1UIzU="
+          }
+        ],
+        "instanceId": "inst-example-0001",
+        "userId": "user-alice-0001"
+      },
+      "seedUtf8Sha256": "57e18422ccb8bff9b4aa68bcb782d408ad9235ae116cebb8db8bbc5bbd06773e",
+      "round0Sha512Hex": "faa3b618515a8301bbb1ed2f2e07aea4c720bfe37bdf2a70258987f99a0d05d7b904ab13fadbaba0abb273495693b6ce4ea68edf6658e0162feceefc2246cef8",
+      "round5199Sha512Hex": "3c0b11d74b49915c4198637d8f44a07da7faf765ebfcc70941712a0cbce7d50f66ad1a2ac19dc666879ff4e3832a587b5f9c5be7e39d5d6862e188af89166a4e",
+      "groups": ["56363", "55032", "03520", "54405", "17025", "82311"],
+      "block30": "563635503203520544051702582311"
+    },
+    "bobHalfSingleDevice": {
+      "userId": "user-bob-0002",
+      "fpObject": {
+        "devices": [
+          {
+            "deviceId": "22222222-2222-4222-8222-222222222222",
+            "identityDhPubKeyBase64": "QROKEJzmRbhtdJleQSlp1HgZi1Tm6HcTgAtO8Q38Vhw=",
+            "identitySignPubKeyBase64": "s0w1aV2YYBdNcIPFZtTA8smwONuv/8u/6b+W6Q2UxA8="
+          }
+        ],
+        "instanceId": "inst-example-0001",
+        "userId": "user-bob-0002"
+      },
+      "seedUtf8Sha256": "3f27718dcf835c872ea3acb99e5d639f86208fa4d87573c684a17281e0c9ce5f",
+      "round0Sha512Hex": "feb08f091c2768aff267c71de08dc377f3832ae0370ff2d2405cc048d2eb5dc91bcc8fa8c86aa7e6f19332036346b2eafc01d55ead90ed2d0aee84ebdaa169da",
+      "round5199Sha512Hex": "1ec917c6da120fdf95d7ea0f2a243fee8c7924e12b17b1f733e4140478c6c8e71a48b1a9c1a37e63d36dba44ed29e61d31fb4a850de7504dec91912a3f473671",
+      "groups": ["97530", "22455", "67295", "65985", "32851", "80870"],
+      "block30": "975302245567295659853285180870"
+    },
+    "safetyNumber60Digits": "563635503203520544051702582311975302245567295659853285180870",
+    "perspectiveSymmetryVerified": true,
+    "multiDeviceShuffledOrderSafetyNumber60Digits": "563635503203520544051702582311474284009052871297614292445223",
+    "multiDeviceOrderInvarianceVerified": true
+  },
+  "hpkeSealedSenderKey": {
+    "ephemeralSkHex": "610102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "encBase64": "G63cq836KUm6HlqsCOs+qSqm4nRSRS5xEfm04f+uWws=",
+    "hpkeSharedSecretHex": "ef9ff8e690832de8cb6b89bb6d9e67a6fa2f0d5b01470d2d6d5b9d470c7e26e5",
+    "hpkeDerivedKeyHex": "70ecef26db2e852def004fd142eab015f6dea27ded221948723e70dc72df801c",
+    "hpkeDerivedBaseNonceHex": "104252a4e671ab88ad725d40",
+    "infoObject": {
+      "channelEpochId": "1",
+      "instanceId": "inst-example-0001",
+      "preKeyKind": "one_time",
+      "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+      "recipientPreKeyId": 1001,
+      "recipientUserId": "user-bob-0002",
+      "rosterVersion": "1",
+      "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+      "senderUserId": "user-alice-0001"
+    },
+    "infoInputByteLength": 333,
+    "infoInputSha256": "4f82cec556cef08947396f21f02365a47c60bc35a45377d34285095302f0e382",
+    "aadObject": {
+      "channelEpochId": "1",
+      "instanceId": "inst-example-0001",
+      "preKeyKind": "one_time",
+      "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+      "recipientPreKeyId": 1001,
+      "recipientUserId": "user-bob-0002",
+      "rosterVersion": "1",
+      "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+      "senderUserId": "user-alice-0001",
+      "encBase64": "G63cq836KUm6HlqsCOs+qSqm4nRSRS5xEfm04f+uWws="
+    },
+    "aadInputByteLength": 389,
+    "aadInputSha256": "8d21c808b60eb0d82c7ed764431e1da59ec1b342a67c5df63834399267e36597",
+    "cleartextObject": {
+      "chainKeyBase64": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
+      "channelEpochId": "1",
+      "startStep": 0
+    },
+    "sealedChainKeyBase64": "jFXF058qbaoKaanef+Oy2IR6EmkzQfhQ1CQuNYVqHIVqxLLVWFQgmIRAzrJQgHN+n89vkbgn3HNGHZFRz7PpeAomJZW//A1N5jKTRqU7m1lLlxvWSM2pln1J9aeYPdfjMhaJCcC6qfe6N2EPdCSuy/EC3vA=",
+    "sealedChainKeyByteLength": 116,
+    "sealedChainKeySha256": "d3a350c57f45f62465d429a825bc514993380f6aad28897375459b3dec0c1125",
+    "senderSignatureObject": {
+      "channelEpochId": "1",
+      "instanceId": "inst-example-0001",
+      "preKeyKind": "one_time",
+      "recipientDeviceId": "22222222-2222-4222-8222-222222222222",
+      "recipientPreKeyId": 1001,
+      "recipientUserId": "user-bob-0002",
+      "rosterVersion": "1",
+      "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+      "senderUserId": "user-alice-0001",
+      "encBase64": "G63cq836KUm6HlqsCOs+qSqm4nRSRS5xEfm04f+uWws=",
+      "sealedChainKeySha256": "d3a350c57f45f62465d429a825bc514993380f6aad28897375459b3dec0c1125"
+    },
+    "senderSigningInputByteLength": 479,
+    "senderSigningInputSha256": "9dfb3d83cddff795bcbd600703df849cc4cb667f515c5836e69d2f56cf023136",
+    "senderSignatureBase64": "1WlNTTEMhwW2ACZy1n1XPUUnbsokIOeWn7YM5oxivgV93h4bBakYb/JRRheJGgeW+d32WPMK6OscKI8GAtSeCQ=="
+  },
+  "ratchetAndMessageStep0": {
+    "chainKey0Hex": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+    "messageKey0Hex": "9bd82f2a30194df53934e0ab3f98bc2979cff4a729830f56aa1f6285985cfa2d",
+    "chainKey1Hex": "de8dc3bb54b7115623c3d0c467e9914dab47fe8e000918b01c6b8cd77c22c3ba",
+    "cleartext": {
+      "kind": "text",
+      "markdown": "Hello **E2EE** Daydream Hotel!"
+    },
+    "paddedPlainByteLength": 256,
+    "ivBase64": "kQECAwQFBgcICQoL",
+    "aadObject": {
+      "cardLocalAppUuid": null,
+      "chainStep": 0,
+      "channelEpochId": "1",
+      "clientMsgId": "msg-0001",
+      "envelopeKind": "text",
+      "instanceId": "inst-example-0001",
+      "mediaIds": [],
+      "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+      "senderUserId": "user-alice-0001"
+    },
+    "aadInputByteLength": 269,
+    "aadInputSha256": "ed12a5f9f300aa121932724d8d8ccbee46aac1246a354105ce5d39f2ff78f324",
+    "paddedCiphertextWithTagBase64": "0pkwKE7nS/T1VgOhKSBCbcGtcr/PIDDF+Td+pmPZUzfbpAo8NmfNoWBHaBGBEbNzPC7XtoxQNdgoevt2bHNJKsFhszXeBmK/ly0ry4pkw38L6r2lxQfYrcb2tzAOKQuBbIOjIVqnOkfuns7SQs6a7Dxp+heX279ufXecX3UWoTCwwn17AoiNMXkNuT+ZAXuoD3hY2SAaxqwvRTz/tXqkLHApZSbeMAZMZHVmd9GDhVgEYhRcQLkVKIxF0BShycY2IM1+vhAuK+9RqpwOJH7AjN9o7YsKHgKatzo30/1eEfS8uaH6uwl7oMSuB41LWIPbbu4aDSGPdwQr3XS/N9bn1jusxJW+j5dgNiQ4co9W86w=",
+    "paddedCiphertextByteLength": 272,
+    "ciphertextSha256": "89c5ff6af8725a3cae89742465240d83c684687ff506003382985aa0107de585",
+    "signatureObject": {
+      "aad": {
+        "cardLocalAppUuid": null,
+        "chainStep": 0,
+        "channelEpochId": "1",
+        "clientMsgId": "msg-0001",
+        "envelopeKind": "text",
+        "instanceId": "inst-example-0001",
+        "mediaIds": [],
+        "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+        "senderUserId": "user-alice-0001"
+      },
+      "ciphertextSha256": "89c5ff6af8725a3cae89742465240d83c684687ff506003382985aa0107de585",
+      "ivBase64": "kQECAwQFBgcICQoL"
+    },
+    "signingInputByteLength": 393,
+    "signingInputSha256": "a41d18a744552ece564171aa843dea70c83c2a1bea3b62341afb3b828cd618e7",
+    "signatureBase64": "ZUxgHaps4QvB6b8yDswE6znFpHdk31W+wtbI6ReHLBra9DRJ60lSCI824XhitiR4DJKmC+qB8fmCV59Or2ztAQ=="
+  }
+}

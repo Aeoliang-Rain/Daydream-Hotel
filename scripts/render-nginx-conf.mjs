@@ -81,6 +81,12 @@ export function render(env, { testPort } = {}) {
     new URL("../deploy/nginx/daydream-gateway.conf.template", import.meta.url),
     "utf8",
   );
+  check(
+    template.includes("location = /api/v1/chat/ws") &&
+      template.includes("proxy_set_header Upgrade $http_upgrade;") &&
+      template.includes('proxy_set_header Connection "upgrade";'),
+    "chat upgrade",
+  );
   return template.replace(/@@(\w+)@@/g, (_, k) => {
     check(Object.hasOwn(fields, k), k);
     return fields[k];

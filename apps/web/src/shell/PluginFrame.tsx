@@ -4,6 +4,7 @@ import {
   type PluginBundleDto,
   type PluginRegistryItem,
   type SandboxPartitionDto,
+  type ShareCardRpcInput,
   checkMessage,
   guestResults,
   verifyBundle,
@@ -28,7 +29,7 @@ import { loadSignedBundle } from "./catalog.js";
 import { loadRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
-type HostRequest = GuestRequest | { op: "requestShareCard" };
+type HostRequest = GuestRequest;
 const permissions = {
   members: "members",
   read: "kv.storage",
@@ -51,11 +52,7 @@ async function dispatch(
   generation: number | undefined,
   signal: AbortSignal,
 ) {
-  if (req.op === "requestShareCard")
-    return {
-      ok: false,
-      code: generation === undefined ? "CHAT_UNAVAILABLE" : "SHARE_FORBIDDEN_UNPUBLISHED",
-    } as const;
+  if (req.op === "requestShareCard") throw Error("Share requires a verified catalog entry");
   const scope = { callerScope: slug, sandboxGeneration: generation, signal };
   const headers = scopeHeaders(scope);
   const storage = `/api/v1/storage/${slug}`;
@@ -98,8 +95,7 @@ async function dispatch(
         req.op === "delete" ? undefined : req.args.body,
       );
     case "drawer":
-      useShellStore.getState().openDrawer(req.args);
-      return true;
+      return { deprecated: true, code: "DEPRECATED_COMMENT_DRAWER" } as const;
     case "announce":
       if (generation) throw Error();
       return json("/api/v1/social/feed/announce", "POST", { ...req.args, appSlug: slug });
@@ -261,18 +257,6 @@ export function PluginFrame({
                   .catch(() => send({ ok: false, code: "PERMISSION_DENIED" }));
                 return;
               }
-              // An older result schema cannot encode a share reply. Reject just
-              // this call, leaving the channel open for supported operations.
-              if (
-                data?.type === "request" &&
-                data.op === "requestShareCard" &&
-                !("requestShareCard" in guestResults) &&
-                Number.isSafeInteger(data.id) &&
-                data.id > last
-              ) {
-                last = data.id;
-                return port.postMessage({ type: "error", id: data.id, conflict: false });
-              }
               const req = GuestRequestSchema.parse(data);
               if (signed) {
                 const cap = permissions[req.op];
@@ -282,7 +266,21 @@ export function PluginFrame({
               if (inflight.size >= 32 || req.id <= last) return stop();
               last = req.id;
               inflight.add(req.id);
-              void dispatch(req, slug, partition?.generation, signal)
+              const share = async (args: ShareCardRpcInput) => {
+                if (!signed || partition || bundle || !("summaryItem" in item))
+                  return { ok: false, code: "SHARE_FORBIDDEN_UNPUBLISHED" };
+                const published = z
+                  .object({ localAppUuid: z.string().uuid() })
+                  .parse(item.summaryItem);
+                const { confirmShare } = await import("../chat/share.js");
+                if (!valid()) return { ok: false, code: "CONNECTION_CHANGED" };
+                return confirmShare(published.localAppUuid, args, signal);
+              };
+              void (
+                req.op === "requestShareCard"
+                  ? share(req.args)
+                  : dispatch(req, slug, partition?.generation, signal)
+              )
                 .then((value) => {
                   if (!valid()) return;
                   const result = guestResults[req.op].parse(value);

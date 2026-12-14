@@ -2,7 +2,7 @@ import type { CurrentUserDto } from "@daydream/contracts";
 import { DaydreamHostProvider, apiFetch, onSessionReset, resolveApiUrl } from "@daydream/sdk/host";
 import { DaydreamBrandIcon, Skeleton, ThemeProvider, Toaster, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AccountView } from "./shell/AccountView.js";
 import { AuthGate } from "./shell/AuthGate.js";
@@ -12,6 +12,7 @@ import { LobbyView } from "./shell/LobbyView.js";
 import { MiniAppHostContainer } from "./shell/MiniAppHostContainer.js";
 import { useShellStore } from "./shell/store.js";
 
+const ChatView = lazy(() => import("./chat/ChatView.js"));
 export function App() {
   const theme = useShellStore((s) => s.theme);
   return (
@@ -25,11 +26,11 @@ function Session() {
   const [currentUser, setCurrentUser] = useState<CurrentUserDto | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
   const queryClient = useQueryClient();
-  const { openDrawer } = useShellStore();
 
   useEffect(
     () =>
       onSessionReset(() => {
+        void import("./chat/history").then(({ resetHistory }) => resetHistory());
         queryClient.clear();
         setCurrentUser(null);
       }),
@@ -58,13 +59,6 @@ function Session() {
     };
   }, []);
 
-  const handleOpenDrawer = useCallback(
-    (params?: { targetKey?: string; title?: string }) => {
-      openDrawer(params);
-    },
-    [openDrawer],
-  );
-
   if (checkingSession) {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background p-4">
@@ -92,10 +86,8 @@ function Session() {
         <DaydreamHostProvider
           value={{
             user: currentUser,
-            openCommentDrawer: async (params) => {
-              handleOpenDrawer(params);
-              return true as const;
-            },
+            openCommentDrawer: async () =>
+              ({ deprecated: true, code: "DEPRECATED_COMMENT_DRAWER" }) as const,
             requestShareCard: async () => ({
               ok: false as const,
               code: "CHAT_UNAVAILABLE" as const,
@@ -104,6 +96,16 @@ function Session() {
         >
           <BrowserRouter>
             <Routes>
+              <Route
+                path="/chat"
+                element={
+                  <HostLayout>
+                    <Suspense fallback={<Skeleton className="h-44" />}>
+                      <ChatView />
+                    </Suspense>
+                  </HostLayout>
+                }
+              />
               <Route
                 path="/"
                 element={
