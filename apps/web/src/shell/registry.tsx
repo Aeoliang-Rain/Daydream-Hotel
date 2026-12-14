@@ -2,10 +2,13 @@ import {
   type PluginBundleDto,
   type PluginRegistryItem,
   PluginRegistryItemSchema,
+  PluginWasmAssetBundleSchema,
   type SandboxPartitionDto,
   SandboxPartitionDtoSchema,
   bundleMeta,
+  bytesDigest,
   describePlugin,
+  inspectWasm,
   verifyBundle,
 } from "@daydream/contracts";
 import {
@@ -140,14 +143,65 @@ onSessionReset(() => {
   useLocal.setState({ enabled: false, boxes: [] });
   useShellStore.getState().closeDrawer();
 });
+type WasmBundleAsset = NonNullable<PluginBundleDto["wasmAssets"]>[number];
+
 const portable = z
   .object({
     item: PluginRegistryItemSchema,
     manifest: z.string(),
     code: z.string(),
     css: z.string(),
+    wasmAssets: z.array(PluginWasmAssetBundleSchema).max(8).optional(),
   })
   .strict();
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value: string, expectedBytes: number): Uint8Array {
+  const binary = atob(value);
+  if (btoa(binary) !== value || binary.length !== expectedBytes) throw Error("WASM 资源编码无效");
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+async function validateLocalWasm(
+  item: PluginRegistryItem,
+  wasmAssets: readonly WasmBundleAsset[],
+): Promise<void> {
+  if (wasmAssets.length === 0) return;
+  if (wasmAssets.length > 8 || item.wasiVersion === "none") throw Error("WASM 资源无效");
+  let total = 0;
+  for (const asset of wasmAssets) {
+    if (asset.bytes <= 0 || asset.bytes > 4194304 || asset.wasmMaxPages > 1024) {
+      throw Error("WASM 资源超限");
+    }
+    total += asset.bytes;
+    if (total > 4194304) throw Error("WASM 资源超限");
+    const bytes = base64ToBytes(asset.base64, asset.bytes);
+    if ((await bytesDigest(bytes)) !== asset.sha256) throw Error("WASM 资源摘要不符");
+    if (inspectWasm(bytes, item.wasiVersion) !== asset.wasmMaxPages) {
+      throw Error("WASM 资源无效");
+    }
+    if (
+      typeof WebAssembly !== "undefined" &&
+      typeof WebAssembly.validate === "function" &&
+      !WebAssembly.validate(new Uint8Array(bytes))
+    ) {
+      throw Error("WASM 资源无效");
+    }
+  }
+}
+
 export async function importLocal(files: File[]) {
   const session = currentSession();
   const bad = () => {
@@ -157,7 +211,7 @@ export async function importLocal(files: File[]) {
   if (
     !files.length ||
     files.length !== names.size ||
-    files.reduce((n, f) => n + f.size, 0) > 5 * 1048576
+    files.reduce((n, f) => n + f.size, 0) > 10 * 1048576
   )
     bad();
   const read = async (f: File) =>
@@ -166,30 +220,72 @@ export async function importLocal(files: File[]) {
   let code: string;
   let css: string;
   let declared: PluginRegistryItem | undefined;
+  let wasmInputs: Array<{ path: string; bytes: Uint8Array }> | undefined;
+  let wasmAssets: WasmBundleAsset[] | undefined;
   if (files.length === 1 && files[0]?.name.endsWith(".ddapp.json")) {
-    const data = portable.parse(JSON.parse(await read(files[0])));
+    const data = portable.parse(JSON.parse(await read(files[0]!)));
     ({ manifest, code, css, item: declared } = data);
+    if (data.wasmAssets?.length) {
+      wasmAssets = data.wasmAssets;
+      wasmInputs = data.wasmAssets.map((asset) => ({
+        path: asset.path,
+        bytes: base64ToBytes(asset.base64, asset.bytes),
+      }));
+    }
   } else {
+    const wasmFiles = files.filter((f) => f.name.endsWith(".wasm"));
+    const textFiles = files.filter((f) => !f.name.endsWith(".wasm"));
     if (
       !names.has("manifest.json") ||
       !names.has("entry.js") ||
-      files.some(
+      textFiles.some(
         (f) =>
           f.size >
             ({ "manifest.json": 16384, "entry.js": 524288, "style.css": 262144 }[f.name] ?? -1) ||
           !["manifest.json", "entry.js", "style.css"].includes(f.name),
-      )
+      ) ||
+      wasmFiles.some((f) => f.size <= 0 || f.size > 4194304)
     )
       bad();
     manifest = await read(names.get("manifest.json")!);
     code = await read(names.get("entry.js")!);
     css = names.has("style.css") ? await read(names.get("style.css")!) : "";
+    if (wasmFiles.length > 0) {
+      wasmInputs = await Promise.all(
+        wasmFiles.map(async (file) => ({
+          path: file.name,
+          bytes: new Uint8Array(await file.arrayBuffer()),
+        })),
+      );
+    }
   }
-  const item = await describePlugin(manifest, code, css);
+  const item = await describePlugin(manifest, code, css, wasmInputs);
   if (declared && JSON.stringify(declared) !== JSON.stringify(PluginRegistryItemSchema.parse(item)))
     bad();
-  const bundle = await verifyBundle(item, { ...bundleMeta(item), code, css });
-  const size = item.entryBytes + item.cssBytes + new TextEncoder().encode(manifest).length;
+  if (!wasmAssets && wasmInputs?.length) {
+    const metadata = new Map((item.wasmAssets ?? []).map((asset) => [asset.path, asset]));
+    wasmAssets = wasmInputs.map((input) => {
+      const meta = metadata.get(input.path);
+      if (!meta) throw Error("WASM 资源无效");
+      return {
+        path: meta.path,
+        sha256: meta.sha256,
+        bytes: meta.bytes,
+        wasmMaxPages: meta.wasmMaxPages,
+        base64: bytesToBase64(input.bytes),
+      };
+    });
+  }
+  if (wasmAssets?.length) await validateLocalWasm(item, wasmAssets);
+  const bundle = await verifyBundle(item, {
+    ...bundleMeta(item),
+    code,
+    css,
+    ...(wasmAssets?.length ? { wasmAssets } : {}),
+  });
+  const wasmBytes = bundle.wasmAssets?.reduce((total, asset) => total + asset.bytes, 0) ?? 0;
+  const size =
+    item.entryBytes + item.cssBytes + new TextEncoder().encode(manifest).length + wasmBytes;
   const check = () => {
     const state = useLocal.getState();
     if (
@@ -199,7 +295,7 @@ export async function importLocal(files: File[]) {
     )
       bad();
     const remaining = state.boxes.filter((b) => b.item.slug !== item.slug);
-    if (remaining.length >= 5 || remaining.reduce((n, b) => n + b.size, size) > 2097152) bad();
+    if (remaining.length >= 5 || remaining.reduce((n, b) => n + b.size, size) > 16 * 1048576) bad();
     return remaining;
   };
   check();
@@ -249,7 +345,7 @@ export function LocalPanel() {
           if (
             error instanceof DaydreamApiError &&
             error.status === 409 &&
-            error.code === "CONFLICT_VERSION"
+            (error.code === "CONFLICT_VERSION" || error.code === "SANDBOX_RESET")
           ) {
             replace(active, { ...box, clear: { state: "conflict" } });
             return;
@@ -292,14 +388,15 @@ export function LocalPanel() {
       {enabled && (
         <>
           <p className="text-xs text-muted-foreground">
-            开发沙盒仅在本次登录中加载，最多 5 个包，共 2 MiB。卸载后保留沙盒数据。
+            开发沙盒仅在本次登录中加载，最多 5 个包，共 16 MiB（含已校验的 WASM
+            模块）。卸载后保留沙盒数据。
           </p>
           <input
             aria-label="导入调试包"
             type="file"
             className="w-full text-xs"
             multiple
-            accept=".json,.js,.css"
+            accept=".json,.js,.css,.wasm"
             onChange={(e) => {
               const list = Array.from(e.target.files ?? []);
               e.target.value = "";
