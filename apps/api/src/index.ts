@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, open, unlink } from "node:fs/promises";
+import { Server } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
+import { sql } from "drizzle-orm";
 import { createApp } from "./app.js";
 import { assertValidConfig, loadConfig } from "./config.js";
 import { assertAdminReady, createDatabase, ensureBootstrapAdmin } from "./db/index.js";
 import { Revocations } from "./modules/oidc/revocation.js";
 
+import { rows } from "./modules/chat/state.js";
+import { attachChat } from "./modules/chat/ws.js";
 import { StorageQuota } from "./modules/quota/index.js";
 import { expireSnapshots } from "./modules/snapshots/index.js";
 import { sourceFiles } from "./source.js";
@@ -56,7 +60,6 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
     const control = forgeControl?.(handle.db) ?? installation?.control;
     const forge = control ? await connectForge(handle.db, control) : undefined;
     const revocations = installation?.bindings.revocations ?? new Revocations(handle.db, config);
-    await revocations.start();
     const scan = setInterval(
       () => void revocations.scan().catch(() => console.error("Revocation scan failed")),
       1000,
@@ -64,6 +67,27 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
     const quota =
       installation?.bindings.quota ??
       new StorageQuota(handle.db, config.uploadDir, config.instanceTimezone);
+    const sockets: { disconnect?: (instance: string, user: string) => void } = {};
+    config.chat = {
+      instanceId: config.instanceId,
+      quota,
+      registerChatRevocationHook(hook) {
+        revocations.registerChatRevocationHook(hook, async (instance, user) =>
+          sockets.disconnect?.(instance, user),
+        );
+      },
+      async canLaunch(tx, userId, localAppUuid) {
+        if (!forge) return null;
+        const result = await rows<{ slug: string }>(
+          tx,
+          sql`SELECT p.item->>'slug' AS slug FROM catalog_packages p
+        JOIN users u ON u.instance_id=p.instance_id AND u.id=${userId} AND u.status='active'
+        WHERE p.instance_id=${config.instanceId} AND p.local_app_uuid=${localAppUuid} AND p.active
+        FOR SHARE OF p,u`,
+        );
+        return result[0]?.slug ?? null;
+      },
+    };
     let recovery: Promise<void> | undefined;
     function sweep() {
       recovery ??= expireSnapshots(handle.db, quota, config.instanceId)
@@ -84,6 +108,7 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
       maintainers: installation?.bindings.maintainers,
     });
 
+    await revocations.start();
     const server = serve(
       {
         fetch: app.fetch,
@@ -95,7 +120,11 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
       },
     );
 
+    if (!(server instanceof Server)) throw new Error("HTTP/1.1 required");
+    const stopChat = attachChat(server, app, handle.db, config, config.chat);
+    sockets.disconnect = stopChat.disconnect;
     const shutdown = async () => {
+      stopChat();
       clearInterval(scan);
       clearInterval(storageTimer);
       await recovery;

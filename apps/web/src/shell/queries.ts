@@ -1,9 +1,4 @@
-import type {
-  ActivityEventDto,
-  LobbyMetaDto,
-  ReactionSummaryDto,
-  ReactionType,
-} from "@daydream/contracts";
+import type { ActivityEventDto, LobbyMetaDto } from "@daydream/contracts";
 import { apiFetch, apiFetchPaginated, currentSession, resolveApiUrl } from "@daydream/sdk/host";
 import { toast } from "@daydream/ui";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -73,80 +68,6 @@ export function useToggleFavoriteMutation() {
     onSettled: () => {
       if (session !== currentSession()) return;
       void queryClient.invalidateQueries({ queryKey: ["daydream", "lobby-meta"] });
-    },
-  });
-}
-
-export function useToggleRootReactionMutation() {
-  const queryClient = useQueryClient();
-  const session = currentSession();
-
-  return useMutation({
-    mutationFn: ({
-      appSlug,
-      reactionType,
-    }: {
-      appSlug: string;
-      reactionType: ReactionType;
-    }) =>
-      apiFetch<ReactionSummaryDto>(
-        `/api/v1/social/apps/${encodeURIComponent(appSlug)}/reactions/toggle`,
-        {
-          method: "POST",
-          headers: { "X-Daydream-Caller-Scope": appSlug },
-          body: JSON.stringify({ targetKey: "root", reactionType }),
-        },
-      ),
-    onMutate: async ({ appSlug, reactionType }) => {
-      await queryClient.cancelQueries({ queryKey: ["daydream", "lobby-meta"] });
-      if (session !== currentSession()) throw Error("会话已结束");
-      const prev = queryClient.getQueryData<LobbyMetaDto>(["daydream", "lobby-meta"]);
-      if (prev) {
-        const existing = prev.apps[appSlug] ?? {
-          commentCount: 0,
-          reactions: {
-            counts: { flame: 0, sparkles: 0, thumb_up: 0, heart: 0 },
-            viewerReacted: [],
-          },
-        };
-        const already = existing.reactions.viewerReacted.includes(reactionType);
-        const nextCount = Math.max(0, existing.reactions.counts[reactionType] + (already ? -1 : 1));
-        const nextViewer = already
-          ? existing.reactions.viewerReacted.filter((r) => r !== reactionType)
-          : [...existing.reactions.viewerReacted, reactionType];
-
-        queryClient.setQueryData<LobbyMetaDto>(["daydream", "lobby-meta"], {
-          ...prev,
-          apps: {
-            ...prev.apps,
-            [appSlug]: {
-              ...existing,
-              reactions: {
-                counts: {
-                  ...existing.reactions.counts,
-                  [reactionType]: nextCount,
-                },
-                viewerReacted: nextViewer,
-              },
-            },
-          },
-        });
-      }
-      return { prev };
-    },
-    onError: (err, _vars, ctx) => {
-      if (session !== currentSession()) return;
-      if (ctx?.prev) {
-        queryClient.setQueryData(["daydream", "lobby-meta"], ctx.prev);
-      }
-      toast.error(err instanceof Error ? err.message : "表态同步失败");
-    },
-    onSettled: (_data, _err, vars) => {
-      if (session !== currentSession()) return;
-      void queryClient.invalidateQueries({ queryKey: ["daydream", "lobby-meta"] });
-      void queryClient.invalidateQueries({
-        queryKey: ["daydream", "social-summary", vars.appSlug, "root"],
-      });
     },
   });
 }

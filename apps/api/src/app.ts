@@ -17,6 +17,7 @@ import {
 import { createLimiters } from "./middlewares/rate-limit.js";
 import { createAuthModule } from "./modules/auth/index.js";
 import { catalogRoutes, internalDraft } from "./modules/catalog/index.js";
+import { mountChat } from "./modules/chat/index.js";
 import { createFilesModule } from "./modules/files/index.js";
 import { forgeRoutes } from "./modules/forgejo/access.js";
 import type { startForge } from "./modules/forgejo/index.js";
@@ -114,6 +115,7 @@ export function createApp({
   v1.route("/", createMiniAppsModule());
   v1.route("/", createFilesModule());
   v1.route("/", createSocialModule());
+  v1.route("/chat", mountChat(db, config, config.chat));
   v1.route("/", createSandboxModule());
   if (forge) {
     v1.route("/", forgeRoutes(db, forge.client, forge.allocate));
@@ -121,6 +123,7 @@ export function createApp({
   }
 
   app.route("/api/v1", v1);
+  app.all("/_share-target", (c) => c.body(null, 405));
   registerSource(app);
 
   // OpenAPI 3.1 JSON 契约导出（受 auth-guard 会话保护）

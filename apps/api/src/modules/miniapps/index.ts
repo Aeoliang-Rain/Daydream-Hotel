@@ -1,5 +1,4 @@
 import {
-  type AppLobbySocialSummary,
   AppSlugSchema,
   CollectionCreateRequestSchema,
   CollectionNameSchema,
@@ -16,7 +15,7 @@ import {
   apiSuccessSchema,
 } from "@daydream/contracts";
 import { createRoute, z } from "@hono/zod-openapi";
-import { and, asc, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import * as schema from "../../db/schema/index.js";
 import {
   AppException,
@@ -37,13 +36,13 @@ function avatarUrlFromFileId(fileId: string | null | undefined): string | null {
 export function createMiniAppsModule() {
   const router = createOpenApiRouter();
 
-  // 1. 大堂个人常用收藏与各小程序评论/表态聚合摘要
+  // 1. 大堂个人常用收藏
   router.openapi(
     createRoute({
       method: "get",
       path: "/miniapps/lobby-meta",
       tags: ["MiniApps & JSONB Storage"],
-      summary: "获取当前成员收藏排序及全部小程序的评论计数与 4 类 SVG 表态聚合",
+      summary: "获取当前成员收藏排序",
       responses: {
         200: {
           description: "大堂聚合元数据",
@@ -73,82 +72,9 @@ export function createMiniAppsModule() {
           asc(schema.miniappFavorites.appSlug),
         );
 
-      const commentCounts = await db
-        .select({
-          appSlug: schema.miniappComments.appSlug,
-          total: count(),
-        })
-        .from(schema.miniappComments)
-        .where(
-          and(
-            eq(schema.miniappComments.targetKey, "root"),
-            isNull(schema.miniappComments.deletedAt),
-            sql`${schema.miniappComments.appSlug} not like 'sbx-%'`,
-          ),
-        )
-        .groupBy(schema.miniappComments.appSlug);
-
-      const reactionCounts = await db
-        .select({
-          appSlug: schema.miniappReactions.appSlug,
-          reactionType: schema.miniappReactions.reactionType,
-          total: count(),
-        })
-        .from(schema.miniappReactions)
-        .where(
-          and(
-            eq(schema.miniappReactions.targetKey, "root"),
-            sql`${schema.miniappReactions.appSlug} not like 'sbx-%'`,
-          ),
-        )
-        .groupBy(schema.miniappReactions.appSlug, schema.miniappReactions.reactionType);
-
-      const viewerReactions = await db
-        .select({
-          appSlug: schema.miniappReactions.appSlug,
-          reactionType: schema.miniappReactions.reactionType,
-        })
-        .from(schema.miniappReactions)
-        .where(
-          and(
-            eq(schema.miniappReactions.targetKey, "root"),
-            eq(schema.miniappReactions.userId, user.id),
-            sql`${schema.miniappReactions.appSlug} not like 'sbx-%'`,
-          ),
-        );
-
-      const appsMap: Record<string, AppLobbySocialSummary> = Object.create(null);
-      const ensureAppEntry = (slug: string): AppLobbySocialSummary => {
-        let entry = appsMap[slug];
-        if (!entry) {
-          entry = {
-            commentCount: 0,
-            reactions: {
-              counts: { flame: 0, sparkles: 0, thumb_up: 0, heart: 0 },
-              viewerReacted: [],
-            },
-          };
-          appsMap[slug] = entry;
-        }
-        return entry;
-      };
-
-      for (const row of commentCounts) {
-        ensureAppEntry(row.appSlug).commentCount = Number(row.total);
-      }
-      for (const row of reactionCounts) {
-        ensureAppEntry(row.appSlug).reactions.counts[row.reactionType] = Number(row.total);
-      }
-      for (const row of viewerReactions) {
-        const list = ensureAppEntry(row.appSlug).reactions.viewerReacted;
-        if (!list.includes(row.reactionType)) {
-          list.push(row.reactionType);
-        }
-      }
-
       return ok(c, {
         favorites: favRows.map((f) => f.appSlug),
-        apps: appsMap,
+        apps: {},
       });
     },
   );

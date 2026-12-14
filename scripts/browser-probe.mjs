@@ -470,12 +470,18 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     assert.match(state[4], /Microsoft YaHei UI.*PingFang SC/);
     assert.deepEqual(await guest("firstTheme"), state.slice(0, 2));
     assert.deepEqual(await guest(themeState), state);
+    if (!(await evaluate("location.search.includes('sandbox')"))) {
+      await poll(() => evaluate('document.body.innerText.includes("分享到加密公屏")'));
+      await evaluate(
+        'Array.from(document.querySelectorAll("button")).find(b=>b.innerText==="取消").click()',
+      );
+    }
     await poll(() => guest("window.share!==undefined"));
     assert.equal(
       await guest("window.share"),
       (await evaluate("location.search.includes('sandbox')"))
         ? "SHARE_FORBIDDEN_UNPUBLISHED"
-        : "CHAT_UNAVAILABLE",
+        : "SHARE_CANCELLED",
     );
     assert.equal(await guest("typeof __DAYDREAM_BRIDGE__"), "undefined");
     assert(
@@ -510,7 +516,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await send("Emulation.setEmulatedMedia", { features: [] });
   await poll(() => guest('document.documentElement.dataset.theme==="light"'));
   for (const width of [360, 767, 768, 1280]) {
-    step = `drawer ${width}x800`;
+    step = `chat entry ${width}x800`;
     const mobile = width < 768;
     await send("Emulation.setDeviceMetricsOverride", {
       width,
@@ -528,74 +534,10 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
       await chooseTheme("dark");
       await chooseTheme("light");
     }
-    await evaluate(
-      `window.drawerButton=document.querySelector('[aria-label="展开或收起评论与表态抽屉"]'); drawerButton.focus()`,
+    assert(
+      await evaluate("!!document.querySelector('[aria-label=\"打开加密公屏\"]')?.offsetWidth"),
     );
-    await press("Enter", 13);
-    await poll(() =>
-      evaluate(`!!document.activeElement.closest(".fui-OverlayDrawer")&&
-      document.querySelector('[aria-label="成员留言"]')?.innerText.includes("留言 32")`),
-    );
-    await evaluate(`window.panel=document.querySelector(".fui-OverlayDrawer");
-      window.list=panel.querySelector('[aria-label="成员留言"]');
-      window.editor=panel.querySelector("form input");
-      window.dismiss=panel.querySelector('[aria-label="关闭互动抽屉"]');
-      window.submitComment=panel.querySelector("form button");
-      Promise.all(panel.getAnimations().map(a=>a.finished)).then(()=>true)`);
-    const bounds =
-      await evaluate(`(()=>{const r=panel.getBoundingClientRect(),s=getComputedStyle(panel);
-      return [r.left,r.top,r.width,r.height,r.right,r.bottom,parseFloat(s.paddingBottom),s.maxHeight]})()`);
-    const [left, top, w, h, right, bottom, padding, maxHeight] = bounds;
-    assert.equal(right, width);
-    assert.equal(bottom, 800);
-    if (mobile) {
-      assert.equal(left, 0);
-      assert.equal(w, width);
-      assert(top >= 160 && h > 0 && h <= 640);
-      assert.equal(maxHeight, "640px");
-      assert.equal(padding, 24);
-    } else {
-      assert.equal(left, width - 320);
-      assert.equal(w, 320);
-      assert.equal(top, 0);
-      assert.equal(h, 800);
-      assert.equal(padding, 0);
-    }
-    const usable = `(()=>{const hit=e=>{const r=e.getBoundingClientRect();
-      return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight-${padding}&&
-        e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))};
-      return !document.querySelector("#root").contains(panel)&&
-        [dismiss,editor,submitComment,...panel.querySelectorAll('button[type="button"]')].every(hit)&&
-        list.clientHeight>0&&list.scrollHeight>list.clientHeight&&getComputedStyle(list).overflowY==="auto"&&
-        list.getBoundingClientRect().bottom<=editor.getBoundingClientRect().top})()`;
-    await press("Tab", 9);
-    assert(await evaluate("panel.contains(document.activeElement)"));
-    await evaluate("editor.focus(); editor.select()");
-    await send("Input.insertText", { text: `反馈${width}` });
-    await poll(() =>
-      evaluate(
-        `document.activeElement===editor&&editor.value==="反馈${width}"&&!submitComment.disabled`,
-      ),
-    );
-    assert(await evaluate(usable), step);
-    await evaluate("list.scrollTop=list.scrollHeight");
-    await poll(() =>
-      evaluate("list.scrollTop>0&&list.scrollTop+list.clientHeight>=list.scrollHeight-1"),
-    );
-    assert(await evaluate(usable), step);
-    if (width === 360 || width === 768) await press("Escape", 27);
-    else await evaluate("dismiss.click()");
-    await poll(() =>
-      evaluate(
-        '!document.querySelector(".fui-OverlayDrawer")&&document.activeElement===drawerButton',
-      ),
-    );
-    console.log(
-      step,
-      mobile ? "bottom" : "end",
-      JSON.stringify(bounds),
-      "scroll, input, focus and close verified",
-    );
+    assert(!(await evaluate('!!document.querySelector(".fui-OverlayDrawer")')));
   }
   await send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
   await send("Emulation.clearDeviceMetricsOverride");

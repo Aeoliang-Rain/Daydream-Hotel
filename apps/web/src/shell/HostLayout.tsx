@@ -4,6 +4,7 @@ import {
   PulseRegular as Activity,
   ChevronRightRegular as ChevronRight,
   AppsRegular as LayoutGrid,
+  ChatMultipleRegular as MessagesSquare,
   ShieldCheckmarkRegular as ShieldCheck,
   PersonRegular as UserRound,
 } from "@fluentui/react-icons";
@@ -16,6 +17,7 @@ import { useRegistry } from "./registry.js";
 
 const NAV_ITEMS = [
   { path: "/", label: "灵感大堂", icon: LayoutGrid },
+  { path: "/chat", label: "加密公屏", icon: MessagesSquare },
   { path: "/feed", label: "共创动态", icon: Activity },
   { path: "/account", label: "成员与设置", icon: UserRound },
 ] as const;
@@ -191,7 +193,7 @@ export function HostLayout({ children }: { children: ReactNode }) {
       {/* 移动端底部固定三栏 TabBar（触控高度 >= 48px + 底部安全区） */}
       <nav
         aria-label="主导航"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-border bg-card/90 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 backdrop-blur-md md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-border bg-card/90 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 backdrop-blur-md md:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const IconComp = item.icon;

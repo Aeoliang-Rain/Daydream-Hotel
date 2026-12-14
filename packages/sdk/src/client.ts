@@ -145,7 +145,11 @@ function encodeBody(bytes: ArrayBuffer) {
   return btoa(string);
 }
 
-async function transport(input: string, init: RequestInit, kind: "json" | "pages" | "file") {
+async function transport(
+  input: string,
+  init: RequestInit,
+  kind: "json" | "pages" | "file" | "chat",
+) {
   const epoch = reconfigureEpoch;
   const assertConfig = () => {
     if (epoch !== reconfigureEpoch) throw Error("连接已变更");
@@ -156,6 +160,12 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   const method = (init.method ?? "GET").toUpperCase();
   if (method === "DELETE" && route.startsWith("/api/v1/files/") && !file)
     throw new Error("文件地址无效");
+  if (
+    kind === "chat" &&
+    (method !== "GET" ||
+      !/^\/api\/v1\/chat\/media\/[0-9a-f-]{36}\/(original|thumbnail)$/.test(path))
+  )
+    throw new Error("聊天媒体地址无效");
   if (kind === "file" && (!file || method !== "GET")) throw new Error("文件地址无效");
   const { signal } = init;
   signal?.throwIfAborted();
@@ -253,7 +263,10 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   if (res.redirected || invalidResponseStatus(res.status)) lock(signal);
   const mime = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   let result: unknown;
-  if (kind === "file" && res.ok) {
+  if (kind === "chat" && res.ok) {
+    if (mime !== "application/octet-stream") lock(signal);
+    result = await res.blob();
+  } else if (kind === "file" && res.ok) {
     if (
       res.headers.get("X-Daydream-File") !== file ||
       !mime ||
@@ -294,7 +307,7 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
         payload.error.details,
       );
     }
-    if (!("data" in payload) || kind === "file") lock(signal);
+    if (!("data" in payload) || kind === "file" || kind === "chat") lock(signal);
     if (kind === "pages" && (!Array.isArray(payload.data) || !("meta" in payload) || !payload.meta))
       lock(signal);
     result = kind === "pages" ? payload : payload.data;
@@ -386,3 +399,27 @@ export async function authenticatedBlob(path: string, options: AssetOptions = {}
     "file",
   )) as Blob;
 }
+
+export async function chatMedia(
+  mediaId: string,
+  variant: "original" | "thumbnail",
+  signal?: AbortSignal,
+) {
+  return (await transport(`/api/v1/chat/media/${mediaId}/${variant}`, { signal }, "chat")) as Blob;
+}
+const decryptedUrls = new Map<string, Set<string>>();
+export function chatObjectUrl(id: string, blob: Blob) {
+  const urls = decryptedUrls.get(id) ?? new Set<string>();
+  const url = URL.createObjectURL(blob);
+  urls.add(url);
+  decryptedUrls.set(id, urls);
+  return url;
+}
+export function clearChatMedia(id?: string) {
+  for (const [key, urls] of decryptedUrls)
+    if (!id || key === id) {
+      for (const url of urls) URL.revokeObjectURL(url);
+      decryptedUrls.delete(key);
+    }
+}
+onSessionReset(() => clearChatMedia());
