@@ -575,23 +575,25 @@ export default function ChatView() {
                 )}
               </div>
             </div>
-            <Button
-              appearance="secondary"
-              icon={<ShieldCheckmark20Regular />}
-              disabled={!inspectable}
-              onClick={() => {
-                setArchiveId("");
-                setRecovery(undefined);
-                setSettings(true);
-              }}
-            >
-              安全与设备
+            <div className="flex items-center gap-2">
               {changed && (
                 <FluentBadge color="danger" appearance="filled" size="small">
                   需核对
                 </FluentBadge>
               )}
-            </Button>
+              <Button
+                appearance="secondary"
+                icon={<ShieldCheckmark20Regular />}
+                disabled={!inspectable}
+                onClick={() => {
+                  setArchiveId("");
+                  setRecovery(undefined);
+                  setSettings(true);
+                }}
+              >
+                安全与设备
+              </Button>
+            </div>
           </div>
           {changed && (
             <MessageBar intent="warning">
@@ -1073,6 +1075,7 @@ export default function ChatView() {
       <OverlayDrawer
         position="end"
         size="medium"
+        modalType="modal"
         open={settings}
         onOpenChange={(_: unknown, data: { open: boolean }) => {
           setSettings(data.open);
@@ -1085,12 +1088,13 @@ export default function ChatView() {
               <Button
                 appearance="subtle"
                 aria-label="关闭安全与设备"
-                icon={<Dismiss20Regular />}
                 onClick={() => {
                   setSettings(false);
                   setPass("");
                 }}
-              />
+              >
+                完成
+              </Button>
             }
           >
             安全与设备
@@ -1098,7 +1102,7 @@ export default function ChatView() {
         </DrawerHeader>
         <DrawerBody className="flex flex-col gap-4">
           {shownError && (
-            <MessageBar intent="error">
+            <MessageBar intent="error" politeness="assertive" role="alert">
               <MessageBarBody>{shownError}</MessageBarBody>
             </MessageBar>
           )}
@@ -1179,7 +1183,7 @@ export default function ChatView() {
                                 })
                               }
                             >
-                              查看安全码
+                              显示安全码
                             </Button>
                           )}
                         </div>
@@ -1250,7 +1254,7 @@ export default function ChatView() {
               </div>
             ) : (
               <p className="rounded-md border border-border bg-secondary px-3 py-2 text-xs text-muted-foreground">
-                在成员设备列表中选择“查看安全码”生成 60 位安全码。
+                在成员设备列表中选择“显示安全码”生成 60 位安全码。
               </p>
             )}
           </section>
