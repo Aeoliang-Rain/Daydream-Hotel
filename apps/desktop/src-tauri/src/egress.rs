@@ -1173,7 +1173,7 @@ mod tests {
             },
             oidc_issuer_url: "https://sso.example.test/realms/main".into(),
             catalog_root_public_keys: vec![],
-            has_custom_headers: HashMap::new(),
+            ..Profile::default()
         };
         let origins = forbidden_origins(&profile);
         for expected in [

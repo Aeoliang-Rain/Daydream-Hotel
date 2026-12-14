@@ -36,6 +36,26 @@ const fixture = async (displayMode) => {
     version: "1.0.0",
     displayMode,
     icon: "Box",
+    sdk: ">=2.0.0 <3.0.0",
+    wasiVersion: "none",
+    permissions: {
+      kv: true,
+      files: { upload: true, pick: true },
+      social: { shareCard: true },
+      net: {
+        endpoints: [
+          {
+            id: "vendor",
+            origin: "https://api.vendor.test",
+            paths: ["/v1/"],
+            methods: ["GET"],
+            purpose: "Probe redirect",
+            sends: ["none"],
+            receives: ["json"],
+          },
+        ],
+      },
+    },
   });
   return { manifest, code, css, item: await describePlugin(manifest, code, css) };
 };
@@ -86,7 +106,7 @@ function respondToClear(req, res) {
     }
   }
   if (scenario === "competing" || scenario === "expired") {
-    send(409, { ok: false, error: { code: "CONFLICT_VERSION", message: "分区已更新" } });
+    send(409, { ok: false, error: { code: "SANDBOX_RESET", message: "分区已更新" } });
     return;
   }
   pendingDeletes = 0;
@@ -146,22 +166,31 @@ const site = createServer(async (req, res) => {
       );
       return;
     }
-    if (req.method === "PUT") writes.push(req.headers);
+    if (req.method === "PUT" && url.includes("/kv/")) writes.push(req.headers);
     const data = url.endsWith("/auth/me")
       ? user
-      : url.endsWith("/registry")
-        ? registry
-        : url.endsWith("/bundle")
-          ? { ...bundleMeta(official.item), code, css }
-          : url.includes("partitions/")
-            ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
-            : url.includes("lobby-meta")
-              ? { apps: {}, favorites: [] }
-              : url.includes("/kv/")
-                ? { value: keep, version: 1 }
-                : url.includes("summary")
-                  ? discussion
-                  : [];
+      : url.endsWith("/auth/instance")
+        ? {
+            services: {
+              platformOrigin: "http://127.0.0.1",
+              gitOrigin: "https://git.example.test",
+              authOrigin: "https://auth.example.test",
+            },
+            oidcIssuerUrl: "https://auth.example.test/auth/v1/",
+          }
+        : url.endsWith("/registry")
+          ? registry
+          : url.endsWith("/bundle")
+            ? { ...bundleMeta(official.item), code, css }
+            : url.includes("partitions/")
+              ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
+              : url.includes("lobby-meta")
+                ? { apps: {}, favorites: [] }
+                : url.includes("/kv/")
+                  ? { value: keep, version: 1 }
+                  : url.includes("summary")
+                    ? discussion
+                    : [];
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, data, meta: { hasMore: false, nextCursor: null } }));
     return;
@@ -308,6 +337,8 @@ try {
   let session;
   const attached = new Set();
   let blocked = 0;
+  let egressIntercept = false;
+  let enableEgressFetch = () => Promise.resolve();
   const calls = new Map();
   const network = [];
   ws.onmessage = ({ data }) => {
@@ -317,13 +348,42 @@ try {
       void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
     if (message.method === "Target.attachedToTarget" && p.targetInfo.type === "iframe") {
       attached.add(p.sessionId);
-      session = p.sessionId;
+      if (!session) session = p.sessionId;
       void send("Network.enable", {}, p.sessionId).catch(() => {});
-      void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      if (egressIntercept) {
+        void enableEgressFetch(p.sessionId).then(() =>
+          send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {}),
+        );
+      } else {
+        void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      }
     }
     if (message.method === "Target.detachedFromTarget") {
       attached.delete(p.sessionId);
-      session = [...attached].at(-1);
+      if (session === p.sessionId) session = [...attached].at(-1);
+    }
+    if (message.method === "Fetch.requestPaused") {
+      const requestUrl = String(p.request?.url ?? "");
+      if (requestUrl.startsWith("https://api.vendor.test/")) {
+        void send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: p.requestId,
+            responseCode: 302,
+            responsePhrase: "Found",
+            responseHeaders: [
+              { name: "Location", value: "https://api.vendor.test/v1/next" },
+              { name: "Access-Control-Allow-Origin", value: "*" },
+            ],
+          },
+          message.sessionId,
+        ).catch(() => {});
+      } else {
+        void send("Fetch.continueRequest", { requestId: p.requestId }, message.sessionId).catch(
+          () => {},
+        );
+      }
+      return;
     }
     if (
       !message.sessionId &&
@@ -358,6 +418,12 @@ try {
       });
       ws.send(JSON.stringify({ method, params, id: n, sessionId }));
     });
+  enableEgressFetch = (sessionId) =>
+    send(
+      "Fetch.enable",
+      { patterns: [{ urlPattern: "https://api.vendor.test/*", requestStage: "Request" }] },
+      sessionId,
+    ).catch(() => {});
   for (const domain of ["Page", "Runtime", "Network"]) await send(`${domain}.enable`);
   await send("Target.setAutoAttach", {
     autoAttach: true,
@@ -458,7 +524,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     );
     assert.equal(
       await evaluate('document.querySelector("iframe").getAttribute("sandbox")'),
-      "allow-scripts allow-forms",
+      "allow-scripts",
     );
     assert(
       await guest(
@@ -493,6 +559,37 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   step = "official";
   await navigate("/app/probe");
   await rendered();
+  step = "protocol boundary";
+  await poll(() =>
+    guest("!!window.boundary&&!!window.capabilityGate&&!!window.errorPropagation").catch(
+      () => false,
+    ),
+  );
+  const boundary = await guest("window.boundary");
+  assert.equal(boundary.protocol, 2);
+  assert.equal(boundary.sdkVersion, "2.0.0");
+  assert.equal(boundary.appSlug, "probe");
+  assert.equal(boundary.launchType, "object");
+  assert(Array.isArray(boundary.launchKeys));
+  assert(["desktop", "tablet", "mobile"].includes(boundary.formFactor));
+  assert.equal(boundary.hasSafeArea, true);
+  assert.equal(boundary.visible, true);
+  for (const capability of [
+    "kv.storage",
+    "files.upload",
+    "files.pick",
+    "social.share",
+    "net.egress",
+  ])
+    assert(boundary.capabilities.includes(capability), capability);
+  const capabilityGate = await guest("window.capabilityGate");
+  assert.equal(capabilityGate.ok, false);
+  assert.equal(capabilityGate.isDaydream, true);
+  assert.equal(capabilityGate.code, "PERMISSION_DENIED");
+  const errorPropagation = await guest("window.errorPropagation");
+  assert.equal(errorPropagation.ok, false);
+  assert.equal(errorPropagation.isDaydream, true);
+  assert.equal(errorPropagation.code, "VALIDATION_FAILED");
   step = "live themes";
   const colors = new Set();
   for (const mode of ["light", "dark", "highContrast", "light"]) {
@@ -579,6 +676,39 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await poll(() => writes.length && guest(`revoked>${before}`));
   assert.equal(writes[0]["x-daydream-caller-scope"], "probe");
   assert.equal(await guest('document.getElementById("submit").innerText'), "ok1");
+  step = "egress broker";
+  egressIntercept = true;
+  await enableEgressFetch();
+  for (const sessionId of attached) await enableEgressFetch(sessionId);
+  const netProbe = guest("window.probeNet('https://api.vendor.test/v1/redirect')");
+  await poll(() =>
+    evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="允许")'),
+  );
+  await evaluate(
+    '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="允许").click()',
+  );
+  const netResult = await netProbe;
+  assert.equal(netResult.ok, false);
+  assert.equal(netResult.isDaydream, true);
+  assert.equal(netResult.code, "NET_BLOCKED");
+  assert.equal(netResult.originalCode, "NET_REDIRECT_BLOCKED");
+  await poll(() =>
+    evaluate(
+      `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");return !!f})()`,
+    ),
+  );
+  const broker = await evaluate(
+    `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");const match=/Content-Security-Policy" content="([^"]*)"/.exec(f.srcdoc);return {sandbox:f.getAttribute("sandbox"),csp:match?match[1]:""}})()`,
+  );
+  assert.equal(broker.sandbox, "allow-scripts");
+  assert.match(broker.csp, /^default-src 'none';/);
+  assert.match(broker.csp, /connect-src https:\/\/api\.vendor\.test;/);
+  assert.match(broker.csp, /form-action 'none'/);
+  assert.match(broker.csp, /frame-src 'none'/);
+  assert.match(broker.csp, /worker-src 'none'/);
+  assert(!broker.csp.includes("*"));
+  assert(!broker.csp.includes("unsafe-eval"));
+  egressIntercept = false;
   step = "blocked requests";
   for (const origin of [base, `http://127.0.0.1:${trap.address().port}`]) {
     const path = `${origin}/denied`;

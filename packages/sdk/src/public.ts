@@ -10,6 +10,8 @@ export type DaydreamErrorCode =
 
 /** Error created by the host API client; extends the SDK structured error. */
 export class DaydreamApiError extends DaydreamError {
+  public override readonly status: number;
+
   constructor(
     code: DaydreamErrorCode,
     message: string,
@@ -20,6 +22,7 @@ export class DaydreamApiError extends DaydreamError {
       status,
       details: details as unknown as GuestErrorDetails | undefined,
     });
+    this.status = status;
     this.name = "DaydreamApiError";
   }
 }

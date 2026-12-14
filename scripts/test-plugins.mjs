@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -54,6 +55,25 @@ try {
   writeFileSync(join(temp, "pnpm-lock.yaml"), "");
   cpSync("templates", join(temp, "templates"), { recursive: true });
   cpSync("templates/miniapp-starter", sample, { recursive: true });
+  for (const [args, expected] of [
+    [["unknown-action", "sample"], /未知操作: unknown-action/],
+    [["check"], /缺少必需的 slug/],
+    [["new", "Bad Slug"], /slug 不合法: Bad Slug/],
+  ]) {
+    const result = spawnSync(process.execPath, [resolve("scripts/miniapp-cli.mjs"), ...args], {
+      cwd: temp,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, expected);
+    assert.match(result.stderr, /用法:/);
+  }
+  const cacheDir = join(sample, ".cache");
+  mkdirSync(join(cacheDir, "nested"), { recursive: true });
+  writeFileSync(
+    join(cacheDir, "nested", "cache.json"),
+    '{"style":{"fontSize":23},"icon":"\\uD83C\\uDF75"}',
+  );
   const entry = join(sample, "index.tsx");
   const box = { dir: sample, sources: [entry], deps: [] };
   const starter = readFileSync(entry);
@@ -96,6 +116,12 @@ try {
     mkdirSync(join(temp, path, ".."), { recursive: true });
     symlinkSync(resolve(path), join(temp, path), "junction");
   }
+  const cacheGuard = spawnSync(
+    process.execPath,
+    [resolve("scripts/miniapp-cli.mjs"), "guard", "sample"],
+    { cwd: temp, encoding: "utf8" },
+  );
+  assert.equal(cacheGuard.status, 0, `${cacheGuard.stdout} ${cacheGuard.stderr}`);
   const packed = join(temp, "dist-plugins-pack", "sample", "sample.ddapp.json");
   const data = join(sample, "panel.json");
   const helper = join(sample, "panel.ts");
@@ -299,6 +325,149 @@ try {
     exercise(name, /USE-TOKEN/, "", css);
   exercise("opaque style", /USE-TOKEN/, "", "", goodData, "panel.style");
   assert.deepEqual(positive(), before);
+
+  // Compiled output may call methods named fetch on ordinary objects, while
+  // global fetch/eval access and dynamic import stay rejected.
+  const compileEntry = (source) => {
+    writeFileSync(entry, source);
+    return compileBox(box);
+  };
+  const allowedGlobals = await compileEntry(
+    "const helper={fetch:()=>document.title}; export default function Room(){return <div>{helper.fetch()}</div>}",
+  );
+  assert(allowedGlobals.code.length > 0);
+  for (const [name, source, pattern] of [
+    [
+      "bare fetch",
+      'export default function Room(){fetch("https://example.test");return <div/>}',
+      /禁止使用全局标识符 fetch/,
+    ],
+    [
+      "global fetch property",
+      'export default function Room(){globalThis.fetch("https://example.test");return <div/>}',
+      /禁止访问全局对象属性 fetch/,
+    ],
+    [
+      "computed global fetch",
+      'export default function Room(){globalThis["fetch"]("https://example.test");return <div/>}',
+      /禁止对全局对象使用动态下标访问/,
+    ],
+    [
+      "computed window eval",
+      'export default function Room(){window["eval"]("1");return <div/>}',
+      /禁止对全局对象使用动态下标访问/,
+    ],
+    [
+      "window eval property",
+      'export default function Room(){window.eval("1");return <div/>}',
+      /禁止访问全局对象属性 eval/,
+    ],
+    [
+      "dynamic import",
+      'export default async function Room(){await import("./panel");return <div/>}',
+      /禁止动态导入/,
+    ],
+  ])
+    await assert.rejects(compileEntry(source), pattern, name);
+
+  const wasmModule = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  const wasmPath = join(sample, "main.wasm");
+  const wasmManifest = JSON.stringify({
+    ...room,
+    wasiVersion: "preview1",
+    permissions: {
+      commands: [
+        {
+          id: "echo",
+          module: "main.wasm",
+          purpose: "Echo command",
+          args: [],
+          stdin: "none",
+          stdout: "text",
+          limits: { timeoutMs: 1000, memoryPages: 4 },
+        },
+      ],
+    },
+  });
+  const sampleFiles = new Set([
+    "package.json",
+    "tsconfig.json",
+    "LICENSE",
+    "manifest.json",
+    "index.tsx",
+    "style.css",
+    "main.wasm",
+  ]);
+  for (const name of readdirSync(sample))
+    if (!sampleFiles.has(name)) rmSync(join(sample, name), { recursive: true, force: true });
+  writeFileSync(entry, starter);
+  writeFileSync(css, "div{border:var(--strokeWidthThin) solid CanvasText}");
+  writeFileSync(join(sample, "manifest.json"), wasmManifest);
+  writeFileSync(wasmPath, wasmModule);
+  rmSync(packed, { force: true });
+  const packedWasm = spawnSync(
+    process.execPath,
+    [resolve("scripts/miniapp-cli.mjs"), "pack", "sample"],
+    { cwd: temp, encoding: "utf8" },
+  );
+  assert.equal(packedWasm.status, 0, `${packedWasm.stdout} ${packedWasm.stderr}`);
+  const wasmBundle = JSON.parse(readFileSync(packed, "utf8"));
+  assert.equal(wasmBundle.item.wasiVersion, "preview1");
+  assert.equal(wasmBundle.item.wasmAssets.length, 1);
+  assert.equal(wasmBundle.item.wasmAssets[0].path, "main.wasm");
+  assert.equal(wasmBundle.item.wasmAssets[0].bytes, 8);
+  assert.equal(wasmBundle.item.wasmAssets[0].wasmMaxPages, 0);
+  assert.equal(wasmBundle.wasmAssets.length, 1);
+  assert.equal(wasmBundle.wasmAssets[0].base64, wasmModule.toString("base64"));
+  assert.equal(
+    wasmBundle.wasmAssets[0].sha256,
+    createHash("sha256").update(wasmModule).digest("hex"),
+  );
+  const bundleDto = {
+    apiVersion: 1,
+    slug: wasmBundle.item.slug,
+    version: wasmBundle.item.version,
+    bundleSha256: wasmBundle.item.bundleSha256,
+    manifestSha256: wasmBundle.item.manifestSha256,
+    entrySha256: wasmBundle.item.entrySha256,
+    entryBytes: wasmBundle.item.entryBytes,
+    cssSha256: wasmBundle.item.cssSha256,
+    cssBytes: wasmBundle.item.cssBytes,
+    wasmAssets: wasmBundle.wasmAssets,
+    code: wasmBundle.code,
+    css: wasmBundle.css,
+  };
+  await verifyBundle(wasmBundle.item, bundleDto);
+  await assert.rejects(
+    verifyBundle(wasmBundle.item, {
+      ...bundleDto,
+      wasmAssets: [
+        {
+          ...bundleDto.wasmAssets[0],
+          base64: Buffer.from([1, 97, 115, 109, 1, 0, 0, 0]).toString("base64"),
+        },
+      ],
+    }),
+  );
+  await assert.rejects(verifyBundle(wasmBundle.item, { ...bundleDto, code: `${bundleDto.code} ` }));
+  await assert.rejects(
+    verifyBundle(wasmBundle.item, {
+      ...bundleDto,
+      wasmAssets: [{ ...bundleDto.wasmAssets[0], wasmMaxPages: 1 }],
+    }),
+  );
+  writeFileSync(wasmPath, Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 1]));
+  rmSync(packed, { force: true });
+  const tamperedWasm = spawnSync(
+    process.execPath,
+    [resolve("scripts/miniapp-cli.mjs"), "pack", "sample"],
+    { cwd: temp, encoding: "utf8" },
+  );
+  assert.equal(tamperedWasm.status, 1);
+  assert.match(tamperedWasm.stderr, /WASM 资源 main\.wasm/);
+  assert(!existsSync(packed));
+  rmSync(wasmPath, { force: true });
+  writeFileSync(join(sample, "manifest.json"), JSON.stringify(room));
 
   // Mutate files after synchronous inspection, before esbuild's async onLoad.
   // Every link in the graph must still read from the original snapshot.

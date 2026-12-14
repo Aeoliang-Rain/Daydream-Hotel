@@ -40,6 +40,89 @@ for (const type of ["click", "auxclick"])
   );
 document.addEventListener("submit", (event) => event.preventDefault(), true);
 
+let dispatchingSyntheticSubmit = false;
+
+function isSubmitControl(node: unknown): node is HTMLButtonElement | HTMLInputElement {
+  return (
+    (node instanceof HTMLButtonElement && node.type === "submit") ||
+    (node instanceof HTMLInputElement && (node.type === "submit" || node.type === "image"))
+  );
+}
+
+function dispatchSandboxedSubmit(form: HTMLFormElement, submitter: HTMLElement | null): void {
+  if (dispatchingSyntheticSubmit) return;
+  const skipValidate =
+    form.noValidate ||
+    ((submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
+      submitter.formNoValidate);
+  if (!skipValidate && typeof form.reportValidity === "function" && !form.reportValidity()) return;
+  const ev =
+    typeof SubmitEvent === "function"
+      ? new SubmitEvent("submit", {
+          bubbles: true,
+          cancelable: true,
+          ...(submitter ? { submitter } : {}),
+        })
+      : new Event("submit", { bubbles: true, cancelable: true });
+  dispatchingSyntheticSubmit = true;
+  try {
+    form.dispatchEvent(ev);
+  } finally {
+    dispatchingSyntheticSubmit = false;
+  }
+}
+
+window.addEventListener(
+  "click",
+  (event) => {
+    if (event.defaultPrevented) return;
+    const control = event.composedPath().find(isSubmitControl);
+    if (!control || control.matches(":disabled")) return;
+    const form = control.form;
+    if (!form) return;
+    event.preventDefault();
+    dispatchSandboxedSubmit(form, control);
+  },
+  false,
+);
+
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if (event.defaultPrevented || event.isComposing || event.key !== "Enter") return;
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) return;
+    const form = target.form;
+    if (
+      !form ||
+      /^(?:button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/i.test(target.type) ||
+      target.matches(":disabled")
+    )
+      return;
+    const submitter =
+      Array.from(
+        form.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
+          'button, input[type="submit"], input[type="image"]',
+        ),
+      ).find((el) => isSubmitControl(el) && !el.matches(":disabled") && el.form === form) ?? null;
+    event.preventDefault();
+    dispatchSandboxedSubmit(form, submitter);
+  },
+  false,
+);
+
+HTMLFormElement.prototype.requestSubmit = function requestSubmit(
+  this: HTMLFormElement,
+  submitter?: HTMLElement | null,
+): void {
+  if (submitter !== undefined && submitter !== null) {
+    if (!isSubmitControl(submitter) || submitter.form !== this) {
+      throw new TypeError("The specified element is not a submit button owned by this form.");
+    }
+  }
+  dispatchSandboxedSubmit(this, submitter ?? null);
+};
+
 const freeze = (value: object) => Object.freeze({ ...value });
 Object.defineProperty(globalThis, "__runtime", {
   value: Object.freeze({

@@ -2,10 +2,28 @@ import assert from "node:assert/strict";
 import { AppException, fail } from "../apps/api/dist/lib/http.js";
 import {
   ApiErrorEnvelopeSchema,
+  CanonicalDecimalStringSchema,
+  CommandDeclarationSchema,
   ERROR_HTTP_STATUS,
+  EgressError,
+  GuestErrorPayloadSchema,
+  GuestInitSchema,
   GuestRequestSchema,
+  KvKeySchema,
+  KvPutRequestSchema,
+  NetEndpointDeclarationSchema,
+  ReplySchema,
+  buildCommandInvocation,
+  computeCommandsPolicyHash,
+  computeNetPolicyHash,
+  diffCommandsPolicies,
+  diffNetPolicies,
   guestResults,
+  isSdkVersionCompatible,
+  matchDeclaredEndpoint,
+  parseWireJson,
   validateDistinctHttpsServices,
+  validateEgressOrigin,
   validateSingleOriginNativeServices,
 } from "../packages/contracts/dist/index.js";
 import { guardSource, guardSources } from "./check-guards.mjs";
@@ -96,6 +114,7 @@ const codes = {
     "FORBIDDEN_BROWSER_CONTEXT",
     "RECIPIENT_REVOKED",
     "SHARE_FORBIDDEN_UNPUBLISHED",
+    "PERMISSION_DENIED",
   ],
   409: [
     "CURSOR_EXPIRED_RECALIBRATE",
@@ -104,10 +123,12 @@ const codes = {
     "RATCHET_GAP_EXCEEDED",
     "PREKEY_EXHAUSTED_AWAIT_REPLENISH",
     "AMBIGUOUS_OR_MISSING_PRODUCER_JOB",
+    "SANDBOX_RESET",
+    "IDEMPOTENCY_CONFLICT",
   ],
   410: ["DEPRECATED_COMMENT_DRAWER"],
   503: ["REVOCATION_INCOMPLETE"],
-  507: ["INSUFFICIENT_STORAGE", "THUMBNAIL_QUOTA_EXCEEDED"],
+  507: ["INSUFFICIENT_STORAGE", "THUMBNAIL_QUOTA_EXCEEDED", "RECORD_QUOTA_EXCEEDED"],
 };
 const ctx = { json: (body, status) => ({ status, body }) };
 for (const [status, names] of Object.entries(codes))
@@ -141,16 +162,125 @@ for (const key of ["currentValue", "currentData"]) {
   assert.deepEqual(result.body.error.details, versions);
 }
 assert(!Object.hasOwn(ERROR_HTTP_STATUS, "CONNECTION_CHANGED"));
-for (const data of [true, { deprecated: true, code: "DEPRECATED_COMMENT_DRAWER" }])
-  assert.deepEqual(guestResults.drawer.parse(data), data);
-for (const data of [
-  false,
-  { deprecated: true },
-  { deprecated: true, code: "DEPRECATED_COMMENT_DRAWER", token: "x" },
+assert(!("drawer" in guestResults));
+assert(!("requestShareCard" in guestResults));
+for (const key of [
+  "members.list",
+  "kv.get",
+  "kv.set",
+  "kv.delete",
+  "kv.list",
+  "collection.list",
+  "collection.get",
+  "collection.count",
+  "collection.create",
+  "collection.update",
+  "collection.delete",
+  "collection.batch",
+  "collection.subscribe",
+  "collection.unsubscribe",
+  "files.upload",
+  "files.asset",
+  "files.pick",
+  "files.readHandle",
+  "files.saveHandle",
+  "files.uploadHandle",
+  "social.requestShareCard",
+  "social.announce",
+  "host.setTitle",
+  "host.setCapsule",
+  "host.confirm",
+  "host.openExternal",
+  "host.clipboardWrite",
+  "host.close",
+  "net.status",
+  "net.requestAccess",
+  "net.request",
+  "compute.status",
+  "compute.requestAccess",
+  "compute.run",
+  "compute.cancel",
 ])
-  assert(!guestResults.drawer.safeParse(data).success);
+  assert(key in guestResults, key);
+
+const theme = {
+  mode: "light",
+  tokens: {
+    colorNeutralBackground1: "var(--colorNeutralBackground1)",
+    colorNeutralForeground1: "var(--colorNeutralForeground1)",
+    colorBrandBackground: "var(--colorBrandBackground)",
+    colorBrandForeground1: "var(--colorBrandForeground1)",
+    colorNeutralStroke1: "var(--colorNeutralStroke1)",
+    fontFamilyBase: "var(--fontFamilyBase)",
+    fontSizeBase300: "var(--fontSizeBase300)",
+    borderRadiusMedium: "var(--borderRadiusMedium)",
+    shadow4: "var(--shadow4)",
+  },
+};
+const memberId = crypto.randomUUID();
+const init = {
+  type: "init",
+  protocol: 2,
+  sdkVersion: "2.0.0",
+  app: {
+    slug: "demo-app",
+    name: "Demo App",
+    version: "1.0.0",
+    displayMode: "standard",
+    accentPreset: "amber",
+    category: "Tools",
+  },
+  user: {
+    id: memberId,
+    username: "member",
+    displayName: "Member",
+    avatarUrl: null,
+    role: "member",
+    avatarFileId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    passkeys: [],
+  },
+  env: { formFactor: "desktop" },
+  launch: { state: { page: 1 } },
+  capabilities: ["kv.storage", "net.egress"],
+  limits: {},
+  code: "export default function App(){return null}",
+  css: "",
+  theme,
+};
+assert.deepEqual(GuestInitSchema.parse(init), init);
+assert.deepEqual(
+  GuestInitSchema.parse({
+    ...init,
+    capabilities: { required: ["kv.storage"], optional: ["net.egress"] },
+  }).capabilities,
+  { required: ["kv.storage"], optional: ["net.egress"] },
+);
+assert.equal(
+  GuestInitSchema.parse({ ...init, capabilities: { required: ["kv.storage"] } }).capabilities
+    .optional.length,
+  0,
+);
+for (const bad of [
+  { ...init, protocol: 1 },
+  { ...init, protocol: 3 },
+  { ...init, extra: true },
+  { ...init, app: {} },
+  { ...init, user: {} },
+  { ...init, user: { ...init.user, id: "not-a-uuid" } },
+  { ...init, env: { formFactor: "watch" } },
+  { ...init, launch: [] },
+  { ...init, capabilities: [1] },
+  { ...init, limits: { maxKvBytes: 0 } },
+  { ...init, code: "" },
+  { ...init, css: "x".repeat(262145) },
+  { ...init, theme: { ...theme, tokens: { ...theme.tokens, extra: "value" } } },
+  { ...init, theme: { ...theme, mode: "sepia" } },
+])
+  assert(!GuestInitSchema.safeParse(bad).success);
+
 const args = { title: "Title", summary: "Description", deepLinkState: { page: 1 } };
-const request = { type: "request", id: 1, op: "requestShareCard", args };
+const request = { type: "request", id: 1, op: "social.requestShareCard", args };
 assert.deepEqual(GuestRequestSchema.parse(request), request);
 for (const bad of [
   { ...args, appSlug: "other" },
@@ -159,8 +289,149 @@ for (const bad of [
   { title: "Test" },
 ])
   assert(!GuestRequestSchema.safeParse({ ...request, args: bad }).success);
+for (const bad of [
+  { ...request, id: 0 },
+  { ...request, id: 1.5 },
+  { ...request, id: -1 },
+  { ...request, op: "requestShareCard" },
+  { ...request, op: "drawer", args: {} },
+  { ...request, extra: true },
+])
+  assert(!GuestRequestSchema.safeParse(bad).success);
+const kvSetRequest = {
+  type: "request",
+  id: 2,
+  op: "kv.set",
+  args: { key: "pref", body: { scope: "shared", value: { a: 1 }, ifAbsent: true } },
+};
+assert.deepEqual(GuestRequestSchema.parse(kvSetRequest), kvSetRequest);
+assert(
+  !GuestRequestSchema.safeParse({
+    ...kvSetRequest,
+    args: { key: "pref", body: { scope: "shared", value: 1, ifAbsent: true, expectedVersion: 2 } },
+  }).success,
+);
+assert(
+  GuestRequestSchema.safeParse({
+    type: "request",
+    id: 3,
+    op: "collection.list",
+    args: { collection: "notes" },
+  }).success,
+);
+assert(
+  GuestRequestSchema.safeParse({
+    type: "request",
+    id: 4,
+    op: "compute.run",
+    args: { commandId: "echo", args: { text: "hello" } },
+  }).success,
+);
+assert(
+  GuestRequestSchema.safeParse({
+    type: "request",
+    id: 5,
+    op: "host.confirm",
+    args: { title: "Title", body: "Body" },
+  }).success,
+);
+assert(
+  GuestRequestSchema.safeParse({
+    type: "request",
+    id: 6,
+    op: "net.request",
+    args: {
+      endpointId: "vendor",
+      path: "/v1/items",
+      method: "GET",
+      headers: { accept: "application/json" },
+      timeoutMs: 5000,
+    },
+  }).success,
+);
+for (const bad of [
+  { type: "request", id: 7, op: "kv.get", args: { key: "." } },
+  { type: "request", id: 7, op: "kv.get", args: { key: ".." } },
+  {
+    type: "request",
+    id: 8,
+    op: "net.request",
+    args: { endpointId: "vendor", path: "/v1/../secret" },
+  },
+  {
+    type: "request",
+    id: 9,
+    op: "host.openExternal",
+    args: { url: "http://example.test" },
+  },
+])
+  assert(!GuestRequestSchema.safeParse(bad).success);
+
+const resultReply = { type: "result", id: 1, data: { ok: true } };
+assert.deepEqual(ReplySchema.parse(resultReply), resultReply);
+const errorReply = {
+  type: "error",
+  id: 2,
+  error: {
+    code: "NET_CONSENT_REQUIRED",
+    message: "Consent required",
+    status: 403,
+    retryAfterSeconds: 2,
+    conflict: true,
+    issues: [{ path: ["key"], message: "bad" }],
+    details: { endpoint: "vendor" },
+  },
+  conflict: true,
+};
+assert.deepEqual(ReplySchema.parse(errorReply), errorReply);
+for (const bad of [
+  { type: "error", id: 1, error: { code: "UNKNOWN_CODE", message: "bad" } },
+  { type: "error", id: 1, error: { code: "VALIDATION_FAILED", message: "" } },
+  { type: "error", id: 1, error: { code: "VALIDATION_FAILED", message: "bad", extra: 1 } },
+  { type: "error", id: 1, error: { code: "VALIDATION_FAILED", message: "bad", status: 200 } },
+  { type: "error", id: 1, error: { code: "VALIDATION_FAILED", message: "bad", status: 600 } },
+  { type: "result", id: 0, data: null },
+  { type: "result", id: 1, data: null, extra: true },
+  { type: "unknown", id: 1 },
+])
+  assert(!ReplySchema.safeParse(bad).success);
+for (const code of [
+  "NET_BLOCKED",
+  "NET_NOT_DECLARED",
+  "NET_CONSENT_REQUIRED",
+  "NET_CONSENT_REVOKED",
+  "COMMAND_CONSENT_REQUIRED",
+  "COMMAND_CONSENT_REVOKED",
+  "COMMAND_NOT_FOUND",
+  "COMMAND_TIMEOUT",
+  "COMMAND_CANCELLED",
+  "COMMAND_FAILED",
+  "INVALID_COMMAND_ARGS",
+  "OUTPUT_LIMIT_EXCEEDED",
+  "CONSENT_REQUIRED",
+  "CONSENT_DENIED",
+  "NOT_IMPLEMENTED",
+  "SANDBOX_RESET",
+  "IDEMPOTENCY_CONFLICT",
+  "RECORD_QUOTA_EXCEEDED",
+  "PERMISSION_DENIED",
+])
+  assert(GuestErrorPayloadSchema.parse({ code, message: "failure" }).code === code);
+assert.deepEqual(guestResults["members.list"].parse([]), []);
+assert.deepEqual(guestResults["kv.get"].parse({ value: null, version: 0 }), {
+  value: null,
+  version: 0,
+});
+assert.deepEqual(guestResults["host.confirm"].parse({ confirmed: true }), { confirmed: true });
+assert.deepEqual(guestResults["compute.run"].parse({ exitCode: 0 }), {
+  exitCode: 0,
+  stdoutBytes: 0,
+  stderrText: "",
+  outputs: [],
+});
+
 const sent = { ok: true, messageId: "test", eventSeq: "9007199254740993" };
-const share = guestResults.requestShareCard;
+const share = guestResults["social.requestShareCard"];
 assert.deepEqual(share.parse(sent), sent);
 for (const code of [
   "SHARE_FORBIDDEN_UNPUBLISHED",
@@ -179,6 +450,605 @@ for (const bad of [
   { ok: false, code: "OTHER" },
 ])
   assert(!share.safeParse(bad).success);
+
+assert.deepEqual(parseWireJson('{"id":9007199254740993}', true), {
+  id: "9007199254740993",
+});
+assert.deepEqual(parseWireJson('{"id":-9007199254740993}', true), {
+  id: "-9007199254740993",
+});
+assert.equal(parseWireJson('{"id":9007199254740991}').id, 9007199254740991);
+assert.equal(parseWireJson('{"n":0}').n, 0);
+for (const raw of [
+  '{"id":9007199254740993}',
+  '{"id":-9007199254740993}',
+  '{"n":-0}',
+  '{"n":1.5}',
+  '{"n":1e2}',
+  '{"n":01}',
+  '{"a":1,"\\u0061":2}',
+  '{"a":1,"a":2}',
+  '{"__proto__":1}',
+])
+  assert.throws(() => parseWireJson(raw), Error, raw);
+for (const raw of ['{"n":1.5}', '{"n":1e2}', '{"n":01}', '{"n":9007199254740993.5}'])
+  assert.throws(() => parseWireJson(raw, true), Error, raw);
+
+for (const value of ["0", "-0.5", "12", "-123.45", "0.125", "9007199254740991"])
+  assert.equal(CanonicalDecimalStringSchema.parse(value), value);
+for (const value of [
+  "-0",
+  "-0.0",
+  "01",
+  "+1",
+  ".5",
+  "1.",
+  "1.20",
+  "1.0",
+  "1e3",
+  "12345678901234567",
+  "1.1234567890123",
+  "NaN",
+  "Infinity",
+  "",
+])
+  assert(!CanonicalDecimalStringSchema.safeParse(value).success, value);
+
+for (const origin of [
+  "https://api.vendor.test",
+  "https://a.b.example.org",
+  "https://sub.domain.vendor.test",
+])
+  assert.equal(validateEgressOrigin(origin), origin);
+for (const origin of [
+  "https://API.vendor.test",
+  "http://api.vendor.test",
+  "https://api.vendor.test:443",
+  "https://api.vendor.test:8443",
+  "https://api.vendor.test/",
+  "https://api.vendor.test/path",
+  "https://api.vendor.test?x=1",
+  "https://api.vendor.test#x",
+  "https://user@api.vendor.test",
+  "https://user:pass@api.vendor.test",
+  "https://*.vendor.test",
+  "https://127.0.0.1",
+  "https://127.1",
+  "https://[::1]",
+  "https://2130706433",
+  "https://0x7f000001",
+  "https://localhost",
+  "https://api.localhost",
+  "https://api.local",
+  "https://api.internal",
+  "https://api.lan",
+  "https://api.home.arpa",
+  "https://api.intranet",
+  "https://api.corp",
+  "https://api.localdomain",
+  "https://api.invalid",
+  "https://singlelabel",
+  "https://api.vendor.test\\path",
+  "https://api.vendor.test\n",
+])
+  assert.throws(
+    () => validateEgressOrigin(origin),
+    (error) => error instanceof EgressError && error.code === "NET_BLOCKED",
+    origin,
+  );
+for (const forbidden of [
+  ["https://app.example.test"],
+  ["https://app.example.test/"],
+  ["https://app.example.test/prefix"],
+  ["HTTPS://APP.EXAMPLE.TEST"],
+]) {
+  assert.throws(
+    () => validateEgressOrigin("https://app.example.test", forbidden),
+    (error) => error instanceof EgressError && error.code === "NET_BLOCKED",
+  );
+}
+assert.equal(
+  validateEgressOrigin("https://api.vendor.test", ["https://app.example.test"]),
+  "https://api.vendor.test",
+);
+
+const endpointDeclaration = NetEndpointDeclarationSchema.parse({
+  id: "vendor",
+  origin: "https://api.vendor.test",
+  paths: ["/v1/", "/health"],
+  methods: ["GET", "POST"],
+  purpose: "Fetch vendor data",
+  sends: ["none"],
+  receives: ["json"],
+});
+const endpointList = [endpointDeclaration];
+assert.equal(
+  matchDeclaredEndpoint("https://api.vendor.test/v1/items?x=1", "GET", endpointList).id,
+  "vendor",
+);
+assert.equal(
+  matchDeclaredEndpoint("https://api.vendor.test/health", "POST", endpointList).id,
+  "vendor",
+);
+assert.equal(
+  matchDeclaredEndpoint("https://api.vendor.test/v1/items?x=%2e", "GET", endpointList).id,
+  "vendor",
+);
+for (const [url, method] of [
+  ["https://api.vendor.test/v1/items", "DELETE"],
+  ["https://api.vendor.test/v10", "GET"],
+  ["https://api.vendor.test/v1", "POST"],
+  ["https://api.vendor.test/healthz", "GET"],
+  ["https://other.vendor.test/v1/items", "GET"],
+  ["https://api.vendor.test/v2/items", "GET"],
+])
+  assert.throws(
+    () => matchDeclaredEndpoint(url, method, endpointList),
+    (error) => error instanceof EgressError && error.code === "NET_NOT_DECLARED",
+    `${method} ${url}`,
+  );
+for (const url of [
+  "https://api.vendor.test/v1/../secret",
+  "https://api.vendor.test/v1/%2e%2e/secret",
+  "https://api.vendor.test/v1/%2E%2e/secret",
+  "https://api.vendor.test/v1%2fsecret",
+  "https://api.vendor.test/v1\\secret",
+  "https://api.vendor.test/v1/items#fragment",
+  "https://api.vendor.test:443/v1/items",
+  "https://user@api.vendor.test/v1/items",
+  "https://api.vendor.test/v1/items\n",
+  "http://api.vendor.test/v1/items",
+])
+  assert.throws(
+    () => matchDeclaredEndpoint(url, "GET", endpointList),
+    (error) => error instanceof EgressError && error.code === "NET_BLOCKED",
+    url,
+  );
+assert.throws(
+  () =>
+    matchDeclaredEndpoint("https://api.vendor.test/v1/items", "GET", endpointList, [
+      "https://api.vendor.test",
+    ]),
+  (error) => error instanceof EgressError && error.code === "NET_BLOCKED",
+);
+
+const makeEndpoint = (id, overrides = {}) => ({
+  id,
+  origin: "https://api.vendor.test",
+  paths: ["/v1/"],
+  methods: ["GET"],
+  purpose: "Fetch vendor data",
+  sends: ["none"],
+  receives: ["json"],
+  ...overrides,
+});
+const netA = {
+  endpoints: [
+    makeEndpoint("beta", { origin: "https://api2.vendor.test" }),
+    makeEndpoint("alpha", {
+      paths: ["/b", "/a"],
+      methods: ["POST", "GET"],
+      sends: ["user_input", "app_data"],
+      receives: ["json", "text"],
+    }),
+  ],
+};
+const netB = {
+  endpoints: [
+    makeEndpoint("alpha", {
+      paths: ["/a", "/b"],
+      methods: ["GET", "POST"],
+      sends: ["app_data", "user_input"],
+      receives: ["text", "json"],
+    }),
+    makeEndpoint("beta", { origin: "https://api2.vendor.test" }),
+  ],
+};
+const netHashA = await computeNetPolicyHash(netA);
+assert.match(netHashA, /^[0-9a-f]{64}$/);
+assert.equal(await computeNetPolicyHash(netB), netHashA);
+assert.notEqual(
+  await computeNetPolicyHash({
+    endpoints: [makeEndpoint("alpha", { origin: "https://api3.vendor.test" })],
+  }),
+  await computeNetPolicyHash({ endpoints: [makeEndpoint("alpha")] }),
+);
+assert.notEqual(
+  await computeNetPolicyHash({
+    endpoints: [makeEndpoint("alpha", { purpose: "Fetch vendor updates" })],
+  }),
+  await computeNetPolicyHash({ endpoints: [makeEndpoint("alpha")] }),
+);
+assert.deepEqual(diffNetPolicies(null, netA), {
+  added: ["alpha", "beta"],
+  modified: [],
+  removed: [],
+});
+assert.deepEqual(diffNetPolicies(netA, netB), { added: [], modified: [], removed: [] });
+const netNext = {
+  endpoints: [
+    makeEndpoint("alpha", {
+      purpose: "Fetch vendor updates",
+      paths: ["/b", "/a"],
+      methods: ["POST", "GET"],
+      sends: ["user_input", "app_data"],
+      receives: ["json", "text"],
+    }),
+    makeEndpoint("gamma", { origin: "https://api3.vendor.test" }),
+  ],
+};
+assert.deepEqual(diffNetPolicies(netA, netNext), {
+  added: ["gamma"],
+  modified: ["alpha"],
+  removed: ["beta"],
+});
+assert.deepEqual(diffNetPolicies(netA, null), {
+  added: [],
+  modified: [],
+  removed: ["alpha", "beta"],
+});
+
+const commandDeclaration = CommandDeclarationSchema.parse({
+  id: "convert",
+  module: "compute/convert.wasm",
+  purpose: "Convert input files",
+  args: [
+    {
+      name: "source",
+      type: "string",
+      flag: "--source",
+      required: true,
+      maxLength: 16,
+      pattern: "^[a-z0-9 ;$()-]+$",
+    },
+    { name: "count", type: "integer", flag: "--count", min: 1, max: 10 },
+    { name: "ratio", type: "number", flag: "--ratio", min: "0.5", max: "2.5" },
+    { name: "verbose", type: "boolean", flag: "--verbose" },
+    { name: "pretty", type: "boolean" },
+    { name: "mode", type: "enum", flag: "--mode", values: ["fast", "safe"] },
+    { name: "input", type: "file", access: "read", required: true, maxBytes: 1024 },
+    { name: "output", type: "file", access: "write", maxBytes: 2048 },
+  ],
+  limits: { timeoutMs: 1500, memoryPages: 64 },
+});
+const handleId = "01234567-89ab-4cde-8fab-0123456789ab";
+const invocation = buildCommandInvocation(commandDeclaration, {
+  source: "a b; $(id)",
+  count: 3,
+  ratio: 1.25,
+  verbose: true,
+  pretty: false,
+  mode: "safe",
+  input: handleId,
+});
+assert.deepEqual(invocation.argv, [
+  "convert",
+  "--source",
+  "a b; $(id)",
+  "--count",
+  "3",
+  "--ratio",
+  "1.25",
+  "--verbose",
+  "false",
+  "--mode",
+  "safe",
+  "/in/input",
+  "/out/output",
+]);
+assert.deepEqual(invocation.readFiles, [
+  {
+    name: "input",
+    virtualPath: "/in/input",
+    handleId,
+    maxBytes: 1024,
+  },
+]);
+assert.deepEqual(invocation.writeFiles, [
+  {
+    name: "output",
+    virtualPath: "/out/output",
+    maxBytes: 2048,
+  },
+]);
+const invocationWithFlagOff = buildCommandInvocation(
+  CommandDeclarationSchema.parse({
+    id: "flag",
+    module: "compute/flag.wasm",
+    purpose: "Check boolean flags",
+    args: [
+      { name: "verbose", type: "boolean", flag: "--verbose" },
+      { name: "pretty", type: "boolean" },
+    ],
+    limits: { timeoutMs: 500, memoryPages: 8 },
+  }),
+  { verbose: false, pretty: true },
+);
+assert.deepEqual(invocationWithFlagOff.argv, ["flag", "true"]);
+assert.equal(invocationWithFlagOff.readFiles.length, 0);
+assert.equal(invocationWithFlagOff.writeFiles.length, 0);
+for (const [input, pattern] of [
+  [{ source: "missing required", count: 1 }, /Missing required command argument: input/],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+      unknown: 1,
+    },
+    /Unknown command argument: unknown/,
+  ],
+  [
+    {
+      source: "UPPER",
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /does not match pattern/,
+  ],
+  [
+    {
+      source: "x".repeat(17),
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid string argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 0,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid integer argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 1.5,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid integer argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 3,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid number argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: -0,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid number argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "other",
+      input: handleId,
+    },
+    /Invalid enum argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 1.25,
+      verbose: "yes",
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+    },
+    /Invalid boolean argument/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: "not-a-uuid",
+    },
+    /Invalid file handle/,
+  ],
+  [
+    {
+      source: "a b",
+      count: 3,
+      ratio: 1.25,
+      verbose: true,
+      pretty: false,
+      mode: "safe",
+      input: handleId,
+      output: handleId,
+    },
+    /Unexpected value for output argument/,
+  ],
+])
+  assert.throws(() => buildCommandInvocation(commandDeclaration, input), pattern);
+for (const bad of [
+  { timeoutMs: 99, memoryPages: 1 },
+  { timeoutMs: 30001, memoryPages: 1 },
+  { timeoutMs: 100, memoryPages: 0 },
+  { timeoutMs: 100, memoryPages: 1025 },
+])
+  assert(
+    !CommandDeclarationSchema.safeParse({
+      id: "bounds",
+      module: "compute/bounds.wasm",
+      purpose: "Check limits bounds",
+      args: [],
+      limits: bad,
+    }).success,
+  );
+assert(
+  !CommandDeclarationSchema.safeParse({
+    id: "pattern",
+    module: "compute/pattern.wasm",
+    purpose: "Reject unsafe patterns",
+    args: [{ name: "text", type: "string", pattern: "(a+)+" }],
+    limits: { timeoutMs: 100, memoryPages: 1 },
+  }).success,
+);
+assert(
+  !CommandDeclarationSchema.safeParse({
+    id: "dup",
+    module: "compute/dup.wasm",
+    purpose: "Reject duplicate args",
+    args: [
+      { name: "text", type: "string" },
+      { name: "text", type: "integer", min: 0, max: 1 },
+    ],
+    limits: { timeoutMs: 100, memoryPages: 1 },
+  }).success,
+);
+
+const inspectDeclaration = CommandDeclarationSchema.parse({
+  id: "inspect",
+  module: "compute/inspect.wasm",
+  purpose: "Inspect input file",
+  args: [
+    {
+      name: "input",
+      type: "file",
+      access: "read",
+      required: true,
+      accept: ["text/plain", "image/png"],
+    },
+  ],
+  limits: { timeoutMs: 500, memoryPages: 16 },
+});
+const commandsA = [commandDeclaration, inspectDeclaration];
+const commandsB = [
+  {
+    ...inspectDeclaration,
+    args: inspectDeclaration.args.map((arg) => ({
+      ...arg,
+      ...(arg.type === "file" && arg.accept ? { accept: [...arg.accept].reverse() } : {}),
+    })),
+  },
+  {
+    ...commandDeclaration,
+    args: [...commandDeclaration.args]
+      .reverse()
+      .map((arg) => (arg.type === "enum" ? { ...arg, values: [...arg.values].reverse() } : arg)),
+  },
+];
+const digestsA = {
+  "compute/convert.wasm": "1".repeat(64),
+  "compute/inspect.wasm": "2".repeat(64),
+};
+const digestsB = {
+  "compute/inspect.wasm": "2".repeat(64),
+  "compute/convert.wasm": "1".repeat(64),
+};
+const commandsHash = await computeCommandsPolicyHash(commandsA, digestsA);
+assert.match(commandsHash, /^[0-9a-f]{64}$/);
+assert.equal(await computeCommandsPolicyHash(commandsB, digestsB), commandsHash);
+assert.notEqual(
+  await computeCommandsPolicyHash(commandsA, {
+    ...digestsA,
+    "compute/convert.wasm": "3".repeat(64),
+  }),
+  commandsHash,
+);
+assert.deepEqual(
+  diffCommandsPolicies(
+    { commands: commandsA, moduleDigestsByPath: digestsA },
+    { commands: commandsB, moduleDigestsByPath: digestsB },
+  ),
+  { added: [], modified: [], removed: [], modulesChanged: [] },
+);
+const modifiedDeclaration = { ...commandDeclaration, purpose: "Convert input data files" };
+const addedDeclaration = CommandDeclarationSchema.parse({
+  id: "newcmd",
+  module: "compute/new.wasm",
+  purpose: "New command",
+  args: [],
+  limits: { timeoutMs: 500, memoryPages: 8 },
+});
+const commandsDiff = diffCommandsPolicies(
+  commandsA,
+  [modifiedDeclaration, inspectDeclaration, addedDeclaration],
+  digestsA,
+  { ...digestsA, "compute/inspect.wasm": "4".repeat(64) },
+);
+assert.deepEqual(commandsDiff, {
+  added: ["newcmd"],
+  modified: ["convert"],
+  removed: [],
+  modulesChanged: ["compute/inspect.wasm"],
+});
+
+assert.equal(isSdkVersionCompatible("2.0.0", ">=2.0.0 <3.0.0"), true);
+assert.equal(isSdkVersionCompatible("2.0.0", "^2.0.0"), true);
+assert.equal(isSdkVersionCompatible("2.0.0", "2.0.0"), true);
+assert.equal(isSdkVersionCompatible("2.1.0", "^2.1.0"), true);
+assert.equal(isSdkVersionCompatible("2.1.0", "^2.2.0"), false);
+assert.equal(isSdkVersionCompatible("2.1.0", "2.1.0"), true);
+assert.equal(isSdkVersionCompatible("2.1.1", "2.1.0"), false);
+assert.equal(isSdkVersionCompatible("3.0.0", ">=2.0.0 <3.0.0"), false);
+assert.equal(isSdkVersionCompatible("1.9.9", ">=2.0.0 <3.0.0"), false);
+assert.equal(isSdkVersionCompatible("2.1.0+abc", "^2.1.0"), true);
+assert.equal(isSdkVersionCompatible("2.0", ">=2.0.0 <3.0.0"), false);
+assert.equal(isSdkVersionCompatible("2.0.0", ">=1.0.0"), false);
+assert.equal(isSdkVersionCompatible("2.0.0", "*"), false);
+
+for (const key of ["a", "a.b:c_d-1", ".env", "x".repeat(128)])
+  assert.equal(KvKeySchema.parse(key), key);
+for (const key of [".", "..", "", "a/b", "a b", "a#b", "x".repeat(129)])
+  assert(!KvKeySchema.safeParse(key).success, JSON.stringify(key));
+assert.deepEqual(KvPutRequestSchema.parse({ value: 1 }), { scope: "user", value: 1 });
+assert(
+  KvPutRequestSchema.safeParse({ value: 1, scope: "app", ifAbsent: true, expectedVersion: 0 })
+    .success,
+);
+for (const bad of [
+  { value: 1, scope: "app", ifAbsent: true, expectedVersion: 2 },
+  { value: 1, extra: true },
+  { value: 1, expectedVersion: -1 },
+  { value: 1, scope: "global" },
+])
+  assert(!KvPutRequestSchema.safeParse(bad).success);
 
 const symbol = String.fromCodePoint(0x1f375);
 for (const value of [symbol, "\\uD83C\\uDF75", "\\u{1F375}", "\\u2600"]) {

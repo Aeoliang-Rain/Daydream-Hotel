@@ -450,14 +450,14 @@ function makeNetResponse(
 
 async function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) throw abortError(signal);
+  if (signal.aborted) throw abortError();
   return new Promise<T>((resolve, reject) => {
     const cleanup = (): void => {
       signal.removeEventListener("abort", onAbort);
     };
     const onAbort = (): void => {
       cleanup();
-      reject(abortError(signal));
+      reject(abortError());
     };
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
@@ -473,12 +473,8 @@ async function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
-function abortError(signal: AbortSignal): Error {
-  const reason = signal.reason;
-  if (reason instanceof Error) return reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
+function abortError(): Error {
+  return new DOMException("The operation was aborted.", "AbortError");
 }
 
 export interface NetApi {
@@ -498,6 +494,7 @@ export const net: NetApi = {
   },
 
   async request(url: string, init: NetRequestInit = {}): Promise<NetResponse> {
+    if (init?.signal?.aborted) throw abortError();
     const parsed = parseNetUrl(url);
     const method = normalizeMethod(init.method);
     const headers = collectHeaders(init.headers);
@@ -524,6 +521,7 @@ export const net: NetApi = {
     if (body.body !== undefined) args.body = body.body;
     if (body.bodyBase64 !== undefined) args.bodyBase64 = body.bodyBase64;
     if (contentType !== undefined) args.contentType = contentType;
+    if (init?.signal?.aborted) throw abortError();
     const response = await withAbort(rpc<unknown>("net.request", args), init.signal);
     return buildNetResponse(response);
   },

@@ -49,6 +49,9 @@ const RETRYABLE_CODES: ReadonlySet<string> = new Set([
   "NET_UPSTREAM_ERROR",
   "COMMAND_TIMEOUT",
   "COMMAND_FAILED",
+  "COMPUTE_TIMEOUT",
+  "TIMEOUT",
+  "SERVICE_UNAVAILABLE",
   "INTERNAL_ERROR",
   "REVOCATION_INCOMPLETE",
 ]);
@@ -59,9 +62,10 @@ function defaultRetryable(
   retryAfterMs: number | undefined,
 ): boolean {
   if (retryAfterMs !== undefined) return true;
+  if (status === 501) return false;
   if (RETRYABLE_CODES.has(code)) return true;
   if (status === 429 || status === 408) return true;
-  return status !== undefined && status >= 500 && status !== 501;
+  return status !== undefined && status >= 500;
 }
 
 /** Structured error thrown by every SDK call that fails. */
