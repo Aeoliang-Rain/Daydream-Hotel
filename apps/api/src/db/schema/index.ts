@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  char,
   check,
   index,
   integer,
@@ -95,7 +96,7 @@ export const miniappKv = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     appSlug: varchar("app_slug", { length: 64 }).notNull(),
-    scope: varchar("scope", { length: 16 }).$type<"user" | "app">().notNull(),
+    scope: varchar("scope", { length: 16 }).$type<"user" | "shared" | "app">().notNull(),
     ownerUserId: uuid("owner_user_id").references(() => users.id, { onDelete: "cascade" }),
     key: varchar("key", { length: 128 }).notNull(),
     value: jsonb("value").notNull(),
@@ -104,9 +105,15 @@ export const miniappKv = pgTable(
   },
   (t) => [
     unique("uq_miniapp_kv_slot").on(t.appSlug, t.scope, t.ownerUserId, t.key).nullsNotDistinct(),
+    index("idx_miniapp_kv_prefix").on(
+      t.appSlug,
+      t.scope,
+      t.ownerUserId,
+      sql`${t.key} text_pattern_ops`,
+    ),
     check(
       "chk_miniapp_kv_scope_owner",
-      sql`(${t.scope} = 'app' AND ${t.ownerUserId} IS NULL) OR (${t.scope} = 'user' AND ${t.ownerUserId} IS NOT NULL)`,
+      sql`((${t.scope} IN ('app', 'shared') AND ${t.ownerUserId} IS NULL) OR (${t.scope} = 'user' AND ${t.ownerUserId} IS NOT NULL))`,
     ),
   ],
 );
@@ -120,9 +127,9 @@ export const miniappRecords = pgTable(
     collection: varchar("collection", { length: 64 }).notNull(),
     data: jsonb("data").$type<Record<string, unknown>>().notNull(),
     accessPolicy: varchar("access_policy", { length: 16 })
-      .$type<"members" | "owner_only">()
+      .$type<"private" | "members_read" | "members_write">()
       .notNull()
-      .default("members"),
+      .default("members_read"),
     createdBy: uuid("created_by")
       .notNull()
       .references(() => users.id),
@@ -130,12 +137,66 @@ export const miniappRecords = pgTable(
       .notNull()
       .references(() => users.id),
     version: integer("version").notNull().default(1),
+    idempotencyKey: varchar("idempotency_key", { length: 128 }),
+    idempotencyHash: char("idempotency_hash", { length: 64 }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index("idx_records_app_col_created").on(t.appSlug, t.collection, t.createdAt, t.id),
     index("idx_records_data_gin").using("gin", t.data),
+    index("idx_records_app_col_updated").on(t.appSlug, t.collection, t.updatedAt, t.id),
+    uniqueIndex("uq_miniapp_records_idempotency")
+      .on(t.appSlug, t.collection, t.createdBy, t.idempotencyKey)
+      .where(sql`${t.idempotencyKey} IS NOT NULL`),
+    check(
+      "chk_miniapp_records_access_policy",
+      sql`${t.accessPolicy} IN ('private', 'members_read', 'members_write')`,
+    ),
+  ],
+);
+
+export const miniappConsents = pgTable(
+  "miniapp_consents",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    appSlug: varchar("app_slug", { length: 64 }).notNull(),
+    scopeKind: varchar("scope_kind", { length: 16 }).$type<"net" | "commands">().notNull(),
+    policyHash: char("policy_hash", { length: 64 }).notNull(),
+    policySnapshot: jsonb("policy_snapshot").notNull(),
+    decision: varchar("decision", { length: 16 }).$type<"granted" | "revoked">().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("uq_miniapp_consents_user_app_scope").on(t.userId, t.appSlug, t.scopeKind),
+    check("chk_miniapp_consents_scope_kind", sql`${t.scopeKind} IN ('net', 'commands')`),
+    check("chk_miniapp_consents_decision", sql`${t.decision} IN ('granted', 'revoked')`),
+  ],
+);
+
+export const miniappEgressAudit = pgTable(
+  "miniapp_egress_audit",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    appSlug: varchar("app_slug", { length: 64 }).notNull(),
+    endpointId: varchar("endpoint_id", { length: 64 }).notNull(),
+    origin: text("origin").notNull(),
+    method: varchar("method", { length: 16 }).notNull(),
+    statusCode: integer("status_code"),
+    reqBytes: integer("req_bytes").notNull().default(0),
+    resBytes: integer("res_bytes").notNull().default(0),
+    durationMs: integer("duration_ms").notNull().default(0),
+    outcome: varchar("outcome", { length: 32 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("idx_miniapp_egress_audit_user_app").on(t.userId, t.appSlug, sql`${t.createdAt} DESC`),
   ],
 );
 

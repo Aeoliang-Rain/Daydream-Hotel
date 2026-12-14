@@ -27,6 +27,7 @@ import { createOpenApiRouter, openApiErrorResponses } from "../lib/openapi.js";
 import { assertScope, conflict, denyScope } from "../lib/scope.js";
 import { requireAuthUser } from "../middlewares/auth-guard.js";
 import { storedFilePath } from "./files/index.js";
+import { closePartitionStreams } from "./miniapps/events.js";
 import { StorageQuota } from "./quota/index.js";
 
 async function finish(db: AppDatabase, dir: string, op: typeof receipts.$inferSelect, limit = 100) {
@@ -248,6 +249,7 @@ export function createSandboxModule() {
           await tx.delete(table).where(eq(table.appSlug, partitionKey));
         return op;
       });
+      if (receipt?.partitionKey) closePartitionStreams(receipt.partitionKey);
       if (receipt && !receipt.completedAt) await finish(db, c.get("config").uploadDir, receipt);
       return ok(
         c,

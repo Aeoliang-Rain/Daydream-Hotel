@@ -63,6 +63,7 @@ export function transportLimit(method: string, path: string) {
   const storage =
     (method === "PUT" && /^\/api\/v1\/storage\/[^/]+\/kv\/[^/]+$/.test(path)) ||
     (method === "POST" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+$/.test(path)) ||
+    (method === "POST" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+\/batch$/.test(path)) ||
     (method === "PATCH" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+\/[^/]+$/.test(path));
   return storage ? 327680 : 262144;
 }
