@@ -2113,6 +2113,243 @@ async function main() {
           exitAfterConcurrency: 7,
         },
       });
+      const componentEofWat = `(module
+        (import "wasi:cli/stdin@0.2.0" "get-stdin" (func $get-stdin (result i32)))
+        (import "wasi:cli/stdout@0.2.0" "get-stdout" (func $get-stdout (result i32)))
+        (import "wasi:io/streams@0.2.0" "[method]input-stream.blocking-read" (func $blocking-read (param i32 i32 i32)))
+        (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush" (func $write-stdout (param i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.open-at" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.read-via-stream" (func $read-via-stream (param i32 i64 i32)))
+        (memory (export "memory") 1 4)
+        (global $accLen (mut i32) (i32.const 0))
+        (global $heap (mut i32) (i32.const 32768))
+        (data (i32.const 128) "/in/src")
+        (func (export "cabi_realloc") (param $old i32) (param $oldSize i32) (param $align i32) (param $newSize i32) (result i32)
+          (local $ptr i32)
+          (local.set $ptr
+            (i32.and
+              (i32.add (global.get $heap) (i32.sub (local.get $align) (i32.const 1)))
+              (i32.sub (i32.const 0) (local.get $align))))
+          (global.set $heap (i32.add (local.get $ptr) (local.get $newSize)))
+          (local.get $ptr))
+        (func $append (param $src i32) (param $len i32)
+          (local $i i32)
+          (block $done
+            (loop $copy
+              (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+              (i32.store8
+                (i32.add (i32.const 4096) (i32.add (global.get $accLen) (local.get $i)))
+                (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $copy)))
+          (global.set $accLen (i32.add (global.get $accLen) (local.get $len))))
+        (func $drain (param $fd i32)
+          (loop $read
+            (call $blocking-read (local.get $fd) (i32.const 512) (i32.const 0))
+            (if (i32.eqz (i32.load8_u (i32.const 0)))
+              (then
+                (call $append (i32.load (i32.const 4)) (i32.load (i32.const 8)))
+                (br $read)))
+            (if (i32.ne (i32.load (i32.const 4)) (i32.const 1))
+              (then (unreachable)))))
+        (func (export "_start")
+          (local $stdinFd i32)
+          (local $stdoutFd i32)
+          (local $fileFd i32)
+          (local $streamFd i32)
+          (local.set $stdinFd (call $get-stdin))
+          (local.set $stdoutFd (call $get-stdout))
+          (call $drain (local.get $stdinFd))
+          (call $open-at (i32.const 3) (i32.const 0) (i32.const 128) (i32.const 7) (i32.const 0) (i32.const 0) (i32.const 16))
+          (if (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)) (then (unreachable)))
+          (local.set $fileFd (i32.load (i32.const 20)))
+          (call $read-via-stream (local.get $fileFd) (i64.const 0) (i32.const 32))
+          (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then (unreachable)))
+          (local.set $streamFd (i32.load (i32.const 36)))
+          (call $drain (local.get $streamFd))
+          (call $write-stdout (local.get $stdoutFd) (i32.const 4096) (global.get $accLen) (i32.const 48))
+          (if (i32.ne (i32.load8_u (i32.const 48)) (i32.const 0)) (then (unreachable)))))`;
+      const previewTruncWat = `(module
+        (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+        (memory (export "memory") 2 4)
+        (data (i32.const 1024) "/out/result")
+        (data (i32.const 2048) "LONG_PAYLOAD_12345")
+        (data (i32.const 2080) "SHORT")
+        (func $writeData (param $fd i32) (param $ptr i32) (param $len i32)
+          (i32.store (i32.const 32) (local.get $ptr))
+          (i32.store (i32.const 36) (local.get $len))
+          (if (call $write (local.get $fd) (i32.const 32) (i32.const 1) (i32.const 48))
+            (then (unreachable)))
+          (if (i32.ne (i32.load (i32.const 48)) (local.get $len)) (then (unreachable))))
+        (func $openResult (param $oflags i32) (result i32)
+          (if (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const 11) (local.get $oflags) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16))
+            (then (unreachable)))
+          (i32.load (i32.const 16)))
+        (func (export "_start")
+          (local $fd i32)
+          (local $cycle i32)
+          (local $chunk i32)
+          (local.set $fd (call $openResult (i32.const 1)))
+          (call $writeData (local.get $fd) (i32.const 2048) (i32.const 18))
+          (if (call $close (local.get $fd)) (then (unreachable)))
+          (local.set $fd (call $openResult (i32.const 8)))
+          (call $writeData (local.get $fd) (i32.const 2080) (i32.const 5))
+          (if (call $close (local.get $fd)) (then (unreachable)))
+          (local.set $cycle (i32.const 0))
+          (block $cyclesDone
+            (loop $cycles
+              (br_if $cyclesDone (i32.ge_u (local.get $cycle) (i32.const 18)))
+              (local.set $fd (call $openResult (i32.const 1)))
+              (local.set $chunk (i32.const 0))
+              (block $chunksDone
+                (loop $chunks
+                  (br_if $chunksDone (i32.ge_u (local.get $chunk) (i32.const 16)))
+                  (call $writeData (local.get $fd) (i32.const 65536) (i32.const 65536))
+                  (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+                  (br $chunks)))
+              (if (call $close (local.get $fd)) (then (unreachable)))
+              (local.set $fd (call $openResult (i32.const 8)))
+              (call $writeData (local.get $fd) (i32.const 2080) (i32.const 5))
+              (if (call $close (local.get $fd)) (then (unreachable)))
+              (local.set $cycle (i32.add (local.get $cycle) (i32.const 1)))
+              (br $cycles)))))`;
+      const componentTruncWat = `(module
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.open-at" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.write-via-stream" (func $write-via-stream (param i32 i64 i32)))
+        (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush" (func $write-stream (param i32 i32 i32 i32)))
+        (memory (export "memory") 2 4)
+        (data (i32.const 1024) "/out/result")
+        (data (i32.const 2048) "LONG_PAYLOAD_12345")
+        (data (i32.const 2080) "SHORT")
+        (func $openResult (param $oflags i32) (result i32)
+          (call $open-at (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const 11) (local.get $oflags) (i32.const 0) (i32.const 16))
+          (if (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)) (then (unreachable)))
+          (i32.load (i32.const 20)))
+        (func $openStream (param $oflags i32) (result i32)
+          (local $fd i32)
+          (local.set $fd (call $openResult (local.get $oflags)))
+          (call $write-via-stream (local.get $fd) (i64.const 0) (i32.const 32))
+          (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then (unreachable)))
+          (i32.load (i32.const 36)))
+        (func $writeData (param $stream i32) (param $ptr i32) (param $len i32)
+          (call $write-stream (local.get $stream) (local.get $ptr) (local.get $len) (i32.const 48))
+          (if (i32.ne (i32.load8_u (i32.const 48)) (i32.const 0)) (then (unreachable))))
+        (func (export "_start")
+          (local $stream i32)
+          (local $cycle i32)
+          (local $chunk i32)
+          (local.set $stream (call $openStream (i32.const 1)))
+          (call $writeData (local.get $stream) (i32.const 2048) (i32.const 18))
+          (local.set $stream (call $openStream (i32.const 8)))
+          (call $writeData (local.get $stream) (i32.const 2080) (i32.const 5))
+          (local.set $cycle (i32.const 0))
+          (block $cyclesDone
+            (loop $cycles
+              (br_if $cyclesDone (i32.ge_u (local.get $cycle) (i32.const 18)))
+              (local.set $stream (call $openStream (i32.const 1)))
+              (local.set $chunk (i32.const 0))
+              (block $chunksDone
+                (loop $chunks
+                  (br_if $chunksDone (i32.ge_u (local.get $chunk) (i32.const 16)))
+                  (call $writeData (local.get $stream) (i32.const 65536) (i32.const 65536))
+                  (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+                  (br $chunks)))
+              (local.set $stream (call $openStream (i32.const 8)))
+              (call $writeData (local.get $stream) (i32.const 2080) (i32.const 5))
+              (local.set $cycle (i32.add (local.get $cycle) (i32.const 1)))
+              (br $cycles)))))`;
+      const wasiRegressions = {};
+      for (const [name, source] of Object.entries({
+        componentEof: componentEofWat,
+        previewTrunc: previewTruncWat,
+        componentTrunc: componentTruncWat,
+      }))
+        wasiRegressions[name] = [...(await parse(source))];
+      const regressionSummary = await evaluate(`(async()=>{
+        const fixtures=${JSON.stringify(wasiRegressions)};
+        const bytes=(name)=>Uint8Array.from(fixtures[name]);
+        const caps=new Set(["wasi.compute","wasi.vfs"]);
+        const policy=()=>[caps,caps,caps,caps];
+        const stdin="stdin-part";
+        const file="file-part";
+        const expected=stdin+file;
+        const eofFrame=new Supervisor("550e8400-e29b-41d4-a716-446655440000","0.2",{
+          modules:new Map([["eof.wasm",bytes("componentEof")]])
+        },policy);
+        let eof;
+        try {
+          await eofFrame.ready;
+          const started=performance.now();
+          const result=await eofFrame.runCommand({
+            commandId:"eof",
+            modulePath:"eof.wasm",
+            argv:[],
+            stdinText:stdin,
+            readFiles:[{name:"src",bytes:new TextEncoder().encode(file),maxBytes:128}],
+            timeoutMs:2000
+          });
+          eof={exitCode:result.exitCode,stdoutText:result.stdoutText,stdoutBytes:result.stdoutBytes,elapsed:performance.now()-started};
+        } finally {
+          eofFrame.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        const preview=new Supervisor("550e8400-e29b-41d4-a716-446655440000","preview1",{
+          modules:new Map([["trunc.wasm",bytes("previewTrunc")]])
+        },policy);
+        let previewTrunc;
+        try {
+          await preview.ready;
+          const result=await preview.runCommand({
+            commandId:"trunc",
+            modulePath:"trunc.wasm",
+            argv:[],
+            writeFiles:[{name:"result",maxBytes:1048576}],
+            timeoutMs:5000
+          });
+          const output=result.outputData.get("result");
+          previewTrunc={exitCode:result.exitCode,bytes:result.outputs[0].bytes,text:new TextDecoder().decode(output)};
+        } finally {
+          preview.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        const component=new Supervisor("550e8400-e29b-41d4-a716-446655440000","0.2",{
+          modules:new Map([["trunc02.wasm",bytes("componentTrunc")]])
+        },policy);
+        let componentTrunc;
+        try {
+          await component.ready;
+          const result=await component.runCommand({
+            commandId:"trunc",
+            modulePath:"trunc02.wasm",
+            argv:[],
+            writeFiles:[{name:"result",maxBytes:1048576}],
+            timeoutMs:5000
+          });
+          const output=result.outputData.get("result");
+          componentTrunc={exitCode:result.exitCode,bytes:result.outputs[0].bytes,text:new TextDecoder().decode(output)};
+        } finally {
+          component.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        return {eof,expected,previewTrunc,componentTrunc};
+      })()`);
+      assert.equal(regressionSummary.eof.exitCode, 0);
+      assert.equal(regressionSummary.eof.stdoutText, regressionSummary.expected);
+      assert.equal(regressionSummary.eof.stdoutBytes, regressionSummary.expected.length);
+      assert(regressionSummary.eof.elapsed < 2000);
+      for (const trunc of [regressionSummary.previewTrunc, regressionSummary.componentTrunc]) {
+        assert.equal(trunc.exitCode, 0);
+        assert.equal(trunc.bytes, 5);
+        assert.equal(trunc.text, "SHORT");
+      }
+      for (let n = 0; workers.size && n < 100; n++) await delay(5);
+      assert.equal(workers.size, 0);
+      console.log(
+        version.product,
+        "WASI 0.2 EOF and Preview1/0.2 O_TRUNC quota regressions passed",
+      );
       for (let n = 0; workers.size && n < 100; n++) await delay(5);
       assert.equal(workers.size, 0);
       console.log(

@@ -129,6 +129,7 @@ impl EgressError {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeclaredEndpoint {
+    #[allow(dead_code)]
     pub(crate) id: String,
     pub(crate) origin: String,
     pub(crate) paths: Vec<String>,
@@ -512,7 +513,6 @@ pub(crate) struct ValidatedTarget {
     pub(crate) url: Url,
     pub(crate) origin: String,
     pub(crate) host: String,
-    pub(crate) endpoint_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -580,7 +580,7 @@ pub(crate) fn validate_egress_url(
         return Err(blocked("unsupported egress method"));
     }
     let pathname = url.path();
-    let endpoint = endpoints.iter().find(|endpoint| {
+    if !endpoints.iter().any(|endpoint| {
         endpoint.origin == origin
             && endpoint
                 .methods
@@ -590,18 +590,16 @@ pub(crate) fn validate_egress_url(
                 .paths
                 .iter()
                 .any(|declared| matches_declared_path(pathname, declared))
-    });
-    let Some(endpoint) = endpoint else {
+    }) {
         return Err(EgressError::new(
             EgressErrorCode::NotDeclared,
             "endpoint is not declared for this app",
         ));
-    };
+    }
     Ok(ValidatedTarget {
         url,
         origin,
         host: authority.to_owned(),
-        endpoint_id: endpoint.id.clone(),
     })
 }
 

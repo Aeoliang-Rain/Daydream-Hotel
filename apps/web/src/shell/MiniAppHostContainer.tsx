@@ -504,6 +504,10 @@ export function MiniAppHostContainer() {
           className="fixed bottom-4 left-1/2 z-50 w-[calc(100vw-2rem)] max-w-xl -translate-x-1/2"
         >
           <Card className="flex flex-wrap items-center gap-2 p-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+              <span>{app.name}</span>
+              {sandbox ? <Badge variant="outline">开发沙盒</Badge> : null}
+            </div>
             {action.request.kind === "pick" ? (
               <>
                 <span className="text-xs">
@@ -617,8 +621,18 @@ export function MiniAppHostContainer() {
           }}
         >
           <DialogContent>
-            <DialogTitle>{modal.options.title}</DialogTitle>
-            <DialogDescription>{modal.options.body}</DialogDescription>
+            <DialogTitle>
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span>{app.name}</span>
+                {sandbox ? <Badge variant="outline">开发沙盒</Badge> : null}
+              </span>
+              <span className="mt-1 block text-sm font-medium">{modal.options.title}</span>
+            </DialogTitle>
+            <DialogDescription>
+              <div className="space-y-2 text-sm">
+                <p>{modal.options.body}</p>
+              </div>
+            </DialogDescription>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => modal.resolve(false)}>
                 {modal.options.cancelLabel}
@@ -644,7 +658,13 @@ export function MiniAppHostContainer() {
           }}
         >
           <DialogContent>
-            <DialogTitle>确认打开外部链接</DialogTitle>
+            <DialogTitle>
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span>{app.name}</span>
+                {sandbox ? <Badge variant="outline">开发沙盒</Badge> : null}
+              </span>
+              <span className="mt-1 block text-sm font-medium">确认打开外部链接</span>
+            </DialogTitle>
             <DialogDescription>
               <div className="space-y-2 text-sm">
                 <p>小程序请求打开以下外部链接：</p>

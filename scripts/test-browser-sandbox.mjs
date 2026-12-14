@@ -58,7 +58,7 @@ export default function Room(){
  },[])
  window.probeNet=async (url)=>{
   try{const response=await SDK.net.request(url);return {ok:true,status:response.status}}
-  catch(error){return {ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,originalCode:error.details&&error.details.originalCode,message:error.message}}
+  catch(error){return {ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,retryable:error.retryable,originalCode:error.details&&error.details.originalCode,message:error.message}}
  }
  return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
  R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),

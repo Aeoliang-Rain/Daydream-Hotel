@@ -5,19 +5,9 @@ import type {
 } from "@daydream/contracts";
 
 /** Error codes surfaced by the SDK guest runtime and its host bridge. */
-export type GuestErrorCode =
-  | ContractGuestErrorCode
-  | "NET_REDIRECT_BLOCKED"
-  | "NET_TIMEOUT"
-  | "NET_RESPONSE_TOO_LARGE"
-  | "NET_UPSTREAM_ERROR";
+export type GuestErrorCode = ContractGuestErrorCode;
 
-type StructuredErrorCode =
-  | ErrorCode
-  | GuestErrorCode
-  | "REQUEST_FORBIDDEN"
-  | "SERVICE_UNAVAILABLE"
-  | "TIMEOUT";
+type StructuredErrorCode = ErrorCode | GuestErrorCode | "REQUEST_FORBIDDEN" | "SERVICE_UNAVAILABLE";
 
 /** A single validation issue attached to a structured guest error. */
 export interface GuestErrorIssue {
@@ -47,9 +37,11 @@ const RETRYABLE_CODES: ReadonlySet<string> = new Set([
   "RATE_LIMITED",
   "NET_TIMEOUT",
   "NET_UPSTREAM_ERROR",
+  "NET_UNAVAILABLE",
   "COMMAND_TIMEOUT",
   "COMMAND_FAILED",
   "COMPUTE_TIMEOUT",
+  "COMPUTE_CONCURRENCY_LIMIT",
   "TIMEOUT",
   "SERVICE_UNAVAILABLE",
   "INTERNAL_ERROR",

@@ -690,8 +690,8 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   const netResult = await netProbe;
   assert.equal(netResult.ok, false);
   assert.equal(netResult.isDaydream, true);
-  assert.equal(netResult.code, "NET_BLOCKED");
-  assert.equal(netResult.originalCode, "NET_REDIRECT_BLOCKED");
+  assert.equal(netResult.code, "NET_REDIRECT_BLOCKED");
+  assert.equal(netResult.retryable, false);
   await poll(() =>
     evaluate(
       `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");return !!f})()`,

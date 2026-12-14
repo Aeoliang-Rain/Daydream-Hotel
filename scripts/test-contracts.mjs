@@ -6,6 +6,7 @@ import {
   CommandDeclarationSchema,
   ERROR_HTTP_STATUS,
   EgressError,
+  GuestErrorCodeSchema,
   GuestErrorPayloadSchema,
   GuestInitSchema,
   GuestRequestSchema,
@@ -14,6 +15,7 @@ import {
   NetEndpointDeclarationSchema,
   ReplySchema,
   buildCommandInvocation,
+  checkMessage,
   computeCommandsPolicyHash,
   computeNetPolicyHash,
   diffCommandsPolicies,
@@ -417,6 +419,131 @@ for (const code of [
   "PERMISSION_DENIED",
 ])
   assert(GuestErrorPayloadSchema.parse({ code, message: "failure" }).code === code);
+
+const fineGrainedGuestCodes = [
+  "NET_REDIRECT_BLOCKED",
+  "NET_CORS_BLOCKED",
+  "NET_TIMEOUT",
+  "NET_RESPONSE_TOO_LARGE",
+  "NET_UPSTREAM_ERROR",
+  "NET_UNAVAILABLE",
+  "PERMISSION_DENIED_BY_USER",
+  "USER_GESTURE_REQUIRED",
+  "CAPABILITY_NOT_DECLARED",
+  "CAPABILITY_UNAVAILABLE",
+  "COMPUTE_TIMEOUT",
+  "COMPUTE_MEMORY_LIMIT",
+  "COMPUTE_TRAP",
+  "COMPUTE_VFS_QUOTA",
+  "COMPUTE_INVALID_MODULE",
+  "COMPUTE_CONCURRENCY_LIMIT",
+  "COMPUTE_CANCELLED",
+  "TIMEOUT",
+  "ABORTED",
+  "HOST_DISCONNECTED",
+  "PROTOCOL_ERROR",
+];
+assert.equal(fineGrainedGuestCodes.length, 21);
+for (const code of fineGrainedGuestCodes) {
+  assert.equal(GuestErrorCodeSchema.parse(code), code);
+  for (const retryable of [true, false]) {
+    const payload = GuestErrorPayloadSchema.parse({ code, message: "failure", retryable });
+    assert.equal(payload.code, code);
+    assert.equal(payload.retryable, retryable);
+  }
+}
+
+const saveHandleId = "11111111-1111-4111-8111-111111111111";
+for (const args of [{ handleId: saveHandleId, name: "report.txt" }, { handleId: saveHandleId }]) {
+  const parsed = GuestRequestSchema.parse({
+    type: "request",
+    id: 101,
+    op: "files.saveHandle",
+    args,
+  });
+  assert.deepEqual(parsed.args, args);
+}
+for (const title of [null, "Valid Title"]) {
+  const parsed = GuestRequestSchema.parse({
+    type: "request",
+    id: 102,
+    op: "host.setTitle",
+    args: { title },
+  });
+  assert.equal(parsed.args.title, title);
+}
+assert(
+  !GuestRequestSchema.safeParse({
+    type: "request",
+    id: 102,
+    op: "host.setTitle",
+    args: { title: "x".repeat(49) },
+  }).success,
+);
+assert.equal(
+  GuestRequestSchema.parse({
+    type: "request",
+    id: 103,
+    op: "host.clipboardWrite",
+    args: { text: "x".repeat(60000) },
+  }).args.text.length,
+  60000,
+);
+assert(
+  !GuestRequestSchema.safeParse({
+    type: "request",
+    id: 103,
+    op: "host.clipboardWrite",
+    args: { text: "x".repeat(70000) },
+  }).success,
+);
+const stdin2MiB = "x".repeat(2 * 1048576);
+assert.equal(
+  GuestRequestSchema.parse({
+    type: "request",
+    id: 104,
+    op: "compute.run",
+    args: { commandId: "echo", args: {}, stdin: stdin2MiB },
+  }).args.stdin.length,
+  2 * 1048576,
+);
+assert(
+  !GuestRequestSchema.safeParse({
+    type: "request",
+    id: 104,
+    op: "compute.run",
+    args: { commandId: "echo", args: {}, stdin: "x".repeat(4 * 1048576 + 10) },
+  }).success,
+);
+
+const messageCode = (action) => {
+  try {
+    action();
+    return "NO_ERROR";
+  } catch (error) {
+    return error?.code;
+  }
+};
+assert.equal(
+  messageCode(() => checkMessage({ value: "x".repeat(200) }, 100)),
+  "PAYLOAD_TOO_LARGE",
+);
+assert.equal(
+  messageCode(() => checkMessage({ blob: new Blob(["x".repeat(200)]) }, 100)),
+  "PAYLOAD_TOO_LARGE",
+);
+if (typeof File === "function") {
+  assert.equal(
+    messageCode(() => checkMessage({ file: new File(["x".repeat(200)], "big.txt") }, 100)),
+    "PAYLOAD_TOO_LARGE",
+  );
+}
+let nested = "leaf";
+for (let depth = 0; depth < 40; depth++) nested = { a: nested };
+assert.equal(
+  messageCode(() => checkMessage(nested)),
+  "PROTOCOL_ERROR",
+);
 assert.deepEqual(guestResults["members.list"].parse([]), []);
 assert.deepEqual(guestResults["kv.get"].parse({ value: null, version: 0 }), {
   value: null,

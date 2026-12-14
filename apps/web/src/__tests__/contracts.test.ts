@@ -1,5 +1,6 @@
 import {
   type DeactivateUserResult,
+  GuestErrorCodeSchema,
   GuestErrorPayloadSchema,
   GuestInitSchema,
   GuestRequestSchema,
@@ -8,6 +9,7 @@ import {
   type MiniAppPermissions,
   MiniAppPluginManifestSchema,
   ReplySchema,
+  checkMessage,
   deriveCapabilities,
 } from "@daydream/contracts";
 import { DaydreamError, PROTOCOL_VERSION, SDK_VERSION, isDaydreamError } from "@daydream/sdk";
@@ -193,4 +195,120 @@ it("enforces Protocol v2 guest envelopes, structured errors and KV key rules", (
   expect(manifest.wasiVersion).toBe("none");
   expect(manifest.permissions).toEqual({});
   expect(manifest.displayMode).toBe("standard");
+});
+
+it("accepts every fine-grained guest error code and native request value bounds", () => {
+  const codes = [
+    "NET_REDIRECT_BLOCKED",
+    "NET_CORS_BLOCKED",
+    "NET_TIMEOUT",
+    "NET_RESPONSE_TOO_LARGE",
+    "NET_UPSTREAM_ERROR",
+    "NET_UNAVAILABLE",
+    "PERMISSION_DENIED_BY_USER",
+    "USER_GESTURE_REQUIRED",
+    "CAPABILITY_NOT_DECLARED",
+    "CAPABILITY_UNAVAILABLE",
+    "COMPUTE_TIMEOUT",
+    "COMPUTE_MEMORY_LIMIT",
+    "COMPUTE_TRAP",
+    "COMPUTE_VFS_QUOTA",
+    "COMPUTE_INVALID_MODULE",
+    "COMPUTE_CONCURRENCY_LIMIT",
+    "COMPUTE_CANCELLED",
+    "TIMEOUT",
+    "ABORTED",
+    "HOST_DISCONNECTED",
+    "PROTOCOL_ERROR",
+  ];
+  expect(codes).toHaveLength(21);
+  for (const code of codes) {
+    expect(GuestErrorCodeSchema.parse(code)).toBe(code);
+    for (const retryable of [true, false]) {
+      expect(GuestErrorPayloadSchema.parse({ code, message: "failure", retryable })).toEqual({
+        code,
+        message: "failure",
+        retryable,
+      });
+    }
+  }
+  const handleId = "11111111-1111-4111-8111-111111111111";
+  for (const args of [{ handleId, name: "report.txt" }, { handleId }]) {
+    expect(
+      GuestRequestSchema.parse({ type: "request", id: 101, op: "files.saveHandle", args }),
+    ).toEqual({ type: "request", id: 101, op: "files.saveHandle", args });
+  }
+  for (const title of [null, "Valid Title"]) {
+    expect(
+      GuestRequestSchema.parse({ type: "request", id: 102, op: "host.setTitle", args: { title } }),
+    ).toEqual({ type: "request", id: 102, op: "host.setTitle", args: { title } });
+  }
+  expect(
+    GuestRequestSchema.safeParse({
+      type: "request",
+      id: 102,
+      op: "host.setTitle",
+      args: { title: "x".repeat(49) },
+    }).success,
+  ).toBe(false);
+  const clipboard = "x".repeat(60000);
+  expect(
+    GuestRequestSchema.parse({
+      type: "request",
+      id: 103,
+      op: "host.clipboardWrite",
+      args: { text: clipboard },
+    }),
+  ).toEqual({ type: "request", id: 103, op: "host.clipboardWrite", args: { text: clipboard } });
+  expect(
+    GuestRequestSchema.safeParse({
+      type: "request",
+      id: 103,
+      op: "host.clipboardWrite",
+      args: { text: "x".repeat(70000) },
+    }).success,
+  ).toBe(false);
+  const stdin = "x".repeat(2 * 1048576);
+  const computeRequest = GuestRequestSchema.parse({
+    type: "request",
+    id: 104,
+    op: "compute.run",
+    args: { commandId: "echo", args: {}, stdin },
+  });
+  expect(computeRequest.op).toBe("compute.run");
+  if (computeRequest.op === "compute.run") {
+    expect(computeRequest.args.stdin).toBe(stdin);
+  }
+  expect(
+    GuestRequestSchema.safeParse({
+      type: "request",
+      id: 104,
+      op: "compute.run",
+      args: { commandId: "echo", args: {}, stdin: "x".repeat(4 * 1048576 + 10) },
+    }).success,
+  ).toBe(false);
+});
+
+it("rejects oversized or overly nested guest messages with stable error codes", () => {
+  const thrownCode = (action: () => void): string | undefined => {
+    try {
+      action();
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        const code = (error as { code?: unknown }).code;
+        return typeof code === "string" ? code : undefined;
+      }
+    }
+    return undefined;
+  };
+  expect(thrownCode(() => checkMessage({ value: "x".repeat(200) }, 100))).toBe("PAYLOAD_TOO_LARGE");
+  expect(thrownCode(() => checkMessage({ blob: new Blob(["x".repeat(200)]) }, 100))).toBe(
+    "PAYLOAD_TOO_LARGE",
+  );
+  expect(
+    thrownCode(() => checkMessage({ file: new File(["x".repeat(200)], "big.txt") }, 100)),
+  ).toBe("PAYLOAD_TOO_LARGE");
+  let nested: unknown = "leaf";
+  for (let depth = 0; depth < 40; depth += 1) nested = { a: nested };
+  expect(thrownCode(() => checkMessage(nested))).toBe("PROTOCOL_ERROR");
 });

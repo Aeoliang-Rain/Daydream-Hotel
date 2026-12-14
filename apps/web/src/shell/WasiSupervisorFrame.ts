@@ -109,6 +109,23 @@ export function authorized(policy: Policy, cap: string) {
   return sets.length === 4 && sets.every((set) => set.has(cap));
 }
 
+function normalizeComputeErrorCode(code: string): string {
+  switch (code) {
+    case "INVALID_WASM_MODULE":
+      return "COMPUTE_INVALID_MODULE";
+    case "MEMORY_LIMIT_EXCEEDED":
+      return "COMPUTE_MEMORY_LIMIT";
+    case "VFS_QUOTA_EXCEEDED":
+      return "COMPUTE_VFS_QUOTA";
+    case "EXEC_TIMEOUT":
+      return "COMPUTE_TIMEOUT";
+    case "EXEC_GENERATION_STALE":
+      return "COMPUTE_CANCELLED";
+    default:
+      return code;
+  }
+}
+
 function randomHex(bytes = 16): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (value) =>
     value.toString(16).padStart(2, "0"),
@@ -476,7 +493,7 @@ async function runWasiCommand(m){
    const avail=stdinBytes.subarray(stdinPos,stdinPos+len);
    const copy=avail.slice();
    stdinPos+=copy.length;
-   return {bytes:copy};
+   return {bytes:copy,eof:copy.length===0&&stdinPos>=stdinBytes.length};
   }
   const h=fds.get(fd);
   if(!h) return {err:8};
@@ -490,7 +507,7 @@ async function runWasiCommand(m){
    const slice=file.bytes.subarray(start,Math.min(file.bytes.length,start+len));
    const copy=slice.slice();
    h.pos=start+copy.length;
-   return {bytes:copy};
+   return {bytes:copy,eof:copy.length===0&&start>=file.bytes.length};
   }
   return {err:8};
  }
@@ -558,6 +575,10 @@ async function runWasiCommand(m){
   const out=writeMap.get(parsed.name);
   if(!out) return 2;
   if((of&2)!==0) return 2;
+  if((of&8)!==0 && out.bytes.length>0){
+   usedBytes=Math.max(0,usedBytes-out.bytes.length);
+   out.bytes=new Uint8Array(0);
+  }
   const id=allocHandle();
   fds.set(id,{kind:"file",name:parsed.name,dir:"out",pos:0,writable:true,readable:false,append:(ff&1)!==0});
   putU32(outFdPtr,id);
@@ -689,7 +710,7 @@ async function runWasiCommand(m){
  function streamOkEmpty(ret){ setU8(ret,0); }
  function componentReadStream(id,len,ret){
   const result=inputBytesForRead(Number(id),Number(len));
-  if(result.err){ streamErrorResult(ret); return; }
+  if(result.err || result.eof){ streamErrorResult(ret); return; }
   streamListOk(ret,result.bytes);
  }
  function componentOutputWrite(id,ptr,len,ret){
@@ -739,6 +760,10 @@ async function runWasiCommand(m){
   const out=writeMap.get(parsed.name);
   if(!out){ resErr(ret,20); return; }
   if((of&2)!==0||(df&32)!==0){ resErr(ret,0); return; }
+  if((of&8)!==0 && out.bytes.length>0){
+   usedBytes=Math.max(0,usedBytes-out.bytes.length);
+   out.bytes=new Uint8Array(0);
+  }
   const id=allocHandle();
   fds.set(id,{kind:"file",name:parsed.name,dir:"out",pos:0,writable:true,readable:false});
   resOk(ret,id);
@@ -1254,7 +1279,7 @@ export class WasiSupervisorFrame {
     files: Files = new Map(),
   ) {
     if (!authorized(policy, "wasi.compute") || !["preview1", "0.2"].includes(version)) {
-      throw Error("CAPABILITY_UNAVAILABLE");
+      throw commandError("CAPABILITY_UNAVAILABLE");
     }
     this.localAppUuid = localAppUuid;
     this.policy = policy;
@@ -1346,7 +1371,7 @@ export class WasiSupervisorFrame {
         this.grantedVfs = authorized(policy, "wasi.vfs");
         this.watchdog = window.setInterval(() => this.isRevoked(), 16);
         this.timer = window.setTimeout(() => {
-          this.failReady(commandError("EXEC_TIMEOUT", "WASI 初始化超时"));
+          this.failReady(commandError("COMPUTE_TIMEOUT", "WASI 初始化超时"));
           this.terminate("timeout");
         }, 30000);
         if (this.legacyBytes) {
@@ -1466,7 +1491,7 @@ export class WasiSupervisorFrame {
         !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(name) ||
         !(bytes instanceof Uint8Array)
       ) {
-        throw Error("VFS_QUOTA_EXCEEDED");
+        throw commandError("COMPUTE_VFS_QUOTA", "VFS 工作集超出上限");
       }
     }
   }
@@ -1583,8 +1608,9 @@ export class WasiSupervisorFrame {
     ) {
       const pending = this.pendingRuns.get(message.callId)!;
       if (execGeneration !== this.execGeneration) return;
-      const code =
+      const rawCode =
         typeof message.code === "string" && message.code.length > 0 ? message.code : "COMPUTE_TRAP";
+      const code = normalizeComputeErrorCode(rawCode);
       const details =
         message.details && typeof message.details === "object" && !Array.isArray(message.details)
           ? (message.details as Record<string, unknown>)
@@ -1865,7 +1891,7 @@ export class WasiSupervisorFrame {
         if (typeof only === "string") normalized.modulePath = only;
       }
       if (!this.modules.has(normalized.modulePath)) {
-        throw commandError("INVALID_WASM_MODULE", "未找到已校验的 WASM 模块");
+        throw commandError("COMPUTE_INVALID_MODULE", "未找到已校验的 WASM 模块");
       }
     }
     if (

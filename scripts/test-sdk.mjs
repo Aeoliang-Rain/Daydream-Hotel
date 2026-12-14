@@ -1291,6 +1291,23 @@ async function sdkV2Tests() {
   assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { retryAfterMs: 500 }).retryable, true);
   assert.equal(new DaydreamError("RATE_LIMITED", "x", { retryable: false }).retryable, false);
   assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { retryable: true }).retryable, true);
+  for (const [code, expected] of [
+    ["NET_REDIRECT_BLOCKED", false],
+    ["NET_TIMEOUT", true],
+    ["PERMISSION_DENIED_BY_USER", false],
+    ["USER_GESTURE_REQUIRED", false],
+    ["COMPUTE_TIMEOUT", true],
+    ["TIMEOUT", true],
+  ]) {
+    const error = new DaydreamError(code, code);
+    assert.equal(error.code, code);
+    assert.equal(error.retryable, expected, code);
+    assert.equal(
+      new DaydreamError(code, code, { retryable: !expected }).retryable,
+      !expected,
+      code,
+    );
+  }
   const detailed = new DaydreamError("CONFLICT_VERSION", "conflict", {
     status: 409,
     retryAfterMs: 250,
@@ -1989,6 +2006,23 @@ async function sdkV2Tests() {
     assert.equal(hostA.social.announcements.length, 1);
   } finally {
     restoreA();
+  }
+  const hostNoNet = sdkTesting.createMockHost({
+    app: { slug: "no-net" },
+    user: { id: currentUserId, username: "tester", displayName: "Tester" },
+  });
+  const restoreNoNet = hostNoNet.connect();
+  try {
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) =>
+        isDaydreamError(error) &&
+        error.code === "NET_NOT_DECLARED" &&
+        error.retryable === false &&
+        error.code !== "VALIDATION_FAILED",
+    );
+  } finally {
+    restoreNoNet();
   }
   await assert.rejects(
     () => kv.get("missing"),

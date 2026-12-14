@@ -51,6 +51,12 @@ export const GuestErrorCodeSchema = z.union([
     "NET_NOT_DECLARED",
     "NET_CONSENT_REQUIRED",
     "NET_CONSENT_REVOKED",
+    "NET_REDIRECT_BLOCKED",
+    "NET_CORS_BLOCKED",
+    "NET_TIMEOUT",
+    "NET_RESPONSE_TOO_LARGE",
+    "NET_UPSTREAM_ERROR",
+    "NET_UNAVAILABLE",
     "COMMAND_CONSENT_REQUIRED",
     "COMMAND_CONSENT_REVOKED",
     "COMMAND_NOT_FOUND",
@@ -62,6 +68,21 @@ export const GuestErrorCodeSchema = z.union([
     "CONSENT_REQUIRED",
     "CONSENT_DENIED",
     "NOT_IMPLEMENTED",
+    "PERMISSION_DENIED_BY_USER",
+    "USER_GESTURE_REQUIRED",
+    "CAPABILITY_NOT_DECLARED",
+    "CAPABILITY_UNAVAILABLE",
+    "COMPUTE_TIMEOUT",
+    "COMPUTE_MEMORY_LIMIT",
+    "COMPUTE_TRAP",
+    "COMPUTE_VFS_QUOTA",
+    "COMPUTE_INVALID_MODULE",
+    "COMPUTE_CONCURRENCY_LIMIT",
+    "COMPUTE_CANCELLED",
+    "TIMEOUT",
+    "ABORTED",
+    "HOST_DISCONNECTED",
+    "PROTOCOL_ERROR",
   ]),
 ]);
 export type GuestErrorCode = z.infer<typeof GuestErrorCodeSchema>;
@@ -71,6 +92,7 @@ export const GuestErrorPayloadSchema = z
     code: GuestErrorCodeSchema,
     message: z.string().min(1).max(512),
     status: z.number().int().min(400).max(599).optional(),
+    retryable: z.boolean().optional(),
     retryAfterSeconds: z.number().int().min(0).optional(),
     conflict: z.boolean().optional(),
     issues: z
@@ -353,13 +375,16 @@ const handleArgs = z
     name: z.string().trim().min(1).max(255).optional(),
   })
   .strict();
-const fileSaveHandleArgs = z
-  .object({
-    name: z.string().trim().min(1).max(255),
-    mimeType: z.string().min(1).max(128).default("application/octet-stream"),
-    blob: uploadedBlob,
-  })
-  .strict();
+const fileSaveHandleArgs = z.union([
+  handleArgs,
+  z
+    .object({
+      name: z.string().trim().min(1).max(255),
+      mimeType: z.string().min(1).max(128).default("application/octet-stream"),
+      blob: uploadedBlob,
+    })
+    .strict(),
+]);
 
 const ackSchema = z.union([z.literal(true), z.object({ ok: z.literal(true) }).strict()]);
 
@@ -411,7 +436,16 @@ const hostOpenExternalArgs = z
   })
   .strict();
 
-const hostClipboardWriteArgs = z.object({ text: z.string().max(8192) }).strict();
+const hostClipboardWriteArgs = z
+  .object({
+    text: z
+      .string()
+      .refine(
+        (value) => new TextEncoder().encode(value).byteLength <= 65536,
+        "剪贴板内容超出 64 KiB 上限",
+      ),
+  })
+  .strict();
 
 const netRequestAccessArgs = z
   .object({
@@ -528,12 +562,24 @@ const computeRunArgs = z
     commandId: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
     args: z.record(z.unknown()).default({}),
     stdin: z
-      .union([z.string().max(1048576), z.record(z.unknown()), z.array(z.unknown())])
+      .union([
+        z
+          .string()
+          .refine(
+            (v) => new TextEncoder().encode(v).byteLength <= 4194304,
+            "stdin 超出 4 MiB 上限",
+          ),
+        z.record(z.unknown()),
+        z.array(z.unknown()),
+      ])
       .optional(),
-    stdinText: z.string().max(1048576).optional(),
+    stdinText: z
+      .string()
+      .refine((v) => new TextEncoder().encode(v).byteLength <= 4194304, "stdinText 超出 4 MiB 上限")
+      .optional(),
     stdinBase64: z
       .string()
-      .max(Math.ceil(1048576 / 3) * 4)
+      .max(Math.ceil(4194304 / 3) * 4)
       .optional(),
     slotId: z.string().min(1).max(64).optional(),
     timeoutMs: z.number().int().min(100).max(30000).optional(),
@@ -624,7 +670,10 @@ export const GuestRequestSchema = z.discriminatedUnion("op", [
   request("files.uploadHandle", handleArgs),
   request("social.requestShareCard", shareCardInput satisfies z.ZodType<ShareCardRpcInput>),
   request("social.announce", AnnounceFeedRequestSchema.omit({ appSlug: true }).strict()),
-  request("host.setTitle", z.object({ title: z.string().trim().min(1).max(80) }).strict()),
+  request(
+    "host.setTitle",
+    z.object({ title: z.union([z.string().trim().min(1).max(48), z.null()]) }).strict(),
+  ),
   request("host.setCapsule", hostSetCapsuleArgs),
   request("host.confirm", hostConfirmArgs),
   request("host.openExternal", hostOpenExternalArgs),
@@ -725,6 +774,84 @@ export type GuestResultMap = {
   [K in keyof typeof guestResults]: z.infer<(typeof guestResults)[K]>;
 };
 
-export function checkMessage(value: unknown, max = 327680) {
-  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > max) throw Error("消息超限");
+export function checkMessage(value: unknown, max = 327680, maxDepth = 32): void {
+  const encoder = new TextEncoder();
+  const ancestors = new Set<object>();
+  let binaryBytes = 0;
+
+  const failStructure = (): never => {
+    const error = Error("消息结构非法") as Error & { code: string };
+    error.code = "PROTOCOL_ERROR";
+    throw error;
+  };
+  const failLimit = (): never => {
+    const error = Error("消息超限") as Error & { code: string };
+    error.code = "PAYLOAD_TOO_LARGE";
+    throw error;
+  };
+  const jsonStringBytes = (text: string): number => encoder.encode(JSON.stringify(text)).byteLength;
+
+  const measure = (current: unknown, depth: number): number => {
+    if (depth > maxDepth) return failStructure();
+    if (current === null) return 4;
+    const type = typeof current;
+    if (type === "string") return jsonStringBytes(current as string);
+    if (type === "number") {
+      const number = current as number;
+      return Number.isFinite(number) ? encoder.encode(JSON.stringify(number)).byteLength : 4;
+    }
+    if (type === "boolean") return current ? 4 : 5;
+    if (type === "undefined") return 4;
+    if (type === "bigint" || type === "symbol" || type === "function") return failStructure();
+    const object = current as object;
+    if (typeof Blob !== "undefined" && object instanceof Blob) {
+      binaryBytes += object.size;
+      if (typeof File !== "undefined" && object instanceof File) {
+        binaryBytes += encoder.encode(object.name).byteLength;
+      }
+      if (binaryBytes > max) failLimit();
+      return 2;
+    }
+    if (object instanceof ArrayBuffer) {
+      binaryBytes += object.byteLength;
+      if (binaryBytes > max) failLimit();
+      return 2;
+    }
+    if (ArrayBuffer.isView(object)) {
+      binaryBytes += object.byteLength;
+      if (binaryBytes > max) failLimit();
+      return 2;
+    }
+    if (ancestors.has(object)) return failStructure();
+    if (Object.getOwnPropertySymbols(object).length > 0) return failStructure();
+    ancestors.add(object);
+    try {
+      if (Array.isArray(object)) {
+        let bytes = 2;
+        for (let index = 0; index < object.length; index += 1) {
+          if (index > 0) bytes += 1;
+          const item: unknown = object[index];
+          bytes += item === undefined ? 4 : measure(item, depth + 1);
+          if (bytes + binaryBytes > max) failLimit();
+        }
+        return bytes;
+      }
+      let bytes = 2;
+      let first = true;
+      for (const key of Object.keys(object)) {
+        const item = (object as Record<string, unknown>)[key];
+        if (item === undefined) continue;
+        if (!first) bytes += 1;
+        first = false;
+        bytes += jsonStringBytes(key) + 1 + measure(item, depth + 1);
+        if (bytes + binaryBytes > max) failLimit();
+      }
+      return bytes;
+    } finally {
+      ancestors.delete(object);
+    }
+  };
+
+  const totalBytes = value === undefined ? 0 : measure(value, 0) + binaryBytes;
+  if (totalBytes > max) failLimit();
 }

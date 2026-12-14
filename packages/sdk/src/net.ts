@@ -297,13 +297,13 @@ function matchesPath(pathname: string, declared: string): boolean {
   return pathname.startsWith(prefix);
 }
 
-function findEndpoint(
-  endpointId: string | undefined,
-  url: URL,
-  method: string,
-): { id: string } | null {
+function findEndpoint(endpointId: string | undefined, url: URL, method: string): { id: string } {
   const endpoints = getRuntimeState().endpoints;
-  if (endpoints.length === 0) return null;
+  if (endpoints.length === 0) {
+    throw new DaydreamError("NET_NOT_DECLARED", "Egress endpoint is not declared", {
+      retryable: false,
+    });
+  }
   if (endpointId !== undefined) {
     const match = endpoints.find((endpoint) => endpoint.id === endpointId);
     if (
@@ -509,12 +509,11 @@ export const net: NetApi = {
     const endpoint = findEndpoint(init.endpointId, parsed, method);
     const maxTimeout = Math.min(netLimit("maxNetTimeoutMs", 15000), 15000);
     const args: Record<string, unknown> = {
-      endpointId: endpoint?.id ?? init.endpointId ?? "default",
+      endpointId: endpoint.id,
       path: parsed.pathname,
       method,
       timeoutMs: Math.min(Math.max(init.timeoutMs ?? 10000, 100), Math.max(maxTimeout, 100)),
     };
-    if (endpoint === null) args.url = parsed.toString();
     const query = buildQuery(parsed, init.query);
     if (query) args.query = query;
     if (Object.keys(headers).length > 0) args.headers = headers;

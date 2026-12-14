@@ -52,6 +52,7 @@ import {
   nativeHost,
   onAssetInvalidated,
   onSessionReset,
+  resolveApiUrl,
   scopeHeaders,
   useCurrentUser,
 } from "@daydream/sdk/host";
@@ -84,6 +85,19 @@ const CONSENT_COOLDOWN_MS = 5000;
 const MAX_COMMAND_STDIN_BYTES = 4 * 1048576;
 const MAX_COMMAND_OUTPUT_BYTES = 8 * 1048576;
 const MAX_LAUNCH_BYTES = 16384;
+const RETRYABLE_GUEST_ERROR_CODES: ReadonlySet<string> = new Set([
+  "RATE_LIMITED",
+  "NET_TIMEOUT",
+  "NET_UPSTREAM_ERROR",
+  "NET_UNAVAILABLE",
+  "COMMAND_TIMEOUT",
+  "COMPUTE_TIMEOUT",
+  "COMPUTE_CONCURRENCY_LIMIT",
+  "TIMEOUT",
+  "SERVICE_UNAVAILABLE",
+  "INTERNAL_ERROR",
+  "REVOCATION_INCOMPLETE",
+]);
 
 const boot = z
   .object({ type: z.literal("boot"), bootNonce: z.string().regex(/^[a-f0-9]{32}$/) })
@@ -105,6 +119,12 @@ interface RuntimeMeta {
   wasmModules: Map<string, { bytes: Uint8Array; sha256: string; wasmMaxPages: number }>;
   sourceCommitSha?: string;
   signed: boolean;
+  allowed?: () => readonly [
+    ReadonlySet<string>,
+    ReadonlySet<string>,
+    ReadonlySet<string>,
+    ReadonlySet<string>,
+  ];
 }
 
 interface StoredHandle {
@@ -226,6 +246,7 @@ type CodedError = Error & {
   code?: string;
   status?: number;
   retryAfterSeconds?: number;
+  retryable?: boolean;
   details?: Record<string, unknown>;
 };
 
@@ -269,6 +290,22 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(
+        reader.result instanceof ArrayBuffer ? new Uint8Array(reader.result) : new Uint8Array(0),
+      );
+    };
+    reader.onerror = () => reject(reader.error ?? Error("BLOB_READ_FAILED"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
 function encodeBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
@@ -291,7 +328,12 @@ function decodeBase64(value: string): Uint8Array {
 function codedError(
   code: string,
   message: string,
-  options: { status?: number; retryAfterSeconds?: number; details?: Record<string, unknown> } = {},
+  options: {
+    status?: number;
+    retryAfterSeconds?: number;
+    retryable?: boolean;
+    details?: Record<string, unknown>;
+  } = {},
 ): CodedError {
   const error = Error(message) as CodedError;
   error.code = code;
@@ -299,6 +341,7 @@ function codedError(
   if (options.retryAfterSeconds !== undefined) {
     error.retryAfterSeconds = options.retryAfterSeconds;
   }
+  if (options.retryable !== undefined) error.retryable = options.retryable;
   if (options.details !== undefined) error.details = options.details;
   return error;
 }
@@ -306,36 +349,18 @@ function codedError(
 function mapGuestErrorCode(raw: string): GuestErrorCode {
   if (GuestErrorCodeSchema.safeParse(raw).success) return raw as GuestErrorCode;
   switch (raw) {
-    case "NET_REDIRECT_BLOCKED":
-    case "NET_CORS_BLOCKED":
-    case "NET_TIMEOUT":
-    case "NET_UNAVAILABLE":
-    case "NET_UPSTREAM_ERROR":
-      return "NET_BLOCKED";
-    case "NET_RESPONSE_TOO_LARGE":
-      return "PAYLOAD_TOO_LARGE";
-    case "PERMISSION_DENIED_BY_USER":
-      return "CONSENT_DENIED";
-    case "USER_GESTURE_REQUIRED":
-      return "PERMISSION_DENIED";
-    case "COMPUTE_TIMEOUT":
     case "EXEC_TIMEOUT":
-      return "COMMAND_TIMEOUT";
-    case "COMPUTE_CANCELLED":
+      return "COMPUTE_TIMEOUT";
     case "EXEC_GENERATION_STALE":
-      return "COMMAND_CANCELLED";
-    case "COMPUTE_CONCURRENCY_LIMIT":
-      return "RATE_LIMITED";
-    case "COMPUTE_TRAP":
-    case "COMPUTE_MEMORY_LIMIT":
+      return "COMPUTE_CANCELLED";
     case "MEMORY_LIMIT_EXCEEDED":
+      return "COMPUTE_MEMORY_LIMIT";
     case "INVALID_WASM_MODULE":
-      return "COMMAND_FAILED";
-    case "COMPUTE_VFS_QUOTA":
+      return "COMPUTE_INVALID_MODULE";
     case "VFS_QUOTA_EXCEEDED":
-      return "OUTPUT_LIMIT_EXCEEDED";
-    case "CAPABILITY_UNAVAILABLE":
-      return "NOT_IMPLEMENTED";
+      return "COMPUTE_VFS_QUOTA";
+    case "REQUEST_FORBIDDEN":
+      return "PERMISSION_DENIED";
     default:
       return "INTERNAL_ERROR";
   }
@@ -395,9 +420,19 @@ function toGuestErrorPayload(error: unknown): GuestErrorPayload {
   ) {
     retryAfterSeconds = Math.ceil(details.retryAfterSeconds);
   }
+  const rawDetails = record.details;
+  const detailsRetryable =
+    isPlainRecord(rawDetails) && typeof rawDetails.retryable === "boolean"
+      ? rawDetails.retryable
+      : undefined;
+  let retryable: boolean;
+  if (typeof record.retryable === "boolean") retryable = record.retryable;
+  else if (detailsRetryable !== undefined) retryable = detailsRetryable;
+  else retryable = retryAfterSeconds !== undefined || RETRYABLE_GUEST_ERROR_CODES.has(code);
   const payload: GuestErrorPayload = {
     code,
     message,
+    retryable,
   };
   if (status !== undefined) payload.status = status;
   if (retryAfterSeconds !== undefined) payload.retryAfterSeconds = retryAfterSeconds;
@@ -763,6 +798,8 @@ export function PluginFrame(props: PluginFrameProps) {
     let commandsConsentEpoch = 0;
     let netPanelRevoked = false;
     let commandsPanelRevoked = false;
+    let hydrated = sandbox;
+    let hydratePromise: Promise<void> | null = null;
     let netBroker: EgressBrokerFrame | null = null;
     let brokerHash: string | null = null;
     let supervisor: WasiSupervisorFrame | null = null;
@@ -860,6 +897,104 @@ export function PluginFrame(props: PluginFrameProps) {
 
     function notifyPermissions() {
       hostRef.current.onPermissionsChange?.(buildPermissionSnapshot());
+    }
+
+    function ensureHydrated(): Promise<void> {
+      if (sandbox || hydrated) return Promise.resolve();
+      if (hydratePromise) return hydratePromise;
+      const base = `/api/v1/miniapps/${encodeURIComponent(item.slug)}`;
+      const loadConsents = apiFetch<
+        Array<{
+          scopeKind?: string;
+          scope?: string;
+          decision: ConsentDecision;
+          policyHash: string;
+          policySnapshot: unknown;
+          updatedAt: string;
+        }>
+      >(`${base}/consents`, { signal })
+        .then((rows) => {
+          if (!Array.isArray(rows)) return;
+          for (const row of rows) {
+            if (!isPlainRecord(row)) continue;
+            const kind = row.scopeKind ?? row.scope;
+            if (kind !== "net" && kind !== "commands") continue;
+            if (row.decision !== "granted" && row.decision !== "revoked") continue;
+            if (typeof row.policyHash !== "string") continue;
+            if (typeof row.updatedAt !== "string") continue;
+            const vaultKey = consentStoreKey(session, slug, kind);
+            const existing = consentVault.get(vaultKey);
+            if (!existing || Date.parse(row.updatedAt) >= Date.parse(existing.updatedAt)) {
+              consentVault.set(vaultKey, {
+                decision: row.decision,
+                policyHash: row.policyHash,
+                snapshot: row.policySnapshot,
+                updatedAt: row.updatedAt,
+              });
+            }
+          }
+        })
+        .catch(() => {});
+      const loadAudit = apiFetch<
+        Array<{
+          id: string;
+          endpointId: string;
+          origin: string;
+          method: string;
+          statusCode: number | null;
+          reqBytes: number;
+          resBytes: number;
+          durationMs: number;
+          outcome: string;
+          createdAt: string;
+          path?: string | null;
+        }>
+      >(`${base}/egress-audit`, { signal })
+        .then((rows) => {
+          if (!Array.isArray(rows)) return;
+          const mergedById = new Map<string, PermissionAuditEntry>();
+          for (const existing of auditEntries) mergedById.set(existing.id, existing);
+          for (const row of rows) {
+            if (!isPlainRecord(row)) continue;
+            if (
+              typeof row.id !== "string" ||
+              typeof row.endpointId !== "string" ||
+              typeof row.origin !== "string" ||
+              typeof row.method !== "string" ||
+              typeof row.outcome !== "string" ||
+              typeof row.createdAt !== "string"
+            ) {
+              continue;
+            }
+            const previous = mergedById.get(row.id);
+            mergedById.set(row.id, {
+              id: row.id,
+              endpointId: row.endpointId,
+              origin: row.origin,
+              method: row.method,
+              path: previous?.path ?? (typeof row.path === "string" ? row.path : ""),
+              statusCode: typeof row.statusCode === "number" ? row.statusCode : null,
+              reqBytes: typeof row.reqBytes === "number" ? row.reqBytes : 0,
+              resBytes: typeof row.resBytes === "number" ? row.resBytes : 0,
+              durationMs: typeof row.durationMs === "number" ? row.durationMs : 0,
+              outcome: row.outcome,
+              createdAt: row.createdAt,
+            });
+          }
+          const merged = [...mergedById.values()].sort((a, b) =>
+            a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
+          );
+          auditEntries.length = 0;
+          auditEntries.push(...merged.slice(0, 50));
+        })
+        .catch(() => {});
+      hydratePromise = Promise.all([loadConsents, loadAudit])
+        .catch(() => {})
+        .then(() => {
+          hydrated = true;
+          notifyPermissions();
+        });
+      return hydratePromise;
     }
 
     async function ensureNetHash(): Promise<string | null> {
@@ -984,6 +1119,7 @@ export function PluginFrame(props: PluginFrameProps) {
     async function ensureConsent(
       kind: ConsentKind,
     ): Promise<{ granted: boolean; hash: string; decision: ConsentDecision }> {
+      await ensureHydrated();
       if (!meta) throw codedError("INTERNAL_ERROR", "应用尚未完成加载");
       const hash = kind === "net" ? await ensureNetHash() : await ensureCommandsHash();
       if (!hash) {
@@ -1248,7 +1384,7 @@ export function PluginFrame(props: PluginFrameProps) {
             details: { maxBytes: args.maxBytes },
           });
         }
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        const bytes = await readBlobBytes(file);
         if (bytes.byteLength > args.maxBytes) {
           throw codedError("PAYLOAD_TOO_LARGE", "文件超出大小限制", {
             status: 413,
@@ -1399,6 +1535,7 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     async function handleNetStatus(): Promise<Record<string, unknown>> {
+      await ensureHydrated();
       const net = currentPermissions().net;
       const hash = await ensureNetHash();
       const entry = consentVault.get(consentStoreKey(session, slug, "net"));
@@ -1434,12 +1571,15 @@ export function PluginFrame(props: PluginFrameProps) {
       args: NetRequestArgs,
       requestSignal: AbortSignal,
     ): Promise<Record<string, unknown>> {
-      requireCapability("net.egress");
       const permissions = currentPermissions();
       const net = permissions.net;
       if (!net || net.endpoints.length === 0) {
-        throw codedError("NET_NOT_DECLARED", "应用未声明网络出口");
+        throw codedError("NET_NOT_DECLARED", "应用未声明网络出口", {
+          status: 403,
+          retryable: false,
+        });
       }
+      requireCapability("net.egress");
       const endpoint = net.endpoints.find((candidate) => candidate.id === args.endpointId);
       if (!endpoint) throw codedError("NET_NOT_DECLARED", "端点未在清单中声明");
       const method = args.method.toUpperCase();
@@ -1717,6 +1857,7 @@ export function PluginFrame(props: PluginFrameProps) {
     function getOrCreateSupervisor(
       wasiVersion: "0.2" | "preview1",
       modules: Map<string, { bytes: Uint8Array; sha256: string; wasmMaxPages: number }>,
+      runtimeMeta?: RuntimeMeta | null,
     ): WasiSupervisorFrame {
       if (supervisor && !supervisor.isRevoked()) return supervisor;
       if (supervisor) {
@@ -1730,6 +1871,17 @@ export function PluginFrame(props: PluginFrameProps) {
         ReadonlySet<string>,
         ReadonlySet<string>,
       ] => {
+        const allowedSets = runtimeMeta?.allowed?.();
+        if (allowedSets) {
+          const intersect = (source: ReadonlySet<string>) =>
+            new Set([...source].filter((capability) => caps.has(capability)));
+          return [
+            intersect(allowedSets[0]),
+            intersect(allowedSets[1]),
+            intersect(allowedSets[2]),
+            intersect(allowedSets[3]),
+          ] as const;
+        }
         const set = new Set(caps);
         return [set, set, set, set] as const;
       };
@@ -1744,6 +1896,7 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     async function handleComputeStatus(): Promise<Record<string, unknown>> {
+      await ensureHydrated();
       const commands = currentPermissions().commands ?? [];
       const hash = await ensureCommandsHash();
       const entry = consentVault.get(consentStoreKey(session, slug, "commands"));
@@ -1852,7 +2005,11 @@ export function PluginFrame(props: PluginFrameProps) {
       if (!runtimeMeta.wasmModules.has(declaration.module)) {
         throw codedError("COMMAND_NOT_FOUND", "命令所用模块尚未加载");
       }
-      const wasi = getOrCreateSupervisor(runtimeMeta.wasiVersion, runtimeMeta.wasmModules);
+      const wasi = getOrCreateSupervisor(
+        runtimeMeta.wasiVersion,
+        runtimeMeta.wasmModules,
+        runtimeMeta,
+      );
       const callId = randomUuid();
       const slotId = args.slotId ?? randomUuid();
       const timeoutMs = Math.min(
@@ -2005,46 +2162,39 @@ export function PluginFrame(props: PluginFrameProps) {
         if (subscription.controller.signal.aborted) return;
         try {
           const url = `/api/v1/storage/${encodeURIComponent(slug)}/collections/${encodeURIComponent(subscription.collection)}/changes?since=${encodeURIComponent(subscription.since)}`;
-          const response = await fetch(url, {
-            method: "GET",
+          const payload = await apiFetchPaginated<{
+            recordId: string;
+            version: number;
+            updatedAt: string;
+          }>(url, {
             headers: scopeHeaders(scope),
-            credentials: "include",
-            cache: "no-store",
             signal: subscription.controller.signal,
           });
-          if (response.ok) {
-            const payload: unknown = await response.json();
-            if (isPlainRecord(payload) && payload.ok === true && Array.isArray(payload.data)) {
-              let latest = subscription.since;
-              for (const row of payload.data) {
-                if (!isPlainRecord(row)) continue;
-                if (
-                  typeof row.recordId !== "string" ||
-                  typeof row.version !== "number" ||
-                  typeof row.updatedAt !== "string"
-                ) {
-                  continue;
-                }
-                const candidate: CollectionEvent = {
-                  type: "updated",
-                  recordId: row.recordId,
-                  version: row.version,
-                  updatedAt: row.updatedAt,
-                };
-                const parsed = CollectionEventSchema.safeParse(candidate);
-                if (parsed.success) postCollectionEvent(subscription, parsed.data);
-                if (row.updatedAt > latest) latest = row.updatedAt;
-              }
-              if (
-                isPlainRecord(payload.meta) &&
-                typeof payload.meta.serverTime === "string" &&
-                Number.isFinite(Date.parse(payload.meta.serverTime))
-              ) {
-                latest = payload.meta.serverTime;
-              }
-              subscription.since = latest;
+          let latest = subscription.since;
+          for (const row of payload.data) {
+            if (!isPlainRecord(row)) continue;
+            if (
+              typeof row.recordId !== "string" ||
+              typeof row.version !== "number" ||
+              typeof row.updatedAt !== "string"
+            ) {
+              continue;
             }
+            const candidate: CollectionEvent = {
+              type: "updated",
+              recordId: row.recordId,
+              version: row.version,
+              updatedAt: row.updatedAt,
+            };
+            const parsed = CollectionEventSchema.safeParse(candidate);
+            if (parsed.success) postCollectionEvent(subscription, parsed.data);
+            if (row.updatedAt > latest) latest = row.updatedAt;
           }
+          const serverTime = (payload.meta as { serverTime?: unknown } | undefined)?.serverTime;
+          if (typeof serverTime === "string" && Number.isFinite(Date.parse(serverTime))) {
+            latest = serverTime;
+          }
+          subscription.since = latest;
         } catch {
           /* Network failures retry on the next polling interval. */
         } finally {
@@ -2061,7 +2211,7 @@ export function PluginFrame(props: PluginFrameProps) {
     async function startSse(subscription: CollectionSubscription) {
       const url = `/api/v1/storage/${encodeURIComponent(slug)}/collections/${encodeURIComponent(subscription.collection)}/events`;
       try {
-        const response = await fetch(url, {
+        const response = await fetch(resolveApiUrl(url), {
           method: "GET",
           headers: {
             ...scopeHeaders(scope),
@@ -2563,7 +2713,7 @@ export function PluginFrame(props: PluginFrameProps) {
             details: { maxBytes: 25 * 1048576 },
           });
         }
-        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const bytes = await readBlobBytes(blob);
         const result = await performHostAction({
           kind: "saveHandle",
           name,
@@ -2728,6 +2878,13 @@ export function PluginFrame(props: PluginFrameProps) {
 
     async function handleHostMessage(message: unknown): Promise<void> {
       if (!isPlainRecord(message)) return stopNow(true);
+      if (message.type !== "request") {
+        try {
+          checkMessage(message, 16384);
+        } catch {
+          return stopNow(true);
+        }
+      }
       if (unmounting && message.type === "unmountAck") {
         stopNow(false);
         return;
@@ -2771,63 +2928,111 @@ export function PluginFrame(props: PluginFrameProps) {
       }
       if (message.type === "fatal") return;
       if (message.type !== "request") return stopNow(true);
-      let req: GuestRequest;
       const rawId = message.id;
       const requestId =
         typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : null;
-      if (requestId !== null && message.op === "host.clipboardWrite") {
-        const args = isPlainRecord(message.args) ? message.args : null;
-        const keys = args ? Object.keys(args) : [];
-        if (args && keys.length === 1 && keys[0] === "text" && typeof args.text === "string") {
-          req = {
-            type: "request",
-            id: requestId,
-            op: "host.clipboardWrite",
-            args: { text: args.text },
-          } as GuestRequest;
-        } else {
-          req = GuestRequestSchema.parse(message);
-        }
-      } else if (requestId !== null && message.op === "files.saveHandle") {
-        const args = isPlainRecord(message.args) ? message.args : null;
-        const keys = args ? Object.keys(args) : [];
-        if (
-          args &&
-          typeof args.handleId === "string" &&
-          args.handleId.length > 0 &&
-          keys.every((key) => key === "handleId" || key === "name") &&
-          (args.name === undefined ||
-            (typeof args.name === "string" &&
-              args.name.trim().length > 0 &&
-              args.name.length <= 255))
-        ) {
-          req = {
-            type: "request",
-            id: requestId,
-            op: "files.saveHandle",
-            args: {
-              handleId: args.handleId,
-              ...(typeof args.name === "string" ? { name: args.name } : {}),
-            },
-          } as unknown as GuestRequest;
-        } else {
-          req = GuestRequestSchema.parse(message);
-        }
-      } else if (requestId !== null && message.op === "host.setTitle") {
-        const args = isPlainRecord(message.args) ? message.args : null;
-        const keys = args ? Object.keys(args) : [];
-        if (args && args.title === null && keys.length === 1 && keys[0] === "title") {
-          req = {
-            type: "request",
-            id: requestId,
-            op: "host.setTitle",
-            args: { title: null },
-          } as unknown as GuestRequest;
-        } else {
-          req = GuestRequestSchema.parse(message);
-        }
-      } else {
+      if (requestId === null || requestId <= last) return stopNow(true);
+      const opName = typeof message.op === "string" ? message.op : "";
+      const opMaxBytes =
+        opName === "compute.run"
+          ? 6 * 1048576
+          : opName === "net.request"
+            ? 2 * 1048576
+            : opName === "files.upload" || opName === "files.saveHandle"
+              ? 25 * 1048576 + 327680
+              : 327680;
+      let req: GuestRequest;
+      try {
+        checkMessage(message, opMaxBytes);
         req = GuestRequestSchema.parse(message);
+      } catch (parseErr) {
+        const errorRecord = isPlainRecord(parseErr) ? parseErr : null;
+        const errorCodeValue = errorRecord ? errorRecord.code : undefined;
+        const rawCode = typeof errorCodeValue === "string" ? errorCodeValue : null;
+        if (rawCode === "PAYLOAD_TOO_LARGE" || rawCode === "PROTOCOL_ERROR") {
+          last = requestId;
+          const errorMessage =
+            parseErr instanceof Error && parseErr.message.length > 0 ? parseErr.message : rawCode;
+          const payload = toGuestErrorPayload(
+            codedError(rawCode, errorMessage, {
+              status: rawCode === "PAYLOAD_TOO_LARGE" ? 413 : 400,
+              retryable: false,
+            }),
+          );
+          postToGuest({
+            type: "error",
+            id: requestId,
+            error: payload,
+            ...(payload.conflict !== undefined ? { conflict: payload.conflict } : {}),
+          });
+          return;
+        }
+        const topIssues: Array<Record<string, unknown>> =
+          parseErr instanceof z.ZodError && Array.isArray(parseErr.issues)
+            ? (parseErr.issues as unknown[]).filter(isPlainRecord)
+            : errorRecord && Array.isArray(errorRecord.issues)
+              ? (errorRecord.issues as unknown[]).filter(isPlainRecord)
+              : [];
+        const allIssues = [...topIssues];
+        for (let index = 0; index < allIssues.length; index += 1) {
+          const issue = allIssues[index];
+          if (!issue || !Array.isArray(issue.unionErrors)) continue;
+          for (const nested of issue.unionErrors) {
+            if (isPlainRecord(nested) && Array.isArray(nested.issues)) {
+              for (const child of nested.issues) {
+                if (isPlainRecord(child)) allIssues.push(child);
+              }
+            }
+          }
+        }
+        const zodFailure = parseErr instanceof z.ZodError || allIssues.length > 0;
+        const argsRecord = isPlainRecord(message.args) ? message.args : null;
+        const binaryInput =
+          argsRecord && (opName === "files.upload" || opName === "files.saveHandle")
+            ? opName === "files.upload"
+              ? argsRecord.file
+              : argsRecord.blob
+            : null;
+        const oversizedBinary =
+          typeof Blob !== "undefined" &&
+          binaryInput instanceof Blob &&
+          binaryInput.size > 25 * 1048576;
+        const tooLarge =
+          oversizedBinary ||
+          allIssues.some((issue, index) => {
+            const issueMessage = typeof issue.message === "string" ? issue.message : "";
+            if (issueMessage.includes("超出")) return true;
+            return index < topIssues.length && issue.code === "too_big";
+          });
+        const knownOp = Object.prototype.hasOwnProperty.call(guestResults, opName);
+        const envelopeInvalid = allIssues.some((issue) => {
+          const path = Array.isArray(issue.path) ? issue.path : [];
+          return path[0] !== "args";
+        });
+        const code: GuestErrorCode = tooLarge
+          ? "PAYLOAD_TOO_LARGE"
+          : zodFailure && knownOp && !envelopeInvalid
+            ? "VALIDATION_FAILED"
+            : "PROTOCOL_ERROR";
+        const errorMessage = tooLarge
+          ? "请求载荷超出大小上限"
+          : code === "VALIDATION_FAILED"
+            ? "请求参数无效"
+            : "请求结构非法";
+        last = requestId;
+        const payload = toGuestErrorPayload(
+          codedError(code, errorMessage, {
+            status: code === "PAYLOAD_TOO_LARGE" ? 413 : 400,
+            retryable: false,
+          }),
+        );
+        postToGuest({
+          type: "error",
+          id: requestId,
+          error: payload,
+          ...(payload.conflict !== undefined ? { conflict: payload.conflict } : {}),
+        });
+        return;
       }
       if (req.id <= last) return stopNow(true);
       last = req.id;
@@ -2864,9 +3069,9 @@ export function PluginFrame(props: PluginFrameProps) {
               settled = true;
               cleanup();
               reject(
-                codedError("INTERNAL_ERROR", timedOut ? "请求超时" : "请求已取消", {
-                  status: 504,
-                }),
+                timedOut
+                  ? codedError("TIMEOUT", "请求超时", { status: 504, retryable: true })
+                  : codedError("ABORTED", "请求已取消", { retryable: false }),
               );
             }
             if (requestAbort.signal.aborted) {
@@ -2896,8 +3101,10 @@ export function PluginFrame(props: PluginFrameProps) {
         } catch (cause) {
           if (!valid()) return;
           const mapped = timedOut
-            ? codedError("INTERNAL_ERROR", "请求超时", { status: 504 })
-            : cause;
+            ? codedError("TIMEOUT", "请求超时", { status: 504, retryable: true })
+            : requestAbort.signal.aborted
+              ? codedError("ABORTED", "请求已取消", { retryable: false })
+              : cause;
           const payload = toGuestErrorPayload(mapped);
           postToGuest({
             type: "error",
@@ -2920,6 +3127,7 @@ export function PluginFrame(props: PluginFrameProps) {
         allowedCaps = new Set(deriveCapabilities(nextMeta.permissions).required);
         ensureBothHashes();
         notifyPermissions();
+        if (!sandbox) void ensureHydrated();
         if (nextMeta.permissions.net) void loadForbiddenOrigins().catch(() => {});
         rejectInit = reject;
         resolveInit = resolve;
@@ -2985,6 +3193,7 @@ export function PluginFrame(props: PluginFrameProps) {
             permissions: prepared.permissions,
             wasiVersion: prepared.wasiVersion,
             wasmModules: prepared.wasmModules,
+            allowed: prepared.allowed,
             ...(prepared.sourceCommitSha !== undefined
               ? { sourceCommitSha: prepared.sourceCommitSha }
               : {}),

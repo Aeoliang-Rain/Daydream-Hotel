@@ -139,6 +139,13 @@ Object.defineProperty(globalThis, "__runtime", {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
+function maxRequestBytesForOp(op: string): number {
+  if (op === "compute.run") return 6 * 1048576;
+  if (op === "net.request") return 2 * 1048576;
+  if (op === "files.upload" || op === "files.saveHandle") return 25 * 1048576 + 327680;
+  return 327680;
+}
+
 const pending = new Map<
   number,
   { op: keyof typeof guestResults; resolve: (v: unknown) => void; reject: (e: Error) => void }
@@ -217,8 +224,8 @@ function replyError(error: contracts.GuestErrorPayload): sdk.DaydreamError {
   if (error.issues) details.issues = error.issues;
   if (error.conflict !== undefined) details.conflict = error.conflict;
   const retryable =
-    typeof raw.retryable === "boolean"
-      ? raw.retryable
+    typeof error.retryable === "boolean"
+      ? error.retryable
       : typeof error.details?.retryable === "boolean"
         ? error.details.retryable
         : undefined;
@@ -263,7 +270,9 @@ function connect(event: MessageEvent) {
     }
     port.close();
     for (const entry of pending.values())
-      entry.reject(new sdk.DaydreamError("INTERNAL_ERROR", "连接已关闭"));
+      entry.reject(
+        new sdk.DaydreamError("HOST_DISCONNECTED", "宿主连接已断开", { retryable: false }),
+      );
     pending.clear();
   }
 
@@ -279,35 +288,21 @@ function connect(event: MessageEvent) {
     }
     let req: contracts.GuestRequest | undefined;
     try {
-      const manual =
-        op === "files.saveHandle" &&
-        isRecord(args) &&
-        typeof args.handleId === "string" &&
-        Object.keys(args).every((key) => key === "handleId" || key === "name") &&
-        (args.name === undefined || typeof args.name === "string")
-          ? true
-          : op === "host.clipboardWrite" &&
-              isRecord(args) &&
-              typeof args.text === "string" &&
-              Object.keys(args).every((key) => key === "text")
-            ? true
-            : op === "host.setTitle" &&
-              isRecord(args) &&
-              args.title === null &&
-              Object.keys(args).every((key) => key === "title");
-      if (manual) {
-        req = {
-          type: "request",
-          id: ++seq,
-          op,
-          args,
-        } as contracts.GuestRequest;
-        checkMessage(req);
-      } else {
-        req = GuestRequestSchema.parse({ type: "request", id: ++seq, op, args });
-        checkMessage(req);
-      }
+      const candidate = { type: "request" as const, id: ++seq, op, args };
+      checkMessage(candidate, maxRequestBytesForOp(op));
+      req = GuestRequestSchema.parse(candidate);
     } catch (error) {
+      if (isRecord(error)) {
+        const code = error.code;
+        if (code === "PAYLOAD_TOO_LARGE" || code === "PROTOCOL_ERROR") {
+          return Promise.reject(
+            new sdk.DaydreamError(code, error instanceof Error ? error.message : code, {
+              status: code === "PAYLOAD_TOO_LARGE" ? 413 : 400,
+              retryable: false,
+            }),
+          );
+        }
+      }
       return Promise.reject(
         new sdk.DaydreamError(
           "VALIDATION_FAILED",
