@@ -43,6 +43,7 @@ export interface SdkClientConfig {
   maxUploadSizeMb?: number;
 }
 let config: SdkClientConfig = { apiBaseUrl: "" };
+let csrf: string | null = null;
 let sessionGeneration = 0;
 export const currentSession = () => sessionGeneration;
 let reconfiguring = false;
@@ -265,6 +266,7 @@ let challenge: string | null = null;
 let token: string | null = null;
 function replaceSession(next: string | null) {
   sessionGeneration++;
+  csrf = null;
   latestAuthSeq = ++credentialWriteSeq;
   token = next;
   challenge = null;
@@ -412,6 +414,8 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
   const bearer = config.authMode === "bearer" || !!config.getBearerToken || !!bridge;
   const headers = new Headers(init.headers);
   headers.delete("cookie");
+  headers.delete("X-Daydream-CSRF");
+  if (!bearer && csrf && !["GET", "HEAD"].includes(method)) headers.set("X-Daydream-CSRF", csrf);
   headers.delete("X-Daydream-Passkey-Challenge");
   if (!(init.body instanceof FormData) && !headers.has("Content-Type"))
     headers.set("Content-Type", "application/json");
@@ -582,6 +586,11 @@ async function transport(input: string, init: RequestInit, kind: "json" | "pages
     assertConfig();
     if (fingerprint(current) !== fingerprint(connection)) return quarantine(signal);
     checkBinding(bridge, connection);
+  }
+  if (!bearer) {
+    if (route === "/api/v1/auth/logout" || res.status === 401) csrf = null;
+    else if (res.ok && res.headers.has("X-Daydream-CSRF"))
+      csrf = res.headers.get("X-Daydream-CSRF");
   }
   const next = res.headers.get("X-Daydream-Session-Token");
   const expectsChallenge =

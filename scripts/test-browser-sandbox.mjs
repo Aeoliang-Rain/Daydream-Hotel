@@ -5,12 +5,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "../apps/web/node_modules/vite/dist/node/index.js";
+import { withIdentity } from "./test-identity.mjs";
 
 const browsers = [
   process.env.CHROME_BIN ??
-    ["C:/Program Files/Google/Chrome/Application/chrome.exe", "/usr/bin/google-chrome"].find(
-      existsSync,
-    ),
+    [
+      "C:/Program Files/Google/Chrome/Application/chrome.exe",
+      "/usr/local/bin/google-chrome",
+      "/usr/bin/google-chrome",
+    ].find(existsSync),
   process.env.EDGE_BIN ??
     [
       "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
@@ -20,34 +23,7 @@ const browsers = [
 assert(browsers.every(Boolean) && new Set(browsers).size === 2, "Chrome and Edge required");
 assert(process.env.STARTUP_TEST_URL, "Isolated PostgreSQL required");
 const dir = mkdtempSync(join(tmpdir(), "session-suite-"));
-const cert = join(dir, "cert.pem");
-const key = join(dir, "key.pem");
 try {
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-days",
-      "1",
-      "-nodes",
-      "-keyout",
-      key,
-      "-out",
-      cert,
-      "-subj",
-      "/CN=app.example.test",
-      "-addext",
-      "subjectAltName=DNS:app.example.test",
-    ],
-    { stdio: "pipe", windowsHide: true },
-  );
-  const spki = new X509Certificate(readFileSync(cert)).publicKey.export({
-    type: "spki",
-    format: "der",
-  });
   const root = resolve("apps/web");
   const buildTest = async (name, pwa, plugins = []) => {
     process.env.VITE_ENABLE_PWA = String(pwa);
@@ -77,22 +53,28 @@ try {
       },
     },
   ]);
-  for (const bin of browsers) {
-    execFileSync(process.execPath, ["scripts/browser-probe.mjs"], {
-      stdio: "inherit",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        BROWSER_BIN: bin,
-        TEST_NATIVE_DIR: native,
-        TEST_WEB: web,
-        TEST_PWA: pwa,
-        TEST_CERT: cert,
-        TEST_KEY: key,
-        TEST_SPKI: createHash("sha256").update(spki).digest("base64"),
-      },
+  await withIdentity(dir, web, async (env) => {
+    const spki = new X509Certificate(readFileSync(env.TLS_CERT)).publicKey.export({
+      type: "spki",
+      format: "der",
     });
-  }
+    for (const bin of browsers) {
+      execFileSync(process.execPath, ["scripts/browser-probe.mjs"], {
+        stdio: "inherit",
+        windowsHide: true,
+        env: {
+          ...env,
+          BROWSER_BIN: bin,
+          TEST_NATIVE_DIR: native,
+          TEST_WEB: web,
+          TEST_PWA: pwa,
+          TEST_REVOCATION:
+            env.TEST_LOCAL_IDENTITY === "true" && bin === browsers.at(-1) ? "true" : "false",
+          TEST_SPKI: createHash("sha256").update(spki).digest("base64"),
+        },
+      });
+    }
+  });
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 }

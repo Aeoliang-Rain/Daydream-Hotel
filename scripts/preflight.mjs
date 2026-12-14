@@ -1,6 +1,12 @@
+import { writePublicSettings } from "../deploy/rauthy/public-url.mjs";
 import { render } from "./render-nginx-conf.mjs";
 assert(
-  process.env.BOOTSTRAP_ADMIN_USERNAME?.trim() && process.env.AUTH_CHANNEL_POLICY === "cookie_only",
+  process.env.BOOTSTRAP_ADMIN_USERNAME?.trim() &&
+    process.env.INSTANCE_ID &&
+    new URL(process.env.AUTH_ORIGIN).hostname === process.env.AUTH_HOST &&
+    ["open", "closed", "invite_only"].includes(process.env.REGISTRATION_POLICY) &&
+    (process.env.REGISTRATION_POLICY === "open") ===
+      (process.env.RAUTHY_OPEN_REGISTRATION === "true"),
 );
 render(process.env);
 import assert from "node:assert/strict";
@@ -21,4 +27,5 @@ try {
 } finally {
   unlinkSync(path);
 }
-console.log("Upload directory ready");
+writePublicSettings(process.env);
+console.log("Upload directory and identity settings ready");

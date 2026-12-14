@@ -113,16 +113,6 @@ Package and version   SPDX expression   Scope
 @babel/template@7.29.17   MIT   build
 @babel/traverse@7.29.18   MIT   build
 @babel/types@7.29.18   MIT   build
-@better-auth/core@1.7.30   MIT   api
-@better-auth/drizzle-adapter@1.7.30   MIT   api
-@better-auth/kysely-adapter@1.7.30   MIT   api
-@better-auth/memory-adapter@1.7.30   MIT   api
-@better-auth/mongo-adapter@1.7.30   MIT   api
-@better-auth/passkey@1.7.30   MIT   api
-@better-auth/prisma-adapter@1.7.30   MIT   api
-@better-auth/telemetry@1.7.30   MIT   api
-@better-auth/utils@0.5.2   MIT   api
-@better-fetch/fetch@1.3.3   MIT   api
 @biomejs/biome@1.9.4   MIT OR Apache-2.0   build
 @biomejs/cli-darwin-arm64@1.9.4   MIT OR Apache-2.0   build
 @biomejs/cli-darwin-x64@1.9.4   MIT OR Apache-2.0   build
@@ -331,7 +321,6 @@ Package and version   SPDX expression   Scope
 @griffel/core@1.21.4   MIT   web
 @griffel/react@1.7.8   MIT   web
 @griffel/style-types@1.4.3   MIT   web
-@hexagon/base64@1.1.28   MIT   api
 @hono/node-server@1.19.19   MIT   api
 @hono/zod-openapi@0.18.4   MIT   api
 @hono/zod-validator@0.4.3   MIT   api
@@ -371,7 +360,6 @@ Package and version   SPDX expression   Scope
 @jridgewell/source-map@0.3.11   MIT   build
 @jridgewell/sourcemap-codec@1.6.0   MIT   build
 @jridgewell/trace-mapping@0.3.31   MIT   build
-@levischuck/tiny-cbor@0.2.13   MIT   api
 @napi-rs/lzma-android-arm-eabi@1.5.3   MIT   build
 @napi-rs/lzma-android-arm64@1.5.3   MIT   build
 @napi-rs/lzma-darwin-arm64@1.5.3   MIT   build
@@ -392,11 +380,10 @@ Package and version   SPDX expression   Scope
 @napi-rs/lzma@1.5.3   MIT   build
 @napi-rs/wasm-runtime@0.2.12   MIT   build
 @napi-rs/wasm-runtime@1.2.7   MIT   build
-@noble/ciphers@2.5.0   MIT   api
 @noble/curves@2.5.0   MIT   web
 @noble/hashes@1.8.0   MIT   build
 @noble/hashes@1.8.2   MIT   api
-@noble/hashes@2.5.0   MIT   api+web
+@noble/hashes@2.5.0   MIT   web
 @oxc-minify/binding-android-arm-eabi@0.151.0   MIT   build
 @oxc-minify/binding-android-arm64@0.151.0   MIT   build
 @oxc-minify/binding-darwin-arm64@0.151.0   MIT   build
@@ -433,19 +420,6 @@ Package and version   SPDX expression   Scope
 @oxc-parser/binding-win32-x64-msvc@0.76.0   MIT   build
 @oxc-project/types@0.162.0   MIT   build
 @oxc-project/types@0.76.0   MIT   build
-@peculiar/asn1-android@2.11.1   MIT   api
-@peculiar/asn1-cms@2.11.1   MIT   api
-@peculiar/asn1-csr@2.11.1   MIT   api
-@peculiar/asn1-ecc@2.11.1   MIT   api
-@peculiar/asn1-pfx@2.11.1   MIT   api
-@peculiar/asn1-pkcs8@2.11.1   MIT   api
-@peculiar/asn1-pkcs9@2.11.1   MIT   api
-@peculiar/asn1-rsa@2.11.1   MIT   api
-@peculiar/asn1-schema@2.11.1   MIT   api
-@peculiar/asn1-x509-attr@2.11.1   MIT   api
-@peculiar/asn1-x509@2.11.1   MIT   api
-@peculiar/utils@2.0.3   MIT   api
-@peculiar/x509@1.14.3   MIT   api
 @rolldown/binding-android-arm-eabi@1.5.0   MIT   build
 @rolldown/binding-android-arm64@1.5.0   MIT   build
 @rolldown/binding-darwin-arm64@1.5.0   MIT   build
@@ -499,9 +473,7 @@ Package and version   SPDX expression   Scope
 @scalar/hono-api-reference@0.8.10   MIT   api
 @scalar/openapi-types@0.2.3   MIT   api
 @scalar/types@0.1.16   MIT   api
-@simplewebauthn/browser@13.3.0   MIT   api+web
-@simplewebauthn/server@13.3.3   MIT   api
-@standard-schema/spec@1.1.0   MIT   api
+@simplewebauthn/browser@13.3.0   MIT   web
 @standard-schema/utils@0.3.0   MIT   web
 @swc/helpers@0.5.24   Apache-2.0   web
 @tailwindcss/node@4.3.5   MIT   build
@@ -588,7 +560,6 @@ ansi-styles@5.2.0   MIT   build
 aria-query@5.3.0   Apache-2.0   build
 array-buffer-byte-length@1.0.2   MIT   build
 arraybuffer.prototype.slice@1.0.4   MIT   build
-asn1js@3.1.0   BSD-3-Clause   api
 assertion-error@2.0.1   MIT   build
 async-function@1.0.0   MIT   build
 async@3.2.6   MIT   build
@@ -601,8 +572,6 @@ balanced-match@1.0.2   MIT   build
 balanced-match@4.0.4   MIT   build
 base64-js@1.5.1   MIT   build
 baseline-browser-mapping@2.11.43   Apache-2.0   build
-better-auth@1.7.30   MIT   api
-better-call@1.4.6   MIT   api
 binaryen@132.0.0   Apache-2.0   build
 brace-expansion@2.1.8   MIT   build
 brace-expansion@5.1.4   MIT   build
@@ -639,7 +608,6 @@ deep-eql@5.0.2   MIT   build
 deepmerge@4.3.1   MIT   build
 define-data-property@1.1.4   MIT   build
 define-properties@1.2.1   MIT   build
-defu@6.1.7   MIT   api
 dequal@2.0.3   MIT   build
 detect-libc@2.1.2   Apache-2.0   api
 dom-accessibility-api@0.5.16   MIT   build
@@ -757,7 +725,6 @@ jsonfile@6.2.1   MIT   build
 jsonpointer@5.0.1   MIT   build
 jwt-decode@4.0.0   MIT   web
 keyborg@3.498.0   MIT   web
-kysely@0.29.9   MIT   api
 leven@3.1.0   MIT   build
 lightningcss-android-arm64@1.33.0   MPL-2.0   build
 lightningcss-darwin-arm64@1.33.0   MPL-2.0   build
@@ -789,7 +756,6 @@ mkdirp@3.0.1   MIT   build
 ms@2.1.3   MIT   build
 nanoid@3.3.20   MIT   build
 nanoid@5.1.16   MIT   api
-nanostores@1.5.5   MIT   api
 node-releases@2.0.68   MIT   build
 nwsapi@2.2.28   MIT   build
 object-inspect@1.14.0   MIT   build
@@ -828,16 +794,13 @@ pretty-bytes@6.1.1   MIT   build
 pretty-format@27.5.1   MIT   build
 process@0.11.10   MIT   build
 punycode@2.3.1   MIT   build
-pvtsutils@1.3.6   MIT   api
-pvutils@1.2.0   MIT   api
-react-dom@19.3.1   MIT   api+web
+react-dom@19.3.1   MIT   web
 react-hook-form@7.93.0   MIT   web
 react-is@17.0.2   MIT   build
 react-refresh@0.17.0   MIT   build
 react-router@7.18.7   MIT   web
-react@19.3.1   MIT   api+web
+react@19.3.1   MIT   web
 readable-stream@4.7.0   MIT   build
-reflect-metadata@0.2.2   Apache-2.0   api
 reflect.getprototypeof@1.0.10   MIT   build
 regenerate-unicode-properties@10.3.0   MIT   build
 regenerate@1.5.0   MIT   build
@@ -852,7 +815,6 @@ resolve-pkg-maps@1.0.0   MIT   build
 resolve@1.22.14   MIT   build
 rolldown@1.5.0   MIT   build
 rollup@4.70.2   MIT   build
-rou3@0.9.2   MIT   api
 rrweb-cssom@0.8.0   MIT   build
 rtl-css-js@1.16.1   MIT   web
 safe-array-concat@1.1.4   MIT   build
@@ -861,12 +823,11 @@ safe-push-apply@1.0.0   MIT   build
 safe-regex-test@1.1.0   MIT   build
 safer-buffer@2.1.2   MIT   build
 saxes@6.0.0   ISC   build
-scheduler@0.28.0   MIT   api+web
+scheduler@0.28.0   MIT   web
 semver@6.3.2   ISC   build
 semver@7.8.6   ISC   api
 serialize-javascript@7.1.5   BSD-3-Clause   build
 set-cookie-parser@2.7.3   MIT   web
-set-cookie-parser@3.2.3   MIT   api
 set-function-length@1.2.2   MIT   build
 set-function-name@2.0.2   MIT   build
 set-proto@1.0.0   MIT   build
@@ -917,10 +878,8 @@ tldts-core@6.1.86   MIT   build
 tldts@6.1.86   MIT   build
 tough-cookie@5.1.2   BSD-3-Clause   build
 tr46@5.1.1   MIT   build
-tslib@1.14.1   0BSD   api
 tslib@2.9.1   0BSD   api+web
 tsx@4.23.15   MIT   build
-tsyringe@4.10.0   MIT   api
 turbo@2.11.14   MIT   build
 type-fest@0.16.0   (MIT OR CC0-1.0)   build
 typed-array-buffer@1.0.3   MIT   build
@@ -985,8 +944,8 @@ yallist@5.0.0   BlueOak-1.0.0   build
 yaml@2.9.1   ISC   api
 zod@3.24.1   MIT   api
 zod@3.25.76   MIT   api+web
-zod@4.6.7   MIT   api
 zustand@5.1.0   MIT   web
+
 End of package inventory
 
 Additional credits and license texts

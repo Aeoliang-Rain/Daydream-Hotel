@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { components, verifyArchive, verifyBases } from "./image-plugins.mjs";
+import { components, identityFiles, verifyArchive, verifyBases } from "./image-plugins.mjs";
 import { checkNotices } from "./production.mjs";
 assert(
   !existsSync("miniapps") || !readdirSync("miniapps").length,
@@ -109,6 +109,8 @@ try {
     "docs/deployment.md",
   ])
     cpSync(f, join(stage, f));
+  cpSync("deploy/rauthy", join(stage, "deploy/rauthy"), { recursive: true });
+  writeFileSync(join(stage, "identity-files.json"), JSON.stringify(identityFiles(stage), null, 2));
   cpSync("dist-plugins", join(stage, "plugins-init"), { recursive: true });
   cpSync("apps/web/dist", join(stage, "web-dist"), { recursive: true });
   const ids = [];

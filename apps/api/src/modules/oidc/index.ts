@@ -1,0 +1,242 @@
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import type { Context } from "hono";
+import { getCookie } from "hono/cookie";
+import { z } from "zod";
+import { first } from "../../db/index.js";
+import { sessions, users } from "../../db/schema/index.js";
+import {
+  cookie,
+  digest,
+  mac,
+  randomToken,
+  renew,
+  sessionCookie,
+  transactionCookie,
+} from "../../lib/auth.js";
+import { AppException, ok } from "../../lib/http.js";
+import { createOpenApiRouter } from "../../lib/openapi.js";
+import type { ApiEnv } from "../../types.js";
+import {
+  basic,
+  checkTime,
+  discover,
+  introspect,
+  native,
+  rejected,
+  request,
+  verifyPair,
+  web,
+} from "./tokens.js";
+
+type C = Context<ApiEnv>;
+const callback = (c: C) => `${c.get("config").platformOrigin}/api/v1/auth/oidc/callback`;
+type Meta = Awaited<ReturnType<typeof discover>>;
+async function exchange(
+  c: C,
+  meta: Meta,
+  idToken: string,
+  accessToken: string,
+  nonce?: string,
+  invite?: string | null,
+) {
+  const config = c.get("config");
+  const instanceId = config.instanceId;
+  const isWeb = nonce !== undefined;
+  const { id, access } = await verifyPair(meta, isWeb ? web : native, idToken, accessToken, nonce);
+  return c.get("db").transaction(async (tx) => {
+    const oidcSubject = id.sub;
+    const oidcIssuer = meta.issuer;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${oidcSubject},0))`);
+    let [u] = await tx
+      .select()
+      .from(users)
+      .where(
+        and(
+          eq(users.instanceId, instanceId),
+          eq(users.oidcIssuer, oidcIssuer),
+          eq(users.oidcSubject, oidcSubject),
+        ),
+      )
+      .for("update");
+    checkTime(u?.lastDeactivatedAt ?? null, id.iat, access.iat);
+    if (u && u.status !== "active") throw rejected();
+    if (!isWeb) {
+      await introspect(config, meta, accessToken, id.sub, u?.lastDeactivatedAt ?? null);
+      const proof = id.jti ? `jti:${id.jti}` : `sha256:${digest(idToken)}`;
+      if (
+        !(await first(
+          tx,
+          sql`INSERT INTO consumed_native_oidc_proofs VALUES (${instanceId},${proof},to_timestamp(${id.exp})) ON CONFLICT DO NOTHING RETURNING proof_digest`,
+        ))
+      )
+        throw new AppException("NATIVE_PROOF_REPLAYED", "此证明已使用");
+    }
+    if (invite || !u) {
+      if (config.registrationPolicy === "closed")
+        throw new AppException("FORBIDDEN_ROLE", "注册已关闭");
+      if (config.registrationPolicy === "invite_only" || invite) {
+        if (
+          !invite ||
+          !(await first(
+            tx,
+            sql`UPDATE invites SET consumed_at=clock_timestamp()
+ WHERE instance_id=${instanceId} AND token_digest=${invite} AND target_hint=${oidcSubject}
+ AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>clock_timestamp() RETURNING invite_id`,
+          ))
+        )
+          throw new AppException("INVITE_TARGET_MISMATCH", "邀请无效或身份不符");
+      }
+      if (!u) {
+        const username = `u_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+        const displayName =
+          typeof id.name === "string" && id.name.trim()
+            ? Array.from(id.name.trim()).slice(0, 48).join("")
+            : username;
+        [u] = await tx
+          .insert(users)
+          .values({
+            username,
+            displayName,
+            email: `${username}@users.invalid`,
+            emailVerified: false,
+            instanceId,
+            oidcSubject,
+            oidcIssuer,
+          })
+          .returning();
+      }
+    }
+    if (!u) throw rejected();
+    const token = randomToken();
+    const previous = getCookie(c, sessionCookie);
+    if (isWeb && previous)
+      await tx.delete(sessions).where(eq(sessions.tokenDigest, digest(previous)));
+    const [s] = await tx
+      .insert(sessions)
+      .values({
+        userId: u.id,
+        tokenDigest: digest(token),
+        channel: isWeb ? "web_cookie" : "native_rust",
+        sessionEpoch: u.authzRevocationEpoch,
+        expiresAt: sql`clock_timestamp()+interval '168 hours'`,
+        absoluteExpiresAt: sql`clock_timestamp()+interval '720 hours'`,
+      })
+      .returning();
+    if (!s) throw rejected();
+    return {
+      sessionId: s.id,
+      nativeSessionToken: token,
+      expiresAt: s.expiresAt,
+      absoluteExpiresAt: s.absoluteExpiresAt,
+      user: {
+        instanceId,
+        userId: u.id,
+        username: u.username,
+        displayName: u.displayName,
+        role: u.role,
+        status: u.status,
+        authzRevocationEpoch: String(u.authzRevocationEpoch),
+      },
+    };
+  });
+}
+export function createOidcModule() {
+  const r = createOpenApiRouter();
+  r.get("/auth/instance", (c) => {
+    const { instanceId, platformOrigin, gitOrigin, authOrigin, oidcIssuerUrl, registrationPolicy } =
+      c.get("config");
+    return ok(c, {
+      instanceId,
+      services: { platformOrigin, gitOrigin, authOrigin },
+      oidcIssuerUrl,
+      registrationPolicy,
+    });
+  });
+  r.get("/auth/oidc/login", async (c) => {
+    const config = c.get("config");
+    const meta = await discover(config);
+    const state = randomToken();
+    const nonce = randomToken();
+    const binding = randomToken();
+    const invite = c.req.query("invite");
+    if (invite && config.registrationPolicy === "closed")
+      throw new AppException("INVITE_INVALID", "注册已关闭");
+    const verifier = mac(config.authSecret, `pkce:${binding}${state}`);
+    const target = new URL(meta.authorization_endpoint);
+    target.search = new URLSearchParams({
+      response_type: "code",
+      client_id: web,
+      scope: "openid profile email",
+      state,
+      nonce,
+      redirect_uri: callback(c),
+      code_challenge_method: "S256",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    }).toString();
+    await c
+      .get("db")
+      .execute(
+        sql`INSERT INTO oidc_transactions VALUES(${digest(state)},${digest(binding)},${config.instanceId},${meta.issuer},${nonce},${invite ? digest(invite) : null},clock_timestamp()+interval '300 seconds')`,
+      );
+    cookie(c, transactionCookie, binding, 300);
+    return c.redirect(target.toString());
+  });
+  r.get("/auth/oidc/callback", async (c) => {
+    const config = c.get("config");
+    const binding = getCookie(c, transactionCookie);
+    const { state, code, iss } = c.req.query();
+    cookie(c, transactionCookie, "", 0);
+    if (!binding || !state) throw rejected();
+    const tx = await first<{ nonce: string; invite_digest: string | null }>(
+      c.get("db"),
+      sql`DELETE FROM oidc_transactions WHERE state_digest=${digest(state)}
+ AND binding_digest=${digest(binding)} AND instance_id=${config.instanceId} AND oidc_issuer=${config.oidcIssuerUrl} AND expires_at>clock_timestamp() RETURNING *`,
+    );
+    if (!tx || !code || (iss !== undefined && iss !== config.oidcIssuerUrl)) throw rejected();
+    const meta = await discover(config);
+    const pair = await request(meta.token_endpoint, {
+      method: "POST",
+      headers: { authorization: basic(web, config.webClientSecret) },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: web,
+        redirect_uri: callback(c),
+        code_verifier: mac(config.authSecret, `pkce:${binding}${state}`),
+      }),
+    });
+    if (typeof pair.id_token !== "string" || typeof pair.access_token !== "string")
+      throw rejected();
+    const session = await exchange(
+      c,
+      meta,
+      pair.id_token,
+      pair.access_token,
+      tx.nonce,
+      tx.invite_digest,
+    );
+    renew(c, session.nativeSessionToken, session.expiresAt);
+    return c.redirect("/", 303);
+  });
+  r.post("/auth/native/session", async (c) => {
+    const config = c.get("config");
+    const token = z.string().min(1).max(32768);
+    const parsed = z
+      .object({ instanceId: z.literal(config.instanceId), idToken: token, accessToken: token })
+      .strict()
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success || c.req.header("authorization") !== undefined) throw rejected();
+    return ok(
+      c,
+      await exchange(c, await discover(config), parsed.data.idToken, parsed.data.accessToken),
+    );
+  });
+  r.post("/auth/logout", async (c) => {
+    const s = c.get("session")!;
+    await c.get("db").delete(sessions).where(eq(sessions.id, s.id));
+    if (s.channel === "web_cookie") cookie(c, sessionCookie, "", 0);
+    return ok(c, { loggedOut: true });
+  });
+  return r;
+}

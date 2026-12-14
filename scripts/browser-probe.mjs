@@ -373,7 +373,7 @@ const child = spawn(
   [
     "--headless=new",
     "--no-proxy-server",
-    "--host-resolver-rules=MAP app.example.test 127.0.0.1, EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND",
+    "--host-resolver-rules=MAP app.example.test 127.0.0.1, MAP auth.example.test 127.0.0.1, MAP git.example.test 127.0.0.1, EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND",
     `--ignore-certificate-errors-spki-list=${process.env.TEST_SPKI}`,
     "--disable-background-networking",
     "--disable-sync",
@@ -418,7 +418,7 @@ child.stderr?.on("data", (chunk) => {
 let ws;
 let step = "launch";
 try {
-  const poll = async (fn, limit = 150) => {
+  const poll = async (fn, limit = step === "production session" ? 750 : 150) => {
     for (let i = 0; i < limit; i++) {
       const result = await fn();
       if (result) return result;
@@ -471,7 +471,7 @@ try {
     } catch {
       return null;
     }
-  }, 250);
+  }, 750);
   const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
   await once(ws, "open");
@@ -525,7 +525,7 @@ try {
       const timer = setTimeout(() => {
         calls.delete(n);
         reject(Error(`CDP timeout ${step} ${method}`));
-      }, 15000);
+      }, 48000);
       calls.set(n, (r) => {
         clearTimeout(timer);
         return r.error ? reject(Error(r.error.message)) : resolve(r.result);

@@ -26,18 +26,26 @@ await once(free, "listening");
 const port = free.address().port;
 free.close();
 const upload = mkdtempSync(join(tmpdir(), "dh-start-"));
-const admin = "orchidcoralvioletwilderness";
+const admin = "admin-subject";
 const base = {
   NODE_ENV: "production",
   DATABASE_URL: `postgresql://member:fixture@127.0.0.1:${trap.address().port}/empty`,
   APP_ORIGIN: "https://suite.invalid",
-  APP_RP_ID: "suite.invalid",
+  GIT_ORIGIN: "https://git.suite.invalid",
+  AUTH_ORIGIN: "https://auth.suite.invalid",
+  OIDC_ISSUER_URL: "https://auth.suite.invalid/auth/v1/",
+  ALLOW_TEST_HOSTS: "true",
+  INSTANCE_ID: "f56e8fcc-44d7-4e6b-8add-e45ec17ee83b",
+  OIDC_WEB_CLIENT_SECRET: "A".repeat(64),
+  OIDC_INTROSPECTION_SECRET: "B".repeat(64),
+  RAUTHY_ADMIN_KEY: "C".repeat(64),
+  RAUTHY_REVOCATION_VERIFIER_TOKEN: "D".repeat(64),
   AUTH_SECRET: "X".repeat(36),
   INTERNAL_PROXY_SECRET: "Y".repeat(36),
   API_HOST: local,
   API_PORT: String(port),
   UPLOAD_DIR: upload,
-  BOOTSTRAP_ADMIN_INIT_PASSWORD: admin,
+  BOOTSTRAP_ADMIN_OIDC_SUBJECT: admin,
   BOOTSTRAP_ADMIN_USERNAME: "admin",
   BOOTSTRAP_ADMIN_DISPLAY_NAME: "测试管理员",
 };
@@ -62,7 +70,7 @@ async function run(entry, env, ok = false) {
     base.INTERNAL_PROXY_SECRET,
     env.DATABASE_URL,
     admin,
-    env.BOOTSTRAP_ADMIN_INIT_PASSWORD,
+    env.BOOTSTRAP_ADMIN_OIDC_SUBJECT,
     "Listening on",
   ])
     if (v) assert(!output.includes(v));
@@ -72,11 +80,11 @@ try {
   await Promise.all(
     ["index", "db/migrate", "db/seed"].map(async (entry) => {
       for (const patch of [
-        { AUTH_CHANNEL_POLICY: "dual" },
-        { AUTH_CHANNEL_POLICY: "bearer_only" },
+        { GIT_ORIGIN: "https://suite.invalid:8443" },
+        { OIDC_ISSUER_URL: "https://auth.suite.invalid/auth/v1" },
         { BOOTSTRAP_ADMIN_USERNAME: "" },
-        { BOOTSTRAP_ADMIN_USERNAME: "", BOOTSTRAP_ADMIN_INIT_PASSWORD: "" },
-        { BOOTSTRAP_ADMIN_INIT_PASSWORD: "测试管理员测试管理员测试管理员" },
+        { BOOTSTRAP_ADMIN_USERNAME: "", BOOTSTRAP_ADMIN_OIDC_SUBJECT: "" },
+        { INSTANCE_TIMEZONE: "Bad/Zone" },
         { BOOTSTRAP_ADMIN_USERNAME: "?" },
         { DATABASE_URL: "pglite://memory" },
       ])
@@ -90,7 +98,8 @@ try {
     const url = new URL(process.env.STARTUP_TEST_URL);
     assert.equal(url.hostname, local);
     assert.equal(url.pathname, "/startup");
-    const fresh = { DATABASE_URL: url.href, BOOTSTRAP_ADMIN_INIT_PASSWORD: "" };
+    if (!url.password) url.password = "fixture";
+    const fresh = { DATABASE_URL: url.href, BOOTSTRAP_ADMIN_OIDC_SUBJECT: "" };
     await run("db/migrate", fresh);
     await run("index", fresh);
     await run("db/migrate", { DATABASE_URL: url.href }, true);
@@ -128,12 +137,22 @@ try {
         method: "POST",
         body: JSON.stringify({ username: base.BOOTSTRAP_ADMIN_USERNAME, password: admin }),
       });
-      assert.equal(login.status, 200);
-      assert(!login.headers.has("X-Daydream-Session-Token"));
-      headers.Cookie = login.headers
-        .getSetCookie()
-        .find((v) => v.startsWith("__Host-dh_session="))
-        .split(";")[0];
+      assert.equal(login.status, 401);
+      const { Client } = await import("../apps/api/node_modules/pg/esm/index.mjs");
+      const { randomBytes, createHash } = await import("node:crypto");
+      const db = new Client({ connectionString: url.href });
+      await db.connect();
+      try {
+        const token = randomBytes(32).toString("base64url");
+        const inserted = await db.query(
+          "INSERT INTO sessions(user_id,token_digest,channel,session_epoch,expires_at,absolute_expires_at) SELECT id,$1,'web_cookie',authz_revocation_epoch,now()+interval '7 days',now()+interval '30 days' FROM users WHERE oidc_subject=$2",
+          [createHash("sha256").update(token).digest("hex"), admin],
+        );
+        assert.equal(inserted.rowCount, 1);
+        headers.Cookie = `__Host-dh_session=${token}`;
+      } finally {
+        await db.end();
+      }
       for (const route of ["/api/docs", "/api/openapi.json"])
         assert.equal(
           (await fetch(endpoint.replace("/api/v1/health", route), { headers })).status,

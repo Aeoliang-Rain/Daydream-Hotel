@@ -42,6 +42,25 @@ export function render(env, { testPort } = {}) {
       /^[a-z0-9.-]+$/.test(origin.hostname),
     "APP_ORIGIN",
   );
+  const auth = new URL(env.AUTH_ORIGIN);
+  const git = new URL(env.GIT_ORIGIN);
+  check(
+    [origin, auth, git].every(
+      (u, i) =>
+        u.protocol === "https:" &&
+        u.origin === [env.APP_ORIGIN, env.AUTH_ORIGIN, env.GIT_ORIGIN][i] &&
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]+$/.test(u.hostname),
+    ) &&
+      new Set([origin.hostname, auth.hostname, git.hostname]).size === 3 &&
+      env.OIDC_ISSUER_URL === `${auth.origin}/auth/v1/`,
+    "INVALID_INSTANCE_TOPOLOGY",
+  );
+  const listen = (u) =>
+    testPort
+      ? `listen 127.0.0.1:${port(testPort)};`
+      : `listen ${port(u.port || 443)} ssl;
+    ssl_certificate "${safePath(env.TLS_CERT)}";
+    ssl_certificate_key "${safePath(env.TLS_KEY)}";`;
   const web = safePath(env.PLATFORM_ROOT);
   check(lstatSync(resolve(web, "index.html")).isFile(), "platform entry");
   const fields = {
@@ -50,11 +69,13 @@ export function render(env, { testPort } = {}) {
     WEB: web,
     PORT: api,
     SIZE: Number(mb) * 1024 + 64,
-    LISTEN: testPort
-      ? `listen 127.0.0.1:${port(testPort)};`
-      : `listen ${port(origin.port || 443)} ssl;
-    ssl_certificate "${safePath(env.TLS_CERT)}";
-    ssl_certificate_key "${safePath(env.TLS_KEY)}";`,
+    LISTEN: listen(origin),
+    AUTH_LISTEN: listen(auth),
+    GIT_LISTEN: listen(git),
+    AUTH_HOST: auth.hostname,
+    GIT_HOST: git.hostname,
+    AUTH_PORT: port(env.AUTH_LISTEN_PORT ?? 13001),
+    GIT_PORT: port(env.GIT_LISTEN_PORT ?? 13002),
   };
   const template = readFileSync(
     new URL("../deploy/nginx/daydream-gateway.conf.template", import.meta.url),

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -11,6 +12,47 @@ const digest = (b) => `sha256:${hash(b)}`;
 const field = (buf, a, n) => buf.toString("utf8", a, a + n).split("\0")[0];
 const oci = "application/vnd.oci.image.";
 const target = "linux/amd64";
+// The verifier and password ingress run from read-only bind mounts. Compare
+// every byte to the same Git tree used for the corresponding source archive.
+export function identityFiles(root) {
+  const tree = JSON.parse(readFileSync("apps/api/dist/source.json")).rootTreeOid;
+  assert.match(tree, /^[0-9a-f]{64}$/);
+  assert.equal(execFileSync("git", ["write-tree"], { encoding: "utf8" }).trim(), tree);
+  const folder = "deploy/rauthy";
+  const paths = execFileSync("git", ["ls-tree", "--name-only", "-r", tree, "--", folder], {
+    encoding: "utf8",
+  })
+    .trimEnd()
+    .split("\n");
+  for (const asset of [
+    "verifier.mjs",
+    "init-verifier.sql",
+    "init.sh",
+    "bootstrap.mjs",
+    "config.toml",
+    "password-guard.mjs",
+    "public-url.mjs",
+  ])
+    assert(paths.includes(`${folder}/${asset}`));
+  const files = {};
+  for (const dir of new Set([".", root])) {
+    assert(
+      lstatSync(join(dir, "deploy")).isDirectory() && lstatSync(join(dir, folder)).isDirectory(),
+    );
+    assert.deepEqual(
+      readdirSync(join(dir, folder)).sort(),
+      paths.map((p) => p.slice(folder.length + 1)),
+    );
+    for (const path of paths) {
+      const file = join(dir, path);
+      assert(lstatSync(file).isFile(), path);
+      const expected = execFileSync("git", ["cat-file", "blob", `${tree}:${path}`]);
+      assert.equal(hash(readFileSync(file)), hash(expected), path);
+      files[path] = hash(expected);
+    }
+  }
+  return { rootTreeOid: tree, files };
+}
 function validateConfig(config, platform) {
   assert.equal(platform, target);
   assert.equal(`${config.os}/${config.architecture}`, platform);
@@ -100,6 +142,15 @@ export function verifyBases(dir, platform) {
     }
     bases[name] = { config, configDigest: digest(bytes) };
   }
+  const compose = readFileSync("docker-compose.yml", "utf8");
+  const verifier = compose.split("  rauthy-revocation-verifier:\n").at(1)?.split("\nnetworks:")[0];
+  assert(
+    verifier?.includes("image: daydream-hotel-api:") &&
+      verifier.includes("user: node") &&
+      verifier.includes("networks: [auth]") &&
+      !verifier.includes("ports:") &&
+      verifier.includes("/app/apps/api/verifier.mjs"),
+  );
   return bases;
 }
 
@@ -271,9 +322,10 @@ export function verifyArchive(archive, image, platform, bases, expected) {
     console.log("Archive layer", image, i, observed);
     if (i < prefix.length) {
       assert.equal(observed, prefix[i]);
-      walk(data, (key) =>
-        assert(key !== "app" && !key.startsWith("app/"), "Unexpected base build output"),
-      );
+      if (!identity)
+        walk(data, (key) =>
+          assert(key !== "app" && !key.startsWith("app/"), "Unexpected base build output"),
+        );
     } else {
       inspectLayer(data, entries, actual);
       console.log("Application layer", i, "actual", observed, "expected", ids[i]);
@@ -297,6 +349,15 @@ export function verifyArchive(archive, image, platform, bases, expected) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const path = process.argv[2];
+    if (path === "--verify-identity") {
+      const root = process.argv[3] ?? "dist-release";
+      assert.deepEqual(
+        identityFiles(root),
+        JSON.parse(readFileSync(join(root, "identity-files.json"))),
+      );
+      console.log("Verified identity mounts and source tree");
+      process.exit(0);
+    }
     const platform = process.env.RELEASE_PLATFORM ?? target;
     const bases = verifyBases(process.env.RELEASE_IMAGE_DIR ?? dirname(path), platform);
     const key = process.argv[3] ?? "api";

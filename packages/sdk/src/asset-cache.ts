@@ -42,6 +42,7 @@ export function retainAuthenticatedAsset(
   update: Listener,
   options: AssetOptions = {},
 ) {
+  if (path.includes("/snapshots/")) throw Error("快照文件不可缓存");
   const url = resolveFileUrl(path);
   const id = url.slice(-36);
   const scope = options.callerScope

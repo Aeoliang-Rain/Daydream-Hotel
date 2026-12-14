@@ -1,121 +1,118 @@
+import { isIP } from "node:net";
+import { hostname } from "node:os";
 import { resolve } from "node:path";
+import { domainToASCII } from "node:url";
+import type { InstanceServiceOrigins, RegistrationPolicy } from "@daydream/contracts";
 import { UsernameSchema } from "@daydream/contracts";
-import { strongPassword } from "@daydream/contracts/password-policy";
 
-export interface AppConfig {
+export function validateDistinctHttpsServices(services: InstanceServiceOrigins, issuer: string) {
+  try {
+    const hosts = [services.platformOrigin, services.gitOrigin, services.authOrigin].map((raw) => {
+      const u = new URL(raw);
+      const host = domainToASCII(u.hostname).toLowerCase();
+      if (
+        raw !== u.origin ||
+        u.protocol !== "https:" ||
+        isIP(host) ||
+        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]+$/.test(host) ||
+        /(?:^|\.)(localhost|local|internal)$/.test(host)
+      )
+        throw Error();
+      return host;
+    });
+    const u = new URL(issuer);
+    if (
+      new Set(hosts).size !== 3 ||
+      u.origin !== services.authOrigin ||
+      u.username ||
+      u.password ||
+      u.href !== issuer ||
+      u.search ||
+      u.hash ||
+      !issuer.endsWith("/") ||
+      /[?#]/.test(issuer)
+    )
+      throw Error();
+  } catch {
+    throw new Error("INVALID_INSTANCE_TOPOLOGY");
+  }
+}
+export interface AppConfig extends InstanceServiceOrigins {
+  instanceId: string;
+  instanceTimezone: string;
+  nodeId: string;
+  oidcIssuerUrl: string;
+  webClientSecret: string;
+  introspectionClientId: string;
+  introspectionSecret: string;
+  rauthyAdminKey: string;
+  verifierUrl: string;
+  verifierToken: string;
+  registrationPolicy: RegistrationPolicy;
+  bootstrapAdminSubject: string;
+  subjectBindings: string;
   appOrigin: string;
-  appRpId: string;
   appName: string;
   apiPort: number;
   apiHost: string;
   deploymentRuntime: "bare" | "docker";
-  authChannelPolicy: "cookie_only" | "bearer_only" | "dual";
   internalProxySecret: string | null;
-  passkeyOrigins: Set<string>;
   enableApiDocs: boolean;
   databaseUrl: string;
   authSecret: string;
   bootstrapAdminUsername: string;
   bootstrapAdminDisplayName?: string;
-  bootstrapAdminPassword: string;
   pluginDir: string;
   builtinPluginDir: string;
   pluginSigningPublicKey?: string;
   uploadDir: string;
   maxUploadSizeMb: number;
   isProduction: boolean;
-  trustedOrigins: Set<string>;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
-  const isProduction = overrides.isProduction ?? process.env.NODE_ENV === "production";
-  const appOrigin = overrides.appOrigin ?? process.env.APP_ORIGIN ?? "http://localhost:5173";
-
-  let defaultRpId = "localhost";
-  try {
-    defaultRpId = new URL(appOrigin).hostname;
-  } catch {
-    defaultRpId = "localhost";
-  }
-
-  const appRpId = overrides.appRpId ?? process.env.APP_RP_ID ?? defaultRpId;
-  const appName = overrides.appName ?? process.env.APP_NAME ?? "Daydream Hotel";
-  const apiPort = overrides.apiPort ?? Number(process.env.API_PORT ?? 3000);
-  const databaseUrl =
-    overrides.databaseUrl ??
-    process.env.DATABASE_URL ??
-    "postgresql://daydream:daydream_dev_local_only@localhost:5432/daydream_hotel";
-  const authSecret =
-    overrides.authSecret ??
-    process.env.AUTH_SECRET ??
-    "daydream-hotel-local-dev-secret-32-bytes-minimum";
-  const bootstrapAdminUsername =
-    overrides.bootstrapAdminUsername ?? process.env.BOOTSTRAP_ADMIN_USERNAME ?? "";
-  const bootstrapAdminDisplayName =
-    (overrides.bootstrapAdminDisplayName ?? process.env.BOOTSTRAP_ADMIN_DISPLAY_NAME)?.trim() ||
-    bootstrapAdminUsername.trim();
-  const bootstrapAdminPassword =
-    overrides.bootstrapAdminPassword ?? process.env.BOOTSTRAP_ADMIN_INIT_PASSWORD ?? "";
-  const uploadDir = resolve(overrides.uploadDir ?? process.env.UPLOAD_DIR ?? "./data/uploads");
-  const maxUploadSizeMb = overrides.maxUploadSizeMb ?? Number(process.env.MAX_UPLOAD_SIZE_MB ?? 15);
-
-  const origins = new Set<string>([appOrigin]);
-  if (!isProduction) {
-    origins.add("http://localhost:5173");
-    origins.add("http://localhost:3000");
-    origins.add("http://127.0.0.1:5173");
-    origins.add("http://127.0.0.1:3000");
-  }
-  if (overrides.trustedOrigins) {
-    for (const o of overrides.trustedOrigins) {
-      origins.add(o);
-    }
-  }
-
-  const list = (value?: string) =>
-    value === undefined ? [] : value.split(",").map((o) => o.trim());
-  for (const origin of list(process.env.TRUSTED_ORIGINS)) origins.add(origin);
+  const e = process.env;
+  const isProduction = overrides.isProduction ?? e.NODE_ENV === "production";
+  const platformOrigin =
+    overrides.platformOrigin ?? overrides.appOrigin ?? e.PLATFORM_ORIGIN ?? e.APP_ORIGIN ?? "";
   return {
-    apiHost: overrides.apiHost ?? process.env.API_HOST ?? "127.0.0.1",
-    deploymentRuntime:
-      overrides.deploymentRuntime ??
-      (process.env.DEPLOYMENT_RUNTIME as AppConfig["deploymentRuntime"]) ??
-      "bare",
-    authChannelPolicy:
-      overrides.authChannelPolicy ??
-      (process.env.AUTH_CHANNEL_POLICY as AppConfig["authChannelPolicy"]) ??
-      (isProduction ? "cookie_only" : "dual"),
-    internalProxySecret:
-      overrides.internalProxySecret ?? (process.env.INTERNAL_PROXY_SECRET || null),
-    passkeyOrigins:
-      overrides.passkeyOrigins ?? new Set([appOrigin, ...list(process.env.PASSKEY_ORIGINS)]),
-    enableApiDocs:
-      overrides.enableApiDocs ??
-      (process.env.ENABLE_API_DOCS === undefined
-        ? !isProduction
-        : process.env.ENABLE_API_DOCS === "true"),
-    appOrigin,
-    appRpId,
-    appName,
-    apiPort,
-    databaseUrl,
-    authSecret,
-    bootstrapAdminUsername,
-    bootstrapAdminDisplayName,
-    bootstrapAdminPassword,
-    pluginDir: resolve(overrides.pluginDir ?? process.env.PLUGIN_DIR ?? "./data/plugins"),
-    builtinPluginDir: resolve(
-      overrides.builtinPluginDir ?? process.env.BUILTIN_PLUGIN_DIR ?? "../../dist-plugins",
-    ),
-    pluginSigningPublicKey:
-      overrides.pluginSigningPublicKey ?? process.env.PLUGIN_SIGNING_PUBLIC_KEY,
-    uploadDir,
-    maxUploadSizeMb,
     isProduction,
-    trustedOrigins: origins,
+    platformOrigin,
+    appOrigin: platformOrigin,
+    gitOrigin: e.GIT_ORIGIN ?? "",
+    authOrigin: e.AUTH_ORIGIN ?? "",
+    oidcIssuerUrl: e.OIDC_ISSUER_URL ?? "",
+    instanceId: e.INSTANCE_ID ?? "",
+    instanceTimezone: e.INSTANCE_TIMEZONE ?? "UTC",
+    nodeId: e.API_NODE_ID ?? hostname(),
+    registrationPolicy: (e.REGISTRATION_POLICY ?? "closed") as RegistrationPolicy,
+    webClientSecret: e.OIDC_WEB_CLIENT_SECRET ?? "",
+    introspectionClientId: e.OIDC_INTROSPECTION_CLIENT_ID ?? "daydream-web",
+    introspectionSecret: e.OIDC_INTROSPECTION_SECRET ?? "",
+    rauthyAdminKey: e.RAUTHY_ADMIN_KEY ?? "",
+    verifierUrl: e.RAUTHY_REVOCATION_VERIFIER_URL ?? "http://rauthy-revocation-verifier:9091",
+    verifierToken: e.RAUTHY_REVOCATION_VERIFIER_TOKEN ?? "",
+    bootstrapAdminUsername: e.BOOTSTRAP_ADMIN_USERNAME ?? "admin",
+    bootstrapAdminDisplayName: e.BOOTSTRAP_ADMIN_DISPLAY_NAME,
+    bootstrapAdminSubject: e.BOOTSTRAP_ADMIN_OIDC_SUBJECT ?? "",
+    subjectBindings: e.OIDC_SUBJECT_BINDINGS || "{}",
+    appName: e.APP_NAME ?? "Daydream Hotel",
+    apiPort: Number(e.API_PORT ?? 3000),
+    apiHost: e.API_HOST ?? "127.0.0.1",
+    deploymentRuntime: (e.DEPLOYMENT_RUNTIME ?? "bare") as AppConfig["deploymentRuntime"],
+    internalProxySecret: e.INTERNAL_PROXY_SECRET || null,
+    enableApiDocs:
+      e.ENABLE_API_DOCS === "true" || (!isProduction && e.ENABLE_API_DOCS === undefined),
+    databaseUrl: e.DATABASE_URL ?? "",
+    authSecret: e.AUTH_SECRET ?? "",
+    pluginDir: resolve(e.PLUGIN_DIR ?? "./data/plugins"),
+    builtinPluginDir: resolve(e.BUILTIN_PLUGIN_DIR ?? "../../dist-plugins"),
+    pluginSigningPublicKey: e.PLUGIN_SIGNING_PUBLIC_KEY,
+    uploadDir: resolve(e.UPLOAD_DIR ?? "./data/uploads"),
+    maxUploadSizeMb: Number(e.MAX_UPLOAD_SIZE_MB ?? 15),
+    ...overrides,
   };
 }
-
 export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = process.env) {
   const check = (ok: unknown, key: string) => {
     if (!ok) throw new Error(`配置无效 ${key}`);
@@ -127,22 +124,22 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       throw new Error("配置地址格式无效");
     }
   };
-  const origin = (o: string) => {
-    const u = parse(o);
-    check(u.origin === o && !o.includes("*") && ["https:", "http:"].includes(u.protocol), "ORIGIN");
-    return u;
-  };
-  const domain = (host: string) => host === c.appRpId || host.endsWith(`.${c.appRpId}`);
-  const app = origin(c.appOrigin);
-  for (const o of c.trustedOrigins) origin(o);
-  for (const o of c.passkeyOrigins) {
-    const u = origin(o);
-    check(
-      (u.protocol === "https:" && domain(u.hostname)) ||
-        (!c.isProduction && c.appRpId === "localhost" && u.hostname === "localhost"),
-      "PASSKEY_ORIGINS",
-    );
-  }
+
+  validateDistinctHttpsServices(c, c.oidcIssuerUrl);
+  check(
+    c.appOrigin === c.platformOrigin &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.instanceId),
+    "INSTANCE_ID",
+  );
+  check(["open", "invite_only", "closed"].includes(c.registrationPolicy), "REGISTRATION_POLICY");
+  check(c.instanceTimezone && !/^[+-]/.test(c.instanceTimezone), "INSTANCE_TIMEZONE");
+  new Intl.DateTimeFormat("en", { timeZone: c.instanceTimezone });
+  check(
+    UsernameSchema.safeParse(c.bootstrapAdminUsername).success &&
+      (c.bootstrapAdminDisplayName?.length ?? 0) <= 48,
+    "BOOTSTRAP_ADMIN_USERNAME",
+  );
+  check(c.nodeId && c.oidcIssuerUrl === `${c.authOrigin}/auth/v1/`, "OIDC_ISSUER_URL");
   check(
     Number.isInteger(c.maxUploadSizeMb) &&
       c.maxUploadSizeMb >= 1 &&
@@ -157,33 +154,22 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[1-9]\d*$/.test(rawEnv.API_PORT ?? "3000"),
     "API_PORT",
   );
-  check(
-    ["bare", "docker"].includes(c.deploymentRuntime) &&
-      ["dual", "bearer_only", "cookie_only"].includes(c.authChannelPolicy),
-    "RUNTIME/POLICY",
-  );
-  if (c.isProduction || c.bootstrapAdminPassword) {
-    check(
-      UsernameSchema.safeParse(c.bootstrapAdminUsername.trim().toLowerCase()).success,
-      "BOOTSTRAP_ADMIN_USERNAME",
-    );
-    check((c.bootstrapAdminDisplayName?.length ?? 0) <= 48, "BOOTSTRAP_ADMIN_DISPLAY_NAME");
-  }
+
+  check(["bare", "docker"].includes(c.deploymentRuntime), "RUNTIME");
   if (!c.isProduction) return;
   check(
-    c.authChannelPolicy === "cookie_only" && rawEnv.SEED_ON_START !== "true",
-    "AUTH_CHANNEL_POLICY/SEED_ON_START",
+    ![c.platformOrigin, c.authOrigin, c.gitOrigin].some((o) =>
+      /\.(test|invalid|example)$/.test(new URL(o).hostname),
+    ) || rawEnv.ALLOW_TEST_HOSTS === "true",
+    "ORIGIN",
   );
   check(
-    c.apiHost === "127.0.0.1" || (c.deploymentRuntime === "docker" && c.apiHost === "0.0.0.0"),
+    rawEnv.SEED_ON_START !== "true" && c.verifierUrl === "http://rauthy-revocation-verifier:9091",
+    "RUNTIME",
+  );
+  check(
+    c.apiHost === "127.0.0.1" || (c.apiHost === "0.0.0.0" && c.deploymentRuntime === "docker"),
     "API_HOST",
-  );
-  check(
-    app.protocol === "https:" &&
-      !/(^|\.)(localhost|example\.com)$|^127\./.test(app.hostname) &&
-      domain(app.hostname) &&
-      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(c.appRpId),
-    "APP_ORIGIN/APP_RP_ID",
   );
   const db = parse(c.databaseUrl);
   const pw = decodeURIComponent(db.password);
@@ -200,7 +186,14 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       !db.hash,
     "DATABASE_URL",
   );
-  for (const secret of [c.authSecret, c.internalProxySecret])
+  for (const secret of [
+    c.authSecret,
+    c.internalProxySecret,
+    c.webClientSecret,
+    c.introspectionSecret,
+    c.rauthyAdminKey,
+    c.verifierToken,
+  ])
     check(
       secret &&
         Buffer.byteLength(secret) >= 32 &&
@@ -208,18 +201,15 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       "SECRET",
     );
   check(c.authSecret !== c.internalProxySecret, "SECRET");
-  if (c.bootstrapAdminPassword) {
-    const name = c.bootstrapAdminUsername.trim().toLowerCase();
-    check(
-      UsernameSchema.safeParse(name).success &&
-        !/CHANGE_ON_FIRST_LOGIN|CHANGE_THIS/i.test(c.bootstrapAdminPassword) &&
-        strongPassword(
-          c.bootstrapAdminPassword,
-          name,
-          c.bootstrapAdminDisplayName || name,
-          c.appName,
-        ),
-      "BOOTSTRAP_ADMIN",
-    );
-  }
+
+  check(
+    new Set([
+      c.authSecret,
+      c.internalProxySecret,
+      c.rauthyAdminKey,
+      c.verifierToken,
+      c.webClientSecret,
+    ]).size === 5,
+    "SECRET",
+  );
 }

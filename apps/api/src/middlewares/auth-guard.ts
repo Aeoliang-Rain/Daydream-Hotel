@@ -1,126 +1,94 @@
-import { eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { getCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
-import * as schema from "../db/schema/index.js";
-import { authHeaders, authResult, resolveAuthChannel } from "../lib/auth.js";
+import { sessions, users } from "../db/schema/index.js";
+import { digest, mac, matches, nativeMarker, renew, sessionCookie } from "../lib/auth.js";
 import { AppException, fail } from "../lib/http.js";
 import type { ApiEnv, SessionUser } from "../types.js";
 import { extractClientIp } from "./rate-limit.js";
 
-/**
- * 成员制白名单检查：
- * - GET  /api/v1/health, /api/v1/meta/source, /api/v1/meta/source/archive
- * - POST /api/v1/auth/login
- * - POST /api/v1/auth/register-with-invite
- * - GET|POST /api/v1/auth/passkey/generate-authenticate-options（未登录挑战）
- * - POST /api/v1/auth/passkey/verify-authentication（未登录断言校验并建会话）
- * 其余所有 /api/*（含 Passkey 设备绑定、/api/docs、/api/openapi.json、/api/v1/files/:id）一律强制登录态！
- */
-export function isPublicWhitelistedRoute(method: string, path: string): boolean {
-  const upperMethod = method.toUpperCase();
-  const normalizedPath = path.replace(/\/+$/, "") || "/";
-
-  if (
-    upperMethod === "GET" &&
-    ["/api/v1/meta/source", "/api/v1/meta/source/archive"].includes(normalizedPath)
-  )
-    return true;
-  if (upperMethod === "GET" && normalizedPath === "/api/v1/health") {
-    return true;
-  }
-  if (upperMethod === "POST" && normalizedPath === "/api/v1/auth/login") {
-    return true;
-  }
-  if (upperMethod === "POST" && normalizedPath === "/api/v1/auth/register-with-invite") {
-    return true;
-  }
-  if (
-    (upperMethod === "GET" || upperMethod === "POST") &&
-    normalizedPath === "/api/v1/auth/passkey/generate-authenticate-options"
-  ) {
-    return true;
-  }
-  if (upperMethod === "POST" && normalizedPath === "/api/v1/auth/passkey/verify-authentication") {
-    return true;
-  }
-
-  return false;
+export function isPublicWhitelistedRoute(method: string, path: string) {
+  return (
+    (method === "GET" &&
+      [
+        "/api/v1/health",
+        "/api/v1/meta/source",
+        "/api/v1/meta/source/archive",
+        "/api/v1/auth/instance",
+        "/api/v1/auth/oidc/login",
+        "/api/v1/auth/oidc/callback",
+      ].includes(path)) ||
+    (method === "POST" && path === "/api/v1/auth/native/session")
+  );
 }
-
-const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-
 export const authGuardMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
-  const db = c.get("db");
+  const { path, method } = c.req;
   const config = c.get("config");
-  const method = c.req.method.toUpperCase();
-  const path = c.req.path;
-
-  const authChannel = resolveAuthChannel(c);
-  const origin = c.req.header("Origin");
-  if (
-    config.authChannelPolicy === "cookie_only" &&
-    (c.req.header("Authorization") !== undefined ||
-      c.req.header("X-Daydream-Passkey-Challenge") !== undefined ||
-      (c.req.header("X-Daydream-Auth-Mode") ?? "cookie") !== "cookie")
-  )
-    return fail(c, "AUTH_REQUIRED", "仅接受 Cookie 会话");
-  if (
-    (UNSAFE_METHODS.has(method) ||
-      (config.authChannelPolicy === "cookie_only" &&
-        path.startsWith("/api/v1/auth/passkey/generate-"))) &&
-    authChannel === "cookie" &&
-    (!origin || origin === "null" || !config.trustedOrigins.has(origin))
-  )
-    return fail(c, "FORBIDDEN_ROLE", "请求来源无效");
-  const ip = extractClientIp(c);
-  const limits = c.get("limits");
-  if (isPublicWhitelistedRoute(method, path) && path.startsWith("/api/v1/auth/"))
-    limits.ipAuthBurstLimiter.consume(`ip:${ip}`);
-  if (method === "POST" && path === "/api/v1/auth/register-with-invite")
-    limits.inviteRegisterLimiter.consume(`invite:${ip}`);
-  if (path.startsWith("/api/v1/auth/passkey/") && /\/(generate-|verify-)/.test(path))
-    limits.passkeyAuthLimiter.consume(`pk:${ip}`);
-  if (method === "POST" && path === "/api/v1/auth/logout") c.set("suppressBearerExport", true);
-  const identity = await authResult(
-    c,
-    c.get("auth").api.getSession({ headers: authHeaders(c), returnHeaders: true }),
-    "AUTH_REQUIRED",
-    true,
-  );
-  const [member] = identity
-    ? await db.select().from(schema.users).where(eq(schema.users.id, identity.user.id))
-    : [];
-  const currentUser = member?.isActive ? member : null;
-  c.set("user", currentUser);
-  c.set(
-    "session",
-    currentUser && identity
-      ? { id: identity.session.id, expiresAt: identity.session.expiresAt, authChannel }
-      : null,
-  );
-
+  const h = c.req.raw.headers;
   if (isPublicWhitelistedRoute(method, path)) {
+    if (path.startsWith("/api/v1/auth/"))
+      c.get("limits").ipAuthBurstLimiter.consume(extractClientIp(c));
     return next();
   }
-
-  if (!currentUser) {
-    return fail(c, "AUTH_REQUIRED", "请先使用成员账号登录后再访问");
-  }
-
+  const native = h.has("authorization") || h.has("x-daydream-client");
+  const token = native
+    ? nativeMarker(h) && /^Bearer ([\w-]{43})$/.exec(h.get("authorization") ?? "")?.[1]
+    : getCookie(c, sessionCookie);
+  if (!token) return fail(c, "AUTH_REQUIRED", "请先登录");
+  if (
+    !native &&
+    !["HEAD", "GET"].includes(method) &&
+    (h.get("origin") !== config.platformOrigin ||
+      !matches(mac(config.authSecret, `csrf:${token}`), h.get("x-daydream-csrf") ?? ""))
+  )
+    return fail(c, "FORBIDDEN_ROLE", "请求来源或安全校验失败");
+  const channel = native ? "native_rust" : "web_cookie";
+  const live = await c.get("db").transaction(async (tx) => {
+    const [row] = await tx
+      .select({ user: users, session: sessions })
+      .from(users)
+      .innerJoin(sessions, eq(users.id, sessions.userId))
+      .where(
+        and(
+          eq(users.instanceId, config.instanceId),
+          eq(users.oidcIssuer, config.oidcIssuerUrl),
+          eq(users.status, "active"),
+          eq(sessions.tokenDigest, digest(token)),
+          eq(sessions.channel, channel),
+          eq(sessions.sessionEpoch, users.authzRevocationEpoch),
+        ),
+      )
+      .for("share", { of: users });
+    if (!row) return;
+    const [session] = await tx
+      .update(sessions)
+      .set({
+        expiresAt: sql`least(absolute_expires_at,clock_timestamp()+interval '168 hours')`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(sessions.id, row.session.id),
+          gt(sessions.expiresAt, sql`clock_timestamp()`),
+          gt(sessions.absoluteExpiresAt, sql`clock_timestamp()`),
+        ),
+      )
+      .returning();
+    if (session) return { user: row.user, session };
+  });
+  if (!live) return fail(c, "AUTH_REQUIRED", "会话已失效");
+  c.set("user", live.user);
+  c.set("session", live.session);
+  if (!native && path !== "/api/v1/auth/logout") renew(c, token, live.session.expiresAt);
   return next();
 });
-
-export function requireAuthUser(c: { get: (key: "user") => SessionUser | null }): SessionUser {
+export function requireAuthUser(c: { get: (key: "user") => SessionUser | null }) {
   const user = c.get("user");
-  if (!user || !user.isActive) {
-    throw new AppException("AUTH_REQUIRED", "请先使用成员账号登录后再访问");
-  }
+  if (!user || user.status !== "active") throw new AppException("AUTH_REQUIRED", "请先登录");
   return user;
 }
-
-export function requireAdminUser(c: { get: (key: "user") => SessionUser | null }): SessionUser {
+export function requireAdminUser(c: { get: (key: "user") => SessionUser | null }) {
   const user = requireAuthUser(c);
-  if (user.role !== "admin") {
-    throw new AppException("FORBIDDEN_ROLE", "该操作仅限平台管理员可执行");
-  }
+  if (user.role !== "admin") throw new AppException("FORBIDDEN_ROLE", "需要管理员权限");
   return user;
 }

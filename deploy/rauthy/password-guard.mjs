@@ -1,0 +1,111 @@
+// Rauthy-only ingress. This process has no platform, database or API credentials.
+import { createServer, request } from "node:http";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const dependencies = createRequire(
+  new URL("../../packages/contracts/package.json", import.meta.url),
+);
+const { dictionary } = dependencies("@zxcvbn-ts/language-common");
+const weak = new Set(dictionary.passwords.map((s) => s.toLowerCase()));
+export function accepted(value) {
+  if (typeof value !== "string" || !value.isWellFormed()) return false;
+  const length = Array.from(value).length;
+  if (length < 15 || length > 128) return false;
+  const key = value.normalize("NFKC").toLowerCase();
+  return (
+    !weak.has(key) &&
+    !/^(.{1,12})\1+$/su.test(key) &&
+    !/^(?:password|qwerty|letmein|daydreamhotel|1234567890)[\d!@#$%._-]*$/u.test(key)
+  );
+}
+const upstream = process.env.RAUTHY_HTTP_ADDRESS ?? "http://rauthy:8080";
+const writes = new Set(["POST", "PUT", "PATCH"]);
+export function guard() {
+  return createServer(async (req, res) => {
+    const reject = (status) => {
+      res.writeHead(status, { "cache-control": "no-store", "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_request" }));
+    };
+    let body;
+    try {
+      const path = req.url.split("?", 1)[0];
+      if (
+        !path.startsWith("/") ||
+        path.includes("\\") ||
+        path.includes("//") ||
+        path.split("/").some((part) => part === "." || part === "..") ||
+        (writes.has(req.method) && path.includes("%"))
+      )
+        return reject(400);
+      if (writes.has(req.method) && path === "/auth/v1/password_policy") return reject(403);
+      if (
+        writes.has(req.method) &&
+        /^\/auth\/v1\/users\/[^/]+(?:\/(?:self|reset))?\/?$/.test(path)
+      ) {
+        if (
+          req.headers["content-encoding"] ||
+          !/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")
+        )
+          return reject(415);
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 1024 * 1024) return reject(413);
+          chunks.push(chunk);
+        }
+        body = Buffer.concat(chunks);
+        const v = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+        if (!v || typeof v !== "object" || Array.isArray(v)) return reject(400);
+        for (const key of ["password", "password_new"])
+          if (v[key] != null && !accepted(v[key])) return reject(400);
+      }
+      const headers = { ...req.headers, connection: "close" };
+      Reflect.deleteProperty(headers, "upgrade");
+      if (body) {
+        Reflect.deleteProperty(headers, "transfer-encoding");
+        headers["content-length"] = String(body.length);
+      }
+      const dest = new URL(upstream);
+      const remote = request(
+        {
+          hostname: dest.hostname,
+          port: dest.port || 80,
+          method: req.method,
+          path: req.url,
+          headers,
+        },
+        (reply) => {
+          res.writeHead(reply.statusCode, reply.headers);
+          reply.on("error", () => res.destroy());
+          reply.pipe(res);
+        },
+      );
+      remote.on("error", () => (res.headersSent ? res.destroy() : reject(502)));
+      res.once("close", () => remote.destroy());
+      if (body) remote.end(body);
+      else req.pipe(remote);
+    } catch {
+      if (!res.headersSent) reject(400);
+      else res.destroy();
+    }
+  });
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv[2] === "--install-policy") {
+    // Rauthy 0.38.3 compares UTF-8 byte lengths. The ingress enforces Unicode scalar limits.
+    const key = process.env.RAUTHY_POLICY_KEY;
+    if (!key) throw Error("Missing identity policy credential");
+    const r = await fetch(`${upstream}/auth/v1/password_policy`, {
+      method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { authorization: `API-Key ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ length_min: 15, length_max: 512 }),
+    });
+    if (r.status !== 200) throw Error("Identity policy update failed");
+    const v = await r.json();
+    if (v.length_min !== 15 || v.length_max !== 512) throw Error("Identity policy mismatch");
+  } else guard().listen(Number(process.env.IDENTITY_PORT ?? 8080), "0.0.0.0");
+}

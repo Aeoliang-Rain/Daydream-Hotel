@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createRoute, z } from "@hono/zod-openapi";
 import { apiReference } from "@scalar/hono-api-reference";
-import { cors } from "hono/cors";
+
+import type { AppMaintainerResolver } from "@daydream/contracts";
 import { HTTPException } from "hono/http-exception";
 import type { AppConfig } from "./config.js";
 import type { AppDatabase } from "./db/index.js";
-import { createAuth } from "./lib/auth.js";
 import { AppException, fail } from "./lib/http.js";
 import { createOpenApiRouter } from "./lib/openapi.js";
 import { authGuardMiddleware } from "./middlewares/auth-guard.js";
@@ -18,18 +18,30 @@ import { createLimiters } from "./middlewares/rate-limit.js";
 import { createAuthModule } from "./modules/auth/index.js";
 import { createFilesModule } from "./modules/files/index.js";
 import { createMiniAppsModule } from "./modules/miniapps/index.js";
+import { createOidcModule } from "./modules/oidc/index.js";
+import { Revocations } from "./modules/oidc/revocation.js";
 import { createPluginsModule } from "./modules/plugins.js";
+import { StorageQuota } from "./modules/quota/index.js";
 import { createSandboxModule } from "./modules/sandbox.js";
+import { createSnapshotsModule } from "./modules/snapshots/index.js";
 import { createSocialModule } from "./modules/social/index.js";
 import { registerSource } from "./source.js";
 
 export interface CreateAppOptions {
   db: AppDatabase;
   config: AppConfig;
+  revocations?: Revocations;
+  quota?: StorageQuota;
+  maintainers?: AppMaintainerResolver;
 }
 
-export function createApp({ db, config }: CreateAppOptions) {
-  const auth = createAuth(db, config);
+export function createApp({
+  db,
+  config,
+  revocations = new Revocations(db, config),
+  quota = new StorageQuota(db, config.uploadDir, config.instanceTimezone),
+  maintainers,
+}: CreateAppOptions) {
   const app = createOpenApiRouter();
 
   const limits = createLimiters();
@@ -37,7 +49,7 @@ export function createApp({ db, config }: CreateAppOptions) {
   app.use("*", async (c, next) => {
     c.set("limits", limits);
     c.set("db", db);
-    c.set("auth", auth);
+    c.set("quota", quota);
     c.set("config", config);
     await next();
   });
@@ -48,48 +60,7 @@ export function createApp({ db, config }: CreateAppOptions) {
     internalProxyGuardMiddleware,
     bodyLimitMiddleware,
   );
-  // 严格限定可信源的 CORS（供 Capacitor / Tauri 原生壳或开发端口携带凭证访问）
-  app.use(
-    "/api/*",
-    cors({
-      origin: (origin) => {
-        if (!origin) return config.appOrigin;
-        if (origin === "null") return null;
-        return config.trustedOrigins.has(origin) ? origin : null;
-      },
-      credentials: config.authChannelPolicy === "dual",
-      exposeHeaders:
-        config.authChannelPolicy === "cookie_only"
-          ? []
-          : [
-              "X-Daydream-Session-Token",
-              "X-Daydream-Passkey-Challenge",
-              "X-Daydream-File",
-              "Retry-After",
-            ],
-      allowHeaders: [
-        "Content-Type",
-        "Authorization",
-        "X-Daydream-Caller-Scope",
-        "X-Daydream-Sandbox-Gen",
-        "X-Daydream-Auth-Mode",
-        "X-Daydream-Passkey-Challenge",
-      ],
-      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    }),
-  );
-
-  // 全局成员登录守卫（默认拒绝，仅放行健康检查、登录、邀请注册与 Passkey 登录挑战）
-  app.use(
-    "/api/*",
-    async (c, next) => {
-      c.header("Cache-Control", "private, no-store");
-      c.header("Referrer-Policy", "no-referrer");
-      await next();
-    },
-    authGuardMiddleware,
-  );
-
+  app.use("/api/*", authGuardMiddleware);
   // 公开最小化健康探针（不暴露版本号与内部拓扑）
   const v1 = createOpenApiRouter();
   v1.openapi(
@@ -112,7 +83,9 @@ export function createApp({ db, config }: CreateAppOptions) {
     (c) => c.json({ status: "ok" as const }, 200),
   );
 
-  v1.route("/", createAuthModule());
+  v1.route("/", createAuthModule(revocations));
+  v1.route("/", createOidcModule());
+  v1.route("/", createSnapshotsModule(maintainers));
   v1.route("/", createMiniAppsModule());
   v1.route("/", createFilesModule());
   v1.route("/", createSocialModule());

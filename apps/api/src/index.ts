@@ -6,7 +6,10 @@ import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { assertValidConfig, loadConfig } from "./config.js";
 import { assertAdminReady, createDatabase, ensureBootstrapAdmin } from "./db/index.js";
-import { seedDatabase } from "./db/seed.js";
+import { Revocations } from "./modules/oidc/revocation.js";
+
+import { StorageQuota } from "./modules/quota/index.js";
+import { expireSnapshots } from "./modules/snapshots/index.js";
 import { sourceFiles } from "./source.js";
 
 import { sweepIncompleteSandboxClears } from "./modules/sandbox.js";
@@ -17,13 +20,9 @@ async function bootstrap() {
   const handle = createDatabase(config.databaseUrl);
 
   try {
-    await handle.migrate();
+    await handle.migrate(config);
     await ensureBootstrapAdmin(handle.db, config);
     await assertAdminReady(handle.db, config);
-
-    if (process.env.SEED_ON_START === "true") {
-      await seedDatabase(handle.db, config.bootstrapAdminPassword || "daydream-dev-password");
-    }
 
     try {
       if (!config.isProduction) await mkdir(config.uploadDir, { recursive: true });
@@ -46,7 +45,25 @@ async function bootstrap() {
     void sweepIncompleteSandboxClears(handle.db, config.uploadDir, { batchLimit: 100 }).catch(() =>
       console.error("附件清理待重试"),
     );
-    const app = createApp({ db: handle.db, config });
+    const revocations = new Revocations(handle.db, config);
+    await revocations.start();
+    const scan = setInterval(
+      () => void revocations.scan().catch(() => console.error("Revocation scan failed")),
+      1000,
+    );
+    const quota = new StorageQuota(handle.db, config.uploadDir, config.instanceTimezone);
+    let recovery: Promise<void> | undefined;
+    function sweep() {
+      recovery ??= expireSnapshots(handle.db, quota, config.instanceId)
+        .then(() => quota.recover(config.instanceId))
+        .catch(() => console.error("Storage cleanup pending"))
+        .finally(() => {
+          recovery = undefined;
+        });
+    }
+    sweep();
+    const storageTimer = setInterval(sweep, 60000);
+    const app = createApp({ db: handle.db, config, revocations, quota });
 
     const server = serve(
       {
@@ -60,7 +77,11 @@ async function bootstrap() {
     );
 
     const shutdown = async () => {
-      server.close();
+      clearInterval(scan);
+      clearInterval(storageTimer);
+      await recovery;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await revocations.stop();
       await handle.close();
       process.exit(0);
     };
