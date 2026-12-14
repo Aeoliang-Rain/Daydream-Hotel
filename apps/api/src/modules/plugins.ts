@@ -93,6 +93,7 @@ async function loadRegistry(path: string, pub: string | undefined) {
   return verifyRegistry(JSON.parse(raw.toString()));
 }
 export class PluginReadGate extends UploadAdmissionGate {}
+/** Local tooling only. No HTTP route reads this store. */
 export class PluginStore {
   private cache?: { key: string; registry: Promise<PluginRegistryDto> };
   private gate = new PluginReadGate(2, 8);
@@ -101,7 +102,9 @@ export class PluginStore {
       AppConfig,
       "pluginDir" | "builtinPluginDir" | "pluginSigningPublicKey"
     >,
-  ) {}
+  ) {
+    if ("isProduction" in config) throw invalid();
+  }
   async current() {
     const { pluginDir, builtinPluginDir, pluginSigningPublicKey: pub } = this.config;
     for (const root of [pluginDir, builtinPluginDir]) {
@@ -154,7 +157,7 @@ export class PluginStore {
       sample?.();
       signal.throwIfAborted();
       const [js, css] = await Promise.all([
-        bytes(join(dir, "entry.js"), 524288, item.entrySha256),
+        bytes(join(dir, "entry.js"), 786432, item.entrySha256),
         bytes(join(dir, "style.css"), 262144, item.cssSha256),
       ]);
       if (js.length !== item.entryBytes || css.length !== item.cssBytes) throw invalid();
@@ -178,49 +181,4 @@ export class PluginStore {
       return response;
     });
   }
-}
-export function createPluginsModule(config: AppConfig) {
-  const router = createOpenApiRouter();
-  const store = new PluginStore(config);
-  router.openapi(
-    createRoute({
-      method: "get",
-      path: "/plugins/registry",
-      responses: {
-        200: {
-          description: "可用房间",
-          content: { "application/json": { schema: apiSuccessSchema(PluginRegistryDtoSchema) } },
-        },
-        ...openApiErrorResponses,
-      },
-    }),
-    async (c) => {
-      requireAuthUser(c);
-      return ok(c, (await store.current()).registry);
-    },
-  );
-  router.openapi(
-    createRoute({
-      method: "get",
-      path: "/plugins/{slug}/bundle",
-      request: { params: z.object({ slug: PluginAppSlugSchema }) },
-      responses: {
-        200: {
-          description: "校验后的前端包",
-          content: { "application/json": { schema: apiSuccessSchema(PluginBundleDtoSchema) } },
-        },
-        ...openApiErrorResponses,
-      },
-    }),
-    async (c) => {
-      requireAuthUser(c);
-      return (await store.bundle(c.req.valid("param").slug, c.req.raw.signal)) as Response &
-        import("hono").TypedResponse<
-          { ok: true; data: import("@daydream/contracts").PluginBundleDto },
-          200,
-          "json"
-        >;
-    },
-  );
-  return router;
 }

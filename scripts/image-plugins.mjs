@@ -70,6 +70,26 @@ export function components(tag, pins) {
       files: expectedFiles,
       checkRuntime,
     },
+    {
+      key: "signer",
+      base: "node",
+      file: "signer.tar",
+      image: `daydream-hotel-signer:${tag}`,
+      dockerfile: "deploy/forgejo/Dockerfile.signer",
+      files: () =>
+        new Map([
+          ["sign.mjs", { type: "file", sha256: hash(readFileSync("deploy/forgejo/sign.mjs")) }],
+        ]),
+      checkRuntime(config, base) {
+        assert.equal(config.User, "node");
+        assert.deepEqual(config.Entrypoint, ["node", "/sign.mjs"]);
+        assert.equal(config.Cmd?.length ?? 0, 0);
+        assert.deepEqual(config.Env, base.Env);
+        assert(!config.Healthcheck);
+        assert.deepEqual(config.Volumes ?? {}, {});
+        assert.equal(config.WorkingDir ?? "", base.WorkingDir ?? "");
+      },
+    },
     { key: "postgres", base: "postgres", image: "postgres:17-alpine", file: "postgres.tar" },
   ];
   for (const [key, pin] of Object.entries(pins)) {
@@ -322,7 +342,7 @@ export function verifyArchive(archive, image, platform, bases, expected) {
     console.log("Archive layer", image, i, observed);
     if (i < prefix.length) {
       assert.equal(observed, prefix[i]);
-      if (!identity)
+      if (!["rauthy", "forgejo"].includes(spec.base))
         walk(data, (key) =>
           assert(key !== "app" && !key.startsWith("app/"), "Unexpected base build output"),
         );

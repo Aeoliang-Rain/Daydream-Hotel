@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +9,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { bundleMeta, describePlugin, registryDigest } from "../packages/contracts/dist/index.js";
 import { testPort } from "./test-ports.mjs";
 
-import { compileBox } from "./plugin-build.mjs";
 import { sessions } from "./test-sessions.mjs";
 const user = {
   id: crypto.randomUUID(),
@@ -28,49 +20,10 @@ const user = {
   avatarFileId: null,
   createdAt: new Date().toISOString(),
 };
-const imageId = crypto.randomUUID();
 const key = `sbx-${"a".repeat(32)}`;
-const classes =
-  "grid p-4 gap-3 text-sm font-semibold bg-card text-foreground rounded-xl dark:bg-primary md:grid-cols-2 items-center";
-const source = `import * as R from "react"
-import * as DOM from "react-dom"
-import * as SDK from "@daydream/sdk"
-import {HeartRegular as Heart} from "@fluentui/react-icons"
-let counter=0
-export default function Room(){
- const [count,set]=R.useState(0)
- const [show,toggle]=R.useState(true)
- const social=SDK.useSocialActions()
- R.useLayoutEffect(()=>{
- if(!window.firstTheme){
- const el=document.querySelector(".dh-surface")
- window.firstTheme=[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()]
- social.requestShareCard({title:"Room",summary:"Test"}).then(result=>window.share=result.code)
- }
- },[])
- const kv=SDK.useMiniAppKV("probe",{defaultValue:null})
- return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
- R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),
- R.createElement("button",{id:"submit"},"ok"+count),
- R.createElement("button",{type:"button",id:"hide",onClick:()=>toggle(false)},"hide"),
- show&&R.createElement(SDK.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
- DOM.createPortal(R.createElement("span",{id:"portal"},"portal"),document.body))
-}`;
-async function compileFixture() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ui-")));
-  const entry = join(dir, "index.tsx");
-  try {
-    writeFileSync(entry, source);
-    writeFileSync(join(dir, "style.css"), "#probe-style{color:var(--colorNeutralForeground1)}");
-    const result = await compileBox({ dir, sources: [entry], deps: [] });
-    for (const token of classes.split(" "))
-      assert(result.css.includes(`.${token.replaceAll(":", "\\:")}`), token);
-    return result;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-const { code, css } = await compileFixture();
+const { imageId, code, css, responses } = JSON.parse(
+  readFileSync(process.env.TEST_CATALOG, "utf8"),
+);
 const fixture = async (displayMode) => {
   const manifest = JSON.stringify({
     name: "Test Room",
@@ -293,6 +246,11 @@ const discussion = {
 const site = createServer(async (req, res) => {
   const url = req.url;
   requests.push(url);
+  if (Object.hasOwn(responses, url)) {
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(Buffer.from(responses[url], "base64"));
+    return;
+  }
   if (url.startsWith("/denied")) {
     unauthorized.push(url);
     res.end();
@@ -352,7 +310,7 @@ const site = createServer(async (req, res) => {
           : "text/html; charset=utf-8",
     "content-security-policy": "frame-src 'none'; object-src 'none'; base-uri 'self'",
   });
-  res.end(readFileSync(join(useNative ? process.env.TEST_NATIVE_DIR : "apps/web/dist", path)));
+  res.end(readFileSync(join(useNative ? process.env.TEST_NATIVE_DIR : process.env.TEST_WEB, path)));
 });
 for (const server of [site, trap]) {
   server.listen(testPort(server === site ? 50 : 52), "127.0.0.1");
@@ -884,11 +842,11 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     await poll(() =>
       evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText==="开发沙盒")'),
     );
-    const bundles = requests.filter((s) => s.endsWith("/bundle")).length;
+    const bundles = requests.filter((s) => s.includes("/catalog/packages/")).length;
     await click("开发沙盒");
     await rendered();
     assert.equal(await evaluate('!!document.querySelector("header")'), !single);
-    assert.equal(requests.filter((s) => s.endsWith("/bundle")).length, bundles);
+    assert.equal(requests.filter((s) => s.includes("/catalog/packages/")).length, bundles);
     const count = writes.length;
     await guest('document.getElementById("submit").click()');
     await poll(() => writes.length > count);

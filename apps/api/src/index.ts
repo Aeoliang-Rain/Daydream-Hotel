@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { assertValidConfig, loadConfig } from "./config.js";
@@ -12,8 +13,13 @@ import { StorageQuota } from "./modules/quota/index.js";
 import { expireSnapshots } from "./modules/snapshots/index.js";
 import { sourceFiles } from "./source.js";
 
+import type { AppDatabase } from "./db/index.js";
+import { type ForgeControl, connectForge } from "./modules/forgejo/control.js";
+import { environmentBindings, loadForgeSettings } from "./modules/forgejo/environment.js";
 import { sweepIncompleteSandboxClears } from "./modules/sandbox.js";
-async function bootstrap() {
+export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl) {
+  const enabled = process.env.FORGE_ENABLED === "true";
+  if (enabled && !forgeControl) loadForgeSettings();
   const config = loadConfig();
   assertValidConfig(config);
   if (config.isProduction) sourceFiles();
@@ -45,13 +51,19 @@ async function bootstrap() {
     void sweepIncompleteSandboxClears(handle.db, config.uploadDir, { batchLimit: 100 }).catch(() =>
       console.error("附件清理待重试"),
     );
-    const revocations = new Revocations(handle.db, config);
+    const installation =
+      enabled && !forgeControl ? await environmentBindings(handle.db, config) : undefined;
+    const control = forgeControl?.(handle.db) ?? installation?.control;
+    const forge = control ? await connectForge(handle.db, control) : undefined;
+    const revocations = installation?.bindings.revocations ?? new Revocations(handle.db, config);
     await revocations.start();
     const scan = setInterval(
       () => void revocations.scan().catch(() => console.error("Revocation scan failed")),
       1000,
     );
-    const quota = new StorageQuota(handle.db, config.uploadDir, config.instanceTimezone);
+    const quota =
+      installation?.bindings.quota ??
+      new StorageQuota(handle.db, config.uploadDir, config.instanceTimezone);
     let recovery: Promise<void> | undefined;
     function sweep() {
       recovery ??= expireSnapshots(handle.db, quota, config.instanceId)
@@ -63,7 +75,14 @@ async function bootstrap() {
     }
     sweep();
     const storageTimer = setInterval(sweep, 60000);
-    const app = createApp({ db: handle.db, config, revocations, quota });
+    const app = createApp({
+      db: handle.db,
+      config,
+      revocations,
+      quota,
+      forge,
+      maintainers: installation?.bindings.maintainers,
+    });
 
     const server = serve(
       {
@@ -82,6 +101,7 @@ async function bootstrap() {
       await recovery;
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await revocations.stop();
+      forge?.stop();
       await handle.close();
       process.exit(0);
     };
@@ -94,9 +114,10 @@ async function bootstrap() {
   }
 }
 
-bootstrap().catch(() => {
-  console.error(
-    "[Daydream Hotel API] Bootstrap failed. Check configuration, migration and administrator readiness.",
-  );
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  bootstrap().catch(() => {
+    console.error(
+      "[Daydream Hotel API] Bootstrap failed. Check configuration, migration and administrator readiness.",
+    );
+    process.exit(1);
+  });

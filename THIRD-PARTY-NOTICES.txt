@@ -878,7 +878,7 @@ tldts-core@6.1.86   MIT   build
 tldts@6.1.86   MIT   build
 tough-cookie@5.1.2   BSD-3-Clause   build
 tr46@5.1.1   MIT   build
-tslib@2.9.1   0BSD   api+web
+tslib@2.9.1   0BSD   api-optional+web
 tsx@4.23.15   MIT   build
 turbo@2.11.14   MIT   build
 type-fest@0.16.0   (MIT OR CC0-1.0)   build
@@ -26646,3 +26646,14 @@ Git (GPL-2.0), OpenSSL 3 (Apache-2.0), Nginx open source (BSD-2-Clause)
 Docker Engine and Compose open source components (Apache-2.0)
 PostgreSQL (PostgreSQL License), Alpine and Debian utilities (see package inventories and image notices)
 Google Chrome and Microsoft Edge (external test browsers, separately licensed, not redistributed)
+
+Offline services
+
+Forgejo 15.0.13 and Forgejo Runner 13.3.0 are distributed as separate
+GPL-3.0-or-later services. Corresponding upstream releases and notices:
+https://codeberg.org/forgejo/forgejo/src/tag/v15.0.13
+https://code.forgejo.org/forgejo/runner/src/tag/v13.3.0
+https://www.gnu.org/licenses/gpl-3.0.txt
+Preserve the upstream notices and provide corresponding source with distributions.
+The standalone signing service is covered by AGPL-3.0-only and uses the same
+Node.js and Debian base image and notices as the API. It contains no guest code.

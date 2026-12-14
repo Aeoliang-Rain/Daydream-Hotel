@@ -29,7 +29,7 @@ services:
     init: true
     restart: unless-stopped
     logging: *logs
-    networks: [default, auth]
+    networks: [default, auth, signing]
     depends_on:
       postgres:
         condition: service_healthy
@@ -38,8 +38,11 @@ services:
     volumes:
       - ../corresponding-source:/app/corresponding-source:ro
       - ./data/uploads:/data/uploads
+      - ./data/forge-control:/run/forge-control:ro
       - ./data/plugins:/data/plugins:ro
     environment:
+      FORGE_ENABLED: ${FORGE_ENABLED:-false}
+      FORGE_CONTROL_FILE: /run/forge-control/settings.json
       NODE_ENV: production
       NODE_OPTIONS: "--max-old-space-size=192"
       DEPLOYMENT_RUNTIME: "docker"
@@ -163,12 +166,130 @@ services:
     environment:
       RAUTHY_REVOCATION_VERIFIER_TOKEN: ${RAUTHY_REVOCATION_VERIFIER_TOKEN:?required}
       PGPASSWORD: ${RAUTHY_RO_PASSWORD:?required}
+  forgejo:
+    image: code.forgejo.org/forgejo/forgejo:15.0.13
+    pull_policy: never
+    profiles: [forge, forge-runner]
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 1g
+    environment:
+      FORGEJO__database__HOST: ${FORGE_DB_HOST:-postgres:5432}
+      FORGEJO__database__NAME: ${FORGE_DB_NAME:-forgejo}
+      FORGEJO__database__USER: ${FORGE_DB_USER:-forgejo}
+      FORGEJO__database__PASSWD__FILE: /run/secrets/forge_database
+      FORGEJO__server__ROOT_URL: ${GIT_ORIGIN:-}/
+    secrets: [forge_database]
+    volumes:
+      - ./data/forgejo:/data
+      - ./deploy/forgejo/app.ini:/data/gitea/conf/app.ini
+    logging: *logs
+  dispatcher:
+    image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
+    pull_policy: never
+    profiles: [forge-runner]
+    depends_on: [forgejo]
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 128m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["node","/app/deploy/forgejo/dispatch.mjs"]
+    environment:
+      FORGE_DATABASE_URL: ${FORGE_DATABASE_URL:-}
+      DISPATCH_CONFIG: /run/dispatcher/settings.json
+    volumes:
+      - ./deploy/forgejo:/app/deploy/forgejo:ro
+      - ./data/dispatcher:/run/dispatcher:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(Date.now()-Number(require('fs').readFileSync('/tmp/ready'))<30000?0:1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    logging: *logs
+  runner:
+    image: code.forgejo.org/forgejo/runner:13.3.0
+    pull_policy: never
+    profiles: [forge-runner]
+    depends_on:
+      dispatcher:
+        condition: service_healthy
+    networks: [release]
+    cpus: 1.0
+    mem_limit: 1280m
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "1000:1000"
+    environment:
+      HOME: /runner
+    working_dir: /runner
+    entrypoint: ["/bin/forgejo-runner"]
+    command: ["daemon","--config","/etc/runner.yml"]
+    volumes:
+      - ./deploy/forgejo/runner.yml:/etc/runner.yml:ro
+      - ./deploy/forgejo/submit:/opt/daydream/submit:ro
+      - ./data/runner:/runner
+      - ./data/requests:/requests
+    logging: *logs
+  runner-pr:
+    image: code.forgejo.org/forgejo/runner:13.3.0
+    pull_policy: never
+    profiles: [forge-pr]
+    networks: [checks]
+    cpus: 1.0
+    mem_limit: 768m
+    pids_limit: 96
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "1000:1000"
+    environment:
+      HOME: /runner
+    working_dir: /runner
+    tmpfs: [/tmp, "/runner:uid=1000,gid=1000,mode=0700"]
+    entrypoint: ["/bin/forgejo-runner"]
+    command: ["daemon","--config","/etc/runner.yml"]
+    volumes:
+      - ./deploy/forgejo/runner-pr.yml:/etc/runner.yml:ro
+      - ./data/runner-pr/.runner:/runner/.runner:ro
+    logging: *logs
+  signer:
+    image: daydream-hotel-signer:${IMAGE_TAG:-1.2.0}
+    pull_policy: never
+    profiles: [forge, forge-runner]
+    user: node
+    cpus: 0.25
+    mem_limit: 128m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    secrets: [signing_key, signing_token]
+    networks: [signing]
+    environment:
+      SIGNING_KID: ${SIGNING_KID:-}
+      INSTANCE_ID: ${INSTANCE_ID:-}
+    logging: *logs
 networks:
   auth:
     internal: true
   rauthy-store:
     internal: true
   identity: {}
+
+  release: {}
+  checks: {}
+  signing:
+    internal: true
+secrets:
+  forge_database:
+    file: ./data/secrets/forge_database
+  signing_key:
+    file: ./data/secrets/signing_key
+  signing_token:
+    file: ./data/secrets/signing_token
 
 volumes:
   identity-socket:

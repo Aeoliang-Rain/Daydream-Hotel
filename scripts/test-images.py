@@ -100,9 +100,10 @@ def main(tmp):
         for file in src.iterdir():
             if file.is_file():
                 (dst / file.name).symlink_to(file)
-    for name in ("rauthy","postgres","api"):
+    sums = (release / "SHA256SUMS.txt").read_text().splitlines()
+    for name in ("rauthy", "postgres", "api", "forgejo", "runner", "signer"):
         subprocess.run(["node", "scripts/image-plugins.mjs", release / (name + ".tar"), name], check=True)
-        assert sha((original / (name + ".tar")).read_bytes()) == sha((release / (name + ".tar")).read_bytes())
+        assert sha((release / (name + ".tar")).read_bytes()) + "  " + name + ".tar" in sums
     for asset in ("init.sh", "config.toml", "bootstrap.mjs", "verifier.mjs",
                   "init-verifier.sql", "password-guard.mjs"):
         assert (Path("deploy/rauthy") / asset).is_file()
@@ -148,11 +149,11 @@ def main(tmp):
         if key != "postgres" and "image" not in pin:
             continue
         result = subprocess.run(["node", "scripts/image-plugins.mjs",
-                                 str(original / (key + ".tar")), key],
+                                 str(release / (key + ".tar")), key],
                                 env=dict(os.environ, RELEASE_IMAGE_DIR=str(tmp)), check=False)
         assert result.returncode == 0, key
 
-    with tarfile.open(original / "api.tar") as src:
+    with tarfile.open(release / "api.tar") as src:
         item, = json.load(src.extractfile("manifest.json"))
         cfg = json.load(src.extractfile(item["Config"]))
         layers = []

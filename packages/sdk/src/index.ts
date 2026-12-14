@@ -1,3 +1,4 @@
+export { invokeWasi, wasiUnavailable, type WasiCallResult } from "./wasi.js";
 export { useCurrentUser, type OpenCommentDrawerParams } from "./context.js";
 export {
   useMembers,

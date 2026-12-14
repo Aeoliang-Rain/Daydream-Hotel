@@ -24,15 +24,38 @@ import { Button, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import { loadSignedBundle } from "./catalog.js";
 import { loadRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
+type HostRequest = GuestRequest | { op: "requestShareCard" };
+const permissions = {
+  members: "members",
+  read: "kv.storage",
+  write: "kv.storage",
+  remove: "kv.storage",
+  list: "collections",
+  create: "collections",
+  patch: "collections",
+  delete: "collections",
+  asset: "files",
+  upload: "files",
+  announce: "social",
+  drawer: "social",
+  requestShareCard: "social",
+} satisfies Record<HostRequest["op"], string>;
+
 async function dispatch(
-  req: GuestRequest,
+  req: HostRequest,
   slug: string,
   generation: number | undefined,
   signal: AbortSignal,
 ) {
+  if (req.op === "requestShareCard")
+    return {
+      ok: false,
+      code: generation === undefined ? "CHAT_UNAVAILABLE" : "SHARE_FORBIDDEN_UNPUBLISHED",
+    } as const;
   const scope = { callerScope: slug, sandboxGeneration: generation, signal };
   const headers = scopeHeaders(scope);
   const storage = `/api/v1/storage/${slug}`;
@@ -74,8 +97,6 @@ async function dispatch(
         req.op === "delete" ? "DELETE" : "PATCH",
         req.op === "delete" ? undefined : req.args.body,
       );
-    case "requestShareCard":
-      return { ok: false, code: generation ? "SHARE_FORBIDDEN_UNPUBLISHED" : "CHAT_UNAVAILABLE" };
     case "drawer":
       useShellStore.getState().openDrawer(req.args);
       return true;
@@ -179,81 +200,137 @@ export function PluginFrame({
     async function start() {
       const { default: runtime } = await import("../guest-runtime.txt?raw");
       if (signal.aborted) return;
-      const load = async () =>
-        verifyBundle(
-          item,
-          bundle ?? (await apiFetch(`/api/v1/plugins/${item.slug}/bundle`, { signal })),
-        );
-      let payload: PluginBundleDto;
+      let signed: Awaited<ReturnType<typeof loadSignedBundle>> | undefined;
+      const initialize = (payload: Pick<PluginBundleDto, "code" | "css">) =>
+        new Promise<void>((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(Error("INITIALIZATION_ABORTED")), {
+            once: true,
+          });
+          let mounted = false;
+          if (signal.aborted || session !== currentSession())
+            return reject(Error("INITIALIZATION_ABORTED"));
+          retry.used = false;
+          port.onmessageerror = () => stop();
+          port.onmessage = ({ data, ports }) => {
+            if (!valid() || ports.length) return stop();
+            if (!active) {
+              if (!consumed || performance.now() > deadline || !ready.safeParse(data).success)
+                return stop();
+              active = true;
+              port.postMessage({
+                type: "init",
+                code: payload.code,
+                css: payload.css,
+                user,
+                limit: maxUploadBytes(),
+                theme: guestTheme(useShellStore.getState().theme),
+              });
+              return;
+            }
+            try {
+              checkMessage(data);
+              if (data?.type === "mounted" && !mounted) {
+                mounted = true;
+                clearTimeout(timer);
+                resolve();
+                return;
+              }
+              if (data?.type === "compute") {
+                const call = z
+                  .object({
+                    type: z.literal("compute"),
+                    id: z.string().uuid(),
+                    name: z.string().max(64),
+                    args: z.array(z.number().finite()).max(32),
+                  })
+                  .strict()
+                  .parse(data);
+                const send = (result: unknown) => {
+                  if (valid()) port.postMessage({ type: "computed", id: call.id, result });
+                };
+                if (!signed?.frame)
+                  return send({
+                    ok: false,
+                    degraded: true,
+                    code: "CAPABILITY_UNAVAILABLE",
+                    capability: "wasi.compute",
+                  });
+                void signed.frame
+                  .invoke(call.name, call.args)
+                  .then((result) => send({ ok: true, result }))
+                  .catch(() => send({ ok: false, code: "PERMISSION_DENIED" }));
+                return;
+              }
+              // An older result schema cannot encode a share reply. Reject just
+              // this call, leaving the channel open for supported operations.
+              if (
+                data?.type === "request" &&
+                data.op === "requestShareCard" &&
+                !("requestShareCard" in guestResults) &&
+                Number.isSafeInteger(data.id) &&
+                data.id > last
+              ) {
+                last = data.id;
+                return port.postMessage({ type: "error", id: data.id, conflict: false });
+              }
+              const req = GuestRequestSchema.parse(data);
+              if (signed) {
+                const cap = permissions[req.op];
+                if (!cap || !signed.allowed().every((s) => s.has(cap)))
+                  return port.postMessage({ type: "error", id: req.id, conflict: false });
+              }
+              if (inflight.size >= 32 || req.id <= last) return stop();
+              last = req.id;
+              inflight.add(req.id);
+              void dispatch(req, slug, partition?.generation, signal)
+                .then((value) => {
+                  if (!valid()) return;
+                  const result = guestResults[req.op].parse(value);
+                  checkMessage(result, 56 * 1048576);
+                  port.postMessage({ type: "result", id: req.id, data: result });
+                })
+                .catch((e) => {
+                  if (valid())
+                    port.postMessage({
+                      type: "error",
+                      id: req.id,
+                      conflict: e instanceof DaydreamApiError && e.code === "CONFLICT_VERSION",
+                    });
+                })
+                .finally(() => inflight.delete(req.id));
+            } catch {
+              stop();
+            }
+          };
+          frame.setAttribute("sandbox", "allow-scripts allow-forms");
+          frame.title = item.name;
+          frame.className = "block h-full w-full border-0";
+          frame.onload = () => {
+            if (++loads > 1) stop();
+          };
+          frame.srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:"></head><body><div id="canvas"></div><script data-boot="${nonce}">${runtime.replace(/<\/script/gi, "<\\/script")}<\/script></body></html>`;
+          window.addEventListener("message", handshake);
+          deadline = performance.now() + 5000;
+          timer = window.setTimeout(() => stop(), 5000);
+          holder.append(frame);
+        });
+      if (partition && bundle) return initialize(await verifyBundle(item, bundle));
+      const load = (candidate: PluginRegistryItem) =>
+        loadSignedBundle(candidate, signal, async (prepared) => {
+          signed = prepared;
+          await initialize(prepared.payload);
+        });
       try {
-        payload = await load();
-      } catch (e) {
-        if (partition || signal.aborted || retry.used) throw e;
+        await load(item);
+      } catch (error) {
+        if (partition || signal.aborted || retry.used || signed) throw error;
         retry.used = true;
         const registry = await loadRegistry(signal);
         if (signal.aborted) return;
+        const next = registry.plugins.find((p) => p.slug === item.slug);
         client.setQueryData(["registry", session], registry);
-        if (registry.plugins.find((p) => p.slug === item.slug)?.bundleSha256 !== item.bundleSha256)
-          return;
-        payload = await load();
+        if (next?.bundleSha256 === item.bundleSha256) await load(next);
       }
-      if (signal.aborted || session !== currentSession()) return;
-      retry.used = false;
-      port.onmessageerror = () => stop();
-      port.onmessage = ({ data, ports }) => {
-        if (!valid() || ports.length) return stop();
-        if (!active) {
-          if (!consumed || performance.now() > deadline || !ready.safeParse(data).success)
-            return stop();
-          active = true;
-          clearTimeout(timer);
-          port.postMessage({
-            type: "init",
-            code: payload.code,
-            css: payload.css,
-            user,
-            limit: maxUploadBytes(),
-            theme: guestTheme(useShellStore.getState().theme),
-          });
-          return;
-        }
-        try {
-          checkMessage(data);
-          const req = GuestRequestSchema.parse(data);
-          if (inflight.size >= 32 || req.id <= last) return stop();
-          last = req.id;
-          inflight.add(req.id);
-          void dispatch(req, slug, partition?.generation, signal)
-            .then((value) => {
-              if (!valid()) return;
-              const result = guestResults[req.op].parse(value);
-              checkMessage(result, 56 * 1048576);
-              port.postMessage({ type: "result", id: req.id, data: result });
-            })
-            .catch((e) => {
-              if (valid())
-                port.postMessage({
-                  type: "error",
-                  id: req.id,
-                  conflict: e instanceof DaydreamApiError && e.code === "CONFLICT_VERSION",
-                });
-            })
-            .finally(() => inflight.delete(req.id));
-        } catch {
-          stop();
-        }
-      };
-      frame.setAttribute("sandbox", "allow-scripts allow-forms");
-      frame.title = item.name;
-      frame.className = "block h-full w-full border-0";
-      frame.onload = () => {
-        if (++loads > 1) stop();
-      };
-      frame.srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:"></head><body><div id="canvas"></div><script data-boot="${nonce}">${runtime.replace(/<\/script/gi, "<\\/script")}<\/script></body></html>`;
-      window.addEventListener("message", handshake);
-      deadline = performance.now() + 5000;
-      timer = window.setTimeout(() => stop(), 5000);
-      holder.append(frame);
     }
     void start().catch(() => stop());
     return () => stop(false);

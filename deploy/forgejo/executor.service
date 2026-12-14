@@ -1,0 +1,14 @@
+[Unit]
+Description=Daydream isolated package builder
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=%h/daydream-builder
+EnvironmentFile=%h/.config/daydream/executor.env
+ExecStart=/usr/bin/node deploy/forgejo/executor.mjs
+Restart=on-failure
+UMask=0077
+PrivateTmp=yes
+TimeoutStopSec=320
+[Install]
+WantedBy=default.target

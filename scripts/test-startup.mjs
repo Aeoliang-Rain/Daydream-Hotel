@@ -158,16 +158,19 @@ try {
           (await fetch(endpoint.replace("/api/v1/health", route), { headers })).status,
           404,
         );
+      // The old registry remains available to local tools only, never over HTTP.
+      const { PluginStore } = await import("../apps/api/dist/modules/plugins.js");
+      const store = new PluginStore({ pluginDir: root, builtinPluginDir: seed });
       async function check(entries) {
-        const r = await fetch(urlFor("plugins/registry"), { headers });
-        assert.equal(r.status, 200);
-        const registry = (await r.json()).data;
+        for (const route of ["plugins/registry", "plugins/sample/bundle", "catalog"])
+          assert.equal((await fetch(urlFor(route), { headers })).status, 404);
+        const { registry } = await store.current();
         assert.deepEqual(
           registry.plugins.map((p) => p.bundleSha256),
           entries.map((p) => p.item.bundleSha256),
         );
         for (const e of entries) {
-          const b = await fetch(urlFor(`plugins/${e.item.slug}/bundle`), { headers });
+          const b = await store.bundle(e.item.slug, new AbortController().signal);
           assert.equal(b.status, 200);
           const body = (await b.json()).data;
           assert.deepEqual(
@@ -188,7 +191,7 @@ try {
       await check([]);
       await publish({ root, expected: digest, entries: [first, second] });
       await check([first, second]);
-      console.log("Authenticated in-process fallback, add, edit, remove, empty, rollback passed");
+      console.log("Legacy routes denied and local registry lifecycle passed");
       console.log(
         "PostgreSQL empty DB denied, admin migration OK, invalid uploads denied, loopback 200/403/403",
       );

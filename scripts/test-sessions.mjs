@@ -49,18 +49,34 @@ export async function sessions({ send, evaluate, poll }) {
   const dom = async (expr) => poll(() => evaluate(expr).catch(() => false));
   async function login(url) {
     await send("Network.clearBrowserCookies");
-    await send("Page.navigate", { url });
+    await send("Page.bringToFront");
+    const ready = (selector) =>
+      evaluate(
+        `location.origin===${JSON.stringify(env.AUTH_ORIGIN)} && document.readyState==="complete" && !!document.querySelector(${JSON.stringify(selector)})?.offsetWidth`,
+      ).catch(() => false);
+    // A hosted browser can still be replacing its initial tab. Only re-open the
+    // initial GET before credentials have been entered. Never replay a submission.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await send("Page.navigate", { url });
+      try {
+        await poll(() => ready("input[type=email][name=email]:enabled"), 300);
+        break;
+      } catch (error) {
+        if (attempt) throw error;
+        await send("Network.clearBrowserCookies");
+      }
+    }
     for (const [type, value] of [
       ["email", env.TEST_LOGIN_EMAIL],
       ["password", env.TEST_LOGIN],
     ]) {
       const selector = `input[type=${type}][name=${type}]`;
-      await dom(
-        `location.origin===${JSON.stringify(env.AUTH_ORIGIN)} && !!document.querySelector('${selector}')?.offsetWidth`,
-      );
+      await poll(() => ready(`${selector}:enabled`));
+      await send("Page.bringToFront");
       await evaluate(`document.querySelector('${selector}').focus()`);
       await send("Input.insertText", { text: value });
-      await sleep(200);
+      await sleep(300);
+      await dom('!!document.querySelector("button[type=submit]:enabled")');
       await evaluate('document.querySelector("button[type=submit]").click()');
     }
   }

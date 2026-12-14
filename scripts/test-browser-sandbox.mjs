@@ -2,11 +2,96 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { X509Certificate, createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "../apps/web/node_modules/vite/dist/node/index.js";
+import { compileBox } from "./plugin-build.mjs";
 import { withIdentity } from "./test-identity.mjs";
+import { digest, fixture } from "./test-wasi-supervisor.mjs";
 
+const imageId = crypto.randomUUID();
+const classes =
+  "grid p-4 gap-3 text-sm font-semibold bg-card text-foreground rounded-xl dark:bg-primary md:grid-cols-2 items-center";
+const source = `import * as R from "react"
+import * as DOM from "react-dom"
+import * as SDK from "@daydream/sdk"
+import {HeartRegular as Heart} from "@fluentui/react-icons"
+let counter=0
+export default function Room(){
+ const [count,set]=R.useState(0)
+ const [show,toggle]=R.useState(true)
+ const social=SDK.useSocialActions()
+ R.useLayoutEffect(()=>{
+ if(!window.firstTheme){
+ const el=document.querySelector(".dh-surface")
+ window.firstTheme=[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()]
+ social.requestShareCard({title:"Room",summary:"Test"}).then(result=>window.share=result.code)
+ }
+ },[])
+ const kv=SDK.useMiniAppKV("probe",{defaultValue:null})
+ return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
+ R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),
+ R.createElement("button",{id:"submit"},"ok"+count),
+ R.createElement("button",{type:"button",id:"hide",onClick:()=>toggle(false)},"hide"),
+ show&&R.createElement(SDK.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
+ DOM.createPortal(R.createElement("span",{id:"portal"},"portal"),document.body))
+}`;
+async function compileFixture() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ui-")));
+  const entry = join(dir, "index.tsx");
+  try {
+    writeFileSync(entry, source);
+    writeFileSync(join(dir, "style.css"), "#probe-style{color:var(--colorNeutralForeground1)}");
+    const result = await compileBox({ dir, sources: [entry], deps: [] });
+    for (const token of classes.split(" "))
+      assert(result.css.includes(`.${token.replaceAll(":", "\\:")}`), token);
+    return result;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const { code, css } = await compileFixture();
+
+// Use the actual two-level catalog and package verification path in every browser.
+async function signedFixture(dir) {
+  const { service, close, manifest, proof, item, trust, catalog } = await fixture();
+  try {
+    const capabilities = { required: ["kv.storage", "files", "social"], optional: [] };
+    manifest.capabilities = capabilities;
+    manifest.assets = [code, css].map((content, i) => ({
+      kind: i ? "css" : "js",
+      path: i ? "style.css" : "entry.js",
+      size: Buffer.byteLength(content),
+      sha256: digest(content),
+    }));
+    proof.artifact_sha256_map = Object.fromEntries(manifest.assets.map((a) => [a.path, a.sha256]));
+    proof.total_bytes = manifest.assets.reduce((n, a) => n + a.size, 0);
+    const tier2 = await service.sign("tier2", proof, manifest);
+    Object.assign(item, {
+      name: "Test Room",
+      slug: "probe",
+      capabilities,
+      packageManifestDigest: digest(tier2),
+      packageManifestSize: tier2.length,
+    });
+    catalog.expiresAt = new Date(Date.now() + 1800000).toISOString();
+    const tier1 = await service.sign("tier1", proof, { ...catalog, items: [item] });
+    const path = `/api/v1/catalog/packages/${item.localAppUuid}/${item.packageManifestDigest}`;
+    const responses = Object.fromEntries(
+      [
+        ["/api/v1/catalog", tier1],
+        [path, tier2],
+        ...[code, css].map((content) => [`${path}/assets/${digest(content)}`, content]),
+      ].map(([url, value]) => [url, Buffer.from(value).toString("base64")]),
+    );
+    process.env.VITE_CATALOG_TRUST = JSON.stringify(trust);
+    process.env.TEST_CATALOG = join(dir, "probe.json");
+    writeFileSync(process.env.TEST_CATALOG, JSON.stringify({ imageId, code, css, responses }));
+  } finally {
+    close();
+  }
+}
 const browsers = [
   process.env.CHROME_BIN ??
     [
@@ -24,6 +109,7 @@ assert(browsers.every(Boolean) && new Set(browsers).size === 2, "Chrome and Edge
 assert(process.env.STARTUP_TEST_URL, "Isolated PostgreSQL required");
 const dir = mkdtempSync(join(tmpdir(), "session-suite-"));
 try {
+  await signedFixture(dir);
   const root = resolve("apps/web");
   const buildTest = async (name, pwa, plugins = []) => {
     process.env.VITE_ENABLE_PWA = String(pwa);

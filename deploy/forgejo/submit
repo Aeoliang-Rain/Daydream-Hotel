@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+umask 077
+: "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${SOURCE_TOKEN:?}"
+: "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
+dir=$(mktemp -d /requests/job.XXXXXXXX)
+trap 'rm -f "$dir/input" "$dir/ready" "$dir/result"; rmdir "$dir"' EXIT
+printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$SOURCE_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" >"$dir/input"
+mv "$dir/input" "$dir/ready"
+for tick in $(seq 1 340); do
+  if test -f "$dir/result"; then
+    test "$(cat "$dir/result")" = success
+    exit $?
+  fi
+  sleep 1
+done
+exit 1

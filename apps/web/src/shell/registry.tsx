@@ -7,7 +7,6 @@ import {
   bundleMeta,
   describePlugin,
   verifyBundle,
-  verifyRegistry,
 } from "@daydream/contracts";
 import {
   DaydreamApiError,
@@ -116,8 +115,8 @@ export function pluginIcon(item: PluginRegistryItem) {
     );
   };
 }
-export const loadRegistry = async (signal?: AbortSignal) =>
-  verifyRegistry(await apiFetch("/api/v1/plugins/registry", { signal }));
+import { loadCatalog } from "./catalog.js";
+export const loadRegistry = loadCatalog;
 export const useRegistry = () =>
   useQuery({
     queryKey: ["registry", currentSession()],
