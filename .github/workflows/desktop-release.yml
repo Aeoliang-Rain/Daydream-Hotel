@@ -1,0 +1,114 @@
+name: Desktop release
+on:
+  push:
+    tags: ["v*"]
+permissions: { contents: read, actions: read, pull-requests: read }
+jobs:
+  sign:
+    if: startsWith(github.ref, 'refs/tags/v') && github.ref_protected && !github.event.deleted
+    runs-on: windows-2025
+    environment: release-signing
+    timeout-minutes: 20
+    steps:
+      - name: Bind protected tag, reviewed commit, workflow, run and file digests
+        id: verify
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL: ${{ vars.RELEASE_APPROVAL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Read-GitHub($path) { gh api "repos/$env:GITHUB_REPOSITORY/$path" | ConvertFrom-Json }
+          Set-StrictMode -Version Latest
+          $a = $env:APPROVAL | ConvertFrom-Json
+          if ($env:GITHUB_REF_PROTECTED -ne 'true' -or $env:GITHUB_REF -cnotmatch '^refs/tags/v[0-9][0-9A-Za-z.-]*$' -or
+              $a.ref -cne $env:GITHUB_REF -or $a.environment -cne 'release-signing' -or
+              $a.commit -cnotmatch '^[0-9a-f]{64}$' -or $a.commit -cne $env:GITHUB_SHA -or
+              $a.workflowSha -cnotmatch '^[0-9a-f]{64}$' -or $a.attempt -notmatch '^[1-9][0-9]*$' -or
+              $a.workflowSha -cne $env:GITHUB_WORKFLOW_SHA -or $a.repoId -ne $env:GITHUB_REPOSITORY_ID -or
+              $a.workflowRunId -notmatch '^[1-9][0-9]*$') { throw 'Unapproved release' }
+          $tag = (Read-GitHub "git/ref/tags/$env:GITHUB_REF_NAME").object
+          if ($tag.type -eq 'tag') { $tag = (Read-GitHub "git/tags/$($tag.sha)").object }
+          $main = Read-GitHub 'branches/main'
+          $pr = Read-GitHub "pulls/$($a.pull)"
+          if ($tag.type -ne 'commit' -or $tag.sha -cne $a.commit -or !$main.protected -or
+              $main.commit.sha -cne $a.commit -or !$pr.merged -or $pr.merge_commit_sha -cne $a.commit -or
+              $pr.head.repo.id -ne $a.repoId -or $pr.base.repo.id -ne $a.repoId -or
+              $pr.head.ref -cne 'core' -or $pr.base.ref -cne 'main') { throw 'Unreviewed commit' }
+          $workflow = Read-GitHub 'actions/workflows/desktop-ci.yml'
+          $run = Read-GitHub "actions/runs/$($a.workflowRunId)"
+          if ($run.id -ne $a.workflowRunId -or $run.run_attempt -ne $a.attempt -or $run.workflow_id -ne $workflow.id -or
+              $run.repository.id -ne $a.repoId -or $run.head_repository.id -ne $a.repoId -or
+              $run.path -cne '.github/workflows/desktop-ci.yml' -or $run.event -ne 'push' -or
+              $run.head_branch -cne 'main' -or $run.head_sha -cne $a.commit -or $run.status -ne 'completed' -or
+              $run.conclusion -ne 'success') { throw 'Untrusted build' }
+          $jobs = Read-GitHub "actions/runs/$($run.id)/attempts/$($run.run_attempt)/jobs?per_page=100"
+          if ($jobs.total_count -ne 2 -or $jobs.jobs.Count -ne 2) { throw 'Incomplete build' }
+          foreach ($platform in 'windows','android') {
+            $built = @($jobs.jobs | Where-Object name -CEQ $platform)
+            if ($built.Count -ne 1 -or $built[0].conclusion -cne 'success' -or
+                $built[0].head_sha -cne $a.commit) { throw 'Unsuccessful build' }
+          }
+          $artifacts = Read-GitHub "actions/runs/$($run.id)/artifacts?per_page=100"
+          if ($artifacts.total_count -ne $artifacts.artifacts.Count) { throw 'Incomplete artifacts' }
+          New-Item -ItemType Directory -Path packages | Out-Null
+          foreach ($platform in 'windows','android') {
+            $items = @($artifacts.artifacts | Where-Object name -CEQ "$platform-unsigned-$($run.run_attempt)")
+            $item = $items[0]
+            $expected = $a.artifacts.$platform
+            if ($items.Count -ne 1 -or $item.expired -or $item.id -ne $expected.id -or
+                $item.workflow_run.id -ne $run.id -or $item.digest -cne "sha256:$($expected.sha256)") { throw 'Wrong artifact' }
+            $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($item.id)/zip"
+            Invoke-WebRequest -Headers @{Authorization="Bearer $env:GH_TOKEN"} -Uri $url -OutFile "$platform.zip"
+            if ((Get-FileHash "$platform.zip").Hash -ne $expected.sha256) { throw 'Archive changed' }
+            $zip = [IO.Compression.ZipFile]::OpenRead("$pwd/$platform.zip")
+            try {
+              $names = if ($platform -eq 'windows') { @('daydream.exe','daydream.msi') } else { @('daydream.apk') }
+              if ($zip.Entries.Count -ne @($names).Count) { throw 'Unexpected files' }
+              foreach ($name in $names) {
+                $entry = $zip.GetEntry($name)
+                if (!$entry -or $entry.Length -gt 512MB) { throw 'Invalid package' }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,"$pwd/packages/$name")
+                if ((Get-FileHash "packages/$name").Hash -ne $a.files.$name) { throw 'Package changed' }
+              }
+            } finally { $zip.Dispose() }
+          }
+          "verified=$env:GITHUB_SHA" >> $env:GITHUB_OUTPUT
+      - name: Sign Android and verify unchanged Windows installers
+        shell: pwsh
+        env:
+          APPROVAL: ${{ vars.RELEASE_APPROVAL }}
+          VERIFIED_COMMIT: ${{ steps.verify.outputs.verified }}
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ vars.KEY_ALIAS }}
+          CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:VERIFIED_COMMIT -or $env:VERIFIED_COMMIT -cne $env:GITHUB_SHA) { throw 'Missing verification' }
+          $store = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          try {
+            $approved = $env:APPROVAL | ConvertFrom-Json
+            foreach ($file in 'daydream.exe','daydream.msi') {
+              if ((Get-FileHash "packages/$file").Hash -ne $approved.files.$file) { throw 'Windows package changed' }
+            }
+            [IO.File]::WriteAllBytes($store,[Convert]::FromBase64String($env:ANDROID_KEYSTORE))
+            $signer = Join-Path $env:ANDROID_HOME 'build-tools/35.0.0/apksigner.bat'
+            & $signer sign --ks $store --ks-key-alias $env:KEY_ALIAS --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --v4-signing-enabled false packages/daydream.apk
+            $evidence = & $signer verify --print-certs packages/daydream.apk
+            if ($LASTEXITCODE -ne 0 -or ($evidence -match '^Signer #2 certificate')) { throw 'APK verification failed' }
+            if ($env:CERT_SHA256 -notmatch '^[0-9a-f]{64}$' -or !($evidence -contains "Signer #1 certificate SHA-256 digest: $env:CERT_SHA256")) { throw 'Unexpected signer' }
+          } finally {
+            if (Test-Path -LiteralPath $store) { Remove-Item -LiteralPath $store }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-signed-${{ github.run_id }}
+          path: |
+            packages/daydream.exe
+            packages/daydream.msi
+            packages/daydream.apk
+          if-no-files-found: error

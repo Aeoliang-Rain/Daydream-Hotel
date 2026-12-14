@@ -5,3 +5,4 @@ export { setGuestRpc, dropGuestAssets } from "./guest.js";
 export * from "./asset-cache.js";
 
 export { setNotificationSink } from "./notifications.js";
+export * from "./desktop-bridge.js";

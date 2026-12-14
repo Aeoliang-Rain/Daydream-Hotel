@@ -29,112 +29,251 @@ export type NativeHostInboundEvent =
       reason: "switched" | "logged_in" | "logged_out" | "revoked" | "profile_updated";
     };
 
+// biome-ignore format: Preserve the published host interface.
 export interface DaydreamNativeHostBridge {
   readonly bridgeVersion: 2;
   /** 冷启动自举首读当前连接快照与初始 connectionGeneration */
   getConnectionSnapshot(capToken: string): Promise<SafeConnectionSnapshot>;
   /** 原子比较 expectedGeneration === currentGeneration 后保存非秘密配置并升代 +1；失配返回 CONNECTION_CHANGED 零写入！ */
-  saveInstanceProfile(
-    capToken: string,
-    expectedGeneration: number,
-    profile: InstanceProfile,
-  ): Promise<SafeConnectionSnapshot>;
+  saveInstanceProfile(capToken: string, expectedGeneration: number, profile: InstanceProfile): Promise<SafeConnectionSnapshot>;
   /** 由受控原生系统级对话框/原生输入页直接录入或清空自定义网关秘密头并直写系统安全凭据库，JS 零传参、零回显秘密！ */
   openNativeSecretHeaderEditor(
     capToken: string,
     expectedGeneration: number,
     instanceId: string,
-    service: "platform" | "git" | "auth",
+    service: "platform" | "git" | "auth"
   ): Promise<SafeConnectionSnapshot>;
-  switchInstance(
-    capToken: string,
-    instanceId: string,
-    expectedGeneration: number,
-  ): Promise<SafeConnectionSnapshot>;
-  startOidcLogin(
-    capToken: string,
-    instanceId: string,
-    expectedGeneration: number,
-  ): Promise<SafeConnectionSnapshot>;
+  switchInstance(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
+  startOidcLogin(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   logout(capToken: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   /** 受限业务 API 代理：Rust 禁止调用方传入 Cookie、Authorization、Origin、Referer、以 Sec-Fetch- 开头的请求头及一切保留头，禁止直调 /api/v1/auth/native/session 与 /git-credentials，响应剥离 Set-Cookie 与一切可重用秘密 */
   apiRequest(
     capToken: string,
-    req: {
-      expectedGeneration: number;
-      method: string;
-      path: string;
-      headers?: Record<string, string>;
-      bodyBase64?: string;
-    },
+    req: { expectedGeneration: number; method: string; path: string; headers?: Record<string, string>; bodyBase64?: string }
   ): Promise<{ status: number; headers: Record<string, string>; bodyBase64: string }>;
-  openChatSocket(
-    capToken: string,
-    expectedGeneration: number,
-    lastEventSeq: string | null,
-  ): Promise<{ socketId: string }>;
-  sendChatSocket(
-    capToken: string,
-    socketId: string,
-    expectedGeneration: number,
-    payloadJson: string,
-  ): Promise<void>;
+  openChatSocket(capToken: string, expectedGeneration: number, lastEventSeq: string | null): Promise<{ socketId: string }>;
+  sendChatSocket(capToken: string, socketId: string, expectedGeneration: number, payloadJson: string): Promise<void>;
   closeChatSocket(capToken: string, socketId: string, expectedGeneration: number): Promise<void>;
   /** 仅顶层主帧可订阅的有序入站通道（基于 Tauri 2 Channel / 受控回调）：冷启动订阅前最多有界缓存 8 条待领分享事件、每 socket 最多缓存 256 帧（4 MiB），订阅建立时按序重放一次；切换代次后旧代事件自动丢弃 */
   subscribeHostEvents(
     capToken: string,
     expectedGeneration: number,
-    onEvent: (event: NativeHostInboundEvent) => void,
+    onEvent: (event: NativeHostInboundEvent) => void
   ): Promise<{ subscriptionId: string }>;
-  unsubscribeHostEvents(
-    capToken: string,
-    subscriptionId: string,
-    expectedGeneration: number,
-  ): Promise<void>;
+  unsubscribeHostEvents(capToken: string, subscriptionId: string, expectedGeneration: number): Promise<void>;
   createAndCloneMiniAppRepo(
     capToken: string,
     expectedGeneration: number,
     slug: string,
-    targetParentDir: string,
+    targetParentDir: string
   ): Promise<{ immutableRepoId: string; cloneUrlHttps: string; worktreePath: string }>;
   enableLoopbackGitRelay(
     capToken: string,
     expectedGeneration: number,
     repoId: string,
     mode: "read" | "write",
-    allowedRefPrefix?: string,
+    allowedRefPrefix?: string
   ): Promise<{ loopbackUrl: string; expiresAt: string }>;
-  openIsolatedRepoWindow(
-    capToken: string,
-    expectedGeneration: number,
-    subpath?: string,
-  ): Promise<void>;
-  generateZeroSecretAiPrompt(
-    capToken: string,
-    expectedGeneration: number,
-    templateKind: "new-miniapp" | "wasi-worker",
-  ): Promise<string>;
+  openIsolatedRepoWindow(capToken: string, expectedGeneration: number, subpath?: string): Promise<void>;
+  generateZeroSecretAiPrompt(capToken: string, expectedGeneration: number, templateKind: "new-miniapp" | "wasi-worker"): Promise<string>;
   /** 冷启动或重挂载后主动拉取当前 (instanceId, authenticatedUserId, expectedGeneration) 下未过期的暂存分享列表 */
-  listPendingQuarantinedShares(
-    capToken: string,
-    expectedGeneration: number,
-  ): Promise<NativeShareQuarantineTicket[]>;
-  inspectQuarantinedShare(
-    capToken: string,
-    quarantineId: string,
-    expectedGeneration: number,
-  ): Promise<NativeShareQuarantineTicket | null>;
+  listPendingQuarantinedShares(capToken: string, expectedGeneration: number): Promise<NativeShareQuarantineTicket[]>;
+  inspectQuarantinedShare(capToken: string, quarantineId: string, expectedGeneration: number): Promise<NativeShareQuarantineTicket | null>;
   /** 用户在顶层确认发送后单次原子认领并立即物理删除本地暂存文件，将原始字节仅交顶层宿主完成统一无 EXIF WebP 转码与 E2EE 双随机密钥加密后再经流式密文接口上传（重放第二次必拒！） */
   claimQuarantinedShareBytes(
     capToken: string,
     quarantineId: string,
     expectedInstanceId: string,
     expectedUserId: string,
-    expectedGeneration: number,
+    expectedGeneration: number
   ): Promise<{ ticket: NativeShareQuarantineTicket; bytesBase64: string }>;
-  discardQuarantinedShare(
-    capToken: string,
-    quarantineId: string,
-    expectedGeneration: number,
-  ): Promise<void>;
+  discardQuarantinedShare(capToken: string, quarantineId: string, expectedGeneration: number): Promise<void>;
+}
+
+type Bound<T> = T extends (cap: string, ...args: infer A) => infer R ? (...args: A) => R : T;
+export type NativeAdapter = {
+  [K in keyof DaydreamNativeHostBridge]: Bound<DaydreamNativeHostBridge[K]>;
+};
+
+export function validateDistinctHttpsServices(
+  services: InstanceProfile["services"],
+  oidcIssuerUrl: string,
+) {
+  const hosts = new Set<string>();
+  for (const origin of [services.platformOrigin, services.gitOrigin, services.authOrigin]) {
+    const url = new URL(origin);
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (
+      url.protocol !== "https:" ||
+      origin !== url.origin ||
+      !host.includes(".") ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+      /(^127\.|^10\.|^0\.|^169\.254\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|\.localhost$|\.local$|\.\.|\.$)/.test(
+        host,
+      )
+    )
+      throw Error("INVALID_INSTANCE_TOPOLOGY");
+    hosts.add(host);
+  }
+  const issuer = new URL(oidcIssuerUrl);
+  if (
+    hosts.size !== 3 ||
+    issuer.origin !== services.authOrigin ||
+    issuer.username ||
+    issuer.password ||
+    issuer.href !== oidcIssuerUrl ||
+    /[?#]/.test(oidcIssuerUrl) ||
+    !oidcIssuerUrl.endsWith("/")
+  )
+    throw Error("INVALID_INSTANCE_TOPOLOGY");
+}
+
+const observers = new WeakMap<NativeAdapter, { generation: number; refresh: () => void }>();
+
+export function refreshNativeConnection(bridge: NativeAdapter) {
+  observers.get(bridge)?.refresh();
+}
+
+// Only snapshots and subscriptions may be retried. An invalidation is a
+// wake-up signal, never proof that its embedded snapshot is still current.
+export async function watchNativeConnection(
+  bridge: NativeAdapter,
+  reset: () => void,
+  ready: (snapshot: SafeConnectionSnapshot) => void,
+  failed: () => void,
+) {
+  let current: { id: string; generation: number } | undefined;
+  let revision = 0;
+  let running = false;
+  const observer = {
+    generation: 0,
+    refresh() {
+      revision++;
+      reset();
+      if (!running) void reconcile().catch(failed);
+    },
+  };
+  observers.set(bridge, observer);
+  function detach() {
+    const old = current;
+    current = undefined;
+    if (old)
+      void bridge.unsubscribeHostEvents(old.id, old.generation).catch(() => {
+        // The host already drains subscriptions when it commits a new generation.
+      });
+  }
+  async function reconcile() {
+    running = true;
+    try {
+      for (;;) {
+        const start = revision;
+        detach();
+        try {
+          const snapshot = await bridge.getConnectionSnapshot();
+          const g = snapshot.connectionGeneration;
+          if (start !== revision || g < observer.generation) continue;
+          observer.generation = g;
+          const handle = await bridge.subscribeHostEvents(g, (event) => {
+            if (
+              start === revision &&
+              event.kind === "connection_invalidated" &&
+              event.oldGeneration === g
+            )
+              observer.refresh();
+          });
+          current = { id: handle.subscriptionId, generation: g };
+          if (revision !== start) continue;
+          // Covers an event that arrived before its subscription acknowledgement.
+          const latest = await bridge.getConnectionSnapshot();
+          if (revision !== start || latest.connectionGeneration !== g) continue;
+          ready(latest);
+          return;
+        } catch (error) {
+          if ((error as { code?: string })?.code !== "CONNECTION_CHANGED") {
+            detach();
+            throw error;
+          }
+        }
+      }
+    } finally {
+      running = false;
+    }
+  }
+  await reconcile();
+}
+
+export function bindNativeHost(
+  capToken: string,
+  invoke: (
+    method: string,
+    cap: string,
+    args: unknown[],
+    callback?: (event: NativeHostInboundEvent) => void,
+  ) => Promise<unknown>,
+): NativeAdapter {
+  if (!/^[\w-]{43}$/.test(capToken)) throw Error("HOST_UNAVAILABLE");
+  const adapter = { bridgeVersion: 2 } as NativeAdapter;
+  const methods = [
+    "getConnectionSnapshot",
+    "saveInstanceProfile",
+    "openNativeSecretHeaderEditor",
+    "switchInstance",
+    "startOidcLogin",
+    "logout",
+    "apiRequest",
+    "openChatSocket",
+    "sendChatSocket",
+    "closeChatSocket",
+    "subscribeHostEvents",
+    "unsubscribeHostEvents",
+    "createAndCloneMiniAppRepo",
+    "enableLoopbackGitRelay",
+    "openIsolatedRepoWindow",
+    "generateZeroSecretAiPrompt",
+    "listPendingQuarantinedShares",
+    "inspectQuarantinedShare",
+    "claimQuarantinedShareBytes",
+    "discardQuarantinedShare",
+  ] as const;
+  for (const method of methods) {
+    Object.defineProperty(adapter, method, {
+      value: async (...args: unknown[]) => {
+        const callback = method === "subscribeHostEvents" ? args.pop() : undefined;
+        const observer = observers.get(adapter);
+        const generation = observer?.generation;
+        const control = method === "subscribeHostEvents" || method === "unsubscribeHostEvents";
+        let result: unknown;
+        try {
+          result = await invoke(
+            method,
+            capToken,
+            args,
+            callback as ((event: NativeHostInboundEvent) => void) | undefined,
+          );
+        } catch (error) {
+          if (
+            !control &&
+            observer &&
+            observer.generation === generation &&
+            (error as { code?: string })?.code === "CONNECTION_CHANGED"
+          )
+            observer.refresh();
+          throw error;
+        }
+        if (!control && observer) {
+          const next = (result as SafeConnectionSnapshot | undefined)?.connectionGeneration;
+          if (next !== undefined) {
+            if (next < observer.generation) throw { code: "CONNECTION_CHANGED" };
+            if (next > observer.generation) {
+              const previous = observer.generation;
+              observer.generation = next;
+              if (previous) observer.refresh();
+            }
+          } else if (observer.generation !== generation) throw { code: "CONNECTION_CHANGED" };
+        }
+        return result;
+      },
+    });
+  }
+  return Object.freeze(adapter);
 }

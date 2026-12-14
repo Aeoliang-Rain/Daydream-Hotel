@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, readdirSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -35,15 +36,137 @@ function checkEnv(owner, allowToken) {
     }
   }
 }
-export function checkWorkflow(data) {
-  assert.deepEqual(data.permissions, { contents: "read" });
+const actions = new Set([
+  "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+  "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+  "actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3",
+  "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+  "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+]);
+// Pin the ordered, parsed step definitions. Substring tests alone accept
+// comments, early exits, altered shells and commands hidden behind conditions.
+// Recompute SHA-256(JSON.stringify(job.steps)) only after reviewing the diff.
+const stepDigests = {
+  deleted: "34b6ddce53fd8519ec594394d0664215b747c885a6d076d5808d93291521ae3a",
+  full: "9af3a0fa77087f67e2b1809c7279ec02572bb2097d5ff780d4be47f65c9feca7",
+  windows: "f3b70e8b6db98a6dbf7c330c2927319042ac568a78ca9c8df9a6b09cbc9e1311",
+  android: "27dec0daac60839523576ecdb50cfadd5d4cbdd251dd23a200ddd5d1e5575ede",
+  sign: "8a18d484fa09cb0a53c812a347e03164eeeeed25b7fdd7d745a1271cad47ec30",
+};
+export function checkWorkflow(data, file = "ci.yml") {
   checkEnv(data, false);
-  assert.deepEqual(Object.keys(data.on).sort(), ["pull_request", "push"]);
-  assert.deepEqual(data.on.push.branches, ["main", "core"]);
-  assert.deepEqual(data.on.pull_request.branches, ["main"]);
-  assert.deepEqual(Object.keys(data.jobs).sort(), ["deleted", "full"]);
   const setup = "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38";
-  assert.equal(data.jobs.full.steps.filter((step) => step.uses === setup).length, 1);
+  const release = file === "desktop-release.yml";
+  assert(["ci.yml", "desktop-ci.yml", "desktop-release.yml"].includes(file));
+  const serialized = JSON.stringify(data);
+  assert(!/pull_request_target|workflow_run\"\s*:|write-all|["']write["']/i.test(serialized));
+  assert(!Object.hasOwn(data, "defaults"));
+  for (const [name, job] of Object.entries(data.jobs)) {
+    assert(Object.hasOwn(stepDigests, name));
+    assert(!Object.hasOwn(job, "needs") && !Object.hasOwn(job, "continue-on-error"));
+    if (name === "windows" || name === "android") {
+      assert.deepEqual(job.defaults, { run: { shell: "bash" } });
+      assert(!Object.hasOwn(job, "if"));
+    } else assert(!Object.hasOwn(job, "defaults"));
+    if (name === "full")
+      assert.equal(job.if, "github.event_name != 'push' || github.event.deleted != true");
+    if (name === "deleted")
+      assert.equal(job.if, "github.event_name == 'push' && github.event.deleted == true");
+    assert(!("uses" in job || "permissions" in job || "strategy" in job || "container" in job));
+    for (const [i, step] of job.steps.entries()) {
+      assert(!Object.hasOwn(step, "continue-on-error"));
+      if (name === "full" && i === 5)
+        assert.equal(step.if, "always() && env.LOCK_SHA_READY == '1'");
+      else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
+      if ("uses" in step) assert(actions.has(step.uses));
+    }
+    assert.equal(
+      createHash("sha256").update(JSON.stringify(job.steps)).digest("hex"),
+      stepDigests[name],
+      `Review changes to mandatory steps for ${name}`,
+    );
+  }
+  if (release) {
+    assert.deepEqual(data.permissions, {
+      contents: "read",
+      actions: "read",
+      "pull-requests": "read",
+    });
+    assert.deepEqual(data.on, { push: { tags: ["v*"] } });
+    assert.deepEqual(Object.keys(data.jobs), ["sign"]);
+    const job = data.jobs.sign;
+    assert.equal(job.environment, "release-signing");
+    assert.equal(
+      job.if,
+      "startsWith(github.ref, 'refs/tags/v') && github.ref_protected && !github.event.deleted",
+    );
+    assert.equal(job["runs-on"], "windows-2025");
+    assert.equal(job.steps.length, 3);
+    assert.equal(job.steps[0].id, "verify");
+    assert.equal(job.steps[1].env.VERIFIED_COMMIT, "${{ steps.verify.outputs.verified }}");
+    assert(job.steps[2].uses.startsWith("actions/upload-artifact@"));
+    assert(
+      !/actions\\?\/checkout|git (checkout|clone|fetch)|Invoke-Expression|\bcheckout@/i.test(
+        serialized,
+      ),
+    );
+    assert(!/secrets/i.test(JSON.stringify(job.steps[0])));
+    for (const guard of [
+      "GITHUB_WORKFLOW_SHA",
+      "workflowRunId",
+      "GITHUB_REF_PROTECTED",
+      "merge_commit_sha",
+      "Get-FileHash",
+      "$a.files.$name",
+      "$item.digest",
+      "release-signing",
+    ])
+      assert(job.steps[0].run.includes(guard));
+    assert(
+      !/(WINDOWS_PFX|WINDOWS_PASSWORD|Set-AuthenticodeSignature)/i.test(serialized) &&
+        job.steps[1].run.includes("Windows package changed") &&
+        job.steps[1].run.includes("verify --print-certs") &&
+        job.steps[1].run.includes("apksigner"),
+    );
+    return;
+  }
+  assert(!/\bsecrets\b|release-signing|\benvironment"\s*:/i.test(serialized));
+  assert.deepEqual(data.permissions, { contents: "read" });
+  // Match the whole trigger. Branch checks alone allow path filters or
+  // missing PR activities to suppress a required run before any job starts.
+  assert.deepEqual(data.on, {
+    push: { branches: ["main", "core"] },
+    pull_request: {
+      branches: ["main"],
+      types: ["opened", "reopened", "synchronize", "edited"],
+    },
+  });
+  const desktop = file === "desktop-ci.yml";
+  assert.deepEqual(
+    Object.keys(data.jobs).sort(),
+    desktop ? ["android", "windows"] : ["deleted", "full"],
+  );
+  if (desktop) {
+    for (const [name, runner] of [
+      ["windows", "windows-2025"],
+      ["android", "ubuntu-24.04"],
+    ]) {
+      const job = data.jobs[name];
+      assert.equal(job["runs-on"], runner);
+      assert(!job.if && job.steps.every((step) => !step.if));
+      const text = job.steps.map((s) => s.run ?? "").join("\n");
+      for (const check of [
+        "node scripts/test-sdk.mjs",
+        "cargo check --locked --offline",
+        "cargo test --locked --offline",
+        name === "windows" ? "cargo build" : "cargo rustc",
+        "GITHUB_WORKFLOW_SHA",
+        "git init --object-format=sha256",
+        name === "windows" ? "msi,nsis" : "assembleRelease",
+      ])
+        assert(text.includes(check));
+    }
+  }
   for (const [key, job] of Object.entries(data.jobs)) {
     assert(
       !Object.hasOwn(job, "permissions") &&
@@ -71,14 +194,12 @@ export function checkWorkflow(data) {
 export async function workflows() {
   const { parse } = await import("yaml");
   const dir = ".github/workflows";
-  assert.deepEqual(readdirSync(dir), ["ci.yml"]);
-  const text = readFileSync(`${dir}/ci.yml`, "utf8");
-  assert(
-    !/:\s*["']?write(?:-all)?\b|pull_request_target|workflow_run|issue_comment|pull_request_review/i.test(
-      text,
-    ),
-  );
-  checkWorkflow(parse(text, { maxAliasCount: 0 }));
+  const files = ["ci.yml", "desktop-ci.yml", "desktop-release.yml"];
+  assert.deepEqual(readdirSync(dir).sort(), files);
+  for (const file of files) {
+    const text = readFileSync(`${dir}/${file}`, "utf8");
+    checkWorkflow(parse(text, { maxAliasCount: 0 }), file);
+  }
 }
 async function query(path) {
   const response = await fetch(`https://api.github.com/repos/${path}`, {

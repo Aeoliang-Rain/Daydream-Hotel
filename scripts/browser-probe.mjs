@@ -43,138 +43,6 @@ const official = await fixture("standard");
 const portable = await fixture("immersive");
 const registry = { apiVersion: 1, generatedAt: new Date().toISOString(), plugins: [official.item] };
 registry.registryContentSha256 = await registryDigest(registry);
-function installNativeBridge(member, rooms) {
-  if (self !== top) return;
-  const params = new URLSearchParams(location.search);
-  const mode = params.get("native");
-  if (!mode) return;
-  const peer = params.has("peer");
-  if (peer && (mode.startsWith("encoding") || mode.startsWith("notify")))
-    member.avatarFileId = crypto.randomUUID();
-  // Model a single native profile, independent of each tab's session storage.
-  const store = sessionStorage;
-  const key = "native-test-profile";
-  const read = () => JSON.parse(localStorage.getItem(key));
-  const write = (destination, connectionGeneration) =>
-    localStorage.setItem(
-      key,
-      JSON.stringify({
-        origin: `https://${destination}.invalid`,
-        headerName: "X-App",
-        connectionGeneration,
-      }),
-    );
-  if (store.mode !== mode) {
-    store.clear();
-    store.mode = mode;
-    store.leaks = "0";
-    if (!peer) write("a", 1);
-  }
-  if (peer && !mode.startsWith("notify")) window.BroadcastChannel = undefined;
-  if (peer && mode.startsWith("notify")) {
-    const observer = new BroadcastChannel("dh_connection");
-    observer.onmessage = ({ data }) => {
-      window.lastPhase = data.phase;
-    };
-  }
-  window.received = [];
-  window.rejected = [];
-  window.trace = [];
-  const { removeItem, setItem, getItem } = Storage.prototype;
-  Storage.prototype.getItem = function (key) {
-    const value = getItem.call(this, key);
-    if (key === "dh_session") window.trace.push(value === null ? "null" : "read");
-    return value;
-  };
-  Storage.prototype.removeItem = function (key) {
-    if (key === "dh_session") {
-      window.trace.push("erase");
-      if (mode === "retained") return;
-    }
-    if (key === "dh_connection_pending") window.trace.push("unlock");
-    removeItem.call(this, key);
-  };
-  Storage.prototype.setItem = function (key, value) {
-    if (key === "dh_session_binding") window.trace.push("bind");
-    if (key === "dh_session") window.trace.push("issue");
-    setItem.call(this, key, value);
-  };
-  const pause = (stage) =>
-    new Promise((resolve) => {
-      store.removeItem("pause");
-      window.paused = stage;
-      window.resume = resolve;
-    });
-  const encode = Response.prototype.arrayBuffer;
-  Response.prototype.arrayBuffer = async function () {
-    if (store.pause === "encoding") await pause("encoding");
-    return encode.call(this);
-  };
-  window.__DAYDREAM_BRIDGE__ = {
-    supportsExpectedConnection: mode !== "legacy",
-    async getConnectionInfo() {
-      const snapshot = read();
-      window.trace.push("info");
-      if (store.pause === "snapshot") await pause("snapshot");
-      return snapshot;
-    },
-    isGateReady() {
-      window.trace.push("ready");
-      return true;
-    },
-    async openConnectionSettings() {
-      store.fenced = String(!!store.getItem("dh_connection_pending"));
-      if (mode.endsWith("cancelled")) return { status: "cancelled" };
-      const next = read().connectionGeneration + 1;
-      write("b", next);
-      if (mode.endsWith("aba")) write("a", next + 1);
-      if (mode.endsWith("exception")) throw Error("interrupted");
-      if (mode === "undefined") return;
-      if (mode.endsWith("interrupted")) return new Promise(() => {});
-      if (mode === "falseCancel") return false;
-      return { status: "updated" };
-    },
-    async request({ path, headers, expectedConnection }) {
-      if (store.pause === "queued") await pause("queued");
-      // Compare and pin in one synchronous step. Only accepted requests see a destination.
-      const target = read();
-      if (
-        !this.isGateReady() ||
-        expectedConnection?.connectionGeneration !== target.connectionGeneration ||
-        expectedConnection.origin !== target.origin ||
-        expectedConnection.headerName !== target.headerName.toLowerCase()
-      ) {
-        window.rejected.push({ path, generation: expectedConnection?.connectionGeneration });
-        return { code: "CONNECTION_CHANGED" };
-      }
-      const old = headers.authorization === "Bearer sample-a";
-      const a = target.connectionGeneration === 1;
-      if (!a && old) store.leaks = String(Number(store.leaks) + 1);
-      window.received.push({ path, old });
-      const me = path.endsWith("/auth/me");
-      if (me && store.pause === "reply") await pause("reply");
-      const data =
-        me || path.endsWith("/members/me")
-          ? member
-          : path.endsWith("/registry")
-            ? rooms
-            : path.includes("lobby-meta")
-              ? { apps: {}, favorites: [] }
-              : [];
-      const payload = a
-        ? { ok: true, data, meta: { hasMore: false, nextCursor: null } }
-        : { ok: false, error: { code: "UNAUTHORIZED", message: "请登录" } };
-      return {
-        status: a ? 200 : 401,
-        headers: {
-          "content-type": "application/json",
-          ...(a && me ? { "x-daydream-session-token": "sample-a" } : {}),
-        },
-        body: new TextEncoder().encode(JSON.stringify(payload)).buffer,
-      };
-    },
-  };
-}
 let useNative = false;
 const profile = mkdtempSync(join(tmpdir(), "browser-suite-"));
 const requests = [];
@@ -299,7 +167,7 @@ const site = createServer(async (req, res) => {
     return;
   }
   const asset = /^\/(?:assets|icons)\/[\w.-]+$/.test(url);
-  const path = asset ? url : "/index.html";
+  const path = asset ? url : useNative ? "/native.html" : "/index.html";
   res.writeHead(200, {
     "content-type": path.endsWith("js")
       ? "application/javascript"
@@ -940,200 +808,20 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await click("卸载本地测试包");
   await poll(async () => !(await enabled("开发沙盒")));
   assert.equal(deletes.length, 7);
-  useNative = true;
-  const bridgeScript = {
-    source: `(${installNativeBridge.toString()})(${JSON.stringify(user)},${JSON.stringify(registry)})`,
-  };
-  await send("Page.addScriptToEvaluateOnNewDocument", bridgeScript);
-  const openPanel = async (mode) => {
-    await click("修改服务端连接设置");
-    await poll(() => enabled("继续设置"));
-    await click("继续设置");
-    await poll(() => evaluate("sessionStorage.fenced"));
-    assert.equal(await evaluate("sessionStorage.fenced"), "true");
-    const cancelled = mode.endsWith("cancelled");
-    const locked = ["exception", "interrupted", "undefined", "falseCancel", "retained"].some(
-      (kind) => mode.endsWith(kind),
-    );
-    if (!locked) await poll(() => evaluate('!sessionStorage.getItem("dh_connection_pending")'));
-    else if (!mode.endsWith("interrupted"))
-      await poll(() => evaluate('document.body.innerText.includes("连接仍被锁定")'));
-    const generation = cancelled ? 1 : mode.endsWith("aba") ? 3 : 2;
-    assert.equal(
-      await evaluate(
-        'JSON.parse(localStorage.getItem("native-test-profile")).connectionGeneration',
-      ),
-      generation,
-    );
-    if (!locked && !cancelled) {
-      const trace = await evaluate("window.trace.join(',')");
-      assert.match(trace, /erase,null,.*?info,bind,ready,unlock/);
-      assert.equal(await evaluate('sessionStorage.getItem("dh_session")'), null);
-      assert.equal(
-        await evaluate("sessionStorage.dh_session_binding"),
-        `https://${generation === 3 ? "a" : "b"}.invalid\nx-app\n${generation}`,
-      );
-    }
-    return { locked, cancelled };
-  };
-  const reloads = {};
-  for (const mode of [
-    "exception",
-    "undefined",
-    "interrupted",
-    "retained",
-    "falseCancel",
-    "updated",
-    "cancelled",
-  ]) {
-    step = `native ${mode}`;
-    await navigate(`/account?native=${mode}`);
-    await poll(() => enabled("修改服务端连接设置"));
-    assert.equal(await evaluate("sessionStorage.dh_session"), "sample-a");
-    const { locked, cancelled } = await openPanel(mode);
-    if (["interrupted", "retained"].includes(mode))
-      assert.equal(await evaluate("sessionStorage.dh_session"), "sample-a");
-    const time = await evaluate("performance.timeOrigin");
-    await evaluate("location.reload()");
-    await poll(() =>
-      evaluate(
-        `performance.timeOrigin!==${time}&&document.readyState==="complete"&&document.body.innerText.includes("修改服务端连接设置")`,
-      ).catch(() => false),
-    );
-    const received = await evaluate("window.received");
-    if (locked) {
-      assert.deepEqual(received, []);
-      assert(await evaluate("!!sessionStorage.dh_connection_pending"));
-      assert(!(await evaluate('window.trace.includes("read")')));
-    } else {
-      assert.deepEqual(received[0], { path: "/api/v1/auth/me", old: cancelled });
-      assert.equal(
-        await evaluate('sessionStorage.getItem("dh_session")'),
-        cancelled ? "sample-a" : null,
-      );
-    }
-    reloads[mode] = await evaluate("Number(sessionStorage.leaks)");
-    assert.equal(reloads[mode], 0);
-  }
+  // The retired JS token bridge cannot initialize the packaged v2 host.
   step = "legacy bridge";
-  await navigate("/account?native=legacy");
-  await poll(() => evaluate('document.body.innerText.includes("请升级原生客户端")'));
-  assert.deepEqual(await evaluate("window.received"), []);
-  assert(!(await evaluate('window.trace.includes("read")')));
-
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  const peer = (expr) => evaluate(expr, undefined, sessionId);
-  await send("Page.enable", {}, sessionId);
-  await send("Page.addScriptToEvaluateOnNewDocument", bridgeScript, sessionId);
-  const crossPage = {};
-  let rejected = 0;
-  for (const mode of [
-    "after-updated",
-    "snapshot-updated",
-    "snapshot-exception",
-    "snapshot-interrupted",
-    "snapshot-cancelled",
-    "snapshot-aba",
-    "encoding-updated",
-    "queued-updated",
-    "reply-updated",
-    "notify-updated",
-    "notify-exception",
-    "notify-interrupted",
-    "notify-cancelled",
-  ]) {
-    step = `cross-page ${mode}`;
-    const [stage] = mode.split("-");
-    const path = `/account?native=${mode}`;
-    await navigate(path);
-    await poll(() => enabled("修改服务端连接设置"));
-    assert.equal(await evaluate("sessionStorage.dh_session"), "sample-a");
-    const url = `${base}${path}&peer`;
-    await send("Page.navigate", { url }, sessionId);
-    await poll(() =>
-      peer(
-        `location.href===${JSON.stringify(url)}&&document.body.innerText.includes("退出登录")`,
-      ).catch(() => false),
-    );
-    assert.equal(await peer("sessionStorage.dh_session"), "sample-a");
-    const start = await peer("performance.timeOrigin");
-    if (stage === "encoding") {
-      await peer(
-        `sessionStorage.pause="encoding";[...document.querySelectorAll("button")].find(b=>b.innerText==="恢复首字头像").click()`,
-      );
-    } else if (stage !== "after" && stage !== "notify") {
-      await peer(`sessionStorage.pause=${JSON.stringify(stage)};location.reload()`);
-    }
-    if (stage !== "after" && stage !== "notify")
-      await poll(() => peer(`window.paused===${JSON.stringify(stage)}`).catch(() => false));
-    const { cancelled } = await openPanel(mode);
-    if (stage === "after") await peer("location.reload()");
-    else if (stage !== "notify") await peer("window.resume()");
-    else if (mode === "notify-interrupted" || cancelled) {
-      const phase = cancelled ? "cancelled" : "opening";
-      await poll(() => peer(`window.lastPhase===${JSON.stringify(phase)}`));
-      await peer(
-        `window.trace.length=0;[...document.querySelectorAll("button")].find(b=>b.innerText==="恢复首字头像").click()`,
-      );
-      if (cancelled) {
-        await poll(() => peer('window.received.some(r=>r.path.endsWith("/members/me")&&r.old)'));
-      } else {
-        await poll(() => peer('document.body.innerText.includes("连接设置中")'));
-        assert(!(await peer('window.trace.includes("read")')));
-        assert(!(await peer('window.received.some(r=>r.path.endsWith("/members/me"))')));
-        await peer("location.reload()");
-      }
-    }
-    if (!["encoding", "notify"].includes(stage))
-      await poll(() =>
-        peer(`performance.timeOrigin!==${start}&&document.readyState==="complete"`).catch(
-          () => false,
-        ),
-      );
-
-    if (cancelled) {
-      await poll(() => peer('document.body.innerText.includes("退出登录")'));
-      assert.equal(await peer("sessionStorage.dh_session"), "sample-a");
-      assert.deepEqual(await peer("window.received[0]"), {
-        path: "/api/v1/auth/me",
-        old: stage === "snapshot",
-      });
-    } else {
-      await poll(() =>
-        peer(
-          '!!sessionStorage.dh_connection_pending && document.body.innerText.includes("成员登录")',
-        ),
-      );
-      assert.equal(await peer('sessionStorage.getItem("dh_session")'), null);
-      assert(
-        !(await peer('window.trace.includes("issue")')) || ["encoding", "notify"].includes(stage),
-      );
-      if (stage === "after") assert(!(await peer('window.trace.includes("read")')));
-      if (stage === "reply")
-        assert.deepEqual(await peer("window.received"), [{ path: "/api/v1/auth/me", old: true }]);
-      else if (stage === "encoding")
-        assert(!(await peer('window.received.some(r=>r.path.endsWith("/members/me"))')));
-      else if (stage !== "notify") assert.deepEqual(await peer("window.received"), []);
-    }
-    const refused = await peer("window.rejected");
-    if (["snapshot", "encoding", "queued"].includes(stage) && !cancelled) {
-      assert.deepEqual(refused, [
-        { path: stage === "encoding" ? "/api/v1/members/me" : "/api/v1/auth/me", generation: 1 },
-      ]);
-      rejected++;
-    } else assert.deepEqual(refused, []);
-    crossPage[mode] =
-      (await peer("Number(sessionStorage.leaks)")) +
-      (await evaluate("Number(sessionStorage.leaks)"));
-    assert.equal(crossPage[mode], 0);
-  }
-  await send("Target.closeTarget", { targetId });
+  useNative = true;
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source:
+      "window.calls=[];window.__DAYDREAM_BRIDGE__=new Proxy({},{get(_,key){calls.push(String(key));return ()=>{throw Error()}}})",
+  });
+  const beforeNative = requests.filter((s) => s.startsWith("/api/")).length;
+  await navigate("/native.html");
+  await poll(() => evaluate('document.body.innerText.includes("无法验证原生宿主")'));
+  assert.deepEqual(await evaluate("window.calls"), []);
+  assert.equal(requests.filter((s) => s.startsWith("/api/")).length, beforeNative);
   assert.deepEqual(unauthorized, []);
   console.log((await send("Browser.getVersion")).product, {
-    oldCredentialsAtNewDestination: reloads,
-    crossPage,
-    rejected,
     legacyBlocked: true,
     clearRecovery: ["competing", "expired", "lost", "pending"],
     blocked,
