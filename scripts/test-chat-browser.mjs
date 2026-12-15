@@ -1336,9 +1336,7 @@ try {
   }
   assert.equal(requests.length, selected);
   assert.equal(statSync(log).size, countBefore);
-  await A.evaluate(
-    'document.querySelector(\'button[aria-label="确认加密并发送"]\').click()',
-  );
+  await A.evaluate("document.querySelector('button[aria-label=\"确认加密并发送\"]').click()");
   await wait(
     () =>
       query("select count(*)::int as n from chat_media_uploads where status='LINKED'").then(
