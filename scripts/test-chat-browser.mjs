@@ -443,7 +443,22 @@ try {
   assert.equal(bounded[0], 1);
   assert([1009, 1006].includes(bounded[1]));
   const b = await login(B, "member_alpha");
-  const other = await login(C, "admin");
+  await B.evaluate("c.close()");
+  const again = await login(B, "member_alpha");
+  assert.deepEqual(again, b, "re-login must preserve both identity keys and device ID");
+  async function joinDevice(browser) {
+    const candidate = await login(browser, "admin");
+    assert.equal(await browser.evaluate("c.status"), "waiting");
+    assert.equal(await browser.evaluate('c.request("recalibrate").catch(e=>e.status)'), 403);
+    const row = await A.evaluate(
+      `c.request("trust").then(rs=>rs.find(r=>r.deviceId==="${candidate.deviceId}"))`,
+    );
+    assert.equal(row.status, "pending");
+    await A.evaluate(`c.review(${JSON.stringify(row)},"approve")`);
+    await browser.evaluate("c.close();start()");
+    return candidate;
+  }
+  const other = await joinDevice(C);
   assert.equal(a.userId, other.userId);
   assert.notEqual(a.deviceId, other.deviceId);
   assert.notEqual(a.userId, b.userId);
@@ -962,7 +977,7 @@ try {
   const delayed = await post(A, "delayed");
   await expire();
   const D = await browser(edge, "new-device");
-  const entrant = await login(D, "admin");
+  const entrant = await joinDevice(D);
   assert.equal(await D.evaluate("c.views.some(v=>!!v.clear)"), false);
   await B.evaluate("c.sync().then(()=>true)");
   await readable(B, delayed, "delayed");
@@ -991,7 +1006,10 @@ try {
   };
   await B.send("Page.navigate", { url: `${origin}/chat` });
   await clickMoreMenu(B, "安全与设备");
-  await clickButton(B, "显示安全码");
+  await waitFor(
+    B,
+    `(()=>{const d=document.querySelector('details');if(!d)return false;d.open=true;const btn=[...d.querySelectorAll('button')].find(b=>b.textContent.includes('核对 ')&&!b.disabled);if(!btn)return false;btn.click();return true})()`,
+  );
   const digits = 'document.querySelector("output")?.textContent.replace(/ /g,"")';
   await waitFor(B, `(${digits})?.length===60`);
   const previousCode = await B.evaluate(digits);
@@ -1004,10 +1022,13 @@ try {
     await A.evaluate(`c.request("devices/${entrant.deviceId}/mailbox/1").catch(e=>e.code)`),
     "RECIPIENT_REVOKED",
   );
-  const notice = 'document.body.innerText.includes("设备列表已变更，请重新核对 60 位安全码")';
+  const notice = 'document.body.innerText.includes("设备有变化，请查看安全与设备")';
   await waitFor(B, notice);
   assert(await B.evaluate(`!(${digits})&&!document.body.innerText.includes("已核验")`));
-  await clickButton(B, "显示安全码");
+  await waitFor(
+    B,
+    `(()=>{const d=document.querySelector('details');if(!d)return false;d.open=true;const btn=[...d.querySelectorAll('button')].find(b=>b.textContent.includes('核对 ')&&!b.disabled);if(!btn)return false;btn.click();return true})()`,
+  );
   await waitFor(B, `(${digits})?.length===60`);
   assert.notEqual(await B.evaluate(digits), previousCode);
   await clickButton(B, "确认已核对");
@@ -1200,7 +1221,7 @@ try {
   apiInfo("101 messages: 5/5 restored across pages, rollback and sending state verified");
 
   const E = await browser(edge, "history-device", "/protocol.html");
-  const recoveryDevice = await login(E, "admin");
+  const recoveryDevice = await joinDevice(E);
   assert.equal(recoveryDevice.userId, a.userId);
   assert.notEqual(recoveryDevice.deviceId, a.deviceId);
   assert.equal(await E.evaluate(cached), 0);
@@ -1210,7 +1231,8 @@ try {
     [latest],
   );
   await E.send("Page.navigate", { url: `${origin}/chat` });
-  await clickMoreMenu(E, "安全与设备");
+  await E.send("Page.navigate", { url: `${origin}/account?tab=backup` });
+  await waitFor(E, 'document.querySelector("#panel-settings-chat")!==null');
   const choose = async (id, phrase) => {
     await waitFor(
       E,
@@ -1225,7 +1247,7 @@ try {
     })()`);
     await clickButton(E, "解锁历史");
   };
-  const dialogText = "document.querySelector('[role=\"dialog\"]')?.innerText";
+  const dialogText = "document.querySelector('#panel-settings-chat')?.innerText";
   const indexCount = `new Promise((resolve,reject)=>{
     const open=indexedDB.open("daydream-chat");
     open.onerror=()=>reject(open.error);
@@ -1243,7 +1265,7 @@ try {
     );
     assert(
       await E.evaluate(
-        `!!document.querySelector('[role="dialog"] [role="alert"]') && !!document.querySelector('input[aria-label="恢复口令"]').value`,
+        `!!document.querySelector('#panel-settings-chat [role="alert"]') && !!document.querySelector('input[aria-label="恢复口令"]').value`,
       ),
     );
     assert.equal(await E.evaluate(indexCount), 0);
@@ -1256,7 +1278,8 @@ try {
   await choose(latest, passA);
   await waitFor(E, `${dialogText}?.includes("已恢复 5/5")`);
   assert.equal(await E.evaluate(indexCount), 5);
-  await clickButton(E, "完成");
+  await E.send("Page.navigate", { url: `${origin}/chat` });
+  await waitFor(E, 'document.querySelector("textarea")!==null');
   const pageCount = `[...document.querySelectorAll('[role="log"] article')].filter(el=>el.innerText.includes("${marker}-history-")).length`;
   for (let n = 0; n < 2; n++) {
     await waitFor(E, `document.querySelectorAll('[role="log"] article').length===100`);
@@ -1279,16 +1302,22 @@ try {
       );
     }
   }
-  await clickMoreMenu(E, "安全与设备");
+  await E.send("Page.navigate", { url: `${origin}/account?tab=backup` });
+  await waitFor(E, 'document.querySelector("#panel-settings-chat")!==null');
   await choose(one, passA);
   await waitFor(E, `${dialogText}?.includes("已恢复 1/1")`);
   await choose(alternative, passB);
   await waitFor(E, `${dialogText}?.includes("已恢复 5/5")`);
-  await clickButton(E, "完成");
+  await E.send("Page.navigate", { url: `${origin}/chat` });
+  await waitFor(E, 'document.querySelector("textarea")!==null');
+  await waitFor(E, `document.querySelectorAll('[role="log"] article').length===100`);
+  await clickButton(E, "加载更早消息");
+  await waitFor(E, `${pageCount}===5`);
   await A.evaluate(`c.action("${historyIds[0]}","recall")`);
   await A.evaluate(`c.action("${historyIds[1]}","delete")`);
   await waitFor(E, `${pageCount}===3`);
-  await clickMoreMenu(E, "安全与设备");
+  await E.send("Page.navigate", { url: `${origin}/account?tab=backup` });
+  await waitFor(E, 'document.querySelector("#panel-settings-chat")!==null');
   await choose(latest, passA);
   await waitFor(
     E,
@@ -1306,6 +1335,49 @@ try {
   apiInfo(
     "Settings: 105 messages, 5/5 restored, earlier page and reload readable, recall and deletion excluded",
   );
+  await A.evaluate(`(()=>{
+ const request=c.request.bind(c);
+ window.barrier=new Promise(resolve=>{window.resumeSend=resolve});
+ c.request=async(...args)=>{if(args[0]==="messages"){window.inFlight=true;await barrier}return request(...args)};
+ for(let i=1;i<=3;i++)c.enqueue({kind:"text",markdown:"${marker}-queued-"+i},[]);
+ })()`);
+  await waitFor(A, "window.inFlight&&c.outbox.length===3&&c.outbox.every(row=>row.saved)");
+  assert.equal(await A.evaluate("new Set(c.outbox.map(row=>row.id)).size"), 3);
+  await A.evaluate("window.resumeSend()");
+  await waitFor(A, "!c.outbox.length");
+  assert.deepEqual(
+    await A.evaluate(
+      `c.views.map(v=>v.clear?.markdown).filter(x=>x?.startsWith("${marker}-queued-"))`,
+    ),
+    [1, 2, 3].map((i) => `${marker}-queued-${i}`),
+  );
+  apiInfo("Three queued messages accepted before first ACK and delivered once in order");
+  await pg.query(
+    "INSERT INTO users(instance_id,oidc_issuer,oidc_subject,username,display_name,email) VALUES($1,$2,'restore-subject','member_restore','Restore','restore@example.test')",
+    [instanceId, config.oidcIssuerUrl],
+  );
+  const oldInstall = await browser(chrome, "old-install", "/protocol.html");
+  const replacement = await browser(edge, "replacement", "/protocol.html");
+  const previous = await login(oldInstall, "member_restore");
+  const incoming = await login(replacement, "member_restore");
+  assert.equal(await oldInstall.evaluate('c.request("trust/recovery").catch(e=>e.status)'), 403);
+  await replacement.evaluate("c.requestRecovery()");
+  const restore = await A.evaluate(
+    `c.request("trust/recovery").then(rs=>rs.find(r=>r.deviceId==="${incoming.deviceId}"))`,
+  );
+  assert.equal(restore.status, "recovery");
+  await A.evaluate(`c.review(${JSON.stringify(restore)},"reset")`);
+  const activeIds = async () =>
+    (
+      await query(
+        "select device_id from chat_device_keys where user_id=$1 and revoked_at is null",
+        [previous.userId],
+      )
+    ).map((r) => r.device_id);
+  assert.deepEqual(await activeIds(), [previous.deviceId]);
+  await replacement.evaluate("c.close();start()");
+  assert.deepEqual(await activeIds(), [incoming.deviceId]);
+  apiInfo("Replacement consumed administrator approval and revoked the old device atomically");
   await audit();
   cpSync(resolve("apps/web/dist"), site, { recursive: true });
   const manifest = join(site, "manifest.webmanifest");

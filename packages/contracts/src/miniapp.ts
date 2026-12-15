@@ -7,9 +7,10 @@ import {
   canonicalPolicyJcs,
   normalizeNetPermissions,
 } from "./egress.js";
+import { LimitRequirementsSchema, compatibleRequirements } from "./limits.js";
 
 export const PROTOCOL_VERSION = 3 as const;
-export const SDK_VERSION = "3.0.0" as const;
+export const SDK_VERSION = "3.1.0" as const;
 
 export const MINIAPP_ACCENT_PRESETS = [
   "amber",
@@ -699,7 +700,7 @@ export async function computePermissionsPolicyHash(
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export const MiniAppPluginManifestSchema = z
+export const MiniAppManifestFields = z
   .object({
     slug: PluginAppSlugSchema,
     roomCode: displayText(16)
@@ -774,8 +775,13 @@ export const MiniAppPluginManifestSchema = z
       .refine((c) => unique([...c.required, ...c.optional]))
       .optional(),
     wasi: WasiBuildSpecSchema.optional(),
+    requirements: LimitRequirementsSchema.optional(),
   })
   .strict();
+export const MiniAppPluginManifestSchema = MiniAppManifestFields.refine(
+  (v) => compatibleRequirements(v.sdk, v.requirements),
+  "限额声明需要 SDK 3.1 或更高版本",
+);
 export type MiniAppManifest = z.infer<typeof MiniAppPluginManifestSchema>;
 export const ForgeBuildContextSchema = z
   .object({
@@ -787,7 +793,7 @@ export const ForgeBuildContextSchema = z
       .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
     immutableRepoId: z.string().regex(/^[1-9][0-9]*$/),
     slug: PluginAppSlugSchema,
-    version: MiniAppPluginManifestSchema.shape.version,
+    version: MiniAppManifestFields.shape.version,
     sourceCommitSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
     builderDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   })
@@ -841,7 +847,7 @@ const hashes = {
   cssSha256: digest,
   cssBytes: z.number().int().min(0).max(262144),
 };
-export const PluginRegistryItemSchema = MiniAppPluginManifestSchema.extend({
+export const PluginRegistryItemSchema = MiniAppManifestFields.extend({
   ...hashes,
   wasmAssets: wasmAssetMetaList.optional(),
   releaseDir: z
@@ -861,7 +867,7 @@ export const PluginBundleDtoSchema = z
   .object({
     apiVersion: z.literal(1),
     slug: PluginAppSlugSchema,
-    version: MiniAppPluginManifestSchema.shape.version,
+    version: MiniAppManifestFields.shape.version,
     ...hashes,
     wasmAssets: wasmAssetBundleList.optional(),
     code: z.string().min(1).max(524288),
@@ -923,7 +929,7 @@ const common = {
   localAppUuid: z
     .string()
     .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
-  version: MiniAppPluginManifestSchema.shape.version,
+  version: MiniAppManifestFields.shape.version,
   platforms: z
     .array(z.enum(["web", "pwa", "windows", "android", "ios-pwa"]))
     .nonempty()
@@ -989,6 +995,7 @@ export const CatalogTier1Schema = z
 export const PackageTier2Schema = z
   .object({
     ...common,
+    requirements: LimitRequirementsSchema.optional(),
     instanceId: token,
     kid: token,
     description: label(300),
@@ -1016,6 +1023,7 @@ export const PackageTier2Schema = z
   })
   .strict()
   .refine(matchesRuntime)
+  .refine((v) => compatibleRequirements(v.sdkRange, v.requirements))
   .refine(({ assets, wasiVersion, capabilities }) => {
     if (!unique(assets.map((a) => a.path))) return false;
     let js = 0;
@@ -1216,6 +1224,7 @@ export function resolveCatalogMetadata(
     packageManifestSize: 1,
   };
   const manifestBase: Omit<z.infer<typeof PackageTier2Schema>, "assets"> = {
+    ...(manifest.requirements ? { requirements: manifest.requirements } : {}),
     instanceId: ctx.instanceId,
     sourceId: ctx.sourceId,
     localAppUuid: ctx.localAppUuid,

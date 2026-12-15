@@ -1332,6 +1332,30 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     }
   }, 20000);
 
+  it("shares a server-enforced ceiling across concurrent single and batch writes", async () => {
+    const snapshot = await fromApp("/api/v1/miniapps/limits", { headers: { Cookie: adminCookie } });
+    expect(await snapshot.json()).toMatchObject({
+      data: { maxCollectionRecords: 10000, maxUploadBytes: 5 * 1048576 },
+    });
+    const coll = "/api/v1/storage/batch-v2/collections/limited";
+    const writes = await Promise.all(
+      [false, true].map((batch) =>
+        fromApp(`${coll}${batch ? "/batch" : ""}?maxRecords=1`, {
+          method: "POST",
+          headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+          body: JSON.stringify(
+            batch
+              ? { operations: [{ op: "create", data: { title: "b" } }] }
+              : { data: { title: "a" } },
+          ),
+        }),
+      ),
+    );
+    expect(writes.filter((r) => r.ok)).toHaveLength(1);
+    expect(await writes.find((r) => !r.ok)?.json()).toMatchObject({
+      error: { code: "RECORD_QUOTA_EXCEEDED" },
+    });
+  });
   it("supports atomic collection batches and idempotent record creation", async () => {
     const coll = "/api/v1/storage/batch-v2/collections/items";
     const jsonHeaders = (cookie: string) => ({

@@ -1,10 +1,12 @@
 import {
   type CommandDeclaration,
   CommandDeclarationSchema,
+  type EffectiveLimits,
   WASI_SUPERVISOR_CSP,
   type WasiCommandOutput,
   type WasiRuntimeVersion,
   buildCommandInvocation,
+  defaultLimits,
   inspectWasm,
 } from "@daydream/contracts";
 
@@ -171,7 +173,7 @@ function toBytes(value: unknown): Uint8Array | null {
 
 // No guest script, URLs or dynamically generated JS enter either execution context.
 // Components are lowered to a single core compute module during packaging.
-const workerProgram = String.raw`
+const workerProgram = (stdoutLimit: number) => String.raw`
 let api,version,gen,memory,fs,handles,dirty,vfs;
 const send=(fields)=>postMessage({...fields,execGeneration:gen});
 const view=()=>new DataView((api.memory||memory).buffer);
@@ -418,7 +420,7 @@ async function runWasiCommand(m){
   feedStderr(bytes);
  }
  function appendStdout(bytes){
-  if(stdoutLen+bytes.length>8388608) fail("PAYLOAD_TOO_LARGE",{maxBytes:8388608,stream:"stdout"});
+  if(stdoutLen+bytes.length>${stdoutLimit}) fail("PAYLOAD_TOO_LARGE",{maxBytes:${stdoutLimit},stream:"stdout"});
   stdoutChunks.push(bytes.slice());
   stdoutLen+=bytes.length;
  }
@@ -723,7 +725,7 @@ async function runWasiCommand(m){
   const fd=Number(id);
   const h=fds.get(fd);
   let remaining=-1;
-  if(fd===1) remaining=8388608-stdoutLen;
+  if(fd===1) remaining=${stdoutLimit}-stdoutLen;
   else if(fd===2) remaining=262144-stderrRaw;
   else if(h && (h.kind==="file"||h.kind==="stream") && h.dir==="out"){
    const out=writeMap.get(h.name);
@@ -1015,7 +1017,7 @@ onmessage=async({data:m})=>{
 };
 `;
 
-const supervisor = String.raw`
+const supervisor = (stdoutLimit: number) => String.raw`
 const bootNonce=document.currentScript.dataset.nonce;
 addEventListener("message",function receive(e){
  if(e.source!==parent||e.ports.length!==1||e.data!==bootNonce)return;
@@ -1043,7 +1045,7 @@ addEventListener("message",function receive(e){
   port.postMessage({type:"WASI_RESULT",execGeneration:gen,callId:callId,slotId:slotId,ok:false,code:code});
  }
  function spawnSlot(slot){
-  const worker=new Worker("data:text/javascript;charset=utf-8,"+encodeURIComponent(${JSON.stringify(workerProgram)}));
+  const worker=new Worker("data:text/javascript;charset=utf-8,"+encodeURIComponent(${JSON.stringify(workerProgram(stdoutLimit))}));
   slot.worker=worker;
   const transfers=[];
   const mods=[];
@@ -1113,7 +1115,7 @@ addEventListener("message",function receive(e){
    try{
     if(m.wasmBytes instanceof ArrayBuffer) modulesStore.set(m.modulePath||"main.wasm",new Uint8Array(m.wasmBytes).slice());
    }catch(err){}
-   legacyWorker=new Worker("data:text/javascript;charset=utf-8,"+encodeURIComponent(${JSON.stringify(workerProgram)}));
+   legacyWorker=new Worker("data:text/javascript;charset=utf-8,"+encodeURIComponent(${JSON.stringify(workerProgram(stdoutLimit))}));
    legacyWorker.onmessage=function(event){ port.postMessage(event.data); };
    legacyWorker.onerror=function(){ port.postMessage({type:"WASI_RESULT",ok:false,code:"INVALID_WASM_MODULE",execGeneration:gen}); };
    legacyWorker.postMessage(m,m.wasmBytes instanceof ArrayBuffer?[m.wasmBytes]:[]);
@@ -1259,6 +1261,7 @@ export class WasiSupervisorFrame {
     modules: Uint8Array,
     policy: Policy,
     files?: Files,
+    limits?: Readonly<EffectiveLimits>,
   );
   constructor(
     localAppUuid: string,
@@ -1266,6 +1269,7 @@ export class WasiSupervisorFrame {
     modules: ReadonlyMap<string, ModuleEntry> | Record<string, ModuleEntry> | WasiSupervisorOptions,
     policy: Policy,
     files?: Files,
+    limits?: Readonly<EffectiveLimits>,
   );
   constructor(
     localAppUuid: string,
@@ -1277,6 +1281,7 @@ export class WasiSupervisorFrame {
       | WasiSupervisorOptions,
     policy: Policy,
     files: Files = new Map(),
+    private readonly limits: Readonly<EffectiveLimits> = defaultLimits,
   ) {
     if (!authorized(policy, "wasi.compute") || !["preview1", "0.2"].includes(version)) {
       throw commandError("CAPABILITY_UNAVAILABLE");
@@ -1422,7 +1427,7 @@ export class WasiSupervisorFrame {
       window.addEventListener("message", handshake);
     });
     void this.ready.catch(() => {});
-    frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${WASI_SUPERVISOR_CSP}"><script data-nonce="${this.nonce}">${supervisor}<\/script>`;
+    frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${WASI_SUPERVISOR_CSP}"><script data-nonce="${this.nonce}">${supervisor(this.limits.maxCommandOutputBytes)}<\/script>`;
     document.body.appendChild(frame);
   }
 
@@ -1468,7 +1473,7 @@ export class WasiSupervisorFrame {
       if (declaredPages !== undefined && declaredPages !== pages) {
         throw Error("INVALID_WASM_MODULE");
       }
-      if (pages > 1024) throw Error("INVALID_WASM_MODULE");
+      if (pages > this.limits.maxWasmPages) throw Error("INVALID_WASM_MODULE");
       if (
         typeof WebAssembly !== "undefined" &&
         typeof WebAssembly.validate === "function" &&
@@ -1881,7 +1886,7 @@ export class WasiSupervisorFrame {
     }
     if (this.closed) throw commandError("PERMISSION_DENIED_BY_USER", "WASI 已关闭");
     if (this.isRevoked()) throw commandError("PERMISSION_DENIED", "WASI 权限已撤销");
-    if (this.pendingRuns.size >= 2) {
+    if (this.pendingRuns.size >= this.limits.maxConcurrentCommands) {
       throw commandError("COMPUTE_CONCURRENCY_LIMIT", "计算并发已达上限");
     }
     const normalized = this.normalizeRunCommand(input, argsOrOptions, maybeOptions);
@@ -2330,9 +2335,14 @@ export class WasiSupervisorFrame {
         execGeneration: this.execGeneration,
       });
     } catch {
-      /* Channel may already be closed. */
+      this.destroyFrame();
+      return;
     }
-    this.destroyFrame();
+    // Allow a normal close to acknowledge worker termination. Revocation and timeouts
+    // tear down immediately, and a missing acknowledgement cannot leave the frame alive.
+    if (reason === "room_closed") {
+      this.unmountTimer = window.setTimeout(() => this.destroyFrame(), 50);
+    } else this.destroyFrame();
   }
 
   private destroyFrame() {

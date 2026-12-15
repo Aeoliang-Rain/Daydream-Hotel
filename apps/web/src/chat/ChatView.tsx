@@ -42,7 +42,6 @@ import {
   Document20Regular,
   ErrorCircle20Regular,
   LockClosed20Regular,
-  NavigationRegular as MenuIcon,
   MoreHorizontal20Regular,
   Open20Regular,
   Pin20Regular,
@@ -51,13 +50,14 @@ import {
   Star20Filled,
   Star20Regular,
 } from "@fluentui/react-icons";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useAppMenu } from "../shell/AppMenuDrawer.js";
 import { MemberAvatar } from "../shell/MemberAvatar.js";
+import { OverlayBoundary } from "../shell/OverlayBoundary";
 import { Markdown } from "./Markdown";
 import { PlainText } from "./PlainText.js";
-import { ChatClient, type View } from "./client";
+import { ChatClient, type TrustRequest, type View } from "./client";
 import { type Device, safetyBinding } from "./crypto";
 import { placeholder } from "./history";
 import { openMedia, preflight } from "./media";
@@ -281,7 +281,11 @@ function Media({ id, item, evicted }: { id: string; item: Attachment; evicted: b
   );
 }
 
-export default function ChatView() {
+export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" | "admin" } = {}) {
+  const [applications, setApplications] = useState<TrustRequest[]>([]);
+  const [confirm, setConfirm] = useState<string>();
+  const writer = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
   const [client, setClient] = useState<ChatClient>();
   const [, update] = useState(0);
   const [error, setErrorMessage] = useState("");
@@ -385,7 +389,53 @@ export default function ChatView() {
     }
   };
 
-  const select = (list: FileList) => {
+  const picker = (
+    window as Window & {
+      daydreamChatFiles?: {
+        onmessage: ((e: MessageEvent<string>) => void) | null;
+        postMessage: (s: string) => void;
+      };
+    }
+  ).daydreamChatFiles;
+  useEffect(
+    () => () => {
+      if (picker && client) picker.onmessage = null;
+    },
+    [picker, client],
+  );
+  const pickFiles = () => {
+    if (!picker) {
+      input.current?.click();
+      return;
+    }
+    if (picker.onmessage) return;
+    let chunks: Uint8Array<ArrayBuffer>[] = [];
+    const result: File[] = [];
+    picker.onmessage = (event) => {
+      try {
+        const value = event.data;
+        if (value.startsWith("chunk:")) {
+          chunks.push(Uint8Array.from(atob(value.slice(6)), (x) => x.charCodeAt(0)));
+          return;
+        }
+        if (value.startsWith("{")) {
+          const { name, mime } = JSON.parse(value) as { name: string; mime: string };
+          result.push(new File(chunks, name, { type: mime }));
+          chunks = [];
+          return;
+        }
+        picker.onmessage = null;
+        if (value === "done") select(result);
+        else if (value !== "cancel")
+          setErrorMessage("无法读取附件，请选择最多 4 件、合计不超过 10 MiB 的文件");
+      } catch {
+        picker.onmessage = null;
+        setErrorMessage("选择附件失败，请重试");
+      }
+    };
+    picker.postMessage("pick");
+  };
+  const select = (list: FileList | File[]) => {
     try {
       const next = [...files, ...list];
       preflight(next);
@@ -396,10 +446,11 @@ export default function ChatView() {
     }
   };
 
-  const send = () =>
-    run(async () => {
+  const send = () => {
+    if (composing.current) return;
+    try {
       if (!client || !canWrite || (!text.trim() && !files.length)) return;
-      await client.send(
+      client.enqueue(
         {
           kind: "text",
           markdown: text,
@@ -418,7 +469,11 @@ export default function ChatView() {
       setText("");
       setFiles([]);
       setReplyId(undefined);
-    });
+      setErrorMessage("");
+    } catch (e) {
+      setErrorMessage(e instanceof Error ? e.message : "无法加入发送队列");
+    }
+  };
 
   const action = (v: View, op: string, active?: boolean) =>
     run(async () => client?.action(v.message.messageId, op, active));
@@ -481,7 +536,22 @@ export default function ChatView() {
   }, [shown, code]);
 
   useEffect(() => {
-    if (!settings || !client || !client.session || !client.history) return;
+    if (!client || client.status !== "online" || mode === "chat") return;
+    if (mode === "admin") {
+      if (!client.session?.admin) return;
+      let mounted = true;
+      void client.request<TrustRequest[]>("trust/recovery").then(
+        (rows) => {
+          if (mounted) setApplications(rows);
+        },
+        () => {
+          if (mounted) setSecurityError("读取申请失败");
+        },
+      );
+      return () => {
+        mounted = false;
+      };
+    }
     let live = true;
     void client.listBackups().then(
       (list) => {
@@ -494,7 +564,7 @@ export default function ChatView() {
     return () => {
       live = false;
     };
-  }, [settings, client]);
+  }, [mode, client, client?.status]);
 
   useEffect(() => {
     if (wasEarlier.current && !earlier) {
@@ -527,6 +597,213 @@ export default function ChatView() {
     },
     [],
   );
+  useLayoutEffect(() => {
+    const el = writer.current;
+    if (!el || !client?.status) return;
+    const fit = () => {
+      if (!text) {
+        el.rows = 1;
+        return;
+      }
+      const style = window.getComputedStyle(el);
+      const lh = Number.parseFloat(style.lineHeight) || 24;
+      const padding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      const limit = Math.min(
+        window.innerWidth < 768 ? 5 : 8,
+        Math.floor(((window.visualViewport?.height ?? window.innerHeight) * 0.3 - padding) / lh),
+      );
+      el.rows = 1;
+      el.rows = Math.max(1, Math.min(limit, Math.ceil((el.scrollHeight - padding - 1) / lh)));
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    window.visualViewport?.addEventListener("resize", fit);
+    return () => {
+      window.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("resize", fit);
+    };
+  }, [text, client?.status]);
+  useEffect(() => {
+    const log = logRef.current;
+    if (log && client?.outbox.length && !earlier) log.scrollTop = log.scrollHeight;
+  }, [client?.outbox.length, earlier]);
+  if (client?.waiting)
+    return (
+      <Card className="m-auto max-w-md p-6">
+        <h2 className="text-lg font-semibold">确认新设备</h2>
+        <p>
+          {client.waiting.status === "recovery"
+            ? "已向管理员提交恢复申请"
+            : client.waiting.status === "pending"
+              ? "请在可信设备的「安全与设备」里批准这台设备。"
+              : "申请已结束，可重新发起。"}
+        </p>
+        <p className="break-all text-sm">本机编号 {deviceId}</p>
+        <Button appearance="primary" onClick={reconnect}>
+          检查审批状态
+        </Button>
+        {client.waiting.status === "pending" && (
+          <Button onClick={() => run(() => client.requestRecovery())}>
+            所有可信设备均不可用，申请管理员恢复
+          </Button>
+        )}
+        {["pending", "recovery"].includes(client.waiting.status) && (
+          <Button onClick={() => run(() => client.requestRecovery(true))}>取消申请</Button>
+        )}
+        {error && <p role="alert">{error}</p>}
+      </Card>
+    );
+  if (mode !== "chat")
+    return (
+      <Card className="gap-4 p-5">
+        {client?.status !== "online" ? (
+          <p>{shownError || "正在验证本机身份…"}</p>
+        ) : mode === "backup" ? (
+          <>
+            {" "}
+            <section className="flex flex-col gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">只读加密历史备份</h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  仅备份本页可读消息和附件密钥。请妥善保管恢复口令，口令不会上传。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <label htmlFor="chat-backup-batch" className="text-xs font-medium text-foreground">
+                  备份批次
+                </label>
+                <Select
+                  id="chat-backup-batch"
+                  aria-label="选择备份批次"
+                  disabled={busy || !canWrite}
+                  value={archiveId}
+                  onChange={(_, data) => {
+                    setArchiveId(data.value);
+                    setRecovery(undefined);
+                    setSecurityError("");
+                  }}
+                >
+                  <option value="">最新备份（验证失败时停止）</option>
+                  {backups.map((b) => (
+                    <option key={b.archiveId} value={b.archiveId}>
+                      {new Date(b.createdAt).toLocaleString()} · {b.archiveId.slice(0, 8)}
+                    </option>
+                  ))}
+                </Select>
+                <label htmlFor="chat-backup-pass" className="text-xs font-medium text-foreground">
+                  恢复口令
+                </label>
+                <Input
+                  id="chat-backup-pass"
+                  type="password"
+                  autoComplete="new-password"
+                  aria-label="恢复口令"
+                  disabled={busy || !canWrite}
+                  placeholder="至少 12 位"
+                  value={pass}
+                  onChange={(_, data) => {
+                    setRecovery(undefined);
+                    setPass(data.value);
+                  }}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    icon={<LockClosed20Regular />}
+                    disabled={busy || !canWrite}
+                    onClick={() =>
+                      run(async () => {
+                        if (!client) return;
+                        setRecovery(undefined);
+                        await client.backup(pass);
+                        setBackups(await client.listBackups());
+                        setArchiveId("");
+                        setPass("");
+                      }, setSecurityError)
+                    }
+                  >
+                    加密备份
+                  </Button>
+                  <Button
+                    appearance="primary"
+                    icon={<ArrowUndo20Regular />}
+                    disabled={busy || !canWrite}
+                    onClick={() =>
+                      run(async () => {
+                        if (!client) return;
+                        setRecovery(undefined);
+                        const result = await client.unlock(pass, archiveId);
+                        setRecovery(result);
+                        setPass("");
+                      }, setSecurityError)
+                    }
+                  >
+                    解锁历史
+                  </Button>
+                </div>
+              </div>
+              {recovery && (
+                <MessageBar intent={recovery.restored === recovery.total ? "success" : "warning"}>
+                  <MessageBarBody>
+                    批次 {recovery.archiveId?.slice(0, 8) ?? "未知"} · 已恢复 {recovery.restored}/
+                    {recovery.total} 条只读消息。
+                    {recovery.restored !== recovery.total &&
+                      `已撤回 ${recovery.recalled} 条，管理员删除 ${recovery.admin_deleted} 条，服务端未保留 ${recovery.not_retained} 条。`}
+                    {recovery.restored > 0 && "可在公屏中加载更早消息查看。"}
+                  </MessageBarBody>
+                </MessageBar>
+              )}
+            </section>
+          </>
+        ) : (
+          session?.admin && (
+            <>
+              <h2 className="text-lg font-semibold">设备恢复</h2>
+              <p>
+                只处理已无法使用任何可信设备的成员。请通过可信渠道核实本人和新设备编号。批准会撤销旧设备，不会解密历史消息。
+              </p>
+              {!applications.length && <p>暂无待处理申请</p>}
+              {applications.map((row) => (
+                <Card key={row.id}>
+                  <strong>{memberName(row.userId)}</strong>
+                  <p className="break-all">新设备 {row.deviceId}</p>
+                  <p>申请时间 {new Date(row.createdAt).toLocaleString()}</p>
+                  <Button
+                    disabled={busy}
+                    onClick={() =>
+                      run(async () => {
+                        await client.review(row, "decline");
+                        setApplications((items) => items.filter((x) => x.id !== row.id));
+                      }, setSecurityError)
+                    }
+                  >
+                    拒绝
+                  </Button>
+                  <Button
+                    disabled={busy}
+                    appearance="primary"
+                    onClick={() => {
+                      if (confirm !== row.id) {
+                        setConfirm(row.id);
+                        return;
+                      }
+                      void run(async () => {
+                        await client.review(row, "reset");
+                        setApplications((items) => items.filter((x) => x.id !== row.id));
+                      }, setSecurityError);
+                    }}
+                  >
+                    {confirm === row.id
+                      ? "确认已核实，批准换机（新机接入时撤销旧设备）"
+                      : "审核恢复申请"}
+                  </Button>
+                </Card>
+              ))}
+            </>
+          )
+        )}
+        {securityError && <p role="alert">{securityError}</p>}
+      </Card>
+    );
 
   return (
     <>
@@ -545,23 +822,23 @@ export default function ChatView() {
         }}
       >
         <header className="flex min-h-12 shrink-0 items-center gap-1.5 border-b border-border bg-card px-2 pt-[env(safe-area-inset-top,0px)] sm:gap-2 sm:px-3">
-          <Button
-            appearance="subtle"
+          <button
+            type="button"
+            className="dh-brand flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left md:hidden"
             aria-label="打开导航菜单"
-            aria-haspopup="dialog"
-            icon={<MenuIcon />}
             onClick={() => appMenu?.openMenu()}
-            className="!min-h-11 !min-w-11 md:hidden"
-          />
-          <h1 className="min-w-0 flex-1 truncate text-base font-semibold tracking-[-0.015em] text-foreground">
+          >
+            <img src="./icons/icon.svg" width="36" height="36" alt="" />
+            <span className="min-w-0 truncate text-sm font-semibold">
+              Daydream Hotel
+              <span className="block text-xs font-normal text-muted-foreground">加密公屏</span>
+            </span>
+          </button>
+          <h1 className="hidden min-w-0 flex-1 truncate text-base font-semibold md:block">
             加密公屏
           </h1>
+
           <div className="flex shrink-0 items-center gap-1">
-            {changed && (
-              <FluentBadge color="danger" appearance="filled" size="small">
-                需核对
-              </FluentBadge>
-            )}
             <FluentBadge
               color={connection.error ? "danger" : connection.spinning ? "warning" : "success"}
               appearance="tint"
@@ -588,41 +865,43 @@ export default function ChatView() {
                 className="!min-h-11 !min-w-11"
               />
             )}
-            <Menu>
-              <MenuTrigger disableButtonEnhancement>
-                <Button
-                  appearance="subtle"
-                  aria-label="更多操作"
-                  title="更多"
-                  icon={<MoreHorizontal20Regular />}
-                  className="!min-h-11 !min-w-11"
-                />
-              </MenuTrigger>
-              <MenuPopover>
-                <MenuList>
-                  <MenuItem
-                    icon={<ShieldCheckmark20Regular />}
-                    disabled={!inspectable}
-                    onClick={() => {
-                      setArchiveId("");
-                      setRecovery(undefined);
-                      setSecurityError("");
-                      setSettings(true);
-                    }}
-                  >
-                    安全与设备
-                  </MenuItem>
-                  <MenuDivider />
-                  <MenuItem
-                    icon={<ArrowClockwise20Regular />}
-                    disabled={busy || !client}
-                    onClick={reconnect}
-                  >
-                    重新连接
-                  </MenuItem>
-                </MenuList>
-              </MenuPopover>
-            </Menu>
+            <OverlayBoundary name="聊天选项">
+              <Menu>
+                <MenuTrigger disableButtonEnhancement>
+                  <Button
+                    appearance="subtle"
+                    aria-label="更多操作"
+                    title="更多"
+                    icon={<MoreHorizontal20Regular />}
+                    className="!min-h-11 !min-w-11"
+                  />
+                </MenuTrigger>
+                <MenuPopover>
+                  <MenuList>
+                    <MenuItem
+                      icon={<ShieldCheckmark20Regular />}
+                      disabled={!inspectable}
+                      onClick={() => {
+                        setArchiveId("");
+                        setRecovery(undefined);
+                        setSecurityError("");
+                        setSettings(true);
+                      }}
+                    >
+                      安全与设备
+                    </MenuItem>
+                    <MenuDivider />
+                    <MenuItem
+                      icon={<ArrowClockwise20Regular />}
+                      disabled={busy || !client}
+                      onClick={reconnect}
+                    >
+                      重新连接
+                    </MenuItem>
+                  </MenuList>
+                </MenuPopover>
+              </Menu>
+            </OverlayBoundary>
           </div>
         </header>
 
@@ -631,11 +910,41 @@ export default function ChatView() {
             ref={logRef}
             role="log"
             aria-label="加密公屏消息流"
-            className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-3 py-2 sm:px-4 sm:py-3"
+            className="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto px-3 py-2 sm:px-4 sm:py-3"
           >
+            {client?.notice && (
+              <MessageBar intent="warning">
+                <MessageBarBody>
+                  {client.notice.status === "registered"
+                    ? "已添加可信设备"
+                    : client.notice.status === "recovery"
+                      ? "有设备申请管理员恢复"
+                      : "已撤销设备"}{" "}
+                  · {client.notice.deviceId.slice(0, 8)}
+                  <Button
+                    onClick={() => {
+                      setSettings(true);
+                      void client.acknowledge();
+                    }}
+                  >
+                    查看设备
+                  </Button>
+                  <Button appearance="subtle" onClick={() => void client.acknowledge()}>
+                    知道了
+                  </Button>
+                </MessageBarBody>
+              </MessageBar>
+            )}
+            {client?.requests.some((x) => x.status === "pending") && (
+              <MessageBar intent="info">
+                <MessageBarBody>
+                  有新设备等待确认 <Button onClick={() => setSettings(true)}>查看申请</Button>
+                </MessageBarBody>
+              </MessageBar>
+            )}
             {changed && (
               <MessageBar intent="warning">
-                <MessageBarBody>设备列表已变更，请重新核对 60 位安全码</MessageBarBody>
+                <MessageBarBody>设备有变化，请查看安全与设备</MessageBarBody>
               </MessageBar>
             )}
             {connection.error && client?.statusError && views.length > 0 && (
@@ -798,71 +1107,81 @@ export default function ChatView() {
                       className={`group relative flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%] ${own ? "items-end" : "items-start"}`}
                     >
                       {canMenu && (
-                        <Menu
-                          open={menuMessageId === m.messageId}
-                          onOpenChange={(_: unknown, data: { open: boolean }) =>
-                            setMenuMessageId(data.open ? m.messageId : undefined)
-                          }
-                        >
-                          <MenuTrigger disableButtonEnhancement>
-                            <Button
-                              appearance="subtle"
-                              size="small"
-                              aria-label="消息操作"
-                              title="更多操作"
-                              icon={<MoreHorizontal20Regular />}
-                              className={`absolute top-0 z-10 !min-h-11 !min-w-11 opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100 ${own ? "-left-12" : "-right-12"}`}
-                            />
-                          </MenuTrigger>
-                          <MenuPopover>
-                            <MenuList>
-                              <MenuItem
-                                icon={m.starredByMe ? <Star20Filled /> : <Star20Regular />}
-                                disabled={!canWrite || busy}
-                                onClick={() => action(v, "star", !m.starredByMe)}
+                        <OverlayBoundary name="消息操作">
+                          <Menu
+                            open={menuMessageId === m.messageId}
+                            onOpenChange={(_: unknown, data: { open: boolean }) =>
+                              setMenuMessageId(data.open ? m.messageId : undefined)
+                            }
+                          >
+                            <MenuTrigger disableButtonEnhancement>
+                              <Button
+                                className="!absolute !min-w-0 !w-1 !min-h-0 !h-1 !p-0 opacity-0 focus-visible:!h-10 focus-visible:!w-auto focus-visible:!px-2 focus-visible:opacity-100"
+                                aria-label="消息操作"
+                                onKeyDown={(event) => {
+                                  if (
+                                    event.key === "ContextMenu" ||
+                                    (event.shiftKey && event.key === "F10")
+                                  ) {
+                                    event.preventDefault();
+                                    setMenuMessageId(m.messageId);
+                                  }
+                                }}
                               >
-                                {m.starredByMe ? "取消标星" : "标星"}
-                              </MenuItem>
-                              {c?.kind === "text" && (
+                                消息操作
+                              </Button>
+                            </MenuTrigger>
+
+                            <MenuPopover>
+                              <MenuList>
                                 <MenuItem
-                                  icon={<ArrowReply20Regular />}
+                                  icon={m.starredByMe ? <Star20Filled /> : <Star20Regular />}
                                   disabled={!canWrite || busy}
-                                  onClick={() => setReplyId(v.message.messageId)}
+                                  onClick={() => action(v, "star", !m.starredByMe)}
                                 >
-                                  引用
+                                  {m.starredByMe ? "取消标星" : "标星"}
                                 </MenuItem>
-                              )}
-                              {own && Date.now() - Date.parse(m.createdAt) <= 120000 && (
-                                <MenuItem
-                                  icon={<ArrowUndo20Regular />}
-                                  disabled={!canWrite || busy}
-                                  onClick={() => action(v, "recall")}
-                                >
-                                  撤回
-                                </MenuItem>
-                              )}
-                              {admin && (
-                                <>
-                                  <MenuDivider />
+                                {c?.kind === "text" && (
                                   <MenuItem
-                                    icon={<Pin20Regular />}
+                                    icon={<ArrowReply20Regular />}
                                     disabled={!canWrite || busy}
-                                    onClick={() => action(v, "pin", !m.pinned)}
+                                    onClick={() => setReplyId(v.message.messageId)}
                                   >
-                                    {m.pinned ? "取消置顶" : "置顶"}
+                                    引用
                                   </MenuItem>
+                                )}
+                                {own && Date.now() - Date.parse(m.createdAt) <= 120000 && (
                                   <MenuItem
-                                    icon={<Delete20Regular />}
+                                    icon={<ArrowUndo20Regular />}
                                     disabled={!canWrite || busy}
-                                    onClick={() => action(v, "delete")}
+                                    onClick={() => action(v, "recall")}
                                   >
-                                    删除
+                                    撤回
                                   </MenuItem>
-                                </>
-                              )}
-                            </MenuList>
-                          </MenuPopover>
-                        </Menu>
+                                )}
+                                {admin && (
+                                  <>
+                                    <MenuDivider />
+                                    <MenuItem
+                                      icon={<Pin20Regular />}
+                                      disabled={!canWrite || busy}
+                                      onClick={() => action(v, "pin", !m.pinned)}
+                                    >
+                                      {m.pinned ? "取消置顶" : "置顶"}
+                                    </MenuItem>
+                                    <MenuItem
+                                      icon={<Delete20Regular />}
+                                      disabled={!canWrite || busy}
+                                      onClick={() => action(v, "delete")}
+                                    >
+                                      删除
+                                    </MenuItem>
+                                  </>
+                                )}
+                              </MenuList>
+                            </MenuPopover>
+                          </Menu>
+                        </OverlayBoundary>
                       )}
                       {firstInGroup && (
                         <div
@@ -964,6 +1283,29 @@ export default function ChatView() {
                 </Fragment>
               );
             })}
+            {!earlier &&
+              client?.outbox.map((row) => (
+                <div
+                  className="ml-auto max-w-[85%] shrink-0 rounded-xl bg-secondary px-3 py-2 [overflow-wrap:anywhere]"
+                  key={row.id}
+                >
+                  {row.payload.kind === "text" && (
+                    <div className="whitespace-pre-wrap">{row.payload.markdown}</div>
+                  )}
+                  {row.files.map((f) => f.name).join("、")}{" "}
+                  <span className="text-xs text-muted-foreground">{row.status}</span>
+                  {row.status === "发送失败" && (
+                    <>
+                      <Button size="small" onClick={() => client.retryItem(row)}>
+                        重试
+                      </Button>
+                      <Button size="small" onClick={() => run(() => client.discard(row))}>
+                        取消
+                      </Button>
+                    </>
+                  )}
+                </div>
+              ))}
           </div>
         </div>
 
@@ -1022,11 +1364,19 @@ export default function ChatView() {
               </Button>
             </div>
           )}
-          <div className="relative">
+          <div className="flex min-w-0 items-end gap-1">
             <Textarea
+              ref={writer}
+              rows={1}
+              onCompositionStart={() => {
+                composing.current = true;
+              }}
+              onCompositionEnd={() => {
+                composing.current = false;
+              }}
               aria-label="加密消息"
-              className="w-full !min-h-20 !pb-12 !pl-12 !pr-14"
-              resize="vertical"
+              className="dh-composer min-w-0 flex-1"
+              resize="none"
               placeholder="输入消息，或粘贴、拖入文件"
               value={text}
               onChange={(_, data) => setText(data.value)}
@@ -1046,7 +1396,7 @@ export default function ChatView() {
                 }
               }}
             />
-            <div className="absolute bottom-1.5 left-1.5">
+            <div className="order-first shrink-0">
               <input
                 ref={input}
                 type="file"
@@ -1063,17 +1413,20 @@ export default function ChatView() {
                 aria-label="选择附件"
                 title="选择附件"
                 disabled={!canWrite}
-                onClick={() => input.current?.click()}
+                onClick={pickFiles}
                 className="!min-h-11 !min-w-11"
               />
             </div>
-            <div className="absolute bottom-1.5 right-1.5">
+            <div className="shrink-0">
               <Button
                 appearance="primary"
                 icon={<Send20Regular />}
-                aria-label={busy ? "处理中…" : files.length ? "确认加密并发送" : "发送"}
-                title={busy ? "处理中…" : files.length ? "确认加密并发送" : "发送"}
-                disabled={!canWrite || busy || (!text.trim() && !files.length)}
+                aria-label={files.length ? "确认加密并发送" : "发送"}
+                title="发送"
+                onPointerDown={(event) => {
+                  if (document.activeElement === writer.current) event.preventDefault();
+                }}
+                disabled={!canWrite || (!text.trim() && !files.length)}
                 onClick={() => void send()}
                 className="!min-h-11 !min-w-11"
               />
@@ -1114,12 +1467,36 @@ export default function ChatView() {
             安全与设备
           </DrawerHeaderTitle>
         </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4 overflow-y-auto pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <DrawerBody className="dh-inset-body flex flex-col gap-4 overflow-y-auto">
+          {client?.requests
+            .filter((x) => x.status === "pending")
+            .map((req) => (
+              <Card key={req.id}>
+                <strong>新设备请求</strong>
+                <p className="break-all">请核对新机编号 {req.deviceId}</p>
+                <span>{new Date(req.createdAt).toLocaleString()}</span>
+                <div className="flex gap-2">
+                  <Button
+                    disabled={busy}
+                    appearance="primary"
+                    onClick={() => run(() => client.review(req, "approve"), setSecurityError)}
+                  >
+                    批准
+                  </Button>
+                  <Button
+                    disabled={busy}
+                    onClick={() => run(() => client.review(req, "deny"), setSecurityError)}
+                  >
+                    拒绝
+                  </Button>
+                </div>
+              </Card>
+            ))}
           <section className="flex flex-col gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-foreground">成员设备</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                按成员查看当前活跃设备。本机不可吊销，己方其他设备可立即吊销。
+              <h2 className="text-sm font-semibold text-foreground">我的设备</h2>
+              <p className="text-xs text-muted-foreground">
+                普通退出登录会保留本机密钥。移除会删除本机密钥，重新加入需要审批，请先在设置备份重要消息。
               </p>
             </div>
             {deviceGroups.length === 0 ? (
@@ -1127,46 +1504,66 @@ export default function ChatView() {
                 暂无可用的设备信息。
               </p>
             ) : (
-              deviceGroups.map((group) => (
-                <div
-                  key={group.userId}
-                  className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <MemberAvatar
-                      displayName={memberName(group.userId)}
-                      avatarUrl={memberAvatar(group.userId)}
-                      size="sm"
-                    />
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-foreground">
-                        {memberName(group.userId)}
-                      </div>
-                      <div className="truncate font-mono text-xs text-muted-foreground">
-                        @{memberMap.get(group.userId)?.username ?? "未知账号"}
+              deviceGroups
+                .filter((group) => group.userId === me)
+                .map((group) => (
+                  <div
+                    key={group.userId}
+                    className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <MemberAvatar
+                        displayName={memberName(group.userId)}
+                        avatarUrl={memberAvatar(group.userId)}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-foreground">
+                          {memberName(group.userId)}
+                        </div>
+                        <div className="truncate font-mono text-xs text-muted-foreground">
+                          @{memberMap.get(group.userId)?.username ?? "未知账号"}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    {group.devices.map((device) => {
-                      const isCurrent = device.deviceId === deviceId;
-                      return (
-                        <div
-                          key={device.deviceId}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="truncate font-mono text-xs text-muted-foreground">
-                              {device.deviceId.slice(0, 8)}
-                            </span>
-                            {isCurrent && (
-                              <FluentBadge color="brand" appearance="tint" size="small">
-                                本机
-                              </FluentBadge>
-                            )}
-                          </div>
-                          {device.userId === me ? (
-                            !isCurrent && (
+                    <div className="flex flex-col gap-1.5">
+                      {group.devices.map((device) => {
+                        const isCurrent = device.deviceId === deviceId;
+                        return (
+                          <div
+                            key={device.deviceId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate font-mono text-xs text-muted-foreground">
+                                {device.deviceId.slice(0, 8)}
+                              </span>
+                              {isCurrent && (
+                                <FluentBadge color="brand" appearance="tint" size="small">
+                                  本机
+                                </FluentBadge>
+                              )}
+                            </div>
+                            {isCurrent ? (
+                              <Button
+                                size="small"
+                                disabled={busy || !canWrite || !!client?.outbox.length}
+                                onClick={() => {
+                                  if (confirm !== device.deviceId) {
+                                    setConfirm(device.deviceId);
+                                    return;
+                                  }
+                                  void run(async () => {
+                                    await client?.revoke(device.deviceId);
+                                    setSettings(false);
+                                  }, setSecurityError);
+                                }}
+                              >
+                                {confirm === device.deviceId
+                                  ? "确认撤销并删除本机密钥"
+                                  : "移除此设备"}
+                              </Button>
+                            ) : (
                               <Button
                                 size="small"
                                 appearance="subtle"
@@ -1179,188 +1576,97 @@ export default function ChatView() {
                               >
                                 吊销
                               </Button>
-                            )
-                          ) : (
-                            <Button
-                              size="small"
-                              appearance="subtle"
-                              disabled={busy || !canWrite}
-                              onClick={() =>
-                                run(async () => {
-                                  if (client) setShown(await client.showSafety(device.userId));
-                                }, setSecurityError)
-                              }
-                            >
-                              显示安全码
-                            </Button>
-                          )}
-                        </div>
-                      );
-                    })}
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))
+                ))
             )}
           </section>
 
-          <Divider />
-
-          <section className="flex flex-col gap-3">
-            <div>
-              <h2 className="text-sm font-semibold text-foreground">60 位安全码核对</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                与对方当面核对 60 位安全码；设备列表变更后需要重新核对。
-              </p>
-            </div>
-            {changed && (
-              <MessageBar intent="warning">
-                <MessageBarBody>设备列表已变更，请重新核对 60 位安全码</MessageBarBody>
-              </MessageBar>
-            )}
-            {code ? (
-              <div className="flex flex-col gap-3">
-                <div className="text-xs text-muted-foreground">
-                  正在与 {memberName(code.peer)} 核对安全码
-                </div>
-                <output
-                  aria-label="60 位安全码"
-                  className="grid grid-cols-2 gap-1.5 sm:grid-cols-3"
+          <details>
+            <summary className="cursor-pointer py-3 font-semibold">高级安全设置</summary>
+            {deviceGroups
+              .filter((group) => group.userId !== me)
+              .map((group) => (
+                <Button
+                  key={group.userId}
+                  disabled={busy || !canWrite}
+                  onClick={() =>
+                    run(async () => {
+                      if (client) setShown(await client.showSafety(group.userId));
+                    }, setSecurityError)
+                  }
                 >
-                  {codeGroups.map(({ id, group }) => (
-                    <span
-                      key={id}
-                      className="rounded-md border border-border bg-card px-2 py-1.5 text-center font-mono text-sm tracking-widest tabular-nums"
-                    >
-                      {group}
-                    </span>
-                  ))}
-                </output>
-                {verified ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FluentBadge color="success" appearance="tint">
-                      <Checkmark20Regular />
-                      <span>已核验</span>
-                    </FluentBadge>
-                    <span className="text-xs text-muted-foreground">
-                      已确认与 {memberName(code.peer)} 的安全码一致
-                    </span>
+                  核对 {memberName(group.userId)}
+                </Button>
+              ))}
+
+            <section className="flex flex-col gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">60 位安全码核对</h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  安全码用于当面确认对方公钥和设备列表，防止陌生设备冒充对方。设备变更后需重新核对。
+                </p>
+              </div>
+              {changed && (
+                <MessageBar intent="warning">
+                  <MessageBarBody>设备列表已变更，请重新核对 60 位安全码</MessageBarBody>
+                </MessageBar>
+              )}
+              {code ? (
+                <div className="flex flex-col gap-3">
+                  <div className="text-xs text-muted-foreground">
+                    正在与 {memberName(code.peer)} 核对安全码
                   </div>
-                ) : (
-                  <Button
-                    appearance="primary"
-                    icon={<Checkmark20Regular />}
-                    disabled={busy || !canWrite}
-                    onClick={() =>
-                      run(async () => {
-                        await client?.confirmSafety(code.peer, code.binding);
-                      }, setSecurityError)
-                    }
+                  <output
+                    aria-label="60 位安全码"
+                    className="grid grid-cols-2 gap-1.5 sm:grid-cols-3"
                   >
-                    确认已核对
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <p className="rounded-md border border-border bg-secondary px-3 py-2 text-xs text-muted-foreground">
-                在成员设备列表中选择“显示安全码”生成 60 位安全码。
-              </p>
-            )}
-          </section>
+                    {codeGroups.map(({ id, group }) => (
+                      <span
+                        key={id}
+                        className="rounded-md border border-border bg-card px-2 py-1.5 text-center font-mono text-sm tracking-widest tabular-nums"
+                      >
+                        {group}
+                      </span>
+                    ))}
+                  </output>
+                  {verified ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FluentBadge color="success" appearance="tint">
+                        <Checkmark20Regular />
+                        <span>已核验</span>
+                      </FluentBadge>
+                      <span className="text-xs text-muted-foreground">
+                        已确认与 {memberName(code.peer)} 的安全码一致
+                      </span>
+                    </div>
+                  ) : (
+                    <Button
+                      appearance="primary"
+                      icon={<Checkmark20Regular />}
+                      disabled={busy || !canWrite}
+                      onClick={() =>
+                        run(async () => {
+                          await client?.confirmSafety(code.peer, code.binding);
+                        }, setSecurityError)
+                      }
+                    >
+                      确认已核对
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <p className="rounded-md border border-border bg-secondary px-3 py-2 text-xs text-muted-foreground">
+                  选择成员后可当面核对设备安全码。
+                </p>
+              )}
+            </section>
+          </details>
 
-          <Divider />
-
-          <section className="flex flex-col gap-3">
-            <div>
-              <h2 className="text-sm font-semibold text-foreground">只读加密历史备份</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                仅备份本页可读消息和附件密钥。请妥善保管恢复口令，口令不会上传。
-              </p>
-            </div>
-            <div className="flex flex-col gap-2">
-              <label htmlFor="chat-backup-batch" className="text-xs font-medium text-foreground">
-                备份批次
-              </label>
-              <Select
-                id="chat-backup-batch"
-                aria-label="选择备份批次"
-                disabled={busy || !canWrite}
-                value={archiveId}
-                onChange={(_, data) => {
-                  setArchiveId(data.value);
-                  setRecovery(undefined);
-                  setSecurityError("");
-                }}
-              >
-                <option value="">最新备份（验证失败时停止）</option>
-                {backups.map((b) => (
-                  <option key={b.archiveId} value={b.archiveId}>
-                    {new Date(b.createdAt).toLocaleString()} · {b.archiveId.slice(0, 8)}
-                  </option>
-                ))}
-              </Select>
-              <label htmlFor="chat-backup-pass" className="text-xs font-medium text-foreground">
-                恢复口令
-              </label>
-              <Input
-                id="chat-backup-pass"
-                type="password"
-                autoComplete="new-password"
-                aria-label="恢复口令"
-                disabled={busy || !canWrite}
-                placeholder="至少 12 位"
-                value={pass}
-                onChange={(_, data) => {
-                  setRecovery(undefined);
-                  setPass(data.value);
-                }}
-              />
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  icon={<LockClosed20Regular />}
-                  disabled={busy || !canWrite}
-                  onClick={() =>
-                    run(async () => {
-                      if (!client) return;
-                      setRecovery(undefined);
-                      await client.backup(pass);
-                      setBackups(await client.listBackups());
-                      setArchiveId("");
-                      setPass("");
-                    }, setSecurityError)
-                  }
-                >
-                  加密备份
-                </Button>
-                <Button
-                  appearance="primary"
-                  icon={<ArrowUndo20Regular />}
-                  disabled={busy || !canWrite}
-                  onClick={() =>
-                    run(async () => {
-                      if (!client) return;
-                      setRecovery(undefined);
-                      const result = await client.unlock(pass, archiveId);
-                      setRecovery(result);
-                      setPass("");
-                    }, setSecurityError)
-                  }
-                >
-                  解锁历史
-                </Button>
-              </div>
-            </div>
-            {recovery && (
-              <MessageBar intent={recovery.restored === recovery.total ? "success" : "warning"}>
-                <MessageBarBody>
-                  批次 {recovery.archiveId?.slice(0, 8) ?? "未知"} · 已恢复 {recovery.restored}/
-                  {recovery.total} 条只读消息。
-                  {recovery.restored !== recovery.total &&
-                    `已撤回 ${recovery.recalled} 条，管理员删除 ${recovery.admin_deleted} 条，服务端未保留 ${recovery.not_retained} 条。`}
-                  {recovery.restored > 0 && "可在公屏中加载更早消息查看。"}
-                </MessageBarBody>
-              </MessageBar>
-            )}
-          </section>
           {securityError && (
             <MessageBar intent="error" politeness="assertive" role="alert">
               <MessageBarBody>{securityError}</MessageBarBody>

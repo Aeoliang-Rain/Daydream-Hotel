@@ -1,6 +1,38 @@
-# Daydream Hotel 小程序开发者指南（SDK 3.0）
+# Daydream Hotel 小程序开发者指南（SDK 3.1）
 
-本文面向纯前端小程序作者，说明 SDK 3.0 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
+本文面向纯前端小程序作者，说明 SDK 3.1 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
+
+## 按可用额度启动
+
+有硬性要求时，在作者清单中增加以下字段。声明要求最低兼容版本为 3.1，旧版精确钉住 3.0.0 的包需由作者确认兼容范围并重新签名。普通 3.0 大范围清单可保持原样。
+
+```json
+{
+  "sdk": "^3.1.0",
+  "requirements": {
+    "limits": {
+      "requiredMin": { "maxCollectionRecords": 5000 },
+      "preferredMin": { "maxNetConcurrency": 4 },
+      "selfMax": { "maxVaultKeys": 100 }
+    }
+  }
+}
+```
+
+要求随详细清单签名，摘要绑定目录项。必需值不足时宿主在执行代码前拦截。期望值不足时允许在实际额度下运行。自限值只可收紧。小程序仍需经过权限校验，资源占用、请求频率和数据量也会影响实际可用量。
+
+```ts
+import { env } from "@daydream/sdk";
+
+const snapshot = env.getLimits();
+const parallel = snapshot.values.maxNetConcurrency ?? 1;
+const unsubscribe = env.onLimitsChanged(next => {
+  console.info(next.revision, next.values.maxNetConcurrency);
+});
+env.onBeforeUnmount(() => unsubscribe());
+```
+
+返回的对象和数值表已冻结。`revision` 用于比较有效值是否变化，`unavailable` 列出未获得有效数值的字段。详见[范围、单位和部署示例](operations.md)。网络或权限状态请另外查询对应能力接口。
 
 ## 1. 环境与工程结构
 
@@ -121,7 +153,7 @@ pnpm miniapp:build tea-time
 
 ### 3.1 `@daydream/sdk`（`.` 入口）
 
-运行时导出：`SDK_VERSION`、`PROTOCOL_VERSION`、`DaydreamError`、`isDaydreamError`、`env`、`user`、`members`、`kv`、`collection`、`files`、`social`、`host`、`net`、`compute`、`permissions`、`vault`、`media`、`audio`、`notifications`、`location`、`clipboard`、`display`、`haptics`。`SDK_VERSION` 为 `"3.0.0"`，`PROTOCOL_VERSION` 为 `3`。同时导出 TypeScript 类型：`GuestErrorCode`、`GuestErrorDetails`、`GuestErrorIssue`、`DaydreamErrorOptions`、`GuestEnvSnapshot`、`GuestLaunchContext`、`GuestAppInfo`、`GuestSafeArea`、`DeclaredEndpoint`、`FormFactor`、`ComputeProgressEvent`、`KvValue` 与各 KV 选项、`CollectionRecord`/`CollectionHandle` 与各集合选项、`FilePickOptions`/`FilesApi`、`AnnounceOptions`、`HostCapsuleOptions`/`HostConfirmOptions`/`HostClipboard`、`NetApi`/`NetRequestInit`/`NetResponse`/`NetAccessStatus`、`ComputeApi`/`ComputeRun`/`ComputeResult`/`ComputeOutput`/`ComputeProgress`/`ComputeAccessStatus`、`ActivityEventDto`、`CollectionRecordDto`、`CollectionEvent`、`CollectionAccessPolicy`、`CollectionOrderBy`、`CollectionPatchMode`、`CollectionSortType`、`CurrentUserDto`、`MemberSummary`、`GuestTheme`、`KvScope`、`PickedFile`、`UploadedFileDto`、`ShareCardRpcInput`/`ShareCardRpcResult`。公共 API 快照位于 `packages/sdk/api-snapshot.json`，由 `pnpm check:sdk-api` 校验导出键集合与排序；修改 SDK 导出必须同步更新快照。
+运行时导出：`SDK_VERSION`、`PROTOCOL_VERSION`、`DaydreamError`、`isDaydreamError`、`env`、`user`、`members`、`kv`、`collection`、`files`、`social`、`host`、`net`、`compute`、`permissions`、`vault`、`media`、`audio`、`notifications`、`location`、`clipboard`、`display`、`haptics`。`SDK_VERSION` 为 `"3.1.0"`，`PROTOCOL_VERSION` 为 `3`。同时导出 TypeScript 类型：`GuestErrorCode`、`GuestErrorDetails`、`GuestErrorIssue`、`DaydreamErrorOptions`、`GuestEnvSnapshot`、`GuestLaunchContext`、`GuestAppInfo`、`GuestSafeArea`、`DeclaredEndpoint`、`FormFactor`、`ComputeProgressEvent`、`KvValue` 与各 KV 选项、`CollectionRecord`/`CollectionHandle` 与各集合选项、`FilePickOptions`/`FilesApi`、`AnnounceOptions`、`HostCapsuleOptions`/`HostConfirmOptions`/`HostClipboard`、`NetApi`/`NetRequestInit`/`NetResponse`/`NetAccessStatus`、`ComputeApi`/`ComputeRun`/`ComputeResult`/`ComputeOutput`/`ComputeProgress`/`ComputeAccessStatus`、`ActivityEventDto`、`CollectionRecordDto`、`CollectionEvent`、`CollectionAccessPolicy`、`CollectionOrderBy`、`CollectionPatchMode`、`CollectionSortType`、`CurrentUserDto`、`MemberSummary`、`GuestTheme`、`KvScope`、`PickedFile`、`UploadedFileDto`、`ShareCardRpcInput`/`ShareCardRpcResult`。公共 API 快照位于 `packages/sdk/api-snapshot.json`，由 `pnpm check:sdk-api` 校验导出键集合与排序；修改 SDK 导出必须同步更新快照。
 
 #### `env`
 

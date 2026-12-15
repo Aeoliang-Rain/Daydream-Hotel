@@ -24,6 +24,7 @@ import {
 } from "@daydream/contracts";
 import { createRoute, z } from "@hono/zod-openapi";
 import { type SQL, and, asc, count, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { deploymentLimits } from "../../config.js";
 import type { AppDatabase } from "../../db/index.js";
 import * as schema from "../../db/schema/index.js";
 import { AppException, assertJsonbSize, ok, okPaginated } from "../../lib/http.js";
@@ -37,11 +38,19 @@ import {
   subscribeCollectionEvents,
 } from "./events.js";
 
-const MAX_COLLECTION_RECORDS = 10000;
-const MAX_FILTER_BYTES = 8 * 1024;
-const MAX_FILTER_KEYS = 16;
-const MAX_FILTER_IN_ITEMS = 50;
-const MAX_CURSOR_LENGTH = 2048;
+type Policy = ReturnType<typeof deploymentLimits>;
+function queryLimits(c: { req: { query: (key: string) => string | undefined } }, policy: Policy) {
+  const clamp = (
+    key: "maxFilterBytes" | "maxFilterKeys" | "maxFilterInItems" | "maxCursorLength",
+  ) => collectionCeiling(policy[key], c.req.query(key));
+  return {
+    ...policy,
+    maxFilterBytes: clamp("maxFilterBytes"),
+    maxFilterKeys: clamp("maxFilterKeys"),
+    maxFilterInItems: clamp("maxFilterInItems"),
+    maxCursorLength: clamp("maxCursorLength"),
+  };
+}
 const FILTER_PATH_SEGMENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const DATA_ORDER_BY_PATTERN =
   /^data\.[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,2}$/;
@@ -237,7 +246,14 @@ function kvSlotCondition(appSlug: string, scope: KvScope, ownerUserId: string | 
   )!;
 }
 
+function collectionCeiling(max: number, requested?: string) {
+  return requested && /^[1-9]\d{0,6}$/.test(requested) ? Math.min(max, Number(requested)) : max;
+}
+async function lockCollection(tx: AppDatabase, slug: string, collection: string) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${slug}),hashtext(${collection}))`);
+}
 async function assertCollectionQuota(
+  quota: number,
   tx: AppDatabase,
   appSlug: string,
   collection: string,
@@ -251,8 +267,8 @@ async function assertCollectionQuota(
         eq(schema.miniappRecords.collection, collection),
       ),
     );
-  if (Number(row?.n ?? 0) >= MAX_COLLECTION_RECORDS) {
-    throw new AppException("RECORD_QUOTA_EXCEEDED", "集合记录数量已达 10000 条上限");
+  if (Number(row?.n ?? 0) >= quota) {
+    throw new AppException("RECORD_QUOTA_EXCEEDED", `集合记录数量已达 ${quota} 条上限`);
   }
 }
 
@@ -403,7 +419,7 @@ function compileComparison(
   return validationError("比较操作数仅支持数值或字符串");
 }
 
-function compileFilterField(path: string, raw: unknown): SQL[] {
+function compileFilterField(limits: Policy, path: string, raw: unknown): SQL[] {
   const segments = parseFilterPath(path);
   const extracted = extractPathSql(segments);
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -425,7 +441,8 @@ function compileFilterField(path: string, raw: unknown): SQL[] {
       compiled.push(sql`${extracted} <> ${jsonbParam(operand)}`);
     } else if (key === "$in") {
       if (!Array.isArray(operand)) validationError("$in 操作数必须为数组");
-      if (operand.length > MAX_FILTER_IN_ITEMS) validationError("$in 操作数最多支持 50 项");
+      if (operand.length > limits.maxFilterInItems)
+        validationError(`$in 操作数最多支持 ${limits.maxFilterInItems} 项`);
       if (operand.length === 0) {
         compiled.push(sql`false`);
       } else {
@@ -447,10 +464,10 @@ function compileFilterField(path: string, raw: unknown): SQL[] {
   return compiled;
 }
 
-function compileFilter(rawFilter: string | undefined): SQL[] {
+function compileFilter(limits: Policy, rawFilter: string | undefined): SQL[] {
   if (rawFilter === undefined) return [];
-  if (Buffer.byteLength(rawFilter, "utf8") > MAX_FILTER_BYTES) {
-    validationError("filter 超出 8KB 上限");
+  if (Buffer.byteLength(rawFilter, "utf8") > limits.maxFilterBytes) {
+    validationError(`filter 超出 ${limits.maxFilterBytes} 字节上限`);
   }
   let parsed: unknown = null;
   try {
@@ -462,10 +479,11 @@ function compileFilter(rawFilter: string | undefined): SQL[] {
     validationError("filter 参数必须是 JSON 键值对象");
   }
   const entries = Object.entries(parsed as Record<string, unknown>);
-  if (entries.length > MAX_FILTER_KEYS) validationError("filter 条件数量最多 16 个");
+  if (entries.length > limits.maxFilterKeys)
+    validationError(`filter 条件数量最多 ${limits.maxFilterKeys} 个`);
   const conditions: SQL[] = [];
   for (const [path, value] of entries) {
-    conditions.push(...compileFilterField(path, value));
+    conditions.push(...compileFilterField(limits, path, value));
   }
   return conditions;
 }
@@ -489,19 +507,20 @@ function buildSortProjection(segments: readonly string[], sortType: "string" | "
   return sql`CASE WHEN jsonb_typeof(${extracted}) = 'string' THEN ${extractedText} END`;
 }
 
-function encodeCollectionCursor(cursor: CollectionCursorV2): string {
+function encodeCollectionCursor(limits: Policy, cursor: CollectionCursorV2): string {
   const encoded = Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
-  if (encoded.length > MAX_CURSOR_LENGTH) {
+  if (encoded.length > limits.maxCursorLength) {
     throw new AppException("PAYLOAD_TOO_LARGE", "分页游标超出长度上限");
   }
   return encoded;
 }
 
 function decodeCollectionCursor(
+  limits: Policy,
   raw: string,
   expected: { orderBy: string; sortType: "string" | "number"; order: "asc" | "desc" },
 ): CollectionCursorV2 {
-  if (raw.length === 0 || raw.length > MAX_CURSOR_LENGTH || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+  if (raw.length === 0 || raw.length > limits.maxCursorLength || !/^[A-Za-z0-9_-]+$/.test(raw)) {
     validationError("分页游标格式无效");
   }
   let parsed: unknown = null;
@@ -632,6 +651,11 @@ function buildCursorPredicate(
 export function createMiniAppsModule() {
   const router = createOpenApiRouter();
 
+  router.get("/miniapps/limits", (c) => {
+    requireAuthUser(c);
+    c.header("Cache-Control", "private, no-store");
+    return ok(c, deploymentLimits(c.get("config")));
+  });
   // 1. 大堂个人常用收藏
   router.openapi(
     createRoute({
@@ -920,6 +944,11 @@ export function createMiniAppsModule() {
         }
         c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
         assertJsonbSize(body.value, "键值 JSONB");
+        if (
+          Buffer.byteLength(JSON.stringify(body.value)) >
+          deploymentLimits(c.get("config")).maxKvBytes
+        )
+          throw new AppException("PAYLOAD_TOO_LARGE", "键值超出实例上限");
         const ownerUserId = body.scope === "user" ? user.id : null;
         const expectedVersion = body.ifAbsent ? 0 : body.expectedVersion;
         const slotCond = kvSlotCondition(appSlug, body.scope, ownerUserId, key);
@@ -1114,13 +1143,14 @@ export function createMiniAppsModule() {
         }
         const aclCondition = readAclCondition(user);
         if (aclCondition) conditions.push(aclCondition);
-        conditions.push(...compileFilter(query.filter));
+        const limits = queryLimits(c, deploymentLimits(c.get("config")));
+        conditions.push(...compileFilter(limits, query.filter));
 
         const dataSegments = parseDataOrderBy(query.orderBy);
         const projection = dataSegments ? buildSortProjection(dataSegments, query.sortType) : null;
 
         if (query.cursor) {
-          const cursor = decodeCollectionCursor(query.cursor, {
+          const cursor = decodeCollectionCursor(limits, query.cursor, {
             orderBy: query.orderBy,
             sortType: query.sortType,
             order: query.order,
@@ -1199,7 +1229,7 @@ export function createMiniAppsModule() {
           } else {
             val = lastRow.sortValue;
           }
-          nextCursor = encodeCollectionCursor({
+          nextCursor = encodeCollectionCursor(limits, {
             v: 2,
             orderBy: query.orderBy,
             sortType: query.sortType,
@@ -1259,7 +1289,8 @@ export function createMiniAppsModule() {
         }
         const aclCondition = readAclCondition(user);
         if (aclCondition) conditions.push(aclCondition);
-        conditions.push(...compileFilter(query.filter));
+        const limits = queryLimits(c, deploymentLimits(c.get("config")));
+        conditions.push(...compileFilter(limits, query.filter));
         const [row] = await db
           .select({ n: count() })
           .from(schema.miniappRecords)
@@ -1554,6 +1585,7 @@ export function createMiniAppsModule() {
         const body = c.req.valid("json");
         assertJsonbSize(body.data, "集合记录 data");
         return db.transaction(async (tx) => {
+          await lockCollection(tx, appSlug, collection);
           const result = await insertRecordOnce(tx, {
             appSlug,
             collection,
@@ -1561,7 +1593,16 @@ export function createMiniAppsModule() {
             access: body.access,
             userId: user.id,
             idempotencyKey: body.idempotencyKey,
-            beforeInsert: () => assertCollectionQuota(tx, appSlug, collection),
+            beforeInsert: () =>
+              assertCollectionQuota(
+                collectionCeiling(
+                  deploymentLimits(c.get("config")).maxCollectionRecords,
+                  c.req.query("maxRecords"),
+                ),
+                tx,
+                appSlug,
+                collection,
+              ),
           });
           return {
             record: result.record,
@@ -1626,6 +1667,7 @@ export function createMiniAppsModule() {
         c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
         const body = c.req.valid("json");
         return db.transaction(async (tx) => {
+          await lockCollection(tx, appSlug, collection);
           const [countRow] = await tx
             .select({ n: count() })
             .from(schema.miniappRecords)
@@ -1649,10 +1691,14 @@ export function createMiniAppsModule() {
                 userId: user.id,
                 idempotencyKey: operation.idempotencyKey,
                 beforeInsert: () => {
-                  if (recordCount >= MAX_COLLECTION_RECORDS) {
+                  const quota = collectionCeiling(
+                    deploymentLimits(c.get("config")).maxCollectionRecords,
+                    c.req.query("maxRecords"),
+                  );
+                  if (recordCount >= quota) {
                     throw new AppException(
                       "RECORD_QUOTA_EXCEEDED",
-                      "集合记录数量已达 10000 条上限",
+                      `集合记录数量已达 ${quota} 条上限`,
                     );
                   }
                 },

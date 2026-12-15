@@ -300,45 +300,56 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
       )
     );
   }
-  async deleteRepository(owner: string, name: string) {
-    const res = await this.request(
-      `/repos/${safePart(owner)}/${safePart(name)}`,
-      this.config.adminToken,
-      undefined,
-      { method: "DELETE", timeoutMs: 10000 },
-    );
-    await res.body?.cancel();
-    ensure(res.status === 204 || res.status === 200 || res.status === 404);
-  }
   async create(
     p: Principal,
     input: CreateMiniAppRepoRequest,
-    options?: { authorDisplayName?: string },
+    options?: {
+      authorDisplayName?: string;
+      receipt?: {
+        lookup: () => Promise<{ id: string; initialized: boolean } | undefined>;
+        store: (id: string) => Promise<void>;
+        initialized: (id: string) => Promise<void>;
+      };
+    },
   ): Promise<CreateMiniAppRepoResponse> {
     ensure((await this.user(p.login)).id === p.actorId && p.login.toLowerCase() !== packageOrg);
-    const response = await this.request(
-      `/admin/users/${safePart(p.login)}/repos`,
-      this.config.adminToken,
-      {
-        name: input.slug,
-        description: input.description,
-        private: input.visibility !== "public",
-        auto_init: true,
-        default_branch: "main",
-      },
-    );
-    if (response.status === 409 || response.status === 422) {
-      discard(response);
-      throw repoAlreadyExists();
-    }
-    if (response.status >= 500) {
-      discard(response);
-      throw forgeUnavailable();
-    }
-    const r = repoSchema.parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
+    const saved = await options?.receipt?.lookup();
+    const provision = async () => {
+      if (saved) {
+        const existing = await this.repository(saved.id);
+        return {
+          id: existing.id,
+          owner: { login: existing.owner, id: existing.ownerId },
+          name: existing.name,
+          default_branch: existing.defaultBranch ?? "main",
+        };
+      }
+      const response = await this.request(
+        `/admin/users/${safePart(p.login)}/repos`,
+        this.config.adminToken,
+        {
+          name: input.slug,
+          description: input.description,
+          private: input.visibility !== "public",
+          auto_init: true,
+          default_branch: "main",
+        },
+      );
+      if (response.status === 409 || response.status === 422) {
+        discard(response);
+        throw repoAlreadyExists();
+      }
+      if (response.status >= 500) {
+        discard(response);
+        throw forgeUnavailable();
+      }
+      return repoSchema.parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
+    };
+    const r = await provision();
     ensure(r.owner.id === p.actorId && r.name === input.slug && r.owner.login === p.login);
     try {
-      if (input.template !== "empty") {
+      if (!saved) await options?.receipt?.store(r.id);
+      if (input.template !== "empty" && !saved?.initialized) {
         const starterFiles = renderStarterRepositoryFiles({
           slug: input.slug,
           description: input.description,
@@ -360,7 +371,18 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
           { method: "POST", timeoutMs: 15000 },
         );
         await commitRes.body?.cancel();
-        ensure(commitRes.status === 201);
+        if (commitRes.status !== 201 && commitRes.status !== 200) {
+          // A lost response may hide a successful atomic commit. Never overwrite changed files.
+          ensure(saved);
+          for (const file of starterFiles) {
+            const raw = await this.live(
+              `/repos/${safePart(r.owner.login)}/${safePart(r.name)}/raw/${file.path}?ref=${encodeURIComponent(r.default_branch)}`,
+              1048576,
+            );
+            ensure(Buffer.from(raw).equals(Buffer.from(file.content)));
+          }
+        }
+        await options?.receipt?.initialized(r.id);
       }
       const protectionRes = await this.request(
         `/repos/${safePart(r.owner.login)}/${safePart(r.name)}/tag_protections`,
@@ -377,9 +399,8 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
       } else {
         await protectionRes.body?.cancel();
       }
-    } catch (error) {
-      await this.deleteRepository(r.owner.login, r.name).catch(() => {});
-      throw error;
+    } catch {
+      throw new AppException("REPO_SETUP_PENDING", "远端仓库已保留，初始化未完成");
     }
     return {
       immutableRepoId: r.id,

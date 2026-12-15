@@ -554,11 +554,11 @@ impl State {
             | "cancelRepoOperation"
             | "generateZeroSecretAiPrompt"
             | "switchInstance"
-            | "startOidcLogin"
             | "unsubscribeHostEvents"
             | "inspectQuarantinedShare"
             | "discardQuarantinedShare"
             | "closeChatSocket" => argc == 2,
+            "startOidcLogin" => matches!(argc, 2 | 3),
             "updateCatalogTrustPins" | "sendChatSocket" => argc == 3,
             "claimQuarantinedShareBytes"
             | "cloneExistingMiniAppRepo" => argc == 4,
@@ -1249,7 +1249,14 @@ impl Host {
                 self.cancel_repo_operation(g, arg(1)?)?;
                 Value::Null
             }
-            "startOidcLogin" => return updated(self.login(g, arg(0)?).await?),
+            "startOidcLogin" => {
+                if m.args.len() == 2 {
+                    return updated(self.login(g, arg(0)?).await?);
+                }
+                let invite = arg(2)?;
+                require(invite.len() == 43 && invite.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))?;
+                return updated(self.login_with_invite(g, arg(0)?, Some(invite)).await?);
+            }
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,
             "miniappEgressRequest" => self.miniapp_egress(g, parse(a[0].clone())?).await?,

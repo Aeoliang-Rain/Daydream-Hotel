@@ -84,7 +84,7 @@ it("only accepts the named Fluent tokens and values of the selected theme", () =
   }
 });
 it("enforces Protocol v3 guest envelopes, structured errors and KV key rules", () => {
-  expect(SDK_VERSION).toBe("3.0.0");
+  expect(SDK_VERSION).toBe("3.1.0");
   expect(PROTOCOL_VERSION).toBe(3);
   const retryable = new DaydreamError("RATE_LIMITED", "slow down");
   expect(isDaydreamError(retryable)).toBe(true);
@@ -94,7 +94,7 @@ it("enforces Protocol v3 guest envelopes, structured errors and KV key rules", (
   const init = {
     type: "init",
     protocol: 3,
-    sdkVersion: "3.0.0",
+    sdkVersion: "3.1.0",
     app: {
       slug: "demo-app",
       name: "Demo",

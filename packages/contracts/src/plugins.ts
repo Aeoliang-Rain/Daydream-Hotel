@@ -1,3 +1,4 @@
+import { MiniAppManifestFields } from "./miniapp.js";
 import {
   MiniAppPluginManifestSchema,
   PluginBundleDtoSchema,
@@ -37,7 +38,7 @@ export function registryDigest({
   return sha256(JSON.stringify({ apiVersion, generatedAt, plugins }));
 }
 export function manifestOf(item: PluginRegistryItem) {
-  return MiniAppPluginManifestSchema.strip().parse(item);
+  return MiniAppPluginManifestSchema.parse(MiniAppManifestFields.strip().parse(item));
 }
 export function bundleMeta({
   slug,

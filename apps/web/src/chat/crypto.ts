@@ -83,6 +83,9 @@ export function identity(
     dh,
   };
 }
+export function signTrust(id: Identity, payload: unknown) {
+  return sign(id.sign, utf(`daydream-chat-trust-v1\0${jcs(payload)}`));
+}
 function sign(key: Bytes, b: Bytes) {
   return b64(ed25519.sign(b, key));
 }

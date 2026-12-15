@@ -1,3 +1,4 @@
+import { PluginAppSlugSchema } from "@daydream/contracts";
 import type {
   CatalogRootKeyPin,
   CustomHeader,
@@ -238,6 +239,8 @@ function errorCodeOf(error: unknown): string | undefined {
 export function loginErrorMessage(error: unknown): string {
   const code = errorCodeOf(error);
   switch (code) {
+    case "INVITE_TARGET_MISMATCH":
+      return "首次加入请核对邀请码和已验证邮箱。已有成员无需邀请码。";
     case "LOGIN_CANCELLED":
       return "已取消登录";
     case "LOGIN_TIMEOUT":
@@ -287,10 +290,12 @@ function repoOperationErrorMessage(error: unknown): string {
   switch (code) {
     case "CANCELLED":
       return "仓库操作已取消";
+    case "REPO_SETUP_PENDING":
+      return "远端已创建，初始化尚未完成。用同一标识重试即可继续。";
     case "FORGE_DISABLED":
       return "当前实例未启用代码托管服务";
     case "REPO_ALREADY_EXISTS":
-      return "同名仓库已存在，请更换小程序标识";
+      return "同名仓库已存在。若已完成创建，请从下方仓库列表继续克隆";
     case "FORGE_UNAVAILABLE":
       return "代码托管服务暂时不可用，请稍后重试";
     case "DESKTOP_REPOSITORY_REQUIRED":
@@ -390,14 +395,21 @@ function publishLogin(host: NativeAdapter, state?: LoginState) {
   for (const listener of loginListeners) listener();
 }
 
-async function saveAndLogin(host: NativeAdapter, generation: number, profile: InstanceProfile) {
+async function saveAndLogin(
+  host: NativeAdapter,
+  generation: number,
+  profile: InstanceProfile,
+  invite = "",
+) {
   const saved = await host.saveInstanceProfile(generation, profile);
   const current = saved.connectionGeneration;
   if (saved.instanceId !== profile.instanceId) throw Error("CONNECTION_CHANGED");
   const attempt = { generation: current, pending: true };
   publishLogin(host, attempt);
   try {
-    const session = await host.startOidcLogin(saved.instanceId, current);
+    const session = invite.trim()
+      ? await host.startOidcLogin(saved.instanceId, current, invite.trim())
+      : await host.startOidcLogin(saved.instanceId, current);
     if (session.instanceId !== saved.instanceId || !session.authenticatedUserId)
       throw Error("AUTH_FAILED");
     // bindNativeHost reconciles the new generation with the root observer.
@@ -453,6 +465,7 @@ function ConnectionSettings({
     !signedIn && state?.generation === snapshot?.connectionGeneration ? state : undefined;
   const busy = working || !!login?.pending;
   const [actionError, setActionError] = useState<string | null>(null);
+  const [invite, setInvite] = useState("");
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [headers, setHeaders] = useState<HeaderMap>(() => cloneHeaders());
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -880,7 +893,8 @@ function ConnectionSettings({
         setPendingHttp({ generation, profile: next, entries });
         return;
       }
-      await saveAndLogin(host, generation, next);
+      await saveAndLogin(host, generation, next, invite);
+      setInvite("");
     } catch (error) {
       const message = loginErrorMessage(error);
       if (onLoginError) onLoginError(message);
@@ -925,7 +939,7 @@ function ConnectionSettings({
           if (signedIn) void saveProfile(nextProfile, nextGeneration);
           else {
             setBusy(true);
-            void saveAndLogin(host, nextGeneration, nextProfile)
+            void saveAndLogin(host, nextGeneration, nextProfile, invite)
               .catch((error) => setActionError(loginErrorMessage(error)))
               .finally(() => setBusy(false));
           }
@@ -1083,6 +1097,28 @@ function ConnectionSettings({
                 onChange={(event) => updateForm("platform", event.target.value)}
               />
             </Field>
+            {!signedIn && probeResult?.registrationPolicy === "open" && (
+              <p className="text-sm text-muted-foreground">
+                此实例开放注册，可在身份服务登录页创建账号。
+              </p>
+            )}
+            {!signedIn &&
+              probeResult?.registrationPolicy !== "open" &&
+              probeResult?.registrationPolicy !== "closed" && (
+                <details>
+                  <summary className="cursor-pointer text-sm text-muted-foreground">
+                    首次加入受邀实例
+                  </summary>
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    aria-label="邀请码"
+                    placeholder="邀请码只在首次加入时填写"
+                    value={invite}
+                    onChange={(e) => setInvite(e.target.value)}
+                  />
+                </details>
+              )}
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
@@ -1635,6 +1671,10 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
     }
     setToolError(null);
     setToolNotice(null);
+    if (!PluginAppSlugSchema.safeParse(targetSlug).success) {
+      setToolError("标识限 64 个小写字母、数字或单个分隔短横线，不能使用 shell 或 sbx- 前缀");
+      return;
+    }
     setPendingCreate({ slug: targetSlug, dir: dir.trim() });
   }
 
@@ -1667,7 +1707,6 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
         immutableRepoId: result.immutableRepoId,
       });
       toast.success("仓库已创建并克隆完成");
-      void refreshRepos();
     } catch (error) {
       const code = errorCodeOf(error);
       if (code === "CANCELLED") {
@@ -1682,7 +1721,13 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
         setToolError(message);
         setProgress((previous) =>
           previous && previous.taskId === taskId
-            ? { ...previous, stage: "failed", message }
+            ? {
+                ...previous,
+                stage: "failed",
+                message: previous.immutableRepoId
+                  ? `远端仓库已保留，可在下方仓库列表重新克隆。${message}`
+                  : message,
+              }
             : { taskId, stage: "failed", message },
         );
         toast.error(message);
@@ -1690,6 +1735,7 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
     } finally {
       if (trackedTaskRef.current === taskId) trackedTaskRef.current = null;
       setRunningTaskId((current) => (current === taskId ? null : current));
+      void refreshRepos();
       setCreating(false);
     }
   }
@@ -1745,7 +1791,13 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
         setToolError(message);
         setProgress((previous) =>
           previous && previous.taskId === taskId
-            ? { ...previous, stage: "failed", message }
+            ? {
+                ...previous,
+                stage: "failed",
+                message: previous.immutableRepoId
+                  ? `远端仓库已保留，可在下方仓库列表重新克隆。${message}`
+                  : message,
+              }
             : {
                 taskId,
                 stage: "failed",

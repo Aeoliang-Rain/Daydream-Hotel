@@ -62,12 +62,15 @@ import { useShellStore } from "./store.js";
 
 const FALLBACK_APP_VERSION = "1.2.0";
 
+const ChatSettings = React.lazy(() => import("../chat/ChatView.js"));
 const PermissionsSettingsView = React.lazy(() => import("./PermissionsSettingsView.js"));
 
 const SETTINGS_SECTIONS = [
   { id: "settings-profile", label: "个人资料", icon: PersonIcon },
   { id: "settings-connection", label: "连接与实例", icon: GlobeIcon },
   { id: "settings-appearance", label: "外观", icon: ColorIcon },
+  { id: "settings-chat", label: "聊天备份", icon: ShieldCheck },
+  { id: "settings-admin", label: "管理员面板", icon: Users },
   { id: "settings-members", label: "成员管理", icon: Users },
   { id: "settings-permissions", label: "应用权限", icon: ShieldCheck },
   { id: "settings-developer", label: "开发者工具", icon: BoxIcon },
@@ -313,6 +316,7 @@ export function AccountView({
   const [searchParams] = useSearchParams();
   const tabParam = searchParams.get("tab");
   useEffect(() => {
+    if (tabParam === "backup") setActiveSection("settings-chat");
     if (tabParam === "permissions") setActiveSection("settings-permissions");
   }, [tabParam]);
 
@@ -320,6 +324,14 @@ export function AccountView({
   const [displayName, setDisplayName] = useState(me.displayName);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [targetHint, setTarget] = useState("");
+  const [hours, setHours] = useState("72");
+  const [activation, setActivation] = useState(false);
+  const [activationNotice, setActivationNotice] = useState("");
+  const registration = useQuery({
+    queryKey: ["invites", "policy", me.id],
+    enabled: me.role === "admin",
+    queryFn: () => apiFetch<{ policy: string; canActivate: boolean }>("/api/v1/invites/policy"),
+  });
   const [purpose, setPurpose] = useState("");
   const [issued, setIssued] = useState("");
   const [inviteError, setInviteError] = useState<string | null>(null);
@@ -420,11 +432,27 @@ export function AccountView({
     setInviteError(null);
     setInviteBusy(true);
     try {
-      const result = await apiFetch<{ code: string }>("/api/v1/invites", {
+      const result = await apiFetch<{ code: string; activation: string }>("/api/v1/invites", {
         method: "POST",
-        body: JSON.stringify({ targetHint, purpose }),
+        body: JSON.stringify({
+          targetHint:
+            targetHint.includes("@") && !targetHint.startsWith("email:")
+              ? `email:${targetHint.trim()}`
+              : targetHint,
+          purpose,
+          expiresInHours: Number(hours),
+          activate: activation,
+        }),
       });
       setIssued(result.code);
+      setActivation(false);
+      setActivationNotice(
+        result.activation === "requested"
+          ? "开户请求已受理，请受邀人查看身份服务邮件。"
+          : result.activation === "unconfirmed"
+            ? "开户结果未确认。请先核查身份服务中的账号，再交付邀请码。"
+            : "",
+      );
       setInviteCopyStatus(null);
       void invites.refetch();
     } catch (error) {
@@ -512,7 +540,9 @@ export function AccountView({
           onTabSelect={(_, data) => setActiveSection(String(data.value))}
           className="-mx-4 flex shrink-0 !flex-row gap-1 overflow-x-auto border-b border-border bg-background px-4 py-2 md:mx-0 md:w-[200px] md:!flex-col md:overflow-visible md:rounded-lg md:border md:bg-card md:p-2"
         >
-          {SETTINGS_SECTIONS.map((section) => {
+          {SETTINGS_SECTIONS.filter(
+            (item) => item.id !== "settings-admin" || me.role === "admin",
+          ).map((section) => {
             const Icon = section.icon;
             return (
               <Tab
@@ -717,6 +747,161 @@ export function AccountView({
             </section>
           )}
 
+          {(activeSection === "settings-chat" ||
+            (activeSection === "settings-admin" && me.role === "admin")) && (
+            <section
+              role="tabpanel"
+              id={`panel-${activeSection}`}
+              aria-labelledby={`tab-${activeSection}`}
+            >
+              <React.Suspense fallback={<p>验证本机身份…</p>}>
+                {activeSection === "settings-admin" &&
+                  registration.data &&
+                  registration.data.policy !== "closed" && (
+                    <Card className="p-4">
+                      <CardContent className="space-y-4">
+                        <div className="space-y-1">
+                          <h3 className="text-sm font-semibold">一次性邀请</h3>
+                          <p className="text-xs text-muted-foreground">
+                            请先在身份服务中创建账号或确认受邀人已有账号。邀请码只在首次加入时填写，登录仍使用身份服务密码。
+                          </p>
+                        </div>
+                        {inviteError && (
+                          <MessageBar intent="error">
+                            <MessageBarBody>{inviteError}</MessageBarBody>
+                          </MessageBar>
+                        )}
+                        <form onSubmit={(event) => void issue(event)} className="space-y-3">
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <Field label="受邀主体" required>
+                              <Input
+                                aria-label="受邀主体"
+                                value={targetHint}
+                                onChange={(event) => setTarget(event.target.value)}
+                                placeholder="已验证邮箱或身份服务主体标识"
+                                required
+                              />
+                            </Field>
+                            <Field label="邀请用途" required>
+                              <Input
+                                aria-label="邀请用途"
+                                value={purpose}
+                                onChange={(event) => setPurpose(event.target.value)}
+                                placeholder="邀请用途"
+                                required
+                              />
+                            </Field>
+                          </div>
+                          <Field label="有效小时数（1–168）">
+                            <Input
+                              type="number"
+                              min={1}
+                              max={168}
+                              required
+                              value={hours}
+                              onChange={(e) => setHours(e.target.value)}
+                            />
+                          </Field>
+                          {registration.data?.canActivate && (
+                            <label className="flex items-center gap-2 text-sm">
+                              <input
+                                type="checkbox"
+                                checked={activation}
+                                onChange={(e) => setActivation(e.target.checked)}
+                              />
+                              为新邮箱创建身份并发送激活邮件
+                            </label>
+                          )}
+                          <p className="text-xs text-muted-foreground">
+                            重新签发会撤销同一收件人尚未兑换的旧邀请。
+                          </p>
+                          {activationNotice && (
+                            <output className="block text-sm">{activationNotice}</output>
+                          )}
+                          <Button
+                            type="submit"
+                            disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
+                          >
+                            {inviteBusy ? "正在签发..." : "签发邀请"}
+                          </Button>
+                        </form>
+                        {issued && (
+                          <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+                            <div className="text-xs font-medium">仅显示一次的邀请代码</div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <code className="break-all font-mono text-xs">{issued}</code>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void copyInvite()}
+                              >
+                                复制邀请码
+                              </Button>
+                            </div>
+                            {inviteCopyStatus === "copied" && (
+                              <output className="block text-xs text-muted-foreground">
+                                已复制邀请码
+                              </output>
+                            )}
+                            {inviteCopyStatus === "failed" && (
+                              <output className="block text-xs text-destructive">
+                                复制失败，请手动选择邀请码复制
+                              </output>
+                            )}
+                          </div>
+                        )}
+                        <div className="space-y-2">
+                          {(invites.data ?? []).length === 0 ? (
+                            <p className="text-xs text-muted-foreground">暂无邀请记录</p>
+                          ) : (
+                            (invites.data ?? []).map((invite) => (
+                              <div
+                                key={invite.inviteId}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="truncate font-medium">{invite.purpose}</div>
+                                  <div className="truncate font-mono text-muted-foreground">
+                                    {invite.targetHint} · 到期{" "}
+                                    {new Date(invite.expiresAt).toLocaleString()}
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {invite.revokedAt ? (
+                                    <Badge variant="outline">已撤销</Badge>
+                                  ) : invite.consumedAt ? (
+                                    <Badge variant="outline">已使用</Badge>
+                                  ) : (
+                                    <>
+                                      <Badge variant="accent">可使用</Badge>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        disabled={revokeBusyId === invite.inviteId}
+                                        onClick={() => void revokeInvite(invite.inviteId)}
+                                      >
+                                        {revokeBusyId === invite.inviteId ? "正在撤销..." : "撤销"}
+                                      </Button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                <ChatSettings
+                  key={activeSection}
+                  mode={activeSection === "settings-admin" ? "admin" : "backup"}
+                />
+              </React.Suspense>
+            </section>
+          )}
           {activeSection === "settings-members" && (
             <section
               id="panel-settings-members"
@@ -724,10 +909,7 @@ export function AccountView({
               aria-labelledby="tab-settings-members"
               className="space-y-3"
             >
-              <SectionHeading
-                title="成员管理"
-                description="查看活跃成员名录；管理员可签发或撤销一次性邀请。"
-              />
+              <SectionHeading title="成员管理" description="查看活跃成员名录。" />
               <Card className="p-4">
                 <CardContent className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -771,116 +953,6 @@ export function AccountView({
                   </div>
                 </CardContent>
               </Card>
-              {me.role === "admin" && (
-                <Card className="p-4">
-                  <CardContent className="space-y-4">
-                    <div className="space-y-1">
-                      <h3 className="text-sm font-semibold">一次性邀请</h3>
-                      <p className="text-xs text-muted-foreground">
-                        签发仅可使用一次、绑定受邀主体的邀请代码；仅管理员可见。
-                      </p>
-                    </div>
-                    {inviteError && (
-                      <MessageBar intent="error">
-                        <MessageBarBody>{inviteError}</MessageBarBody>
-                      </MessageBar>
-                    )}
-                    <form onSubmit={(event) => void issue(event)} className="space-y-3">
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        <Field label="受邀主体" required>
-                          <Input
-                            aria-label="受邀主体"
-                            value={targetHint}
-                            onChange={(event) => setTarget(event.target.value)}
-                            placeholder="身份服务中的主体标识"
-                            required
-                          />
-                        </Field>
-                        <Field label="邀请用途" required>
-                          <Input
-                            aria-label="邀请用途"
-                            value={purpose}
-                            onChange={(event) => setPurpose(event.target.value)}
-                            placeholder="邀请用途"
-                            required
-                          />
-                        </Field>
-                      </div>
-                      <Button
-                        type="submit"
-                        disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
-                      >
-                        {inviteBusy ? "正在签发..." : "签发邀请"}
-                      </Button>
-                    </form>
-                    {issued && (
-                      <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
-                        <div className="text-xs font-medium">仅显示一次的邀请代码</div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="break-all font-mono text-xs">{issued}</code>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => void copyInvite()}
-                          >
-                            复制邀请码
-                          </Button>
-                        </div>
-                        {inviteCopyStatus === "copied" && (
-                          <output className="block text-xs text-muted-foreground">
-                            已复制邀请码
-                          </output>
-                        )}
-                        {inviteCopyStatus === "failed" && (
-                          <output className="block text-xs text-destructive">
-                            复制失败，请手动选择邀请码复制
-                          </output>
-                        )}
-                      </div>
-                    )}
-                    <div className="space-y-2">
-                      {(invites.data ?? []).length === 0 ? (
-                        <p className="text-xs text-muted-foreground">暂无邀请记录</p>
-                      ) : (
-                        (invites.data ?? []).map((invite) => (
-                          <div
-                            key={invite.inviteId}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="truncate font-medium">{invite.purpose}</div>
-                              <div className="truncate font-mono text-muted-foreground">
-                                {invite.targetHint}
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {invite.revokedAt ? (
-                                <Badge variant="outline">已撤销</Badge>
-                              ) : invite.consumedAt ? (
-                                <Badge variant="outline">已使用</Badge>
-                              ) : (
-                                <>
-                                  <Badge variant="accent">可使用</Badge>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={revokeBusyId === invite.inviteId}
-                                    onClick={() => void revokeInvite(invite.inviteId)}
-                                  >
-                                    {revokeBusyId === invite.inviteId ? "正在撤销..." : "撤销"}
-                                  </Button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </CardContent>
-                </Card>
-              )}
             </section>
           )}
 

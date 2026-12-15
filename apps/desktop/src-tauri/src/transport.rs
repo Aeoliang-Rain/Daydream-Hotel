@@ -307,7 +307,21 @@ pub(super) async fn json_response(req: RequestBuilder) -> Res<Value> {
         return Err("AUTH_REQUIRED");
     }
     if !r.status().is_success() {
-        return Err(status_error_code(r.status().as_u16()));
+        let status=r.status().as_u16();
+        if matches!(status, 403 | 409 | 503) {
+            if let Ok(body)=bytes(r,16384).await {
+                if let Ok(value)=serde_json::from_slice::<Value>(&body) {
+                    match value["error"]["code"].as_str() {
+                        Some("REPO_ALREADY_EXISTS")=>return Err("REPO_ALREADY_EXISTS"),
+                        Some("REPO_SETUP_PENDING")=>return Err("REPO_SETUP_PENDING"),
+                        Some("FORGE_UNAVAILABLE")=>return Err("FORGE_UNAVAILABLE"),
+                        Some("INVITE_TARGET_MISMATCH")=>return Err("INVITE_TARGET_MISMATCH"),
+                        _=>{}
+                    }
+                }
+            }
+        }
+        return Err(status_error_code(status));
     }
     let b = bytes(r, 1024 * 1024).await?;
     if b.is_empty() {

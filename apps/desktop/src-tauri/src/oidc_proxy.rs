@@ -729,7 +729,7 @@ impl ResponseMsg {
 
 fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
     let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><p>{message}</p></body></html>"
+        r##"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title><style>body{{margin:0;display:grid;min-height:100dvh;place-items:center;background:#111a37;color:#f4efff;font:16px system-ui}}main{{text-align:center;padding:2rem}}b{{display:block;font-size:3rem;color:#ffebb0}}small{{letter-spacing:.18em;color:#ceb9f6}}</style></head><body><main><b>☾</b><small>DAYDREAM HOTEL</small><h1>{title}</h1><p>{message}</p></main></body></html>"##
     );
     ResponseMsg::new(
         status,
@@ -739,7 +739,7 @@ fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
             ("Referrer-Policy".into(), "no-referrer".into()),
             (
                 "Content-Security-Policy".into(),
-                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
                     .into(),
             ),
             ("X-Content-Type-Options".into(), "nosniff".into()),

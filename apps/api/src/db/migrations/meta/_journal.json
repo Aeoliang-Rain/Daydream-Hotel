@@ -64,6 +64,20 @@
       "when": 1797291600007,
       "tag": "0008_sdk_v3_device_local_permissions",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797340000000,
+      "tag": "0009_device_trust",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797340000001,
+      "tag": "0010_forge_receipts",
+      "breakpoints": true
     }
   ]
 }

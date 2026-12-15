@@ -25,6 +25,7 @@ import {
   rows,
   state,
 } from "./state.js";
+import { challenge, listRequests, manage, trusted } from "./trust.js";
 
 export function mountChat(db: AppDatabase, config: AppConfig, services?: Services) {
   const router = createOpenApiRouter();
@@ -51,6 +52,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
       const origin = req.headers.get("origin");
       requireThat(session, 403, "FORBIDDEN_ROLE");
       const activeSession = session;
+      const tag = mac(config.authSecret, `chat-trust:${activeSession.id}`);
       const isNative = activeSession.channel === "native_rust";
       const browserContextFree = ![...req.headers.keys()].some((name) => {
         const key = name.toLowerCase();
@@ -96,6 +98,11 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
             csrf: isNative ? null : csrf,
           });
         }
+        if (path === "trust" || path === "trust/recovery")
+          return ok(c, await write((tx) => listRequests(tx, a, tag, path === "trust/recovery")));
+        const bound = await db.transaction((tx) => trusted(tx, a, tag));
+        requireThat(bound, 403, "RECIPIENT_REVOKED");
+        if (path === "trust/bound") return ok(c, { deviceId: bound });
         if (path === "recalibrate") return ok(c, await recalibrate(db, a));
         if (kind === "events" && !action) return ok(c, await events(db, a, seq.parse(id)));
         if (kind === "transparency" && !action) {
@@ -113,6 +120,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         if (kind === "devices" && action === "mailbox" && !extra) {
           const since = tail && seq.parse(tail);
           const device = uuid.parse(id);
+          requireThat(device === bound, 403, "RECIPIENT_REVOKED");
           return ok(
             c,
             await db.transaction(async (tx) => {
@@ -207,6 +215,14 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           "FORBIDDEN_ROLE",
         );
       }
+      if (path === "trust/challenge") return ok(c, await write((tx) => challenge(tx, a, tag)));
+      if (path === "trust") {
+        requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
+        const input: unknown = await req.json();
+        return ok(c, await write((tx, s) => manage(tx, a, s, tag, input)));
+      }
+      const bound = await db.transaction((tx) => trusted(tx, a, tag));
+      requireThat(bound, 403, "RECIPIENT_REVOKED");
       if (path === "media/upload") {
         const response = await upload(db, a, req, config.uploadDir, q);
         return ok(c, response);
@@ -214,8 +230,10 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
       requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
       const data: unknown = await req.json();
       if (path === "history") return ok(c, await history(db, a, data));
-      if (path === "devices" || path === "prekeys")
-        return ok(c, await write((tx, s) => register(tx, a, s, data, path === "devices")));
+      if (path === "prekeys") {
+        requireThat((data as { deviceId?: string })?.deviceId === bound, 403, "FORBIDDEN_ROLE");
+        return ok(c, await write((tx, s) => register(tx, a, s, data, false)));
+      }
       if (path === "prekeys/claim") return ok(c, await write((tx, s) => claim(tx, a, s, data)));
       if (path === "sender-keys") return ok(c, await write((tx, s) => deliver(tx, a, s, data)));
       if (path === "messages") return ok(c, await write((tx, s) => send(tx, a, s, data, services)));
@@ -255,20 +273,6 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
       }
       requireThat(!tail && !extra && action && id, 404, "RESOURCE_NOT_FOUND");
       uuid.parse(id);
-      if (kind === "devices" && action === "revoke") {
-        return ok(
-          c,
-          await write((tx) =>
-            revocationHook.onPrincipalRevoked(tx, {
-              instanceId: i,
-              userId: a.user,
-              deviceId: id,
-              reason: "device_revoked",
-              targetUserEpoch: "0",
-            }),
-          ),
-        );
-      }
       if (
         (kind === "cards" && action === "launch-check") ||
         (kind === "messages" && ["pin", "star", "recall", "delete"].includes(action))

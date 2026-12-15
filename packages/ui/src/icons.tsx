@@ -5,7 +5,7 @@ import {
   type ReactionType,
 } from "@daydream/contracts";
 import {
-  BuildingRegular,
+  type BuildingRegular,
   DrawShapeRegular,
   FireRegular,
   FoodRegular,
@@ -23,7 +23,9 @@ function icon(Icon: typeof BuildingRegular) {
     return <Icon aria-hidden="true" width={size} height={size} className={className} />;
   };
 }
-export const DaydreamBrandIcon = icon(BuildingRegular);
+export function DaydreamBrandIcon({ size = 32, className }: MiniAppIconProps) {
+  return <img src="./icons/icon.svg" width={size} height={size} alt="" className={className} />;
+}
 export const UtensilsMiniAppIcon = icon(FoodRegular);
 export const ReceiptMiniAppIcon = icon(ReceiptRegular);
 export const LightbulbMiniAppIcon = icon(LightbulbRegular);

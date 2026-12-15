@@ -3,12 +3,13 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { first, rows } from "../../db/index.js";
 import { files, users } from "../../db/schema/index.js";
-import { digest, randomToken } from "../../lib/auth.js";
+import { digest, mac, randomToken } from "../../lib/auth.js";
 import { AppException, fail, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAdminUser, requireAuthUser } from "../../middlewares/auth-guard.js";
 import type { SessionUser } from "../../types.js";
 import type { Revocations } from "../oidc/revocation.js";
+import { authEndpoint } from "../oidc/tokens.js";
 function profile(u: SessionUser) {
   const { id, username, displayName, role, avatarFileId, createdAt } = u;
   return {
@@ -24,7 +25,7 @@ function profile(u: SessionUser) {
     authzRevocationEpoch: String(u.authzRevocationEpoch),
   };
 }
-const inviteFields = sql`invite_id "inviteId",instance_id "instanceId",target_hint "targetHint",purpose,expires_at "expiresAt",consumed_at "consumedAt",revoked_at "revokedAt"`;
+const inviteFields = sql`invite_id "inviteId",instance_id "instanceId",case when target_hint like 'mail-hmac:%' then '邮箱 · '||right(target_hint,6) else left(target_hint,2)||'••••' end "targetHint",purpose,expires_at "expiresAt",consumed_at "consumedAt",revoked_at "revokedAt"`;
 const invalid = () => new AppException("VALIDATION_FAILED", "请求数据无效");
 export function createAuthModule(revocations: Revocations) {
   const r = createOpenApiRouter();
@@ -78,6 +79,14 @@ export function createAuthModule(revocations: Revocations) {
       return ok(c, profile(updated!));
     });
   });
+  r.get("/invites/policy", (c) => {
+    requireAdminUser(c);
+    const { registrationPolicy, inviteCreateKey } = c.get("config");
+    return ok(c, {
+      policy: registrationPolicy,
+      canActivate: !!inviteCreateKey && registrationPolicy === "invite_only",
+    });
+  });
   r.post("/invites", async (c) => {
     const u = requireAdminUser(c);
     const config = c.get("config");
@@ -87,19 +96,64 @@ export function createAuthModule(revocations: Revocations) {
       .object({
         targetHint: z.string().trim().min(1).max(255),
         purpose: z.string().trim().min(1).max(200),
+        activate: z.boolean().default(false),
         expiresInHours: z.number().int().min(1).max(168).default(72),
       })
       .strict()
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new AppException("INVITE_TARGET_MISMATCH", "必须指定受邀主体与用途");
-    const { targetHint, purpose, expiresInHours } = parsed.data;
+    const { purpose, expiresInHours } = parsed.data;
+    const raw = parsed.data.targetHint;
+    const email = raw.startsWith("email:") ? raw.slice(6) : undefined;
+    if (email !== undefined && !z.string().email().safeParse(email).success)
+      throw new AppException("INVITE_TARGET_MISMATCH", "邮箱格式无效");
+    if (raw.startsWith("mail-hmac:")) throw invalid();
+    const targetHint = email
+      ? `mail-hmac:${mac(config.authSecret, `invite-email:${email.toLowerCase()}`)}`
+      : raw;
+    if (
+      parsed.data.activate &&
+      (!email || !config.inviteCreateKey || config.registrationPolicy !== "invite_only")
+    )
+      throw invalid();
+    c.get("limits").storageWriteLimiter.consume(`invites:${u.id}`);
     const code = randomToken();
-    const invite = await first(
-      c.get("db"),
-      sql`INSERT INTO invites(instance_id,created_by,token_digest,target_hint,purpose,expires_at)
+    const invite = await c.get("db").transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`invitation:${config.instanceId}:${targetHint}`},0))`,
+      );
+      await tx.execute(
+        sql`update invites set revoked_at=clock_timestamp() where instance_id=${config.instanceId} and target_hint=${targetHint} and consumed_at is null and revoked_at is null`,
+      );
+      return first(
+        tx,
+        sql`INSERT INTO invites(instance_id,created_by,token_digest,target_hint,purpose,expires_at)
  VALUES(${config.instanceId},${u.id},${digest(code)},${targetHint},${purpose},clock_timestamp()+${expiresInHours}*interval '1 hour') RETURNING ${inviteFields}`,
-    );
-    return ok(c, { ...invite, code }, 201);
+      );
+    });
+    let activation: "skipped" | "requested" | "unconfirmed" = "skipped";
+    if (parsed.data.activate && email && config.inviteCreateKey) {
+      // Never retry account creation automatically, including after an ambiguous timeout.
+      activation = "unconfirmed";
+      try {
+        const response = await fetch(authEndpoint(config, `${config.oidcIssuerUrl}users`), {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+          headers: {
+            authorization: `API-Key ${config.inviteCreateKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ email: email.toLowerCase(), roles: [], language: "zh" }),
+        });
+        if (response.status === 200) activation = "requested";
+        await response.body?.cancel();
+      } catch {
+        /* Keep the code usable with an existing identity. */
+      }
+    }
+    c.header("Cache-Control", "no-store");
+    return ok(c, { ...invite, code, activation }, 201);
   });
   r.get("/invites", async (c) => {
     requireAdminUser(c);

@@ -1507,7 +1507,7 @@ async function sdkV2Tests() {
     social,
     user,
   } = sdkIndex;
-  assert.equal(SDK_VERSION, "3.0.0");
+  assert.equal(SDK_VERSION, "3.1.0");
   assert.equal(PROTOCOL_VERSION, 3);
   for (const name of [
     "DaydreamError",
@@ -1655,6 +1655,17 @@ async function sdkV2Tests() {
     assert.equal(env.getSnapshot().visible, true);
     assert.equal(typeof env.getSnapshot().safeArea.top, "string");
 
+    const snapshot = env.getLimits();
+    assert.equal(snapshot.values.maxCollectionRecords, 10000);
+    assert.equal(snapshot.values.maxNetRequestBytes, 16);
+    assert(Object.isFrozen(snapshot.values));
+    const changes = [];
+    const stopLimits = env.onLimitsChanged((next) => changes.push(next.values.maxNetConcurrency));
+    await hostA.setEnv({ limits: { ...snapshot.values, maxNetConcurrency: 2 } });
+    assert.deepEqual(changes, [2]);
+    stopLimits();
+    await hostA.setEnv({ limits: snapshot.values });
+    assert.deepEqual(changes, [2]);
     const envEvents = [];
     const visibleEvents = [];
     const stopEnv = env.onChange((snapshot) => envEvents.push(snapshot));

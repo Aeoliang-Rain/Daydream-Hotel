@@ -43,7 +43,7 @@
   --shadow-card-hover: var(--shadow8);
   --shadow-capsule: var(--shadow8);
 }
-.dh-surface {
+#root > .dh-surface {
   min-height: 100dvh;
 }
 .fui-Input input:focus-visible,
@@ -89,4 +89,38 @@
 }
 .fui-Button.dh-danger {
   background-color: var(--colorPaletteRedBackground3);
+}
+
+.dh-inset-head {
+  padding-block-start: calc(env(safe-area-inset-top, 0px) + var(--spacingVerticalL)) !important;
+}
+.dh-inset-body {
+  padding-block-end: calc(env(safe-area-inset-bottom, 0px) + var(--spacingVerticalXL)) !important;
+}
+.dh-navigation {
+  max-width: calc(100vw - 48px);
+}
+.dh-composer.fui-Textarea {
+  min-height: 0;
+  padding: 0;
+}
+.dh-composer.fui-Textarea textarea {
+  min-height: 0;
+  padding: var(--spacingVerticalS) var(--spacingHorizontalM);
+  line-height: var(--lineHeightBase500);
+  font-size: var(--fontSizeBase400);
+  resize: none;
+  overflow-y: auto;
+}
+[aria-label="加密公屏消息流"] {
+  overflow-wrap: anywhere;
+  overscroll-behavior-x: contain;
+}
+[aria-label="加密公屏消息流"] article {
+  max-width: 100%;
+}
+@media (min-width: 768px) {
+  .dh-brand {
+    display: none !important;
+  }
 }

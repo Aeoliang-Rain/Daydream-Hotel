@@ -40,6 +40,9 @@ const catalogMocks = vi.hoisted(() => ({
   loadSignedBundle: vi.fn(),
 }));
 
+vi.mock("../shell/limitPolicy", () => ({
+  loadLimitPolicy: async () => (await import("@daydream/contracts")).defaultLimits,
+}));
 vi.mock("../shell/catalog.js", () => ({
   loadCatalog: catalogMocks.loadCatalog,
   loadSignedBundle: catalogMocks.loadSignedBundle,

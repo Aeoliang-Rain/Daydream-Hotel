@@ -150,10 +150,18 @@ export function attachChat(
       const { data } = (await response.json()) as {
         data: { userId: string; instanceId: string; admin: boolean };
       };
-      return { instance: data.instanceId, user: data.userId, admin: data.admin };
+      const bound = await app.request("/api/v1/chat/trust/bound", { headers });
+      if (!bound.ok) throw new ChatStop("device");
+      const result = (await bound.json()) as { data: { deviceId: string } };
+      return {
+        instance: data.instanceId,
+        user: data.userId,
+        admin: data.admin,
+        bound: result.data.deviceId,
+      };
     };
     try {
-      const a: Actor = await authenticate();
+      const a = await authenticate();
       wss.handleUpgrade(req, socket, head, (ws) => {
         const queue = new Outbox(ws);
         let device = "";
@@ -203,7 +211,9 @@ export function attachChat(
           busy = true;
           try {
             if (Date.now() - lastAuth >= 3000) {
-              if ((await authenticate()).user !== a.user) throw new ChatStop("platform");
+              const current = await authenticate();
+              if (current.user !== a.user) throw new ChatStop("platform");
+              if (current.bound !== device) throw new ChatStop("device");
               lastAuth = Date.now();
             }
             const member = await rows<{ active: boolean }>(
@@ -280,6 +290,7 @@ export function attachChat(
               .object({ type: z.literal("subscribe"), deviceId: uuid, after: seq })
               .strict()
               .parse(value);
+            if (a.bound !== sub.deviceId) throw new Error();
             device = sub.deviceId;
             cursor = sub.after;
             void poll();

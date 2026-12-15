@@ -5,6 +5,8 @@ import {
   DrawerHeader,
   DrawerHeaderTitle,
   OverlayDrawer,
+  createPresenceComponent,
+  motionTokens,
 } from "@fluentui/react-components";
 import {
   PulseRegular as Activity,
@@ -13,10 +15,24 @@ import {
   ChatMultipleRegular as MessagesSquare,
   PersonRegular as UserRound,
 } from "@fluentui/react-icons";
-import { type ReactNode, createContext, useContext, useMemo, useState } from "react";
+import { type ReactNode, createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { MemberAvatar } from "./MemberAvatar.js";
 
+const drawerTransition = (keyframes: Keyframe[]) =>
+  createPresenceComponent({
+    enter: { keyframes, duration: 160, easing: motionTokens.curveDecelerateMid },
+    exit: {
+      keyframes: [...keyframes].reverse(),
+      duration: 120,
+      easing: motionTokens.curveAccelerateMin,
+    },
+  });
+const Slide = drawerTransition([
+  { transform: "translate3d(-100%,0,0)" },
+  { transform: "translate3d(0,0,0)" },
+]);
+const Fade = drawerTransition([{ opacity: 0 }, { opacity: 1 }]);
 export const APP_NAV_ITEMS = [
   { path: "/", label: "灵感大堂", icon: LayoutGrid },
   { path: "/chat", label: "加密公屏", icon: MessagesSquare },
@@ -55,6 +71,14 @@ export function AppMenuProvider({
 
 export function AppMenuProviderState({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const desktop = window.matchMedia?.("(min-width: 768px)");
+    const clear = () => {
+      if (desktop?.matches) setOpen(false);
+    };
+    desktop?.addEventListener?.("change", clear);
+    return () => desktop?.removeEventListener?.("change", clear);
+  }, []);
   return (
     <AppMenuProvider open={open} onOpenChange={setOpen}>
       {children}
@@ -74,18 +98,21 @@ export function AppMenuDrawer({
   const location = useLocation();
   const navigate = useNavigate();
   const go = (path: string) => {
-    navigate(path);
     onOpenChange(false);
+    navigate(path);
   };
   return (
     <OverlayDrawer
+      className="dh-navigation"
+      surfaceMotion={{ children: (_, props) => <Slide {...props} /> }}
+      backdropMotion={{ children: (_, props) => <Fade {...props} /> }}
       position="start"
       size="small"
       modalType="modal"
       open={open}
       onOpenChange={(_: unknown, data: { open: boolean }) => onOpenChange(data.open)}
     >
-      <DrawerHeader>
+      <DrawerHeader className="dh-inset-head">
         <DrawerHeaderTitle
           action={
             <Button
@@ -96,10 +123,13 @@ export function AppMenuDrawer({
             />
           }
         >
-          Daydream Hotel
+          <span className="flex items-center gap-2">
+            <img src="./icons/icon.svg" width={36} height={36} alt="" />
+            Daydream Hotel
+          </span>
         </DrawerHeaderTitle>
       </DrawerHeader>
-      <DrawerBody className="flex min-h-0 flex-1 flex-col justify-between gap-4">
+      <DrawerBody className="dh-inset-body flex min-h-0 flex-1 flex-col justify-between gap-4">
         <nav aria-label="主导航" className="flex flex-col gap-1">
           {APP_NAV_ITEMS.map((item) => {
             const IconComp = item.icon;

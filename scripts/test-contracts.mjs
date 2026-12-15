@@ -14,6 +14,7 @@ import {
   GuestRequestSchema,
   KvKeySchema,
   KvPutRequestSchema,
+  LimitRequirementsSchema,
   MiniAppPermissionsSchema,
   NetEndpointDeclarationSchema,
   ReplySchema,
@@ -29,6 +30,7 @@ import {
   isSdkVersionCompatible,
   matchDeclaredEndpoint,
   parseWireJson,
+  resolveLimits,
   validateCustomHeadersGroup,
   validateDistinctHttpsServices,
   validateEgressOrigin,
@@ -1242,6 +1244,32 @@ assert.equal(isSdkVersionCompatible("3.0.0", ">=3.0.0 <4.0.0"), true);
 assert.equal(isSdkVersionCompatible("3.0.0", "^3.0.0"), true);
 assert.equal(isSdkVersionCompatible("3.0.0", "3.0.0"), true);
 assert.equal(isSdkVersionCompatible("3.1.0", "^3.1.0"), true);
+{
+  const requirements = LimitRequirementsSchema.parse({
+    limits: {
+      requiredMin: { maxCollectionRecords: 5000 },
+      preferredMin: { maxNetConcurrency: 4 },
+      selfMax: { maxVaultKeys: 10 },
+    },
+  });
+  const snapshot = resolveLimits(
+    { maxCollectionRecords: 8000, maxNetConcurrency: 2 },
+    requirements,
+  );
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.deepEqual(snapshot.degraded, ["maxNetConcurrency"]);
+  assert.equal(snapshot.values.maxVaultKeys, 10);
+  assert.deepEqual(resolveLimits({ maxCollectionRecords: 4000 }, requirements).unavailable, [
+    "maxCollectionRecords",
+  ]);
+  assert.throws(() => resolveLimits({ maxNetConcurrency: 999 }));
+  assert.throws(() => resolveLimits({ typo: 5 }));
+  assert.throws(() =>
+    LimitRequirementsSchema.parse({
+      limits: { requiredMin: { maxKvBytes: 10 }, selfMax: { maxKvBytes: 9 } },
+    }),
+  );
+}
 assert.equal(isSdkVersionCompatible("3.1.0", "^3.2.0"), false);
 assert.equal(isSdkVersionCompatible("3.1.0", "3.1.0"), true);
 assert.equal(isSdkVersionCompatible("3.1.1", "3.1.0"), false);

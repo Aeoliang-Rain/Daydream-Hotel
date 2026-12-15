@@ -9,7 +9,7 @@ import {
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDatabase } from "../../db/index.js";
-import { ok } from "../../lib/http.js";
+import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import type { ForgeClient } from "./client.js";
@@ -227,6 +227,8 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
       sql`insert into forge_principals(instance_id, user_id, login, forge_id) values(${instanceId}, ${user.id}, ${identity.login}, ${identity.id}) on conflict do nothing`,
     );
   }
+  // Leave room in the connection pool for independent durable receipts.
+  let creating = 0;
   router.post("/forgejo/repos", async (c) => {
     noBrowser(c.req.raw);
     ensure(c.req.header("x-daydream-client") === "native-rust/2");
@@ -234,30 +236,64 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     const session = c.get("session");
     ensure(session);
     ensure(session.channel === "native_rust");
-    const input = createSchema.parse(await c.req.json());
-    await db.transaction(async (tx) => {
-      await ensurePrincipalMapping(tx, user, String(session.id));
-    });
-    const result = await db.transaction(async (tx) => {
-      const p = await principal(tx, instanceId, user.id, session.id, true);
-      const existing = await rows(
-        tx,
-        sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug} union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}`,
-      );
-      ensure(!existing.length);
-      const r = await client.create(p, input, { authorDisplayName: user.displayName });
-      try {
-        const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
-        await tx.execute(
-          sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
+    const parsed = createSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new AppException("VALIDATION_FAILED", "小程序标识或模板无效");
+    const input = parsed.data;
+    if (creating >= 4) throw new AppException("RATE_LIMITED", "建仓繁忙，请稍后重试");
+    creating++;
+    try {
+      await db.transaction(async (tx) => {
+        await ensurePrincipalMapping(tx, user, String(session.id));
+      });
+      const result = await db.transaction(async (tx) => {
+        const p = await principal(tx, instanceId, user.id, session.id, true);
+        const existing = await rows(
+          tx,
+          sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug} union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}`,
         );
-      } catch (error) {
-        await client.deleteRepository(r.owner, r.repoName).catch(() => {});
-        throw error;
-      }
-      return r;
-    });
-    return ok(c, result, 201);
+        if (existing.length) throw new AppException("REPO_ALREADY_EXISTS", "标识已使用");
+        const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+        const r = await client.create(p, input, {
+          authorDisplayName: user.displayName,
+          receipt: {
+            async lookup() {
+              await tx.execute(
+                sql`select pg_advisory_xact_lock(hashtextextended(${`forge-create:${instanceId}:${input.slug}`},0))`,
+              );
+              const [prior] = await rows<{ id: string; initialized: boolean; matches: boolean }>(
+                tx,
+                sql`select repo_id::text id, initialized,(user_id=${user.id} and actor_id=${p.actorId} and request_hash=${fingerprint}) as matches from forge_creation_receipts where instance_id=${instanceId} and slug=${input.slug}`,
+              );
+              if (prior && !prior.matches)
+                throw new AppException("REPO_ALREADY_EXISTS", "仓库标识已保留");
+              return prior;
+            },
+            async store(id) {
+              await db.execute(
+                sql`insert into forge_creation_receipts(instance_id,slug,user_id,actor_id,request_hash,repo_id)values(${instanceId},${input.slug},${user.id},${p.actorId},${fingerprint},${id})`,
+              );
+            },
+            async initialized(id) {
+              await db.execute(
+                sql`update forge_creation_receipts set initialized=true where instance_id=${instanceId} and slug=${input.slug} and repo_id=${id}`,
+              );
+            },
+          },
+        });
+        try {
+          const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
+          await tx.execute(
+            sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
+          );
+        } catch {
+          throw new AppException("REPO_SETUP_PENDING", "远端已创建，平台身份尚未绑定");
+        }
+        return r;
+      });
+      return ok(c, result, 201);
+    } finally {
+      creating--;
+    }
   });
   router.get("/forgejo/repos", async (c) => {
     const user = requireAuthUser(c);

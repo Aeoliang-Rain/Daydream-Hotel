@@ -633,8 +633,14 @@ it("checks target hint during atomic web invite redemption and prevents concurre
     .spyOn(proofs, "request")
     .mockResolvedValue({ id_token: "id", access_token: "access" });
   const redeem = async () => {
-    const t = await app.request(`/api/v1/auth/oidc/login?invite=${token}`);
-    const state = new URL(t.headers.get("Location")!).searchParams.get("state");
+    const t = await app.request("/api/v1/auth/oidc/login", {
+      method: "POST",
+      headers: { Origin: config.platformOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ invite: token }),
+    });
+    const url = ((await t.json()) as { data: { url: string } }).data.url;
+    expect(url).not.toContain(token);
+    const state = new URL(url).searchParams.get("state");
     const cookie = t.headers.get("set-cookie")!.split(";")[0]!;
     return app.request(`/api/v1/auth/oidc/callback?state=${state}&code=valid`, {
       headers: { cookie },
@@ -663,6 +669,91 @@ it("checks target hint during atomic web invite redemption and prevents concurre
   }
 });
 
+it("binds a single-use invitation to verified mail and requests only an unprivileged identity", async () => {
+  const token = randomToken();
+  await db.execute(
+    sql`INSERT INTO sessions(user_id,channel,session_epoch,token_digest,expires_at,absolute_expires_at) VALUES(${adminId},'web_cookie',0,${digest(token)},now()+interval '1 hour',now()+interval '1 hour')`,
+  );
+  const app = createApp({
+    db,
+    config: {
+      ...config,
+      registrationPolicy: "invite_only",
+      inviteCreateKey: `creator$${"X".repeat(64)}`,
+    },
+  });
+  const headers = {
+    Cookie: `__Host-dh_session=${token}`,
+    Origin: config.appOrigin,
+    "X-Daydream-CSRF": mac(config.authSecret, `csrf:${token}`),
+    "Content-Type": "application/json",
+  };
+  const email = "new@example.test";
+  const delivery = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response("{}", { status: 200 }));
+  const now = Math.floor(Date.now() / 1000);
+  const claims = {
+    sub: randomUUID(),
+    email,
+    email_verified: false,
+    iat: now,
+    exp: now + 600,
+    jti: randomUUID(),
+  };
+  const discovery = vi.spyOn(proofs, "discover").mockResolvedValue({
+    issuer: config.oidcIssuerUrl,
+    authorization_endpoint: "",
+    token_endpoint: "",
+    jwks_uri: "",
+    introspection_endpoint: `${config.oidcIssuerUrl}oidc/introspect` as const,
+  });
+  const pair = vi.spyOn(proofs, "verifyPair").mockResolvedValue({ id: claims, access: claims });
+  const introspection = vi.spyOn(proofs, "introspect").mockResolvedValue();
+  try {
+    const result = await app.request("/api/v1/invites", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        targetHint: "email:New@example.test",
+        purpose: "new user",
+        activate: true,
+      }),
+    });
+    expect(result.status).toBe(201);
+    const { data } = (await result.json()) as {
+      data: { activation: string; code: string; targetHint: string };
+    };
+    expect(data.activation).toBe("requested");
+    expect(data.targetHint).not.toContain(email);
+    expect(delivery).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(delivery.mock.calls[0]?.[1]?.body))).toEqual({
+      roles: [],
+      language: "zh",
+      email,
+    });
+    const login = () =>
+      app.request("/api/v1/auth/native/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Daydream-Client": "native-rust/2" },
+        body: JSON.stringify({
+          instanceId,
+          idToken: "signed",
+          accessToken: "access",
+          invite: data.code,
+        }),
+      });
+    expect((await login()).status).toBe(403);
+    claims.email_verified = true;
+    expect((await login()).status).toBe(200);
+    expect((await login()).status).not.toBe(200);
+  } finally {
+    introspection.mockRestore();
+    pair.mockRestore();
+    discovery.mockRestore();
+    delivery.mockRestore();
+  }
+});
 it("returns SANDBOX_RESET when a sandbox generation is stale or cleared", async () => {
   const token = randomToken();
   await db.execute(

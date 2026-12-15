@@ -585,7 +585,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   );
   const boundary = await report("boundary");
   assert.equal(boundary.protocol, 3);
-  assert.equal(boundary.sdkVersion, "3.0.0");
+  assert.equal(boundary.sdkVersion, "3.1.0");
   assert.equal(boundary.appSlug, "probe");
   assert.equal(boundary.launchType, "object");
   assert(Array.isArray(boundary.launchKeys));

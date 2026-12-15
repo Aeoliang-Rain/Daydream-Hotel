@@ -4,7 +4,6 @@ import {
   PulseRegular as Activity,
   ChevronRightRegular as ChevronRight,
   AppsRegular as LayoutGrid,
-  NavigationRegular as MenuIcon,
   ChatMultipleRegular as MessagesSquare,
   ShieldCheckmarkRegular as ShieldCheck,
   PersonRegular as UserRound,
@@ -44,19 +43,14 @@ function HostLayoutView({ children }: { children: ReactNode }) {
       {/* 移动端顶部品牌栏（< 768px）；公屏路由由 ChatView 自带头部，避免重复标题 */}
       {!isChatRoute && (
         <header className="sticky top-0 z-30 flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/85 px-3 pt-[env(safe-area-inset-top,0px)] backdrop-blur-md md:hidden">
-          <div className="flex min-w-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => menu?.openMenu()}
-              aria-label="打开导航菜单"
-              aria-haspopup="dialog"
-              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
-            >
-              <MenuIcon width={20} height={20} />
-            </button>
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <DaydreamBrandIcon size={16} />
-            </div>
+          <button
+            type="button"
+            onClick={() => menu?.openMenu()}
+            aria-label="打开导航菜单"
+            aria-haspopup="dialog"
+            className="dh-brand flex min-h-11 min-w-0 items-center gap-2 text-left"
+          >
+            <DaydreamBrandIcon size={36} />
             <div className="min-w-0">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate text-sm font-semibold leading-none tracking-[-0.015em]">
@@ -68,7 +62,7 @@ function HostLayoutView({ children }: { children: ReactNode }) {
                 创意小程序宿主
               </div>
             </div>
-          </div>
+          </button>
 
           <button
             type="button"
@@ -90,7 +84,7 @@ function HostLayoutView({ children }: { children: ReactNode }) {
         <div className="space-y-5">
           <div className="flex min-w-0 items-center gap-2.5 px-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <DaydreamBrandIcon size={16} />
+              <DaydreamBrandIcon size={32} />
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-1.5">
@@ -136,8 +130,7 @@ function HostLayoutView({ children }: { children: ReactNode }) {
         <div className="border-t border-border pt-3">
           <button
             type="button"
-            onClick={() => menu?.openMenu()}
-            aria-haspopup="dialog"
+            onClick={() => navigate("/account")}
             className="flex min-h-11 w-full items-center gap-2.5 rounded-md px-3 py-2 text-left transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
           >
             <MemberAvatar

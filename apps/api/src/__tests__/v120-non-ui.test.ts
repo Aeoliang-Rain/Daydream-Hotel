@@ -538,8 +538,12 @@ function chatHarness(
   let executes = 0;
   const tx = {
     async execute() {
+      if (executes === 0 && options.session?.id === "trusted") {
+        executes++;
+        return { rows: [{ id: "bound" }] };
+      }
       executes++;
-      if (executes === 3)
+      if (executes === (options.session?.id === "trusted" ? 4 : 3))
         return {
           rows: [
             {
@@ -552,7 +556,8 @@ function chatHarness(
             },
           ],
         };
-      if (executes === 4) return { rows: [{ admin: false }] };
+      if (executes === (options.session?.id === "trusted" ? 5 : 4))
+        return { rows: [{ admin: false }] };
       if (executes === 5) return { rows: [{ due: false }] };
       return { rows: [] };
     },
@@ -640,7 +645,7 @@ describe("encrypted public chat HTTP channels", () => {
   it("rejects mixed credentials, cross-origin writes, query strings and browser contexts", async () => {
     const token = randomToken();
     const csrf = mac(authSecret, `csrf:${token}`);
-    const web = chatHarness("web_cookie");
+    const web = chatHarness("web_cookie", { session: { id: "trusted" } });
     const webHeaders = {
       cookie: `${sessionCookie}=${token}`,
       origin: web.config.appOrigin,
@@ -676,7 +681,7 @@ describe("encrypted public chat HTTP channels", () => {
       ).status,
     ).toBe(403);
 
-    const native = chatHarness("native_rust");
+    const native = chatHarness("native_rust", { session: { id: "trusted" } });
     const nativeHeaders = {
       authorization: `Bearer ${token}`,
       "x-daydream-client": "native-rust/2",
@@ -735,6 +740,7 @@ describe("encrypted public chat HTTP channels", () => {
 });
 
 describe("encrypted public chat websocket channels", () => {
+  const boundDevice = randomUUID();
   const baseServices = {
     instanceId,
     quota: {} as StorageQuotaService<Tx>,
@@ -755,6 +761,8 @@ describe("encrypted public chat websocket channels", () => {
     let authCalls = 0;
     const fakeApp = {
       async request(_path: string, init?: RequestInit) {
+        if (_path === "/api/v1/chat/trust/bound")
+          return Response.json({ ok: true, data: { deviceId: boundDevice } });
         const h = new Headers(init?.headers);
         headersSeen.push(h);
         authCalls++;
@@ -987,7 +995,7 @@ describe("encrypted public chat websocket channels", () => {
       });
       const seen = track(ws);
       await waitForOpen(ws);
-      ws.send(JSON.stringify({ type: "subscribe", deviceId: randomUUID(), after: "0" }));
+      ws.send(JSON.stringify({ type: "subscribe", deviceId: boundDevice, after: "0" }));
       const closed = await seen.closed;
       expect(closed.code).toBe(1008);
       expect(seen.messages).toContainEqual({
@@ -1038,7 +1046,7 @@ describe("encrypted public chat websocket channels", () => {
       });
       const seen = track(ws);
       await waitForOpen(ws);
-      ws.send(JSON.stringify({ type: "subscribe", deviceId: randomUUID(), after: "0" }));
+      ws.send(JSON.stringify({ type: "subscribe", deviceId: boundDevice, after: "0" }));
       const closed = await seen.closed;
       expect(closed.code).toBe(1008);
       expect(seen.messages).toContainEqual({
@@ -1075,7 +1083,7 @@ describe("encrypted public chat websocket channels", () => {
       });
       const seen = track(ws);
       await waitForOpen(ws);
-      ws.send(JSON.stringify({ type: "subscribe", deviceId: randomUUID(), after: "0" }));
+      ws.send(JSON.stringify({ type: "subscribe", deviceId: boundDevice, after: "0" }));
       const closed = await seen.closed;
       expect(closed.code).toBe(4401);
       expect(seen.messages).toContainEqual({
@@ -1102,7 +1110,7 @@ describe("encrypted public chat websocket channels", () => {
       });
       const seen = track(ws);
       await waitForOpen(ws);
-      ws.send(JSON.stringify({ type: "subscribe", deviceId: randomUUID(), after: "0" }));
+      ws.send(JSON.stringify({ type: "subscribe", deviceId: boundDevice, after: "0" }));
       const closed = await seen.closed;
       expect(closed.code).toBe(4401);
       expect(seen.messages).toContainEqual({

@@ -69,16 +69,38 @@ const erase = (prefix: string) =>
   access((s) => {
     s.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
   });
+// Keep the non-exportable wrapping key for pending receipts when removing rendered history.
+const eraseViews = (prefix: string) =>
+  access((store) => {
+    const start = `${prefix}view:`;
+    const key = `${start}key`;
+    store.delete(IDBKeyRange.bound(start, key, false, true));
+    store.delete(IDBKeyRange.bound(key, `${start}\uffff`, true, false));
+  });
 export const placeholder = "受前向保密保护的历史加密消息（未开启加密备份）";
 let generation = 0;
 export async function resetHistory() {
   generation++;
   clearChatMedia();
-  await erase("session:");
+  const current = await get<string>("current");
+  if (current) await eraseViews(current);
 }
 
 export class History {
   private prefix: string;
+  private legacy: string;
+  lastNotice() {
+    return get<string>(`${this.prefix}notice`);
+  }
+  async markNotice(id: string) {
+    this.valid();
+    await put(`${this.prefix}notice`, id);
+  }
+  async forgetDevice() {
+    await erase(this.prefix);
+    await erase(`installation:${this.binding}`);
+    this.dispose();
+  }
   private binding: string;
   private local = generation;
   private key?: CryptoKey;
@@ -116,17 +138,26 @@ export class History {
     tag: string,
   ) {
     this.binding = jcs([instance, user]);
-    this.prefix = `session:${this.binding}:${tag}:`;
+    // Session rotation must not replace a device identity or reset a sender ratchet.
+    this.prefix = `device:${this.binding}:`;
+    this.legacy = `session:${this.binding}:${tag}:`;
   }
   valid() {
     check(this.local === generation, "CONNECTION_CHANGED");
   }
   async load() {
     this.valid();
-    if ((await get<string>("current")) !== this.prefix) {
-      await erase("session:");
-      await put("current", this.prefix);
-    }
+    // Keep the original authenticated-data namespace for an existing encrypted record.
+    const index = `installation:${this.binding}`;
+    const pinned = await get<string>(index);
+    const current = await get<string>("current");
+    const old = current?.startsWith(`session:${this.binding}:`) ? current : this.legacy;
+    if (pinned) {
+      check(pinned === this.prefix || pinned.startsWith(`session:${this.binding}:`));
+      this.prefix = pinned;
+    } else if (await get(`${old}state`)) this.prefix = old;
+    if (current && current !== this.prefix) await eraseViews(current);
+    await put("current", this.prefix);
     this.anchor = (await get<Anchor>(`anchor:${this.binding}`)) ?? genesis();
     this.deviceKey = await this.cryptKey("device-key");
     this.key = await this.cryptKey("view:key");
@@ -143,7 +174,68 @@ export class History {
       }
     }
     this.valid();
+    if (!pinned) await put(index, this.prefix);
     return this.state;
+  }
+  async stage(id: string, payload: Plain, files: File[]) {
+    this.valid();
+    const attachments = await Promise.all(
+      files.map(async (f) => ({
+        name: f.name,
+        type: f.type,
+        body: b64(new Uint8Array(await f.arrayBuffer())),
+      })),
+    );
+    const record = utf(JSON.stringify({ payload, attachments }));
+    try {
+      const data = await this.protect(`out:${id}`, record);
+      this.valid();
+      await put(`${this.prefix}out:${id}`, data);
+    } finally {
+      record.fill(0);
+    }
+  }
+  async staged() {
+    this.valid();
+    const prefix = `${this.prefix}out:`;
+    const rows = await access<[string, Wrapped][]>((s, accept) => {
+      const rows: [string, Wrapped][] = [];
+      const r = s.openCursor(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+      r.onsuccess = () => {
+        const c = r.result;
+        if (!c) {
+          accept(rows);
+          return;
+        }
+        rows.push([String(c.key).slice(prefix.length), c.value]);
+        c.continue();
+      };
+    });
+    return Promise.all(
+      rows.map(async ([id, data]) => {
+        const raw = await this.reveal(`out:${id}`, data);
+        try {
+          const { payload, attachments } = JSON.parse(new TextDecoder().decode(raw)) as {
+            payload: Plain;
+            attachments: { name: string; body: string; type: string }[];
+          };
+          return {
+            id,
+            payload,
+            files: attachments.map((f) => new File([bytes(f.body)], f.name, { type: f.type })),
+          };
+        } finally {
+          raw.fill(0);
+        }
+      }),
+    );
+  }
+  async hasStaged(id: string) {
+    return !!(await get(`${this.prefix}out:${id}`));
+  }
+  async forgetStaged(id: string) {
+    this.valid();
+    await erase(`${this.prefix}out:${id}`);
   }
   async saveAnchor(anchor: Anchor) {
     this.valid();
@@ -151,8 +243,8 @@ export class History {
     await put(`anchor:${this.binding}`, anchor);
     this.anchor = anchor;
   }
-  async save() {
-    await this.persist(this.state);
+  async save(completed?: string) {
+    await this.persist(this.state, undefined, undefined, completed);
   }
   // Crypto awaits happen before opening the transaction. Web Locks serialize writers
   // across tabs. A failed transaction leaves the previous state and OPK intact.
@@ -160,6 +252,7 @@ export class History {
     next: State,
     prekey?: { key: string; value: Wrapped },
     view?: [string, Wrapped],
+    completed?: string,
   ) {
     this.valid();
     const data = utf(
@@ -171,6 +264,7 @@ export class History {
       await access((store) => {
         const write = () => {
           store.put(wrapped, `${this.prefix}state`);
+          if (completed) store.delete(`${this.prefix}out:${completed}`);
           if (view) store.put(view[1], `${this.prefix}view:${view[0]}`);
           if (prekey) store.delete(prekey.key);
         };
@@ -320,13 +414,13 @@ export class History {
   async recalibrate() {
     this.key = undefined;
     clearChatMedia();
-    this.state.pending = undefined;
+    // A history refresh cannot discard an unacknowledged ciphertext.
     for (const chain of Object.values(this.state.chains)) {
       for (const [, key] of chain.skipped) key.fill(0);
       chain.skipped = [];
     }
     await this.save();
-    await erase(`${this.prefix}view:`);
+    await eraseViews(this.prefix);
     await this.load();
   }
   dispose() {

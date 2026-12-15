@@ -1,3 +1,4 @@
+import { type LimitRequirements, defaultLimits, resolveLimits } from "@daydream/contracts";
 import {
   type CollectionEvent,
   CollectionEventSchema,
@@ -11,13 +12,6 @@ import {
   type GuestRequest,
   GuestRequestSchema,
   type LocationPermissionLevel,
-  MAX_COMMAND_TIMEOUT_MS,
-  MAX_JSONB_BYTES,
-  MAX_NET_CONCURRENCY,
-  MAX_NET_RATE_PER_MIN,
-  MAX_NET_REQUEST_BYTES,
-  MAX_NET_RESPONSE_BYTES,
-  MAX_NET_TIMEOUT_MS,
   type MiniAppPermissions,
   type NetEndpointDeclaration,
   type NetPermissions,
@@ -117,6 +111,7 @@ import {
   WasiSupervisorFrame,
 } from "./WasiSupervisorFrame.js";
 import { loadSignedBundle } from "./catalog.js";
+import { loadLimitPolicy } from "./limitPolicy";
 import { loadRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
@@ -125,11 +120,7 @@ export type { PermissionAuditEntry };
 const EMOJI_RE =
   /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
 const CONTROL_RE = /\p{Cc}/u;
-const MAX_HANDLES = 32;
-const MAX_HANDLE_BYTES = 64 * 1048576;
 
-const MAX_COMMAND_STDIN_BYTES = 4 * 1048576;
-const MAX_COMMAND_OUTPUT_BYTES = 8 * 1048576;
 const MAX_LAUNCH_BYTES = 16384;
 const RETRYABLE_GUEST_ERROR_CODES: ReadonlySet<string> = new Set([
   "RATE_LIMITED",
@@ -659,24 +650,6 @@ function buildEnvSnapshot(): {
   };
 }
 
-function buildGuestLimits() {
-  return {
-    maxUploadBytes: maxUploadBytes(),
-    maxRequestBytes: 4 * 1048576,
-    maxMessageBytes: 4 * 1048576,
-    maxResponseBytes: 8 * 1048576,
-    maxNetRequestBytes: MAX_NET_REQUEST_BYTES,
-    maxNetResponseBytes: MAX_NET_RESPONSE_BYTES,
-    maxNetTimeoutMs: MAX_NET_TIMEOUT_MS,
-    maxNetConcurrency: MAX_NET_CONCURRENCY,
-    maxNetRatePerMin: MAX_NET_RATE_PER_MIN,
-    maxCommandTimeoutMs: MAX_COMMAND_TIMEOUT_MS,
-    maxConcurrentCommands: 2,
-    maxKvBytes: MAX_JSONB_BYTES,
-    maxCollectionRecords: 1000000,
-  };
-}
-
 async function loadForbiddenOrigins(): Promise<Set<string>> {
   if (forbiddenOrigins) return forbiddenOrigins;
   if (forbiddenOriginsPromise) return forbiddenOriginsPromise;
@@ -804,6 +777,8 @@ export function PluginFrame(props: PluginFrameProps) {
   const client = useQueryClient();
   const mount = useRef<HTMLDivElement>(null);
   const [error, setError] = useState(false);
+  const [limitError, setLimitError] = useState("");
+  const [degraded, setDegraded] = useState("");
   const hostRef = useRef<PluginFrameProps>(props);
   hostRef.current = props;
   const launchKey = (() => {
@@ -845,6 +820,37 @@ export function PluginFrame(props: PluginFrameProps) {
     const frame = document.createElement("iframe");
     const nonce = randomHex();
     let meta: RuntimeMeta | null = null;
+    let limits = defaultLimits;
+    let limitsTimer: number | undefined;
+    async function applyPolicy(requirements?: LimitRequirements, refresh = false) {
+      const policy = await loadLimitPolicy(signal);
+      if (signal.aborted || finished) throw Error("INITIALIZATION_ABORTED");
+      const resolved = resolveLimits(
+        { ...policy, maxUploadBytes: Math.min(maxUploadBytes(), policy.maxUploadBytes) },
+        requirements,
+      );
+      const blocked = resolved.unavailable[0];
+      setDegraded(resolved.degraded.map((k) => `${k} · ${resolved.values[k]}`).join("，"));
+      if (blocked) {
+        setLimitError(
+          `${blocked} 需要 ${requirements?.limits.requiredMin?.[blocked]}，当前 ${resolved.values[blocked]}。请调整部署限额后重试。`,
+        );
+        throw Error("LIMIT_UNAVAILABLE");
+      }
+      const changed = JSON.stringify(limits) !== JSON.stringify(resolved.values);
+      limits = resolved.values;
+      if (refresh && changed) {
+        supervisor?.terminate("room_closed");
+        supervisor = null;
+        postToGuest({ type: "env", env: { ...buildEnvSnapshot(), limits } });
+      }
+      limitsTimer = window.setTimeout(() => {
+        void applyPolicy(requirements, true).catch(() => {
+          if (!signal.aborted) stopNow(true);
+        });
+      }, 30000);
+    }
+    signal.addEventListener("abort", () => window.clearTimeout(limitsTimer), { once: true });
     let allowedCaps = new Set<string>();
     let finished = false;
     let unmounting = false;
@@ -908,6 +914,7 @@ export function PluginFrame(props: PluginFrameProps) {
       },
     });
     const vaultBroker = new VaultBroker({
+      policy: () => limits,
       userId: user.id,
       appKey,
       appName: item.name,
@@ -1707,13 +1714,13 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     function ensureHandleBudget(addHandles: number, addBytes: number) {
-      if (handles.size + addHandles > MAX_HANDLES) {
+      if (handles.size + addHandles > limits.maxHandles) {
         throw codedError("INSUFFICIENT_STORAGE", "文件句柄数量已达上限", { status: 507 });
       }
-      if (handleBytes + addBytes > MAX_HANDLE_BYTES) {
+      if (handleBytes + addBytes > limits.maxHandleBytes) {
         throw codedError("PAYLOAD_TOO_LARGE", "文件缓冲总量超出上限", {
           status: 413,
-          details: { maxBytes: MAX_HANDLE_BYTES },
+          details: { maxBytes: limits.maxHandleBytes },
         });
       }
     }
@@ -1860,10 +1867,10 @@ export function PluginFrame(props: PluginFrameProps) {
       mimeType: string,
       requestSignal: AbortSignal,
     ): Promise<UploadedFileDto> {
-      if (bytes.byteLength > maxUploadBytes()) {
+      if (bytes.byteLength > limits.maxUploadBytes) {
         throw codedError("PAYLOAD_TOO_LARGE", "文件超出上传限制", {
           status: 413,
-          details: { maxBytes: maxUploadBytes() },
+          details: { maxBytes: limits.maxUploadBytes },
         });
       }
       const body = new FormData();
@@ -1883,14 +1890,14 @@ export function PluginFrame(props: PluginFrameProps) {
       while (netTimestamps.length > 0 && now - (netTimestamps[0] ?? now) >= 60000) {
         netTimestamps.shift();
       }
-      if (netInflight >= MAX_NET_CONCURRENCY) {
+      if (netInflight >= limits.maxNetConcurrency) {
         throw codedError("RATE_LIMITED", "网络并发请求超出上限", {
           status: 429,
           retryAfterSeconds: 1,
         });
       }
       const oldest = netTimestamps[0];
-      if (netTimestamps.length >= MAX_NET_RATE_PER_MIN && oldest !== undefined) {
+      if (netTimestamps.length >= limits.maxNetRatePerMin && oldest !== undefined) {
         const waitSeconds = Math.max(1, Math.ceil((60000 - (now - oldest)) / 1000));
         throw codedError("RATE_LIMITED", "网络请求频率超出上限", {
           status: 429,
@@ -1917,10 +1924,10 @@ export function PluginFrame(props: PluginFrameProps) {
       if (!Number.isInteger(status) || status < 100 || status > 599) {
         throw codedError("NET_UPSTREAM_ERROR", "网络出口响应状态无效");
       }
-      if (bytes.byteLength > MAX_NET_RESPONSE_BYTES) {
+      if (bytes.byteLength > limits.maxNetResponseBytes) {
         throw codedError("NET_RESPONSE_TOO_LARGE", "响应体超出大小上限", {
           status: 413,
-          details: { maxBytes: MAX_NET_RESPONSE_BYTES },
+          details: { maxBytes: limits.maxNetResponseBytes },
         });
       }
       const headers: Record<string, string> = {};
@@ -1956,11 +1963,11 @@ export function PluginFrame(props: PluginFrameProps) {
         consent: decision,
         decision,
         endpoints: endpoints.map((endpoint) => endpoint.id),
-        maxRequestBytes: MAX_NET_REQUEST_BYTES,
-        maxResponseBytes: MAX_NET_RESPONSE_BYTES,
-        maxTimeoutMs: MAX_NET_TIMEOUT_MS,
-        maxConcurrency: MAX_NET_CONCURRENCY,
-        maxRatePerMin: MAX_NET_RATE_PER_MIN,
+        maxRequestBytes: limits.maxNetRequestBytes,
+        maxResponseBytes: limits.maxNetResponseBytes,
+        maxTimeoutMs: limits.maxNetTimeoutMs,
+        maxConcurrency: limits.maxNetConcurrency,
+        maxRatePerMin: limits.maxNetRatePerMin,
       };
     }
 
@@ -2056,10 +2063,10 @@ export function PluginFrame(props: PluginFrameProps) {
         } catch {
           throw codedError("VALIDATION_FAILED", "请求体编码无效");
         }
-        if (decoded.byteLength > MAX_NET_REQUEST_BYTES) {
+        if (decoded.byteLength > limits.maxNetRequestBytes) {
           throw codedError("PAYLOAD_TOO_LARGE", "请求体超出上限", {
             status: 413,
-            details: { maxBytes: MAX_NET_REQUEST_BYTES },
+            details: { maxBytes: limits.maxNetRequestBytes },
           });
         }
         bodyBytes = decoded;
@@ -2079,16 +2086,16 @@ export function PluginFrame(props: PluginFrameProps) {
           if (!headers["content-type"]) headers["content-type"] = "application/json";
         }
         const encoded = new TextEncoder().encode(text);
-        if (encoded.byteLength > MAX_NET_REQUEST_BYTES) {
+        if (encoded.byteLength > limits.maxNetRequestBytes) {
           throw codedError("PAYLOAD_TOO_LARGE", "请求体超出上限", {
             status: 413,
-            details: { maxBytes: MAX_NET_REQUEST_BYTES },
+            details: { maxBytes: limits.maxNetRequestBytes },
           });
         }
         bodyBytes = encoded;
       }
       const timeoutMs = Math.min(
-        MAX_NET_TIMEOUT_MS,
+        limits.maxNetTimeoutMs,
         Math.max(100, Math.floor(args.timeoutMs ?? 10000)),
       );
       await ensureL3Permission("net.egress");
@@ -2302,6 +2309,8 @@ export function PluginFrame(props: PluginFrameProps) {
         wasiVersion,
         modules,
         evalPolicy,
+        undefined,
+        limits,
       );
       return supervisor;
     }
@@ -2321,9 +2330,9 @@ export function PluginFrame(props: PluginFrameProps) {
         decision,
         wasiVersion: meta?.wasiVersion ?? item.wasiVersion ?? "none",
         commands: commands.map((command) => command.id),
-        maxTimeoutMs: MAX_COMMAND_TIMEOUT_MS,
-        maxConcurrency: 2,
-        maxOutputBytes: MAX_COMMAND_OUTPUT_BYTES,
+        maxTimeoutMs: limits.maxCommandTimeoutMs,
+        maxConcurrency: limits.maxConcurrentCommands,
+        maxOutputBytes: limits.maxCommandOutputBytes,
       };
     }
 
@@ -2376,10 +2385,10 @@ export function PluginFrame(props: PluginFrameProps) {
           stdinBytes = new TextEncoder().encode(JSON.stringify(args.stdin) ?? "null");
         }
       }
-      if (stdinBytes.byteLength > MAX_COMMAND_STDIN_BYTES) {
+      if (stdinBytes.byteLength > limits.maxCommandStdinBytes) {
         throw codedError("PAYLOAD_TOO_LARGE", "标准输入超出上限", {
           status: 413,
-          details: { maxBytes: MAX_COMMAND_STDIN_BYTES },
+          details: { maxBytes: limits.maxCommandStdinBytes },
         });
       }
       const readFiles: WasiCommandFileInput[] = invocation.readFiles.map((file) => {
@@ -2417,7 +2426,7 @@ export function PluginFrame(props: PluginFrameProps) {
       const callId = randomUuid();
       const slotId = args.slotId ?? randomUuid();
       const timeoutMs = Math.min(
-        MAX_COMMAND_TIMEOUT_MS,
+        limits.maxCommandTimeoutMs,
         declaration.limits.timeoutMs,
         args.timeoutMs ?? declaration.limits.timeoutMs,
       );
@@ -2733,6 +2742,16 @@ export function PluginFrame(props: PluginFrameProps) {
       return `/api/v1/storage/${encodeURIComponent(slug)}`;
     }
 
+    function applyQueryLimits(query: URLSearchParams) {
+      for (const key of [
+        "maxFilterBytes",
+        "maxFilterKeys",
+        "maxFilterInItems",
+        "maxCursorLength",
+      ] as const) {
+        if (limits[key] < defaultLimits[key]) query.set(key, String(limits[key]));
+      }
+    }
     function storageHeaders() {
       return scopeHeaders(scope);
     }
@@ -2743,12 +2762,17 @@ export function PluginFrame(props: PluginFrameProps) {
       body?: unknown,
       requestSignal?: AbortSignal,
     ) {
-      return apiFetch(path, {
-        method,
-        headers: storageHeaders(),
-        signal: requestSignal,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+      return apiFetch(
+        method === "POST" && path.includes("/collections/")
+          ? `${path}?maxRecords=${limits.maxCollectionRecords}`
+          : path,
+        {
+          method,
+          headers: storageHeaders(),
+          signal: requestSignal,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        },
+      );
     }
 
     async function dispatchStorage(
@@ -2766,6 +2790,10 @@ export function PluginFrame(props: PluginFrameProps) {
             requestSignal,
           );
         case "kv.set":
+          if (
+            new TextEncoder().encode(JSON.stringify(req.args.body.value)).length > limits.maxKvBytes
+          )
+            throw codedError("PAYLOAD_TOO_LARGE", "键值超出上限");
           return storageJson(
             `${storageBase()}/kv/${encodeURIComponent(req.args.key)}`,
             "PUT",
@@ -2799,6 +2827,7 @@ export function PluginFrame(props: PluginFrameProps) {
             sortType: req.args.sortType,
             mineOnly: String(req.args.mineOnly),
           });
+          applyQueryLimits(query);
           if (req.args.filter !== undefined) {
             query.set(
               "filter",
@@ -2823,6 +2852,7 @@ export function PluginFrame(props: PluginFrameProps) {
           );
         case "collection.count": {
           const query = new URLSearchParams({ mineOnly: String(req.args.mineOnly) });
+          applyQueryLimits(query);
           if (req.args.filter !== undefined) {
             query.set(
               "filter",
@@ -2905,10 +2935,10 @@ export function PluginFrame(props: PluginFrameProps) {
         case "files.upload": {
           requireCapability("files.upload");
           await assertL1Permission("files.upload");
-          if (req.args.file.size > maxUploadBytes()) {
+          if (req.args.file.size > limits.maxUploadBytes) {
             throw codedError("PAYLOAD_TOO_LARGE", "文件超出上传限制", {
               status: 413,
-              details: { maxBytes: maxUploadBytes() },
+              details: { maxBytes: limits.maxUploadBytes },
             });
           }
           const body = new FormData();
@@ -2943,10 +2973,10 @@ export function PluginFrame(props: PluginFrameProps) {
           requireCapability("files.upload");
           await assertL1Permission("files.upload");
           const handle = getHandle(req.args.handleId);
-          if (handle.bytes.byteLength > maxUploadBytes()) {
+          if (handle.bytes.byteLength > limits.maxUploadBytes) {
             throw codedError("PAYLOAD_TOO_LARGE", "文件超出上传限制", {
               status: 413,
-              details: { maxBytes: maxUploadBytes() },
+              details: { maxBytes: limits.maxUploadBytes },
             });
           }
           return uploadBytes(handle.bytes, handle.name, handle.mimeType, requestSignal);
@@ -3582,11 +3612,11 @@ export function PluginFrame(props: PluginFrameProps) {
         );
         const declaredTimeout = declaration
           ? Math.min(
-              MAX_COMMAND_TIMEOUT_MS,
+              limits.maxCommandTimeoutMs,
               declaration.limits.timeoutMs,
               req.args.timeoutMs ?? declaration.limits.timeoutMs,
             )
-          : Math.min(MAX_COMMAND_TIMEOUT_MS, req.args.timeoutMs ?? MAX_COMMAND_TIMEOUT_MS);
+          : Math.min(limits.maxCommandTimeoutMs, req.args.timeoutMs ?? limits.maxCommandTimeoutMs);
         return declaredTimeout + 2000;
       }
       return 30000;
@@ -3712,13 +3742,13 @@ export function PluginFrame(props: PluginFrameProps) {
       return {
         type: "init" as const,
         protocol: 3 as const,
-        sdkVersion: "3.0.0",
+        sdkVersion: "3.1.0",
         app,
         user: normalizeUser(user),
         env: buildEnvSnapshot(),
         launch: normalizeLaunchState(hostRef.current.launchState),
         capabilities: [...allowedCaps],
-        limits: buildGuestLimits(),
+        limits,
         code: payload.code,
         css: payload.css,
         theme: guestTheme(useShellStore.getState().theme),
@@ -3803,7 +3833,7 @@ export function PluginFrame(props: PluginFrameProps) {
                   : 327680;
       let req: GuestRequest;
       try {
-        checkMessage(message, opMaxBytes);
+        checkMessage(message, Math.min(opMaxBytes, limits.maxRequestBytes, limits.maxMessageBytes));
         req = GuestRequestSchema.parse(message);
       } catch (parseErr) {
         const errorRecord = isPlainRecord(parseErr) ? parseErr : null;
@@ -3957,7 +3987,7 @@ export function PluginFrame(props: PluginFrameProps) {
           });
           if (!valid()) return;
           const result = guestResults[req.op].parse(value);
-          checkMessage(result, 56 * 1048576);
+          checkMessage(result, Math.min(56 * 1048576, limits.maxResponseBytes));
           postToGuest({ type: "result", id: req.id, data: result });
         } catch (cause) {
           if (!valid()) return;
@@ -3989,6 +4019,8 @@ export function PluginFrame(props: PluginFrameProps) {
     function initialize(payload: { code: string; css: string }, nextMeta: RuntimeMeta) {
       pendingPayload = payload;
       return new Promise<void>((resolve, reject) => {
+        if ([...nextMeta.wasmModules.values()].some((m) => m.wasmMaxPages > limits.maxWasmPages))
+          throw Error("MEMORY_LIMIT");
         meta = nextMeta;
         allowedCaps = new Set(deriveCapabilities(nextMeta.permissions).required);
         ensureBothHashes();
@@ -4057,6 +4089,7 @@ export function PluginFrame(props: PluginFrameProps) {
       let signed: Awaited<ReturnType<typeof loadSignedBundle>> | undefined;
       if (partition && bundle) {
         const verified = await verifyBundle(item, bundle);
+        await applyPolicy();
         pendingPayload = { code: verified.code, css: verified.css };
         const localMeta = await prepareLocalMeta(item, verified);
         return initialize({ code: verified.code, css: verified.css }, localMeta);
@@ -4064,6 +4097,7 @@ export function PluginFrame(props: PluginFrameProps) {
       const load = (candidate: PluginFrameProps["item"]) =>
         loadSignedBundle(candidate, signal, async (prepared) => {
           signed = prepared;
+          await applyPolicy(prepared.requirements);
           const preparedMeta: RuntimeMeta = {
             permissions: prepared.permissions,
             wasiVersion: prepared.wasiVersion,
@@ -4103,9 +4137,17 @@ export function PluginFrame(props: PluginFrameProps) {
 
   return error ? (
     <div role="alert" className="space-y-3 p-6 text-sm">
-      房间加载失败或完整性校验未通过。<Button onClick={reload}>重新加载</Button>
+      {limitError || "房间加载失败或完整性校验未通过。"}
+      <Button onClick={reload}>重新加载</Button>
     </div>
   ) : (
-    <div className="h-full w-full" ref={mount} />
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {degraded && (
+        <output className="bg-secondary px-3 py-1 text-sm text-secondary-foreground">
+          已按可用资源启动 · {degraded}
+        </output>
+      )}
+      <div className="min-h-0 w-full flex-1" ref={mount} />
+    </div>
   );
 }

@@ -110,6 +110,12 @@ pub(crate) struct VaultGetRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct VaultSetRequest {
+    #[serde(default)]
+    max_keys: Option<usize>,
+    #[serde(default)]
+    max_total_bytes: Option<u64>,
+    #[serde(default)]
+    max_entry_bytes: Option<usize>,
     pub(crate) expected_generation: u64,
     pub(crate) app_key: String,
     pub(crate) key: String,
@@ -744,7 +750,10 @@ impl Host {
             }
         }
         let serialized = serde_json::to_vec(&req.value).map_err(|_| VALIDATION_FAILED)?;
-        if serialized.len() > MAX_VAULT_ENTRY_BYTES {
+        let entry_limit = req.max_entry_bytes.unwrap_or(MAX_VAULT_ENTRY_BYTES).min(MAX_VAULT_ENTRY_BYTES);
+        let key_limit = req.max_keys.unwrap_or(MAX_VAULT_KEYS).min(MAX_VAULT_KEYS);
+        let total_limit = req.max_total_bytes.unwrap_or(MAX_VAULT_TOTAL_BYTES).min(MAX_VAULT_TOTAL_BYTES);
+        if serialized.len() > entry_limit {
             return Err(VAULT_QUOTA_EXCEEDED);
         }
         let plaintext_len = serialized.len() as u64;
@@ -794,7 +803,7 @@ impl Host {
             }
         }
         let new_version = current_version.checked_add(1).ok_or(STORE)?;
-        if existing.is_none() && meta.entries.len() >= MAX_VAULT_KEYS {
+        if existing.is_none() && meta.entries.len() >= key_limit {
             return Err(VAULT_QUOTA_EXCEEDED);
         }
         let old_bytes = existing.as_ref().map_or(0, |entry| entry.plaintext_bytes);
@@ -803,7 +812,7 @@ impl Host {
             .saturating_sub(old_bytes)
             .checked_add(plaintext_len)
             .ok_or(VAULT_QUOTA_EXCEEDED)?;
-        if new_total > MAX_VAULT_TOTAL_BYTES {
+        if new_total > total_limit {
             return Err(VAULT_QUOTA_EXCEEDED);
         }
         let vault_epoch = meta.vault_epoch;

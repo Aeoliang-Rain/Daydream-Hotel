@@ -97,8 +97,90 @@ class MainActivity : Activity() {
                 message.data?.let { receive(sourceOrigin.toString(), isMainFrame, it) }
             }
         }
+        WebViewCompat.addWebMessageListener(view, "daydreamChatFiles", setOf(ORIGIN)) {
+            source, message, origin, main, reply ->
+            if (active && source === view && main && origin.toString() == ORIGIN &&
+                view.url == DOCUMENT && message.type == WebMessageCompat.TYPE_STRING &&
+                message.data == "pick") openFiles(reply)
+        }
         view.loadUrl(DOCUMENT)
         handle(intent, savedInstanceState != null)
+    }
+
+    // Only the authenticated top-level host can initiate a picker. No URI is exposed to page code.
+    private data class Selection(val reply: JavaScriptReplyProxy, val generation: Long)
+    private var selection: Selection? = null
+
+    private fun openFiles(reply: JavaScriptReplyProxy) {
+        if (selection != null) return
+        selection = Selection(reply, generation())
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }, 702)
+        } catch (_: Exception) {
+            val request = selection ?: return
+            finishFiles(request, "error")
+        }
+    }
+
+    private fun finishFiles(request: Selection, status: String) {
+        if (selection !== request) return
+        selection = null
+        if (active && view.url == DOCUMENT) {
+            runCatching { request.reply.postMessage(if (generation() == request.generation) status else "cancel") }
+        }
+    }
+
+    @Deprecated("Activity result for the platform document provider")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 702) return
+        val request = selection ?: return
+        if (resultCode != RESULT_OK || data == null || !active || generation() != request.generation) {
+            finishFiles(request, "cancel")
+            return
+        }
+        val clip = data.clipData
+        if (clip != null && clip.itemCount !in 1..4) return finishFiles(request, "error")
+        val files = if (clip == null) listOfNotNull(data.data)
+            else (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+        Thread {
+            val result = runCatching {
+                require(files.size in 1..4)
+                var left = 10 * 1024 * 1024
+                for (uri in files) {
+                    require(uri.scheme == "content" && !uri.authority.isNullOrEmpty())
+                    val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }?.substringAfterLast('/')?.substringAfterLast('\\')?.take(160) ?: "attachment"
+                    val meta = JSONObject().put("name", name).put("mime", contentResolver.getType(uri) ?: "application/octet-stream")
+                    val input = requireNotNull(contentResolver.openInputStream(uri))
+                    input.use {
+                        val buffer = ByteArray(48 * 1024)
+                        while (true) {
+                            val n = it.read(buffer)
+                            if (n < 0) break
+                            require(n > 0 && n <= left)
+                            left -= n
+                            val block = Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP)
+                            runOnUiThread {
+                                if (active && selection === request && generation() == request.generation && view.url == DOCUMENT)
+                                    runCatching { request.reply.postMessage("chunk:" + block) }
+                            }
+                        }
+                    }
+                    runOnUiThread {
+                        if (active && selection === request && generation() == request.generation && view.url == DOCUMENT)
+                            runCatching { request.reply.postMessage(meta.toString()) }
+                    }
+                }
+                "done"
+            }.getOrDefault("error")
+            runOnUiThread { finishFiles(request, result) }
+        }.start()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -251,6 +333,7 @@ class MainActivity : Activity() {
     }.getOrNull()
 
     override fun onDestroy() {
+        selection = null
         if (active) {
             active = false
             inbox.clear()

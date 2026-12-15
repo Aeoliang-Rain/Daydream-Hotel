@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { domainToASCII } from "node:url";
+import { type EffectiveLimits, LimitOverridesSchema, resolveLimits } from "@daydream/contracts";
 import type {
   InstanceServiceOrigins,
   RegistrationPolicy,
@@ -166,6 +167,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   introspectionClientId: string;
   introspectionSecret: string;
   rauthyAdminKey: string;
+  inviteCreateKey?: string;
   verifierUrl: string;
   verifierToken: string;
   registrationPolicy: RegistrationPolicy;
@@ -188,6 +190,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   pluginSigningPublicKey?: string;
   uploadDir: string;
   maxUploadSizeMb: number;
+  guestLimits?: Partial<EffectiveLimits>;
   isProduction: boolean;
   singleOriginNative: boolean;
   authInternalOrigin: string | null;
@@ -196,6 +199,23 @@ export interface AppConfig extends InstanceServiceOrigins {
   customHeaders?: ServiceCustomHeaders;
 }
 
+function parseLimitPolicy(raw?: string) {
+  try {
+    const limits = LimitOverridesSchema.parse(parseJsonWithoutDuplicateKeys(raw || "{}"));
+    if ((limits.maxVaultEntryBytes ?? 0) > (limits.maxVaultTotalBytes ?? Number.POSITIVE_INFINITY))
+      throw Error();
+    return limits;
+  } catch {
+    throw Error("配置无效 MINIAPP_LIMITS_JSON");
+  }
+}
+export function deploymentLimits(c: AppConfig) {
+  const cap = c.maxUploadSizeMb * 1048576;
+  return resolveLimits({
+    ...c.guestLimits,
+    maxUploadBytes: Math.min(cap, c.guestLimits?.maxUploadBytes ?? cap),
+  }).values;
+}
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const e = process.env;
   const isProduction = overrides.isProduction ?? e.NODE_ENV === "production";
@@ -216,6 +236,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     introspectionClientId: e.OIDC_INTROSPECTION_CLIENT_ID ?? "daydream-web",
     introspectionSecret: e.OIDC_INTROSPECTION_SECRET ?? "",
     rauthyAdminKey: e.RAUTHY_ADMIN_KEY ?? "",
+    inviteCreateKey: e.RAUTHY_INVITE_CREATE_KEY || undefined,
     verifierUrl: e.RAUTHY_REVOCATION_VERIFIER_URL ?? "http://rauthy-revocation-verifier:9091",
     verifierToken: e.RAUTHY_REVOCATION_VERIFIER_TOKEN ?? "",
     bootstrapAdminUsername: e.BOOTSTRAP_ADMIN_USERNAME ?? "admin",
@@ -236,6 +257,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     pluginSigningPublicKey: e.PLUGIN_SIGNING_PUBLIC_KEY,
     uploadDir: resolve(e.UPLOAD_DIR ?? "./data/uploads"),
     maxUploadSizeMb: Number(e.MAX_UPLOAD_SIZE_MB ?? 15),
+    guestLimits: parseLimitPolicy(e.MINIAPP_LIMITS_JSON),
     singleOriginNative: e.SINGLE_ORIGIN_NATIVE === "true",
     authInternalOrigin: e.AUTH_INTERNAL_ORIGIN?.trim() || null,
     gitInternalOrigin: e.GIT_INTERNAL_ORIGIN?.trim() || null,
@@ -280,6 +302,12 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.instanceId),
     "INSTANCE_ID",
   );
+  if (c.inviteCreateKey)
+    check(
+      c.inviteCreateKey !== c.rauthyAdminKey &&
+        /^[a-zA-Z0-9_-]{1,64}\$[^\s$]{64}$/.test(c.inviteCreateKey),
+      "RAUTHY_INVITE_CREATE_KEY",
+    );
   check(["open", "invite_only", "closed"].includes(c.registrationPolicy), "REGISTRATION_POLICY");
   check(c.instanceTimezone && !/^[+-]/.test(c.instanceTimezone), "INSTANCE_TIMEZONE");
   new Intl.DateTimeFormat("en", { timeZone: c.instanceTimezone });

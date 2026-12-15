@@ -16,3 +16,4 @@ export * from "./catalog.js";
 export * from "./wasi.js";
 export * from "./snapshots.js";
 export * from "./chat.js";
+export * from "./limits.js";

@@ -259,7 +259,7 @@ function decisions(env: Runtime, item: CatalogTier1Item) {
     supportedCapabilities: [...declared].filter((capability) => supportsCapability(capability)),
     verifiedWasiVersions: env.versions,
   };
-  const sdkCompatible = isSdkVersionCompatible("3.0.0", sdkRange);
+  const sdkCompatible = isSdkVersionCompatible("3.1.0", sdkRange);
   const launch: LaunchDecision = sdkCompatible
     ? evaluateLaunch(item, deviceSupport)
     : { runnable: false, reasonCode: "UNSUPPORTED_SDK_VERSION" };
@@ -589,6 +589,7 @@ async function prepareBundle(
     wasmModules,
     wasiVersion: manifest.wasiVersion,
     permissions,
+    ...(manifest.requirements ? { requirements: manifest.requirements } : {}),
     sourceCommitSha: manifest.sourceCommitSha,
     allowed,
     sdkRange: typeof item.sdkRange === "string" ? item.sdkRange : ">=3.0.0 <4.0.0",

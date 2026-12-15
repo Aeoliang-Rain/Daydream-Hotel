@@ -103,6 +103,7 @@ export interface VaultHostHooks {
 }
 
 export interface VaultBrokerOptions extends VaultHostHooks {
+  policy?: () => Readonly<import("@daydream/contracts").EffectiveLimits>;
   userId: string;
   appKey: string;
   appName?: string;
@@ -1762,7 +1763,7 @@ export class VaultBroker {
     }
     const plaintext = new TextEncoder().encode(serialized);
     const plaintextBytes = plaintext.byteLength;
-    if (plaintextBytes > MAX_VAULT_ENTRY_BYTES) {
+    if (plaintextBytes > (this.options.policy?.().maxVaultEntryBytes ?? MAX_VAULT_ENTRY_BYTES)) {
       throw codedVaultError("VAULT_QUOTA_EXCEEDED", "单键内容超出加密储存仓上限", 413);
     }
     const token = revocationToken(this.partition.partitionId);
@@ -1772,7 +1773,15 @@ export class VaultBroker {
         "write",
         bridge,
         async (current, expectedGeneration) => {
+          const cap = this.options.policy?.();
           const raw = await current.vaultSet({
+            ...(cap
+              ? {
+                  maxKeys: cap.maxVaultKeys,
+                  maxTotalBytes: cap.maxVaultTotalBytes,
+                  maxEntryBytes: cap.maxVaultEntryBytes,
+                }
+              : {}),
             expectedGeneration,
             appKey: this.partition.appKey,
             key,
@@ -1811,11 +1820,14 @@ export class VaultBroker {
           expectedVersion,
         });
       }
-      if (!existing && Object.keys(meta.entries).length >= MAX_VAULT_KEYS) {
+      if (
+        !existing &&
+        Object.keys(meta.entries).length >= (this.options.policy?.().maxVaultKeys ?? MAX_VAULT_KEYS)
+      ) {
         throw codedVaultError("VAULT_QUOTA_EXCEEDED", "加密储存仓键数量已达上限", 413);
       }
       const nextTotal = meta.totalPlaintextBytes - (existing?.plaintextBytes ?? 0) + plaintextBytes;
-      if (nextTotal > MAX_VAULT_TOTAL_BYTES) {
+      if (nextTotal > (this.options.policy?.().maxVaultTotalBytes ?? MAX_VAULT_TOTAL_BYTES)) {
         throw codedVaultError("VAULT_QUOTA_EXCEEDED", "加密储存仓总容量已达上限", 413);
       }
       const version = currentVersion + 1;
@@ -2014,7 +2026,16 @@ export class VaultBroker {
             expectedGeneration,
             appKey: this.partition.appKey,
           });
-          return normalizeStatsResult(raw);
+          const stats = normalizeStatsResult(raw);
+          const cap = this.options.policy?.();
+          return !cap
+            ? stats
+            : {
+                ...stats,
+                maxKeys: Math.min(stats.maxKeys, cap.maxVaultKeys),
+                maxTotalBytes: Math.min(stats.maxTotalBytes, cap.maxVaultTotalBytes),
+                maxEntryBytes: Math.min(stats.maxEntryBytes, cap.maxVaultEntryBytes),
+              };
         },
       );
       this.assertNotRevoked(token);
@@ -2026,9 +2047,9 @@ export class VaultBroker {
         return {
           keyCount: 0,
           totalPlaintextBytes: 0,
-          maxKeys: MAX_VAULT_KEYS,
-          maxTotalBytes: MAX_VAULT_TOTAL_BYTES,
-          maxEntryBytes: MAX_VAULT_ENTRY_BYTES,
+          maxKeys: this.options.policy?.().maxVaultKeys ?? MAX_VAULT_KEYS,
+          maxTotalBytes: this.options.policy?.().maxVaultTotalBytes ?? MAX_VAULT_TOTAL_BYTES,
+          maxEntryBytes: this.options.policy?.().maxVaultEntryBytes ?? MAX_VAULT_ENTRY_BYTES,
           protectedUnlocked: leaseActive(this.partition.partitionId),
           vaultEpoch: 1,
         };
@@ -2042,9 +2063,9 @@ export class VaultBroker {
       return {
         keyCount,
         totalPlaintextBytes: total,
-        maxKeys: MAX_VAULT_KEYS,
-        maxTotalBytes: MAX_VAULT_TOTAL_BYTES,
-        maxEntryBytes: MAX_VAULT_ENTRY_BYTES,
+        maxKeys: this.options.policy?.().maxVaultKeys ?? MAX_VAULT_KEYS,
+        maxTotalBytes: this.options.policy?.().maxVaultTotalBytes ?? MAX_VAULT_TOTAL_BYTES,
+        maxEntryBytes: this.options.policy?.().maxVaultEntryBytes ?? MAX_VAULT_ENTRY_BYTES,
         protectedUnlocked: leaseActive(this.partition.partitionId),
         vaultEpoch: meta.vaultEpoch,
       };

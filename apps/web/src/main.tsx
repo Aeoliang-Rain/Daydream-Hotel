@@ -11,6 +11,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { Connection, needsHttpConfirmation } from "./shell/Connection.js";
+import { OverlayBoundary } from "./shell/OverlayBoundary";
 import { configureCatalogFromProfile } from "./shell/catalog.js";
 import { installGlobalDiagnosticHooks } from "./shell/diagnostics.js";
 import "./styles/globals.css";
@@ -66,7 +67,9 @@ export async function mount(bridge?: NativeAdapter) {
                   signedIn={!!connection.authenticatedUserId}
                   onHttpConfirmed={confirmHttp ? () => render(connection) : undefined}
                 />
-                <Toaster />
+                <OverlayBoundary name="通知">
+                  <Toaster />
+                </OverlayBoundary>
               </main>
             </ThemeProvider>
           ) : (

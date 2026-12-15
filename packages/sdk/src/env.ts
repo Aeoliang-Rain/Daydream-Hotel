@@ -1,3 +1,4 @@
+import { type EffectiveLimits, type LimitKey, limitKeys } from "@daydream/contracts";
 import {
   type GuestAppInfo,
   type GuestEnvSnapshot,
@@ -9,8 +10,35 @@ import {
   subscribeVisibility,
 } from "./runtime.js";
 
+function getLimits() {
+  const raw = getRuntimeState().limits;
+  const values: Partial<EffectiveLimits> = {};
+  const unavailable: LimitKey[] = [];
+  for (const key of limitKeys) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) values[key] = value;
+    else unavailable.push(key);
+  }
+  return Object.freeze({
+    revision: JSON.stringify(values),
+    values: Object.freeze(values),
+    unavailable: Object.freeze(unavailable),
+  });
+}
 /** Environment, launch, capability, visibility and lifecycle helpers. */
 export const env = {
+  /** Immutable ceilings, not a reservation or a permission grant. */
+  getLimits,
+  onLimitsChanged(callback: (snapshot: ReturnType<typeof getLimits>) => void): () => void {
+    let revision = getLimits().revision;
+    return subscribeEnv(() => {
+      const next = getLimits();
+      if (revision !== next.revision) {
+        revision = next.revision;
+        callback(next);
+      }
+    });
+  },
   /** Returns the current environment snapshot. */
   getSnapshot(): GuestEnvSnapshot {
     return getEnvSnapshot();

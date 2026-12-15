@@ -7,6 +7,7 @@ import { AppSlugSchema, UploadedFileDtoSchema, apiSuccessSchema } from "@daydrea
 import { createRoute, z } from "@hono/zod-openapi";
 import { and, count, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
+import { deploymentLimits } from "../../config.js";
 import * as schema from "../../db/schema/index.js";
 import { AppException, ok } from "../../lib/http.js";
 import { detectAndValidateMime } from "../../lib/magic-bytes.js";
@@ -162,7 +163,7 @@ export function createFilesModule() {
       const user = requireAuthUser(c);
       const db = c.get("db");
       const config = c.get("config");
-      const maxBytes = config.maxUploadSizeMb * 1024 * 1024;
+      const maxBytes = deploymentLimits(config).maxUploadBytes;
 
       c.get("limits").fileUploadLimiter.consume(`upload:${user.id}`);
       const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(60000)]);
@@ -189,19 +190,15 @@ export function createFilesModule() {
         }
 
         if (fileField.size > maxBytes) {
-          throw new AppException(
-            "PAYLOAD_TOO_LARGE",
-            `上传文件大小超出 ${config.maxUploadSizeMb}MB 上限`,
-            { sizeBytes: fileField.size, maxBytes },
-          );
+          throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`, {
+            sizeBytes: fileField.size,
+            maxBytes,
+          });
         }
 
         const rawBuffer = Buffer.from(await fileField.arrayBuffer());
         if (rawBuffer.length > maxBytes) {
-          throw new AppException(
-            "PAYLOAD_TOO_LARGE",
-            `上传文件大小超出 ${config.maxUploadSizeMb}MB 上限`,
-          );
+          throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`);
         }
 
         const detectedMime = detectAndValidateMime(

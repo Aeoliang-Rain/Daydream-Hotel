@@ -25,7 +25,6 @@ import { signer } from "../deploy/forgejo/sign.mjs";
 import {
   CatalogTier1ItemSchema,
   PackageTier2Schema,
-  WASI_SUPERVISOR_CSP,
   bytesDigest,
   canonicalJcs,
   evaluateLaunch,
@@ -59,12 +58,14 @@ async function browserCatalog(send, product) {
             hasUser:!!data.user&&typeof data.user.id==="string",
             hasLaunch:data.launch!==undefined,
             hasLimits:!!data.limits,
+            collectionLimit:data.limits?.maxCollectionRecords,
             hasTheme:!!data.theme,
             capabilities:Array.isArray(data.capabilities)?data.capabilities:[],
           }},"*");
           port.postMessage({type:"mounted"});
           port.postMessage({type:"request",id:1,op:"kv.get",args:{key:"probe",scope:"user"}});
           port.postMessage({type:"request",id:2,op:"social.requestShareCard",args:{title:"Demo",summary:""}});
+      port.postMessage({type:"request",id:3,op:"members.list",args:{}});
         }else if(data.type==="result"||data.type==="error")parent.postMessage({reply:data},"*");
       };
       port.postMessage({type:"ready"});
@@ -99,10 +100,12 @@ async function browserCatalog(send, product) {
       import {createRoot} from "react-dom/client";
       import {QueryClientProvider,QueryClient} from "@tanstack/react-query";
       import {DaydreamHostProvider} from "@daydream/sdk/host";
+      import {defaultLimits} from "@daydream/contracts";
       import {PluginFrame} from "./src/shell/PluginFrame.tsx";
       import {loadCatalog,configureCatalog,loadSignedBundle} from "./src/shell/catalog.ts";
       window.fetch=async url=>{
         const path=String(url);
+        if(path.endsWith("/api/v1/miniapps/limits"))return Response.json({ok:true,data:{...defaultLimits,maxCollectionRecords:407}});
         if(path.endsWith("/catalog"))return new Response(fixtures.catalogs[window.scenario]);
         if(path.includes("/api/v1/storage/")&&path.includes("/kv/"))
           return Response.json({ok:true,data:{value:42,version:1}});
@@ -133,7 +136,7 @@ async function browserCatalog(send, product) {
           if(e.source!==host.querySelector("iframe")?.contentWindow)return;
           if(e.data.handshake)handshake=e.data.handshake;
           if(e.data.reply)replies.push(e.data.reply);
-          if(handshake&&replies.some(r=>r.id===1)&&replies.some(r=>r.id===2)){
+          if(handshake&&replies.some(r=>r.id===1)&&replies.some(r=>r.id===2)&&replies.some(r=>r.id===3)){
             clearTimeout(timeout);
             removeEventListener("message",reply);
             app.unmount();host.remove();
@@ -331,7 +334,8 @@ ${outputFiles[0].text}`,
     for (const i of [0, 1]) {
       const { handshake, replies } = await a(`mount(${i})`);
       assert.equal(handshake.protocol, 3);
-      assert.equal(handshake.sdkVersion, "3.0.0");
+      assert.equal(handshake.sdkVersion, "3.1.0");
+      assert.equal(handshake.collectionLimit, 407);
       assert.equal(handshake.hasApp, true);
       assert.equal(handshake.hasEnv, true);
       assert.equal(handshake.hasUser, true);
@@ -346,7 +350,10 @@ ${outputFiles[0].text}`,
       });
       assert.equal(replies[1].type, "error");
       assert.equal(replies[1].id, 2);
-      assert.equal(replies[1].error.code, "PERMISSION_DENIED");
+      assert.equal(replies[1].error.code, "USER_GESTURE_REQUIRED");
+      assert.equal(replies[2].type, "error");
+      assert.equal(replies[2].id, 3);
+      assert.equal(replies[2].error.code, "PERMISSION_DENIED");
     }
     await b(discover(next, "revoked"));
     await assert.rejects(b("activate(0)"), /UNTRUSTED_KEY/);
@@ -1722,18 +1729,21 @@ async function main() {
         await delay(20);
       }
       assert.equal(await evaluate("location.href"), origin);
-      const source = readFileSync("apps/web/src/shell/WasiSupervisorFrame.ts", "utf8").replace(
-        /^import [\s\S]*?from "@daydream\/contracts";/m,
-        "",
-      );
-      const code = ts.transpileModule(source, {
-        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-      }).outputText;
-      await evaluate(`(function(){const exports={},WASI_SUPERVISOR_CSP=${JSON.stringify(WASI_SUPERVISOR_CSP)};
- function check(ok){if(!ok)throw Error()}
- const inspectWasm=${inspectWasm.toString()};
- ${code}
- window.Supervisor=exports.WasiSupervisorFrame;
+      // Bundle the same schema, command builder and limits as the deployed host.
+      const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+      const { build } = webRequire("esbuild");
+      const runtime = await build({
+        entryPoints: ["apps/web/src/shell/WasiSupervisorFrame.ts"],
+        bundle: true,
+        platform: "browser",
+        format: "iife",
+        globalName: "runtime",
+        write: false,
+        target: "es2022",
+      });
+      await evaluate(`(function(){
+ ${runtime.outputFiles[0].text}
+ window.Supervisor=runtime.WasiSupervisorFrame;
  window.bench=${benchmark.toString().replace("...header", header.join(","))};
  window.caps=new Set(["wasi.compute"]);window.policy=()=>[caps,caps,caps,caps];
  })()`);

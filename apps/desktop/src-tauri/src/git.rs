@@ -498,7 +498,7 @@ impl Host {
         parent: &str,
         task_id: Option<&str>,
     ) -> Res<Value> {
-        require(identifier(slug) && !slug.starts_with('-'))?;
+        require(slug.len()<=64 && slug!="shell" && !slug.starts_with("sbx-") && slug.split('-').all(|part|!part.is_empty() && part.bytes().all(|b|b.is_ascii_digit()||b.is_ascii_lowercase())))?;
         let task_id = repo_task_id(task_id)?;
         let api = self.api(g)?;
         require(api.session.is_some())?;

@@ -33,35 +33,52 @@ use wry::WebViewExtWindows;
 const DOCUMENT: &str = "http://tauri.localhost/native.html";
 const AUTH_CALLBACK: &str = "/oauth/callback";
 
+// The isolated process owns its own WebView profile and no app IPC port.
+// Only the native window is parented, so external content cannot reach the host DOM.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Rect {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+struct ParentSurface { hwnd:isize, process:u32 }
+fn main_surface(app:&tauri::AppHandle)->Option<ParentSurface>{
+ let main=app.get_webview_window("main")?;
+ Some(ParentSurface{hwnd:main.hwnd().ok()?.0 as isize,process:std::process::id()})
 }
-
-fn main_rect(app: &tauri::AppHandle) -> Option<Rect> {
-    let main = app.get_webview_window("main")?;
-    let position = main.outer_position().ok()?;
-    let size = main.outer_size().ok()?;
-    Some(Rect {
-        x: position.x,
-        y: position.y,
-        width: size.width,
-        height: size.height,
-    })
-}
-
-fn place_child(window: &tao::window::Window, parent: Option<Rect>) {
-    if let Some(parent) = parent {
-        let size = window.outer_size();
-        let x = parent.x + (parent.width as i32 - size.width as i32) / 2;
-        let y = parent.y + (parent.height as i32 - size.height as i32) / 2;
-        window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+impl ParentSurface {
+ fn bounds(&self)->Res<(i32,i32)>{
+  let parent=windows::Win32::Foundation::HWND(self.hwnd as _);
+  let mut rect=windows::Win32::Foundation::RECT::default();
+  let mut pid=0;
+  unsafe{
+   GetWindowThreadProcessId(parent,Some(&mut pid));
+   require(pid!=0&&pid==self.process)?;
+   GetClientRect(parent,&mut rect).map_err(|_|DENY)?;
+  }
+  Ok((rect.right,rect.bottom))
+ }
+ fn open(&self,event_loop:&tao::event_loop::EventLoop<()>,title:&str)->Res<tao::window::Window>{
+  use tao::platform::windows::WindowBuilderExtWindows;
+  self.bounds()?;
+  let window=tao::window::WindowBuilder::new()
+   .with_title(title).with_parent_window(self.hwnd).with_skip_taskbar(true)
+   .with_visible(false).with_resizable(false).with_minimizable(false).with_maximizable(false)
+   .build(event_loop).map_err(|_|DENY)?;
+  self.fit(&window,true)?;
+  window.set_visible(true);
+  window.set_focus();
+  Ok(window)
+ }
+ fn fit(&self,window:&tao::window::Window,first:bool)->Res<()>{
+  use tao::platform::windows::WindowExtWindows;
+  let (w,h)=self.bounds()?;
+  let child=windows::Win32::Foundation::HWND(window.hwnd() as _);
+  if w<=0||h<=0{return Ok(())}
+  let mut rect=windows::Win32::Foundation::RECT::default();
+  unsafe{
+    GetWindowRect(child,&mut rect).map_err(|_|DENY)?;
+    if first || (rect.right-rect.left,rect.bottom-rect.top)!=(w,h) {
+      SetWindowPos(child,Some(HWND_TOP),0,0,w,h,SWP_NOACTIVATE).map_err(|_|DENY)?;
     }
-    window.set_focus();
+  }
+  Ok(())
+ }
 }
 
 #[derive(Clone)]
@@ -408,7 +425,7 @@ impl Platform for Windows {
         let init = json!({
             "url": url,
             "profile": profile_text,
-            "parentRect": main_rect(&self.app),
+            "surface": main_surface(&self.app),
         });
         if writeln!(input, "{}", init).is_err() {
             let _ = child.kill();
@@ -573,7 +590,7 @@ impl Platform for Windows {
             "origin": origin,
             "profile": profile_text,
             "title": channel::REPO_WINDOW_TITLE,
-            "parentRect": main_rect(&self.app),
+            "surface": main_surface(&self.app),
         });
         if writeln!(input, "{}", init).is_err() {
             let _ = child.kill();
@@ -587,6 +604,7 @@ impl Platform for Windows {
             _input: Mutex::new(input),
             proxy: handle.clone(),
         });
+        self.close_repos();
         self.repos.lock().unwrap().push(entry_guard);
         let app = self.app.clone();
         let proxy = handle;
@@ -764,7 +782,7 @@ pub fn run() {
         }
     });
 }
-// Standalone restricted repository window. It never receives credentials or
+// Isolated repository surface. It never receives credentials or
 // gateway headers: every resource is served by the parent loopback proxy.
 fn repository() -> Res<()> {
     let mut init = String::new();
@@ -779,9 +797,7 @@ fn repository() -> Res<()> {
     let entry = url.to_owned();
     let origin = origin.to_owned();
     let profile = PathBuf::from(input["profile"].as_str().ok_or(DENY)?);
-    let parent_rect = input
-        .get("parentRect")
-        .and_then(|value| serde_json::from_value::<Rect>(value.clone()).ok());
+    let parent:ParentSurface=serde_json::from_value(input["surface"].clone()).map_err(|_| DENY)?;
     require(
         profile.is_absolute()
             && profile.components().all(|part| {
@@ -806,12 +822,8 @@ fn repository() -> Res<()> {
     });
     let mut context = wry::WebContext::new(Some(profile));
     let loop_ = tao::event_loop::EventLoop::new();
-    let window = tao::window::WindowBuilder::new()
-        .with_title(channel::REPO_WINDOW_TITLE)
-        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 720.0))
-        .build(&loop_)
-        .map_err(|_| DENY)?;
-    place_child(&window, parent_rect);
+    let window=parent.open(&loop_,channel::REPO_WINDOW_TITLE)?;
+
     let nav_origin = origin.clone();
     let download_origin = origin.clone();
     let resource_origin = origin.clone();
@@ -857,7 +869,8 @@ fn repository() -> Res<()> {
     let _ = window.set_focus();
     loop_.run(move |event, _, flow| {
         let _keep = (&window, &view, &context);
-        *flow = tao::event_loop::ControlFlow::Wait;
+        *flow = tao::event_loop::ControlFlow::WaitUntil(std::time::Instant::now()+Duration::from_millis(100));
+        if parent.fit(&window,false).is_err(){*flow=tao::event_loop::ControlFlow::Exit;return;}
         if matches!(
             event,
             tao::event::Event::WindowEvent {
@@ -878,9 +891,7 @@ fn auth_window() -> Res<()> {
     let url = input["url"].as_str().ok_or(DENY)?;
     let entry = url.to_owned();
     let origin = loopback_origin(url)?;
-    let parent_rect = input
-        .get("parentRect")
-        .and_then(|value| serde_json::from_value::<Rect>(value.clone()).ok());
+    let parent:ParentSurface=serde_json::from_value(input["surface"].clone()).map_err(|_| DENY)?;
     let cancel_url = format!("{origin}/oauth/callback?error=access_denied");
     // Closing the inherited stdin pipe means the parent is gone: fail closed.
     std::thread::spawn(|| {
@@ -932,12 +943,7 @@ fn auth_window() -> Res<()> {
     let resources = move |raw: &str| same_loopback(raw, &resources_origin);
     let mut context = wry::WebContext::new(Some(profile));
     let loop_ = tao::event_loop::EventLoop::new();
-    let window = tao::window::WindowBuilder::new()
-        .with_title(channel::AUTH_WINDOW_TITLE)
-        .with_inner_size(tao::dpi::LogicalSize::new(520.0, 720.0))
-        .build(&loop_)
-        .map_err(|_| DENY)?;
-    place_child(&window, parent_rect);
+    let window=parent.open(&loop_,channel::AUTH_WINDOW_TITLE)?;
     let view = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(false)
         .with_navigation_handler(move |target| navigation(&target))
@@ -992,7 +998,8 @@ fn auth_window() -> Res<()> {
     let mut drain_started: Option<std::time::Instant> = None;
     loop_.run(move |event, _, flow| {
         let _keep = (&window, &view, &context);
-        *flow = tao::event_loop::ControlFlow::Wait;
+        *flow = tao::event_loop::ControlFlow::WaitUntil(std::time::Instant::now()+Duration::from_millis(100));
+        if parent.fit(&window,false).is_err(){*flow=tao::event_loop::ControlFlow::Exit;return;}
         if closed.load(Ordering::SeqCst) {
             *flow = tao::event_loop::ControlFlow::Exit;
             return;

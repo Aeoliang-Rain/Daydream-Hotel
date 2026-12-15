@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative, sep } from "node:path";
@@ -1592,6 +1593,31 @@ export function guardSource(file, source) {
 
 function inspect(file, source, policy) {
   const name = relative(process.cwd(), file).split(sep).join("/");
+  if (name === "packages/ui/src/moon.json") {
+    const palette = JSON.parse(source);
+    if (
+      Object.keys(palette).sort().join() !== "dark,light" ||
+      !Object.values(palette).every(
+        (group) =>
+          Object.keys(group).length === 22 &&
+          Object.entries(group).every(
+            ([key, value]) =>
+              /^[a-zA-Z]+$/.test(key) && /^#[0-9A-F]{6}(?:[0-9A-F]{2})?$/.test(value),
+          ),
+      )
+    )
+      throw Error("Invalid theme tokens");
+    return;
+  }
+  // Fixed artwork has its own palette. Any change to the vetted master requires review.
+  if (name === "apps/web/public/icons/icon.svg") {
+    if (
+      createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex") !==
+      "add4c89464bba15ada619b8b7b52f6196133979bc3139812c6c596cb8c6ab987"
+    )
+      throw Error("Unexpected application artwork");
+    return;
+  }
   const ui = !name.startsWith("apps/api/");
   const fail = (code) => {
     throw Error(`[${code}] ${name}`);

@@ -1,3 +1,4 @@
+import { defaultLimits } from "@daydream/contracts";
 import type {
   CollectionEvent,
   CurrentUserDto,
@@ -199,21 +200,7 @@ const DEFAULT_SAFE_AREA: GuestSafeArea = {
   left: "env(safe-area-inset-left, 0px)",
 };
 
-const DEFAULT_LIMITS: GuestLimits = {
-  maxUploadBytes: 15 * 1048576,
-  maxRequestBytes: 4 * 1048576,
-  maxMessageBytes: 4 * 1048576,
-  maxResponseBytes: 8 * 1048576,
-  maxNetRequestBytes: 1048576,
-  maxNetResponseBytes: 8388608,
-  maxNetTimeoutMs: 15000,
-  maxNetConcurrency: 4,
-  maxNetRatePerMin: 60,
-  maxCommandTimeoutMs: 30000,
-  maxConcurrentCommands: 4,
-  maxKvBytes: 262144,
-  maxCollectionRecords: 1000000,
-};
+const DEFAULT_LIMITS: GuestLimits = { ...defaultLimits };
 
 const DEFAULT_USER: CurrentUserDto = {
   id: "00000000-0000-4000-8000-000000000000",
@@ -934,6 +921,7 @@ export async function dispatchGuestControl(message: unknown): Promise<void> {
           ? (control.env as Record<string, unknown>)
           : undefined;
       if (incoming) {
+        if (incoming.limits) state.limits = normalizeLimits(incoming.limits);
         state.envRaw = { ...state.envRaw, ...incoming } as unknown as GuestEnv;
         if (incoming.formFactor !== undefined) {
           state.envRaw.formFactor = normalizeFormFactor(incoming.formFactor);

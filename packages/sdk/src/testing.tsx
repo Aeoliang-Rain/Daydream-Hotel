@@ -1,3 +1,4 @@
+import { defaultLimits } from "@daydream/contracts";
 import type {
   ActivityEventDto,
   AuthorBadge,
@@ -734,21 +735,7 @@ const DEFAULT_THEME: GuestTheme = {
   },
 };
 
-const DEFAULT_LIMITS: GuestLimits = {
-  maxUploadBytes: 15 * 1048576,
-  maxRequestBytes: 4 * 1048576,
-  maxMessageBytes: 4 * 1048576,
-  maxResponseBytes: 8 * 1048576,
-  maxNetRequestBytes: 1048576,
-  maxNetResponseBytes: 8388608,
-  maxNetTimeoutMs: 15000,
-  maxNetConcurrency: 4,
-  maxNetRatePerMin: 60,
-  maxCommandTimeoutMs: 30000,
-  maxConcurrentCommands: 4,
-  maxKvBytes: 262144,
-  maxCollectionRecords: 1000000,
-};
+const DEFAULT_LIMITS: GuestLimits = { ...defaultLimits };
 
 const DEFAULT_CAPABILITIES: readonly string[] = V3_CAPABILITY_TOKENS;
 
@@ -805,9 +792,6 @@ const PERMISSION_STATES: readonly PermissionGrantState[] = [
   "not_declared",
   "disabled",
 ];
-const MAX_VAULT_KEYS = 1000;
-const MAX_VAULT_ENTRY_BYTES = 4 * 1048576;
-const MAX_VAULT_TOTAL_BYTES = 64 * 1048576;
 const PROTECTED_UNLOCK_LEASE_MS = 5 * 60 * 1000;
 const GESTURE_WINDOW_MS = 5000;
 const MAX_AUDIO_SOURCE_BYTES = 16 * 1048576;
@@ -1903,6 +1887,13 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
   const user = normalizeMockUser(config.user, idFactory(), initialNow);
   const members = normalizeMembersConfig(config.members, user, idFactory);
   const limits: GuestLimits = { ...DEFAULT_LIMITS, ...(config.limits ?? {}) };
+  const MAX_VAULT_TOTAL_BYTES = Number(
+    limits.maxVaultTotalBytes ?? defaultLimits.maxVaultTotalBytes,
+  );
+  const MAX_VAULT_ENTRY_BYTES = Number(
+    limits.maxVaultEntryBytes ?? defaultLimits.maxVaultEntryBytes,
+  );
+  const MAX_VAULT_KEYS = Number(limits.maxVaultKeys ?? defaultLimits.maxVaultKeys);
   const capabilities = normalizeCapabilitiesConfig(config.capabilities);
   const endpoints = normalizeEndpointsConfig(config.endpoints ?? config.net?.endpoints);
   const envRaw: Record<string, unknown> = {
@@ -5930,7 +5921,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     runtimeInit(): GuestRuntimeInit {
       return {
         protocol: 3,
-        sdkVersion: "3.0.0",
+        sdkVersion: "3.1.0",
         app: mock.app,
         user: mock.user,
         env: { ...envRaw, formFactor: envRaw.formFactor } as unknown as GuestEnv,

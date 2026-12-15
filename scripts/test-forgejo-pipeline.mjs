@@ -726,6 +726,18 @@ async function testStarterAndRepoCreation() {
   assert.equal(manifest.description, "示例房间");
   assert(!EMOJI_PATTERN.test(manifestText));
   MiniAppPluginManifestSchema.parse(manifest);
+  const requirements = {
+    limits: {
+      requiredMin: { maxCollectionRecords: 5000 },
+      preferredMin: { maxNetConcurrency: 4 },
+      selfMax: { maxVaultKeys: 10 },
+    },
+  };
+  assert.throws(() =>
+    MiniAppPluginManifestSchema.parse({ ...manifest, sdk: "^3.0.0", requirements }),
+  );
+  const modern = { ...manifest, sdk: "^3.1.0", requirements };
+  assert.deepEqual(validateForgeManifest(modern).requirements, requirements);
   validateForgeManifest(manifest);
 
   const emojiName = "\u{1f600}\u{1f680}";
@@ -860,8 +872,7 @@ async function testStarterAndRepoCreation() {
       const cleanup = failing.calls.find(
         (call) => call.method === "DELETE" && call.path === "/api/v1/repos/alice/demo-room",
       );
-      assert(cleanup, `${fault} must trigger remote DELETE cleanup`);
-      assert.equal(cleanup.authorization, `token ${ADMIN_TOKEN}`);
+      assert(!cleanup, `${fault} must preserve the remote repository`);
       if (fault === "contents") {
         assert(!failing.calls.some((call) => call.path.endsWith("/tag_protections")));
       } else {
@@ -2397,19 +2408,38 @@ async function testPostgresSuite(workRoot, signing, demo) {
         template: "starter",
       }),
     });
-    assert.equal(conflictResponse.status, 500);
+    assert.equal(conflictResponse.status, 503);
     const conflictCalls = mock.calls.slice(conflictMarker);
     assert(
-      conflictCalls.some(
+      !conflictCalls.some(
         (call) => call.method === "DELETE" && call.path === "/api/v1/repos/alice/conflict-room",
       ),
-      "DB failure must trigger remote DELETE cleanup",
+      "DB failure must retain the remote repository",
     );
     const conflictRows = await rows(
       handle.db,
       sql`select 1 from forge_repositories where instance_id=${INSTANCE_ID} and slug='conflict-room' union all select 1 from app_identities where instance_id=${INSTANCE_ID} and app_slug='conflict-room'`,
     );
     assert.equal(conflictRows.length, 0);
+    const create = (slug) =>
+      stack.app.request("/api/v1/forgejo/repos", {
+        method: "POST",
+        headers: nativeHeaders,
+        body: JSON.stringify({ slug }),
+      });
+    const beforeRetry = mock.calls.length;
+    assert.equal((await create("bad_Name")).status, 400);
+    mock.state.contentStatus = 503;
+    assert.equal((await create("resume-test")).status, 503);
+    mock.state.contentStatus = 201;
+    const resumed = await create("resume-test");
+    assert.equal(resumed.status, 201);
+    assert.equal(
+      mock.calls.slice(beforeRetry).filter((c) => c.method === "POST" && c.path.endsWith("/repos"))
+        .length,
+      1,
+    );
+    assert(!mock.calls.slice(beforeRetry).some((c) => c.method === "DELETE"));
 
     await exerciseBuildContextSuite({
       app: stack.app,
