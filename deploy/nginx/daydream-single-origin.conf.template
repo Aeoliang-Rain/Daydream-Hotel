@@ -26,6 +26,14 @@ map $http_cookie $daydream_git_lang {
     default "";
     "~(?:^|;)[ \t]*(lang=[^;]*)" "$1; ";
 }
+map $http_cookie $daydream_git_session {
+    default "";
+    "~(?:^|;)[ \t]*(session=[^;]*)" "$1; ";
+}
+map $http_cookie $daydream_git_persistent {
+    default "";
+    "~(?:^|;)[ \t]*(persistent=[^;]*)" "$1; ";
+}
 map $http_cookie $daydream_git_gitea {
     default "";
     "~(?:^|;)[ \t]*(gitea_[A-Za-z0-9_-]+=[^;]*)" "$1; ";
@@ -34,14 +42,14 @@ map $http_cookie $daydream_git_forgejo {
     default "";
     "~(?:^|;)[ \t]*(forgejo_[A-Za-z0-9_-]+=[^;]*)" "$1; ";
 }
-map "$daydream_git_i_like_gitea$daydream_git_csrf$daydream_git_flash$daydream_git_lang$daydream_git_gitea$daydream_git_forgejo" $daydream_git_cookie {
+map "$daydream_git_i_like_gitea$daydream_git_csrf$daydream_git_flash$daydream_git_lang$daydream_git_session$daydream_git_persistent$daydream_git_gitea$daydream_git_forgejo" $daydream_git_cookie {
     default "";
     "~^(.*); $" "$1";
 }
 map $http_cookie $daydream_git_cookie_clean {
     default "";
     "" "1";
-    "~^(?:i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*(?:;[ \t]*(?:i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*)*$" "1";
+    "~^(?:i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*(?:;[ \t]*(?:i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*)*$" "1";
 }
 map $daydream_git_cookie_clean $daydream_git_cookie_forward {
     default $daydream_git_cookie;
@@ -49,7 +57,7 @@ map $daydream_git_cookie_clean $daydream_git_cookie_forward {
 }
 map $http_cookie $daydream_auth_cookie_ok {
     default "1";
-    "~*(?:^|;)[ \t]*(?:(?:__Host-|__Secure-)?dh_[A-Za-z0-9_-]*|i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)(?:[ \t]*=|;|$)" "";
+    "~*(?:^|;)[ \t]*(?:(?:__Host-|__Secure-)?dh_[A-Za-z0-9_-]*|i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)(?:[ \t]*=|;|$)" "";
 }
 map "$daydream_target:$daydream_auth_cookie_ok" $daydream_allowed_target {
     default "";

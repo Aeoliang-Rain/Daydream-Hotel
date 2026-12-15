@@ -445,6 +445,8 @@ ${singleSite}
       "RauthySession=keep; _csrf=csrf",
       "RauthySession=keep; _flash=flash",
       "RauthySession=keep; lang=zh-CN",
+      "RauthySession=keep; session=forge-session",
+      "RauthySession=keep; persistent=1",
       "RauthySession=keep; gitea_theme=dark",
       "RauthySession=keep; forgejo_theme=light",
       [
@@ -475,6 +477,8 @@ ${singleSite}
       "_csrf=csrf",
       "lang=zh-CN",
       "i_like_gitea=forge",
+      "session=forge-session",
+      "persistent=1",
       "forgejo_theme=light",
       "_flash=flash",
       "gitea_theme=dark",
@@ -515,6 +519,8 @@ ${singleSite}
         "RauthySession=keep",
         "_flash=flash",
         "lang=zh-CN",
+        "session=forge-session",
+        "persistent=1",
         "gitea_theme=dark",
         "unknown_cookie=value",
       ].join("; "),
@@ -523,7 +529,7 @@ ${singleSite}
     assert.equal(gitLog.length, before + 1);
     assert.equal(
       gitLog.at(-1).headers.cookie,
-      "i_like_gitea=forge; _csrf=csrf; _flash=flash; lang=zh-CN; gitea_theme=dark",
+      "i_like_gitea=forge; _csrf=csrf; _flash=flash; lang=zh-CN; session=forge-session; persistent=1; gitea_theme=dark",
     );
 
     before = gitLog.length;
