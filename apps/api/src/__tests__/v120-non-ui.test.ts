@@ -1211,6 +1211,10 @@ describe("forgejo repository routes", () => {
                 };
               }
               if (step === 2) {
+                events.push("check_slug");
+                return { rows: [] };
+              }
+              if (step === 3) {
                 events.push("insert_repository");
                 return { rows: [] };
               }
@@ -1262,7 +1266,8 @@ describe("forgejo repository routes", () => {
     expect(events.indexOf("live_check")).toBeGreaterThan(events.indexOf("advisory_lock"));
     expect(events.indexOf("live_check")).toBeLessThan(events.indexOf("ensure_user"));
     expect(events.indexOf("commit_1")).toBeGreaterThan(events.indexOf("insert_principal"));
-    expect(events.indexOf("create_repo")).toBeGreaterThan(events.indexOf("commit_1"));
+    expect(events.indexOf("check_slug")).toBeGreaterThan(events.indexOf("commit_1"));
+    expect(events.indexOf("create_repo")).toBeGreaterThan(events.indexOf("check_slug"));
     expect(events).not.toContain("insert_repository");
 
     const success = forgeApp({
@@ -1301,7 +1306,7 @@ describe("forgejo repository routes", () => {
                       ],
                     };
                   }
-                  if (step === 2) return { rows: [] };
+                  if (step === 2 || step === 3) return { rows: [] };
                 }
                 throw new Error("unexpected");
               },

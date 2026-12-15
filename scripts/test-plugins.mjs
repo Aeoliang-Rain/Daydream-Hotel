@@ -21,7 +21,7 @@ import {
   describePlugin,
   verifyBundle,
 } from "../packages/contracts/dist/index.js";
-import { compileBox } from "./plugin-build.mjs";
+import { compileBox, inspectBundleAst } from "./plugin-build.mjs";
 import { fixture } from "./plugin-fixtures.mjs";
 import { publish } from "./plugin-publish.mjs";
 
@@ -74,6 +74,22 @@ try {
     join(cacheDir, "nested", "cache.json"),
     '{"style":{"fontSize":23},"icon":"\\uD83C\\uDF75"}',
   );
+  assert(existsSync(join(sample, ".forgejo", "workflows", "release.yml")));
+  assert(
+    readFileSync(join(sample, ".forgejo", "workflows", "release.yml")).equals(
+      readFileSync("deploy/forgejo/release.yml"),
+    ),
+  );
+  assert.equal(readFileSync(join(sample, ".gitignore"), "utf8"), "node_modules/\ndist/\n.cache/\n");
+  inspectBundleAst("const obj = { fetch: () => 1 }; export default obj.fetch();", "safe-fetch.tsx");
+  for (const [name, code] of [
+    ["sendBeacon", 'navigator.sendBeacon("/x")'],
+    ["indexed fetch", 'globalThis["fetch"]("/x")'],
+    ["constructor", '(() => {}).constructor("return 1")()'],
+    ["dynamic import", 'const load = () => import("./x")'],
+  ]) {
+    assert.throws(() => inspectBundleAst(code, `${name}.tsx`), /FORBIDDEN_API/);
+  }
   const entry = join(sample, "index.tsx");
   const box = { dir: sample, sources: [entry], deps: [] };
   const starter = readFileSync(entry);
@@ -340,32 +356,32 @@ try {
     [
       "bare fetch",
       'export default function Room(){fetch("https://example.test");return <div/>}',
-      /禁止使用全局标识符 fetch/,
+      /\[FORBIDDEN_API\]/,
     ],
     [
       "global fetch property",
       'export default function Room(){globalThis.fetch("https://example.test");return <div/>}',
-      /禁止访问全局对象属性 fetch/,
+      /\[FORBIDDEN_API\]/,
     ],
     [
       "computed global fetch",
       'export default function Room(){globalThis["fetch"]("https://example.test");return <div/>}',
-      /禁止对全局对象使用动态下标访问/,
+      /\[FORBIDDEN_API\]/,
     ],
     [
       "computed window eval",
       'export default function Room(){window["eval"]("1");return <div/>}',
-      /禁止对全局对象使用动态下标访问/,
+      /\[FORBIDDEN_API\]/,
     ],
     [
       "window eval property",
       'export default function Room(){window.eval("1");return <div/>}',
-      /禁止访问全局对象属性 eval/,
+      /\[FORBIDDEN_API\]/,
     ],
     [
       "dynamic import",
       'export default async function Room(){await import("./panel");return <div/>}',
-      /禁止动态导入/,
+      /\[FORBIDDEN_API\]/,
     ],
   ])
     await assert.rejects(compileEntry(source), pattern, name);

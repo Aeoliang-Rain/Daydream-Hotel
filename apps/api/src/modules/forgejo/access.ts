@@ -32,18 +32,14 @@ const createSchema = z
     slug,
     description: z.string().max(300).optional(),
     visibility: z.enum(["private", "public"]).optional(),
+    template: z.enum(["starter", "empty"]).default("starter"),
   })
   .strict();
 export const credentialSchema = z
   .object({
     mode: z.enum(["read", "write"]),
     ttlSeconds: z.number().int().positive().max(1800).default(300),
-    allowedRefPrefix: z
-      .string()
-      .max(240)
-      .regex(/^refs\/(?:heads|tags)\/[a-zA-Z0-9_/-]*$/)
-      .refine((s) => !s.includes("//"))
-      .optional(),
+    allowedRefPrefix: z.enum(["refs/heads/feat/", "refs/heads/main", "refs/tags/v"]).optional(),
   })
   .strict()
   .refine((r) => (r.mode === "write" ? !!r.allowedRefPrefix : r.allowedRefPrefix === undefined));
@@ -244,11 +240,21 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     });
     const result = await db.transaction(async (tx) => {
       const p = await principal(tx, instanceId, user.id, session.id, true);
-      const r = await client.create(p, input);
-      const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
-      await tx.execute(
-        sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
+      const existing = await rows(
+        tx,
+        sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug} union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}`,
       );
+      ensure(!existing.length);
+      const r = await client.create(p, input, { authorDisplayName: user.displayName });
+      try {
+        const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
+        await tx.execute(
+          sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
+        );
+      } catch (error) {
+        await client.deleteRepository(r.owner, r.repoName).catch(() => {});
+        throw error;
+      }
       return r;
     });
     return ok(c, result, 201);

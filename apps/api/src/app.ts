@@ -17,12 +17,11 @@ import {
 } from "./middlewares/boundary.js";
 import { createLimiters } from "./middlewares/rate-limit.js";
 import { createAuthModule } from "./modules/auth/index.js";
-import { catalogRoutes, internalDraft } from "./modules/catalog/index.js";
+import { catalogRoutes, internalBuildContext, internalDraft } from "./modules/catalog/index.js";
 import { mountChat } from "./modules/chat/index.js";
 import { createFilesModule } from "./modules/files/index.js";
 import { forgeRoutes } from "./modules/forgejo/access.js";
 import type { startForge } from "./modules/forgejo/index.js";
-import { createMiniAppsConsentsModule } from "./modules/miniapps/consents.js";
 import { createMiniAppsModule } from "./modules/miniapps/index.js";
 import { createOidcModule } from "./modules/oidc/index.js";
 import { Revocations } from "./modules/oidc/revocation.js";
@@ -61,10 +60,16 @@ export function createApp({
     await next();
   });
 
-  if (forge)
+  if (forge) {
     app.post("/api/v1/internal/catalog/provenance-drafts", (c) =>
       forge.internal(c.req.raw) ? internalDraft(forge.coordinator, c.req.raw) : c.body(null, 403),
     );
+    app.get("/api/v1/internal/catalog/build-context", (c) =>
+      forge.internal(c.req.raw)
+        ? internalBuildContext(forge.coordinator, c.req.raw)
+        : c.body(null, 403),
+    );
+  }
   app.use(
     "/api/*",
     authHeaderFinalizerMiddleware,
@@ -162,7 +167,6 @@ export function createApp({
   v1.route("/", createOidcModule({ catalogPin: forge?.coordinator.signer.pin }));
   v1.route("/", createSnapshotsModule(maintainers));
   v1.route("/", createMiniAppsModule());
-  v1.route("/", createMiniAppsConsentsModule());
   v1.route("/", createFilesModule());
   v1.route("/", createSocialModule());
   v1.route("/chat", mountChat(db, config, config.chat));

@@ -151,6 +151,7 @@ export interface CreateMiniAppRepoRequest {
   slug: string;
   description?: string;
   visibility?: "private" | "public";
+  template?: "starter" | "empty";
 }
 
 export interface CreateMiniAppRepoResponse {

@@ -21,6 +21,7 @@ import {
   type Tx,
   bounded,
   ensure,
+  noBrowser,
   one,
   requireCurrent,
   rows,
@@ -206,6 +207,50 @@ export class Coordinator {
         return { id, state: "STAGED_AWAITING_RUN_SUCCESS" };
       },
     );
+  }
+  async buildContext(req: Request) {
+    noBrowser(req);
+    const config = this.client.config;
+    const jwt = await actionsIdentity(
+      config.gitOrigin,
+      req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] ?? "",
+      config.internalOrigin,
+    );
+    const actor = await this.client.user(jwt.actor);
+    const binding = await one<{
+      user_id: string;
+      immutable_repo_id: string;
+      local_app_uuid: string;
+      slug: string;
+    }>(
+      this.db,
+      sql`select p.user_id,r.immutable_repo_id::text,r.local_app_uuid,r.slug from forge_principals p join forge_repositories r using(instance_id) where p.instance_id=${config.instanceId} and p.forge_id=${actor.id} and r.slug=${jwt.repository.split("/")[1]}`,
+    );
+    const repo = await this.client.repository(binding.immutable_repo_id);
+    ensure(`${repo.owner}/${repo.name}` === jwt.repository);
+    const before = await principal(this.db, config.instanceId, binding.user_id);
+    ensure(before.actorId === actor.id && (await this.client.can(before, repo, true)));
+    await this.client.source(repo, jwt.ref, jwt.sha);
+    const tasks = await this.client.tasks(repo);
+    const run = await this.client.run(repo, jwt.run_id);
+    ensure(
+      run.index_in_repo === jwt.run_number &&
+        run.commit_sha === jwt.sha &&
+        run.trigger_user.id === actor.id,
+    );
+    bindProducer({ ...jwt, repository_id: repo.id }, run, await this.client.jobs(), tasks);
+    ensure(BigInt(jwt.exp) > BigInt(Math.floor(Date.now() / 1000)));
+    return {
+      instanceId: config.instanceId,
+      kid: this.signer.pin.kid,
+      sourceId: "self" as const,
+      localAppUuid: binding.local_app_uuid,
+      immutableRepoId: repo.id,
+      slug: binding.slug,
+      version: jwt.ref.slice(11),
+      sourceCommitSha: jwt.sha,
+      builderDigest: config.builderDigest,
+    };
   }
   async stillAuthorized(db: Db, d: Draft, lock = false) {
     const who = await principal(db, d.instance_id, d.user_id, "", lock);

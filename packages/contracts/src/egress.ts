@@ -27,6 +27,18 @@ export const MAX_NET_TIMEOUT_MS = 15000;
 export const MAX_NET_CONCURRENCY = 4;
 export const MAX_NET_RATE_PER_MIN = 60;
 
+const RATIONALE_EMOJI_PATTERN =
+  /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
+
+export const RationaleStringSchema = z
+  .string()
+  .regex(/^[^\p{Cc}]*$/u, "说明不能包含控制字符")
+  .trim()
+  .min(4)
+  .max(160)
+  .refine((value) => !RATIONALE_EMOJI_PATTERN.test(value), "说明不能包含 Emoji");
+export type RationaleString = z.infer<typeof RationaleStringSchema>;
+
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -200,6 +212,7 @@ export type NetEndpointDeclaration = z.infer<typeof NetEndpointDeclarationSchema
 
 export const NetPermissionsSchema = z
   .object({
+    rationale: RationaleStringSchema.optional(),
     endpoints: z
       .array(NetEndpointDeclarationSchema)
       .min(1)
@@ -348,6 +361,7 @@ export interface NormalizedNetEndpoint {
 }
 
 export interface NormalizedNetPermissions {
+  rationale: string | null;
   endpoints: NormalizedNetEndpoint[];
 }
 
@@ -355,6 +369,7 @@ const lexical = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 export function normalizeNetPermissions(net: NetPermissions): NormalizedNetPermissions {
   return {
+    rationale: net.rationale !== undefined && net.rationale.length > 0 ? net.rationale : null,
     endpoints: net.endpoints
       .map((endpoint) => ({
         id: endpoint.id,

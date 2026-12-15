@@ -16,13 +16,21 @@ import type {
   GuestLaunch,
   GuestLimits,
   GuestTheme,
+  LocationPermissionLevel,
   MemberSummary,
+  PermissionGrantState,
+  PermissionId,
+  PermissionStatusDto,
   PickedFile,
   ShareCardRpcInput,
   ShareCardRpcResult,
   UploadedFileDto,
 } from "@daydream/contracts";
-import { isAllowedEgressRequestHeader, isAllowedEgressResponseHeader } from "@daydream/contracts";
+import {
+  V3_CAPABILITY_TOKENS,
+  isAllowedEgressRequestHeader,
+  isAllowedEgressResponseHeader,
+} from "@daydream/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode, useEffect, useRef } from "react";
 import { decodeBase64, encodeBase64, toArrayBuffer, toUint8Array } from "./bytes.js";
@@ -350,6 +358,264 @@ export interface MockKvSeed {
   [key: string]: unknown;
 }
 
+export type MockPermissionPromptDecision =
+  | "granted"
+  | "granted_once"
+  | "denied"
+  | "denied_once"
+  | "denied_permanently"
+  | boolean
+  | undefined
+  | null;
+
+export interface MockPermissionPromptContext {
+  permission: PermissionId;
+  tier: "L1" | "L2" | "L3";
+  desiredPrecision?: LocationPermissionLevel;
+}
+
+export type MockPermissionPromptHandler = (
+  permission: PermissionId,
+  context?: MockPermissionPromptContext,
+) => MockPermissionPromptDecision | Promise<MockPermissionPromptDecision>;
+
+export interface MockPermissionAuditEntry {
+  id: string;
+  permission: string;
+  action: string;
+  outcome: string;
+  detail?: string;
+  createdAt: string;
+}
+
+export interface MockPermissionGrantOptions {
+  precision?: LocationPermissionLevel;
+  desiredPrecision?: LocationPermissionLevel;
+  state?: PermissionGrantState;
+}
+
+export interface MockPermissionsController {
+  readonly epoch: number;
+  readonly enforceGesture: boolean;
+  readonly openedSettings: Array<PermissionId | null>;
+  readonly audit: MockPermissionAuditEntry[];
+  readonly promptHandler: MockPermissionPromptHandler | undefined;
+  status(permission: PermissionId): PermissionStatusDto;
+  triggerUserGesture(): void;
+  grant(permission: PermissionId, options?: MockPermissionGrantOptions): Promise<void>;
+  grantOnce(permission: PermissionId, options?: MockPermissionGrantOptions): Promise<void>;
+  revoke(permission: PermissionId): Promise<void>;
+  deny(permission: PermissionId): Promise<void>;
+  setPolicyChanged(permission: PermissionId): Promise<void>;
+  setDisabled(permission: PermissionId, disabled: boolean): Promise<void>;
+  setEnforceGesture(enabled: boolean): void;
+  setPromptHandler(handler: MockPermissionPromptHandler | undefined): void;
+  reset(): void;
+}
+
+export interface MockPermissionsConfig {
+  requireGesture?: boolean;
+  enforceGesture?: boolean;
+  declared?: readonly PermissionId[];
+  granted?: readonly PermissionId[];
+  grantOnce?: readonly PermissionId[];
+  grantedOnce?: readonly PermissionId[];
+  disabled?: readonly PermissionId[];
+  denied?: readonly PermissionId[];
+  deniedPermanently?: readonly PermissionId[];
+  states?: Partial<Record<PermissionId, PermissionGrantState>>;
+  promptHandler?: MockPermissionPromptHandler;
+  locationLevel?: LocationPermissionLevel;
+  locationPrecision?: LocationPermissionLevel;
+  declaredPrecision?: LocationPermissionLevel;
+  location?:
+    | LocationPermissionLevel
+    | { level?: LocationPermissionLevel; rationale?: string }
+    | boolean;
+  precisions?: Partial<Record<PermissionId, LocationPermissionLevel>>;
+  precision?: Partial<Record<PermissionId, LocationPermissionLevel>>;
+  [key: string]: unknown;
+}
+
+export interface MockVaultConfig {
+  unlockHandler?: boolean | ((context: { appSlug: string }) => boolean | Promise<boolean>);
+  [key: string]: unknown;
+}
+
+export interface MockVaultEntry {
+  key: string;
+  tier: "standard" | "protected";
+  version: number;
+  plaintextBytes: number;
+  updatedAt: string;
+  expiresAt: number | null;
+  value: unknown;
+}
+
+export interface MockVaultController {
+  readonly store: Map<string, MockVaultEntry>;
+  readonly entries: Map<string, MockVaultEntry>;
+  readonly vaultEpoch: number;
+  readonly protectedUnlocked: boolean;
+  readonly protectedUnlockUntil: number | null;
+  shred(): { cleared: true; vaultEpoch: number };
+  lockProtected(): void;
+  reset(): void;
+}
+
+export type MockMediaStreamKind = "microphone" | "camera" | "screen";
+export type MockMediaStreamState = "active" | "suspended" | "ended" | "revoked";
+
+export interface MockMediaStreamInfo {
+  streamId: string;
+  kind: MockMediaStreamKind;
+  state: MockMediaStreamState;
+  sampleRate?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface MockVideoFrameOptions {
+  width?: number;
+  height?: number;
+  mimeType?: "image/jpeg" | "image/webp";
+}
+
+export interface MockMediaController {
+  readonly streams: Map<string, MockMediaStreamInfo>;
+  readonly audioFrames: Array<{
+    streamId: string;
+    sampleRate: number;
+    samples: number;
+    seq: number;
+  }>;
+  readonly videoFrames: Array<{
+    streamId: string;
+    mimeType: string;
+    width: number;
+    height: number;
+    bytes: number;
+    seq: number;
+  }>;
+  pushAudioFrame(
+    streamId: string,
+    pcm: Float32Array | readonly number[],
+    sampleRate?: number,
+  ): Promise<void>;
+  pushVideoFrame(
+    streamId: string,
+    frame: Uint8Array | ArrayBuffer | readonly number[],
+    options?: MockVideoFrameOptions,
+  ): Promise<void>;
+  reset(): void;
+}
+
+export interface MockBackgroundAudioSnapshot {
+  active: boolean;
+  playing: boolean;
+  durationSec: number;
+  positionSec: number;
+  title: string | null;
+  subtitle: string | null;
+  stoppedReason: string | undefined;
+  sourceMimeType: string | null;
+  sourceBytes: Uint8Array | null;
+}
+
+export interface MockBackgroundAudioController {
+  readonly active: boolean;
+  readonly playing: boolean;
+  readonly durationSec: number;
+  readonly positionSec: number;
+  readonly title: string | null;
+  readonly subtitle: string | null;
+  readonly stoppedReason: string | undefined;
+  readonly sourceMimeType: string | null;
+  readonly sourceBytes: Uint8Array | null;
+  snapshot(): MockBackgroundAudioSnapshot;
+  finish(): Promise<void>;
+}
+
+export interface MockAudioControlInput {
+  muted: boolean;
+  action?: "pause" | "resume" | "stop";
+}
+
+export interface MockAudioController {
+  readonly background: MockBackgroundAudioController;
+  readonly backgroundPlayback: MockBackgroundAudioController;
+  readonly muted: boolean;
+  readonly allowed: boolean;
+  readonly playing: boolean;
+  readonly title: string | null;
+  setMuted(muted: boolean, action?: "pause" | "resume" | "stop"): Promise<void>;
+  setAllowed(allowed: boolean): void;
+  sendControl(event: MockAudioControlInput): Promise<void>;
+  reset(): void;
+}
+
+export interface MockNotificationRecord {
+  id: string;
+  title: string;
+  body: string;
+  tag: string | null;
+  deliveredVia: "system" | "in_app";
+  createdAt: string;
+}
+
+export interface MockScheduledNotification {
+  id: string;
+  title: string;
+  body: string;
+  fireAt: string;
+  tag: string | null;
+  delayMs: number;
+  createdAt: string;
+}
+
+export interface MockNotificationsController {
+  readonly sent: MockNotificationRecord[];
+  readonly delivered: MockNotificationRecord[];
+  readonly deliveries: MockNotificationRecord[];
+  readonly history: MockNotificationRecord[];
+  readonly scheduled: Map<string, MockScheduledNotification>;
+  readonly timers: Map<string, ReturnType<typeof setTimeout>>;
+  reset(): void;
+}
+
+export interface MockClipboardController {
+  text: string;
+  readCount: number;
+  readonly reads: number;
+  reset(): void;
+}
+
+export interface MockDisplayController {
+  readonly active: boolean;
+  reset(): void;
+}
+
+export interface MockLocationRequestRecord {
+  desiredAccuracy: LocationPermissionLevel;
+  timeoutMs: number;
+  effectivePrecision: LocationPermissionLevel;
+}
+
+export interface MockLocationController {
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number;
+  readonly requests: MockLocationRequestRecord[];
+  reset(): void;
+}
+
+export type MockHapticKind = "light" | "medium" | "heavy" | "success" | "warning" | "error";
+
+export interface MockHapticsController {
+  readonly triggers: MockHapticKind[];
+  reset(): void;
+}
+
 export interface MockHostConfig {
   app?: Partial<GuestApp>;
   user?: Partial<CurrentUserDto>;
@@ -357,6 +623,7 @@ export interface MockHostConfig {
   env?: Partial<GuestEnv> & { safeArea?: Partial<GuestSafeArea> };
   launch?: GuestLaunch;
   capabilities?: GuestCapabilities;
+  permissions?: MockPermissionsConfig;
   limits?: Partial<GuestLimits>;
   theme?: GuestTheme;
   endpoints?: readonly DeclaredEndpoint[];
@@ -365,6 +632,15 @@ export interface MockHostConfig {
   files?: MockFilesConfig;
   net?: MockNetConfig;
   compute?: MockComputeConfig;
+  vault?: MockVaultConfig;
+  location?: {
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+    [key: string]: unknown;
+  };
+  clipboard?: { text?: string; [key: string]: unknown };
+  audio?: { muted?: boolean; allowed?: boolean; [key: string]: unknown };
   host?: {
     confirm?: boolean | ((args: Record<string, unknown>) => boolean | Promise<boolean>);
     confirmResult?: boolean;
@@ -377,6 +653,7 @@ export interface MockHostConfig {
   };
   now?: () => number | Date | string;
   id?: () => string;
+  [key: string]: unknown;
 }
 
 export interface MockHost {
@@ -390,6 +667,16 @@ export interface MockHost {
   readonly files: MockFilesController;
   readonly net: MockNetController;
   readonly compute: MockComputeController;
+  readonly permissions: MockPermissionsController;
+  readonly vault: MockVaultController;
+  readonly media: MockMediaController;
+  readonly audio: MockAudioController;
+  readonly notifications: MockNotificationsController;
+  readonly clipboard: MockClipboardController;
+  readonly display: MockDisplayController;
+  readonly location: MockLocationController;
+  readonly haptics: MockHapticsController;
+  triggerUserGesture(): void;
   readonly host: MockHostRecorder;
   readonly social: {
     requests: ShareCardRpcInput[];
@@ -463,19 +750,91 @@ const DEFAULT_LIMITS: GuestLimits = {
   maxCollectionRecords: 1000000,
 };
 
-const DEFAULT_CAPABILITIES: readonly string[] = [
+const DEFAULT_CAPABILITIES: readonly string[] = V3_CAPABILITY_TOKENS;
+
+const AUDIO_KEYS = { bg: "background" as const };
+
+const PERMISSION_ID_LIST: readonly PermissionId[] = [
   "members",
   "kv.storage",
   "collections",
   "files.upload",
-  "files.pick",
-  "social.share",
   "social.announce",
+  "display.wakeLock",
+  "device.haptics",
+  "audio.playback",
+  "audio.background",
   "clipboard.write",
-  "external.links",
+  "clipboard.read",
+  "media.microphone",
+  "media.camera",
+  "storage.vault",
+  "notifications",
+  "location",
   "net.egress",
   "compute.commands",
-  "wasi.compute",
+];
+const PERMISSION_ID_SET = new Set<string>(PERMISSION_ID_LIST);
+const PERMISSION_TIER: Record<PermissionId, "L1" | "L2" | "L3"> = {
+  members: "L1",
+  "kv.storage": "L1",
+  collections: "L1",
+  "files.upload": "L1",
+  "social.announce": "L1",
+  "display.wakeLock": "L1",
+  "device.haptics": "L1",
+  "audio.playback": "L1",
+  "audio.background": "L3",
+  "clipboard.write": "L1",
+  "clipboard.read": "L3",
+  "media.microphone": "L3",
+  "media.camera": "L3",
+  "storage.vault": "L3",
+  notifications: "L3",
+  location: "L3",
+  "net.egress": "L3",
+  "compute.commands": "L3",
+};
+const PERMISSION_STATES: readonly PermissionGrantState[] = [
+  "granted",
+  "granted_once",
+  "prompt",
+  "denied_once",
+  "denied_permanently",
+  "needs_reconsent",
+  "not_declared",
+  "disabled",
+];
+const MAX_VAULT_KEYS = 1000;
+const MAX_VAULT_ENTRY_BYTES = 4 * 1048576;
+const MAX_VAULT_TOTAL_BYTES = 64 * 1048576;
+const PROTECTED_UNLOCK_LEASE_MS = 5 * 60 * 1000;
+const GESTURE_WINDOW_MS = 5000;
+const MAX_AUDIO_SOURCE_BYTES = 16 * 1048576;
+const AUDIO_MIMES: readonly string[] = [
+  "audio/mpeg",
+  "audio/ogg",
+  "audio/wav",
+  "audio/webm",
+  "audio/mp4",
+  "audio/aac",
+];
+const NOTIFICATION_RATE_LIMIT = 5;
+const NOTIFICATION_RATE_WINDOW_MS = 10 * 60 * 1000;
+const MAX_SCHEDULED_NOTIFICATIONS = 8;
+const DISPLAY_EMOJI_PATTERN =
+  /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
+const CONTROL_CHAR_PATTERN = /[\p{Cc}]/u;
+const NOTIFICATION_TAG_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const HAPTIC_KINDS: readonly MockHapticKind[] = [
+  "light",
+  "medium",
+  "heavy",
+  "success",
+  "warning",
+  "error",
 ];
 
 const DEFAULT_SAFE_AREA: GuestSafeArea = {
@@ -1507,6 +1866,17 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     }
     return new Date().toISOString();
   };
+  const nowMs = (): number => {
+    if (config.now) {
+      const value = config.now();
+      if (typeof value === "number") return value;
+      if (value instanceof Date) return value.getTime();
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : Date.now();
+    }
+    return Date.now();
+  };
+  const nowMsInt = (): number => Math.trunc(nowMs());
   const idFactory = (): string => {
     if (config.id) return config.id();
     const cryptoObj = globalThis.crypto;
@@ -2050,6 +2420,1978 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     emitProgress: emitComputeProgress,
   };
 
+  // Permission ledger.
+  type PermissionEntry = {
+    permission: PermissionId;
+    tier: "L1" | "L2" | "L3";
+    declared: boolean;
+    state: PermissionGrantState;
+    strikeCount: number;
+    precision: LocationPermissionLevel | null;
+    policyHash: string | null;
+    updatedAt: string | null;
+    manualPrompt: boolean;
+    disabledPrevious: PermissionGrantState | null;
+  };
+  const isPermissionIdValue = (value: unknown): value is PermissionId =>
+    typeof value === "string" && PERMISSION_ID_SET.has(value);
+  const requirePermissionIdValue = (value: unknown): PermissionId => {
+    if (!isPermissionIdValue(value)) throw validationError("Invalid permission id");
+    return value;
+  };
+  const readPermissionList = (value: unknown): PermissionId[] =>
+    Array.isArray(value) ? value.filter(isPermissionIdValue) : [];
+  const asConfigRecord = (value: unknown): Record<string, unknown> | null =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const readLocationLevelValue = (value: unknown): LocationPermissionLevel | undefined =>
+    value === "coarse" || value === "precise" ? value : undefined;
+  const minLocationPrecision = (
+    left: LocationPermissionLevel,
+    right: LocationPermissionLevel,
+  ): LocationPermissionLevel => (left === "coarse" || right === "coarse" ? "coarse" : "precise");
+
+  const permissionConfig: Record<string, unknown> = asConfigRecord(config.permissions) ?? {};
+  const manifestDeclared = new Set<PermissionId>();
+  let manifestDetected = false;
+  const manifestPermissionKeys = [
+    "members",
+    "kv",
+    "collections",
+    "files",
+    "social",
+    "wakeLock",
+    "haptics",
+    "audio",
+    "clipboard",
+    "microphone",
+    "camera",
+    "vault",
+    "notifications",
+    "location",
+    "net",
+    "commands",
+  ];
+  if (
+    manifestPermissionKeys.some(
+      (key) => key in permissionConfig && permissionConfig[key] !== undefined,
+    )
+  ) {
+    manifestDetected = true;
+    const addManifest = (permission: PermissionId): void => {
+      manifestDeclared.add(permission);
+    };
+    if (permissionConfig.members === true) addManifest("members");
+    if (permissionConfig.kv === true) addManifest("kv.storage");
+    if (permissionConfig.collections === true) addManifest("collections");
+    const filesManifest = permissionConfig.files;
+    if (filesManifest === true) addManifest("files.upload");
+    else if (asConfigRecord(filesManifest)?.upload === true) addManifest("files.upload");
+    const socialManifest = permissionConfig.social;
+    if (socialManifest === true) addManifest("social.announce");
+    else if (asConfigRecord(socialManifest)?.announce === true) addManifest("social.announce");
+    if (permissionConfig.wakeLock === true) addManifest("display.wakeLock");
+    if (permissionConfig.haptics === true) addManifest("device.haptics");
+    const audioManifest = permissionConfig.audio;
+    if (audioManifest === true) addManifest("audio.playback");
+    else {
+      const audioRecord = asConfigRecord(audioManifest);
+      if (audioRecord) {
+        const backgroundConfig = audioRecord.background ?? audioRecord.backgroundPlayback;
+        if (
+          audioRecord.playback === true ||
+          (backgroundConfig !== undefined && audioRecord.playback !== false)
+        ) {
+          addManifest("audio.playback");
+        }
+        if (backgroundConfig !== undefined) addManifest("audio.background");
+      }
+    }
+    const clipboardManifest = permissionConfig.clipboard;
+    if (clipboardManifest === true) addManifest("clipboard.write");
+    else {
+      const clipboardRecord = asConfigRecord(clipboardManifest);
+      if (clipboardRecord) {
+        if (clipboardRecord.write === true) addManifest("clipboard.write");
+        if (clipboardRecord.read !== undefined && clipboardRecord.read !== false) {
+          addManifest("clipboard.read");
+        }
+      }
+    }
+    if (permissionConfig.microphone) addManifest("media.microphone");
+    if (permissionConfig.camera) addManifest("media.camera");
+    if (permissionConfig.vault) addManifest("storage.vault");
+    if (permissionConfig.notifications) addManifest("notifications");
+    const locationManifest = permissionConfig.location;
+    if (
+      locationManifest === true ||
+      typeof locationManifest === "string" ||
+      asConfigRecord(locationManifest) !== null
+    ) {
+      addManifest("location");
+    }
+    const netManifest = permissionConfig.net;
+    if (netManifest === true) addManifest("net.egress");
+    else {
+      const netRecord = asConfigRecord(netManifest);
+      if (netRecord && Array.isArray(netRecord.endpoints) && netRecord.endpoints.length > 0) {
+        addManifest("net.egress");
+      }
+    }
+    if (Array.isArray(permissionConfig.commands) && permissionConfig.commands.length > 0) {
+      addManifest("compute.commands");
+    }
+  }
+  const configuredDeclared = readPermissionList(permissionConfig.declared);
+  let declaredPermissions: Set<PermissionId>;
+  if (configuredDeclared.length > 0) {
+    declaredPermissions = new Set(configuredDeclared);
+  } else if (manifestDetected) {
+    declaredPermissions = new Set(manifestDeclared);
+  } else if (config.capabilities) {
+    declaredPermissions = new Set(
+      PERMISSION_ID_LIST.filter((permission) => capabilities.includes(permission)),
+    );
+  } else {
+    declaredPermissions = new Set(PERMISSION_ID_LIST);
+  }
+  const configuredLocationLevel =
+    readLocationLevelValue(permissionConfig.locationLevel) ??
+    readLocationLevelValue(permissionConfig.locationPrecision) ??
+    readLocationLevelValue(permissionConfig.declaredPrecision) ??
+    readLocationLevelValue(permissionConfig.location) ??
+    readLocationLevelValue(asConfigRecord(permissionConfig.location)?.level) ??
+    "precise";
+  const configuredLocationGrantPrecision =
+    readLocationLevelValue(permissionConfig.locationPrecision) ??
+    readLocationLevelValue(asConfigRecord(permissionConfig.precisions)?.location) ??
+    readLocationLevelValue(asConfigRecord(permissionConfig.precision)?.location) ??
+    configuredLocationLevel;
+  const configuredGrantedPermissions = readPermissionList(permissionConfig.granted);
+  const configuredGrantOncePermissions = [
+    ...readPermissionList(permissionConfig.grantOnce),
+    ...readPermissionList(permissionConfig.grantedOnce),
+  ];
+  const configuredDisabledPermissions = readPermissionList(permissionConfig.disabled);
+  const configuredDeniedPermissions = readPermissionList(permissionConfig.denied);
+  const configuredDeniedPermanently = readPermissionList(permissionConfig.deniedPermanently);
+  const configuredPermissionStates = asConfigRecord(permissionConfig.states);
+  const configuredPromptHandler =
+    typeof permissionConfig.promptHandler === "function"
+      ? (permissionConfig.promptHandler as MockPermissionPromptHandler)
+      : undefined;
+  const configuredEnforceGesture =
+    permissionConfig.enforceGesture === true || permissionConfig.requireGesture === true;
+
+  const permissionEntries = new Map<PermissionId, PermissionEntry>();
+  let permissionEpoch = 0;
+  let permissionEnforceGesture = configuredEnforceGesture;
+  let permissionPromptHandler: MockPermissionPromptHandler | undefined = configuredPromptHandler;
+  let lastGestureAt: number | null = null;
+  const openedSettings: Array<PermissionId | null> = [];
+  const permissionAudit: MockPermissionAuditEntry[] = [];
+
+  const applyConfiguredPermissionState = (
+    entry: PermissionEntry,
+    state: PermissionGrantState,
+  ): void => {
+    entry.state = state;
+    entry.strikeCount = state === "denied_permanently" ? 2 : state === "denied_once" ? 1 : 0;
+    entry.manualPrompt = false;
+    entry.disabledPrevious = null;
+    if (entry.permission === "location") {
+      entry.precision = configuredLocationGrantPrecision;
+    }
+  };
+  const initializePermissionLedger = (): void => {
+    permissionEntries.clear();
+    permissionEpoch = 0;
+    permissionEnforceGesture = configuredEnforceGesture;
+    permissionPromptHandler = configuredPromptHandler;
+    lastGestureAt = null;
+    openedSettings.length = 0;
+    permissionAudit.length = 0;
+    const initialTime = nowValue();
+    for (const permission of PERMISSION_ID_LIST) {
+      const tier: "L1" | "L2" | "L3" = PERMISSION_TIER[permission] ?? "L3";
+      const declared = declaredPermissions.has(permission);
+      let state: PermissionGrantState;
+      if (!declared) state = "not_declared";
+      else state = tier === "L1" ? "granted" : "prompt";
+      permissionEntries.set(permission, {
+        permission,
+        tier,
+        declared,
+        state,
+        strikeCount: 0,
+        precision: permission === "location" ? configuredLocationGrantPrecision : null,
+        policyHash: null,
+        updatedAt: initialTime,
+        manualPrompt: false,
+        disabledPrevious: null,
+      });
+    }
+    if (configuredPermissionStates) {
+      for (const [rawPermission, rawState] of Object.entries(configuredPermissionStates)) {
+        if (!isPermissionIdValue(rawPermission)) continue;
+        if (typeof rawState !== "string") continue;
+        if (!PERMISSION_STATES.includes(rawState as PermissionGrantState)) continue;
+        const entry = permissionEntries.get(rawPermission);
+        if (entry) applyConfiguredPermissionState(entry, rawState as PermissionGrantState);
+      }
+    }
+    for (const permission of configuredGrantedPermissions) {
+      const entry = permissionEntries.get(permission);
+      if (entry) applyConfiguredPermissionState(entry, "granted");
+    }
+    for (const permission of configuredGrantOncePermissions) {
+      const entry = permissionEntries.get(permission);
+      if (entry) applyConfiguredPermissionState(entry, "granted_once");
+    }
+    for (const permission of configuredDisabledPermissions) {
+      const entry = permissionEntries.get(permission);
+      if (entry) applyConfiguredPermissionState(entry, "disabled");
+    }
+    for (const permission of configuredDeniedPermissions) {
+      const entry = permissionEntries.get(permission);
+      if (entry) applyConfiguredPermissionState(entry, "denied_once");
+    }
+    for (const permission of configuredDeniedPermanently) {
+      const entry = permissionEntries.get(permission);
+      if (entry) applyConfiguredPermissionState(entry, "denied_permanently");
+    }
+  };
+  initializePermissionLedger();
+
+  const permissionSnapshot = (entry: PermissionEntry): PermissionStatusDto => ({
+    permission: entry.permission,
+    tier: entry.tier,
+    declared: entry.declared,
+    state: entry.state,
+    granted: entry.state === "granted" || entry.state === "granted_once",
+    strikeCount: entry.strikeCount,
+    precision: entry.precision,
+    policyHash: entry.policyHash,
+    updatedAt: entry.updatedAt,
+  });
+  const getPermissionDto = (permission: PermissionId): PermissionStatusDto => {
+    const entry = permissionEntries.get(permission);
+    if (!entry) throw validationError("Invalid permission id");
+    return permissionSnapshot(entry);
+  };
+  const recordPermissionAudit = (
+    permission: string,
+    action: string,
+    outcome: string,
+    detail?: string,
+  ): void => {
+    const auditEntry: MockPermissionAuditEntry = {
+      id: idFactory(),
+      permission,
+      action,
+      outcome,
+      createdAt: nowValue(),
+    };
+    if (detail !== undefined) auditEntry.detail = detail;
+    permissionAudit.push(auditEntry);
+  };
+  const emitPermissionChanged = (permission: PermissionId): Promise<void> => {
+    const entry = permissionEntries.get(permission);
+    if (!entry) return Promise.resolve();
+    return emitControl({
+      type: "permissionChanged",
+      permission,
+      status: permissionSnapshot(entry),
+      epoch: permissionEpoch,
+    });
+  };
+  const consumeGestureWindow = (): boolean => {
+    if (!permissionEnforceGesture) return true;
+    if (lastGestureAt === null) return false;
+    const current = nowMs();
+    if (current - lastGestureAt > GESTURE_WINDOW_MS) {
+      lastGestureAt = null;
+      return false;
+    }
+    lastGestureAt = null;
+    return true;
+  };
+  const ensureGesture = (permission?: string): void => {
+    if (!permissionEnforceGesture) return;
+    if (consumeGestureWindow()) return;
+    if (permission) recordPermissionAudit(permission, "gesture", "required");
+    throw new DaydreamError("USER_GESTURE_REQUIRED", "A recent user gesture is required", {
+      status: 403,
+    });
+  };
+  const triggerUserGesture = (): void => {
+    lastGestureAt = nowMs();
+  };
+
+  type PromptOutcome = "granted" | "granted_once" | "denied" | "denied_once" | "denied_permanently";
+  const promptPermission = async (
+    permission: PermissionId,
+    desiredPrecision?: LocationPermissionLevel,
+  ): Promise<PromptOutcome> => {
+    const entry = permissionEntries.get(permission);
+    if (!entry) throw validationError("Invalid permission id");
+    const handler = permissionPromptHandler;
+    if (!handler) {
+      if (entry.manualPrompt) {
+        recordPermissionAudit(permission, "prompt", "manual");
+        throw new DaydreamError(
+          "PERMISSION_DENIED_BY_USER",
+          "Permission requires an explicit grant",
+          {
+            status: 403,
+          },
+        );
+      }
+      return "granted";
+    }
+    let decision: MockPermissionPromptDecision;
+    try {
+      decision = await handler(permission, {
+        permission,
+        tier: entry.tier,
+        desiredPrecision,
+      });
+    } catch (cause) {
+      recordPermissionAudit(permission, "prompt", "error");
+      if (cause instanceof DaydreamError) throw cause;
+      throw new DaydreamError("INTERNAL_ERROR", "Permission prompt failed", {
+        status: 500,
+        cause,
+      });
+    }
+    if (decision === true || decision === "granted") return "granted";
+    if (decision === "granted_once") return "granted_once";
+    if (decision === "denied_permanently") return "denied_permanently";
+    if (decision === "denied_once") return "denied_once";
+    return "denied";
+  };
+  const applyPromptOutcome = async (
+    entry: PermissionEntry,
+    outcome: PromptOutcome,
+    desiredPrecision: LocationPermissionLevel | undefined,
+    consumeOnce: boolean,
+  ): Promise<void> => {
+    if (outcome === "granted" || outcome === "granted_once") {
+      entry.state = outcome;
+      entry.strikeCount = 0;
+      entry.manualPrompt = false;
+      entry.disabledPrevious = null;
+      if (entry.permission === "location" && desiredPrecision !== undefined) {
+        entry.precision = minLocationPrecision(
+          configuredLocationGrantPrecision,
+          minLocationPrecision(configuredLocationLevel, desiredPrecision),
+        );
+      }
+      entry.updatedAt = nowValue();
+      permissionEpoch += 1;
+      recordPermissionAudit(entry.permission, "prompt", outcome);
+      const pending: Promise<void>[] = [emitPermissionChanged(entry.permission)];
+      if (consumeOnce && outcome === "granted_once") {
+        entry.state = "prompt";
+        entry.manualPrompt = true;
+        entry.updatedAt = nowValue();
+        permissionEpoch += 1;
+        recordPermissionAudit(entry.permission, "consume", "prompt");
+        pending.push(emitPermissionChanged(entry.permission));
+      }
+      await Promise.all(pending);
+      return;
+    }
+    let nextStrike: number;
+    if (outcome === "denied_permanently") nextStrike = 2;
+    else if (outcome === "denied_once")
+      nextStrike = Math.max(1, Math.min(2, entry.strikeCount + 1));
+    else nextStrike = Math.min(2, entry.strikeCount + 1);
+    entry.strikeCount = nextStrike;
+    entry.state = nextStrike >= 2 ? "denied_permanently" : "denied_once";
+    entry.manualPrompt = false;
+    entry.updatedAt = nowValue();
+    permissionEpoch += 1;
+    recordPermissionAudit(entry.permission, "prompt", entry.state);
+    const pending: Promise<void>[] = [emitPermissionChanged(entry.permission)];
+    pending.push(...applyPermissionResourceLockout(entry.permission));
+    await Promise.all(pending);
+    throw new DaydreamError(
+      entry.state === "denied_permanently"
+        ? "PERMISSION_DENIED_PERMANENTLY"
+        : "PERMISSION_DENIED_ONCE",
+      entry.state === "denied_permanently"
+        ? "Permission is permanently denied"
+        : "Permission was denied once",
+      { status: 403 },
+    );
+  };
+  const authorizePermission = async (
+    permission: PermissionId,
+    options: { consumeOnce?: boolean; desiredPrecision?: LocationPermissionLevel } = {},
+  ): Promise<void> => {
+    const entry = permissionEntries.get(permission);
+    if (!entry) throw validationError("Invalid permission id");
+    const consumeOnce = options.consumeOnce !== false;
+    if (entry.state === "granted") return;
+    if (entry.state === "granted_once") {
+      if (consumeOnce) {
+        entry.state = "prompt";
+        entry.manualPrompt = true;
+        entry.updatedAt = nowValue();
+        permissionEpoch += 1;
+        recordPermissionAudit(permission, "consume", "prompt");
+        await emitPermissionChanged(permission);
+      }
+      return;
+    }
+    if (!entry.declared && entry.state === "not_declared") {
+      recordPermissionAudit(permission, "use", "not_declared");
+      throw new DaydreamError("CAPABILITY_NOT_DECLARED", "Permission is not declared", {
+        status: 403,
+      });
+    }
+    if (entry.state === "not_declared") {
+      recordPermissionAudit(permission, "use", "not_declared");
+      throw new DaydreamError("CAPABILITY_NOT_DECLARED", "Permission is not declared", {
+        status: 403,
+      });
+    }
+    if (entry.state === "disabled") {
+      recordPermissionAudit(permission, "use", "disabled");
+      throw new DaydreamError("PERMISSION_DENIED_BY_USER", "Permission is disabled", {
+        status: 403,
+      });
+    }
+    if (entry.state === "denied_permanently") {
+      recordPermissionAudit(permission, "use", "denied_permanently");
+      throw new DaydreamError("PERMISSION_DENIED_PERMANENTLY", "Permission is permanently denied", {
+        status: 403,
+      });
+    }
+    if (entry.state === "denied_once") {
+      recordPermissionAudit(permission, "use", "denied_once");
+      throw new DaydreamError("PERMISSION_DENIED_ONCE", "Permission was denied once", {
+        status: 403,
+      });
+    }
+    if (entry.state === "needs_reconsent") {
+      recordPermissionAudit(permission, "use", "needs_reconsent");
+      throw new DaydreamError("NEEDS_RECONSENT", "Permission requires re-consent", {
+        status: 403,
+      });
+    }
+    ensureGesture(permission);
+    const outcome = await promptPermission(permission, options.desiredPrecision);
+    await applyPromptOutcome(entry, outcome, options.desiredPrecision, consumeOnce);
+  };
+  const applyPermissionState = async (
+    entry: PermissionEntry,
+    nextState: PermissionGrantState,
+    action: string,
+    options: {
+      strikeCount?: number;
+      precision?: LocationPermissionLevel | null;
+      policyHash?: string | null;
+      manualPrompt?: boolean;
+      disabledPrevious?: PermissionGrantState | null;
+      sideEffects?: boolean;
+    } = {},
+  ): Promise<void> => {
+    entry.state = nextState;
+    if (options.strikeCount !== undefined) entry.strikeCount = options.strikeCount;
+    if (options.precision !== undefined) entry.precision = options.precision;
+    if (options.policyHash !== undefined) entry.policyHash = options.policyHash;
+    if (options.manualPrompt !== undefined) entry.manualPrompt = options.manualPrompt;
+    if (options.disabledPrevious !== undefined) {
+      entry.disabledPrevious = options.disabledPrevious;
+    }
+    entry.updatedAt = nowValue();
+    permissionEpoch += 1;
+    recordPermissionAudit(entry.permission, action, nextState);
+    const pending: Promise<void>[] = [emitPermissionChanged(entry.permission)];
+    if (options.sideEffects !== false) {
+      pending.push(...applyPermissionResourceLockout(entry.permission));
+    }
+    await Promise.all(pending);
+  };
+
+  const grantPermissionProgrammatically = async (
+    permission: PermissionId,
+    action: string,
+  ): Promise<void> => {
+    const entry = permissionEntries.get(permission);
+    if (!entry) return;
+    if (entry.state === "granted") return;
+    await applyPermissionState(entry, "granted", action, {
+      strikeCount: 0,
+      manualPrompt: false,
+      sideEffects: false,
+    });
+  };
+
+  const permissionsController: MockPermissionsController = {
+    get epoch(): number {
+      return permissionEpoch;
+    },
+    get enforceGesture(): boolean {
+      return permissionEnforceGesture;
+    },
+    openedSettings,
+    audit: permissionAudit,
+    get promptHandler(): MockPermissionPromptHandler | undefined {
+      return permissionPromptHandler;
+    },
+    status(permission: PermissionId): PermissionStatusDto {
+      return getPermissionDto(requirePermissionIdValue(permission));
+    },
+    triggerUserGesture,
+    async grant(permission, options) {
+      const id = requirePermissionIdValue(permission);
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      const opts: MockPermissionGrantOptions =
+        options && typeof options === "object" ? options : {};
+      const requestedPrecision =
+        opts.precision ?? opts.desiredPrecision ?? enabledLocationPrecision(entry);
+      await applyPermissionState(entry, "granted", "grant", {
+        strikeCount: 0,
+        precision: id === "location" ? requestedPrecision : undefined,
+        manualPrompt: false,
+        disabledPrevious: null,
+        sideEffects: false,
+      });
+    },
+    async grantOnce(permission, options) {
+      const id = requirePermissionIdValue(permission);
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      const opts: MockPermissionGrantOptions =
+        options && typeof options === "object" ? options : {};
+      const requestedPrecision =
+        opts.precision ?? opts.desiredPrecision ?? enabledLocationPrecision(entry);
+      await applyPermissionState(entry, "granted_once", "grantOnce", {
+        strikeCount: 0,
+        precision: id === "location" ? requestedPrecision : undefined,
+        manualPrompt: false,
+        disabledPrevious: null,
+        sideEffects: false,
+      });
+    },
+    async revoke(permission) {
+      const id = requirePermissionIdValue(permission);
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      const nextState: PermissionGrantState = entry.tier === "L1" ? "disabled" : "prompt";
+      await applyPermissionState(entry, nextState, "revoke", {
+        strikeCount: 0,
+        manualPrompt: entry.tier !== "L1",
+        disabledPrevious: entry.tier === "L1" ? "granted" : null,
+        sideEffects: true,
+      });
+    },
+    async deny(permission) {
+      const id = requirePermissionIdValue(permission);
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      const nextStrike = Math.min(2, Math.max(0, entry.strikeCount) + 1);
+      await applyPermissionState(
+        entry,
+        nextStrike >= 2 ? "denied_permanently" : "denied_once",
+        "deny",
+        {
+          strikeCount: nextStrike,
+          manualPrompt: false,
+          sideEffects: true,
+        },
+      );
+    },
+    async setPolicyChanged(permission) {
+      const id = requirePermissionIdValue(permission);
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      await applyPermissionState(entry, "needs_reconsent", "policyChanged", {
+        strikeCount: 0,
+        policyHash: `mock-policy-${permissionEpoch + 1}`,
+        manualPrompt: false,
+        sideEffects: true,
+      });
+    },
+    async setDisabled(permission, disabled) {
+      const id = requirePermissionIdValue(permission);
+      if (typeof disabled !== "boolean") throw validationError("Invalid disabled flag");
+      const entry = permissionEntries.get(id);
+      if (!entry) throw validationError("Invalid permission id");
+      if (disabled) {
+        const previous = entry.state;
+        await applyPermissionState(entry, "disabled", "disable", {
+          manualPrompt: false,
+          disabledPrevious: previous === "disabled" ? entry.disabledPrevious : previous,
+          sideEffects: true,
+        });
+      } else if (entry.state === "disabled") {
+        const restored =
+          entry.disabledPrevious && entry.disabledPrevious !== "disabled"
+            ? entry.disabledPrevious
+            : entry.tier === "L1"
+              ? "granted"
+              : "prompt";
+        await applyPermissionState(entry, restored, "disable", {
+          manualPrompt: restored === "prompt" ? false : entry.manualPrompt,
+          disabledPrevious: null,
+          sideEffects: false,
+        });
+      }
+    },
+    setEnforceGesture(enabled: boolean): void {
+      if (typeof enabled !== "boolean") throw validationError("Invalid gesture flag");
+      permissionEnforceGesture = enabled;
+      if (!enabled) lastGestureAt = null;
+    },
+    setPromptHandler(handler: MockPermissionPromptHandler | undefined): void {
+      permissionPromptHandler = typeof handler === "function" ? handler : undefined;
+    },
+    reset(): void {
+      initializePermissionLedger();
+    },
+  };
+  function enabledLocationPrecision(entry: PermissionEntry): LocationPermissionLevel {
+    return entry.precision ?? configuredLocationGrantPrecision;
+  }
+
+  // Vault state.
+  let vaultEpoch = 1;
+  let vaultProtectedUntil: number | null = null;
+  const vaultEntries = new Map<string, MockVaultEntry>();
+  let vaultTotalBytes = 0;
+  const isProtectedVaultUnlocked = (): boolean => {
+    if (vaultProtectedUntil === null) return false;
+    if (nowMs() >= vaultProtectedUntil) {
+      vaultProtectedUntil = null;
+      return false;
+    }
+    return true;
+  };
+  const purgeExpiredVaultEntries = (): void => {
+    const current = nowMs();
+    for (const [key, entry] of Array.from(vaultEntries.entries())) {
+      if (entry.expiresAt !== null && entry.expiresAt <= current) {
+        vaultEntries.delete(key);
+        vaultTotalBytes = Math.max(0, vaultTotalBytes - entry.plaintextBytes);
+      }
+    }
+  };
+  const ensureProtectedVaultUnlocked = async (): Promise<void> => {
+    if (isProtectedVaultUnlocked()) {
+      if (vaultProtectedUntil !== null) {
+        vaultProtectedUntil = nowMs() + PROTECTED_UNLOCK_LEASE_MS;
+      }
+      return;
+    }
+    vaultProtectedUntil = null;
+    if (!consumeGestureWindow() && permissionEnforceGesture) {
+      throw new DaydreamError("VAULT_LOCKED", "Protected vault is locked", { status: 423 });
+    }
+    const handlerConfig = config.vault?.unlockHandler;
+    let allowed = true;
+    if (typeof handlerConfig === "function") {
+      try {
+        const result = await handlerConfig({ appSlug: mock.app.slug });
+        allowed = result === true;
+      } catch (cause) {
+        throw new DaydreamError(
+          "VAULT_VERIFICATION_FAILED",
+          "Protected vault verification failed",
+          { status: 403, cause },
+        );
+      }
+    } else if (typeof handlerConfig === "boolean") {
+      allowed = handlerConfig;
+    }
+    if (!allowed) {
+      throw new DaydreamError("VAULT_VERIFICATION_FAILED", "Protected vault verification failed", {
+        status: 403,
+      });
+    }
+    vaultProtectedUntil = nowMs() + PROTECTED_UNLOCK_LEASE_MS;
+  };
+  const vaultController: MockVaultController = {
+    store: vaultEntries,
+    entries: vaultEntries,
+    get vaultEpoch(): number {
+      return vaultEpoch;
+    },
+    get protectedUnlocked(): boolean {
+      return isProtectedVaultUnlocked();
+    },
+    get protectedUnlockUntil(): number | null {
+      return isProtectedVaultUnlocked() ? vaultProtectedUntil : null;
+    },
+    shred(): { cleared: true; vaultEpoch: number } {
+      vaultEntries.clear();
+      vaultTotalBytes = 0;
+      vaultEpoch += 1;
+      vaultProtectedUntil = null;
+      return { cleared: true as const, vaultEpoch };
+    },
+    lockProtected(): void {
+      vaultProtectedUntil = null;
+    },
+    reset(): void {
+      vaultEntries.clear();
+      vaultTotalBytes = 0;
+      vaultEpoch = 1;
+      vaultProtectedUntil = null;
+    },
+  };
+
+  // Media state.
+  const mediaStreams = new Map<string, MockMediaStreamInfo>();
+  const mediaSequence = new Map<string, { audio: number; video: number }>();
+  const mediaAudioFrames: MockMediaController["audioFrames"] = [];
+  const mediaVideoFrames: MockMediaController["videoFrames"] = [];
+  const mediaController: MockMediaController = {
+    streams: mediaStreams,
+    audioFrames: mediaAudioFrames,
+    videoFrames: mediaVideoFrames,
+    async pushAudioFrame(streamId, pcm, sampleRate) {
+      const stream = mediaStreams.get(streamId);
+      if (!stream) throw notFoundError("Media stream not found");
+      if (stream.kind !== "microphone") {
+        throw validationError("Media stream is not a microphone");
+      }
+      const samples = pcm instanceof Float32Array ? new Float32Array(pcm) : Float32Array.from(pcm);
+      const rate = sampleRate ?? stream.sampleRate ?? 16000;
+      if (typeof rate !== "number" || !Number.isInteger(rate) || rate < 8000 || rate > 48000) {
+        throw validationError("Invalid microphone sample rate");
+      }
+      const sequence = mediaSequence.get(streamId) ?? { audio: 0, video: 0 };
+      const seq = sequence.audio;
+      sequence.audio += 1;
+      mediaSequence.set(streamId, sequence);
+      mediaAudioFrames.push({
+        streamId,
+        sampleRate: rate,
+        samples: samples.length,
+        seq,
+      });
+      await emitControl({
+        type: "mediaAudioFrame",
+        streamId,
+        sampleRate: rate,
+        channels: 1,
+        pcm: samples,
+        seq,
+      });
+    },
+    async pushVideoFrame(streamId, frame, options) {
+      const stream = mediaStreams.get(streamId);
+      if (!stream) throw notFoundError("Media stream not found");
+      if (stream.kind === "microphone") {
+        throw validationError("Media stream is not a video source");
+      }
+      const bytes =
+        frame instanceof Uint8Array
+          ? new Uint8Array(frame)
+          : frame instanceof ArrayBuffer
+            ? new Uint8Array(frame)
+            : Uint8Array.from(frame);
+      const width = options?.width ?? stream.width ?? 640;
+      const height = options?.height ?? stream.height ?? 480;
+      if (
+        !Number.isInteger(width) ||
+        width < 1 ||
+        width > 1920 ||
+        !Number.isInteger(height) ||
+        height < 1 ||
+        height > 1920
+      ) {
+        throw validationError("Invalid video frame dimensions");
+      }
+      const mimeType = options?.mimeType ?? "image/jpeg";
+      if (mimeType !== "image/jpeg" && mimeType !== "image/webp") {
+        throw validationError("Invalid video frame mimeType");
+      }
+      const sequence = mediaSequence.get(streamId) ?? { audio: 0, video: 0 };
+      const seq = sequence.video;
+      sequence.video += 1;
+      mediaSequence.set(streamId, sequence);
+      mediaVideoFrames.push({
+        streamId,
+        mimeType,
+        width,
+        height,
+        bytes: bytes.byteLength,
+        seq,
+      });
+      await emitControl({
+        type: "mediaVideoFrame",
+        streamId,
+        mimeType,
+        width,
+        height,
+        frame: bytes,
+        seq,
+      });
+    },
+    reset(): void {
+      mediaStreams.clear();
+      mediaSequence.clear();
+      mediaAudioFrames.length = 0;
+      mediaVideoFrames.length = 0;
+    },
+  };
+
+  // Audio state.
+  let foregroundAudioMuted = config.audio?.muted === true;
+  let foregroundAudioAllowed = config.audio?.allowed !== false;
+  let foregroundAudioPlaying = false;
+  let foregroundAudioTitle: string | null = null;
+  let backgroundAudioActive = false;
+  let backgroundAudioPlaying = false;
+  let backgroundAudioPositionSec = 0;
+  let backgroundAudioDurationSec = 0;
+  let backgroundAudioTitle: string | null = null;
+  let backgroundAudioSubtitle: string | null = null;
+  let backgroundAudioStoppedReason: string | undefined;
+  let backgroundAudioSourceMime: string | null = null;
+  let backgroundAudioSourceBytes: Uint8Array | null = null;
+  let backgroundAudioLoop = false;
+  const backgroundAudioSnapshot = (): MockBackgroundAudioSnapshot => ({
+    active: backgroundAudioActive,
+    playing: backgroundAudioPlaying,
+    durationSec: backgroundAudioDurationSec,
+    positionSec: backgroundAudioPositionSec,
+    title: backgroundAudioTitle,
+    subtitle: backgroundAudioSubtitle,
+    stoppedReason: backgroundAudioStoppedReason,
+    sourceMimeType: backgroundAudioSourceMime,
+    sourceBytes: backgroundAudioSourceBytes,
+  });
+  const emitBackgroundAudioState = (extra?: {
+    ended?: boolean;
+    stoppedReason?: string;
+  }): Promise<void> => {
+    const event: Record<string, unknown> = {
+      type: "backgroundAudioState",
+      active: backgroundAudioActive,
+      playing: backgroundAudioPlaying,
+      positionSec: backgroundAudioPositionSec,
+      durationSec: backgroundAudioDurationSec,
+      title: backgroundAudioTitle,
+    };
+    if (extra?.ended === true) event.ended = true;
+    const stoppedReason = extra?.stoppedReason ?? backgroundAudioStoppedReason;
+    if (stoppedReason !== undefined) event.stoppedReason = stoppedReason;
+    return emitControl(event);
+  };
+  const backgroundAudioController: MockBackgroundAudioController = {
+    get active(): boolean {
+      return backgroundAudioActive;
+    },
+    get playing(): boolean {
+      return backgroundAudioPlaying;
+    },
+    get durationSec(): number {
+      return backgroundAudioDurationSec;
+    },
+    get positionSec(): number {
+      return backgroundAudioPositionSec;
+    },
+    get title(): string | null {
+      return backgroundAudioTitle;
+    },
+    get subtitle(): string | null {
+      return backgroundAudioSubtitle;
+    },
+    get stoppedReason(): string | undefined {
+      return backgroundAudioStoppedReason;
+    },
+    get sourceMimeType(): string | null {
+      return backgroundAudioSourceMime;
+    },
+    get sourceBytes(): Uint8Array | null {
+      return backgroundAudioSourceBytes;
+    },
+    snapshot: backgroundAudioSnapshot,
+    async finish(): Promise<void> {
+      backgroundAudioPlaying = false;
+      backgroundAudioActive = false;
+      backgroundAudioPositionSec = backgroundAudioDurationSec;
+      await emitBackgroundAudioState({ ended: true });
+    },
+  };
+  const audioController: MockAudioController = {
+    [AUDIO_KEYS.bg]: backgroundAudioController,
+    backgroundPlayback: backgroundAudioController,
+    get muted(): boolean {
+      return foregroundAudioMuted;
+    },
+    get allowed(): boolean {
+      return foregroundAudioAllowed;
+    },
+    get playing(): boolean {
+      return foregroundAudioPlaying;
+    },
+    get title(): string | null {
+      return foregroundAudioTitle;
+    },
+    async setMuted(muted: boolean, action?: "pause" | "resume" | "stop"): Promise<void> {
+      foregroundAudioMuted = muted;
+      if (action === "pause" || action === "stop") foregroundAudioPlaying = false;
+      else if (action === "resume") foregroundAudioPlaying = true;
+      const event: Record<string, unknown> = { type: "audioControl", muted };
+      if (action !== undefined) event.action = action;
+      await emitControl(event);
+    },
+    setAllowed(allowed: boolean): void {
+      foregroundAudioAllowed = allowed;
+    },
+    async sendControl(event: MockAudioControlInput): Promise<void> {
+      foregroundAudioMuted = event.muted;
+      if (event.action === "pause" || event.action === "stop") foregroundAudioPlaying = false;
+      else if (event.action === "resume") foregroundAudioPlaying = true;
+      const payload: Record<string, unknown> = { type: "audioControl", muted: event.muted };
+      if (event.action !== undefined) payload.action = event.action;
+      await emitControl(payload);
+    },
+    reset(): void {
+      foregroundAudioMuted = config.audio?.muted === true;
+      foregroundAudioAllowed = config.audio?.allowed !== false;
+      foregroundAudioPlaying = false;
+      foregroundAudioTitle = null;
+      backgroundAudioActive = false;
+      backgroundAudioPlaying = false;
+      backgroundAudioPositionSec = 0;
+      backgroundAudioDurationSec = 0;
+      backgroundAudioTitle = null;
+      backgroundAudioSubtitle = null;
+      backgroundAudioStoppedReason = undefined;
+      backgroundAudioSourceMime = null;
+      backgroundAudioSourceBytes = null;
+      backgroundAudioLoop = false;
+    },
+  };
+
+  // Notifications state.
+  const notificationSent: MockNotificationRecord[] = [];
+  const scheduledNotifications = new Map<string, MockScheduledNotification>();
+  const notificationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const notificationRateTimestamps: number[] = [];
+  function clearNotificationTimers(): void {
+    for (const timer of notificationTimers.values()) clearTimeout(timer);
+    notificationTimers.clear();
+    scheduledNotifications.clear();
+  }
+  const notificationsController: MockNotificationsController = {
+    sent: notificationSent,
+    delivered: notificationSent,
+    deliveries: notificationSent,
+    history: notificationSent,
+    scheduled: scheduledNotifications,
+    timers: notificationTimers,
+    reset(): void {
+      clearNotificationTimers();
+      notificationSent.length = 0;
+      notificationRateTimestamps.length = 0;
+    },
+  };
+
+  // Clipboard, display, location and haptics state.
+  let clipboardTextValue = config.clipboard?.text ?? "";
+  let clipboardReadCount = 0;
+  const clipboardController: MockClipboardController = {
+    get text(): string {
+      return clipboardTextValue;
+    },
+    set text(value: string) {
+      clipboardTextValue = value;
+    },
+    get readCount(): number {
+      return clipboardReadCount;
+    },
+    set readCount(value: number) {
+      clipboardReadCount = value;
+    },
+    get reads(): number {
+      return clipboardReadCount;
+    },
+    reset(): void {
+      clipboardTextValue = "";
+      clipboardReadCount = 0;
+    },
+  };
+  let displayActive = false;
+  const displayController: MockDisplayController = {
+    get active(): boolean {
+      return displayActive;
+    },
+    reset(): void {
+      displayActive = false;
+    },
+  };
+  const defaultLocationLatitude =
+    typeof config.location?.latitude === "number" ? config.location.latitude : 31.2304;
+  const defaultLocationLongitude =
+    typeof config.location?.longitude === "number" ? config.location.longitude : 121.4737;
+  const defaultLocationAccuracy =
+    typeof config.location?.accuracyMeters === "number" ? config.location.accuracyMeters : 12;
+  const locationState = {
+    latitude: defaultLocationLatitude,
+    longitude: defaultLocationLongitude,
+    accuracyMeters: defaultLocationAccuracy,
+  };
+  const locationRequests: MockLocationRequestRecord[] = [];
+  const locationController: MockLocationController = {
+    get latitude(): number {
+      return locationState.latitude;
+    },
+    set latitude(value: number) {
+      locationState.latitude = value;
+    },
+    get longitude(): number {
+      return locationState.longitude;
+    },
+    set longitude(value: number) {
+      locationState.longitude = value;
+    },
+    get accuracyMeters(): number {
+      return locationState.accuracyMeters;
+    },
+    set accuracyMeters(value: number) {
+      locationState.accuracyMeters = value;
+    },
+    requests: locationRequests,
+    reset(): void {
+      locationRequests.length = 0;
+      locationState.latitude = defaultLocationLatitude;
+      locationState.longitude = defaultLocationLongitude;
+      locationState.accuracyMeters = defaultLocationAccuracy;
+    },
+  };
+  const hapticTriggers: MockHapticKind[] = [];
+  const hapticTimestamps: number[] = [];
+  const hapticsController: MockHapticsController = {
+    triggers: hapticTriggers,
+    reset(): void {
+      hapticTriggers.length = 0;
+      hapticTimestamps.length = 0;
+    },
+  };
+
+  function applyPermissionResourceLockout(permission: PermissionId): Promise<void>[] {
+    const pending: Promise<void>[] = [];
+    if (permission === "media.microphone" || permission === "media.camera") {
+      const kinds: readonly MockMediaStreamKind[] =
+        permission === "media.microphone" ? ["microphone"] : ["camera", "screen"];
+      for (const stream of mediaStreams.values()) {
+        if (!kinds.includes(stream.kind)) continue;
+        if (stream.state === "ended" || stream.state === "revoked") continue;
+        stream.state = "revoked";
+        pending.push(
+          emitControl({
+            type: "mediaStreamState",
+            streamId: stream.streamId,
+            kind: stream.kind,
+            state: "revoked",
+          }),
+        );
+      }
+    }
+    if (permission === "audio.background") {
+      if (backgroundAudioActive || backgroundAudioPlaying) {
+        backgroundAudioActive = false;
+        backgroundAudioPlaying = false;
+        backgroundAudioStoppedReason = "permission_revoked";
+        pending.push(emitBackgroundAudioState({ stoppedReason: "permission_revoked" }));
+      }
+    }
+    if (permission === "notifications") {
+      clearNotificationTimers();
+    }
+    if (permission === "storage.vault") {
+      vaultProtectedUntil = null;
+    }
+    if (permission === "display.wakeLock") {
+      displayActive = false;
+    }
+    return pending;
+  }
+
+  const requireMockDisplayText = (value: unknown, maxLength: number, label: string): string => {
+    if (typeof value !== "string") throw validationError(`Invalid ${label}`);
+    if (CONTROL_CHAR_PATTERN.test(value)) throw validationError(`Invalid ${label}`);
+    const trimmed = value.trim();
+    if (trimmed.length < 1 || trimmed.length > maxLength) {
+      throw validationError(`Invalid ${label}`);
+    }
+    if (DISPLAY_EMOJI_PATTERN.test(trimmed)) throw validationError(`Invalid ${label}`);
+    return trimmed;
+  };
+  const truncateClipboardText = (text: string, maxBytes: number): string => {
+    const encoder = new TextEncoder();
+    if (encoder.encode(text).byteLength <= maxBytes) return text;
+    let result = "";
+    let total = 0;
+    for (const character of text) {
+      const size = encoder.encode(character).byteLength;
+      if (total + size > maxBytes) break;
+      result += character;
+      total += size;
+    }
+    return result;
+  };
+
+  // Vault RPC helpers.
+  const VAULT_KEY_PATTERN = /^[A-Za-z0-9_:.-]{1,128}$/;
+  const requireVaultKeyArg = (value: unknown): string => {
+    if (
+      typeof value !== "string" ||
+      !VAULT_KEY_PATTERN.test(value) ||
+      value === "." ||
+      value === ".."
+    ) {
+      throw validationError("Invalid vault key");
+    }
+    return value;
+  };
+  const parseVaultTierArg = (value: unknown): "standard" | "protected" | undefined => {
+    if (value === undefined) return undefined;
+    if (value === "standard" || value === "protected") return value;
+    throw validationError("Invalid vault tier");
+  };
+  const vaultQuotaError = (message = "Vault quota exceeded"): DaydreamError =>
+    new DaydreamError("VAULT_QUOTA_EXCEEDED", message, { status: 413, retryable: false });
+  const handleVaultGet = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const key = requireVaultKeyArg(args.key);
+    const requestedTier = parseVaultTierArg(args.tier);
+    await authorizePermission("storage.vault");
+    purgeExpiredVaultEntries();
+    const existing = vaultEntries.get(key);
+    if (requestedTier === "protected" || existing?.tier === "protected") {
+      await ensureProtectedVaultUnlocked();
+    }
+    if (!existing) {
+      return { value: null, version: 0, tier: null, updatedAt: null, expiresAt: null };
+    }
+    return {
+      value: cloneData(existing.value),
+      version: existing.version,
+      tier: existing.tier,
+      updatedAt: existing.updatedAt,
+      expiresAt: existing.expiresAt,
+    };
+  };
+  const handleVaultSet = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const key = requireVaultKeyArg(args.key);
+    const tier = parseVaultTierArg(args.tier) ?? "standard";
+    if (args.ifAbsent !== undefined && typeof args.ifAbsent !== "boolean") {
+      throw validationError("Invalid ifAbsent flag");
+    }
+    const ifAbsent = args.ifAbsent === true;
+    let expectedVersion: number | undefined;
+    if (args.expectedVersion !== undefined) {
+      if (
+        typeof args.expectedVersion !== "number" ||
+        !Number.isInteger(args.expectedVersion) ||
+        args.expectedVersion < 0
+      ) {
+        throw validationError("Invalid expected version");
+      }
+      expectedVersion = args.expectedVersion;
+    }
+    if (ifAbsent && expectedVersion !== undefined) {
+      throw validationError("ifAbsent cannot be combined with expectedVersion");
+    }
+    let ttlMs: number | undefined;
+    if (args.ttlMs !== undefined) {
+      if (
+        typeof args.ttlMs !== "number" ||
+        !Number.isInteger(args.ttlMs) ||
+        args.ttlMs < 1000 ||
+        args.ttlMs > 315360000000
+      ) {
+        throw validationError("Invalid vault TTL");
+      }
+      ttlMs = args.ttlMs;
+    }
+    const value = args.value;
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      throw validationError("Vault value is not JSON serializable");
+    }
+    if (serialized === undefined) throw validationError("Vault value is not JSON serializable");
+    const plaintextBytes = new TextEncoder().encode(serialized).byteLength;
+    if (plaintextBytes > MAX_VAULT_ENTRY_BYTES) {
+      throw vaultQuotaError("Vault entry exceeds the size limit");
+    }
+    await authorizePermission("storage.vault");
+    purgeExpiredVaultEntries();
+    const existing = vaultEntries.get(key);
+    if (tier === "protected" || existing?.tier === "protected") {
+      await ensureProtectedVaultUnlocked();
+    }
+    if (ifAbsent && existing) throw conflictVersion(existing.version, 0);
+    const currentVersion = existing?.version ?? 0;
+    if (expectedVersion !== undefined && currentVersion !== expectedVersion) {
+      throw conflictVersion(currentVersion, expectedVersion);
+    }
+    if (!existing && vaultEntries.size >= MAX_VAULT_KEYS) {
+      throw vaultQuotaError("Vault key quota exceeded");
+    }
+    const nextTotal = vaultTotalBytes - (existing?.plaintextBytes ?? 0) + plaintextBytes;
+    if (nextTotal > MAX_VAULT_TOTAL_BYTES) {
+      throw vaultQuotaError("Vault storage quota exceeded");
+    }
+    const version = currentVersion + 1;
+    const updatedAt = nowValue();
+    const expiresAt = ttlMs !== undefined ? nowMsInt() + ttlMs : null;
+    vaultEntries.set(key, {
+      key,
+      tier,
+      version,
+      plaintextBytes,
+      updatedAt,
+      expiresAt,
+      value: cloneData(value),
+    });
+    vaultTotalBytes = nextTotal;
+    return { key, version, tier, plaintextBytes, updatedAt, expiresAt };
+  };
+  const handleVaultDelete = async (
+    args: Record<string, unknown>,
+  ): Promise<{ deleted: boolean }> => {
+    const key = requireVaultKeyArg(args.key);
+    parseVaultTierArg(args.tier);
+    let expectedVersion: number | undefined;
+    if (args.expectedVersion !== undefined) {
+      if (
+        typeof args.expectedVersion !== "number" ||
+        !Number.isInteger(args.expectedVersion) ||
+        args.expectedVersion < 1
+      ) {
+        throw validationError("Invalid expected version");
+      }
+      expectedVersion = args.expectedVersion;
+    }
+    await authorizePermission("storage.vault");
+    purgeExpiredVaultEntries();
+    const existing = vaultEntries.get(key);
+    if (existing?.tier === "protected") {
+      await ensureProtectedVaultUnlocked();
+    }
+    if (!existing) {
+      if (expectedVersion !== undefined) throw conflictVersion(0, expectedVersion);
+      return { deleted: false };
+    }
+    if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+      throw conflictVersion(existing.version, expectedVersion);
+    }
+    vaultEntries.delete(key);
+    vaultTotalBytes = Math.max(0, vaultTotalBytes - existing.plaintextBytes);
+    return { deleted: true };
+  };
+  const handleVaultList = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    let prefix = "";
+    const rawPrefix = args.prefix;
+    if (rawPrefix !== undefined) {
+      if (typeof rawPrefix !== "string" || rawPrefix.length > 128) {
+        throw validationError("Invalid vault prefix");
+      }
+      prefix = rawPrefix;
+    }
+    const tier = parseVaultTierArg(args.tier);
+    let limit = 100;
+    if (args.limit !== undefined) {
+      if (
+        typeof args.limit !== "number" ||
+        !Number.isInteger(args.limit) ||
+        args.limit < 1 ||
+        args.limit > 200
+      ) {
+        throw validationError("Invalid vault list limit");
+      }
+      limit = args.limit;
+    }
+    let afterKey: string | undefined;
+    const rawCursor = args.cursor;
+    if (rawCursor !== undefined) {
+      if (typeof rawCursor !== "string" || rawCursor.length > 256) {
+        throw validationError("Invalid vault cursor");
+      }
+      const decoded = decodeBase64Url(rawCursor);
+      requireVaultKeyArg(decoded);
+      afterKey = decoded;
+    }
+    await authorizePermission("storage.vault");
+    purgeExpiredVaultEntries();
+    const filtered = Array.from(vaultEntries.values())
+      .filter((entry) => (prefix ? entry.key.startsWith(prefix) : true))
+      .filter((entry) => (tier ? entry.tier === tier : true))
+      .filter((entry) => (afterKey ? entry.key > afterKey : true))
+      .sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+    const page = filtered.slice(0, limit);
+    const hasMore = filtered.length > limit;
+    const last = page[page.length - 1];
+    return {
+      items: page.map((entry) => ({
+        key: entry.key,
+        tier: entry.tier,
+        version: entry.version,
+        plaintextBytes: entry.plaintextBytes,
+        updatedAt: entry.updatedAt,
+        expiresAt: entry.expiresAt,
+      })),
+      hasMore,
+      nextCursor: hasMore && last ? encodeBase64Url(last.key) : null,
+    };
+  };
+  const handleVaultStats = async (): Promise<Record<string, unknown>> => {
+    await authorizePermission("storage.vault");
+    purgeExpiredVaultEntries();
+    return {
+      keyCount: vaultEntries.size,
+      totalPlaintextBytes: vaultTotalBytes,
+      maxKeys: MAX_VAULT_KEYS,
+      maxTotalBytes: MAX_VAULT_TOTAL_BYTES,
+      maxEntryBytes: MAX_VAULT_ENTRY_BYTES,
+      protectedUnlocked: isProtectedVaultUnlocked(),
+      vaultEpoch,
+    };
+  };
+
+  // Media RPC helpers.
+  const handleMediaCapturePhoto = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const facingMode = args.facingMode === undefined ? "user" : args.facingMode;
+    if (facingMode !== "user" && facingMode !== "environment") {
+      throw validationError("Invalid facing mode");
+    }
+    const maxDimension = args.maxDimension === undefined ? 1280 : args.maxDimension;
+    if (
+      typeof maxDimension !== "number" ||
+      !Number.isInteger(maxDimension) ||
+      maxDimension < 320 ||
+      maxDimension > 2560
+    ) {
+      throw validationError("Invalid photo maxDimension");
+    }
+    const quality = args.quality === undefined ? 0.86 : args.quality;
+    if (
+      typeof quality !== "number" ||
+      !Number.isFinite(quality) ||
+      quality < 0.5 ||
+      quality > 0.95
+    ) {
+      throw validationError("Invalid photo quality");
+    }
+    let mimeType: "image/webp" | "image/jpeg" = "image/webp";
+    const rawPhotoMime = args.mimeType;
+    if (rawPhotoMime === "image/jpeg") mimeType = "image/jpeg";
+    else if (rawPhotoMime !== undefined && rawPhotoMime !== "image/webp") {
+      throw validationError("Invalid photo mimeType");
+    }
+    ensureGesture("media.capturePhoto");
+    const width = maxDimension;
+    const height = Math.max(1, Math.round(maxDimension * 0.75));
+    const bytes = new Uint8Array(256);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = (index * 31 + maxDimension) & 0xff;
+    }
+    const handle = createHandle({
+      name: mimeType === "image/jpeg" ? "capture.jpg" : "capture.webp",
+      mimeType,
+      blob: new Blob([toArrayBuffer(bytes)], { type: mimeType }),
+      lastModified: nowMsInt(),
+    });
+    return {
+      handleId: handle.handleId,
+      width,
+      height,
+      sizeBytes: handle.sizeBytes,
+      mimeType,
+    };
+  };
+  const handleMediaRecordAudioClip = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const maxDurationSec = args.maxDurationSec === undefined ? 30 : args.maxDurationSec;
+    if (
+      typeof maxDurationSec !== "number" ||
+      !Number.isInteger(maxDurationSec) ||
+      maxDurationSec < 5 ||
+      maxDurationSec > 120
+    ) {
+      throw validationError("Invalid audio clip duration");
+    }
+    ensureGesture("media.recordAudioClip");
+    const durationMs = maxDurationSec * 1000;
+    const byteCount = Math.max(512, Math.min(65536, maxDurationSec * 64));
+    const bytes = new Uint8Array(byteCount);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = (index * 13 + maxDurationSec) & 0xff;
+    }
+    const handle = createHandle({
+      name: "clip.webm",
+      mimeType: "audio/webm",
+      blob: new Blob([toArrayBuffer(bytes)], { type: "audio/webm" }),
+      lastModified: nowMsInt(),
+    });
+    return {
+      handleId: handle.handleId,
+      durationMs,
+      sizeBytes: handle.sizeBytes,
+      mimeType: "audio/webm",
+    };
+  };
+  const handleMediaCaptureScreen = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const maxWidth = args.maxWidth === undefined ? 1280 : args.maxWidth;
+    if (
+      typeof maxWidth !== "number" ||
+      !Number.isInteger(maxWidth) ||
+      maxWidth < 640 ||
+      maxWidth > 1920
+    ) {
+      throw validationError("Invalid screen capture width");
+    }
+    const maxFps = args.maxFps === undefined ? 5 : args.maxFps;
+    if (typeof maxFps !== "number" || !Number.isInteger(maxFps) || maxFps < 1 || maxFps > 15) {
+      throw validationError("Invalid screen capture fps");
+    }
+    ensureGesture("media.captureScreen");
+    const streamId = idFactory();
+    const width = maxWidth;
+    const height = Math.max(1, Math.round(maxWidth * 0.5625));
+    mediaStreams.set(streamId, { streamId, kind: "screen", state: "active", width, height });
+    mediaSequence.set(streamId, { audio: 0, video: 0 });
+    return { streamId, width, height };
+  };
+  const handleMediaOpenStream = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const kind = args.kind;
+    if (kind !== "microphone" && kind !== "camera") {
+      throw validationError("Invalid media stream kind");
+    }
+    if (
+      args.sampleRate !== undefined &&
+      args.sampleRate !== 8000 &&
+      args.sampleRate !== 16000 &&
+      args.sampleRate !== 24000 &&
+      args.sampleRate !== 48000
+    ) {
+      throw validationError("Invalid microphone sample rate");
+    }
+    if (
+      args.facingMode !== undefined &&
+      args.facingMode !== "user" &&
+      args.facingMode !== "environment"
+    ) {
+      throw validationError("Invalid camera facing mode");
+    }
+    if (
+      args.maxWidth !== undefined &&
+      (typeof args.maxWidth !== "number" ||
+        !Number.isInteger(args.maxWidth) ||
+        args.maxWidth < 160 ||
+        args.maxWidth > 1280)
+    ) {
+      throw validationError("Invalid camera width");
+    }
+    if (
+      args.maxHeight !== undefined &&
+      (typeof args.maxHeight !== "number" ||
+        !Number.isInteger(args.maxHeight) ||
+        args.maxHeight < 120 ||
+        args.maxHeight > 720)
+    ) {
+      throw validationError("Invalid camera height");
+    }
+    if (
+      args.maxFps !== undefined &&
+      (typeof args.maxFps !== "number" ||
+        !Number.isInteger(args.maxFps) ||
+        args.maxFps < 1 ||
+        args.maxFps > 30)
+    ) {
+      throw validationError("Invalid camera fps");
+    }
+    const streamId = idFactory();
+    if (kind === "microphone") {
+      await authorizePermission("media.microphone");
+      const sampleRate = typeof args.sampleRate === "number" ? args.sampleRate : 16000;
+      mediaStreams.set(streamId, {
+        streamId,
+        kind: "microphone",
+        state: "active",
+        sampleRate,
+      });
+      mediaSequence.set(streamId, { audio: 0, video: 0 });
+      return { streamId, kind: "microphone", sampleRate };
+    }
+    await authorizePermission("media.camera");
+    const width = typeof args.maxWidth === "number" ? args.maxWidth : 640;
+    const height = typeof args.maxHeight === "number" ? args.maxHeight : 480;
+    mediaStreams.set(streamId, {
+      streamId,
+      kind: "camera",
+      state: "active",
+      width,
+      height,
+    });
+    mediaSequence.set(streamId, { audio: 0, video: 0 });
+    return { streamId, kind: "camera", width, height };
+  };
+  const handleMediaCloseStream = async (args: Record<string, unknown>): Promise<boolean> => {
+    const streamId = args.streamId;
+    if (typeof streamId !== "string" || streamId.length === 0) {
+      throw validationError("Invalid media stream id");
+    }
+    const stream = mediaStreams.get(streamId);
+    if (!stream) throw notFoundError("Media stream not found");
+    if (stream.state !== "ended") {
+      stream.state = "ended";
+      await emitControl({
+        type: "mediaStreamState",
+        streamId,
+        kind: stream.kind,
+        state: "ended",
+      });
+    }
+    return true;
+  };
+
+  // Audio RPC helpers.
+  const handleAudioSetState = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const playing = args.playing;
+    if (typeof playing !== "boolean") throw validationError("Invalid playing flag");
+    const titleInput = args.title;
+    if (titleInput !== undefined && (typeof titleInput !== "string" || titleInput.length > 80)) {
+      throw validationError("Invalid audio title");
+    }
+    await authorizePermission("audio.playback");
+    foregroundAudioPlaying = playing;
+    if (typeof titleInput === "string") foregroundAudioTitle = titleInput;
+    return { muted: foregroundAudioMuted, allowed: foregroundAudioAllowed };
+  };
+  const handleAudioBackgroundSetSource = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const sourceType = args.sourceType;
+    const title = requireMockDisplayText(args.title, 80, "audio title");
+    const subtitle =
+      args.subtitle === undefined
+        ? null
+        : requireMockDisplayText(args.subtitle, 120, "audio subtitle");
+    if (args.autoplay !== undefined && typeof args.autoplay !== "boolean") {
+      throw validationError("Invalid audio autoplay flag");
+    }
+    if (args.loop !== undefined && typeof args.loop !== "boolean") {
+      throw validationError("Invalid audio loop flag");
+    }
+    const autoplay = args.autoplay !== false;
+    const loop = args.loop === true;
+    let bytes: Uint8Array = new Uint8Array(0);
+    let mimeType = "";
+    if (sourceType === "handle") {
+      const handleId = args.handleId;
+      if (typeof handleId !== "string") throw validationError("Invalid audio handle");
+      const handle = handles.get(handleId);
+      if (!handle) throw notFoundError("Audio handle not found");
+      if (handle.sizeBytes <= 0 || handle.sizeBytes > MAX_AUDIO_SOURCE_BYTES) {
+        throw validationError("Invalid audio handle size");
+      }
+      await authorizePermission("audio.background");
+      bytes = new Uint8Array(await handle.blob.arrayBuffer());
+      mimeType = handle.mimeType;
+    } else if (sourceType === "blob") {
+      const rawBlob = args.blob;
+      if (typeof Blob === "undefined" || !(rawBlob instanceof Blob)) {
+        throw validationError("Invalid audio blob");
+      }
+      const blob = rawBlob as Blob;
+      if (blob.size <= 0 || blob.size > MAX_AUDIO_SOURCE_BYTES) {
+        throw validationError("Invalid audio blob size");
+      }
+      const mimeInput = args.mimeType;
+      if (typeof mimeInput !== "string" || !AUDIO_MIMES.includes(mimeInput)) {
+        throw validationError("Invalid audio mimeType");
+      }
+      await authorizePermission("audio.background");
+      bytes = new Uint8Array(await blob.arrayBuffer());
+      mimeType = mimeInput;
+    } else {
+      throw validationError("Invalid audio source type");
+    }
+    backgroundAudioActive = true;
+    backgroundAudioPlaying = autoplay;
+    backgroundAudioPositionSec = 0;
+    backgroundAudioTitle = title;
+    backgroundAudioSubtitle = subtitle;
+    backgroundAudioStoppedReason = undefined;
+    backgroundAudioSourceMime = mimeType;
+    backgroundAudioSourceBytes = bytes;
+    backgroundAudioLoop = loop;
+    backgroundAudioDurationSec = Math.max(1, Math.ceil(bytes.byteLength / 16000));
+    await emitBackgroundAudioState();
+    return {
+      playing: backgroundAudioPlaying,
+      durationSec: backgroundAudioDurationSec,
+      positionSec: backgroundAudioPositionSec,
+      title,
+    };
+  };
+  const handleAudioBackgroundControl = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const action = args.action;
+    if (action !== "play" && action !== "pause" && action !== "stop" && action !== "seek") {
+      throw validationError("Invalid background audio action");
+    }
+    let positionSec: number | undefined;
+    const rawPosition = args.positionSec;
+    if (rawPosition !== undefined) {
+      if (
+        typeof rawPosition !== "number" ||
+        !Number.isFinite(rawPosition) ||
+        rawPosition < 0 ||
+        rawPosition > 86400
+      ) {
+        throw validationError("Invalid background audio position");
+      }
+      positionSec = rawPosition;
+    }
+    if (action === "seek" && positionSec === undefined) {
+      throw validationError("Background audio position is required");
+    }
+    await authorizePermission("audio.background");
+    if (action === "play") {
+      if (!backgroundAudioSourceBytes) {
+        throw validationError("No background audio source is loaded");
+      }
+      backgroundAudioActive = true;
+      backgroundAudioPlaying = true;
+      backgroundAudioStoppedReason = undefined;
+    } else if (action === "pause") {
+      backgroundAudioPlaying = false;
+    } else if (action === "stop") {
+      backgroundAudioPlaying = false;
+      backgroundAudioActive = false;
+      backgroundAudioPositionSec = 0;
+      backgroundAudioStoppedReason = undefined;
+    } else {
+      if (!backgroundAudioSourceBytes) {
+        throw validationError("No background audio source is loaded");
+      }
+      backgroundAudioPositionSec = positionSec ?? 0;
+    }
+    if (
+      backgroundAudioLoop &&
+      action === "play" &&
+      backgroundAudioPositionSec >= backgroundAudioDurationSec
+    ) {
+      backgroundAudioPositionSec = 0;
+    }
+    await emitBackgroundAudioState();
+    return {
+      playing: backgroundAudioPlaying,
+      durationSec: backgroundAudioDurationSec,
+      positionSec: backgroundAudioPositionSec,
+      active: backgroundAudioActive,
+    };
+  };
+  const handleAudioBackgroundStatus = async (): Promise<Record<string, unknown>> => {
+    await authorizePermission("audio.background");
+    return {
+      active: backgroundAudioActive,
+      playing: backgroundAudioPlaying,
+      durationSec: backgroundAudioDurationSec,
+      positionSec: backgroundAudioPositionSec,
+      title: backgroundAudioTitle,
+      subtitle: backgroundAudioSubtitle,
+    };
+  };
+
+  // Notifications RPC helpers.
+  const prefixNotificationTitle = (title: string): string => {
+    const appName =
+      typeof mock.app.name === "string" && mock.app.name.length > 0 ? mock.app.name : mock.app.slug;
+    return `[${appName}] ${title}`;
+  };
+  const enforceNotificationRate = (): void => {
+    const current = nowMs();
+    while (
+      notificationRateTimestamps.length > 0 &&
+      current - (notificationRateTimestamps[0] ?? 0) >= NOTIFICATION_RATE_WINDOW_MS
+    ) {
+      notificationRateTimestamps.shift();
+    }
+    if (notificationRateTimestamps.length >= NOTIFICATION_RATE_LIMIT) {
+      const oldest = notificationRateTimestamps[0] ?? current;
+      const retryAfterMs = Math.max(1, oldest + NOTIFICATION_RATE_WINDOW_MS - current);
+      throw new DaydreamError("NOTIFICATION_RATE_LIMITED", "Notification rate limit exceeded", {
+        status: 429,
+        retryAfterMs,
+      });
+    }
+  };
+  const requireNotificationTag = (value: unknown): string | null => {
+    if (value === undefined) return null;
+    if (typeof value !== "string" || !NOTIFICATION_TAG_PATTERN.test(value)) {
+      throw validationError("Invalid notification tag");
+    }
+    return value;
+  };
+  function fireScheduledNotification(id: string): void {
+    const item = scheduledNotifications.get(id);
+    if (!item) return;
+    const timer = notificationTimers.get(id);
+    if (timer !== undefined) clearTimeout(timer);
+    notificationTimers.delete(id);
+    scheduledNotifications.delete(id);
+    const deliveredVia: "system" | "in_app" = visibleState ? "in_app" : "system";
+    notificationSent.push({
+      id: item.id,
+      title: item.title,
+      body: item.body,
+      tag: item.tag,
+      deliveredVia,
+      createdAt: nowValue(),
+    });
+  }
+  const handleNotificationsSend = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const title = requireMockDisplayText(args.title, 80, "notification title");
+    const body = requireMockDisplayText(args.body, 200, "notification body");
+    const tag = requireNotificationTag(args.tag);
+    await authorizePermission("notifications");
+    enforceNotificationRate();
+    const id = idFactory();
+    const deliveredVia: "system" | "in_app" = visibleState ? "in_app" : "system";
+    notificationSent.push({
+      id,
+      title: prefixNotificationTitle(title),
+      body,
+      tag,
+      deliveredVia,
+      createdAt: nowValue(),
+    });
+    notificationRateTimestamps.push(nowMs());
+    return { id, deliveredVia };
+  };
+  const handleNotificationsSchedule = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const title = requireMockDisplayText(args.title, 80, "notification title");
+    const body = requireMockDisplayText(args.body, 200, "notification body");
+    const tag = requireNotificationTag(args.tag);
+    const delayMs = args.delayMs;
+    if (
+      typeof delayMs !== "number" ||
+      !Number.isInteger(delayMs) ||
+      delayMs < 1000 ||
+      delayMs > 86400000
+    ) {
+      throw validationError("Invalid notification delay");
+    }
+    await authorizePermission("notifications");
+    if (scheduledNotifications.size >= MAX_SCHEDULED_NOTIFICATIONS) {
+      throw new DaydreamError("NOTIFICATION_RATE_LIMITED", "Scheduled notification limit reached", {
+        status: 429,
+      });
+    }
+    const id = idFactory();
+    const fireAt = new Date(nowMsInt() + delayMs).toISOString();
+    const createdAt = nowValue();
+    const item: MockScheduledNotification = {
+      id,
+      title: prefixNotificationTitle(title),
+      body,
+      fireAt,
+      tag,
+      delayMs,
+      createdAt,
+    };
+    scheduledNotifications.set(id, item);
+    const timer = setTimeout(() => {
+      fireScheduledNotification(id);
+    }, delayMs);
+    const unrefable = timer as unknown as { unref?: () => void };
+    if (typeof unrefable.unref === "function") unrefable.unref();
+    notificationTimers.set(id, timer);
+    return { id, fireAt };
+  };
+  const handleNotificationsCancel = async (
+    args: Record<string, unknown>,
+  ): Promise<{ cancelledCount: number }> => {
+    if (args.all !== undefined && typeof args.all !== "boolean") {
+      throw validationError("Invalid cancel all flag");
+    }
+    const cancelId = args.id;
+    if (cancelId !== undefined) {
+      if (typeof cancelId !== "string" || !UUID_PATTERN.test(cancelId)) {
+        throw validationError("Invalid notification id");
+      }
+    }
+    await authorizePermission("notifications");
+    if (args.all === true) {
+      const count = scheduledNotifications.size;
+      clearNotificationTimers();
+      return { cancelledCount: count };
+    }
+    if (typeof cancelId === "string") {
+      const exists = scheduledNotifications.has(cancelId);
+      if (exists) {
+        const timer = notificationTimers.get(cancelId);
+        if (timer !== undefined) clearTimeout(timer);
+        notificationTimers.delete(cancelId);
+        scheduledNotifications.delete(cancelId);
+      }
+      return { cancelledCount: exists ? 1 : 0 };
+    }
+    return { cancelledCount: 0 };
+  };
+  const handleNotificationsListScheduled = async (): Promise<Record<string, unknown>[]> => {
+    await authorizePermission("notifications");
+    return Array.from(scheduledNotifications.values())
+      .slice()
+      .sort((left, right) => (left.fireAt < right.fireAt ? -1 : left.fireAt > right.fireAt ? 1 : 0))
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        body: item.body,
+        fireAt: item.fireAt,
+        tag: item.tag,
+      }));
+  };
+
+  // Extensions RPC helpers.
+  const handleClipboardRead = async (): Promise<{ text: string }> => {
+    await authorizePermission("clipboard.read");
+    clipboardController.readCount += 1;
+    return { text: truncateClipboardText(clipboardController.text, 65536) };
+  };
+  const handleLocationGetCurrentPosition = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    let desiredAccuracy: LocationPermissionLevel = "coarse";
+    const rawAccuracy = args.desiredAccuracy;
+    if (rawAccuracy === "precise") desiredAccuracy = "precise";
+    else if (rawAccuracy !== undefined && rawAccuracy !== "coarse") {
+      throw validationError("Invalid location accuracy");
+    }
+    const timeoutMs = args.timeoutMs === undefined ? 10000 : args.timeoutMs;
+    if (
+      typeof timeoutMs !== "number" ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1000 ||
+      timeoutMs > 15000
+    ) {
+      throw validationError("Invalid location timeout");
+    }
+    await authorizePermission("location");
+    if (!visibleState) {
+      throw new DaydreamError(
+        "MEDIA_SUSPENDED_BACKGROUND",
+        "Location is unavailable while in background",
+        { status: 403 },
+      );
+    }
+    const permissionEntry = permissionEntries.get("location");
+    const grantedPrecision = permissionEntry?.precision ?? configuredLocationLevel;
+    const effectivePrecision = minLocationPrecision(
+      minLocationPrecision(configuredLocationLevel, grantedPrecision),
+      desiredAccuracy,
+    );
+    const baseLatitude = locationController.latitude;
+    const baseLongitude = locationController.longitude;
+    let latitude = baseLatitude;
+    let longitude = baseLongitude;
+    let accuracyMeters = locationController.accuracyMeters;
+    if (effectivePrecision === "coarse") {
+      const stepLat = 0.03;
+      const radians = (baseLatitude * Math.PI) / 180;
+      const stepLng = 0.03 / Math.max(0.2, Math.cos(radians));
+      const seed = `${mock.app.slug}:${mock.app.version ?? ""}:${mock.user.id}`;
+      const offsetFraction = (salt: string): number => {
+        let hash = 2166136261;
+        const input = `${seed}:${salt}`;
+        for (let index = 0; index < input.length; index += 1) {
+          hash ^= input.charCodeAt(index);
+          hash = Math.imul(hash, 16777619);
+        }
+        return ((hash >>> 0) / 4294967295) * 2 - 1;
+      };
+      const gridLat = Math.round(baseLatitude / stepLat) * stepLat;
+      const gridLng = Math.round(baseLongitude / stepLng) * stepLng;
+      latitude = gridLat + offsetFraction("lat") * 0.35 * stepLat;
+      longitude = gridLng + offsetFraction("lng") * 0.35 * stepLng;
+      latitude = Math.max(-90, Math.min(90, latitude));
+      longitude = Math.max(-180, Math.min(180, longitude));
+      accuracyMeters = 3000;
+    }
+    locationRequests.push({ desiredAccuracy, timeoutMs, effectivePrecision });
+    return {
+      latitude,
+      longitude,
+      accuracyMeters,
+      precision: effectivePrecision,
+      timestamp: nowMsInt(),
+    };
+  };
+  const handleDisplayRequestWakeLock = async (): Promise<{ active: boolean }> => {
+    await authorizePermission("display.wakeLock");
+    if (!visibleState) {
+      throw new DaydreamError(
+        "MEDIA_SUSPENDED_BACKGROUND",
+        "Wake lock is unavailable while in background",
+        { status: 403 },
+      );
+    }
+    displayActive = true;
+    return { active: true };
+  };
+  const handleDisplayReleaseWakeLock = async (): Promise<{ active: false }> => {
+    displayActive = false;
+    return { active: false };
+  };
+  const handleHapticsTrigger = async (args: Record<string, unknown>): Promise<boolean> => {
+    const kind = args.kind;
+    if (typeof kind !== "string" || !HAPTIC_KINDS.includes(kind as MockHapticKind)) {
+      throw validationError("Invalid haptic kind");
+    }
+    await authorizePermission("device.haptics");
+    const current = nowMs();
+    while (hapticTimestamps.length > 0 && current - (hapticTimestamps[0] ?? 0) >= 1000) {
+      hapticTimestamps.shift();
+    }
+    if (hapticTimestamps.length >= 4) {
+      const oldest = hapticTimestamps[0] ?? current;
+      throw new DaydreamError("RATE_LIMITED", "Haptic rate limit exceeded", {
+        status: 429,
+        retryAfterMs: Math.max(1, oldest + 1000 - current),
+      });
+    }
+    hapticTimestamps.push(current);
+    hapticTriggers.push(kind as MockHapticKind);
+    return true;
+  };
+
   // Host recorder.
   const hostCalls: MockHostCallRecord[] = [];
   let confirmResult: boolean | ((args: Record<string, unknown>) => boolean | Promise<boolean>) =
@@ -2457,6 +4799,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     if (!netAvailable) {
       throw new DaydreamError("NET_BLOCKED", "Network access is unavailable");
     }
+    await authorizePermission("net.egress");
     const method = typeof args.method === "string" ? args.method.toUpperCase() : "GET";
     if (!EGRESS_METHODS.includes(method)) {
       throw new DaydreamError("NET_BLOCKED", "Unsupported HTTP method");
@@ -2599,6 +4942,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     if (!computeAvailable) {
       throw new DaydreamError("COMMAND_FAILED", "Compute is unavailable");
     }
+    await authorizePermission("compute.commands");
     const commandId = typeof args.commandId === "string" ? args.commandId : "";
     if (!COMMAND_ID.test(commandId)) {
       throw new DaydreamError("INVALID_COMMAND_ARGS", "Invalid command id");
@@ -2765,11 +5109,13 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     let result: unknown = undefined;
     switch (op) {
       case "members.list":
+        await authorizePermission("members");
         result = mock.members.map((member) => ({ ...member }));
         break;
       case "kv.get": {
         const key = requireKvKey(args.key);
         const scope = requireScope(args.scope);
+        await authorizePermission("kv.storage");
         const stored = kvBucket(scope).get(key);
         result = stored
           ? {
@@ -2780,12 +5126,15 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
           : { value: null, version: 0 };
         break;
       }
-      case "kv.set":
+      case "kv.set": {
+        await authorizePermission("kv.storage");
         result = handleKvSet(args);
         break;
+      }
       case "kv.delete": {
         const key = requireKvKey(args.key);
         const scope = requireScope(args.scope);
+        await authorizePermission("kv.storage");
         result = { deleted: kvBucket(scope).delete(key) };
         break;
       }
@@ -2802,6 +5151,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
           throw validationError("Invalid kv list limit");
         }
         const cursor = typeof args.cursor === "string" ? requireKvKey(args.cursor) : undefined;
+        await authorizePermission("kv.storage");
         const entries = Array.from(kvBucket(scope).entries())
           .filter(([key]) => (prefix ? key.startsWith(prefix) : true))
           .filter(([key]) => (cursor ? key > cursor : true))
@@ -2824,11 +5174,13 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.list": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         result = handleCollectionList(collection, args);
         break;
       }
       case "collection.get": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const id = requireId(args.id, "Invalid collection record id");
         const record = collectionBucket(collection).find((item) => item.id === id);
         if (!record || !canReadRecord(record)) {
@@ -2839,6 +5191,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.count": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const filter = parseFilterValue(args.filter);
         const mineOnly = args.mineOnly === true;
         let records = collectionBucket(collection).filter(canReadRecord);
@@ -2853,6 +5206,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.create": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const bucket = collectionBucket(collection);
         const outcome = handleCollectionCreate(collection, bucket, args, true);
         if (outcome.event) publishCollectionEvent(collection, outcome.event);
@@ -2861,6 +5215,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.update": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const id = requireId(args.id, "Invalid collection record id");
         const bucket = collectionBucket(collection);
         const outcome = handleCollectionUpdate(bucket, id, args, true);
@@ -2870,6 +5225,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.delete": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const id = requireId(args.id, "Invalid collection record id");
         const bucket = collectionBucket(collection);
         const event = handleCollectionDelete(bucket, id, args.expectedVersion, true);
@@ -2879,6 +5235,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.batch": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const body = requirePlainObject(args.body, "Invalid batch body");
         const operations = body.operations;
         if (!Array.isArray(operations) || operations.length === 0 || operations.length > 50) {
@@ -2924,12 +5281,14 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "collection.subscribe": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         collectionSubscriptions.set(collection, (collectionSubscriptions.get(collection) ?? 0) + 1);
         result = { subscribed: true };
         break;
       }
       case "collection.unsubscribe": {
         const collection = requireCollectionName(args.collection);
+        await authorizePermission("collections");
         const count = collectionSubscriptions.get(collection) ?? 0;
         if (count <= 1) collectionSubscriptions.delete(collection);
         else collectionSubscriptions.set(collection, count - 1);
@@ -2947,6 +5306,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
             status: 413,
           });
         }
+        await authorizePermission("files.upload");
         const id = idFactory();
         const dto: UploadedFileDto = {
           id,
@@ -3062,6 +5422,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
             status: 413,
           });
         }
+        await authorizePermission("files.upload");
         const id = idFactory();
         const dto: UploadedFileDto = {
           id,
@@ -3127,6 +5488,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
         ) {
           throw validationError("Invalid announcement summary");
         }
+        await authorizePermission("social.announce");
         if (
           args.eventType !== undefined &&
           args.eventType !== "milestone" &&
@@ -3170,13 +5532,16 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "host.setTitle": {
         const title = args.title;
-        if (
-          title !== null &&
-          (typeof title !== "string" || title.trim().length === 0 || title.length > 80)
-        ) {
-          throw validationError("Invalid host title");
+        if (title !== null) {
+          if (typeof title !== "string") {
+            throw validationError("Invalid host title");
+          }
+          const trimmed = title.trim();
+          if (trimmed.length === 0 || trimmed.length > 48) {
+            throw validationError("Invalid host title");
+          }
         }
-        const normalizedTitle = title === null ? null : (title as string);
+        const normalizedTitle = title === null ? null : (title as string).trim();
         recorder.title = normalizedTitle;
         recorder.titles.push(normalizedTitle);
         result = true;
@@ -3228,12 +5593,14 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       }
       case "host.clipboardWrite": {
         const text = args.text;
-        if (typeof text !== "string" || text.length > 8192) {
+        if (typeof text !== "string" || new TextEncoder().encode(text).byteLength > 65536) {
           throw validationError("Invalid clipboard text");
         }
+        await authorizePermission("clipboard.write");
         recorder.clipboardText = text;
         recorder.clipboard.push(text);
         recorder.clipboardWrites.push(text);
+        clipboardController.text = text;
         result = true;
         break;
       }
@@ -3259,6 +5626,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       case "net.requestAccess": {
         const granted = await resolveApproval(netConfig.approve, netConfig.decision);
         netConsent = granted ? "granted" : "revoked";
+        if (granted) await grantPermissionProgrammatically("net.egress", "netAccess");
         result = {
           decision: netConsent,
           granted,
@@ -3284,6 +5652,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       case "compute.requestAccess": {
         const granted = await resolveApproval(computeConfig.approve, computeConfig.decision);
         computeConsent = granted ? "granted" : "revoked";
+        if (granted) await grantPermissionProgrammatically("compute.commands", "computeAccess");
         result = {
           decision: computeConsent,
           granted,
@@ -3319,6 +5688,155 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
         }
         break;
       }
+      case "permissions.query": {
+        const permission = requirePermissionIdValue(args.permission);
+        result = getPermissionDto(permission);
+        break;
+      }
+      case "permissions.queryAll":
+        result = PERMISSION_ID_LIST.map((permission) => getPermissionDto(permission));
+        break;
+      case "permissions.request": {
+        const permission = requirePermissionIdValue(args.permission);
+        let desiredPrecision: LocationPermissionLevel | undefined;
+        if (args.desiredPrecision !== undefined) {
+          desiredPrecision = readLocationLevelValue(args.desiredPrecision);
+          if (desiredPrecision === undefined) {
+            throw validationError("Invalid location precision");
+          }
+        }
+        ensureGesture("permissions.request");
+        recordPermissionAudit(permission, "request", "requested");
+        const entry = permissionEntries.get(permission);
+        if (!entry) throw validationError("Invalid permission id");
+        if (entry.state === "disabled") {
+          recordPermissionAudit(permission, "request", "disabled");
+          throw new DaydreamError("PERMISSION_DENIED_BY_USER", "Permission is disabled", {
+            status: 403,
+          });
+        }
+        if (entry.state === "denied_permanently") {
+          recordPermissionAudit(permission, "request", "denied_permanently");
+          throw new DaydreamError(
+            "PERMISSION_DENIED_PERMANENTLY",
+            "Permission is permanently denied",
+            {
+              status: 403,
+            },
+          );
+        }
+        if (entry.state === "not_declared") {
+          recordPermissionAudit(permission, "request", "not_declared");
+          result = getPermissionDto(permission);
+          break;
+        }
+        if (entry.state === "granted" || entry.state === "granted_once") {
+          recordPermissionAudit(permission, "request", entry.state);
+          result = getPermissionDto(permission);
+          break;
+        }
+        if (
+          entry.state === "prompt" ||
+          entry.state === "denied_once" ||
+          entry.state === "needs_reconsent"
+        ) {
+          const outcome = await promptPermission(permission, desiredPrecision);
+          await applyPromptOutcome(entry, outcome, desiredPrecision, false);
+        }
+        result = getPermissionDto(permission);
+        break;
+      }
+      case "permissions.openSettings": {
+        let permission: PermissionId | null = null;
+        if (args.permission !== undefined) {
+          permission = requirePermissionIdValue(args.permission);
+        }
+        ensureGesture(permission ?? "settings");
+        openedSettings.push(permission);
+        recordPermissionAudit(permission ?? "settings", "openSettings", "opened");
+        result = true;
+        break;
+      }
+      case "vault.get":
+        result = await handleVaultGet(args);
+        break;
+      case "vault.set":
+        result = await handleVaultSet(args);
+        break;
+      case "vault.delete":
+        result = await handleVaultDelete(args);
+        break;
+      case "vault.list":
+        result = await handleVaultList(args);
+        break;
+      case "vault.stats":
+        result = await handleVaultStats();
+        break;
+      case "vault.lockProtected": {
+        await authorizePermission("storage.vault");
+        vaultProtectedUntil = null;
+        result = true;
+        break;
+      }
+      case "vault.clear": {
+        await authorizePermission("storage.vault");
+        result = vaultController.shred();
+        break;
+      }
+      case "media.capturePhoto":
+        result = await handleMediaCapturePhoto(args);
+        break;
+      case "media.recordAudioClip":
+        result = await handleMediaRecordAudioClip(args);
+        break;
+      case "media.captureScreen":
+        result = await handleMediaCaptureScreen(args);
+        break;
+      case "media.openStream":
+        result = await handleMediaOpenStream(args);
+        break;
+      case "media.closeStream":
+        result = await handleMediaCloseStream(args);
+        break;
+      case "audio.setState":
+        result = await handleAudioSetState(args);
+        break;
+      case "audio.backgroundSetSource":
+        result = await handleAudioBackgroundSetSource(args);
+        break;
+      case "audio.backgroundControl":
+        result = await handleAudioBackgroundControl(args);
+        break;
+      case "audio.backgroundStatus":
+        result = await handleAudioBackgroundStatus();
+        break;
+      case "clipboard.read":
+        result = await handleClipboardRead();
+        break;
+      case "notifications.send":
+        result = await handleNotificationsSend(args);
+        break;
+      case "notifications.schedule":
+        result = await handleNotificationsSchedule(args);
+        break;
+      case "notifications.cancel":
+        result = await handleNotificationsCancel(args);
+        break;
+      case "notifications.listScheduled":
+        result = await handleNotificationsListScheduled();
+        break;
+      case "location.getCurrentPosition":
+        result = await handleLocationGetCurrentPosition(args);
+        break;
+      case "display.requestWakeLock":
+        result = await handleDisplayRequestWakeLock();
+        break;
+      case "display.releaseWakeLock":
+        result = await handleDisplayReleaseWakeLock();
+        break;
+      case "haptics.trigger":
+        result = await handleHapticsTrigger(args);
+        break;
       default:
         throw new DaydreamError("NOT_IMPLEMENTED", `Unsupported mock host operation: ${op}`);
     }
@@ -3328,7 +5846,26 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
   const setVisibility = async (visible: boolean): Promise<void> => {
     visibleState = visible;
     envRaw.visible = visible;
-    await emitControl({ type: "visibility", visible });
+    if (!visible) {
+      vaultProtectedUntil = null;
+      displayActive = false;
+    }
+    const pending: Promise<void>[] = [emitControl({ type: "visibility", visible })];
+    if (!visible) {
+      for (const stream of mediaStreams.values()) {
+        if (stream.state !== "active") continue;
+        stream.state = "suspended";
+        pending.push(
+          emitControl({
+            type: "mediaStreamState",
+            streamId: stream.streamId,
+            kind: stream.kind,
+            state: "suspended",
+          }),
+        );
+      }
+    }
+    await Promise.all(pending);
   };
   const setTheme = async (theme: GuestTheme): Promise<void> => {
     themeState = theme;
@@ -3371,6 +5908,7 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     rpc,
     emitControl,
     dispatchControl: emitControl,
+    triggerUserGesture,
     setVisibility,
     setVisible: setVisibility,
     emitVisibility: setVisibility,
@@ -3391,6 +5929,8 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
     },
     runtimeInit(): GuestRuntimeInit {
       return {
+        protocol: 3,
+        sdkVersion: "3.0.0",
         app: mock.app,
         user: mock.user,
         env: { ...envRaw, formFactor: envRaw.formFactor } as unknown as GuestEnv,
@@ -3416,6 +5956,15 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
       computeRuns.length = 0;
       computeCancelRequests.length = 0;
       computeController.reset();
+      permissionsController.reset();
+      vaultController.reset();
+      mediaController.reset();
+      audioController.reset();
+      notificationsController.reset();
+      clipboardController.reset();
+      displayController.reset();
+      locationController.reset();
+      hapticsController.reset();
       recorder.reset();
     },
   });
@@ -3434,6 +5983,42 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
   });
   Object.defineProperty(mock, "compute", {
     value: computeController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "permissions", {
+    value: permissionsController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "vault", {
+    value: vaultController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "media", {
+    value: mediaController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "audio", {
+    value: audioController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "notifications", {
+    value: notificationsController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "clipboard", {
+    value: clipboardController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "display", {
+    value: displayController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "location", {
+    value: locationController,
+    enumerable: true,
+  });
+  Object.defineProperty(mock, "haptics", {
+    value: hapticsController,
     enumerable: true,
   });
   Object.defineProperty(mock, "host", { value: recorder, enumerable: true });
@@ -3465,7 +6050,7 @@ function connectMockHost(host: MockHost): { restore: () => void } {
   };
 }
 
-/** Creates a full in-memory Protocol v2 mock host for tests. */
+/** Creates a full in-memory Protocol v3 mock host for tests. */
 export function createMockHost(config: MockHostConfig = {}): MockHost {
   return createMockHostImpl(config);
 }
@@ -3494,12 +6079,13 @@ export function MockHostProvider({ host, children, client }: MockHostProviderPro
     connectionRef.current = connectMockHost(host);
   }
   useEffect(() => {
-    if (!connectionRef.current) {
-      connectionRef.current = connectMockHost(host);
-    }
+    const connection = connectionRef.current ?? connectMockHost(host);
+    connectionRef.current = connection;
     return () => {
-      connectionRef.current?.restore();
-      connectionRef.current = null;
+      if (connectionRef.current === connection) connectionRef.current = null;
+      queueMicrotask(() => {
+        connection.restore();
+      });
     };
   }, [host]);
   return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;

@@ -36,12 +36,11 @@ const fixture = async (displayMode) => {
     version: "1.0.0",
     displayMode,
     icon: "Box",
-    sdk: ">=2.0.0 <3.0.0",
+    sdk: ">=3.0.0 <4.0.0",
     wasiVersion: "none",
     permissions: {
       kv: true,
-      files: { upload: true, pick: true },
-      social: { shareCard: true },
+      files: { upload: true },
       net: {
         endpoints: [
           {
@@ -494,28 +493,42 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
         ...(type === "keyDown" && key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
       });
   };
-  const menuButton = '[aria-label="选择主题"]';
   const themeState = `(()=>{const e=document.querySelector(".dh-surface");const s=getComputedStyle(e);
     return [e.dataset.theme,...["colorBrandBackground","colorNeutralBackground1","colorNeutralForeground1","fontFamilyBase","borderRadiusMedium","shadow4"].map(k=>s.getPropertyValue("--"+k).trim())]})()`;
-  const chooseTheme = async (mode) => {
-    await evaluate(
-      `[...document.querySelectorAll('${menuButton}')].find(b=>b.getClientRects().length).click()`,
-    );
-    await poll(() => evaluate('!!document.querySelector("[role=menuitemradio]")'));
-    assert(
-      await evaluate(`(()=>{const m=document.querySelector("[role=menu]");const r=m.getBoundingClientRect();
-    return !!m.closest(".fui-MenuPopover")&&!document.querySelector("#root").contains(m)&&!!m.closest(".fui-FluentProvider")&&m.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})()`),
-    );
-    await evaluate(
-      `[...document.querySelectorAll("[role=menuitemradio]")].find(i=>i.innerText.trim()==="${{ light: "浅色", dark: "深色", highContrast: "高对比度" }[mode]}").click()`,
-    );
+  async function settings(section) {
+    const selector = `#tab-settings-${section}`;
+    await poll(() => evaluate(`!!document.querySelector("${selector}")`));
+    await evaluate(`document.querySelector("${selector}").click()`);
     await poll(() =>
-      evaluate(
-        `document.documentElement.dataset.theme==="${mode}"&&!document.querySelector("[role=menu]")`,
-      ),
+      evaluate(`document.querySelector("${selector}").getAttribute("aria-selected")==="true"`),
     );
-  };
-  await chooseTheme("light");
+  }
+  async function chooseTheme(mode) {
+    await settings("appearance");
+    await evaluate(`document.querySelector('input[type=radio][value="${mode}"]').click()`);
+    await poll(() => evaluate(`document.documentElement.dataset.theme==="${mode}"`));
+  }
+  await navigate("/account");
+  const colors = new Set();
+  for (const mode of ["light", "dark", "highContrast", "light"]) {
+    await chooseTheme(mode);
+    colors.add((await evaluate(themeState)).slice(1, 4).join());
+  }
+  assert.equal(colors.size, 3);
+  const report = (key) =>
+    guest(`JSON.parse(document.body.dataset[${JSON.stringify(key)}] ?? "null")`);
+  async function pressGuestButton(id) {
+    const frame = await evaluate(
+      'document.querySelector("iframe").getBoundingClientRect().toJSON()',
+    );
+    const button = await guest(
+      `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().toJSON()`,
+    );
+    const x = frame.x + button.x + button.width / 2;
+    const y = frame.y + button.y + button.height / 2;
+    for (const type of ["mousePressed", "mouseReleased"])
+      await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+  }
   async function rendered() {
     await poll(() =>
       guest(
@@ -534,20 +547,25 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     const state = await evaluate(themeState);
     assert(state.slice(1).every(Boolean));
     assert.match(state[4], /Microsoft YaHei UI.*PingFang SC/);
-    assert.deepEqual(await guest("firstTheme"), state.slice(0, 2));
+    assert.deepEqual(await report("firstTheme"), state.slice(0, 2));
     assert.deepEqual(await guest(themeState), state);
-    if (!(await evaluate("location.search.includes('sandbox')"))) {
-      await poll(() => evaluate('document.body.innerText.includes("分享到加密公屏")'));
+    const sandbox = await evaluate("location.search.includes('sandbox')");
+    if (sandbox) await guest('document.getElementById("share").click()');
+    else await pressGuestButton("share");
+    await poll(
+      async () =>
+        !!(await report("share")) || evaluate('document.body.innerText.includes("分享到加密公屏")'),
+    );
+    if (!sandbox) {
+      assert.equal(await report("share"), null);
       await evaluate(
         'Array.from(document.querySelectorAll("button")).find(b=>b.innerText==="取消").click()',
       );
     }
-    await poll(() => guest("window.share!==undefined"));
+    await poll(() => report("share"));
     assert.equal(
-      await guest("window.share"),
-      (await evaluate("location.search.includes('sandbox')"))
-        ? "SHARE_FORBIDDEN_UNPUBLISHED"
-        : "SHARE_CANCELLED",
+      await report("share"),
+      sandbox ? "SHARE_FORBIDDEN_UNPUBLISHED" : "SHARE_CANCELLED",
     );
     assert.equal(await guest("typeof __DAYDREAM_BRIDGE__"), "undefined");
     assert(
@@ -561,46 +579,30 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await rendered();
   step = "protocol boundary";
   await poll(() =>
-    guest("!!window.boundary&&!!window.capabilityGate&&!!window.errorPropagation").catch(
-      () => false,
-    ),
+    guest(
+      "!!document.body.dataset.boundary&&!!document.body.dataset.capabilityGate&&!!document.body.dataset.errorPropagation",
+    ).catch(() => false),
   );
-  const boundary = await guest("window.boundary");
-  assert.equal(boundary.protocol, 2);
-  assert.equal(boundary.sdkVersion, "2.0.0");
+  const boundary = await report("boundary");
+  assert.equal(boundary.protocol, 3);
+  assert.equal(boundary.sdkVersion, "3.0.0");
   assert.equal(boundary.appSlug, "probe");
   assert.equal(boundary.launchType, "object");
   assert(Array.isArray(boundary.launchKeys));
   assert(["desktop", "tablet", "mobile"].includes(boundary.formFactor));
   assert.equal(boundary.hasSafeArea, true);
   assert.equal(boundary.visible, true);
-  for (const capability of [
-    "kv.storage",
-    "files.upload",
-    "files.pick",
-    "social.share",
-    "net.egress",
-  ])
+  for (const capability of ["kv.storage", "files.upload", "net.egress"])
     assert(boundary.capabilities.includes(capability), capability);
-  const capabilityGate = await guest("window.capabilityGate");
+  const capabilityGate = await report("capabilityGate");
   assert.equal(capabilityGate.ok, false);
   assert.equal(capabilityGate.isDaydream, true);
   assert.equal(capabilityGate.code, "PERMISSION_DENIED");
-  const errorPropagation = await guest("window.errorPropagation");
+  const errorPropagation = await report("errorPropagation");
   assert.equal(errorPropagation.ok, false);
   assert.equal(errorPropagation.isDaydream, true);
   assert.equal(errorPropagation.code, "VALIDATION_FAILED");
   step = "live themes";
-  const colors = new Set();
-  for (const mode of ["light", "dark", "highContrast", "light"]) {
-    await chooseTheme(mode);
-    const state = await evaluate(themeState);
-    await poll(async () => JSON.stringify(await guest(themeState)) === JSON.stringify(state));
-    colors.add(state.slice(1, 4).join());
-    assert.equal(await guest("firstTheme[0]"), "light");
-    assert.equal(await evaluate("transfers"), 1);
-  }
-  assert.equal(colors.size, 3);
   await send("Emulation.setEmulatedMedia", {
     features: [{ name: "forced-colors", value: "active" }],
   });
@@ -610,6 +612,9 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     ),
   );
   await poll(() => guest('document.documentElement.dataset.theme==="highContrast"'));
+  assert.deepEqual(await guest(themeState), await evaluate(themeState));
+  assert.equal((await report("firstTheme"))[0], "light");
+  assert.equal(await evaluate("transfers"), 1);
   await send("Emulation.setEmulatedMedia", { features: [] });
   await poll(() => guest('document.documentElement.dataset.theme==="light"'));
   for (const width of [360, 767, 768, 1280]) {
@@ -627,10 +632,6 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
         `innerWidth===${width}&&innerHeight===800&&document.documentElement.scrollWidth<=innerWidth`,
       ),
     );
-    if (width === 360) {
-      await chooseTheme("dark");
-      await chooseTheme("light");
-    }
     assert(
       await evaluate("!!document.querySelector('[aria-label=\"打开加密公屏\"]')?.offsetWidth"),
     );
@@ -639,7 +640,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
   await send("Emulation.clearDeviceMetricsOverride");
   console.log(
-    "Fluent menu portal, fonts, 360px, forced colors, initial and live guest tokens verified",
+    "Fluent appearance settings, fonts, 360px, forced colors, initial and live guest tokens verified",
   );
   const policy = await guest(
     'document.querySelector("meta[http-equiv=Content-Security-Policy]").content',
@@ -680,14 +681,15 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   egressIntercept = true;
   await enableEgressFetch();
   for (const sessionId of attached) await enableEgressFetch(sessionId);
-  const netProbe = guest("window.probeNet('https://api.vendor.test/v1/redirect')");
+  await pressGuestButton("network");
   await poll(() =>
-    evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="允许")'),
+    evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="仅本次允许")'),
   );
   await evaluate(
-    '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="允许").click()',
+    '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="仅本次允许").click()',
   );
-  const netResult = await netProbe;
+  await poll(() => report("net"));
+  const netResult = await report("net");
   assert.equal(netResult.ok, false);
   assert.equal(netResult.isDaydream, true);
   assert.equal(netResult.code, "NET_REDIRECT_BLOCKED");
@@ -752,11 +754,13 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     await evaluate('document.querySelector("[aria-label=关闭小程序返回大堂]").click()');
     await poll(() => evaluate('!!document.querySelector("[aria-label=打开成员设置]")'));
     await evaluate('document.querySelector("[aria-label=打开成员设置]").click()');
+    await settings("developer");
     await poll(() => enabled("清空沙盒数据重测"));
   };
   for (const single of [true, false]) {
     step = `local ${single ? "single" : "triple"}`;
     await navigate("/account");
+    await settings("developer");
     await poll(() => evaluate('document.body.innerText.includes("开发者模式")'));
     await evaluate(
       'if(!document.querySelector("input[type=file][multiple]"))[...document.querySelectorAll("label")].find(l=>l.innerText.includes("开发者模式")).click()',
@@ -794,7 +798,9 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     assert.equal(writes.at(-1)["x-daydream-sandbox-gen"], "1");
     await evaluate('document.querySelector("[aria-label=关闭小程序返回大堂]").click()');
     await poll(() => evaluate('!document.querySelector("iframe")'));
+    await evaluate('document.querySelector("[aria-label=打开成员设置]").click()');
     await chooseTheme(single ? "dark" : "light");
+    await settings("developer");
     await click("开发沙盒");
     await rendered();
     assert.equal(

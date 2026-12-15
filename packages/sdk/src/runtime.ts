@@ -8,6 +8,9 @@ import type {
   GuestLaunch,
   GuestLimits,
   GuestTheme,
+  LocationPermissionLevel,
+  PermissionId,
+  PermissionStatusDto,
 } from "@daydream/contracts";
 import {
   DaydreamError,
@@ -58,6 +61,62 @@ export interface ComputeProgressEvent {
   elapsedMs?: number;
   timeoutMs?: number;
   [key: string]: unknown;
+}
+
+export type RuntimeLocationPrecision = LocationPermissionLevel;
+
+export interface PermissionChangedEvent {
+  type: "permissionChanged";
+  permission: PermissionId;
+  status: PermissionStatusDto;
+  epoch: number;
+}
+
+export interface MediaAudioFrameEvent {
+  type: "mediaAudioFrame";
+  streamId: string;
+  sampleRate: number;
+  channels: 1;
+  pcm: Float32Array;
+  seq: number;
+}
+
+export interface MediaVideoFrameEvent {
+  type: "mediaVideoFrame";
+  streamId: string;
+  mimeType: "image/jpeg" | "image/webp";
+  width: number;
+  height: number;
+  frame: Uint8Array;
+  seq: number;
+}
+
+export type MediaStreamKind = "microphone" | "camera" | "screen";
+export type MediaStreamLifecycleState = "active" | "suspended" | "ended" | "revoked";
+
+export interface MediaStreamStateEvent {
+  type: "mediaStreamState";
+  streamId: string;
+  kind: MediaStreamKind;
+  state: MediaStreamLifecycleState;
+  reason?: string;
+}
+
+export interface AudioControlEvent {
+  type: "audioControl";
+  muted: boolean;
+  action?: "pause" | "resume" | "stop";
+}
+
+export interface BackgroundAudioStateEvent {
+  type: "backgroundAudioState";
+  active: boolean;
+  playing: boolean;
+  positionSec: number;
+  durationSec: number;
+  title?: string | null;
+  ended?: boolean;
+  stoppedReason?: string;
 }
 
 export interface GuestRuntimeInit
@@ -114,6 +173,12 @@ export interface RuntimeState {
   beforeUnmountListeners: Set<() => void | Promise<void>>;
   collectionListeners: Map<string, Set<(event: CollectionEvent) => void>>;
   progressListeners: Set<(event: ComputeProgressEvent) => void>;
+  permissionListeners: Set<(event: PermissionChangedEvent) => void>;
+  audioFrameListeners: Map<string, Set<(event: MediaAudioFrameEvent) => void>>;
+  videoFrameListeners: Map<string, Set<(event: MediaVideoFrameEvent) => void>>;
+  streamStateListeners: Map<string, Set<(event: MediaStreamStateEvent) => void>>;
+  audioControlListeners: Set<(event: AudioControlEvent) => void>;
+  backgroundAudioListeners: Set<(event: BackgroundAudioStateEvent) => void>;
   assetDisposers: Map<string, Set<() => void>>;
 }
 
@@ -358,8 +423,8 @@ function createState(init: GuestRuntimeInit, options: RuntimeInstallOptions = {}
       ? ((normalizedEnv.env as Record<string, unknown>).visible as boolean)
       : true;
   const state: RuntimeState = {
-    protocol: typeof init.protocol === "number" ? init.protocol : 2,
-    sdkVersion: typeof init.sdkVersion === "string" ? init.sdkVersion : "2.0.0",
+    protocol: typeof init.protocol === "number" ? init.protocol : 3,
+    sdkVersion: typeof init.sdkVersion === "string" ? init.sdkVersion : "3.0.0",
     app,
     user,
     envRaw: normalizedEnv.env,
@@ -378,6 +443,12 @@ function createState(init: GuestRuntimeInit, options: RuntimeInstallOptions = {}
     beforeUnmountListeners: new Set(),
     collectionListeners: new Map(),
     progressListeners: new Set(),
+    permissionListeners: new Set(),
+    audioFrameListeners: new Map(),
+    videoFrameListeners: new Map(),
+    streamStateListeners: new Map(),
+    audioControlListeners: new Set(),
+    backgroundAudioListeners: new Set(),
     assetDisposers: new Map(),
   };
   state.snapshot = buildSnapshot(state);
@@ -619,7 +690,7 @@ function isConnectOptionsInput(value: unknown): value is ConnectOptionsInput {
   );
 }
 
-/** Connects the SDK guest runtime to a protocol v2 host transport. */
+/** Connects the SDK guest runtime to a protocol v3 host transport. */
 export function connectGuestRuntime(
   init: GuestRuntimeInit,
   call?: GuestRuntimeCall | GuestRuntimeConnectOptions,
@@ -726,6 +797,88 @@ export function onComputeProgress(listener: (event: ComputeProgressEvent) => voi
   };
 }
 
+/** Registers a listener for permissionChanged controls. */
+export function onPermissionChanged(listener: (event: PermissionChangedEvent) => void): () => void {
+  const state = currentState;
+  state.permissionListeners.add(listener);
+  return () => {
+    state.permissionListeners.delete(listener);
+  };
+}
+
+function addStreamListener<T>(
+  registry: Map<string, Set<(event: T) => void>>,
+  streamId: string,
+  listener: (event: T) => void,
+): () => void {
+  let listeners = registry.get(streamId);
+  if (!listeners) {
+    listeners = new Set();
+    registry.set(streamId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const set = registry.get(streamId);
+    if (!set) return;
+    set.delete(listener);
+    if (set.size === 0) registry.delete(streamId);
+  };
+}
+
+/** Registers a listener for microphone audio frames of a stream. */
+export function onMediaAudioFrame(
+  streamId: string,
+  listener: (event: MediaAudioFrameEvent) => void,
+): () => void {
+  return addStreamListener(currentState.audioFrameListeners, streamId, listener);
+}
+
+/** Registers a listener for video frames of a stream. */
+export function onMediaVideoFrame(
+  streamId: string,
+  listener: (event: MediaVideoFrameEvent) => void,
+): () => void {
+  return addStreamListener(currentState.videoFrameListeners, streamId, listener);
+}
+
+/** Registers a listener for lifecycle state changes of a stream. */
+export function onMediaStreamState(
+  streamId: string,
+  listener: (event: MediaStreamStateEvent) => void,
+): () => void {
+  return addStreamListener(currentState.streamStateListeners, streamId, listener);
+}
+
+/** Registers a listener for foreground audio control events. */
+export function onAudioControl(listener: (event: AudioControlEvent) => void): () => void {
+  const state = currentState;
+  state.audioControlListeners.add(listener);
+  return () => {
+    state.audioControlListeners.delete(listener);
+  };
+}
+
+/** Registers a listener for background audio state events. */
+export function onBackgroundAudioState(
+  listener: (event: BackgroundAudioStateEvent) => void,
+): () => void {
+  const state = currentState;
+  state.backgroundAudioListeners.add(listener);
+  return () => {
+    state.backgroundAudioListeners.delete(listener);
+  };
+}
+
+function notifySafely<T>(listeners: Iterable<(event: T) => void>, event: T): void {
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(event);
+    } catch {
+      // A broken subscriber must not block other subscribers.
+    }
+  }
+}
+
 function parseCollectionEvent(message: Record<string, unknown>): CollectionEvent | null {
   const nested =
     message.event && typeof message.event === "object" && !Array.isArray(message.event)
@@ -753,7 +906,7 @@ function parseCollectionEvent(message: Record<string, unknown>): CollectionEvent
   return { type, recordId, version, updatedAt };
 }
 
-/** Dispatches a protocol v2 host control message into the active guest runtime. */
+/** Dispatches a protocol v3 host control message into the active guest runtime. */
 export async function dispatchGuestControl(message: unknown): Promise<void> {
   if (!message || typeof message !== "object") return;
   const control = message as Record<string, unknown>;
@@ -845,6 +998,106 @@ export async function dispatchGuestControl(message: unknown): Promise<void> {
           // A broken progress listener must not block other listeners.
         }
       }
+      return;
+    }
+    case "permissionChanged": {
+      const permission = control.permission;
+      const status = control.status;
+      if (typeof permission !== "string") return;
+      if (!status || typeof status !== "object" || Array.isArray(status)) return;
+      const event: PermissionChangedEvent = {
+        type: "permissionChanged",
+        permission: permission as PermissionId,
+        status: status as PermissionStatusDto,
+        epoch: typeof control.epoch === "number" ? control.epoch : 0,
+      };
+      notifySafely(state.permissionListeners, event);
+      return;
+    }
+    case "mediaAudioFrame": {
+      if (typeof control.streamId !== "string") return;
+      const listeners = state.audioFrameListeners.get(control.streamId);
+      if (!listeners) return;
+      const event: MediaAudioFrameEvent = {
+        type: "mediaAudioFrame",
+        streamId: control.streamId,
+        sampleRate: typeof control.sampleRate === "number" ? control.sampleRate : 16000,
+        channels: 1,
+        pcm: control.pcm as Float32Array,
+        seq: typeof control.seq === "number" ? control.seq : 0,
+      };
+      notifySafely(listeners, event);
+      return;
+    }
+    case "mediaVideoFrame": {
+      if (typeof control.streamId !== "string") return;
+      const listeners = state.videoFrameListeners.get(control.streamId);
+      if (!listeners) return;
+      const event: MediaVideoFrameEvent = {
+        type: "mediaVideoFrame",
+        streamId: control.streamId,
+        mimeType: control.mimeType === "image/webp" ? "image/webp" : "image/jpeg",
+        width: typeof control.width === "number" ? control.width : 1,
+        height: typeof control.height === "number" ? control.height : 1,
+        frame: control.frame as Uint8Array,
+        seq: typeof control.seq === "number" ? control.seq : 0,
+      };
+      notifySafely(listeners, event);
+      return;
+    }
+    case "mediaStreamState": {
+      if (typeof control.streamId !== "string") return;
+      const kindValue = control.kind;
+      const stateValue = control.state;
+      if (kindValue !== "microphone" && kindValue !== "camera" && kindValue !== "screen") {
+        return;
+      }
+      if (
+        stateValue !== "active" &&
+        stateValue !== "suspended" &&
+        stateValue !== "ended" &&
+        stateValue !== "revoked"
+      ) {
+        return;
+      }
+      const event: MediaStreamStateEvent = {
+        type: "mediaStreamState",
+        streamId: control.streamId,
+        kind: kindValue as MediaStreamKind,
+        state: stateValue as MediaStreamLifecycleState,
+      };
+      if (typeof control.reason === "string") event.reason = control.reason;
+      const listeners = state.streamStateListeners.get(control.streamId);
+      if (listeners) notifySafely(listeners, event);
+      return;
+    }
+    case "audioControl": {
+      const event: AudioControlEvent = {
+        type: "audioControl",
+        muted: control.muted === true,
+      };
+      const action = control.action;
+      if (action === "pause" || action === "resume" || action === "stop") {
+        event.action = action as "pause" | "resume" | "stop";
+      }
+      notifySafely(state.audioControlListeners, event);
+      return;
+    }
+    case "backgroundAudioState": {
+      const event: BackgroundAudioStateEvent = {
+        type: "backgroundAudioState",
+        active: control.active === true,
+        playing: control.playing === true,
+        positionSec: typeof control.positionSec === "number" ? control.positionSec : 0,
+        durationSec: typeof control.durationSec === "number" ? control.durationSec : 0,
+      };
+      const title = control.title;
+      if (title === null || typeof title === "string") {
+        event.title = title as string | null;
+      }
+      if (typeof control.ended === "boolean") event.ended = control.ended;
+      if (typeof control.stoppedReason === "string") event.stoppedReason = control.stoppedReason;
+      notifySafely(state.backgroundAudioListeners, event);
       return;
     }
     case "invalidate": {

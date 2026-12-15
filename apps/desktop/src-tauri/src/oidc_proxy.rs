@@ -187,7 +187,6 @@ impl CookieJar {
             let mut path = default_cookie_path(request_path);
             let mut max_age = None;
             let mut expires_at = None;
-            let mut domain: Option<String> = None;
             let mut secure = false;
             let mut invalid = false;
             for attr in parts {
@@ -232,8 +231,6 @@ impl CookieJar {
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
                         if !valid || !domain_matches(&request_host, &candidate) {
                             invalid = true;
-                        } else {
-                            domain = Some(candidate);
                         }
                     }
                 } else if key.eq_ignore_ascii_case("secure") {
@@ -752,7 +749,7 @@ fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
 }
 
 fn completion_page() -> ResponseMsg {
-    page(200, "登录完成", "登录已完成，可以关闭此窗口。")
+    page(200, "正在登录", "已收到验证结果，请返回应用查看登录状态。")
 }
 
 fn error_page(status: u16) -> ResponseMsg {
@@ -910,9 +907,18 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
             let _ = write_response(&mut stream, error_page(403)).await;
             return Outcome::Finish;
         };
-        if write_response(&mut stream, completion_page()).await.is_ok() {
-            let _ = sender.send(Ok(callback_url));
-        }
+        // Completion of the browser navigation may close the child window.
+        // Publish the validated callback before that can signal cancellation.
+        let _ = sender.send(Ok(callback_url));
+        // The listener shuts down as soon as the receiver wakes. Finish only
+        // this static response independently of the listener's cancellation.
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                CONNECTION_TIMEOUT,
+                write_response(&mut stream, completion_page()),
+            )
+            .await;
+        });
         return Outcome::Finish;
     }
     match proxy_request(&inner, request).await {

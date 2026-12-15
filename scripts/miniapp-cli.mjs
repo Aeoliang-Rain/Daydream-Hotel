@@ -12,7 +12,7 @@ import {
   watch,
   writeFileSync,
 } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { boxName, compilerConfig, safeBox, starter } from "./box-policy.mjs";
 
 const [action, slug, ...flags] = process.argv.slice(2);
@@ -158,7 +158,10 @@ async function main() {
     const d = join("miniapps", slug);
     mkdirSync(d);
     try {
-      for (const [name, data] of files) writeFileSync(join(d, name), data, { flag: "wx" });
+      for (const [name, data] of files) {
+        mkdirSync(dirname(join(d, name)), { recursive: true });
+        writeFileSync(join(d, name), data, { flag: "wx" });
+      }
       safeBox(slug);
     } catch (error) {
       rmSync(d, { recursive: true, force: true });

@@ -83,9 +83,9 @@ it("only accepts the named Fluent tokens and values of the selected theme", () =
     ).toThrow();
   }
 });
-it("enforces Protocol v2 guest envelopes, structured errors and KV key rules", () => {
-  expect(SDK_VERSION).toBe("2.0.0");
-  expect(PROTOCOL_VERSION).toBe(2);
+it("enforces Protocol v3 guest envelopes, structured errors and KV key rules", () => {
+  expect(SDK_VERSION).toBe("3.0.0");
+  expect(PROTOCOL_VERSION).toBe(3);
   const retryable = new DaydreamError("RATE_LIMITED", "slow down");
   expect(isDaydreamError(retryable)).toBe(true);
   expect(retryable.retryable).toBe(true);
@@ -93,8 +93,8 @@ it("enforces Protocol v2 guest envelopes, structured errors and KV key rules", (
   expect(isDaydreamError(new Error("plain"))).toBe(false);
   const init = {
     type: "init",
-    protocol: 2,
-    sdkVersion: "2.0.0",
+    protocol: 3,
+    sdkVersion: "3.0.0",
     app: {
       slug: "demo-app",
       name: "Demo",
@@ -191,7 +191,7 @@ it("enforces Protocol v2 guest envelopes, structured errors and KV key rules", (
     version: "1.0.0",
   });
   expect(manifest.roomCode).toBe("ABC");
-  expect(manifest.sdk).toBe(">=2.0.0 <3.0.0");
+  expect(manifest.sdk).toBe(">=3.0.0 <4.0.0");
   expect(manifest.wasiVersion).toBe("none");
   expect(manifest.permissions).toEqual({});
   expect(manifest.displayMode).toBe("standard");

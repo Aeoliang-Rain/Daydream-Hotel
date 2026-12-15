@@ -10,6 +10,7 @@ import {
   GuestErrorPayloadSchema,
   type GuestRequest,
   GuestRequestSchema,
+  type LocationPermissionLevel,
   MAX_COMMAND_TIMEOUT_MS,
   MAX_JSONB_BYTES,
   MAX_NET_CONCURRENCY,
@@ -21,6 +22,8 @@ import {
   type NetEndpointDeclaration,
   type NetPermissions,
   type NetPolicyDiff,
+  type PermissionId,
+  type PermissionStatusDto,
   type PickedFile,
   type PluginBundleDto,
   type PluginRegistryItem,
@@ -60,13 +63,54 @@ import { Button, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import {
+  controlBackgroundAudio,
+  getBackgroundAudioStatus,
+  setBackgroundAudioSource,
+  stopBackgroundAudioForApp,
+  subscribeBackgroundAudioState,
+} from "./BackgroundAudioEngine.js";
 import type {
   ConsentCommandsView,
   ConsentDecision,
+  ConsentDecisionResult,
   ConsentNetView,
   ConsentProvenance,
 } from "./ConsentDialog.js";
 import { EgressBrokerFrame } from "./EgressBrokerFrame.js";
+import {
+  cancelNotification,
+  getCurrentPosition,
+  listScheduledNotifications,
+  minLocationPrecision,
+  readClipboardText,
+  releaseWakeLock,
+  requestWakeLock,
+  scheduleNotification,
+  sendNotification,
+  triggerHaptic,
+} from "./ExtensionBrokers.js";
+import { MediaBroker, type MediaIndicators } from "./MediaBroker.js";
+import {
+  type PermissionAuditEntry,
+  appendAudit,
+  applyPermissionDecision,
+  clearRoomOnceGrants,
+  deriveHostAppKey,
+  evaluatePermission,
+  getCachedAuditEntries,
+  getPermissionEpoch,
+  hasOnceGrant,
+  listAuditEntries,
+  locationManifestLevel,
+  permissionLabel,
+  permissionRationale,
+  queryAllPermissions,
+  rememberKnownApp,
+  setPermissionFromSettings,
+  subscribePermissionChanges,
+} from "./PermissionLedger.js";
+import { VaultBroker } from "./VaultBroker.js";
 import {
   type WasiCommandFileInput,
   type WasiCommandRunResult,
@@ -76,12 +120,14 @@ import { loadSignedBundle } from "./catalog.js";
 import { loadRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
+export type { PermissionAuditEntry };
+
 const EMOJI_RE =
   /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
 const CONTROL_RE = /\p{Cc}/u;
 const MAX_HANDLES = 32;
 const MAX_HANDLE_BYTES = 64 * 1048576;
-const CONSENT_COOLDOWN_MS = 5000;
+
 const MAX_COMMAND_STDIN_BYTES = 4 * 1048576;
 const MAX_COMMAND_OUTPUT_BYTES = 8 * 1048576;
 const MAX_LAUNCH_BYTES = 16384;
@@ -104,14 +150,8 @@ const boot = z
   .strict();
 const readySchema = z.object({ type: z.literal("ready") }).passthrough();
 
-type ConsentKind = "net" | "commands";
-
-interface StoredConsent {
-  decision: ConsentDecision;
-  policyHash: string;
-  snapshot: unknown;
-  updatedAt: string;
-}
+type ConsentKind = "net" | "commands" | "permission";
+type PolicyConsentKind = "net" | "commands";
 
 interface RuntimeMeta {
   permissions: MiniAppPermissions;
@@ -147,14 +187,12 @@ interface CollectionSubscription {
   reader?: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
 }
 
-interface ConsentStateSlot {
-  pending: Promise<boolean> | null;
-  lastDeniedAt: number;
-}
-
 export interface ConsentDialogModel {
   mode: ConsentKind;
   provenance: ConsentProvenance;
+  permission?: PermissionId;
+  rationale?: string | null;
+  locationLevel?: LocationPermissionLevel;
   net?: ConsentNetView;
   commands?: ConsentCommandsView;
 }
@@ -172,28 +210,16 @@ export type HostCapsuleState = Record<string, unknown>;
 export type HostActionPayload =
   | { kind: "pick"; accept?: string[]; multiple: boolean; maxBytes: number }
   | { kind: "saveHandle"; name: string; mimeType: string; bytes: Uint8Array }
-  | { kind: "clipboardWrite"; text: string };
+  | { kind: "clipboardWrite"; text: string }
+  | { kind: "clipboardRead" };
 
 export type HostActionRequest = HostActionPayload & { signal: AbortSignal };
 
 export type HostActionResult =
   | { kind: "pick"; files: File[] }
   | { kind: "saveHandle"; confirmed: true }
-  | { kind: "clipboardWrite"; confirmed: true };
-
-export interface PermissionAuditEntry {
-  id: string;
-  endpointId: string;
-  origin: string;
-  method: string;
-  path?: string;
-  statusCode: number | null;
-  reqBytes: number;
-  resBytes: number;
-  durationMs: number;
-  outcome: string;
-  createdAt: string;
-}
+  | { kind: "clipboardWrite"; confirmed: true }
+  | { kind: "clipboardRead"; text: string };
 
 export interface PermissionSnapshot {
   net: {
@@ -210,10 +236,44 @@ export interface PermissionSnapshot {
     wasiVersion: string;
   };
   audit: PermissionAuditEntry[];
+  permissions?: PermissionStatusDto[];
+}
+
+export interface PrivacyIndicators {
+  micActive: boolean;
+  cameraActive: boolean;
+  screenActive: boolean;
+  audioPlaying: boolean;
+  audioMuted: boolean;
+}
+
+export type MediaCaptureRequest =
+  | {
+      kind: "photo";
+      options: {
+        facingMode: "user" | "environment";
+        maxDimension: number;
+        quality: number;
+        mimeType: "image/webp" | "image/jpeg";
+      };
+    }
+  | {
+      kind: "audio";
+      options: { maxDurationSec: number };
+    };
+
+export interface MediaCaptureResult {
+  bytes: Uint8Array;
+  mimeType?: string;
+  name?: string;
+  width?: number;
+  height?: number;
+  durationMs?: number;
 }
 
 export interface PluginFrameController {
-  revokeConsent(scope: ConsentKind): void;
+  revokeConsent(scope: PolicyConsentKind): void;
+  setAudioMuted?: (muted: boolean) => void;
 }
 
 export interface PluginFrameProps {
@@ -222,6 +282,7 @@ export interface PluginFrameProps {
       localAppUuid?: string;
       sourceId?: string;
     };
+    localAppUuid?: string;
     sdkRange?: string;
     sourceCommitSha?: string;
   };
@@ -230,10 +291,14 @@ export interface PluginFrameProps {
   reload: () => void;
   retry: { used: boolean; identity?: string };
   launchState?: unknown;
-  requestConsent?: (model: ConsentDialogModel) => Promise<ConsentDecision>;
+  requestConsent?: (model: ConsentDialogModel) => Promise<ConsentDecisionResult>;
   requestConfirm?: (options: HostConfirmDialogOptions) => Promise<boolean>;
   requestOpenExternal?: (url: string, hostname: string) => Promise<boolean>;
   requestHostAction?: (request: HostActionRequest) => Promise<HostActionResult | null>;
+  requestMediaCapture?: (request: MediaCaptureRequest) => Promise<MediaCaptureResult | null>;
+  onPrivacyIndicatorsChange?: (indicators: PrivacyIndicators) => void;
+  onStrikeBanner?: (info: { permission: PermissionId; label: string }) => void;
+  onOpenPermissionsSettings?: (permission?: PermissionId) => void;
   onRuntimeError?: (message: string) => void;
   onTitleChange?: (title: string | null) => void;
   onCapsuleChange?: (capsule: HostCapsuleState | null) => void;
@@ -246,6 +311,7 @@ type CodedError = Error & {
   code?: string;
   status?: number;
   retryAfterSeconds?: number;
+  retryAfterMs?: number;
   retryable?: boolean;
   details?: Record<string, unknown>;
 };
@@ -257,12 +323,10 @@ type ComputeCancelArgs = Extract<GuestRequest, { op: "compute.cancel" }>["args"]
 
 let forbiddenOrigins: Set<string> | null = null;
 let forbiddenOriginsPromise: Promise<Set<string>> | null = null;
-const consentVault = new Map<string, StoredConsent>();
 
 onSessionReset(() => {
   forbiddenOrigins = null;
   forbiddenOriginsPromise = null;
-  consentVault.clear();
 });
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -657,10 +721,6 @@ async function loadForbiddenOrigins(): Promise<Set<string>> {
   return forbiddenOriginsPromise;
 }
 
-function consentStoreKey(session: number, slug: string, kind: ConsentKind): string {
-  return `${session}:${slug}:${kind}`;
-}
-
 function currentModuleDigests(meta: RuntimeMeta): Record<string, string> {
   const digests: Record<string, string> = {};
   for (const [path, module] of meta.wasmModules) digests[path] = module.sha256;
@@ -767,6 +827,18 @@ export function PluginFrame(props: PluginFrameProps) {
     const mountAbort = new AbortController();
     const slug = partition?.partitionKey ?? item.slug;
     const sandbox = !!partition || !!bundle;
+    const localAppUuid =
+      typeof item.summaryItem?.localAppUuid === "string"
+        ? item.summaryItem.localAppUuid
+        : typeof item.localAppUuid === "string"
+          ? item.localAppUuid
+          : null;
+    const appKey = deriveHostAppKey({
+      sandbox,
+      partitionKey: partition?.partitionKey ?? (sandbox ? slug : null),
+      localAppUuid,
+      slug: item.slug,
+    });
     const scope = { callerScope: slug, sandboxGeneration: partition?.generation };
     const channel = new MessageChannel();
     const port = channel.port1;
@@ -796,10 +868,6 @@ export function PluginFrame(props: PluginFrameProps) {
     let netInflight = 0;
     let netConsentEpoch = 0;
     let commandsConsentEpoch = 0;
-    let netPanelRevoked = false;
-    let commandsPanelRevoked = false;
-    let hydrated = sandbox;
-    let hydratePromise: Promise<void> | null = null;
     let netBroker: EgressBrokerFrame | null = null;
     let brokerHash: string | null = null;
     let supervisor: WasiSupervisorFrame | null = null;
@@ -807,17 +875,76 @@ export function PluginFrame(props: PluginFrameProps) {
     let commandsHashPromise: Promise<string | null> | null = null;
     let netHashValue: string | null = null;
     let commandsHashValue: string | null = null;
-    const consentState: Record<ConsentKind, ConsentStateSlot> = {
-      net: { pending: null, lastDeniedAt: 0 },
-      commands: { pending: null, lastDeniedAt: 0 },
-    };
     let pendingPayload: { code: string; css: string } | null = null;
     let resolveInit: (() => void) | undefined;
     let runtimeSource = "";
+    let lastGestureAt = 0;
+    let gestureConsumed = true;
+    let pendingHostApproval = false;
+    let permissionStatuses: Partial<Record<PermissionId, PermissionStatusDto>> = {};
+    let permissionRefreshSeq = 0;
+    let mediaIndicators: MediaIndicators = {
+      micActive: false,
+      cameraActive: false,
+      screenActive: false,
+    };
+    let foregroundAudioPlaying = false;
+    let foregroundAudioMuted = false;
+    let foregroundAudioAllowed = true;
+    let roomCleaned = false;
+    let unsubscribePermission: (() => void) | null = null;
+    let unsubscribeBackgroundAudio: (() => void) | null = null;
+    const mediaBroker = new MediaBroker({
+      userId: user.id,
+      appKey,
+      postControl: (message) => postToGuest(message),
+      onIndicatorsChange: (indicators) => {
+        mediaIndicators = { ...indicators };
+        emitPrivacyIndicators();
+      },
+      isPermissionGranted: async (permission) => {
+        const evaluated = await evaluateRoomPermission(permission);
+        return evaluated.status.granted;
+      },
+    });
+    const vaultBroker = new VaultBroker({
+      userId: user.id,
+      appKey,
+      appName: item.name,
+      sandbox,
+      requireUserGesture: () => {
+        if (pendingHostApproval) {
+          pendingHostApproval = false;
+          return true;
+        }
+        return consumeUserGesture();
+      },
+      confirmProtectedUnlock: async ({ appName }) => {
+        const requestConfirm = hostRef.current.requestConfirm;
+        if (!requestConfirm) return false;
+        try {
+          return await requestConfirm({
+            title: "解锁高敏加密储存仓",
+            body: `允许「${appName}」解锁高敏加密储存仓（5 分钟内有效，切后台自动锁定）`,
+            confirmLabel: "验证并解锁",
+            cancelLabel: "取消",
+            destructive: false,
+          });
+        } catch {
+          return false;
+        }
+      },
+    });
 
     const controller: PluginFrameController = {
       revokeConsent: (kind) => {
         revokeConsent(kind);
+      },
+      setAudioMuted: (muted: boolean) => {
+        foregroundAudioMuted = muted;
+        if (!muted) foregroundAudioAllowed = true;
+        postToGuest({ type: "audioControl", muted, action: muted ? "pause" : "resume" });
+        emitPrivacyIndicators();
       },
     };
     const controllerRef = hostRef.current.controllerRef;
@@ -850,48 +977,62 @@ export function PluginFrame(props: PluginFrameProps) {
       }
     }
 
-    function effectiveNetHash(): string | null {
-      return netHashValue;
+    function permissionDigests(): Record<string, string> {
+      return meta ? currentModuleDigests(meta) : {};
     }
 
-    function effectiveCommandsHash(): string | null {
-      return commandsHashValue;
-    }
-
-    function buildPolicySnapshot(kind: ConsentKind): unknown {
+    function buildPolicySnapshot(kind: PolicyConsentKind): unknown {
       const permissions = currentPermissions();
-      if (kind === "net") return permissions.net ? { endpoints: permissions.net.endpoints } : null;
+      if (kind === "net") {
+        if (!permissions.net) return null;
+        return {
+          ...(permissions.net.rationale !== undefined
+            ? { rationale: permissions.net.rationale }
+            : {}),
+          endpoints: permissions.net.endpoints.map((endpoint) => ({ ...endpoint })),
+        };
+      }
       return {
         commands: [...(permissions.commands ?? [])],
-        moduleDigestsByPath: meta ? currentModuleDigests(meta) : {},
+        moduleDigestsByPath: permissionDigests(),
       };
+    }
+
+    function mapConsentDecision(status: PermissionStatusDto | undefined): ConsentDecision | null {
+      if (!status) return null;
+      if (status.granted) return "granted";
+      if (
+        status.state === "denied_once" ||
+        status.state === "denied_permanently" ||
+        status.state === "disabled"
+      ) {
+        return "revoked";
+      }
+      return null;
     }
 
     function buildPermissionSnapshot(): PermissionSnapshot {
       const permissions = currentPermissions();
-      const netEntry = consentVault.get(consentStoreKey(session, slug, "net"));
-      const commandEntry = consentVault.get(consentStoreKey(session, slug, "commands"));
-      const netActive =
-        netEntry && netHashValue && netEntry.policyHash === netHashValue ? netEntry.decision : null;
-      const commandsActive =
-        commandEntry && commandsHashValue && commandEntry.policyHash === commandsHashValue
-          ? commandEntry.decision
-          : null;
+      const netStatus = permissionStatuses["net.egress"];
+      const commandStatus = permissionStatuses["compute.commands"];
       return {
         net: {
-          granted: netActive === "granted",
-          decision: netActive,
+          granted: netStatus?.granted === true,
+          decision: mapConsentDecision(netStatus),
           policyHash: netHashValue,
           endpointCount: permissions.net?.endpoints.length ?? 0,
         },
         commands: {
-          granted: commandsActive === "granted",
-          decision: commandsActive,
+          granted: commandStatus?.granted === true,
+          decision: mapConsentDecision(commandStatus),
           policyHash: commandsHashValue,
           commandCount: permissions.commands?.length ?? 0,
           wasiVersion: meta?.wasiVersion ?? item.wasiVersion ?? "none",
         },
         audit: [...auditEntries],
+        permissions: Object.values(permissionStatuses).filter(
+          (status): status is PermissionStatusDto => status !== undefined,
+        ),
       };
     }
 
@@ -899,102 +1040,45 @@ export function PluginFrame(props: PluginFrameProps) {
       hostRef.current.onPermissionsChange?.(buildPermissionSnapshot());
     }
 
-    function ensureHydrated(): Promise<void> {
-      if (sandbox || hydrated) return Promise.resolve();
-      if (hydratePromise) return hydratePromise;
-      const base = `/api/v1/miniapps/${encodeURIComponent(item.slug)}`;
-      const loadConsents = apiFetch<
-        Array<{
-          scopeKind?: string;
-          scope?: string;
-          decision: ConsentDecision;
-          policyHash: string;
-          policySnapshot: unknown;
-          updatedAt: string;
-        }>
-      >(`${base}/consents`, { signal })
-        .then((rows) => {
-          if (!Array.isArray(rows)) return;
-          for (const row of rows) {
-            if (!isPlainRecord(row)) continue;
-            const kind = row.scopeKind ?? row.scope;
-            if (kind !== "net" && kind !== "commands") continue;
-            if (row.decision !== "granted" && row.decision !== "revoked") continue;
-            if (typeof row.policyHash !== "string") continue;
-            if (typeof row.updatedAt !== "string") continue;
-            const vaultKey = consentStoreKey(session, slug, kind);
-            const existing = consentVault.get(vaultKey);
-            if (!existing || Date.parse(row.updatedAt) >= Date.parse(existing.updatedAt)) {
-              consentVault.set(vaultKey, {
-                decision: row.decision,
-                policyHash: row.policyHash,
-                snapshot: row.policySnapshot,
-                updatedAt: row.updatedAt,
-              });
-            }
-          }
-        })
-        .catch(() => {});
-      const loadAudit = apiFetch<
-        Array<{
-          id: string;
-          endpointId: string;
-          origin: string;
-          method: string;
-          statusCode: number | null;
-          reqBytes: number;
-          resBytes: number;
-          durationMs: number;
-          outcome: string;
-          createdAt: string;
-          path?: string | null;
-        }>
-      >(`${base}/egress-audit`, { signal })
-        .then((rows) => {
-          if (!Array.isArray(rows)) return;
-          const mergedById = new Map<string, PermissionAuditEntry>();
-          for (const existing of auditEntries) mergedById.set(existing.id, existing);
-          for (const row of rows) {
-            if (!isPlainRecord(row)) continue;
-            if (
-              typeof row.id !== "string" ||
-              typeof row.endpointId !== "string" ||
-              typeof row.origin !== "string" ||
-              typeof row.method !== "string" ||
-              typeof row.outcome !== "string" ||
-              typeof row.createdAt !== "string"
-            ) {
-              continue;
-            }
-            const previous = mergedById.get(row.id);
-            mergedById.set(row.id, {
-              id: row.id,
-              endpointId: row.endpointId,
-              origin: row.origin,
-              method: row.method,
-              path: previous?.path ?? (typeof row.path === "string" ? row.path : ""),
-              statusCode: typeof row.statusCode === "number" ? row.statusCode : null,
-              reqBytes: typeof row.reqBytes === "number" ? row.reqBytes : 0,
-              resBytes: typeof row.resBytes === "number" ? row.resBytes : 0,
-              durationMs: typeof row.durationMs === "number" ? row.durationMs : 0,
-              outcome: row.outcome,
-              createdAt: row.createdAt,
-            });
-          }
-          const merged = [...mergedById.values()].sort((a, b) =>
-            a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
-          );
-          auditEntries.length = 0;
-          auditEntries.push(...merged.slice(0, 50));
-        })
-        .catch(() => {});
-      hydratePromise = Promise.all([loadConsents, loadAudit])
-        .catch(() => {})
-        .then(() => {
-          hydrated = true;
-          notifyPermissions();
+    function syncAuditFromLedger() {
+      const cached = getCachedAuditEntries(user.id, appKey, 200);
+      auditEntries.length = 0;
+      auditEntries.push(...cached);
+      notifyPermissions();
+    }
+
+    async function refreshPermissions(): Promise<void> {
+      const seq = ++permissionRefreshSeq;
+      try {
+        const statuses = await queryAllPermissions(user.id, appKey, {
+          permissions: currentPermissions(),
+          moduleDigestsByPath: permissionDigests(),
         });
-      return hydratePromise;
+        if (seq !== permissionRefreshSeq || !valid()) return;
+        const next: Partial<Record<PermissionId, PermissionStatusDto>> = {};
+        for (const status of statuses) next[status.permission] = status;
+        permissionStatuses = next;
+        notifyPermissions();
+      } catch {
+        /* Permission refresh is best-effort; requests evaluate synchronously. */
+      }
+    }
+
+    async function refreshAudit(): Promise<void> {
+      try {
+        const entries = await listAuditEntries(user.id, appKey, 200);
+        if (!valid()) return;
+        auditEntries.length = 0;
+        auditEntries.push(...entries);
+        notifyPermissions();
+      } catch {
+        /* Audit hydration is best-effort. */
+      }
+    }
+
+    function recordAudit(entry: PermissionAuditEntry) {
+      void appendAudit(user.id, appKey, entry).catch(() => {});
+      syncAuditFromLedger();
     }
 
     async function ensureNetHash(): Promise<string | null> {
@@ -1022,20 +1106,12 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     function ensureBothHashes() {
-      void ensureNetHash().then(() => notifyPermissions());
-      void ensureCommandsHash().then(() => notifyPermissions());
-    }
-
-    function persistenceConsent(kind: ConsentKind, entry: StoredConsent) {
-      if (sandbox || !entry.policyHash) return;
-      void apiFetch(`/api/v1/miniapps/${encodeURIComponent(item.slug)}/consents/${kind}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          policyHash: entry.policyHash,
-          policySnapshot: entry.snapshot,
-          decision: entry.decision,
-        }),
-      }).catch(() => {});
+      void ensureNetHash().then(() => {
+        if (valid()) notifyPermissions();
+      });
+      void ensureCommandsHash().then(() => {
+        if (valid()) notifyPermissions();
+      });
     }
 
     function provenanceForApp(): ConsentProvenance {
@@ -1057,44 +1133,45 @@ export function PluginFrame(props: PluginFrameProps) {
       return { kind: "subscription", sourceId };
     }
 
-    function buildConsentModel(
-      kind: ConsentKind,
-      existing: StoredConsent | undefined,
-      hash: string,
+    function buildPolicyConsentModel(
+      kind: PolicyConsentKind,
+      previousSnapshot: unknown | null,
     ): ConsentDialogModel {
       const permissions = currentPermissions();
       if (kind === "net") {
         const net: NetPermissions = permissions.net ?? { endpoints: [] };
         let previous: NetPermissions | null = null;
-        if (existing && existing.policyHash !== hash && isPlainRecord(existing.snapshot)) {
-          const snapshot = existing.snapshot as unknown as Partial<NetPermissions>;
-          if (Array.isArray(snapshot.endpoints)) {
-            previous = { endpoints: snapshot.endpoints };
-          }
+        if (isPlainRecord(previousSnapshot) && Array.isArray(previousSnapshot.endpoints)) {
+          previous = {
+            endpoints: previousSnapshot.endpoints as NetEndpointDeclaration[],
+            ...(typeof previousSnapshot.rationale === "string"
+              ? { rationale: previousSnapshot.rationale }
+              : {}),
+          };
         }
         const diff: NetPolicyDiff | null = previous ? diffNetPolicies(previous, net) : null;
         return {
           mode: "net",
           provenance: provenanceForApp(),
-          net: { endpoints: net.endpoints, previous, diff },
+          rationale: net.rationale ?? null,
+          net: { endpoints: net.endpoints, rationale: net.rationale ?? null, previous, diff },
         };
       }
       const commands = permissions.commands ?? [];
-      const currentDigests = meta ? currentModuleDigests(meta) : {};
+      const currentDigests = permissionDigests();
       let previous: {
         commands: CommandDeclaration[];
         moduleDigestsByPath?: Record<string, string>;
       } | null = null;
-      if (existing && existing.policyHash !== hash && isPlainRecord(existing.snapshot)) {
-        const snapshot = existing.snapshot as unknown as Record<string, unknown>;
-        if (Array.isArray(snapshot.commands)) {
-          previous = {
-            commands: snapshot.commands as CommandDeclaration[],
-            moduleDigestsByPath: isPlainRecord(snapshot.moduleDigestsByPath)
-              ? (snapshot.moduleDigestsByPath as Record<string, string>)
-              : undefined,
-          };
-        }
+      if (isPlainRecord(previousSnapshot) && Array.isArray(previousSnapshot.commands)) {
+        previous = {
+          commands: previousSnapshot.commands as CommandDeclaration[],
+          ...(isPlainRecord(previousSnapshot.moduleDigestsByPath)
+            ? {
+                moduleDigestsByPath: previousSnapshot.moduleDigestsByPath as Record<string, string>,
+              }
+            : {}),
+        };
       }
       const diff: CommandsPolicyDiff | null = previous
         ? diffCommandsPolicies(
@@ -1116,89 +1193,379 @@ export function PluginFrame(props: PluginFrameProps) {
       };
     }
 
-    async function ensureConsent(
-      kind: ConsentKind,
-    ): Promise<{ granted: boolean; hash: string; decision: ConsentDecision }> {
-      await ensureHydrated();
-      if (!meta) throw codedError("INTERNAL_ERROR", "应用尚未完成加载");
-      const hash = kind === "net" ? await ensureNetHash() : await ensureCommandsHash();
-      if (!hash) {
-        if (kind === "net") throw codedError("NET_NOT_DECLARED", "应用未声明网络出口权限");
-        throw codedError("COMMAND_NOT_FOUND", "应用未声明计算命令权限");
-      }
-      const vaultKey = consentStoreKey(session, slug, kind);
-      const existing = consentVault.get(vaultKey);
-      if (existing?.decision === "granted" && existing.policyHash === hash) {
-        return { granted: true, hash, decision: "granted" };
-      }
-      const existingUpdated =
-        existing?.decision === "revoked" && existing.policyHash === hash
-          ? Date.parse(existing.updatedAt)
-          : 0;
-      const deniedAt = Math.max(
-        consentState[kind].lastDeniedAt,
-        Number.isFinite(existingUpdated) ? existingUpdated : 0,
-      );
-      if (Date.now() - deniedAt < CONSENT_COOLDOWN_MS) {
-        return { granted: false, hash, decision: "revoked" };
-      }
-      if (consentState[kind].pending) {
-        const granted = await consentState[kind].pending;
-        return { granted, hash, decision: granted ? "granted" : "revoked" };
-      }
-      const model = buildConsentModel(kind, existing, hash);
-      const pending = (async () => {
-        const requestConsent = hostRef.current.requestConsent;
-        if (!requestConsent) return false;
-        let decision: ConsentDecision = "revoked";
-        try {
-          decision = await requestConsent(model);
-        } catch {
-          decision = "revoked";
-        }
-        const granted = decision === "granted";
-        const entry: StoredConsent = {
-          decision: granted ? "granted" : "revoked",
-          policyHash: hash,
-          snapshot: buildPolicySnapshot(kind),
-          updatedAt: new Date().toISOString(),
-        };
-        consentVault.set(vaultKey, entry);
-        persistenceConsent(kind, entry);
-        if (granted) {
-          consentState[kind].lastDeniedAt = 0;
-          if (kind === "net") {
-            netConsentEpoch++;
-            netPanelRevoked = false;
-            if (!nativeHost() && forbiddenOrigins) {
-              try {
-                ensureBroker(hash);
-              } catch {
-                /* The request path reports a precise egress error. */
-              }
-            }
-          } else {
-            commandsConsentEpoch++;
-            commandsPanelRevoked = false;
-          }
-        } else {
-          consentState[kind].lastDeniedAt = Date.now();
-          if (kind === "net") {
-            netConsentEpoch++;
-            destroyBroker();
-          } else {
-            commandsConsentEpoch++;
-            terminateSupervisor("permission_revoked");
-          }
-        }
-        notifyPermissions();
-        return granted;
-      })().finally(() => {
-        consentState[kind].pending = null;
+    function buildPermissionConsentModel(permission: PermissionId): ConsentDialogModel {
+      const permissions = currentPermissions();
+      return {
+        mode: "permission",
+        provenance: provenanceForApp(),
+        permission,
+        rationale: permissionRationale(permissions, permission),
+        ...(permission === "location" ? { locationLevel: locationManifestLevel(permissions) } : {}),
+      };
+    }
+
+    async function evaluateRoomPermission(permission: PermissionId) {
+      return evaluatePermission({
+        userId: user.id,
+        appKey,
+        permission,
+        permissions: currentPermissions(),
+        moduleDigestsByPath: permissionDigests(),
       });
-      consentState[kind].pending = pending;
-      const granted = await pending;
-      return { granted, hash, decision: granted ? "granted" : "revoked" };
+    }
+
+    function consumeUserGesture(): true {
+      if (
+        gestureConsumed ||
+        lastGestureAt <= 0 ||
+        performance.now() - lastGestureAt > 5000 ||
+        document.visibilityState !== "visible"
+      ) {
+        throw codedError("USER_GESTURE_REQUIRED", "需要最近 5 秒内的用户手势", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      gestureConsumed = true;
+      return true;
+    }
+
+    function emitPrivacyIndicators() {
+      hostRef.current.onPrivacyIndicatorsChange?.({
+        micActive: mediaIndicators.micActive,
+        cameraActive: mediaIndicators.cameraActive,
+        screenActive: mediaIndicators.screenActive,
+        audioPlaying: foregroundAudioPlaying && foregroundAudioAllowed,
+        audioMuted: foregroundAudioMuted || !foregroundAudioAllowed,
+      });
+    }
+
+    async function promptForPermission(
+      permission: PermissionId,
+      evaluation: Awaited<ReturnType<typeof evaluatePermission>>,
+      options: {
+        desiredPrecision?: LocationPermissionLevel;
+        gestureAlreadyConsumed?: boolean;
+        throwOnDenial?: boolean;
+      } = {},
+    ): Promise<{ status: PermissionStatusDto; granted: boolean }> {
+      if (options.gestureAlreadyConsumed !== true) consumeUserGesture();
+      const permissions = currentPermissions();
+      const digests = permissionDigests();
+      const policyKind: PolicyConsentKind | null =
+        permission === "net.egress" ? "net" : permission === "compute.commands" ? "commands" : null;
+      const model: ConsentDialogModel = policyKind
+        ? buildPolicyConsentModel(policyKind, evaluation.record?.policySnapshot ?? null)
+        : buildPermissionConsentModel(permission);
+      const requestConsent = hostRef.current.requestConsent;
+      if (!requestConsent) {
+        throw codedError("CONSENT_REQUIRED", "宿主授权对话框不可用", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      let result: ConsentDecisionResult;
+      try {
+        result = await requestConsent(model);
+      } catch {
+        result = "denied";
+      }
+      const rawDecision = typeof result === "string" ? result : result.decision;
+      const resultPrecision =
+        typeof result === "string" ? undefined : (result.precision ?? undefined);
+      const decision: ConsentDecision =
+        rawDecision === "granted" ||
+        rawDecision === "granted_once" ||
+        rawDecision === "denied" ||
+        rawDecision === "revoked"
+          ? rawDecision
+          : "denied";
+      const manifestLevel = locationManifestLevel(permissions);
+      const chosenPrecision =
+        permission === "location"
+          ? minLocationPrecision(
+              manifestLevel,
+              resultPrecision ?? options.desiredPrecision ?? manifestLevel,
+              "precise",
+            )
+          : undefined;
+      if (decision === "granted" || decision === "granted_once") {
+        const status = await applyPermissionDecision({
+          userId: user.id,
+          appKey,
+          permission,
+          decision,
+          ...(chosenPrecision !== undefined ? { precision: chosenPrecision } : {}),
+          ...(policyKind ? { policySnapshot: buildPolicySnapshot(policyKind) } : {}),
+          permissions,
+          moduleDigestsByPath: digests,
+        });
+        permissionStatuses[permission] = status;
+        if (policyKind === "net") {
+          netConsentEpoch++;
+          destroyBroker();
+        } else if (policyKind === "commands") {
+          commandsConsentEpoch++;
+          terminateSupervisor("permission_revoked");
+        }
+        pendingHostApproval = true;
+        recordAudit({
+          id: randomUuid(),
+          permission,
+          action: "consent",
+          outcome: decision,
+          detail: chosenPrecision ?? null,
+          createdAt: new Date().toISOString(),
+        });
+        notifyPermissions();
+        return { status, granted: true };
+      }
+      const deniedStatus = await applyPermissionDecision({
+        userId: user.id,
+        appKey,
+        permission,
+        decision: "denied",
+        ...(chosenPrecision !== undefined ? { precision: chosenPrecision } : {}),
+        ...(policyKind ? { policySnapshot: buildPolicySnapshot(policyKind) } : {}),
+        permissions,
+        moduleDigestsByPath: digests,
+      });
+      permissionStatuses[permission] = deniedStatus;
+      if (policyKind === "net") {
+        netConsentEpoch++;
+        destroyBroker();
+      } else if (policyKind === "commands") {
+        commandsConsentEpoch++;
+        terminateSupervisor("permission_revoked");
+      }
+      if (deniedStatus.state === "denied_permanently") {
+        hostRef.current.onStrikeBanner?.({
+          permission,
+          label: permissionLabel(permission),
+        });
+      }
+      recordAudit({
+        id: randomUuid(),
+        permission,
+        action: "consent",
+        outcome: deniedStatus.state,
+        detail: null,
+        createdAt: new Date().toISOString(),
+      });
+      notifyPermissions();
+      if (options.throwOnDenial === false) {
+        return { status: deniedStatus, granted: false };
+      }
+      throw codedError(
+        deniedStatus.state === "denied_permanently"
+          ? "PERMISSION_DENIED_PERMANENTLY"
+          : "PERMISSION_DENIED_ONCE",
+        deniedStatus.state === "denied_permanently" ? "权限已被永久拒绝" : "权限请求已被拒绝",
+        { status: 403, retryable: false },
+      );
+    }
+
+    async function ensureL3Permission(
+      permission: PermissionId,
+      options: {
+        desiredPrecision?: LocationPermissionLevel;
+        throwOnDenial?: boolean;
+        gestureAlreadyConsumed?: boolean;
+      } = {},
+    ): Promise<{ status: PermissionStatusDto; granted: boolean }> {
+      const evaluation = await evaluateRoomPermission(permission);
+      const status = evaluation.status;
+      permissionStatuses[permission] = status;
+      if (status.state === "not_declared") {
+        throw codedError("CAPABILITY_NOT_DECLARED", "当前小程序未声明所需能力", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      if (status.state === "disabled") {
+        throw codedError("PERMISSION_DENIED_BY_USER", "该权限已在设置中禁用", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      if (status.state === "denied_permanently") {
+        hostRef.current.onStrikeBanner?.({
+          permission,
+          label: permissionLabel(permission),
+        });
+        if (options.throwOnDenial === false) return { status, granted: false };
+        throw codedError("PERMISSION_DENIED_PERMANENTLY", "权限已被永久拒绝", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      if (status.granted) {
+        // A guest accuracy request cannot change the user’s saved precision.
+        notifyPermissions();
+        return { status, granted: true };
+      }
+      return promptForPermission(permission, evaluation, {
+        ...(options.desiredPrecision !== undefined
+          ? { desiredPrecision: options.desiredPrecision }
+          : {}),
+        ...(options.throwOnDenial !== undefined ? { throwOnDenial: options.throwOnDenial } : {}),
+        ...(options.gestureAlreadyConsumed ? { gestureAlreadyConsumed: true } : {}),
+      });
+    }
+
+    async function assertL1Permission(permission: PermissionId): Promise<void> {
+      const evaluated = await evaluateRoomPermission(permission);
+      permissionStatuses[permission] = evaluated.status;
+      if (evaluated.status.state === "not_declared") {
+        throw codedError("PERMISSION_DENIED", "当前小程序未声明所需能力", { status: 403 });
+      }
+      if (!evaluated.status.granted) {
+        throw codedError("PERMISSION_DENIED_BY_USER", "该权限已在设置中禁用", {
+          status: 403,
+          retryable: false,
+        });
+      }
+    }
+
+    async function handlePermissionsQuery(permission: PermissionId): Promise<PermissionStatusDto> {
+      const evaluated = await evaluateRoomPermission(permission);
+      permissionStatuses[permission] = evaluated.status;
+      notifyPermissions();
+      return evaluated.status;
+    }
+
+    async function handlePermissionsQueryAll(): Promise<PermissionStatusDto[]> {
+      const statuses = await queryAllPermissions(user.id, appKey, {
+        permissions: currentPermissions(),
+        moduleDigestsByPath: permissionDigests(),
+      });
+      const next: Partial<Record<PermissionId, PermissionStatusDto>> = {};
+      for (const status of statuses) next[status.permission] = status;
+      permissionStatuses = next;
+      notifyPermissions();
+      return statuses;
+    }
+
+    async function handlePermissionsRequest(
+      permission: PermissionId,
+      desiredPrecision?: LocationPermissionLevel,
+    ): Promise<PermissionStatusDto> {
+      consumeUserGesture();
+      const evaluated = await evaluateRoomPermission(permission);
+      const status = evaluated.status;
+      permissionStatuses[permission] = status;
+      if (status.state === "not_declared") {
+        notifyPermissions();
+        return status;
+      }
+      if (status.state === "disabled") {
+        notifyPermissions();
+        throw codedError("PERMISSION_DENIED_BY_USER", "该权限已在设置中禁用", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      if (status.state === "denied_permanently") {
+        hostRef.current.onStrikeBanner?.({
+          permission,
+          label: permissionLabel(permission),
+        });
+        notifyPermissions();
+        throw codedError("PERMISSION_DENIED_PERMANENTLY", "权限已被永久拒绝", {
+          status: 403,
+          retryable: false,
+        });
+      }
+      if (status.granted) {
+        // A guest accuracy request cannot change the user’s saved precision.
+        notifyPermissions();
+        return status;
+      }
+      const result = await promptForPermission(permission, evaluated, {
+        ...(desiredPrecision !== undefined ? { desiredPrecision } : {}),
+        gestureAlreadyConsumed: true,
+      });
+      return result.status;
+    }
+
+    function handlePermissionChange(permission: PermissionId, status: PermissionStatusDto) {
+      if (permission === "audio.playback") {
+        foregroundAudioAllowed = status.granted;
+        if (status.granted) {
+          foregroundAudioMuted = false;
+        } else {
+          foregroundAudioPlaying = false;
+          foregroundAudioMuted = true;
+          postToGuest({ type: "audioControl", muted: true, action: "pause" });
+        }
+        emitPrivacyIndicators();
+        if (status.granted) return;
+      }
+      if (status.granted) return;
+      switch (permission) {
+        case "net.egress":
+          netConsentEpoch++;
+          destroyBroker();
+          break;
+        case "compute.commands":
+          commandsConsentEpoch++;
+          terminateSupervisor("permission_revoked");
+          break;
+        case "media.microphone":
+        case "media.camera":
+          mediaBroker.revokePermission(permission);
+          break;
+        case "display.wakeLock":
+          void releaseWakeLock(user.id, appKey).catch(() => {});
+          break;
+        case "collections":
+          for (const subscription of subscriptions.values()) stopSubscription(subscription);
+          subscriptions.clear();
+          break;
+        case "audio.background":
+          stopBackgroundAudioForApp(user.id, appKey, "permission_revoked");
+          break;
+        default:
+          break;
+      }
+    }
+
+    function teardownAllRoomPermissions() {
+      netConsentEpoch++;
+      commandsConsentEpoch++;
+      destroyBroker();
+      terminateSupervisor("permission_revoked");
+      mediaBroker.revokeAll("permission_revoked");
+      foregroundAudioPlaying = false;
+      foregroundAudioAllowed = false;
+      foregroundAudioMuted = true;
+      postToGuest({ type: "audioControl", muted: true, action: "stop" });
+      emitPrivacyIndicators();
+      void releaseWakeLock(user.id, appKey).catch(() => {});
+      stopBackgroundAudioForApp(user.id, appKey, "permission_revoked");
+    }
+
+    async function broadcastPermissionStatuses() {
+      try {
+        const statuses = await queryAllPermissions(user.id, appKey, {
+          permissions: currentPermissions(),
+          moduleDigestsByPath: permissionDigests(),
+        });
+        const next: Partial<Record<PermissionId, PermissionStatusDto>> = {};
+        for (const status of statuses) next[status.permission] = status;
+        permissionStatuses = next;
+        notifyPermissions();
+        for (const status of statuses) {
+          postToGuest({
+            type: "permissionChanged",
+            permission: status.permission,
+            status,
+            epoch: getPermissionEpoch(user.id, appKey, status.permission),
+          });
+        }
+      } catch {
+        /* Status broadcast is best-effort. */
+      }
     }
 
     function destroyBroker() {
@@ -1243,32 +1610,96 @@ export function PluginFrame(props: PluginFrameProps) {
       return netBroker;
     }
 
-    function revokeConsent(kind: ConsentKind) {
-      const hash = kind === "net" ? effectiveNetHash() : effectiveCommandsHash();
-      const vaultKey = consentStoreKey(session, slug, kind);
-      const existing = consentVault.get(vaultKey);
-      const policyHash = existing?.policyHash ?? hash ?? "";
-      if (policyHash) {
-        const entry: StoredConsent = {
-          decision: "revoked",
-          policyHash,
-          snapshot: existing?.snapshot ?? buildPolicySnapshot(kind),
-          updatedAt: new Date().toISOString(),
-        };
-        consentVault.set(vaultKey, entry);
-        persistenceConsent(kind, entry);
-      }
+    function revokeConsent(kind: PolicyConsentKind) {
+      const permission = kind === "net" ? "net.egress" : "compute.commands";
+      void setPermissionFromSettings({
+        userId: user.id,
+        appKey,
+        permission,
+        state: "denied_permanently",
+        permissions: currentPermissions(),
+        moduleDigestsByPath: permissionDigests(),
+      }).catch(() => {});
       if (kind === "net") {
         netConsentEpoch++;
-        netPanelRevoked = true;
         destroyBroker();
       } else {
         commandsConsentEpoch++;
-        commandsPanelRevoked = true;
         terminateSupervisor("permission_revoked");
       }
       notifyPermissions();
     }
+
+    function cleanupRoomResources() {
+      if (roomCleaned) return;
+      roomCleaned = true;
+      foregroundAudioPlaying = false;
+      foregroundAudioAllowed = false;
+      foregroundAudioMuted = true;
+      try {
+        mediaBroker.destroy();
+      } catch {
+        /* Ignore room teardown failures. */
+      }
+      emitPrivacyIndicators();
+      void releaseWakeLock(user.id, appKey).catch(() => {});
+      try {
+        if (hasOnceGrant(user.id, appKey, "audio.background")) {
+          stopBackgroundAudioForApp(user.id, appKey, "granted_once");
+        }
+      } catch {
+        /* Ignore background audio checks during teardown. */
+      }
+      clearRoomOnceGrants(user.id, appKey);
+      if (unsubscribePermission) {
+        unsubscribePermission();
+        unsubscribePermission = null;
+      }
+      if (unsubscribeBackgroundAudio) {
+        unsubscribeBackgroundAudio();
+        unsubscribeBackgroundAudio = null;
+      }
+    }
+
+    unsubscribePermission = subscribePermissionChanges((event) => {
+      if (event.userId !== user.id || event.appKey !== appKey) return;
+      if (!valid()) return;
+      if (
+        event.kind === "updated" &&
+        event.permission !== undefined &&
+        event.status !== undefined
+      ) {
+        permissionStatuses[event.permission] = event.status;
+        postToGuest({
+          type: "permissionChanged",
+          permission: event.permission,
+          status: event.status,
+          epoch: event.epoch,
+        });
+        handlePermissionChange(event.permission, event.status);
+        syncAuditFromLedger();
+      } else if (event.kind === "reset" || event.kind === "sandbox_wiped") {
+        teardownAllRoomPermissions();
+        syncAuditFromLedger();
+        void broadcastPermissionStatuses();
+      }
+    });
+
+    unsubscribeBackgroundAudio = subscribeBackgroundAudioState((event) => {
+      if (event.userId !== user.id || event.appKey !== appKey) return;
+      if (!valid() || !active) return;
+      const message: Record<string, unknown> = {
+        type: "backgroundAudioState",
+        active: event.active,
+        playing: event.playing,
+        positionSec: event.positionSec,
+        durationSec: event.durationSec,
+        title: event.title,
+      };
+      if (event.ended === true) message.ended = true;
+      if (event.stoppedReason) message.stoppedReason = event.stoppedReason.slice(0, 128);
+      postToGuest(message);
+    });
 
     function clearHandles() {
       handles.clear();
@@ -1477,29 +1908,6 @@ export function PluginFrame(props: PluginFrameProps) {
       };
     }
 
-    function recordAudit(entry: PermissionAuditEntry) {
-      auditEntries.unshift(entry);
-      if (auditEntries.length > 50) auditEntries.length = 50;
-      notifyPermissions();
-      if (sandbox) return;
-      const outcome = /^[A-Za-z]/.test(entry.outcome)
-        ? entry.outcome.replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 32)
-        : "error";
-      void apiFetch(`/api/v1/miniapps/${encodeURIComponent(item.slug)}/egress-audit`, {
-        method: "POST",
-        body: JSON.stringify({
-          endpointId: entry.endpointId,
-          origin: entry.origin,
-          method: entry.method,
-          statusCode: entry.statusCode,
-          reqBytes: Math.max(0, Math.floor(entry.reqBytes)),
-          resBytes: Math.max(0, Math.floor(entry.resBytes)),
-          durationMs: Math.max(0, Math.floor(entry.durationMs)),
-          outcome,
-        }),
-      }).catch(() => {});
-    }
-
     function buildNetResponse(
       status: number,
       statusText: string,
@@ -1535,19 +1943,18 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     async function handleNetStatus(): Promise<Record<string, unknown>> {
-      await ensureHydrated();
-      const net = currentPermissions().net;
-      const hash = await ensureNetHash();
-      const entry = consentVault.get(consentStoreKey(session, slug, "net"));
-      const active = entry && hash && entry.policyHash === hash ? entry.decision : null;
-      const endpoints = net?.endpoints ?? [];
+      const evaluation = await evaluateRoomPermission("net.egress");
+      permissionStatuses["net.egress"] = evaluation.status;
+      await ensureNetHash();
+      const endpoints = currentPermissions().net?.endpoints ?? [];
+      const decision = mapConsentDecision(evaluation.status);
       notifyPermissions();
       return {
         available: endpoints.length > 0,
         enabled: endpoints.length > 0,
-        granted: active === "granted",
-        consent: active,
-        decision: active,
+        granted: evaluation.status.granted,
+        consent: decision,
+        decision,
         endpoints: endpoints.map((endpoint) => endpoint.id),
         maxRequestBytes: MAX_NET_REQUEST_BYTES,
         maxResponseBytes: MAX_NET_RESPONSE_BYTES,
@@ -1558,8 +1965,15 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     async function requestNetAccess(): Promise<Record<string, unknown>> {
+      const net = currentPermissions().net;
+      if (!net || net.endpoints.length === 0) {
+        throw codedError("NET_NOT_DECLARED", "应用未声明网络出口", {
+          status: 403,
+          retryable: false,
+        });
+      }
       requireCapability("net.egress");
-      const result = await ensureConsent("net");
+      const result = await ensureL3Permission("net.egress", { throwOnDenial: false });
       return {
         decision: result.granted ? "granted" : "revoked",
         granted: result.granted,
@@ -1677,14 +2091,7 @@ export function PluginFrame(props: PluginFrameProps) {
         MAX_NET_TIMEOUT_MS,
         Math.max(100, Math.floor(args.timeoutMs ?? 10000)),
       );
-      const beforeDecision = consentVault.get(consentStoreKey(session, slug, "net"))?.decision;
-      const consent = await ensureConsent("net");
-      if (!consent.granted) {
-        if (beforeDecision === "granted" || netPanelRevoked) {
-          throw codedError("NET_CONSENT_REVOKED", "网络出口授权已被撤销");
-        }
-        throw codedError("NET_CONSENT_REQUIRED", "需要用户授权网络出口");
-      }
+      await ensureL3Permission("net.egress");
       if (requestSignal.aborted) throw codedError("INTERNAL_ERROR", "请求已取消");
       const epoch = netConsentEpoch;
       const release = acquireNetSlot();
@@ -1788,7 +2195,7 @@ export function PluginFrame(props: PluginFrameProps) {
           responseHeaders = result.headers ?? {};
           responseBytes = decoded;
         } else {
-          const broker = ensureBroker(consent.hash);
+          const broker = ensureBroker((await ensureNetHash()) ?? "");
           const response = await broker.request({
             url: rawUrl,
             method,
@@ -1811,6 +2218,8 @@ export function PluginFrame(props: PluginFrameProps) {
         const guestResponse = buildNetResponse(status, statusText, responseHeaders, responseBytes);
         recordAudit({
           id: randomUuid(),
+          permission: "net.egress",
+          action: matched.id,
           endpointId: matched.id,
           origin: parsedOrigin,
           method,
@@ -1837,6 +2246,8 @@ export function PluginFrame(props: PluginFrameProps) {
           : "error";
         recordAudit({
           id: randomUuid(),
+          permission: "net.egress",
+          action: matched.id,
           endpointId: matched.id,
           origin: parsedOrigin,
           method,
@@ -1896,18 +2307,18 @@ export function PluginFrame(props: PluginFrameProps) {
     }
 
     async function handleComputeStatus(): Promise<Record<string, unknown>> {
-      await ensureHydrated();
+      const evaluation = await evaluateRoomPermission("compute.commands");
+      permissionStatuses["compute.commands"] = evaluation.status;
+      await ensureCommandsHash();
       const commands = currentPermissions().commands ?? [];
-      const hash = await ensureCommandsHash();
-      const entry = consentVault.get(consentStoreKey(session, slug, "commands"));
-      const active = entry && hash && entry.policyHash === hash ? entry.decision : null;
+      const decision = mapConsentDecision(evaluation.status);
       notifyPermissions();
       return {
         available: commands.length > 0,
         enabled: commands.length > 0,
-        granted: active === "granted",
-        consent: active,
-        decision: active,
+        granted: evaluation.status.granted,
+        consent: decision,
+        decision,
         wasiVersion: meta?.wasiVersion ?? item.wasiVersion ?? "none",
         commands: commands.map((command) => command.id),
         maxTimeoutMs: MAX_COMMAND_TIMEOUT_MS,
@@ -1918,7 +2329,7 @@ export function PluginFrame(props: PluginFrameProps) {
 
     async function requestComputeAccess(): Promise<Record<string, unknown>> {
       requireCapability("compute.commands");
-      const result = await ensureConsent("commands");
+      const result = await ensureL3Permission("compute.commands", { throwOnDenial: false });
       return {
         decision: result.granted ? "granted" : "revoked",
         granted: result.granted,
@@ -1946,14 +2357,7 @@ export function PluginFrame(props: PluginFrameProps) {
         );
       }
       if (!invocation) throw codedError("INVALID_COMMAND_ARGS", "命令参数无效");
-      const beforeDecision = consentVault.get(consentStoreKey(session, slug, "commands"))?.decision;
-      const consent = await ensureConsent("commands");
-      if (!consent.granted) {
-        if (beforeDecision === "granted" || commandsPanelRevoked) {
-          throw codedError("COMMAND_CONSENT_REVOKED", "计算授权已被撤销");
-        }
-        throw codedError("COMMAND_CONSENT_REQUIRED", "需要用户授权计算命令");
-      }
+      await ensureL3Permission("compute.commands");
       if (requestSignal.aborted) throw codedError("INTERNAL_ERROR", "请求已取消");
       const epoch = commandsConsentEpoch;
       let stdinBytes = new Uint8Array(0);
@@ -2050,7 +2454,19 @@ export function PluginFrame(props: PluginFrameProps) {
           },
         });
       } catch (cause) {
-        if (epoch !== commandsConsentEpoch) {
+        const revoked = epoch !== commandsConsentEpoch;
+        recordAudit({
+          id: randomUuid(),
+          permission: "compute.commands",
+          action: declaration.id,
+          outcome: revoked ? "permission_revoked" : "error",
+          detail:
+            !revoked && isPlainRecord(cause) && typeof cause.code === "string"
+              ? cause.code.slice(0, 64)
+              : null,
+          createdAt: new Date().toISOString(),
+        });
+        if (revoked) {
           throw codedError("PERMISSION_DENIED_BY_USER", "计算授权已撤销");
         }
         throw cause;
@@ -2110,8 +2526,17 @@ export function PluginFrame(props: PluginFrameProps) {
         stdoutText = new TextDecoder().decode(nonEnumerableResult.stdoutData);
       }
       const clippedStdout = stdoutText.slice(0, 1048576);
+      const exitCode = Math.max(0, Math.min(255, Math.floor(result.exitCode)));
+      recordAudit({
+        id: randomUuid(),
+        permission: "compute.commands",
+        action: declaration.id,
+        outcome: "ok",
+        detail: `exit:${exitCode}`,
+        createdAt: new Date().toISOString(),
+      });
       return {
-        exitCode: Math.max(0, Math.min(255, Math.floor(result.exitCode))),
+        exitCode,
         stdout: clippedStdout,
         stdoutText: clippedStdout,
         stdoutBytes: Math.max(0, Math.floor(result.stdoutBytes)),
@@ -2450,12 +2875,14 @@ export function PluginFrame(props: PluginFrameProps) {
       switch (req.op) {
         case "members.list":
           requireCapability("members");
+          await assertL1Permission("members");
           return dispatchStorage(req, requestSignal);
         case "kv.get":
         case "kv.set":
         case "kv.delete":
         case "kv.list":
           requireCapability("kv.storage");
+          await assertL1Permission("kv.storage");
           return dispatchStorage(req, requestSignal);
         case "collection.list":
         case "collection.get":
@@ -2465,15 +2892,19 @@ export function PluginFrame(props: PluginFrameProps) {
         case "collection.delete":
         case "collection.batch":
           requireCapability("collections");
+          await assertL1Permission("collections");
           return dispatchStorage(req, requestSignal);
         case "collection.subscribe":
           requireCapability("collections");
+          await assertL1Permission("collections");
           return subscribeCollection(req.args.collection);
         case "collection.unsubscribe":
           requireCapability("collections");
+          await assertL1Permission("collections");
           return unsubscribeCollection(req.args.collection);
         case "files.upload": {
           requireCapability("files.upload");
+          await assertL1Permission("files.upload");
           if (req.args.file.size > maxUploadBytes()) {
             throw codedError("PAYLOAD_TOO_LARGE", "文件超出上传限制", {
               status: 413,
@@ -2491,26 +2922,26 @@ export function PluginFrame(props: PluginFrameProps) {
           });
         }
         case "files.asset": {
-          requireCapability("files.upload", "files.pick");
+          requireCapability("files.upload");
+          await assertL1Permission("files.upload");
           return authenticatedBlob(`/api/v1/files/${encodeURIComponent(req.args.fileId)}`, {
             ...scope,
             signal: requestSignal,
           });
         }
         case "files.pick":
-          requireCapability("files.pick");
+          consumeUserGesture();
           return pickFiles(req.args);
         case "files.readHandle": {
-          requireCapability("files.pick", "files.upload", "compute.commands");
           const handle = getHandle(req.args.handleId);
           return new Blob([toArrayBuffer(handle.bytes)], { type: handle.mimeType });
         }
-        case "files.saveHandle": {
-          requireCapability("files.pick", "files.upload", "compute.commands");
+        case "files.saveHandle":
+          consumeUserGesture();
           return saveHandle(req.args);
-        }
         case "files.uploadHandle": {
           requireCapability("files.upload");
+          await assertL1Permission("files.upload");
           const handle = getHandle(req.args.handleId);
           if (handle.bytes.byteLength > maxUploadBytes()) {
             throw codedError("PAYLOAD_TOO_LARGE", "文件超出上传限制", {
@@ -2521,10 +2952,10 @@ export function PluginFrame(props: PluginFrameProps) {
           return uploadBytes(handle.bytes, handle.name, handle.mimeType, requestSignal);
         }
         case "social.requestShareCard": {
-          requireCapability("social.share");
           if (partition || bundle || !item.summaryItem) {
             return { ok: false, code: "SHARE_FORBIDDEN_UNPUBLISHED" };
           }
+          consumeUserGesture();
           const published = z.object({ localAppUuid: z.string().uuid() }).parse(item.summaryItem);
           const { confirmShare } = await import("../chat/share.js");
           if (!valid()) return { ok: false, code: "CONNECTION_CHANGED" };
@@ -2532,6 +2963,7 @@ export function PluginFrame(props: PluginFrameProps) {
         }
         case "social.announce": {
           requireCapability("social.announce");
+          await assertL1Permission("social.announce");
           return storageJson(
             "/api/v1/social/feed/announce",
             "POST",
@@ -2597,7 +3029,6 @@ export function PluginFrame(props: PluginFrameProps) {
           return { confirmed };
         }
         case "host.openExternal": {
-          requireCapability("external.links");
           const rawUrl = req.args.url;
           if (
             typeof rawUrl !== "string" ||
@@ -2621,6 +3052,7 @@ export function PluginFrame(props: PluginFrameProps) {
           ) {
             throw codedError("VALIDATION_FAILED", "仅支持无凭据的 HTTPS 链接", { status: 400 });
           }
+          consumeUserGesture();
           const requestOpenExternal = hostRef.current.requestOpenExternal;
           if (!requestOpenExternal) {
             throw codedError("NOT_IMPLEMENTED", "宿主外部链接确认不可用");
@@ -2631,6 +3063,7 @@ export function PluginFrame(props: PluginFrameProps) {
         }
         case "host.clipboardWrite": {
           requireCapability("clipboard.write");
+          await assertL1Permission("clipboard.write");
           if (typeof req.args.text !== "string") {
             throw codedError("VALIDATION_FAILED", "剪贴板内容无效", { status: 400 });
           }
@@ -2665,6 +3098,407 @@ export function PluginFrame(props: PluginFrameProps) {
         case "compute.cancel":
           requireCapability("compute.commands");
           return handleComputeCancel(req.args);
+        case "permissions.query":
+          return handlePermissionsQuery(req.args.permission);
+        case "permissions.queryAll":
+          return handlePermissionsQueryAll();
+        case "permissions.request":
+          return handlePermissionsRequest(req.args.permission, req.args.desiredPrecision);
+        case "permissions.openSettings": {
+          consumeUserGesture();
+          const permission = req.args.permission;
+          try {
+            hostRef.current.onOpenPermissionsSettings?.(permission);
+          } catch {
+            /* Host settings navigation must not break the RPC reply. */
+          }
+          return true;
+        }
+        case "vault.get": {
+          await ensureL3Permission("storage.vault");
+          return vaultBroker.get(req.args.key, {
+            ...(req.args.tier !== undefined ? { tier: req.args.tier } : {}),
+          });
+        }
+        case "vault.set": {
+          await ensureL3Permission("storage.vault");
+          return vaultBroker.set(req.args.key, req.args.value, {
+            tier: req.args.tier,
+            ...(req.args.expectedVersion !== undefined
+              ? { expectedVersion: req.args.expectedVersion }
+              : {}),
+            ...(req.args.ifAbsent !== undefined ? { ifAbsent: req.args.ifAbsent } : {}),
+            ...(req.args.ttlMs !== undefined ? { ttlMs: req.args.ttlMs } : {}),
+          });
+        }
+        case "vault.delete": {
+          await ensureL3Permission("storage.vault");
+          return vaultBroker.delete(req.args.key, {
+            ...(req.args.tier !== undefined ? { tier: req.args.tier } : {}),
+            ...(req.args.expectedVersion !== undefined
+              ? { expectedVersion: req.args.expectedVersion }
+              : {}),
+          });
+        }
+        case "vault.list": {
+          await ensureL3Permission("storage.vault");
+          return vaultBroker.list({
+            ...(req.args.prefix !== undefined ? { prefix: req.args.prefix } : {}),
+            ...(req.args.tier !== undefined ? { tier: req.args.tier } : {}),
+            limit: req.args.limit,
+            ...(req.args.cursor !== undefined ? { cursor: req.args.cursor } : {}),
+          });
+        }
+        case "vault.stats": {
+          await ensureL3Permission("storage.vault");
+          return vaultBroker.stats();
+        }
+        case "vault.lockProtected": {
+          await ensureL3Permission("storage.vault");
+          await vaultBroker.lockProtected();
+          return true;
+        }
+        case "vault.clear": {
+          await ensureL3Permission("storage.vault");
+          const result = await vaultBroker.clear();
+          recordAudit({
+            id: randomUuid(),
+            permission: "storage.vault",
+            action: "clear",
+            outcome: "cleared",
+            detail: `epoch:${result.vaultEpoch}`,
+            createdAt: new Date().toISOString(),
+          });
+          return result;
+        }
+        case "media.capturePhoto": {
+          consumeUserGesture();
+          const requestMediaCapture = hostRef.current.requestMediaCapture;
+          if (!requestMediaCapture) {
+            throw codedError("NOT_IMPLEMENTED", "宿主拍摄能力不可用");
+          }
+          let captured: MediaCaptureResult | null = null;
+          try {
+            captured = await requestMediaCapture({
+              kind: "photo",
+              options: {
+                facingMode: req.args.facingMode,
+                maxDimension: req.args.maxDimension,
+                quality: req.args.quality,
+                mimeType: req.args.mimeType,
+              },
+            });
+          } catch (cause) {
+            if (isPlainRecord(cause) && typeof cause.code === "string") throw cause;
+            throw codedError("MEDIA_HARDWARE_UNAVAILABLE", "拍摄失败", {
+              status: 503,
+              retryable: false,
+            });
+          }
+          if (!captured) {
+            throw codedError("PERMISSION_DENIED_BY_USER", "用户已取消拍摄", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          const bytes = new Uint8Array(captured.bytes);
+          if (bytes.byteLength <= 0) {
+            throw codedError("VALIDATION_FAILED", "拍摄结果为空", { status: 400 });
+          }
+          const stored = storeHandle({
+            name: captured.name || "capture.webp",
+            mimeType: captured.mimeType || req.args.mimeType,
+            lastModified: Date.now(),
+            bytes,
+          });
+          return {
+            handleId: stored.id,
+            width: Math.max(1, Math.floor(captured.width ?? req.args.maxDimension)),
+            height: Math.max(
+              1,
+              Math.floor(captured.height ?? Math.max(1, Math.round(req.args.maxDimension * 0.75))),
+            ),
+            sizeBytes: stored.sizeBytes,
+            mimeType: stored.mimeType,
+          };
+        }
+        case "media.recordAudioClip": {
+          consumeUserGesture();
+          const requestMediaCapture = hostRef.current.requestMediaCapture;
+          if (!requestMediaCapture) {
+            throw codedError("NOT_IMPLEMENTED", "宿主录音能力不可用");
+          }
+          let captured: MediaCaptureResult | null = null;
+          try {
+            captured = await requestMediaCapture({
+              kind: "audio",
+              options: { maxDurationSec: req.args.maxDurationSec },
+            });
+          } catch (cause) {
+            if (isPlainRecord(cause) && typeof cause.code === "string") throw cause;
+            throw codedError("MEDIA_HARDWARE_UNAVAILABLE", "录音失败", {
+              status: 503,
+              retryable: false,
+            });
+          }
+          if (!captured) {
+            throw codedError("PERMISSION_DENIED_BY_USER", "用户已取消录音", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          const bytes = new Uint8Array(captured.bytes);
+          if (bytes.byteLength <= 0) {
+            throw codedError("VALIDATION_FAILED", "录音结果为空", { status: 400 });
+          }
+          const stored = storeHandle({
+            name: captured.name || "clip.webm",
+            mimeType: captured.mimeType || "audio/webm",
+            lastModified: Date.now(),
+            bytes,
+          });
+          return {
+            handleId: stored.id,
+            durationMs: Math.max(0, Math.floor(captured.durationMs ?? 0)),
+            sizeBytes: stored.sizeBytes,
+            mimeType: stored.mimeType,
+          };
+        }
+        case "media.captureScreen": {
+          consumeUserGesture();
+          return mediaBroker.captureScreen({
+            ...(req.args.maxWidth !== undefined ? { maxWidth: req.args.maxWidth } : {}),
+            ...(req.args.maxFps !== undefined ? { maxFps: req.args.maxFps } : {}),
+          });
+        }
+        case "media.openStream": {
+          const permission = req.args.kind === "microphone" ? "media.microphone" : "media.camera";
+          await ensureL3Permission(permission);
+          return mediaBroker.openStream({
+            kind: req.args.kind,
+            ...(req.args.sampleRate !== undefined ? { sampleRate: req.args.sampleRate } : {}),
+            ...(req.args.facingMode !== undefined ? { facingMode: req.args.facingMode } : {}),
+            ...(req.args.maxWidth !== undefined ? { maxWidth: req.args.maxWidth } : {}),
+            ...(req.args.maxHeight !== undefined ? { maxHeight: req.args.maxHeight } : {}),
+            ...(req.args.maxFps !== undefined ? { maxFps: req.args.maxFps } : {}),
+          });
+        }
+        case "media.closeStream": {
+          return mediaBroker.closeStream(req.args.streamId);
+        }
+        case "audio.setState": {
+          requireCapability("audio.playback");
+          await assertL1Permission("audio.playback");
+          foregroundAudioPlaying = req.args.playing === true;
+          foregroundAudioAllowed = true;
+          emitPrivacyIndicators();
+          return {
+            muted: foregroundAudioMuted,
+            allowed: foregroundAudioAllowed,
+          };
+        }
+        case "audio.backgroundSetSource": {
+          await ensureL3Permission("audio.background");
+          if (req.args.sourceType === "handle") {
+            const handle = getHandle(req.args.handleId);
+            return setBackgroundAudioSource({
+              sourceType: "handle",
+              userId: user.id,
+              appKey,
+              appSlug: item.slug,
+              appName: item.name,
+              sandbox,
+              bytes: new Uint8Array(handle.bytes),
+              mimeType: handle.mimeType,
+              fileName: handle.name,
+              title: req.args.title,
+              subtitle: req.args.subtitle ?? null,
+              autoplay: req.args.autoplay,
+              loop: req.args.loop,
+            });
+          }
+          return setBackgroundAudioSource({
+            sourceType: "blob",
+            userId: user.id,
+            appKey,
+            appSlug: item.slug,
+            appName: item.name,
+            sandbox,
+            blob: req.args.blob,
+            mimeType: req.args.mimeType,
+            title: req.args.title,
+            subtitle: req.args.subtitle ?? null,
+            autoplay: req.args.autoplay,
+            loop: req.args.loop,
+          });
+        }
+        case "audio.backgroundControl": {
+          await ensureL3Permission("audio.background");
+          return controlBackgroundAudio({
+            userId: user.id,
+            appKey,
+            action: req.args.action,
+            ...(req.args.positionSec !== undefined ? { positionSec: req.args.positionSec } : {}),
+          });
+        }
+        case "audio.backgroundStatus": {
+          const evaluation = await evaluateRoomPermission("audio.background");
+          permissionStatuses["audio.background"] = evaluation.status;
+          if (evaluation.status.state === "not_declared") {
+            throw codedError("CAPABILITY_NOT_DECLARED", "当前小程序未声明所需能力", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          if (!evaluation.status.granted) {
+            return {
+              active: false,
+              playing: false,
+              durationSec: 0,
+              positionSec: 0,
+              title: null,
+              subtitle: null,
+            };
+          }
+          return getBackgroundAudioStatus(user.id, appKey);
+        }
+        case "clipboard.read": {
+          const evaluation = await evaluateRoomPermission("clipboard.read");
+          permissionStatuses["clipboard.read"] = evaluation.status;
+          if (evaluation.status.state === "not_declared") {
+            throw codedError("CAPABILITY_NOT_DECLARED", "当前小程序未声明所需能力", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          if (evaluation.status.state === "disabled") {
+            throw codedError("PERMISSION_DENIED_BY_USER", "该权限已在设置中禁用", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          if (evaluation.status.state === "denied_permanently") {
+            hostRef.current.onStrikeBanner?.({
+              permission: "clipboard.read",
+              label: permissionLabel("clipboard.read"),
+            });
+            throw codedError("PERMISSION_DENIED_PERMANENTLY", "权限已被永久拒绝", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          if (evaluation.status.granted) {
+            consumeUserGesture();
+          } else {
+            await ensureL3Permission("clipboard.read");
+          }
+          const result = await readClipboardText({
+            userId: user.id,
+            appKey,
+            appName: item.name,
+            requestHostAction: async (payload) => {
+              const actionResult = await performHostAction(payload as HostActionPayload);
+              if (actionResult.kind !== "clipboardRead") return null;
+              return { kind: "clipboardRead", text: actionResult.text };
+            },
+          });
+          syncAuditFromLedger();
+          return result;
+        }
+        case "notifications.send": {
+          await ensureL3Permission("notifications");
+          const result = await sendNotification({
+            userId: user.id,
+            appKey,
+            appName: item.name,
+            title: req.args.title,
+            body: req.args.body,
+            ...(req.args.tag !== undefined ? { tag: req.args.tag } : {}),
+          });
+          syncAuditFromLedger();
+          return result;
+        }
+        case "notifications.schedule": {
+          await ensureL3Permission("notifications");
+          const result = await scheduleNotification({
+            userId: user.id,
+            appKey,
+            appName: item.name,
+            title: req.args.title,
+            body: req.args.body,
+            delayMs: req.args.delayMs,
+            ...(req.args.tag !== undefined ? { tag: req.args.tag } : {}),
+          });
+          syncAuditFromLedger();
+          return result;
+        }
+        case "notifications.cancel": {
+          await ensureL3Permission("notifications");
+          return cancelNotification({
+            userId: user.id,
+            appKey,
+            ...(req.args.id !== undefined ? { id: req.args.id } : {}),
+            ...(req.args.all !== undefined ? { all: req.args.all } : {}),
+          });
+        }
+        case "notifications.listScheduled": {
+          await ensureL3Permission("notifications");
+          return listScheduledNotifications(user.id, appKey);
+        }
+        case "location.getCurrentPosition": {
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            throw codedError("MEDIA_SUSPENDED_BACKGROUND", "后台不可获取定位", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          const evaluation = await evaluateRoomPermission("location");
+          let status = evaluation.status;
+          permissionStatuses.location = status;
+          if (status.state === "not_declared") {
+            throw codedError("CAPABILITY_NOT_DECLARED", "当前小程序未声明所需能力", {
+              status: 403,
+              retryable: false,
+            });
+          }
+          if (!status.granted) {
+            const ensured = await ensureL3Permission("location", {
+              desiredPrecision: req.args.desiredAccuracy,
+            });
+            status = ensured.status;
+          }
+          const manifestLevel = locationManifestLevel(currentPermissions());
+          const position = await getCurrentPosition({
+            userId: user.id,
+            appKey,
+            manifestLevel,
+            grantedPrecision: status.precision ?? manifestLevel,
+            desiredAccuracy: req.args.desiredAccuracy,
+            timeoutMs: req.args.timeoutMs,
+          });
+          syncAuditFromLedger();
+          return position;
+        }
+        case "display.requestWakeLock": {
+          requireCapability("display.wakeLock");
+          await assertL1Permission("display.wakeLock");
+          const result = await requestWakeLock({ userId: user.id, appKey });
+          syncAuditFromLedger();
+          return result;
+        }
+        case "display.releaseWakeLock":
+          return releaseWakeLock(user.id, appKey);
+        case "haptics.trigger": {
+          requireCapability("device.haptics");
+          await assertL1Permission("device.haptics");
+          await triggerHaptic({
+            userId: user.id,
+            appKey,
+            kind: req.args.kind,
+          });
+          syncAuditFromLedger();
+          return true;
+        }
       }
       throw codedError("VALIDATION_FAILED", "不支持的小程序请求");
     }
@@ -2779,6 +3613,7 @@ export function PluginFrame(props: PluginFrameProps) {
       cancelAsset();
       cancelTheme();
       cancelReset();
+      cleanupRoomResources();
       for (const subscription of subscriptions.values()) stopSubscription(subscription);
       subscriptions.clear();
       clearHandles();
@@ -2803,6 +3638,7 @@ export function PluginFrame(props: PluginFrameProps) {
         return;
       }
       unmounting = true;
+      cleanupRoomResources();
       terminateSupervisor("room_closed");
       destroyBroker();
       try {
@@ -2822,6 +3658,19 @@ export function PluginFrame(props: PluginFrameProps) {
     function onVisibilityChange() {
       if (!valid() || !active) return;
       const visible = document.visibilityState !== "hidden";
+      if (!visible) {
+        lastGestureAt = 0;
+        gestureConsumed = true;
+        if (foregroundAudioPlaying) {
+          foregroundAudioPlaying = false;
+          postToGuest({
+            type: "audioControl",
+            muted: foregroundAudioMuted,
+            action: "pause",
+          });
+          emitPrivacyIndicators();
+        }
+      }
       postToGuest({
         type: "visibility",
         visible,
@@ -2862,8 +3711,8 @@ export function PluginFrame(props: PluginFrameProps) {
       }
       return {
         type: "init" as const,
-        protocol: 2 as const,
-        sdkVersion: "2.0.0",
+        protocol: 3 as const,
+        sdkVersion: "3.0.0",
         app,
         user: normalizeUser(user),
         env: buildEnvSnapshot(),
@@ -2890,6 +3739,13 @@ export function PluginFrame(props: PluginFrameProps) {
         return;
       }
       if (!valid()) return;
+      if (message.type === "userGesture") {
+        if (active && !unmounting && document.visibilityState === "visible") {
+          lastGestureAt = performance.now();
+          gestureConsumed = false;
+        }
+        return;
+      }
       if (!active) {
         if (!consumed || performance.now() > deadline || !readySchema.safeParse(message).success) {
           return stopNow(true);
@@ -2934,13 +3790,17 @@ export function PluginFrame(props: PluginFrameProps) {
       if (requestId === null || requestId <= last) return stopNow(true);
       const opName = typeof message.op === "string" ? message.op : "";
       const opMaxBytes =
-        opName === "compute.run"
-          ? 6 * 1048576
-          : opName === "net.request"
-            ? 2 * 1048576
-            : opName === "files.upload" || opName === "files.saveHandle"
-              ? 25 * 1048576 + 327680
-              : 327680;
+        opName === "vault.set"
+          ? 5 * 1048576
+          : opName === "audio.backgroundSetSource"
+            ? 16 * 1048576 + 327680
+            : opName === "compute.run"
+              ? 6 * 1048576
+              : opName === "net.request"
+                ? 2 * 1048576
+                : opName === "files.upload" || opName === "files.saveHandle"
+                  ? 25 * 1048576 + 327680
+                  : 327680;
       let req: GuestRequest;
       try {
         checkMessage(message, opMaxBytes);
@@ -3049,6 +3909,7 @@ export function PluginFrame(props: PluginFrameProps) {
         return;
       }
       inflight.add(req.id);
+      pendingHostApproval = false;
       const requestAbort = new AbortController();
       const abortOnMount = () => requestAbort.abort();
       mountAbort.signal.addEventListener("abort", abortOnMount, { once: true });
@@ -3106,6 +3967,11 @@ export function PluginFrame(props: PluginFrameProps) {
               ? codedError("ABORTED", "请求已取消", { retryable: false })
               : cause;
           const payload = toGuestErrorPayload(mapped);
+          try {
+            syncAuditFromLedger();
+          } catch {
+            /* Audit refresh must not block the error reply. */
+          }
           postToGuest({
             type: "error",
             id: req.id,
@@ -3127,7 +3993,16 @@ export function PluginFrame(props: PluginFrameProps) {
         allowedCaps = new Set(deriveCapabilities(nextMeta.permissions).required);
         ensureBothHashes();
         notifyPermissions();
-        if (!sandbox) void ensureHydrated();
+        void rememberKnownApp(user.id, {
+          appKey,
+          slug: item.slug,
+          name: item.name,
+          sandbox,
+          permissions: nextMeta.permissions,
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {});
+        void refreshAudit();
+        void refreshPermissions();
         if (nextMeta.permissions.net) void loadForbiddenOrigins().catch(() => {});
         rejectInit = reject;
         resolveInit = resolve;
@@ -3167,7 +4042,7 @@ export function PluginFrame(props: PluginFrameProps) {
         frame.onload = () => {
           if (++loads > 1) stopNow(true);
         };
-        frame.srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:"></head><body><div id="canvas"></div><script data-boot="${nonce}">${runtimeSource.replace(/<\/script/gi, "<\\/script")}<\/script></body></html>`;
+        frame.srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; media-src blob: data:; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:"></head><body><div id="canvas"></div><script data-boot="${nonce}">${runtimeSource.replace(/<\/script/gi, "<\\/script")}<\/script></body></html>`;
         window.addEventListener("message", handshake);
         deadline = performance.now() + 5000;
         timer = window.setTimeout(() => stopNow(true), 5000);

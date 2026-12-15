@@ -1632,172 +1632,22 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     expect((await readJson<ErrBox>(shellAnnounce)).error.code).toBe("FORBIDDEN_ROLE");
   }, 20000);
 
-  it("guards consents and egress audit with formal scope and isolates per user", async () => {
-    const jsonHeaders = (cookie: string) => ({
-      Cookie: cookie,
-      "Content-Type": "application/json",
-    });
-    const partitionResponse = await fromApp("/api/v1/sandbox/partitions/consent-sandbox", {
-      method: "POST",
-      headers: { Cookie: memberCookie },
-    });
-    expect(partitionResponse.status).toBe(200);
-    const partition = (
-      await readJson<OkBox<{ partitionKey: string; generation: number }>>(partitionResponse)
-    ).data;
-    const sandboxScoped = {
-      Cookie: memberCookie,
-      "X-Daydream-Caller-Scope": partition.partitionKey,
-      "X-Daydream-Sandbox-Gen": "1",
-    };
-    const consentBody = {
-      policyHash: "a".repeat(64),
-      policySnapshot: { endpoints: [], mode: "initial" },
-      decision: "granted",
-    };
-    for (const [path, headers] of [
-      [`/api/v1/miniapps/${partition.partitionKey}/consents`, sandboxScoped],
-      [`/api/v1/miniapps/${partition.partitionKey}/egress-audit`, sandboxScoped],
-      ["/api/v1/miniapps/shell/consents", { Cookie: memberCookie }],
-      ["/api/v1/miniapps/shell/egress-audit", { Cookie: memberCookie }],
-    ] as Array<[string, Record<string, string>]>) {
-      const response = await fromApp(path, { headers });
-      expect(response.status).toBe(403);
-      expect((await readJson<ErrBox>(response)).error.code).toBe("FORBIDDEN_ROLE");
-    }
-    const shellPut = await fromApp("/api/v1/miniapps/shell/consents/net", {
-      method: "PUT",
-      headers: jsonHeaders(memberCookie),
-      body: JSON.stringify(consentBody),
-    });
-    expect(shellPut.status).toBe(403);
-    const sandboxPut = await fromApp(`/api/v1/miniapps/${partition.partitionKey}/consents/net`, {
-      method: "PUT",
-      headers: { ...sandboxScoped, "Content-Type": "application/json" },
-      body: JSON.stringify(consentBody),
-    });
-    expect(sandboxPut.status).toBe(403);
-    const auditBody = {
-      endpointId: "vendor",
-      origin: "https://api.vendor.test",
-      method: "GET",
-      statusCode: 200,
-      reqBytes: 10,
-      resBytes: 20,
-      durationMs: 5,
-      outcome: "ok",
-    };
-    const sandboxAudit = await fromApp(`/api/v1/miniapps/${partition.partitionKey}/egress-audit`, {
-      method: "POST",
-      headers: { ...sandboxScoped, "Content-Type": "application/json" },
-      body: JSON.stringify(auditBody),
-    });
-    expect(sandboxAudit.status).toBe(403);
-
-    const putConsent = await fromApp("/api/v1/miniapps/consent-app/consents/net", {
-      method: "PUT",
-      headers: jsonHeaders(memberCookie),
-      body: JSON.stringify(consentBody),
-    });
-    expect(putConsent.status).toBe(200);
-    const consent = (await readJson<OkBox<Record<string, unknown>>>(putConsent)).data;
-    expect(consent).toMatchObject({
-      appSlug: "consent-app",
-      scope: "net",
-      scopeKind: "net",
-      decision: "granted",
-      policyHash: consentBody.policyHash,
-      policySnapshot: consentBody.policySnapshot,
-    });
-    expect(typeof consent.updatedAt).toBe("string");
-    const updateBody = {
-      policyHash: "b".repeat(64),
-      policySnapshot: { endpoints: [{ id: "vendor" }], mode: "changed" },
-      decision: "revoked",
-    };
-    const updateConsent = await fromApp("/api/v1/miniapps/consent-app/consents/net", {
-      method: "PUT",
-      headers: jsonHeaders(memberCookie),
-      body: JSON.stringify(updateBody),
-    });
-    expect(updateConsent.status).toBe(200);
-    expect((await readJson<OkBox<Record<string, unknown>>>(updateConsent)).data).toMatchObject({
-      decision: "revoked",
-      policyHash: updateBody.policyHash,
-      policySnapshot: updateBody.policySnapshot,
-    });
-    const memberConsents = await fromApp("/api/v1/miniapps/consent-app/consents", {
-      headers: { Cookie: memberCookie },
-    });
-    expect(memberConsents.status).toBe(200);
-    expect((await readJson<OkBox<Array<{ decision: string }>>>(memberConsents)).data).toMatchObject(
-      [{ decision: "revoked" }],
-    );
-    const adminConsents = await fromApp("/api/v1/miniapps/consent-app/consents", {
-      headers: { Cookie: adminCookie },
-    });
-    expect((await readJson<OkBox<unknown[]>>(adminConsents)).data).toEqual([]);
-    const allConsents = await fromApp("/api/v1/miniapps/consents", {
-      headers: { Cookie: memberCookie },
-    });
-    expect((await readJson<OkBox<Array<{ appSlug: string }>>>(allConsents)).data).toMatchObject([
-      { appSlug: "consent-app" },
-    ]);
-    for (const badBody of [
-      { ...consentBody, decision: "maybe" },
-      { ...consentBody, policyHash: "short" },
-      { policyHash: "a".repeat(64), decision: "granted" },
-      { ...consentBody, policySnapshot: { text: "x".repeat(70000) } },
-    ]) {
-      const badConsent = await fromApp("/api/v1/miniapps/consent-app/consents/net", {
-        method: "PUT",
-        headers: jsonHeaders(memberCookie),
-        body: JSON.stringify(badBody),
+  it("keeps permissions and outbound audit off the server", async () => {
+    for (const [method, path] of [
+      ["GET", "consents"],
+      ["GET", "demo/consents"],
+      ["PUT", "demo/consents/net"],
+      ["GET", "demo/egress-audit"],
+      ["POST", "demo/egress-audit"],
+    ] as const) {
+      const response = await fromApp(`/api/v1/miniapps/${path}`, {
+        method,
+        headers: { Cookie: memberCookie, "Content-Type": "application/json" },
+        body: method === "GET" ? undefined : "{}",
       });
-      expect(badConsent.status).toBe(400);
-      expect((await readJson<ErrBox>(badConsent)).error.code).toBe("VALIDATION_FAILED");
+      expect(response.status).toBe(404);
     }
-
-    const auditCreate = await fromApp("/api/v1/miniapps/consent-app/egress-audit", {
-      method: "POST",
-      headers: jsonHeaders(memberCookie),
-      body: JSON.stringify(auditBody),
-    });
-    expect(auditCreate.status).toBe(201);
-    const audit = (await readJson<OkBox<Record<string, unknown>>>(auditCreate)).data;
-    expect(audit).toMatchObject({ appSlug: "consent-app", ...auditBody });
-    expect(audit.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
-    expect(typeof audit.createdAt).toBe("string");
-    const auditList = await fromApp("/api/v1/miniapps/consent-app/egress-audit", {
-      headers: { Cookie: memberCookie },
-    });
-    expect(await readJson<OkBox<Array<{ id: string }>>>(auditList)).toMatchObject({
-      ok: true,
-      data: [{ id: audit.id }],
-    });
-    const adminAuditList = await fromApp("/api/v1/miniapps/consent-app/egress-audit", {
-      headers: { Cookie: adminCookie },
-    });
-    expect((await readJson<OkBox<unknown[]>>(adminAuditList)).data).toEqual([]);
-    for (const badBody of [
-      { ...auditBody, origin: "http://api.vendor.test" },
-      { ...auditBody, origin: "https://api.vendor.test/path" },
-      { ...auditBody, origin: "https://127.0.0.1" },
-      { ...auditBody, endpointId: "Vendor" },
-      { ...auditBody, method: "TRACE" },
-      { ...auditBody, outcome: "bad outcome" },
-      { ...auditBody, responseBody: "secret" },
-      { ...auditBody, reqBytes: -1 },
-    ]) {
-      const badAudit = await fromApp("/api/v1/miniapps/consent-app/egress-audit", {
-        method: "POST",
-        headers: jsonHeaders(memberCookie),
-        body: JSON.stringify(badBody),
-      });
-      expect(badAudit.status).toBe(400);
-      expect((await readJson<ErrBox>(badAudit)).error.code).toBe("VALIDATION_FAILED");
-    }
-  }, 20000);
+  });
 
   const fileRows = (id: string) =>
     dbHandle.db.select().from(schema.files).where(eq(schema.files.id, id));

@@ -20,22 +20,22 @@ import * as SDK from "@daydream/sdk"
 import * as SDKReact from "@daydream/sdk/react"
 import {HeartRegular as Heart} from "@fluentui/react-icons"
 let counter=0
+const report=(key,value)=>{document.body.dataset[key]=JSON.stringify(value)}
 export default function Room(){
  const [count,set]=R.useState(0)
  const [show,toggle]=R.useState(true)
  const social=SDKReact.useSocial()
  const kv=SDKReact.useKV("probe",{defaultValue:null})
  R.useLayoutEffect(()=>{
- if(!window.firstTheme){
+ if(!document.body.dataset.firstTheme){
  const el=document.querySelector(".dh-surface")
- window.firstTheme=[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()]
- social.requestShareCard({title:"Room",summary:"Test"}).then(result=>window.share=result.code)
+ report("firstTheme",[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()])
  }
  },[])
  R.useEffect(()=>{
  const snapshot=SDK.env.getSnapshot()
  const launch=SDK.env.getLaunch()
- window.boundary={
+ report("boundary",{
   protocol:SDK.PROTOCOL_VERSION,
   sdkVersion:SDK.SDK_VERSION,
   appSlug:SDK.env.getApp().slug,
@@ -46,22 +46,24 @@ export default function Room(){
   visible:snapshot.visible,
   capabilities:[...SDK.env.getCapabilities()],
   permissions:SDK.env.getApp().permissions??{},
- }
+ })
  SDK.members.list().then(
-  ()=>window.capabilityGate={ok:true},
-  (error)=>window.capabilityGate={ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,message:error.message}
+  ()=>report("capabilityGate",{ok:true}),
+  (error)=>report("capabilityGate",{ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,message:error.message})
  )
  SDK.host.openExternal("not-a-url").then(
-  ()=>window.errorPropagation={ok:true},
-  (error)=>window.errorPropagation={ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code}
+  ()=>report("errorPropagation",{ok:true}),
+  (error)=>report("errorPropagation",{ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code})
  )
  },[])
- window.probeNet=async (url)=>{
+ const probeNet=async (url)=>{
   try{const response=await SDK.net.request(url);return {ok:true,status:response.status}}
   catch(error){return {ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,retryable:error.retryable,originalCode:error.details&&error.details.originalCode,message:error.message}}
  }
  return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
  R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),
+ R.createElement("button",{type:"button",id:"share",onClick:()=>social.requestShareCard({title:"Room",summary:"Test"}).then(result=>report("share",result.code), error=>report("share",error.code??"FAILED"))},"share"),
+ R.createElement("button",{type:"button",id:"network",onClick:()=>probeNet("https://api.vendor.test/v1/redirect").then(result=>report("net",result))},"network"),
  R.createElement("button",{id:"submit"},"ok"+count),
  R.createElement("button",{type:"button",id:"hide",onClick:()=>toggle(false)},"hide"),
  show&&R.createElement(SDKReact.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
@@ -89,8 +91,7 @@ async function signedFixture(dir) {
   try {
     const permissions = {
       kv: true,
-      files: { upload: true, pick: true },
-      social: { shareCard: true },
+      files: { upload: true },
       net: {
         endpoints: [
           {

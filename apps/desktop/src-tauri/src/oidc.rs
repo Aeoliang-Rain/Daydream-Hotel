@@ -208,10 +208,41 @@ fn jwt(raw: &str, jwks: &Value, issuer: &str) -> Res<(Value, String)> {
         c["iss"] == issuer
             && field(&c, "sub").is_ok()
             && c["exp"].as_i64().is_some_and(|e| e > now)
-            && c["iat"].as_i64().is_some_and(|i| i <= now + 30)
-            && (c.get("nbf").is_none() || c["nbf"].as_i64().is_some_and(|n| n <= now)),
+            && c["iat"].as_i64().is_some_and(|i| i <= now + 30),
     )?;
+    if let Some(nbf) = c.get("nbf") {
+        let start = nbf.as_i64().ok_or(DENY)?;
+        if start > now {
+            return Err(if start <= now + 5 {
+                "TOKEN_PENDING"
+            } else {
+                "LOGIN_CLOCK_SKEW"
+            });
+        }
+    }
     Ok((c, alg.into()))
+}
+
+// An issuer a few seconds ahead can return a correctly signed token before
+// its nbf. Wait locally, never use it early or replay the authorization code.
+// The enclosing login select cancels this wait on a connection change.
+async fn verify_when_active(
+    id: &str,
+    access: &str,
+    keys: &Value,
+    issuer: &str,
+    nonce: &str,
+) -> Res<()> {
+    for attempt in 0..=5 {
+        match verify(id, access, keys, issuer, nonce) {
+            Err("TOKEN_PENDING") if attempt < 5 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err("TOKEN_PENDING") => return Err("LOGIN_CLOCK_SKEW"),
+            result => return result,
+        }
+    }
+    Err("LOGIN_CLOCK_SKEW")
 }
 pub(super) fn verify(id: &str, access: &str, keys: &Value, issuer: &str, nonce: &str) -> Res<()> {
     let (a, alg) = jwt(id, keys, issuer)?;
@@ -390,9 +421,9 @@ impl Host {
             let jwks = transport::json_response(with_auth(auth.get(keys), &auth_headers))
                 .await
                 .map_err(exchange_error)?;
-            match verify(id_token, access, &jwks, issuer, &tx.nonce) {
+            match verify_when_active(id_token, access, &jwks, issuer, &tx.nonce).await {
                 Ok(()) => {}
-                Err("TOKEN_PAIR_MISMATCH") => return Err("TOKEN_PAIR_MISMATCH"),
+                Err(code @ ("TOKEN_PAIR_MISMATCH" | "LOGIN_CLOCK_SKEW")) => return Err(code),
                 Err(_) => return Err("AUTH_FAILED"),
             }
             drop(self.at(g)?);

@@ -103,10 +103,20 @@ describe("UI 轨回归", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
-        <AccountView onUserUpdated={() => {}} onLoggedOut={() => {}} />
+        <MemoryRouter>
+          <AccountView onUserUpdated={() => {}} onLoggedOut={() => {}} />
+        </MemoryRouter>
       </QueryClientProvider>,
     );
-    for (const label of ["个人资料", "连接与实例", "外观", "成员管理", "开发者工具", "关于"]) {
+    for (const label of [
+      "个人资料",
+      "连接与实例",
+      "外观",
+      "成员管理",
+      "应用权限",
+      "开发者工具",
+      "关于",
+    ]) {
       expect(screen.getByRole("tab", { name: label })).toBeTruthy();
     }
     expect(screen.queryByText("复制脱敏诊断报告")).toBeNull();
@@ -186,6 +196,42 @@ describe("UI 轨回归", () => {
     expect(
       (screen.getByRole("switch", { name: "覆盖 Auth 服务地址" }) as HTMLInputElement).checked,
     ).toBe(false);
+  });
+
+  it("保存配置触发重挂载后仍显示换票进度和错误，允许重试", async () => {
+    const saved = { ...snapshot(), connectionGeneration: 2 };
+    const login = Promise.withResolvers<ReturnType<typeof snapshot>>();
+    const startOidcLogin = vi.fn(() => login.promise);
+    let active = snapshot();
+    hostState.current = {
+      getConnectionSnapshot: async () => active,
+      probeInstance: async () => ({
+        ok: true,
+        instanceId: saved.instanceId,
+        discoveredServices: saved.profile.services,
+        oidcIssuerUrl: saved.profile.oidcIssuerUrl,
+        checks: { platform: { status: "ok" }, auth: { status: "ok" }, git: { status: "ok" } },
+      }),
+      saveInstanceProfile: async () => {
+        active = saved;
+        return saved;
+      },
+      startOidcLogin,
+    };
+    const first = render(<Connection signedIn={false} />);
+    await screen.findByDisplayValue("https://app.example.com");
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    await waitFor(() => expect(startOidcLogin).toHaveBeenCalledWith("inst", 2));
+    first.unmount();
+    render(<Connection signedIn={false} />);
+    expect(await screen.findByText(/正在等待身份验证/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "登录" }) as HTMLButtonElement).disabled).toBe(true);
+    login.reject({ code: "LOGIN_CLOCK_SKEW" });
+    expect(await screen.findByText(/同步系统时间/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "登录" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(startOidcLogin).toHaveBeenCalledTimes(1);
   });
 
   it("导航抽屉提供四个入口且不含主题切换，点击可导航", async () => {

@@ -101,7 +101,7 @@ def main(tmp):
             if file.is_file():
                 (dst / file.name).symlink_to(file)
     sums = (release / "SHA256SUMS.txt").read_text().splitlines()
-    for name in ("rauthy", "postgres", "api", "forgejo", "runner", "signer"):
+    for name in ("rauthy", "postgres", "api", "forgejo", "runner", "signer", "builder"):
         subprocess.run(["node", "scripts/image-plugins.mjs", release / (name + ".tar"), name], check=True)
         assert sha((release / (name + ".tar")).read_bytes()) + "  " + name + ".tar" in sums
     for asset in ("init.sh", "config.toml", "bootstrap.mjs", "verifier.mjs",

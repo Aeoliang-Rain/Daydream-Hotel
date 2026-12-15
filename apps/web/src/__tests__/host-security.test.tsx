@@ -22,6 +22,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { ConsentDialog } from "../shell/ConsentDialog.js";
 import { MiniAppHostContainer } from "../shell/MiniAppHostContainer.js";
 import {
+  appendAudit,
+  applyPermissionDecision,
+  resetAppPermissions,
+} from "../shell/PermissionLedger.js";
+import {
   type ConsentDialogModel,
   type PermissionSnapshot,
   PluginFrame,
@@ -232,7 +237,7 @@ function mockFormalBundle() {
       permissions: itemArg.permissions ?? {},
       sourceCommitSha: undefined,
       allowed: () => [caps, caps, caps, caps] as const,
-      sdkRange: ">=2.0.0 <3.0.0",
+      sdkRange: ">=3.0.0 <4.0.0",
       displayMode: "standard",
       accentPreset: "amber",
       category: "Tools",
@@ -420,7 +425,37 @@ describe("host boundary security regressions", () => {
     view.unmount();
   }, 10000);
 
-  it("hydrates consents and egress audit across refresh", async () => {
+  it("keeps a user-selected coarse grant when the guest asks for precise location", async () => {
+    configureDaydreamSdk({ apiBaseUrl: "https://app.example.test" });
+    const permissions = {
+      location: { level: "precise", rationale: "Choose nearby rooms" },
+    } as const;
+    await applyPermissionDecision({
+      userId: currentUser.id,
+      appKey: "slug:demo-app",
+      permission: "location",
+      permissions,
+      decision: "granted",
+      precision: "coarse",
+    });
+    mockFormalBundle();
+    const { item } = await buildFixture(permissions);
+    const { guest, view } = await mountFrame({ item });
+    guest.send({ type: "userGesture" });
+    guest.send({
+      type: "request",
+      id: 1,
+      op: "permissions.request",
+      args: { permission: "location", desiredPrecision: "precise" },
+    });
+    expect(await guest.next((m) => m.type === "result" && m.id === 1)).toMatchObject({
+      data: { granted: true, precision: "coarse" },
+    });
+    view.unmount();
+    await resetAppPermissions(currentUser.id, "slug:demo-app");
+  });
+
+  it("loads device grants and audit across remount without any server consent routes", async () => {
     const endpoint: NetEndpointDeclaration = {
       id: "vendor",
       origin: "https://api.vendor.test",
@@ -445,32 +480,25 @@ describe("host boundary security regressions", () => {
       createdAt: "2026-12-15T06:00:00.000Z",
       path: "/v1/data",
     };
-    const requests: Array<{ path: string; method: string }> = [];
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "https://app.example.test");
-      const method = (init?.method ?? "GET").toUpperCase();
-      requests.push({ path: url.pathname, method });
-      if (url.pathname === "/api/v1/miniapps/demo-app/consents" && method === "GET") {
-        return jsonEnvelope([
-          {
-            scopeKind: "net",
-            decision: "granted",
-            policyHash,
-            policySnapshot: currentNet,
-            updatedAt: "2026-12-15T06:00:00.000Z",
-          },
-        ]);
-      }
-      if (url.pathname === "/api/v1/miniapps/demo-app/egress-audit" && method === "GET") {
-        return jsonEnvelope([auditRow]);
-      }
-      if (url.pathname === "/api/v1/auth/instance") {
-        return jsonEnvelope({ services: {} });
-      }
-      return jsonEnvelope({});
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        requests.push(String(input));
+        return jsonEnvelope({});
+      }),
+    );
     configureDaydreamSdk({ apiBaseUrl: "https://app.example.test" });
+    await applyPermissionDecision({
+      userId: currentUser.id,
+      appKey: "slug:demo-app",
+      permission: "net.egress",
+      permissions: { net: currentNet },
+      decision: "granted",
+      policyHash,
+      policySnapshot: currentNet,
+    });
+    await appendAudit(currentUser.id, "slug:demo-app", auditRow);
     mockFormalBundle();
     const { item } = await buildFixture({ net: { endpoints: [endpoint] } });
     const onPermissionsChange = vi.fn((_snapshot: PermissionSnapshot) => {});
@@ -480,20 +508,6 @@ describe("host boundary security regressions", () => {
         onPermissionsChange,
         requestConsent: vi.fn(async () => "granted" as const),
       },
-    });
-    const consentGets = () =>
-      requests.filter(
-        (request) =>
-          request.path === "/api/v1/miniapps/demo-app/consents" && request.method === "GET",
-      );
-    const auditGets = () =>
-      requests.filter(
-        (request) =>
-          request.path === "/api/v1/miniapps/demo-app/egress-audit" && request.method === "GET",
-      );
-    await waitFor(() => {
-      expect(consentGets().length).toBeGreaterThan(0);
-      expect(auditGets().length).toBeGreaterThan(0);
     });
     mounted.guest.send({ type: "request", id: 1, op: "net.status", args: {} });
     const firstStatus = await mounted.guest.next(
@@ -510,7 +524,6 @@ describe("host boundary security regressions", () => {
       expect(latest?.audit.some((entry) => entry.id === auditRow.id)).toBe(true);
     });
     mounted.view.unmount();
-    clearLocalSession(false);
     const secondPermissions = vi.fn((_snapshot: PermissionSnapshot) => {});
     const remounted = await mountFrame({
       item,
@@ -532,7 +545,7 @@ describe("host boundary security regressions", () => {
       const latest = secondPermissions.mock.calls.at(-1)?.[0];
       expect(latest?.audit.some((entry) => entry.id === auditRow.id)).toBe(true);
     });
-    expect(consentGets().length).toBeGreaterThanOrEqual(2);
+    expect(requests.filter((path) => /consents|egress-audit/.test(path))).toEqual([]);
     remounted.view.unmount();
   });
 
@@ -575,27 +588,16 @@ describe("host boundary security regressions", () => {
     };
     const oldNet = { endpoints: [oldVendor, legacyEndpoint] };
     const currentNet = { endpoints: [newVendor, addedEndpoint] };
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "https://app.example.test");
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.pathname === "/api/v1/miniapps/demo-app/consents" && method === "GET") {
-        return jsonEnvelope([
-          {
-            scopeKind: "net",
-            decision: "granted",
-            policyHash: "a".repeat(64),
-            policySnapshot: oldNet,
-            updatedAt: "2026-12-15T06:00:00.000Z",
-          },
-        ]);
-      }
-      if (url.pathname === "/api/v1/miniapps/demo-app/egress-audit" && method === "GET") {
-        return jsonEnvelope([]);
-      }
-      return jsonEnvelope({ services: {} });
-    });
-    vi.stubGlobal("fetch", fetchMock);
     configureDaydreamSdk({ apiBaseUrl: "https://app.example.test" });
+    await resetAppPermissions(currentUser.id, "slug:demo-app");
+    await applyPermissionDecision({
+      userId: currentUser.id,
+      appKey: "slug:demo-app",
+      permission: "net.egress",
+      permissions: { net: oldNet },
+      decision: "granted",
+      policySnapshot: oldNet,
+    });
     mockFormalBundle();
     const { item } = await buildFixture({ net: { endpoints: currentNet.endpoints } });
     let captured: ConsentDialogModel | undefined;
@@ -607,6 +609,7 @@ describe("host boundary security regressions", () => {
       item,
       props: { requestConsent },
     });
+    mounted.guest.send({ type: "userGesture" });
     mounted.guest.send({ type: "request", id: 1, op: "net.requestAccess", args: {} });
     const reply = await mounted.guest.next(
       (message) => message.type === "result" && message.id === 1,
@@ -676,8 +679,8 @@ describe("host boundary security regressions", () => {
   it("returns structured frame errors for oversized, deep and denied requests", async () => {
     const { item, bundle, partition } = await buildFixture({
       collections: true,
-      files: { pick: true },
-      externalLinks: true,
+      files: { upload: true },
+      social: { announce: true },
     });
     const requestOpenExternal = vi.fn(async () => false);
     const { view, guest } = await mountFrame({
@@ -705,6 +708,7 @@ describe("host boundary security regressions", () => {
     guest.send({ type: "request", id: 4, op: "files.pick", args: {} });
     const gesture = await guest.next((message) => message.type === "error" && message.id === 4);
     expectErrorPayload(gesture, "USER_GESTURE_REQUIRED", false);
+    guest.send({ type: "userGesture" });
     guest.send({
       type: "request",
       id: 5,
@@ -729,8 +733,8 @@ describe("host boundary security regressions", () => {
   for (const mode of ["formal", "sandbox"] as const) {
     it(`shows host-locked app identity in ${mode} overlays`, async () => {
       const { item, bundle, partition } = await buildFixture({
-        files: { pick: true },
-        externalLinks: true,
+        files: { upload: true },
+        social: { announce: true },
         clipboard: true,
       });
       vi.mocked(loadCatalog).mockImplementation(
@@ -788,6 +792,7 @@ describe("host boundary security regressions", () => {
         data: { confirmed: false },
       });
       await waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeFalsy());
+      guest.send({ type: "userGesture" });
       guest.send({
         type: "request",
         id: 2,
@@ -800,6 +805,7 @@ describe("host boundary security regressions", () => {
       const externalReply = await guest.next((message) => message.id === 2);
       expectErrorPayload(externalReply, "PERMISSION_DENIED_BY_USER", false);
       await waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeFalsy());
+      guest.send({ type: "userGesture" });
       guest.send({ type: "request", id: 3, op: "files.pick", args: {} });
       const pickOverlay = await expectOverlay('section[aria-label="宿主操作条"]');
       findCancel(pickOverlay).click();
@@ -808,6 +814,7 @@ describe("host boundary security regressions", () => {
       await waitFor(() =>
         expect(document.querySelector('section[aria-label="宿主操作条"]')).toBeFalsy(),
       );
+      guest.send({ type: "userGesture" });
       guest.send({
         type: "request",
         id: 4,
@@ -826,6 +833,7 @@ describe("host boundary security regressions", () => {
       await waitFor(() =>
         expect(document.querySelector('section[aria-label="宿主操作条"]')).toBeFalsy(),
       );
+      guest.send({ type: "userGesture" });
       guest.send({
         type: "request",
         id: 5,

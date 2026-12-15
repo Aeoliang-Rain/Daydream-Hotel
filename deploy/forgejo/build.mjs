@@ -19,27 +19,28 @@ import { gzipSync } from "node:zlib";
 import ts from "typescript";
 import {
   CatalogTier1ItemSchema,
+  ForgeBuildContextSchema,
+  ForgePortableBuildOutputSchema,
   PackageTier2Schema,
   inspectWasm,
   parseWireJson,
+  resolveCatalogMetadata,
 } from "../../packages/contracts/dist/index.js";
-import { inspectPackage } from "../../scripts/box-policy.mjs";
+import { parseLockedGraph } from "../../scripts/box-policy.mjs";
+import { guardCompiledCss } from "../../scripts/check-guards.mjs";
+import { inspectBundleAst } from "../../scripts/plugin-build.mjs";
+import { fetchLockedTarballs } from "./npm-fetch.mjs";
+import { WASM_COMPONENT_MAGIC, WASM_CORE_MAGIC, hasMagic } from "./wasi-compile.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const lock = JSON.parse(readFileSync(join(root, "deploy/images.lock.json")));
-const image = `docker.io/library/node@${lock.node.manifestDigest}`;
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const forbidden =
   /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
 function inspectCode(source, filename) {
   assert(!forbidden.test(source));
-  const tree = ts.createSourceFile(
-    filename,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TSX,
-  );
+  const scriptKind = /\.[cm]?js$/i.test(filename) ? ts.ScriptKind.JS : ts.ScriptKind.TSX;
+  const tree = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, scriptKind);
   assert.equal(tree.parseDiagnostics.length, 0);
   function check(node) {
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
@@ -53,35 +54,42 @@ function inspectCode(source, filename) {
   check(tree);
 }
 function inspectSource(dir) {
-  const names = readdirSync(dir);
-  if (names.includes("package.json")) {
-    const pkg = parseWireJson(readFileSync(join(dir, "package.json"), "utf8"));
-    const lock = names.includes("pnpm-lock.yaml")
-      ? readFileSync(join(dir, "pnpm-lock.yaml"), "utf8")
-      : undefined;
-    inspectPackage(pkg, lock);
-  }
-  for (const f of names) {
-    assert(![".git", ".npmrc", ".env", ".ssh", "node_modules"].includes(f));
-    const path = join(dir, f);
-    const st = lstatSync(path);
-    assert(!st.isSymbolicLink());
-    if (st.isDirectory()) inspectSource(path);
-    else {
-      assert(st.isFile() && st.nlink === 1);
-      if (/\.[cm]?[jt]sx?$/.test(f)) inspectCode(readFileSync(path, "utf8"), f);
+  let rootDeps = [];
+  function visit(base, rootLevel) {
+    const names = readdirSync(base);
+    if (names.includes("package.json")) {
+      const pkg = parseWireJson(readFileSync(join(base, "package.json"), "utf8"));
+      const lock = names.includes("pnpm-lock.yaml")
+        ? readFileSync(join(base, "pnpm-lock.yaml"), "utf8")
+        : undefined;
+      const deps = parseLockedGraph(pkg, lock).directDeps;
+      if (rootLevel) rootDeps = deps;
+    }
+    for (const f of names) {
+      assert(![".git", ".npmrc", ".env", ".ssh", "node_modules"].includes(f));
+      const path = join(base, f);
+      const st = lstatSync(path);
+      assert(!st.isSymbolicLink());
+      if (st.isDirectory()) visit(path, false);
+      else {
+        assert(st.isFile() && st.nlink === 1);
+        if (/\.[cm]?[jt]sx?$/.test(f)) inspectCode(readFileSync(path, "utf8"), f);
+      }
     }
   }
+  visit(dir, true);
+  return rootDeps;
 }
 // Resolve only the immutable event commit. No hooks, filters, submodules,
 // credentials or .git metadata enter the bind mount.
-export async function buildEvent({
-  GIT_ORIGIN: origin,
-  GIT_INTERNAL_ORIGIN: rawInternal,
-  GITHUB_REPOSITORY: repo,
-  GITHUB_SHA: sha,
-  SOURCE_TOKEN: token,
-}) {
+export async function buildEvent(env) {
+  const {
+    GIT_ORIGIN: origin,
+    GIT_INTERNAL_ORIGIN: rawInternal,
+    GITHUB_REPOSITORY: repo,
+    GITHUB_SHA: sha,
+    SOURCE_TOKEN: token,
+  } = env;
   const url = new URL(origin);
   assert(url.protocol === "https:" && url.origin === origin);
   const internal = rawInternal ?? origin;
@@ -100,7 +108,7 @@ export async function buildEvent({
   );
   const work = mkdtempSync(join(tmpdir(), "source-"));
   const tree = join(work, "tree");
-  const env = {
+  const gitEnv = {
     PATH: process.env.PATH,
     HOME: work,
     GIT_CONFIG_NOSYSTEM: "1",
@@ -114,7 +122,7 @@ export async function buildEvent({
       "git",
       ["-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", ...args],
       {
-        env: { ...env, ...extra },
+        env: { ...gitEnv, ...extra },
         cwd: work,
         maxBuffer: 1048576,
         timeout: 60000,
@@ -169,14 +177,12 @@ export async function buildEvent({
       digest(readFileSync(join(tree, ".forgejo/workflows/release.yml"))),
       digest(readFileSync(join(root, "deploy/forgejo/release.yml"))),
     );
-    const bytes = await isolatedBuild(tree);
-    Object.defineProperty(bytes, "sourceCommitSha", { value: sha, enumerable: false });
-    return bytes;
+    return await isolatedBuild(tree, env);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 }
-export async function isolatedBuild(directory) {
+export async function isolatedBuild(directory, env = process.env) {
   const source = realpathSync(directory);
   assert(!source.includes(","));
   assert.equal(process.getuid() === 0, false);
@@ -186,82 +192,94 @@ export async function isolatedBuild(directory) {
     }).trim(),
     "true",
   );
+  const builderDigest = env.BUILDER_IMAGE_DIGEST;
+  assert(/^sha256:[a-f0-9]{64}$/.test(builderDigest ?? ""));
+  const builderImage = env.BUILDER_IMAGE || "daydream-hotel-builder:1.2.0";
   const metadata = JSON.parse(
-    execFileSync("podman", ["image", "inspect", image], { encoding: "utf8" }),
+    execFileSync("podman", ["image", "inspect", builderImage], { encoding: "utf8" }),
   )[0];
-  assert.equal(metadata.Digest, lock.node.manifestDigest);
-  assert.equal(metadata.Id.replace(/^sha256:/, ""), lock.node.configDigest.slice(7));
-  inspectSource(source);
+  assert(typeof metadata.Id === "string" && /^(?:sha256:)?[a-f0-9]{64}$/.test(metadata.Id));
+  const normalizedId = metadata.Id.startsWith("sha256:") ? metadata.Id : `sha256:${metadata.Id}`;
+  assert.equal(normalizedId, builderDigest);
+  assert(Array.isArray(metadata.RootFS?.Layers));
+  assert.equal(metadata.RootFS.Layers.length, lock.node.diffIds.length + 1);
+  assert.deepEqual(metadata.RootFS.Layers.slice(0, lock.node.diffIds.length), lock.node.diffIds);
+  assert.equal(metadata.Config?.User, "65534:65534");
+  const deps = inspectSource(source);
   const name = `build-${randomUUID()}`;
-  const args = [
-    "run",
-    "--rm",
-    "--pull=never",
-    "--name",
-    name,
-    "--network=none",
-    "--memory=1024m",
-    "--memory-swap=1024m",
-    "--cpus=1.0",
-    "--pids-limit=128",
-    "--read-only",
-    "--user",
-    "65534:65534",
-    "--cap-drop=ALL",
-    "--security-opt=no-new-privileges",
-    "--tmpfs",
-    "/tmp:rw,noexec,nosuid,size=64m",
-    "--tmpfs",
-    "/out:rw,noexec,nosuid,size=16m,mode=1777",
-    "--mount",
-    `type=bind,src=${source},target=/src,ro`,
-    "--workdir",
-    "/src",
-    "--log-driver=none",
-    image,
-    "node",
-    "--input-type=module",
-    "-e",
-    `
-    import {readFileSync} from "node:fs";
-    const read=name=>readFileSync("/sys/fs/cgroup/"+name,"utf8").trim();
-    const [quota,period]=read("cpu.max").split(" ").map(Number);
-    if(process.getuid()!==65534||quota/period!==1||read("memory.max")!=="1073741824"||read("memory.swap.max")!=="0"||read("pids.max")!=="128")throw Error("Isolation required");
-    await import("file:///src/build.mjs");`,
-  ];
-  // stdout is the sole output channel. No writable host mounts or engine socket.
-  const proc = spawn("podman", args, { stdio: ["ignore", "pipe", "pipe"] });
-  let n = 0;
-  let log = 0;
+  let tarballDir;
+  let proc;
+  let timer;
   let aborted = false;
-  const chunks = [];
-  function kill() {
-    aborted = true;
-    proc.kill("SIGKILL");
-  }
-  const timer = setTimeout(kill, 300000);
-  proc.stdout.on("data", (b) => {
-    n += b.length;
-    if (n > 16777216) kill();
-    else chunks.push(b);
-  });
-  proc.stderr.on("data", (b) => {
-    log += b.length;
-    if (log > 4194304) kill();
-  });
   try {
+    const mounts = [];
+    if (deps.length > 0) {
+      tarballDir = mkdtempSync(join(tmpdir(), "tarballs-"));
+      await fetchLockedTarballs(source, tarballDir, env);
+      mounts.push("--mount", `type=bind,src=${realpathSync(tarballDir)},target=/tarballs,ro`);
+    }
+    const args = [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--name",
+      name,
+      "--network=none",
+      "--memory=1024m",
+      "--memory-swap=1024m",
+      "--cpus=1.0",
+      "--pids-limit=128",
+      "--read-only",
+      "--user",
+      "65534:65534",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,size=128m",
+      "--tmpfs",
+      "/out:rw,noexec,nosuid,size=16m,mode=1777",
+      "--mount",
+      `type=bind,src=${source},target=/src,ro`,
+      ...mounts,
+      "--workdir",
+      "/src",
+      "--log-driver=none",
+      builderImage,
+    ];
+    // stdout is the sole output channel. No writable host mounts or engine socket.
+    proc = spawn("podman", args, { stdio: ["ignore", "pipe", "pipe"] });
+    let n = 0;
+    let log = 0;
+    const chunks = [];
+    function kill() {
+      aborted = true;
+      proc.kill("SIGKILL");
+    }
+    timer = setTimeout(kill, 300000);
+    proc.stdout.on("data", (b) => {
+      n += b.length;
+      if (n > 16777216) kill();
+      else chunks.push(b);
+    });
+    proc.stderr.on("data", (b) => {
+      log += b.length;
+      if (log > 4194304) kill();
+    });
     assert.equal(
-      await new Promise((resolve, reject) => {
-        proc.on("close", resolve);
+      await new Promise((resolvePromise, reject) => {
+        proc.on("close", resolvePromise);
         proc.on("error", reject);
       }),
       0,
     );
     assert(!aborted);
-    return Buffer.concat(chunks);
+    const output = Buffer.concat(chunks);
+    Object.defineProperty(output, "builderDigest", { value: builderDigest, enumerable: false });
+    return output;
   } finally {
-    clearTimeout(timer);
-    if (aborted) execFileSync("podman", ["rm", "-f", "--ignore", name], { timeout: 10000 });
+    if (timer) clearTimeout(timer);
+    if (aborted && proc) execFileSync("podman", ["rm", "-f", "--ignore", name], { timeout: 10000 });
+    if (tarballDir) rmSync(tarballDir, { recursive: true, force: true });
   }
 }
 export async function lowerComponent(component) {
@@ -287,61 +305,107 @@ export async function lowerComponent(component) {
   assert(WebAssembly.validate(core));
   return Buffer.from(core);
 }
-export async function freeze(bytes, sourceCommitSha) {
+export async function freeze(bytes, context) {
   assert(bytes.length <= 16777216);
-  const verifiedCommitSha = sourceCommitSha ?? bytes.sourceCommitSha;
-  if (verifiedCommitSha !== undefined)
-    assert(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(verifiedCommitSha));
   const result = parseWireJson(new TextDecoder("utf8", { fatal: true }).decode(bytes));
-  const item = CatalogTier1ItemSchema.parse({
-    ...result.item,
-    packageManifestDigest: "0".repeat(64),
-    packageManifestSize: 1,
-  });
+  assert(result && typeof result === "object" && !Array.isArray(result));
+  const portable = Object.hasOwn(result, "formatVersion");
+  if (context !== undefined) assert(portable, "Portable build output required");
+  let item;
+  let manifestBase;
+  let files;
+  let wasiVersion;
+  if (portable) {
+    const output = ForgePortableBuildOutputSchema.parse(result);
+    const ctx = ForgeBuildContextSchema.parse(context);
+    const metadata = resolveCatalogMetadata(output.appManifest, ctx);
+    item = metadata.item;
+    manifestBase = metadata.manifestBase;
+    wasiVersion = output.appManifest.wasiVersion ?? "none";
+    files = output.files;
+    const seen = new Set();
+    let entries = 0;
+    let styles = 0;
+    for (const file of files) {
+      assert(!seen.has(file.path), "Duplicate output path");
+      seen.add(file.path);
+      if (file.path === "entry.js") {
+        assert.equal(file.kind, "js");
+        entries++;
+      } else if (file.path === "style.css") {
+        assert.equal(file.kind, "css");
+        styles++;
+      } else {
+        assert(metadata.expectedWasmOutputs.includes(file.path) && file.kind === "wasm");
+      }
+    }
+    assert.equal(entries, 1);
+    assert(styles <= 1);
+    for (const outputPath of metadata.expectedWasmOutputs) assert(seen.has(outputPath));
+    assert.equal(files.length, 1 + styles + metadata.expectedWasmOutputs.length);
+  } else {
+    item = CatalogTier1ItemSchema.parse({
+      ...result.item,
+      packageManifestDigest: "0".repeat(64),
+      packageManifestSize: 1,
+    });
+    assert(
+      result.manifest && typeof result.manifest === "object" && !Array.isArray(result.manifest),
+    );
+    assert(Array.isArray(result.files) && result.files.length > 0 && result.files.length <= 256);
+    files = result.files;
+    wasiVersion = result.manifest.wasiVersion;
+  }
   const parts = [];
   const assets = [];
   let total = 0;
-  assert(Array.isArray(result.files) && result.files.length > 0 && result.files.length <= 256);
-  for (const file of result.files) {
+  for (const file of files) {
     const { path, kind } = file;
     let raw = Buffer.from(file.base64, "base64");
     assert.equal(raw.toString("base64"), file.base64);
-    if (kind === "js") inspectCode(new TextDecoder("utf8", { fatal: true }).decode(raw), path);
-    if (kind === "css") {
+    if (kind === "js") {
+      const code = new TextDecoder("utf8", { fatal: true }).decode(raw);
+      inspectBundleAst(code, path, { compiled: true });
+      inspectCode(code, path);
+    } else if (kind === "css") {
+      assert(raw.length > 0);
       const css = new TextDecoder("utf8", { fatal: true }).decode(raw);
-      assert(
-        !forbidden.test(css) &&
-          !/(?:\\|#[a-f0-9]{3,8}\b|@import|url\(|(?:rgb|hsl)a?\s*\()/i.test(css),
-      );
-    }
-    if (kind === "wasm" && result.manifest.wasiVersion === "0.2") raw = await lowerComponent(raw);
-    const a = { path, kind, size: raw.length, sha256: digest(raw) };
-    if (kind === "wasm") {
-      a.wasmMaxPages = inspectWasm(raw, result.manifest.wasiVersion);
+      await guardCompiledCss(css, path);
+    } else if (kind === "wasm") {
+      assert(wasiVersion === "0.2" || wasiVersion === "preview1");
+      if (wasiVersion === "0.2") {
+        if (hasMagic(raw, WASM_COMPONENT_MAGIC)) raw = await lowerComponent(raw);
+        else assert(hasMagic(raw, WASM_CORE_MAGIC));
+        inspectWasm(raw, "0.2");
+      } else {
+        assert(hasMagic(raw, WASM_CORE_MAGIC));
+        inspectWasm(raw, "preview1");
+      }
       assert(WebAssembly.validate(raw));
     }
+    const a = { path, kind, size: raw.length, sha256: digest(raw) };
+    if (kind === "wasm") a.wasmMaxPages = inspectWasm(raw, wasiVersion);
     assets.push(a);
     total += a.size;
     parts.push(raw);
   }
-  const { sourceCommitSha: _ignored, ...manifestBase } = result.manifest;
-  const manifestInput = {
-    ...manifestBase,
+  const manifest = PackageTier2Schema.parse({
+    ...(portable ? manifestBase : result.manifest),
     assets,
-    ...(verifiedCommitSha !== undefined ? { sourceCommitSha: verifiedCommitSha } : {}),
-  };
-  const manifest = PackageTier2Schema.parse(manifestInput);
-  for (const field of [
-    "sourceId",
-    "localAppUuid",
-    "version",
-    "platforms",
-    "formFactors",
-    "capabilities",
-    "wasiVersion",
-    "sdkRange",
-  ])
-    assert.deepEqual(item[field], manifest[field]);
+  });
+  if (!portable) {
+    for (const field of [
+      "sourceId",
+      "localAppUuid",
+      "version",
+      "platforms",
+      "formFactors",
+      "capabilities",
+      "wasiVersion",
+      "sdkRange",
+    ])
+      assert.deepEqual(item[field], manifest[field]);
+  }
   const pack = Buffer.concat([Buffer.from(`${JSON.stringify({ item, manifest })}\n`), ...parts]);
   assert(pack.length <= 8388608);
   const data = gzipSync(pack);
@@ -350,10 +414,77 @@ export async function freeze(bytes, sourceCommitSha) {
     data,
     artifact_sha256_map: Object.fromEntries(assets.map((a) => [a.path, a.sha256])),
     total_bytes: total,
-    base_image_digest: lock.node.manifestDigest,
+    base_image_digest: context?.builderDigest ?? bytes.builderDigest ?? lock.node.manifestDigest,
   };
 }
+export function fetchBuildContext(ingest, jwt, serviceToken) {
+  return new Promise((resolvePromise, reject) => {
+    const req = request(
+      new URL("/api/v1/internal/catalog/build-context", ingest),
+      {
+        method: "GET",
+        signal: AbortSignal.timeout(10000),
+        headers: { Authorization: `Bearer ${jwt}`, "X-Catalog-Service": serviceToken },
+      },
+      (res) => {
+        let settled = false;
+        const chunks = [];
+        let length = 0;
+        const done = (error, value) => {
+          if (settled) return;
+          settled = true;
+          if (error) reject(error);
+          else resolvePromise(value);
+        };
+        res.on("error", (error) => done(error));
+        if (res.statusCode !== 200) {
+          res.resume();
+          done(Error(`Build context rejected ${res.statusCode}`));
+          return;
+        }
+        if (res.headers["content-encoding"] !== undefined) {
+          res.resume();
+          done(Error("Build context content encoding"));
+          return;
+        }
+        if (Number(res.headers["content-length"] ?? 0) > 65536) {
+          res.resume();
+          done(Error("Build context too large"));
+          return;
+        }
+        res.on("data", (chunk) => {
+          length += chunk.length;
+          if (length > 65536) {
+            res.destroy();
+            done(Error("Build context too large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (!res.complete) {
+            done(Error("Build context incomplete"));
+            return;
+          }
+          try {
+            const context = ForgeBuildContextSchema.parse(
+              parseWireJson(
+                new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks, length)),
+              ),
+            );
+            done(null, context);
+          } catch (error) {
+            done(error);
+          }
+        });
+      },
+    );
+    req.on("error", (error) => reject(error));
+    req.end();
+  });
+}
 export async function submit(env) {
+  assert(/^sha256:[a-f0-9]{64}$/.test(env.BUILDER_IMAGE_DIGEST ?? ""));
   const origin = new URL(env.GIT_ORIGIN);
   const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
   assert.equal(origin.protocol, "https:");
@@ -375,7 +506,7 @@ export async function submit(env) {
       ingest.protocol === "https:" &&
       env.INGEST_SERVICE_TOKEN?.length >= 32,
   );
-  const { data } = await freeze(await buildEvent(env), env.GITHUB_SHA);
+  const output = await buildEvent(env);
   url.searchParams.set("audience", "daydream-package-ingest");
   const tokenUrl =
     internal === env.GIT_ORIGIN ? url : new URL(`${internal}${url.pathname}${url.search}`);
@@ -387,8 +518,14 @@ export async function submit(env) {
   assert(response.ok);
   const { value } = await response.json();
   assert(typeof value === "string" && value.length > 0);
+  const context = await fetchBuildContext(ingest, value, env.INGEST_SERVICE_TOKEN);
+  assert(
+    context.builderDigest === env.BUILDER_IMAGE_DIGEST &&
+      output.builderDigest === context.builderDigest,
+  );
+  const { data } = await freeze(output, context);
   // Native service transport. Never send browser headers to the internal listener.
-  await new Promise((resolve, reject) => {
+  await new Promise((resolvePromise, reject) => {
     const req = request(
       new URL("/api/v1/internal/catalog/provenance-drafts", ingest),
       {
@@ -405,7 +542,9 @@ export async function submit(env) {
         res.resume();
         res.on("error", reject);
         res.on("end", () =>
-          res.statusCode === 202 ? resolve() : reject(Error(`Ingest rejected ${res.statusCode}`)),
+          res.statusCode === 202
+            ? resolvePromise()
+            : reject(Error(`Ingest rejected ${res.statusCode}`)),
         );
       },
     );

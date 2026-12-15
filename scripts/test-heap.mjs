@@ -8,6 +8,6 @@ global.gc();
 const delta = process.memoryUsage().heapUsed - before;
 const keys = limits.reduce((n, x) => n + x.buckets.size, 0);
 console.log({ keys, heapBytes: delta });
-assert.equal(keys, 24576);
+assert.equal(keys, limits.length * 4096);
 assert(delta > 0 && delta < 8388608);
 await import("./test-plugin-heap.mjs");

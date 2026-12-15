@@ -19,16 +19,20 @@ import {
   useState,
 } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
-import { AccountView } from "./shell/AccountView.js";
 import { AuthGate } from "./shell/AuthGate.js";
 import { FeedView } from "./shell/FeedView.js";
 import { HostLayout } from "./shell/HostLayout.js";
 import { LobbyView } from "./shell/LobbyView.js";
-import { MiniAppHostContainer } from "./shell/MiniAppHostContainer.js";
 import { exportSanitizedDiagnostics, recordDiagnostic } from "./shell/diagnostics.js";
 import { useShellStore } from "./shell/store.js";
 
 const ChatView = lazy(() => import("./chat/ChatView.js"));
+const AccountView = lazy(() =>
+  import("./shell/AccountView.js").then((m) => ({ default: m.AccountView })),
+);
+const MiniAppHostContainer = lazy(() =>
+  import("./shell/MiniAppHostContainer.js").then((m) => ({ default: m.MiniAppHostContainer })),
+);
 export function App() {
   const theme = useShellStore((s) => s.theme);
   return (
@@ -220,17 +224,32 @@ function Session() {
                 path="/account"
                 element={
                   <HostLayout>
-                    <AccountView
-                      onUserUpdated={(next) => setCurrentUser(next)}
-                      onLoggedOut={() => {
-                        queryClient.clear();
-                        setCurrentUser(null);
-                      }}
-                    />
+                    <Suspense fallback={<Skeleton className="h-44" />}>
+                      <AccountView
+                        onUserUpdated={(next) => setCurrentUser(next)}
+                        onLoggedOut={() => {
+                          queryClient.clear();
+                          setCurrentUser(null);
+                        }}
+                      />
+                    </Suspense>
                   </HostLayout>
                 }
               />
-              <Route path="/app/:slug" element={<MiniAppHostContainer />} />
+              <Route
+                path="/app/:slug"
+                element={
+                  <Suspense
+                    fallback={
+                      <div className="flex min-h-dvh items-center justify-center bg-background p-4">
+                        <Skeleton className="h-4 w-36 rounded-md" />
+                      </div>
+                    }
+                  >
+                    <MiniAppHostContainer />
+                  </Suspense>
+                }
+              />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </BrowserRouter>

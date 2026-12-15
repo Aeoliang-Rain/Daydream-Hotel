@@ -28,7 +28,7 @@
     "check:guards": "node scripts/check-guards.mjs",
     "check:notices": "node scripts/check-notices.mjs",
     "check:sdk-api": "node scripts/check-sdk-api.mjs",
-    "test": "node scripts/check-sdk-api.mjs && node scripts/check-notices.mjs && node scripts/check-guards.mjs && turbo run test && node scripts/test-contracts.mjs && node scripts/test-sdk.mjs && node scripts/test-isolation-gate.mjs && node scripts/test-plugins.mjs && node scripts/test-wasi-supervisor.mjs && node scripts/test-chat-browser.mjs",
+    "test": "node scripts/check-sdk-api.mjs && node scripts/check-notices.mjs && node scripts/check-guards.mjs && turbo run test && node scripts/test-contracts.mjs && node scripts/test-sdk.mjs && node scripts/test-isolation-gate.mjs && node scripts/test-plugins.mjs && node scripts/test-wasi-supervisor.mjs && node scripts/test-chat-browser.mjs && node scripts/test-forgejo-pipeline.mjs",
     "db:generate": "pnpm --filter @daydream/api db:generate",
     "db:migrate": "pnpm --filter @daydream/api db:migrate",
     "db:seed": "pnpm --filter @daydream/api db:seed",
@@ -40,7 +40,8 @@
     "miniapp:publish": "node scripts/miniapp-cli.mjs publish",
     "branch:sync": "node scripts/branch-sync.mjs",
     "check:isolation": "node scripts/check-isolation-gate.mjs",
-    "test:browser-sandbox": "node scripts/test-browser-sandbox.mjs"
+    "test:browser-sandbox": "node scripts/test-browser-sandbox.mjs",
+    "test:forgejo-pipeline": "node scripts/test-forgejo-pipeline.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

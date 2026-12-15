@@ -1,5 +1,4 @@
-export const SDK_VERSION = "2.0.0";
-export const PROTOCOL_VERSION = 2;
+export { PROTOCOL_VERSION, SDK_VERSION } from "@daydream/contracts";
 
 export {
   DaydreamError,
@@ -11,6 +10,8 @@ export {
 } from "./errors.js";
 
 export type {
+  AudioControlEvent,
+  BackgroundAudioStateEvent,
   ComputeProgressEvent,
   DeclaredEndpoint,
   FormFactor,
@@ -18,6 +19,12 @@ export type {
   GuestEnvSnapshot,
   GuestLaunchContext,
   GuestSafeArea,
+  MediaAudioFrameEvent,
+  MediaStreamKind,
+  MediaStreamLifecycleState,
+  MediaStreamStateEvent,
+  MediaVideoFrameEvent,
+  PermissionChangedEvent,
 } from "./runtime.js";
 
 export { env } from "./env.js";
@@ -76,6 +83,80 @@ export {
   type ComputeRun,
   type ComputeRunOptions,
 } from "./compute.js";
+export {
+  permissions,
+  type LocationPermissionLevel,
+  type PermissionChangeHandler,
+  type PermissionGrantState,
+  type PermissionId,
+  type PermissionRequestOptions,
+  type PermissionState,
+  type PermissionStatusDto,
+  type PermissionsApi,
+} from "./permissions.js";
+export {
+  vault,
+  type VaultApi,
+  type VaultClearResult,
+  type VaultDeleteOptions,
+  type VaultEntryMeta,
+  type VaultGetOptions,
+  type VaultListOptions,
+  type VaultListResult,
+  type VaultSetOptions,
+  type VaultStats,
+  type VaultTier,
+  type VaultValue,
+} from "./vault.js";
+export {
+  media,
+  type CameraStreamHandle,
+  type CameraStreamOptions,
+  type CapturePhotoOptions,
+  type CaptureScreenOptions,
+  type CapturedPhoto,
+  type MediaApi,
+  type MediaStreamState,
+  type MicrophoneStreamHandle,
+  type MicrophoneStreamOptions,
+  type RecordAudioClipOptions,
+  type RecordedAudioClip,
+  type ScreenStreamHandle,
+} from "./media.js";
+export {
+  audio,
+  type AudioApi,
+  type AudioMimeType,
+  type BackgroundAudioApi,
+  type BackgroundAudioControlResult,
+  type BackgroundAudioSetSourceResult,
+  type BackgroundAudioSource,
+  type BackgroundAudioStatus,
+  type ForegroundAudioState,
+} from "./audio.js";
+export {
+  notifications,
+  type NotificationCancelResult,
+  type NotificationScheduleInput,
+  type NotificationScheduleResult,
+  type NotificationSendInput,
+  type NotificationSendResult,
+  type NotificationsApi,
+  type ScheduledNotificationItem,
+} from "./app-notifications.js";
+export {
+  clipboard,
+  display,
+  haptics,
+  location,
+  type ClipboardApi,
+  type DisplayApi,
+  type HapticKind,
+  type HapticsApi,
+  type LocationApi,
+  type LocationOptions,
+  type LocationPosition,
+} from "./extensions.js";
 export type {
   ActivityEventDto,
   CollectionAccessPolicy,

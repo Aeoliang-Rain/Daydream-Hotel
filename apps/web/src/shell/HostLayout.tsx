@@ -12,6 +12,7 @@ import {
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { AppMenuProviderState, useAppMenu } from "./AppMenuDrawer.js";
+import { BackgroundAudioBar } from "./BackgroundAudioBar.js";
 import { MemberAvatar } from "./MemberAvatar.js";
 import { formatRelativeTime, useActivityFeedQuery } from "./queries.js";
 import { useRegistry } from "./registry.js";
@@ -169,6 +170,7 @@ function HostLayoutView({ children }: { children: ReactNode }) {
             : "min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:p-6"
         }
       >
+        <BackgroundAudioBar />
         {children}
       </main>
 

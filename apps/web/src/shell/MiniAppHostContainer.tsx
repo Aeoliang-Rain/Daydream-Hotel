@@ -1,3 +1,4 @@
+import type { PermissionId, PermissionStatusDto } from "@daydream/contracts";
 import { currentSession, useCurrentUser } from "@daydream/sdk/host";
 import {
   AppIconContainer,
@@ -20,35 +21,72 @@ import {
   WarningRegular as Warning,
   DismissRegular as X,
 } from "@fluentui/react-icons";
-import { type CSSProperties, type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import * as React from "react";
+import {
+  type CSSProperties,
+  type ChangeEvent,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { type ConsentDecision, ConsentDialog } from "./ConsentDialog.js";
+import { CapsulePrivacyBar, StrikeNoticeBanner } from "./CapsulePrivacyBar.js";
+import {
+  type ConsentDecision,
+  type ConsentDecisionResult,
+  ConsentDialog,
+} from "./ConsentDialog.js";
 import { MiniAppErrorBoundary } from "./MiniAppErrorBoundary.js";
+import {
+  L1_PERMISSIONS,
+  L3_PERMISSIONS,
+  declaredPermissions,
+  deriveHostAppKey,
+  permissionLabel,
+  permissionTier,
+  setPermissionFromSettings,
+} from "./PermissionLedger.js";
 import {
   type ConsentDialogModel,
   type HostActionRequest,
   type HostActionResult,
   type HostCapsuleState,
   type HostConfirmDialogOptions,
+  type MediaCaptureRequest,
+  type MediaCaptureResult,
   type PermissionSnapshot,
   PluginFrame,
   type PluginFrameController,
+  type PrivacyIndicators,
 } from "./PluginFrame.js";
 import { useLobbyMetaQuery, useToggleFavoriteMutation } from "./queries.js";
 import { pluginIcon, useLocal, useRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
 
+const MediaCaptureModal = React.lazy(() => import("./MediaCaptureModal.js"));
+
 let mountSeq = 0;
 
 type ModalState =
-  | { kind: "consent"; model: ConsentDialogModel; resolve: (decision: ConsentDecision) => void }
+  | {
+      kind: "consent";
+      model: ConsentDialogModel;
+      resolve: (decision: ConsentDecisionResult) => void;
+    }
   | { kind: "confirm"; options: HostConfirmDialogOptions; resolve: (confirmed: boolean) => void }
   | { kind: "external"; url: string; hostname: string; resolve: (opened: boolean) => void }
+  | {
+      kind: "mediaCapture";
+      request: MediaCaptureRequest;
+      resolve: (result: MediaCaptureResult | null) => void;
+    }
   | { kind: "permissions" };
 
 interface ConsentQueueItem {
   model: ConsentDialogModel;
-  resolve: (decision: ConsentDecision) => void;
+  resolve: (decision: ConsentDecisionResult) => void;
 }
 
 interface ActionState {
@@ -67,6 +105,35 @@ const EMPTY_PERMISSIONS: PermissionSnapshot = {
   },
   audit: [],
 };
+
+const INITIAL_PRIVACY_INDICATORS: PrivacyIndicators = {
+  micActive: false,
+  cameraActive: false,
+  screenActive: false,
+  audioPlaying: false,
+  audioMuted: false,
+};
+
+function samePrivacyIndicators(left: PrivacyIndicators, right: PrivacyIndicators): boolean {
+  return (
+    left.micActive === right.micActive &&
+    left.cameraActive === right.cameraActive &&
+    left.screenActive === right.screenActive &&
+    left.audioPlaying === right.audioPlaying &&
+    left.audioMuted === right.audioMuted
+  );
+}
+
+function permissionStateLabel(status: PermissionStatusDto | undefined): string {
+  if (!status) return "未授权";
+  if (status.state === "not_declared") return "未声明";
+  if (status.state === "disabled") return "已停用";
+  if (status.granted) return status.state === "granted_once" ? "仅本次允许" : "已允许";
+  if (status.state === "denied_permanently") return "已永久拒绝";
+  if (status.state === "denied_once") return "已拒绝";
+  if (status.state === "needs_reconsent") return "需重新确认";
+  return "每次询问";
+}
 
 function normalizeLaunchState(state: unknown): Record<string, unknown> {
   if (!state || typeof state !== "object" || Array.isArray(state)) return {};
@@ -102,6 +169,8 @@ function copyArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 
 function consentStatusLabel(decision: ConsentDecision | null): string {
   if (decision === "granted") return "已允许";
+  if (decision === "granted_once") return "仅本次允许";
+  if (decision === "denied") return "已拒绝";
   if (decision === "revoked") return "已拒绝或已撤销";
   return "未授权";
 }
@@ -118,6 +187,10 @@ function HostCapsuleBar({
   sandbox,
   onCloseApp,
   capsule,
+  appName,
+  privacyIndicators,
+  onToggleAudioMuted,
+  onOpenPermissionsSettings,
 }: {
   isPinned: boolean;
   onOpenChat: () => void;
@@ -126,6 +199,10 @@ function HostCapsuleBar({
   onTogglePin: () => void;
   onCloseApp: () => void;
   capsule: HostCapsuleState | null;
+  appName: string;
+  privacyIndicators: PrivacyIndicators;
+  onToggleAudioMuted: () => void;
+  onOpenPermissionsSettings: () => void;
 }) {
   const capsuleTitle =
     capsule && typeof capsule.title === "string" && capsule.title.length > 0 ? capsule.title : null;
@@ -164,6 +241,16 @@ function HostCapsuleBar({
           {action.label}
         </span>
       ))}
+      <CapsulePrivacyBar
+        micActive={privacyIndicators.micActive}
+        cameraActive={privacyIndicators.cameraActive}
+        screenActive={privacyIndicators.screenActive}
+        audioPlaying={privacyIndicators.audioPlaying}
+        audioMuted={privacyIndicators.audioMuted}
+        appName={appName}
+        onToggleAudioMuted={onToggleAudioMuted}
+        onOpenPermissionsSettings={onOpenPermissionsSettings}
+      />
       <button
         type="button"
         onClick={onOpenChat}
@@ -255,6 +342,15 @@ export function MiniAppHostContainer() {
   const [guestTitle, setGuestTitle] = useState<string | null>(null);
   const [capsule, setCapsule] = useState<HostCapsuleState | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [privacyIndicators, setPrivacyIndicators] = useState<PrivacyIndicators>(
+    INITIAL_PRIVACY_INDICATORS,
+  );
+  const [strikeBanner, setStrikeBanner] = useState<{
+    permission: PermissionId;
+    label: string;
+    key: number;
+  } | null>(null);
+  const strikeSeqRef = useRef(0);
 
   useEffect(() => {
     if (bound && (generation === undefined || generation > 0)) {
@@ -271,6 +367,8 @@ export function MiniAppHostContainer() {
     setCapsule(null);
     setRuntimeError(null);
     setPermissionSnapshot(EMPTY_PERMISSIONS);
+    setPrivacyIndicators(INITIAL_PRIVACY_INDICATORS);
+    setStrikeBanner(null);
     setAction(null);
     actionRef.current = null;
     consentQueueRef.current = [];
@@ -297,8 +395,8 @@ export function MiniAppHostContainer() {
     setModal(state);
   }
 
-  function requestConsent(model: ConsentDialogModel): Promise<ConsentDecision> {
-    return new Promise<ConsentDecision>((resolve) => {
+  function requestConsent(model: ConsentDialogModel): Promise<ConsentDecisionResult> {
+    return new Promise<ConsentDecisionResult>((resolve) => {
       consentQueueRef.current.push({ model, resolve });
       flushConsentQueue();
     });
@@ -336,6 +434,25 @@ export function MiniAppHostContainer() {
           setModal(null);
           flushConsentQueue();
           resolve(opened);
+        },
+      };
+      modalRef.current = state;
+      setModal(state);
+    });
+  }
+
+  function requestMediaCapture(request: MediaCaptureRequest): Promise<MediaCaptureResult | null> {
+    if (modalRef.current) return Promise.reject(modalRateLimitError());
+    return new Promise<MediaCaptureResult | null>((resolve) => {
+      const state: ModalState = {
+        kind: "mediaCapture",
+        request,
+        resolve: (result) => {
+          if (modalRef.current !== state) return;
+          modalRef.current = null;
+          setModal(null);
+          flushConsentQueue();
+          resolve(result);
         },
       };
       modalRef.current = state;
@@ -385,6 +502,15 @@ export function MiniAppHostContainer() {
     flushConsentQueue();
   }
 
+  function handleStrikeBanner(info: { permission: PermissionId; label: string }) {
+    strikeSeqRef.current += 1;
+    setStrikeBanner({
+      permission: info.permission,
+      label: info.label,
+      key: strikeSeqRef.current,
+    });
+  }
+
   function handleFileInputChange(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
     event.target.value = "";
@@ -422,6 +548,32 @@ export function MiniAppHostContainer() {
       </div>
     );
   }
+
+  const appRecord = app as typeof app & {
+    localAppUuid?: unknown;
+    summaryItem?: { localAppUuid?: unknown };
+  };
+  const appLocalAppUuid =
+    typeof appRecord.summaryItem?.localAppUuid === "string"
+      ? appRecord.summaryItem.localAppUuid
+      : typeof appRecord.localAppUuid === "string"
+        ? appRecord.localAppUuid
+        : null;
+  const hostAppKey = deriveHostAppKey({
+    sandbox,
+    partitionKey: box?.partition.partitionKey ?? (sandbox ? slug : null),
+    localAppUuid: appLocalAppUuid,
+    slug: app.slug,
+  });
+
+  const openGlobalPermissionsSettings = () => {
+    if (modalRef.current?.kind === "permissions") closePermissionsPanel();
+    navigate(`/account?tab=permissions&app=${encodeURIComponent(app.slug)}`);
+  };
+
+  const handleToggleAudioMuted = () => {
+    controllerRef.current?.setAudioMuted?.(!privacyIndicators.audioMuted);
+  };
 
   const instanceKey = [
     currentSession(),
@@ -476,6 +628,14 @@ export function MiniAppHostContainer() {
           closeDrawer();
           navigate("/");
         }}
+        requestMediaCapture={requestMediaCapture}
+        onPrivacyIndicatorsChange={(indicators) =>
+          setPrivacyIndicators((previous) =>
+            samePrivacyIndicators(previous, indicators) ? previous : indicators,
+          )
+        }
+        onStrikeBanner={(info) => handleStrikeBanner(info)}
+        onOpenPermissionsSettings={() => openGlobalPermissionsSettings()}
         onPermissionsChange={(snapshot) => setPermissionSnapshot(snapshot)}
         controllerRef={controllerRef}
       />
@@ -494,8 +654,40 @@ export function MiniAppHostContainer() {
   const openChat = () => navigate("/chat");
   const togglePin = () => toggleFav.mutate({ appSlug: app.slug, pinned: !isPinned });
 
+  const drawerStatusByPermission = new Map<PermissionId, PermissionStatusDto>();
+  for (const status of permissionSnapshot.permissions ?? []) {
+    drawerStatusByPermission.set(status.permission, status);
+  }
+  const declaredPermissionSet = new Set<PermissionId>(declaredPermissions(app.permissions ?? {}));
+  for (const status of permissionSnapshot.permissions ?? []) {
+    if (status.declared) declaredPermissionSet.add(status.permission);
+  }
+  const drawerL3Permissions = L3_PERMISSIONS.filter((permission) =>
+    declaredPermissionSet.has(permission),
+  );
+  const drawerL1Permissions = L1_PERMISSIONS.filter((permission) =>
+    declaredPermissionSet.has(permission),
+  );
+  const drawerDeclaredPermissions = [...drawerL3Permissions, ...drawerL1Permissions];
+
   const overlays = (
     <>
+      {strikeBanner ? (
+        <StrikeNoticeBanner
+          key={strikeBanner.key}
+          appName={app.name}
+          permission={strikeBanner.permission}
+          permissionLabel={strikeBanner.label}
+          sandbox={sandbox}
+          onOpenSettings={openGlobalPermissionsSettings}
+          onDismiss={() =>
+            setStrikeBanner((current) =>
+              current && current.key === strikeBanner.key ? null : current,
+            )
+          }
+        />
+      ) : null}
+
       {action ? (
         <section
           aria-label="宿主操作条"
@@ -561,7 +753,7 @@ export function MiniAppHostContainer() {
                   取消
                 </Button>
               </>
-            ) : (
+            ) : action.request.kind === "clipboardWrite" ? (
               <>
                 <span className="max-w-72 truncate text-xs">
                   小程序请求写入剪贴板：
@@ -588,6 +780,36 @@ export function MiniAppHostContainer() {
                   取消
                 </Button>
               </>
+            ) : (
+              <>
+                <span className="max-w-72 truncate text-xs">
+                  允许「{app.name}」读取当前剪贴板文本
+                </span>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    const payload = action.request;
+                    if (payload.kind !== "clipboardRead") return;
+                    if (!navigator.clipboard?.readText) {
+                      action.finish(null);
+                      return;
+                    }
+                    void navigator.clipboard.readText().then(
+                      (text) =>
+                        action.finish({
+                          kind: "clipboardRead",
+                          text: typeof text === "string" ? text : "",
+                        }),
+                      () => action.finish(null),
+                    );
+                  }}
+                >
+                  允许读取剪贴板
+                </Button>
+                <Button type="button" variant="outline" onClick={() => action.finish(null)}>
+                  取消
+                </Button>
+              </>
             )}
           </Card>
         </section>
@@ -601,9 +823,14 @@ export function MiniAppHostContainer() {
           appVersion={app.version}
           sandbox={sandbox}
           provenance={modal.model.provenance}
+          permission={modal.model.permission}
+          rationale={modal.model.rationale}
+          locationLevel={modal.model.locationLevel}
           net={modal.model.net}
           commands={modal.model.commands}
-          onDecision={(decision) => modal.resolve(decision)}
+          onDecision={(decision, precision) =>
+            modal.resolve(precision !== undefined ? { decision, precision } : decision)
+          }
           onOpenChange={(open) => {
             if (!open) modal.resolve("revoked");
           }}
@@ -645,6 +872,19 @@ export function MiniAppHostContainer() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+      ) : null}
+
+      {modal?.kind === "mediaCapture" ? (
+        <Suspense fallback={null}>
+          <MediaCaptureModal
+            open
+            request={modal.request}
+            appName={app.name}
+            sandbox={sandbox}
+            onConfirm={(result) => modal.resolve(result)}
+            onCancel={() => modal.resolve(null)}
+          />
+        </Suspense>
       ) : null}
 
       {modal?.kind === "external" ? (
@@ -750,6 +990,58 @@ export function MiniAppHostContainer() {
                 </section>
 
                 <section className="space-y-2 rounded-md border border-border p-3">
+                  <h3 className="text-sm font-medium">已声明权限（L3 / L1）</h3>
+                  {drawerDeclaredPermissions.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      该小程序未声明运行时权限或基础能力。
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {drawerDeclaredPermissions.map((permission) => {
+                        const status = drawerStatusByPermission.get(permission);
+                        const isL1 = permissionTier(permission) === "L1";
+                        const disabled = isL1 && status?.state === "disabled";
+                        return (
+                          <li
+                            key={permission}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-2.5 py-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium">{permissionLabel(permission)}</span>
+                                <Badge variant="outline">{permissionTier(permission)}</Badge>
+                                <span className="font-mono text-muted-foreground">
+                                  {permission}
+                                </span>
+                                <Badge variant={status?.granted ? "accent" : "outline"}>
+                                  {permissionStateLabel(status)}
+                                </Badge>
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                void setPermissionFromSettings({
+                                  userId: user.id,
+                                  appKey: hostAppKey,
+                                  permission,
+                                  state: disabled ? "granted" : isL1 ? "disabled" : "denied",
+                                  permissions: app.permissions ?? {},
+                                }).catch(() => {});
+                              }}
+                            >
+                              {disabled ? "启用" : "撤销"}
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+
+                <section className="space-y-2 rounded-md border border-border p-3">
                   <h3 className="text-sm font-medium">最近出口审计</h3>
                   {permissionSnapshot.audit.length === 0 ? (
                     <p className="text-xs text-muted-foreground">暂无出口审计记录</p>
@@ -770,20 +1062,24 @@ export function MiniAppHostContainer() {
                           {permissionSnapshot.audit.slice(0, 20).map((entry) => (
                             <tr key={entry.id} className="border-b border-border last:border-0">
                               <td className="whitespace-nowrap p-1.5 font-mono">
-                                {entry.createdAt.slice(11, 19)}
+                                {(entry.createdAt ?? "").slice(11, 19)}
                               </td>
                               <td className="p-1.5">
-                                <div className="font-mono">{entry.endpointId}</div>
+                                <div className="font-mono">
+                                  {entry.endpointId ?? entry.permission ?? "-"}
+                                </div>
                                 <div className="break-all text-muted-foreground">
-                                  {entry.origin}
+                                  {entry.origin ?? entry.detail ?? ""}
                                 </div>
                               </td>
-                              <td className="p-1.5 font-mono">{entry.method}</td>
                               <td className="p-1.5 font-mono">
-                                {entry.statusCode === null ? "-" : entry.statusCode}
+                                {entry.method ?? entry.action ?? "-"}
+                              </td>
+                              <td className="p-1.5 font-mono">
+                                {entry.statusCode == null ? "-" : entry.statusCode}
                               </td>
                               <td className="whitespace-nowrap p-1.5 font-mono">
-                                {entry.durationMs} ms
+                                {entry.durationMs ?? 0} ms
                               </td>
                               <td className="break-all p-1.5 font-mono">{entry.outcome}</td>
                             </tr>
@@ -796,6 +1092,9 @@ export function MiniAppHostContainer() {
               </div>
             </DialogDescription>
             <DialogFooter>
+              <Button type="button" variant="outline" onClick={openGlobalPermissionsSettings}>
+                打开全局应用权限设置
+              </Button>
               <Button type="button" variant="outline" onClick={closePermissionsPanel}>
                 关闭
               </Button>
@@ -842,6 +1141,10 @@ export function MiniAppHostContainer() {
               sandbox={sandbox}
               isPinned={isPinned}
               capsule={capsule}
+              appName={app.name}
+              privacyIndicators={privacyIndicators}
+              onToggleAudioMuted={handleToggleAudioMuted}
+              onOpenPermissionsSettings={openGlobalPermissionsSettings}
               onOpenChat={openChat}
               onOpenPermissions={openPermissionsPanel}
               onTogglePin={togglePin}
@@ -881,6 +1184,10 @@ export function MiniAppHostContainer() {
               sandbox={sandbox}
               isPinned={isPinned}
               capsule={capsule}
+              appName={app.name}
+              privacyIndicators={privacyIndicators}
+              onToggleAudioMuted={handleToggleAudioMuted}
+              onOpenPermissionsSettings={openGlobalPermissionsSettings}
               onOpenChat={openChat}
               onOpenPermissions={openPermissionsPanel}
               onTogglePin={togglePin}

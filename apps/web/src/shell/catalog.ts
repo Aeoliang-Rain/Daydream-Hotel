@@ -93,25 +93,32 @@ type Entry = PluginRegistryItem & {
   sourceCommitSha?: string;
 };
 
-export const V2_CAPABILITIES = [
+export const V3_CAPABILITIES = [
   "members",
   "kv.storage",
   "collections",
   "files.upload",
-  "files.pick",
-  "social.share",
   "social.announce",
+  "display.wakeLock",
+  "device.haptics",
+  "audio.playback",
+  "audio.background",
   "clipboard.write",
-  "external.links",
+  "clipboard.read",
+  "media.microphone",
+  "media.camera",
+  "storage.vault",
+  "notifications",
+  "location",
   "net.egress",
   "compute.commands",
   "wasi.compute",
   "wasi.vfs",
 ] as const;
-export const SUPPORTED_CAPABILITIES: ReadonlySet<string> = new Set(V2_CAPABILITIES);
+export const SUPPORTED_CAPABILITIES: ReadonlySet<string> = new Set(V3_CAPABILITIES);
 
 const defaults = new Set<string>(
-  V2_CAPABILITIES.filter(
+  V3_CAPABILITIES.filter(
     (capability) => capability !== "wasi.compute" && capability !== "wasi.vfs",
   ),
 );
@@ -160,8 +167,8 @@ const device = () => {
 
 const platformPolicy = (id: string) => () =>
   [
-    new Set(V2_CAPABILITIES),
-    new Set([...V2_CAPABILITIES, ...instanceCaps]),
+    new Set(V3_CAPABILITIES),
+    new Set([...V3_CAPABILITIES, ...instanceCaps]),
     device(),
     grants.get(id) ?? defaults,
   ] as const;
@@ -230,7 +237,7 @@ function platformMatched(item: CatalogTier1Item) {
   return item.platforms.some((platform) => platforms.has(platform));
 }
 function decisions(env: Runtime, item: CatalogTier1Item) {
-  const sdkRange = typeof item.sdkRange === "string" ? item.sdkRange : ">=2.0.0 <3.0.0";
+  const sdkRange = typeof item.sdkRange === "string" ? item.sdkRange : ">=3.0.0 <4.0.0";
   const declared = new Set([...item.capabilities.required, ...item.capabilities.optional]);
   const policy = env.policy(item.localAppUuid);
   const allowed = () => {
@@ -252,7 +259,7 @@ function decisions(env: Runtime, item: CatalogTier1Item) {
     supportedCapabilities: [...declared].filter((capability) => supportsCapability(capability)),
     verifiedWasiVersions: env.versions,
   };
-  const sdkCompatible = isSdkVersionCompatible("2.0.0", sdkRange);
+  const sdkCompatible = isSdkVersionCompatible("3.0.0", sdkRange);
   const launch: LaunchDecision = sdkCompatible
     ? evaluateLaunch(item, deviceSupport)
     : { runnable: false, reasonCode: "UNSUPPORTED_SDK_VERSION" };
@@ -407,7 +414,7 @@ export async function loadCatalog(signal = new AbortController().signal) {
   const envelope = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
   const plugins: Entry[] = catalog.items.map((item) => {
     const { launch } = decisions(env, item);
-    const sdkRange = typeof item.sdkRange === "string" ? item.sdkRange : ">=2.0.0 <3.0.0";
+    const sdkRange = typeof item.sdkRange === "string" ? item.sdkRange : ">=3.0.0 <4.0.0";
     const entry: Entry = {
       catalog,
       summaryItem: item,
@@ -584,7 +591,7 @@ async function prepareBundle(
     permissions,
     sourceCommitSha: manifest.sourceCommitSha,
     allowed,
-    sdkRange: typeof item.sdkRange === "string" ? item.sdkRange : ">=2.0.0 <3.0.0",
+    sdkRange: typeof item.sdkRange === "string" ? item.sdkRange : ">=3.0.0 <4.0.0",
     displayMode: item.displayMode,
     accentPreset: item.accentPreset,
     category: item.category,

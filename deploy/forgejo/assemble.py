@@ -22,7 +22,7 @@ def put(archive, path, data):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def layer(files, deps):
+def layer(files, deps, prefix="app/"):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for expected in files:
@@ -37,7 +37,7 @@ def layer(files, deps):
                 member.type, member.linkname = tarfile.SYMTYPE, expected["target"]
                 archive.addfile(member)
             else:
-                src = Path(path.removeprefix("app/"))
+                src = Path(path.removeprefix(prefix))
                 if "node_modules" in src.parts:
                     src = deps / src
                 elif path == "sign.mjs":
@@ -74,7 +74,8 @@ def build(base, root, output, image, spec):
             paths.append(expected[7:] + "/layer.tar")
             put(out, paths[-1], data)
         if spec:
-            data = layer(spec["files"], Path(spec["deps"]))
+            prefix = spec.get("prefix", "app/")
+            data = layer(spec["files"], Path(spec["deps"]), prefix)
             ids.append(digest(data))
             paths.append(ids[-1][7:] + "/layer.tar")
             put(out, paths[-1], data)

@@ -5,7 +5,7 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { expectedFiles } from "./production.mjs";
+import { expectedBuilderFiles, expectedFiles } from "./production.mjs";
 
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const digest = (b) => `sha256:${hash(b)}`;
@@ -88,6 +88,30 @@ export function components(tag, pins) {
         assert(!config.Healthcheck);
         assert.deepEqual(config.Volumes ?? {}, {});
         assert.equal(config.WorkingDir ?? "", base.WorkingDir ?? "");
+      },
+    },
+    {
+      key: "builder",
+      base: "node",
+      file: "builder.tar",
+      image: `daydream-hotel-builder:${tag}`,
+      dockerfile: "deploy/forgejo/Dockerfile.builder",
+      files: expectedBuilderFiles,
+      checkRuntime(config, base) {
+        assert.equal(config.User, "65534:65534");
+        assert.equal(config.WorkingDir, "/src");
+        assert.deepEqual(config.Entrypoint, [
+          "node",
+          "/opt/daydream-builder/deploy/forgejo/compile-miniapp.mjs",
+        ]);
+        assert.equal(config.Cmd?.length ?? 0, 0);
+        assert.deepEqual(config.Env, [
+          ...base.Env,
+          "NODE_ENV=production",
+          "DAYDREAM_BUILDER_ROOT=/opt/daydream-builder",
+        ]);
+        assert(!config.Healthcheck);
+        assert.deepEqual(config.Volumes ?? {}, {});
       },
     },
     { key: "postgres", base: "postgres", image: "postgres:17-alpine", file: "postgres.tar" },
@@ -343,9 +367,15 @@ export function verifyArchive(archive, image, platform, bases, expected) {
     if (i < prefix.length) {
       assert.equal(observed, prefix[i]);
       if (!["rauthy", "forgejo"].includes(spec.base))
-        walk(data, (key) =>
-          assert(key !== "app" && !key.startsWith("app/"), "Unexpected base build output"),
-        );
+        walk(data, (key) => {
+          assert(key !== "app" && !key.startsWith("app/"), "Unexpected base build output");
+          if (spec.key === "builder") {
+            assert(
+              key !== "opt/daydream-builder" && !key.startsWith("opt/daydream-builder/"),
+              "Unexpected base build output",
+            );
+          }
+        });
     } else {
       inspectLayer(data, entries, actual);
       console.log("Application layer", i, "actual", observed, "expected", ids[i]);

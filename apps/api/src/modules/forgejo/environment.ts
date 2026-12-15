@@ -26,8 +26,8 @@ const settings = z
         adminToken: secret,
         publisherToken: secret,
         publisherId: z.string().regex(/^[1-9]\d*$/),
-        builderDigest: z.string().min(1),
-        workflowDigest: z.string().min(1),
+        builderDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        workflowDigest: z.string().regex(/^[a-f0-9]{64}$/),
         oidcSourceId: z.number().int().positive().optional(),
       })
       .strict(),

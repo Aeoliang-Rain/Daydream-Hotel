@@ -4,9 +4,11 @@ import type {
   CommandsPolicyDiff,
   EgressReceivesType,
   EgressSendsCategory,
+  LocationPermissionLevel,
   NetEndpointDeclaration,
   NetPermissions,
   NetPolicyDiff,
+  PermissionId,
 } from "@daydream/contracts";
 import { diffCommandsPolicies, diffNetPolicies } from "@daydream/contracts";
 import {
@@ -18,8 +20,17 @@ import {
   DialogFooter,
   DialogTitle,
 } from "@daydream/ui";
+import { Radio, RadioGroup } from "@fluentui/react-components";
+import { useEffect, useState } from "react";
+import { permissionLabel } from "./PermissionLedger.js";
 
-export type ConsentDecision = "granted" | "revoked";
+export type ConsentDecision = "granted" | "granted_once" | "denied" | "revoked";
+
+export type ConsentMode = "net" | "commands" | "permission" | PermissionId;
+
+export type ConsentDecisionResult =
+  | ConsentDecision
+  | { decision: ConsentDecision; precision?: LocationPermissionLevel | null };
 
 export type ConsentProvenance =
   | { kind: "source"; commitSha?: string }
@@ -28,6 +39,7 @@ export type ConsentProvenance =
 
 export interface ConsentNetView {
   endpoints: readonly NetEndpointDeclaration[];
+  rationale?: string | null;
   previous?: NetPermissions | null;
   diff?: NetPolicyDiff | null;
 }
@@ -44,15 +56,35 @@ export interface ConsentCommandsView {
 
 export interface ConsentDialogProps {
   open?: boolean;
-  mode: "net" | "commands";
+  mode: ConsentMode;
   appName: string;
   appVersion?: string;
   sandbox?: boolean;
   provenance?: ConsentProvenance;
+  permission?: PermissionId;
+  rationale?: string | null;
+  locationLevel?: LocationPermissionLevel;
   net?: ConsentNetView;
   commands?: ConsentCommandsView;
-  onDecision: (decision: ConsentDecision) => void;
+  onDecision: (decision: ConsentDecision, precision?: LocationPermissionLevel) => void;
   onOpenChange?: (open: boolean) => void;
+}
+
+const DIALOG_PERMISSION_TITLES: Partial<Record<PermissionId, string>> = {
+  "media.microphone": "麦克风",
+  "media.camera": "摄像头",
+  location: "位置信息（定位）",
+  "storage.vault": "本地加密储存仓",
+  "audio.background": "后台音频（后台播放）",
+  notifications: "通知提醒（通知）",
+  "clipboard.read": "剪贴板读取（读取剪贴板）",
+  "net.egress": "受控联网（网络访问）",
+  "compute.commands": "WASI 计算命令（计算命令）",
+};
+
+function dialogPermissionTitle(permission: PermissionId | undefined): string {
+  if (!permission) return "应用能力";
+  return DIALOG_PERMISSION_TITLES[permission] ?? permissionLabel(permission);
 }
 
 const SEND_LABELS: Record<EgressSendsCategory, string> = {
@@ -127,12 +159,33 @@ export function ConsentDialog({
   appVersion,
   sandbox,
   provenance,
+  permission,
+  rationale,
+  locationLevel,
   net,
   commands,
   onDecision,
   onOpenChange,
 }: ConsentDialogProps) {
+  const [precision, setPrecision] = useState<LocationPermissionLevel>(
+    locationLevel === "precise" ? "precise" : "coarse",
+  );
+  useEffect(() => {
+    setPrecision(locationLevel === "precise" ? "precise" : "coarse");
+  }, [locationLevel]);
   const effectiveProvenance: ConsentProvenance = provenance ?? { kind: "sandbox" };
+  const resolvedMode: "net" | "commands" | "permission" =
+    mode === "net" || mode === "net.egress"
+      ? "net"
+      : mode === "commands" || mode === "compute.commands"
+        ? "commands"
+        : "permission";
+  const effectivePermission: PermissionId | undefined =
+    permission ?? (mode === "permission" ? undefined : (mode as PermissionId));
+  const manifestLocationLevel: LocationPermissionLevel =
+    locationLevel === "precise" ? "precise" : "coarse";
+  const effectivePrecision: LocationPermissionLevel =
+    manifestLocationLevel === "precise" ? precision : "coarse";
   const endpoints = net?.endpoints ?? [];
   const netDiff =
     net?.diff ??
@@ -170,6 +223,30 @@ export function ConsentDialog({
   const removedCommands = previousCommands.filter((command) =>
     removedCommandIds.includes(command.id),
   );
+  const heading =
+    resolvedMode === "net"
+      ? "网络出口授权"
+      : resolvedMode === "commands"
+        ? "计算命令授权"
+        : `权限请求：${dialogPermissionTitle(effectivePermission)}`;
+  const displayedRationale =
+    typeof rationale === "string" && rationale.length > 0
+      ? rationale
+      : resolvedMode === "net" && typeof net?.rationale === "string" && net.rationale.length > 0
+        ? net.rationale
+        : null;
+
+  const decide = (decision: ConsentDecision) => {
+    if (
+      resolvedMode === "permission" &&
+      effectivePermission === "location" &&
+      (decision === "granted" || decision === "granted_once")
+    ) {
+      onDecision(decision, effectivePrecision);
+      return;
+    }
+    onDecision(decision);
+  };
 
   return (
     <Dialog
@@ -197,15 +274,73 @@ export function ConsentDialog({
         <DialogDescription>
           <div className="max-h-96 space-y-3 overflow-y-auto pr-1 text-sm">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">
-                {mode === "net" ? "网络出口授权" : "计算命令授权"}
-              </span>
+              <span className="font-medium">{heading}</span>
               <Badge variant="outline">{provenanceLabel(effectiveProvenance)}</Badge>
             </div>
             <p className="text-xs text-muted-foreground">
               小程序将在你明确允许后访问下列声明的能力；你可以随时在应用权限面板中撤销授权。
             </p>
-            {mode === "net" ? (
+            {displayedRationale && resolvedMode !== "permission" ? (
+              <p className="rounded-md bg-secondary p-2 text-xs text-muted-foreground">
+                <span className="font-medium">开发者说明：</span>
+                <span>{displayedRationale}</span>
+              </p>
+            ) : null}
+            {resolvedMode === "permission" ? (
+              <div className="space-y-3">
+                <div className="space-y-1 rounded-md border border-border p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">
+                      {dialogPermissionTitle(effectivePermission)}
+                    </span>
+                    {effectivePermission &&
+                    dialogPermissionTitle(effectivePermission) !==
+                      permissionLabel(effectivePermission) ? (
+                      <span className="text-xs text-muted-foreground">
+                        {permissionLabel(effectivePermission)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    <span className="font-medium">开发者说明：</span>
+                    <span>
+                      {rationale && rationale.length > 0
+                        ? rationale
+                        : "小程序请求使用此能力，请确认是否允许。"}
+                    </span>
+                  </p>
+                  {effectivePermission === "location" ? (
+                    manifestLocationLevel === "precise" ? (
+                      <div className="space-y-2 pt-2">
+                        <div className="text-xs font-medium">定位精度</div>
+                        <RadioGroup
+                          aria-label="定位精度"
+                          layout="horizontal"
+                          value={effectivePrecision}
+                          onChange={(_, data) => {
+                            if (data.value === "precise") {
+                              setPrecision("precise");
+                            } else if (data.value === "coarse") {
+                              setPrecision("coarse");
+                            }
+                          }}
+                        >
+                          <Radio value="precise" label="精确位置" />
+                          <Radio value="coarse" label="大致位置" />
+                        </RadioGroup>
+                        <p className="text-xs text-muted-foreground">
+                          可在此直接降级为大致位置；精确位置会返回设备原始定位结果。
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="pt-2 text-xs text-muted-foreground">
+                        该小程序仅声明大致位置，无法选择精确位置。
+                      </p>
+                    )
+                  ) : null}
+                </div>
+              </div>
+            ) : resolvedMode === "net" ? (
               <div className="space-y-3">
                 <p
                   role="note"
@@ -387,11 +522,14 @@ export function ConsentDialog({
           </div>
         </DialogDescription>
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onDecision("revoked")}>
+          <Button type="button" variant="outline" onClick={() => decide("denied")}>
             拒绝
           </Button>
-          <Button type="button" onClick={() => onDecision("granted")}>
-            允许
+          <Button type="button" variant="outline" onClick={() => decide("granted_once")}>
+            仅本次允许
+          </Button>
+          <Button type="button" onClick={() => decide("granted")}>
+            长期允许
           </Button>
         </DialogFooter>
       </DialogContent>

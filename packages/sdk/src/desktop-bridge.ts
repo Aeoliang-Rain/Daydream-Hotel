@@ -4,6 +4,9 @@ import type {
   InstanceProbeRequest,
   InstanceProbeResult,
   InstanceProfile,
+  LocationPermissionLevel,
+  PermissionId,
+  PermissionState,
   RepoOperationProgressEvent,
 } from "@daydream/contracts";
 
@@ -29,9 +32,24 @@ export interface NativeShareQuarantineTicket {
 }
 
 export type NativeHostInboundEvent =
-  | { kind: "share_quarantined"; generation: number; ticket: NativeShareQuarantineTicket }
-  | { kind: "chat_ws_frame"; generation: number; socketId: string; payloadJson: string }
-  | { kind: "chat_ws_closed"; generation: number; socketId: string; code: number; reason: string }
+  | {
+      kind: "share_quarantined";
+      generation: number;
+      ticket: NativeShareQuarantineTicket;
+    }
+  | {
+      kind: "chat_ws_frame";
+      generation: number;
+      socketId: string;
+      payloadJson: string;
+    }
+  | {
+      kind: "chat_ws_closed";
+      generation: number;
+      socketId: string;
+      code: number;
+      reason: string;
+    }
   | {
       kind: "connection_invalidated";
       oldGeneration: number;
@@ -74,8 +92,188 @@ export type MiniAppEgressErrorCode =
   | "RATE_LIMITED";
 
 export type MiniAppEgressResult =
-  | { ok: true; status: number; headers: Record<string, string>; bodyBase64: string }
+  | {
+      ok: true;
+      status: number;
+      headers: Record<string, string>;
+      bodyBase64: string;
+    }
   | { ok: false; code: MiniAppEgressErrorCode; message: string };
+
+export type NativeVaultTier = "standard" | "protected";
+
+export interface NativeDevicePermissionEntry {
+  appKey: string;
+  permission: PermissionId;
+  state: PermissionState;
+  strikeCount: number;
+  precision: LocationPermissionLevel | null;
+  policyHash: string | null;
+  policySnapshot: unknown | null;
+  updatedAt: string;
+}
+
+export interface ListDevicePermissionsRequest {
+  expectedGeneration: number;
+  appKey?: string | null;
+}
+
+export interface SetDevicePermissionRequest {
+  expectedGeneration: number;
+  appKey: string;
+  permission: PermissionId;
+  state: PermissionState;
+  strikeCount?: number | null;
+  precision?: LocationPermissionLevel | null;
+  policyHash?: string | null;
+  policySnapshot?: unknown;
+}
+
+export interface ResetAppPermissionsRequest {
+  expectedGeneration: number;
+  appKey: string;
+}
+
+export interface ResetAppPermissionsResult {
+  reset: true;
+}
+
+export interface NativeDevicePermissionAuditEntry {
+  id: string;
+  appKey: string;
+  permission: PermissionId;
+  action: string;
+  outcome: string;
+  detail: string | null;
+  createdAt: string;
+}
+
+export interface AppendDevicePermissionAuditRequest {
+  expectedGeneration: number;
+  appKey: string;
+  permission: PermissionId;
+  action: string;
+  outcome: string;
+  detail?: string | null;
+}
+
+export interface ListDevicePermissionAuditRequest {
+  expectedGeneration: number;
+  appKey?: string | null;
+  limit?: number | null;
+}
+
+export interface VaultGetRequest {
+  expectedGeneration: number;
+  appKey: string;
+  key: string;
+  tier?: NativeVaultTier | null;
+}
+
+export interface VaultGetResult {
+  value: unknown | null;
+  version: number;
+  tier?: NativeVaultTier | null;
+  updatedAt?: string | null;
+  expiresAt?: number | null;
+}
+
+export interface VaultSetRequest {
+  expectedGeneration: number;
+  appKey: string;
+  key: string;
+  value: unknown;
+  tier?: NativeVaultTier | null;
+  expectedVersion?: number | null;
+  ifAbsent?: boolean | null;
+  ttlMs?: number | null;
+}
+
+export interface VaultSetResult {
+  key: string;
+  version: number;
+  tier: NativeVaultTier;
+  plaintextBytes: number;
+  updatedAt: string;
+  expiresAt: number | null;
+}
+
+export interface VaultDeleteRequest {
+  expectedGeneration: number;
+  appKey: string;
+  key: string;
+  tier?: NativeVaultTier | null;
+  expectedVersion?: number | null;
+}
+
+export interface VaultDeleteResult {
+  deleted: boolean;
+}
+
+export interface VaultListRequest {
+  expectedGeneration: number;
+  appKey: string;
+  prefix?: string | null;
+  tier?: NativeVaultTier | null;
+  limit?: number | null;
+  cursor?: string | null;
+}
+
+export interface VaultEntrySummary {
+  key: string;
+  tier: NativeVaultTier;
+  version: number;
+  plaintextBytes: number;
+  updatedAt: string;
+  expiresAt: number | null;
+}
+
+export interface VaultListResult {
+  items: VaultEntrySummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface VaultStatsRequest {
+  expectedGeneration: number;
+  appKey: string;
+}
+
+export interface VaultStatsResult {
+  keyCount: number;
+  totalPlaintextBytes: number;
+  maxKeys: number;
+  maxTotalBytes: number;
+  maxEntryBytes: number;
+  protectedUnlocked: boolean;
+  vaultEpoch: number;
+}
+
+export interface VaultUnlockProtectedRequest {
+  expectedGeneration: number;
+  appKey: string;
+  appName: string;
+}
+
+export interface VaultUnlockProtectedResult {
+  unlocked: true;
+  expiresInMs: number;
+}
+
+export interface VaultLockProtectedRequest {
+  expectedGeneration: number;
+  appKey: string;
+}
+
+export interface VaultClearRequest {
+  expectedGeneration: number;
+  appKey: string;
+}
+
+export interface VaultClearResult {
+  cleared: true;
+  vaultEpoch: number;
+}
 
 // biome-ignore format: Preserve the published host interface.
 export interface DaydreamNativeHostBridge {
@@ -151,6 +349,28 @@ export interface DaydreamNativeHostBridge {
     expectedGeneration: number
   ): Promise<{ ticket: NativeShareQuarantineTicket; bytesBase64: string }>;
   discardQuarantinedShare(capToken: string, quarantineId: string, expectedGeneration: number): Promise<void>;
+  listDevicePermissions(capToken: string, req: ListDevicePermissionsRequest): Promise<NativeDevicePermissionEntry[]>;
+  setDevicePermission(capToken: string, req: SetDevicePermissionRequest): Promise<NativeDevicePermissionEntry>;
+  resetAppPermissions(capToken: string, req: ResetAppPermissionsRequest): Promise<ResetAppPermissionsResult>;
+  appendDevicePermissionAudit(
+    capToken: string,
+    req: AppendDevicePermissionAuditRequest
+  ): Promise<NativeDevicePermissionAuditEntry>;
+  listDevicePermissionAudit(
+    capToken: string,
+    req: ListDevicePermissionAuditRequest
+  ): Promise<NativeDevicePermissionAuditEntry[]>;
+  vaultGet(capToken: string, req: VaultGetRequest): Promise<VaultGetResult>;
+  vaultSet(capToken: string, req: VaultSetRequest): Promise<VaultSetResult>;
+  vaultDelete(capToken: string, req: VaultDeleteRequest): Promise<VaultDeleteResult>;
+  vaultList(capToken: string, req: VaultListRequest): Promise<VaultListResult>;
+  vaultStats(capToken: string, req: VaultStatsRequest): Promise<VaultStatsResult>;
+  vaultUnlockProtected(
+    capToken: string,
+    req: VaultUnlockProtectedRequest
+  ): Promise<VaultUnlockProtectedResult>;
+  vaultLockProtected(capToken: string, req: VaultLockProtectedRequest): Promise<true>;
+  vaultClear(capToken: string, req: VaultClearRequest): Promise<VaultClearResult>;
 }
 
 type Bound<T> = T extends (cap: string, ...args: infer A) => infer R ? (...args: A) => R : T;
@@ -334,6 +554,19 @@ export function bindNativeHost(
     "inspectQuarantinedShare",
     "claimQuarantinedShareBytes",
     "discardQuarantinedShare",
+    "listDevicePermissions",
+    "setDevicePermission",
+    "resetAppPermissions",
+    "appendDevicePermissionAudit",
+    "listDevicePermissionAudit",
+    "vaultGet",
+    "vaultSet",
+    "vaultDelete",
+    "vaultList",
+    "vaultStats",
+    "vaultUnlockProtected",
+    "vaultLockProtected",
+    "vaultClear",
   ] as const;
   for (const method of methods) {
     Object.defineProperty(adapter, method, {

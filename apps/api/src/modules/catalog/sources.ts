@@ -9,6 +9,7 @@ import {
   canonicalJcs,
   computeCommandsPolicyHash,
   computeNetPolicyHash,
+  computePermissionsPolicyHash,
   parseEnvelope,
   verifyCatalog,
   verifyPackage,
@@ -290,6 +291,15 @@ async function sameScope(
   )
     return false;
   if (before.manifest.sdkRange !== next.manifest.sdkRange) return false;
+  const beforePermissions = await computePermissionsPolicyHash(
+    before.manifest.permissions,
+    wasmDigests(before.manifest),
+  );
+  const nextPermissions = await computePermissionsPolicyHash(
+    next.manifest.permissions,
+    wasmDigests(next.manifest),
+  );
+  if (beforePermissions !== nextPermissions) return false;
   const beforeNet = before.manifest.permissions.net;
   const nextNet = next.manifest.permissions.net;
   if (Boolean(beforeNet) !== Boolean(nextNet)) return false;

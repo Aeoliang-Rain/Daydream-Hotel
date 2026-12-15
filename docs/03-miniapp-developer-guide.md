@@ -1,6 +1,6 @@
-# Daydream Hotel 小程序开发者指南（SDK 2.0）
+# Daydream Hotel 小程序开发者指南（SDK 3.0）
 
-本文面向纯前端小程序作者，说明 SDK 2.0 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
+本文面向纯前端小程序作者，说明 SDK 3.0 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
 
 ## 1. 环境与工程结构
 
@@ -54,7 +54,7 @@ pnpm miniapp:build tea-time
 - 源码守卫与打包后守卫都会运行 TypeScript AST 检查，禁止使用以下全局名称：`fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、`eval`、`Function`、`require`、`Worker`、`SharedWorker`、`WebTransport`、`__DAYDREAM_BRIDGE__`。普通对象成员访问（如 `api.fetch`）和对象/接口属性名（如 `{ fetch: ... }`、`interface X { fetch: string }`）允许通过；对 `globalThis`、`window`、`self`、`top` 的受限属性访问、任意计算下标访问（如 `globalThis["fetch"]`、`globalThis[x]`）以及动态 `import(...)` 一律禁止。
 - 表单提交必须在 `onSubmit` 中调用 `preventDefault()`；浮层使用子帧自己的 `document`；清理定时器、监听器和私有 Blob；禁止直接访问宿主接口、其他插件或后端脚本。调试与运行时使用 esbuild 0.25.12 自动 JSX 与 Tailwind 4.3.5。
 
-## 2. 清单 v2 参考
+## 2. 清单 v3 参考
 
 清单为严格 JSON 对象，拒绝额外字段。以下为最小示例：
 
@@ -70,7 +70,7 @@ pnpm miniapp:build tea-time
   "accentPreset": "indigo",
   "displayMode": "standard",
   "icon": "Box",
-  "sdk": ">=2.0.0 <3.0.0",
+  "sdk": ">=3.0.0 <4.0.0",
   "wasiVersion": "none",
   "permissions": {
     "kv": true,
@@ -92,7 +92,7 @@ pnpm miniapp:build tea-time
 | `displayMode` | 枚举：`standard`（带标题栏）或 `immersive`（沉浸画布，须留出右上角宿主胶囊安全区），默认 `standard` |
 | `icon` | 枚举：`Receipt`、`Utensils`、`Lightbulb`、`Canvas`、`Film`、`Activity`、`Archive`、`Book`、`Box`、`Calendar`、`Camera`、`Cloud`、`Compass`、`File`、`Folder`、`Gift`、`Globe`、`Heart`、`Home`、`Map`、`Music`、`Palette`、`Star`、`Sun`、`Timer` |
 | `iconPaths` | 可选，最多 6 条 SVG 路径数据，每条 1 至 512 字符，仅允许路径命令字母、数字、逗号、空格和符号 |
-| `sdk` | SDK 兼容范围，允许 `>=2.0.0 <3.0.0`、`^2.x.y` 或 `2.x.y`，默认 `>=2.0.0 <3.0.0` |
+| `sdk` | SDK 兼容范围，允许 `>=3.0.0 <4.0.0`、`^3.x.y` 或 `3.x.y`，默认 `>=3.0.0 <4.0.0` |
 | `wasiVersion` | 枚举：`none`、`0.2`、`preview1`，默认 `none` |
 | `permissions` | 权限对象，见下表，默认 `{}` |
 
@@ -105,20 +105,23 @@ pnpm miniapp:build tea-time
 | `members` | `boolean` | 读取活跃成员名录 |
 | `kv` | `boolean` | 使用键值存储 |
 | `collections` | `boolean` | 使用结构化共享集合 |
-| `files` | `boolean` 或 `{ upload?: boolean; pick?: boolean }` | 受控上传与文件选择 |
-| `social` | `boolean` 或 `{ shareCard?: boolean; announce?: boolean }` | 分享卡片与动态广播 |
-| `clipboard` | `boolean` | 写入宿主剪贴板 |
-| `externalLinks` | `boolean` | 通过宿主打开 HTTPS 外链 |
-| `net` | `{ endpoints: NetEndpoint[] }` | 声明受控网络出口端点 |
+| `files` | `boolean` 或 `{ upload?: boolean }` | 受控上传 |
+| `social` | `boolean` 或 `{ announce?: boolean }` | 动态广播 |
+| `clipboard` | `true` 或 `{ write?: boolean, read?: { rationale: string } }` | 写入为普通能力，读取需要运行时同意 |
+| `audio` | `true` 或 `{ playback?: boolean, background?: { rationale: string } }` | 前台播放、后台续播 |
+| `wakeLock`、`haptics` | `boolean` | 保持亮屏、触觉反馈 |
+| `camera`、`microphone`、`vault`、`notifications` | 各自填写 `{ rationale: string }` | 持续采集、加密储存、通知 |
+| `location` | `{ level: "coarse" 或 "precise", rationale: string }` | 一次定位，用户可以降低精度 |
+| `net` | `{ endpoints: NetEndpoint[], rationale?: string }` | 声明受控网络出口端点 |
 | `commands` | `CommandDeclaration[]` | 声明 WASI CLI 计算命令 |
 
-`templates/miniapp-starter/manifest.json` 固定包含 `"sdk": ">=2.0.0 <3.0.0"`、`"wasiVersion": "none"` 与 `"permissions": { "kv": true, "members": true }`。权限变更会改变策略哈希并触发重新授权。
+`templates/miniapp-starter/manifest.json` 固定包含 `"sdk": ">=3.0.0 <4.0.0"`、`"wasiVersion": "none"` 与 `"permissions": { "kv": true, "members": true }`。权限变更会改变策略哈希并触发重新授权。
 
 ## 3. SDK API 参考
 
 ### 3.1 `@daydream/sdk`（`.` 入口）
 
-运行时导出：`SDK_VERSION`、`PROTOCOL_VERSION`、`DaydreamError`、`isDaydreamError`、`env`、`user`、`members`、`kv`、`collection`、`files`、`social`、`host`、`net`、`compute`。`SDK_VERSION` 为 `"2.0.0"`，`PROTOCOL_VERSION` 为 `2`。同时导出 TypeScript 类型：`GuestErrorCode`、`GuestErrorDetails`、`GuestErrorIssue`、`DaydreamErrorOptions`、`GuestEnvSnapshot`、`GuestLaunchContext`、`GuestAppInfo`、`GuestSafeArea`、`DeclaredEndpoint`、`FormFactor`、`ComputeProgressEvent`、`KvValue` 与各 KV 选项、`CollectionRecord`/`CollectionHandle` 与各集合选项、`FilePickOptions`/`FilesApi`、`AnnounceOptions`、`HostCapsuleOptions`/`HostConfirmOptions`/`HostClipboard`、`NetApi`/`NetRequestInit`/`NetResponse`/`NetAccessStatus`、`ComputeApi`/`ComputeRun`/`ComputeResult`/`ComputeOutput`/`ComputeProgress`/`ComputeAccessStatus`、`ActivityEventDto`、`CollectionRecordDto`、`CollectionEvent`、`CollectionAccessPolicy`、`CollectionOrderBy`、`CollectionPatchMode`、`CollectionSortType`、`CurrentUserDto`、`MemberSummary`、`GuestTheme`、`KvScope`、`PickedFile`、`UploadedFileDto`、`ShareCardRpcInput`/`ShareCardRpcResult`。公共 API 快照位于 `packages/sdk/api-snapshot.json`，由 `pnpm check:sdk-api` 校验导出键集合与排序；修改 SDK 导出必须同步更新快照。
+运行时导出：`SDK_VERSION`、`PROTOCOL_VERSION`、`DaydreamError`、`isDaydreamError`、`env`、`user`、`members`、`kv`、`collection`、`files`、`social`、`host`、`net`、`compute`、`permissions`、`vault`、`media`、`audio`、`notifications`、`location`、`clipboard`、`display`、`haptics`。`SDK_VERSION` 为 `"3.0.0"`，`PROTOCOL_VERSION` 为 `3`。同时导出 TypeScript 类型：`GuestErrorCode`、`GuestErrorDetails`、`GuestErrorIssue`、`DaydreamErrorOptions`、`GuestEnvSnapshot`、`GuestLaunchContext`、`GuestAppInfo`、`GuestSafeArea`、`DeclaredEndpoint`、`FormFactor`、`ComputeProgressEvent`、`KvValue` 与各 KV 选项、`CollectionRecord`/`CollectionHandle` 与各集合选项、`FilePickOptions`/`FilesApi`、`AnnounceOptions`、`HostCapsuleOptions`/`HostConfirmOptions`/`HostClipboard`、`NetApi`/`NetRequestInit`/`NetResponse`/`NetAccessStatus`、`ComputeApi`/`ComputeRun`/`ComputeResult`/`ComputeOutput`/`ComputeProgress`/`ComputeAccessStatus`、`ActivityEventDto`、`CollectionRecordDto`、`CollectionEvent`、`CollectionAccessPolicy`、`CollectionOrderBy`、`CollectionPatchMode`、`CollectionSortType`、`CurrentUserDto`、`MemberSummary`、`GuestTheme`、`KvScope`、`PickedFile`、`UploadedFileDto`、`ShareCardRpcInput`/`ShareCardRpcResult`。公共 API 快照位于 `packages/sdk/api-snapshot.json`，由 `pnpm check:sdk-api` 校验导出键集合与排序；修改 SDK 导出必须同步更新快照。
 
 #### `env`
 
@@ -167,12 +170,12 @@ pnpm miniapp:build tea-time
 - `host.setCapsule({ tone })`：设置宿主胶囊色调，`tone` 为 `auto | light | dark`。
 - `host.confirm({ title, body, confirmLabel?, cancelLabel?, destructive? })`：显示宿主确认框，返回是否确认。
 - `host.openExternal(url)`：仅允许 HTTPS 地址，由宿主打开。
-- `host.clipboard.writeText(text)`：写入宿主剪贴板，最长 8192 字符。
+- `host.clipboard.writeText(text)`：写入宿主剪贴板，UTF-8 编码上限 64 KiB。
 - `host.close()`：请求宿主关闭当前小程序。
 
 #### `net`
 
-- `net.getAccessStatus()`：返回 `{ available, granted, consent, endpoints, maxRequestBytes?, maxResponseBytes?, maxTimeoutMs?, maxConcurrency?, maxRatePerMin? }`。
+- `net.getAccessStatus()` 查询授权和可用端点。请在用户触发功能时调用 `net.requestAccess()`。撤销权限会中止在途请求并清理出口代理。
 - `net.requestAccess()`：向宿主发起用户授权请求，返回是否已授权。
 - `net.request(url, init?)`：受控 HTTPS 请求。`init` 支持 `method`、`headers`、`body`、`query`、`timeoutMs`、`signal`、`endpointId`、`contentType`；返回 `{ status, ok, headers, text(), json(), arrayBuffer(), blob() }`。
 
@@ -209,7 +212,7 @@ pnpm miniapp:build tea-time
 
 运行时导出：`createMockHost`、`MockHostProvider`。同时导出 `MockHost`、`MockHostConfig`、`MockKvController`、`MockCollectionsController`、`MockFilesController`、`MockNetController`、`MockComputeController`、`MockHostRecorder` 等类型。该入口用于仓库内测试与宿主适配测试，不属于小程序生产构建的共享运行时。
 
-- `createMockHost(config?)`：创建完整的内存 Protocol v2 模拟宿主。配置支持 `app`、`user`、`members`、`env`、`launch`、`capabilities`、`limits`、`theme`、`endpoints`、`kv`、`collections`、`files`、`net`、`compute`、`host`、`confirm`、`confirmResult`、`social`、`now`、`id`。
+- `createMockHost(config?)`：创建完整的内存 Protocol v3 模拟宿主。配置支持 `app`、`user`、`members`、`env`、`launch`、`capabilities`、`limits`、`theme`、`endpoints`、`kv`、`collections`、`files`、`net`、`compute`、`host`、`confirm`、`confirmResult`、`social`、`now`、`id`。
 - 返回的 `MockHost` 提供控制器：`kv`、`collections`、`files`、`net`、`compute`、`host`、`social`、`env`、`theme`、`controls`、`requests`、`collectionEvents`、`endpoints`、`limits`、`capabilities`，以及 `rpc`、`emitControl`、`dispatchControl`、`setVisibility`、`setTheme`、`setEnv`、`triggerBeforeUnmount`、`emitCollectionEvent`、`emitComputeProgress`、`emitInvalidate`、`attachControlSink`、`runtimeInit`、`connect`、`reset`。
 - `<MockHostProvider host={mock} client?>{children}</MockHostProvider>`：提供 React Query 客户端并把 SDK 运行时连接到 `mock`，组件卸载时恢复原运行环境。常见测试写法：
 
@@ -321,18 +324,18 @@ KV 支持三种作用域：
 
 ### 5.2 子帧外授权与策略哈希变更
 
-网络授权由宿主在子帧之外的授权对话框（out-of-iframe consent）完成，不会把 `<iframe>` 内部的点击当作有效同意。授权记录通过 `miniapp_consents` 表按 `userId + appSlug + scopeKind` 唯一保存，`scopeKind` 为 `net` 或 `commands`，记录 `policyHash`、`policySnapshot`、`decision`（`granted` 或 `revoked`）与时间。
+用户在小程序内操作后，宿主在子帧外展示请求用途、目标端点和策略变化。授权决定与策略快照按实例、用户和应用保存在本机。
 
 - 策略哈希按规范化端点（`id`、`origin`、`paths`、`methods`、`purpose`、`sends`、`receives` 排序）计算，使用 SHA-256 与领域分隔前缀 `daydream-net-policy-v1`。
 - 清单的端点集合或任一字段变化都会改变策略哈希，旧授权自动失效并要求重新授权。授权对话框会展示 `added`、`modified`、`removed` 的端点差异，用户可再次选择允许或拒绝。
-- `net.getAccessStatus()` 返回当前可用性、授权决定和端点列表；`net.requestAccess()` 触发授权对话框。未授权时调用 `net.request` 返回 `NET_CONSENT_REQUIRED`，用户撤销后返回 `NET_CONSENT_REVOKED`。用户可随时在权限面板撤销，撤销会在请求在途时中止并清理出口代理。
+- `net.getAccessStatus()` 查询授权和可用端点。请在用户触发功能时调用 `net.requestAccess()`。撤销权限会中止在途请求并清理出口代理。
 
 ### 5.3 请求规则与配额
 
 - 仅允许 `https://` 地址；URL 最长 4096 字符，禁止用户信息、片段、显式端口、反斜杠、控制字符与路径穿越。请求必须匹配已声明的 `origin + path + method`，否则返回 `NET_NOT_DECLARED` 或 `NET_BLOCKED`。
 - 请求头白名单：`accept`、`accept-language`、`content-type`、`authorization`、`if-none-match`、`if-modified-since`，以及符合安全命名规则的 `x-*` 头（禁止敏感代理、认证、Cookie、主机等段）；响应头只暴露 `content-type`、`content-length`、`etag`、`last-modified`、`cache-control`、`retry-after` 与安全 `x-*` 头，`set-cookie` 永不透传。
 - 请求体上限 1 MiB（`1_048_576` 字节），响应体上限 8 MiB（`8_388_608` 字节），单次超时上限 15000 ms（默认 10000 ms），并发上限 4，速率上限每分钟 60 次。
-- 出口审计只记录元数据，通过 `POST /api/v1/miniapps/{appSlug}/egress-audit` 与 `GET /api/v1/miniapps/{appSlug}/egress-audit` 管理，不保存请求/响应正文。
+- 本机审计保留操作结果和必要的端点元数据，不记录请求正文、响应正文或凭据。
 
 ### 5.4 原生与 Web 双路径出口
 
@@ -478,8 +481,7 @@ KV 支持三种作用域：
 | 计算命令 | 最多 16 条声明；每命令最多 16 个参数；超时 100 至 30000 ms；内存 1 至 1024 页；stdin 经 RPC 1 MiB；stdout 8 MiB；stderr 256 KiB；输出文件最多 16 个、每个最大 16 MiB；VFS 工作集 16 MiB |
 | WASM 资产 | 最多 8 个，合计最多 4 MiB（`4_194_304` 字节），单模块内存页合计不超过 1024 |
 | 存储写入限流 | 每用户每小程序 120 次/分钟 |
-| 授权同意写入限流 | 每用户每小程序 30 次/分钟 |
-| 出口审计写入限流 | 每用户每小程序 120 次/分钟；每个用户与小程序保留最近 100 条，查询返回最近 50 条 |
+| 本机审计 | 每个用户与应用分区最多保留最近 200 条元数据 |
 | 上传与会话限流 | 文件上传 30 次/5 分钟；身份入口 60 次/5 分钟；账号登录 12 次/5 分钟；邀请注册 5 次/10 分钟；口令修改 8 次/10 分钟；Passkey 20 次/5 分钟；每类限流桶最多 4096 个键 |
 | 构建产物 | 清单 16 KiB；脚本 512 KiB；样式 256 KiB；WASM 最多 8 个合计 4 MiB；清单注册表最多 64 项、256 KiB |
 
@@ -502,3 +504,41 @@ pnpm miniapp:publish tea-time --dir <活动目录> --expected-registry-sha256 <�
 首次发布按需指定 `--seed-from` 指向已审核的有效清单目录。需要签名时只在离线构建机配置 `PLUGIN_SIGNING_PRIVATE_KEY_FILE`，运行时配置 `PLUGIN_SIGNING_PUBLIC_KEY`；保留不可变发布目录，回滚时一并核验清单与签名。
 
 提交前核对单盒变更、静态依赖、双主题、小屏与安全区、键盘操作、失败重载、清空后图片和卸载后深链。执行 `pnpm check:sdk-api`、`pnpm lint`、`pnpm typecheck` 与相关测试；所有发布产物与构建缓存均不得提交。
+
+## 9. 从 SDK 2 迁移到 SDK 3
+
+将清单的 `sdk` 更新为 `">=3.0.0 <4.0.0"`，用新版工具重新构建并签名。移除 `files.pick`、`social.shareCard` 和 `externalLinks` 等旧声明。文件选择、分享卡片、打开外链、单次拍照或录音、屏幕共享由宿主逐次处理。上传文件仍需 `files.upload`。KV 与集合沿用 Storage v2。
+
+### 9.1 按操作申请权限
+
+普通能力在声明后默认可用，用户可以禁用。选择器和授权提示需要最近一次真实交互，每个手势只能用一次。不要在加载时请求权限。在具体按钮事件中执行请求，捕获拒绝或设备不可用的错误。
+
+```ts
+import { permissions, location } from "@daydream/sdk";
+
+// 清单中声明 location.level 和 location.rationale
+async function locateNearby() {
+  const state = await permissions.request("location", { desiredPrecision: "coarse" });
+  if (!state.granted) return null;
+  return location.getCurrentPosition({ desiredAccuracy: "coarse" });
+}
+```
+
+可用 `permissions.query`、`queryAll` 与变更订阅刷新界面。连续拒绝两次后，宿主返回 `PERMISSION_DENIED_PERMANENTLY`。用户主动点击设置入口时可调用 `permissions.openSettings`。定位以声明、授权、请求三者中最低的精度为准，后台不提供位置。
+
+### 9.2 数据和资源的生命周期
+
+- `vault.set` 和 `vault.get` 管理本机加密数据。支持版本检查、过期时间与 `protected` 档。高敏操作由宿主确认，切后台时重新锁定。清空储存仓会轮换密钥。
+- 实时麦克风、摄像头和屏幕共享由宿主采集。应用退到后台时停止或挂起采集。通过胶囊可以断流或静音。后台播放需要单独授权。设备缺少能力时应允许用户继续使用其余功能。
+- `notifications.schedule` 接受 1 秒至 24 小时的延迟。可通过 `listScheduled` 和 `cancel` 管理本机计划。离开宿主后不保证送达。
+- 本地调试时，`createMockHost` 支持开启 `permissions.enforceGesture`，用 `triggerUserGesture()`、`permissions.revoke()` 和 `setVisibility(false)` 验证用户交互、撤销与后台行为。卸载调试包或清空沙盒会擦除其本地权限、审计和加密数据。
+
+## 10. Forgejo 仓库发布流程
+
+在平台创建小程序仓库时，系统会自动初始化独立的起始骨架，包含 `manifest.json`、`package.json`、`index.tsx`、独立 `tsconfig.json`、`LICENSE`、`.gitignore` 以及逐字节固定的 `.forgejo/workflows/release.yml`。创建者默认被写入 `v*` 标签保护白名单。无需编写自定义 `build.mjs` 或任何构建脚本；构建入口由受控平台固定为 `index.tsx` 与 `manifest.json`，源码树中的 `build.mjs` 不会被执行。保持清单 `slug` 与仓库名一致，版本号与推送的标签一致。
+
+桌面端通过本机回环 Git 中继使用短时凭据推送，写入凭据严格限定为三类引用范围：`refs/heads/feat/`（`feat/*` 功能分支）、`refs/heads/main`（`main` 主干分支）、`refs/tags/v`（`v*` 严格语义化版本标签）。`main` 禁止删除；`v*` 标签仅允许从全零旧对象创建新标签，禁止覆盖、删除、前导零、非法预发布段和非严格 SemVer 名称。一次推送中的重复引用、越界引用或混用 40 位与 64 位对象 ID 均会被拒绝。中继与 API 仅接受原生客户端，禁止浏览器 Cookie、Origin 或预检请求头。
+
+可选外部 npm 依赖必须锁定在本盒 `pnpm-lock.yaml`（v9.0，lockfileVersion 9.0）中，带有精确的 `sha512-...` SRI 完整性值，且依赖图必须全部可达。禁止 `overrides`、生命周期脚本、Git/路径/链接来源，也禁止覆盖 `react`、`react-dom`、`@fluentui/*`、`@daydream/*` 等共享运行时。执行器采用两阶段离线流程：宿主阶段按注册表 HTTPS 来源白名单、重定向白名单和逐来源私有地址清单拉取并校验 SRI，未配置 `EXTERNAL_NPM_REGISTRY_ORIGIN` 时按失败关闭原则直接拒绝；容器阶段在只读挂载的离线环境中完成内容校验与物化。禁止压缩传输、路径穿越、`node_modules` 夹带、符号链接、硬链接、PAX linkpath 与 whiteout；外部依赖的脚本与样式同样接受 AST、令牌与零 Emoji 检查。
+
+可选 WASI 采用双模式（`.wat` 源码编译与 `.wasm` 声明式校验）。配置 `wasiVersion` 为 `0.2` 或 `preview1`、在能力中声明 `wasi.compute`，并在 `wasi.modules` 中声明唯一模块。源码模式提交 `.wat`：构建阶段使用固定版本的 `jco` 解析编译，仅允许受控 WASI 导入，内存上限不超过 1024 页。预编译模式提交 `.wasm`：`0.2` 可为组件或核心模块并核验 8 字节魔数，组件在冻结阶段降级为核心模块；`preview1` 仅接受核心模块。两种模式均执行导入白名单、内存页上限、大小上限和 `WebAssembly.validate` 校验，`wasiVersion: "none"` 时不得携带 `wasi` 配置。发布产物仅包含受控的 `entry.js`、`style.css` 与声明输出的 `wasi/*.wasm`。

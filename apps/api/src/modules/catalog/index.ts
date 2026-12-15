@@ -110,6 +110,16 @@ export function catalogRoutes(co: Coordinator, sources: Source[] = []) {
   });
   return router;
 }
+export async function internalBuildContext(co: Coordinator, req: Request) {
+  const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
+  try {
+    return Response.json(await co.buildContext(req), { status: 200, headers });
+  } catch (e) {
+    if (e instanceof Error && e.message === "AMBIGUOUS_OR_MISSING_PRODUCER_JOB")
+      return Response.json({ ok: false, error: { code: e.message } }, { status: 409, headers });
+    throw e;
+  }
+}
 export async function internalDraft(co: Coordinator, req: Request) {
   noBrowser(req);
   try {

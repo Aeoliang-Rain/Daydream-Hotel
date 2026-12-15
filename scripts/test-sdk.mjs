@@ -1507,8 +1507,8 @@ async function sdkV2Tests() {
     social,
     user,
   } = sdkIndex;
-  assert.equal(SDK_VERSION, "2.0.0");
-  assert.equal(PROTOCOL_VERSION, 2);
+  assert.equal(SDK_VERSION, "3.0.0");
+  assert.equal(PROTOCOL_VERSION, 3);
   for (const name of [
     "DaydreamError",
     "PROTOCOL_VERSION",
@@ -2259,7 +2259,7 @@ async function sdkV2Tests() {
     assert.equal(hostA.host.clipboardText, "copy text");
     assert.deepEqual(hostA.host.clipboardWrites, ["copy text"]);
     await assert.rejects(
-      () => host.clipboard.writeText("x".repeat(8193)),
+      () => host.clipboard.writeText("x".repeat(65537)),
       (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
     );
     await host.close();
@@ -2438,6 +2438,70 @@ async function sdkV2Tests() {
   } finally {
     restoreC();
   }
-  console.log("SDK 2.0 runtime, testing host, bridge bindings and security boundaries passed");
+  console.log("SDK 3.0 runtime, testing host, bridge bindings and security boundaries passed");
 }
 await sdkV2Tests();
+
+{
+  let now = Date.now();
+  const mock = sdkTesting.createMockHost({
+    app: { slug: "probe", name: "Probe" },
+    permissions: {
+      enforceGesture: true,
+      declared: ["media.camera", "location", "storage.vault", "notifications"],
+      granted: ["location", "storage.vault", "notifications"],
+      locationLevel: "precise",
+      locationPrecision: "coarse",
+      promptHandler: () => false,
+    },
+    now: () => now,
+  });
+  const restore = mock.connect();
+  try {
+    const { permissions, vault, location, notifications } = sdkIndex;
+    assert.equal((await permissions.query("media.microphone")).state, "not_declared");
+    await assert.rejects(permissions.request("media.camera"), { code: "USER_GESTURE_REQUIRED" });
+    for (const code of ["PERMISSION_DENIED_ONCE", "PERMISSION_DENIED_PERMANENTLY"]) {
+      mock.triggerUserGesture();
+      await assert.rejects(permissions.request("media.camera"), { code });
+      await assert.rejects(permissions.request("media.camera"), { code: "USER_GESTURE_REQUIRED" });
+    }
+    assert.equal((await permissions.query("media.camera")).strikeCount, 2);
+    mock.triggerUserGesture();
+    assert.equal(
+      (await permissions.request("location", { desiredPrecision: "precise" })).precision,
+      "coarse",
+    );
+    const locate = () => location.getCurrentPosition({ desiredAccuracy: "precise" });
+    const first = await locate();
+    assert.equal(first.precision, "coarse");
+    assert.deepEqual(await locate(), first);
+    await mock.setVisibility(false);
+    await assert.rejects(locate(), { code: "MEDIA_SUSPENDED_BACKGROUND" });
+    await mock.setVisibility(true);
+    const entry = await vault.set("record", { count: 1 }, { ifAbsent: true, ttlMs: 2000 });
+    assert.equal(entry.version, 1);
+    assert.deepEqual((await vault.get("record")).value, { count: 1 });
+    await assert.rejects(vault.set("record", {}, { expectedVersion: 2 }), {
+      code: "CONFLICT_VERSION",
+    });
+    now += 2500;
+    assert.equal((await vault.get("record")).value, null);
+    await vault.set("other", "stored");
+    await vault.clear();
+    assert.equal((await vault.stats()).keyCount, 0);
+    const note = { title: "Room", body: "Ready", delayMs: 1000 };
+    await assert.rejects(notifications.schedule({ ...note, delayMs: 999 }), {
+      code: "VALIDATION_FAILED",
+    });
+    const scheduled = await notifications.schedule(note);
+    assert.equal((await notifications.listScheduled())[0].id, scheduled.id);
+    assert.equal((await notifications.cancel(scheduled.id)).cancelledCount, 1);
+    assert.deepEqual(await notifications.listScheduled(), []);
+  } finally {
+    restore();
+  }
+  console.log(
+    "SDK 3 gestures, two denials, location precision, vault expiry and notifications passed",
+  );
+}

@@ -90,10 +90,34 @@ const component =
 
 function cssText(value) {
   return value
+    .replace(/\r\n?|\f/g, "\n")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\\([a-f\d]{1,6})\s?|\\([^\r\n])/gi, (_, hex, char) =>
       hex ? String.fromCodePoint(Number.parseInt(hex, 16)) : char,
     );
+}
+function safeCssText(value, fail) {
+  try {
+    return cssText(value);
+  } catch {
+    fail("USE-TOKEN");
+  }
+}
+function checkCssPropertyName(decoded, fail) {
+  if (!decoded.startsWith("--") && !/^-?[A-Za-z][A-Za-z0-9-]*$/.test(decoded)) fail("USE-TOKEN");
+}
+
+export function assertNoExternalCssDirectives(raw, filename = "style.css") {
+  let decoded;
+  try {
+    decoded = cssText(raw);
+  } catch {
+    throw Error(`[USE-TOKEN] ${filename}`);
+  }
+  for (const text of [raw, decoded]) {
+    if (/@import/i.test(text)) throw Error(`[CSS-IMPORT] ${filename}`);
+    if (/\burl\s*\(/i.test(text.replace(vector, ""))) throw Error(`[CSS-URL] ${filename}`);
+  }
 }
 
 // Accept color-bearing shorthands by their non-color components. No color name
@@ -105,15 +129,16 @@ function tokenStyle(key, value, valid) {
   const parts = substitute(value, (name) => valid(name, allowPaint), allowPaint);
   if (parts === undefined) return false;
   if (shadow.test(key)) return /^(?:none|@(?:\s*,\s*@)*)$/i.test(parts);
-  if (parts === "@") return true;
-  if (key === "font") return /^(?:@\s+)*@(?:\s*\/\s*@)?\s+@$/.test(parts);
-  if (dimension.test(key)) return false;
-  if (/^(?:fill|stroke)$/.test(key) && parts.replace(vector, "@") === "@") return true;
-  if (/^(?:backdrop-)?filter$/.test(key) && !paintFunction.test(parts)) {
+  if (/^(?:backdrop-)?filter$/.test(key)) {
+    if (paintFunction.test(parts)) return false;
     return /^(?:none|(?:(?:blur|brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate|sepia)\([^()]*\)\s*)+)$/i.test(
       parts,
     );
   }
+  if (parts === "@") return true;
+  if (key === "font") return /^(?:@\s+)*@(?:\s*\/\s*@)?\s+@$/.test(parts);
+  if (dimension.test(key)) return false;
+  if (/^(?:fill|stroke)$/.test(key) && parts.replace(vector, "@") === "@") return true;
   if (
     (/^(?:fill|stroke)$/.test(key) || colorProperty.test(key)) &&
     !/^(?:border|scrollbar).*colors?$/.test(key)
@@ -172,29 +197,27 @@ function styles() {
   const definitions = new Map();
   const uses = [];
   function record(key, value, fail, generated = false) {
+    const decodedKey = safeCssText(key, fail).trim();
     // The compiler owns these variables. A source write could change the
     // meaning of a different utility, even when it contains no var() itself.
-    if (
-      !generated &&
-      /^--tw-(?:.*(?:color|shadow|shadow-size)|gradient-.*|leading|font-weight)$/.test(key)
-    )
-      fail("USE-TOKEN");
-    const prop = normalize(key);
+    if (!generated && decodedKey.startsWith("--tw-")) fail("USE-TOKEN");
+    const prop = normalize(decodedKey);
+    const cssProp = decodedKey.toLowerCase();
     const raw =
       value === undefined
         ? undefined
-        : cssText(value)
+        : safeCssText(value, fail)
             .replace(/\s*!important\s*$/i, "")
             .trim();
-    if (key.startsWith("--")) {
-      if (!definitions.has(key)) definitions.set(key, []);
-      definitions.get(key).push({ raw, fail });
-    } else if (controlled(prop) || (raw && paintFunction.test(raw))) {
-      uses.push({ prop, raw, fail });
+    if (decodedKey.startsWith("--")) {
+      if (!definitions.has(decodedKey)) definitions.set(decodedKey, []);
+      definitions.get(decodedKey).push({ raw, fail });
+    } else if (controlled(prop) || controlled(cssProp) || (raw && paintFunction.test(raw))) {
+      uses.push({ prop: controlled(prop) ? prop : normalize(cssProp), raw, fail });
     }
   }
   function register(rule, fail) {
-    const key = rule.params.trim();
+    const key = safeCssText(rule.params, fail).trim();
     if (
       !/^--[\w-]+$/.test(key) ||
       fluent.has(key) ||
@@ -205,14 +228,17 @@ function styles() {
     // A missing initial value (even with syntax "*") cannot certify a use.
     // Inheritance never removes the initial branch on a different element.
     const descriptors = (name) =>
-      (rule.nodes ?? []).filter((node) => node.type === "decl" && node.prop.toLowerCase() === name);
+      (rule.nodes ?? []).filter(
+        (node) =>
+          node.type === "decl" && safeCssText(node.prop, fail).trim().toLowerCase() === name,
+      );
     const initial = descriptors("initial-value");
     const inherits = descriptors("inherits");
     if (
       !initial.length ||
       !descriptors("syntax").length ||
       !inherits.length ||
-      inherits.some(({ value }) => !/^(?:false|true)$/i.test(value.trim()))
+      inherits.some(({ value }) => !/^(?:false|true)$/i.test(safeCssText(value, fail).trim()))
     )
       record(key, undefined, fail);
     for (const node of initial) record(key, node.value, fail);
@@ -245,14 +271,210 @@ function styles() {
       }
     }
   }
-  function utilities(root, fail) {
+  function expandGradientStops(value, depth = 0) {
+    if (depth > 8) return undefined;
+    const match = /var\(\s*--tw-gradient-via-stops\s*,/.exec(value);
+    if (!match) return value;
+    const open = value.indexOf("(", match.index);
+    if (open === -1) return undefined;
+    let level = 0;
+    let close = -1;
+    for (let i = open; i < value.length; i++) {
+      if (value[i] === "(") level++;
+      else if (value[i] === ")" && --level === 0) {
+        close = i;
+        break;
+      }
+    }
+    if (close === -1) return undefined;
+    const comma = match.index + match[0].length;
+    const inner = expandGradientStops(value.slice(comma, close), depth + 1);
+    if (inner === undefined) return undefined;
+    return expandGradientStops(
+      `${value.slice(0, match.index)}${inner}${value.slice(close + 1)}`,
+      depth + 1,
+    );
+  }
+  function utilityVariable(key, value, fail) {
+    let v = value;
+    const mix =
+      /^color-mix\(in oklab, (.+) (?:\d+(?:\.\d+)?%|var\(--tw-(?:(?:inset|drop|text)-)?shadow-alpha\)), transparent\)$/.exec(
+        v,
+      );
+    if (mix) v = mix[1];
+    if (
+      /^--tw-(?:(?:inset-)?shadow-color|ring(?:-offset)?-color|inset-ring-color|text-shadow-color|drop-shadow-color|gradient-(?:from|via|to))$/.test(
+        key,
+      )
+    ) {
+      record("color", v, fail, true);
+      return;
+    }
+    if (key === "--tw-shadow" || key === "--tw-inset-shadow") {
+      if (v === "0 0 #0000") return;
+      record("box-shadow", v, fail, true);
+      return;
+    }
+    if (key === "--tw-ring-shadow") {
+      const match =
+        /^var\(--tw-ring-inset,\s*\)\s+0\s+0\s+0\s+(?:calc\([\d.]+(?:px|r?em)?\s*\+\s*var\(--tw-ring-offset-width\)\)|[\d.]+(?:px|r?em)?)\s+var\(--tw-ring-color,\s*([^)]+)\)$/.exec(
+          v,
+        );
+      if (!match) fail("USE-TOKEN");
+      record("color", match[1].trim(), fail, true);
+      return;
+    }
+    if (key === "--tw-inset-ring-shadow") {
+      const match =
+        /^inset\s+0\s+0\s+0\s+[\d.]+(?:px|r?em)?\s+var\(--tw-inset-ring-color,\s*([^)]+)\)$/.exec(
+          v,
+        );
+      if (!match) fail("USE-TOKEN");
+      record("color", match[1].trim(), fail, true);
+      return;
+    }
+    if (key === "--tw-ring-offset-shadow") {
+      if (
+        !/^var\(--tw-ring-inset,\s*\)\s+0\s+0\s+0\s+var\(--tw-ring-offset-width\)\s+var\(--tw-ring-offset-color\)$/.test(
+          v,
+        )
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    if (key === "--tw-gradient-stops" || key === "--tw-gradient-via-stops") {
+      const expanded = expandGradientStops(v);
+      if (
+        expanded === undefined ||
+        expanded.split(",").some((segment) => {
+          if (!segment.trim()) return true;
+          return segment
+            .trim()
+            .split(/\s+/)
+            .some(
+              (part) =>
+                !/^var\(--tw-gradient-(?:via-stops|position|from|via|to|from-position|via-position|to-position)\)$/.test(
+                  part,
+                ),
+            );
+        })
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    if (key === "--tw-gradient-position") {
+      if (
+        !/^(?:to\s+(?:top|bottom|left|right)(?:\s+(?:top|bottom|left|right))?|[+-]?\d+(?:\.\d+)?(?:deg|rad|grad|turn))(?:\s+in\s+(?:oklab|oklch|srgb|hsl|longer\s+hue|shorter\s+hue|increasing\s+hue|decreasing\s+hue))*$/i.test(
+          v,
+        )
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    if (/^--tw-gradient-(?:from|via|to)-position$/.test(key)) {
+      if (!/^\d+(?:\.\d+)?(?:%|px|r?em)$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (
+      /^--tw-(?:backdrop-)?(?:blur|brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate|sepia)$/.test(
+        key,
+      )
+    ) {
+      if (paintFunction.test(v) || color.test(v)) fail("USE-TOKEN");
+      v = v.replace(/var\((--blur-[\w-]+)\)/g, (match, name) => {
+        const length = design.theme.get([name]);
+        return typeof length === "string" && /^\d+(?:\.\d+)?px$/.test(length) ? length : match;
+      });
+      record("filter", v, fail, true);
+      return;
+    }
+    if (key === "--tw-drop-shadow-size" || key === "--tw-drop-shadow") {
+      v = v.replace(/var\(--tw-drop-shadow-color,\s*(.+)\)\)$/, "$1)");
+      record("filter", v, fail, true);
+      return;
+    }
+    if (key === "--tw-font-weight") {
+      record("font-weight", v, fail, true);
+      return;
+    }
+    if (key === "--tw-leading") {
+      if (/^var\(--leading-(?:tight|snug|normal|relaxed|loose)\)$/.test(v)) return;
+      record("line-height", v, fail, true);
+      return;
+    }
+    if (key === "--tw-tracking") {
+      if (/^var\(--tracking-(?:tighter|tight|normal|wide|wider|widest)\)$/.test(v)) return;
+      fail("USE-TOKEN");
+    }
+    if (/^--tw-(?:space|divide)-[xy]-reverse$/.test(key)) {
+      if (!/^[01]$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (/^--tw-(?:border|outline)-style$/.test(key)) {
+      if (!/^(?:solid|dashed|dotted|double|none|hidden)$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (key === "--tw-ring-inset") {
+      if (!/^(?:inset|initial)$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (key === "--tw-ring-offset-width") {
+      if (!/^\d+(?:\.\d+)?(?:px|r?em)$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (/^--tw-(?:shadow|inset-shadow|drop-shadow)-alpha$/.test(key)) {
+      if (!/^\d+(?:\.\d+)?%$/.test(v)) fail("USE-TOKEN");
+      return;
+    }
+    if (
+      /^--tw-(?:ordinal|slashed-zero|numeric-figure|numeric-spacing|numeric-fraction)$/.test(key)
+    ) {
+      if (
+        !/^(?:initial|ordinal|slashed-zero|lining-nums|oldstyle-nums|proportional-nums|tabular-nums|diagonal-fractions|stacked-fractions)$/.test(
+          v,
+        )
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    if (/^--tw-(?:translate|scale|rotate|skew)(?:-[xyz])?$/.test(key)) {
+      if (
+        color.test(v) ||
+        paintFunction.test(v) ||
+        /\burl\s*\(/i.test(v) ||
+        !/^[0-9a-zA-Z.%+\-*/(),\s]+$/.test(v) ||
+        /\bvar\s*\(/i.test(v.replace(/var\(--spacing\)/g, ""))
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    if (/^--tw-(?:duration|ease)$/.test(key)) {
+      if (
+        color.test(v) ||
+        paintFunction.test(v) ||
+        /\burl\s*\(/i.test(v) ||
+        !/^(?:[\d.]+m?s|(?:linear|ease(?:-in|-out|-in-out)?|step-start|step-end|steps\([^()]*\)|cubic-bezier\([^()]*\))|var\(--(?:ease|default-transition-)[\w-]+\))$/.test(
+          v,
+        )
+      )
+        fail("USE-TOKEN");
+      return;
+    }
+    fail("USE-TOKEN");
+  }
+  function utilities(root, fail, { trusted = true } = {}) {
     // Only compiler output comes here. User styles (including --tw-* writes)
     // are parsed separately and cannot opt into framework defaults.
     root.walkDecls(({ prop, value, parent }) => {
-      if (parent.type === "atrule" && parent.name === "property") return;
-      if (parent.selector === ":root, :host" && prop.startsWith("--")) return;
-      let key = cssText(prop);
-      let v = cssText(value);
+      if (trusted === true && parent.type === "atrule" && parent.name === "property") return;
+      if (trusted === true && parent.selector === ":root, :host" && prop.startsWith("--")) return;
+      let key = safeCssText(prop, fail).trim();
+      checkCssPropertyName(key, fail);
+      let v = safeCssText(value, fail).trim();
+      if (trusted === false && key.startsWith("--tw-")) {
+        utilityVariable(key, v, fail);
+        return;
+      }
       if (/^--tw-(?:inset-)?shadow$/.test(key) && v === "0 0 #0000") return;
       if (key === "border-radius" && v === "0") return;
       if (
@@ -367,7 +589,244 @@ function styles() {
     verify();
     return css;
   }
-  return { record, register, collect, check, build };
+  return { record, register, collect, check, build, utilities, verify };
+}
+
+export const SAFE_AREA_CSS =
+  ":root{--dh-safe-top:env(safe-area-inset-top,0px);--dh-safe-right:env(safe-area-inset-right,0px);--dh-capsule-safe-top:calc(var(--dh-safe-top) + 52px);--dh-capsule-safe-right:calc(var(--dh-safe-right) + 148px)}";
+const twNeutralValues = new Set(
+  [
+    "0",
+    "0px",
+    "0deg",
+    "0%",
+    "1",
+    "50%",
+    "100%",
+    "0 0 #0000",
+    "0 0 0 0 #0000",
+    "initial",
+    "none",
+    "solid",
+    "normal",
+    "border-box",
+    "running",
+    "1.5",
+    "in oklab",
+    "currentcolor",
+    "transparent",
+    "#0000",
+    "false",
+    "true",
+    "100ms",
+    "0s",
+    "auto",
+    "0 0",
+    "1 1",
+    "repeat",
+    "content-box",
+    "padding-box",
+  ].map((value) => value.toLowerCase()),
+);
+function isSafeTwNeutral(prop, raw) {
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (twNeutralValues.has(normalized)) return true;
+  if (prop === "--tw-ring-offset-color" && normalized === "#fff") return true;
+  return false;
+}
+let lockedDefaults;
+function getLockedDefaults() {
+  lockedDefaults ??= (async () => {
+    const compiler = await tailwind.compile(sheet, compilerOptions);
+    return {
+      defaultNodes: new Set(parse(compiler.build([])).nodes.map((node) => node.toString())),
+      safeAreaString: parse(SAFE_AREA_CSS).nodes[0].toString(),
+    };
+  })();
+  return lockedDefaults;
+}
+export async function guardCompiledCss(css, filename = "style.css") {
+  const fail = (code) => {
+    throw Error(`[${code}] ${filename}`);
+  };
+  if (emoji.test(css)) fail("ZERO-EMOJI");
+  let decodedCss;
+  try {
+    decodedCss = cssText(css);
+  } catch {
+    fail("USE-TOKEN");
+  }
+  if (emoji.test(decodedCss)) fail("ZERO-EMOJI");
+  assertNoExternalCssDirectives(css, filename);
+  let root;
+  try {
+    root = parse(css, { from: undefined });
+  } catch {
+    fail("USE-TOKEN");
+  }
+  const { defaultNodes, safeAreaString } = await getLockedDefaults();
+  const policy = styles();
+  const selectorCandidates = (node) => {
+    const names = new Set();
+    const add = (selector) => {
+      if (typeof selector !== "string") return;
+      for (const match of selector.matchAll(/\.((?:\\(?:[a-f\d]{1,6}\s?|[^\r\n])|[\w-])+)/gi)) {
+        const name = cssText(match[1]);
+        if (name) names.add(name);
+      }
+    };
+    if (node.type === "rule") add(node.selector);
+    if (typeof node.walkRules === "function") node.walkRules((rule) => add(rule.selector));
+    return names;
+  };
+  const extractedCandidates = new Set();
+  for (const node of root.nodes ?? []) {
+    const serialized = node.toString();
+    if (defaultNodes.has(serialized) || serialized === safeAreaString) continue;
+    for (const candidate of selectorCandidates(node)) extractedCandidates.add(candidate);
+  }
+  const verifierCompiler =
+    extractedCandidates.size > 0 ? await tailwind.compile(sheet, compilerOptions) : undefined;
+  const rebuiltNodes = verifierCompiler
+    ? new Set(
+        parse(verifierCompiler.build([...extractedCandidates])).nodes.map((node) =>
+          node.toString(),
+        ),
+      )
+    : new Set();
+  let rebuildFallbacks = 0;
+  for (const node of root.nodes ?? []) {
+    const serialized = node.toString();
+    if (defaultNodes.has(serialized) || serialized === safeAreaString) continue;
+    const atName = node.type === "atrule" ? safeCssText(node.name, fail).trim() : "";
+    const atParams = node.type === "atrule" ? safeCssText(node.params, fail).trim() : "";
+    if (node.type === "atrule" && /^property$/i.test(atName)) {
+      const propName = atParams;
+      if (propName.startsWith("--tw-")) {
+        const children = node.nodes ?? [];
+        const descriptors = (name) =>
+          children.filter(
+            (child) =>
+              child.type === "decl" && safeCssText(child.prop, fail).trim().toLowerCase() === name,
+          );
+        const initial = descriptors("initial-value");
+        const inherits = descriptors("inherits");
+        const syntax = descriptors("syntax");
+        if (
+          !syntax.length ||
+          !inherits.length ||
+          inherits.some(
+            (decl) => !/^(?:false|true)$/i.test(safeCssText(decl.value, fail).trim()),
+          ) ||
+          children.some(
+            (child) =>
+              child.type !== "decl" ||
+              !["syntax", "inherits", "initial-value"].includes(
+                safeCssText(child.prop, fail).trim().toLowerCase(),
+              ),
+          ) ||
+          initial.some((decl) => !isSafeTwNeutral(propName, safeCssText(decl.value, fail)))
+        )
+          fail("USE-TOKEN");
+      } else {
+        policy.register(node, fail);
+      }
+      continue;
+    }
+    if (node.type === "atrule" && /^layer$/i.test(atName)) {
+      const layer = atParams;
+      if (/^properties$/i.test(layer)) {
+        if (!node.nodes) continue;
+        node.walkAtRules((rule) => {
+          if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+        });
+        node.walkDecls(({ prop, value }) => {
+          const decodedProp = safeCssText(prop, fail).trim();
+          const decodedVal = safeCssText(value, fail).trim();
+          if (!decodedProp.startsWith("--tw-") || !isSafeTwNeutral(decodedProp, decodedVal))
+            fail("USE-TOKEN");
+        });
+        continue;
+      }
+      if (/^theme$/i.test(layer)) {
+        if (!node.nodes) continue;
+        node.walkAtRules((rule) => {
+          if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+        });
+        node.walkDecls(({ prop, value, parent }) => {
+          const decodedProp = safeCssText(prop, fail).trim();
+          checkCssPropertyName(decodedProp, fail);
+          const decodedVal = safeCssText(value, fail).trim();
+          if (parent.selector === ":root, :host" && decodedProp.startsWith("--")) {
+            if (design.theme.get([decodedProp]) === decodedVal) return;
+          }
+          policy.record(decodedProp, value, fail, false);
+        });
+        continue;
+      }
+      if (/^utilities$/i.test(layer)) {
+        if (!node.nodes) continue;
+        node.walkAtRules((rule) => {
+          if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+        });
+        policy.utilities(node, fail, { trusted: false });
+        continue;
+      }
+      if (typeof node.walkAtRules === "function")
+        node.walkAtRules((rule) => {
+          if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+        });
+      if (typeof node.walkDecls === "function")
+        node.walkDecls(({ prop, value }) => {
+          const decodedProp = safeCssText(prop, fail).trim();
+          checkCssPropertyName(decodedProp, fail);
+          policy.record(decodedProp, value, fail, false);
+        });
+      continue;
+    }
+    if (node.type === "rule" && node.selector === ":root, :host") {
+      node.walkAtRules((rule) => {
+        if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+      });
+      node.walkDecls(({ prop, value }) => {
+        const decodedProp = safeCssText(prop, fail).trim();
+        checkCssPropertyName(decodedProp, fail);
+        const decodedVal = safeCssText(value, fail).trim();
+        if (decodedProp.startsWith("--") && design.theme.get([decodedProp]) === decodedVal) return;
+        policy.record(decodedProp, value, fail, false);
+      });
+      continue;
+    }
+    if (typeof node.walkAtRules === "function")
+      node.walkAtRules((rule) => {
+        if (/^property$/i.test(safeCssText(rule.name, fail).trim())) policy.register(rule, fail);
+      });
+    let isCompiledTailwind = rebuiltNodes.has(serialized);
+    if (!isCompiledTailwind && node.type === "atrule" && rebuildFallbacks < 64) {
+      const nodeCandidates = selectorCandidates(node);
+      if (nodeCandidates.size > 0) {
+        rebuildFallbacks++;
+        const rebuilt = parse(
+          (await tailwind.compile(sheet, compilerOptions)).build([...nodeCandidates]),
+        ).nodes.map((rebuiltNode) => rebuiltNode.toString());
+        isCompiledTailwind = rebuilt.includes(serialized);
+      }
+    }
+    if (isCompiledTailwind) policy.utilities(node, fail, { trusted: false });
+    else if (typeof node.walkDecls === "function")
+      node.walkDecls(({ prop, value }) => {
+        const decodedProp = safeCssText(prop, fail).trim();
+        checkCssPropertyName(decodedProp, fail);
+        policy.record(decodedProp, value, fail, false);
+      });
+    else if (node.type === "decl") {
+      const decodedProp = safeCssText(node.prop, fail).trim();
+      checkCssPropertyName(decodedProp, fail);
+      policy.record(decodedProp, node.value, fail, false);
+    }
+  }
+  policy.verify();
 }
 
 function decode(value) {

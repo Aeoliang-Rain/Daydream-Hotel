@@ -8,6 +8,9 @@ import type {
   GuestTheme,
   KvScope,
   MemberSummary,
+  PermissionGrantState,
+  PermissionId,
+  PermissionStatusDto,
   PickedFile,
   ShareCardRpcInput,
   ShareCardRpcResult,
@@ -24,6 +27,20 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import {
+  type NotificationScheduleInput,
+  type NotificationScheduleResult,
+  type NotificationSendInput,
+  type NotificationSendResult,
+  type ScheduledNotificationItem,
+  notifications as appNotifications,
+} from "./app-notifications.js";
+import {
+  type BackgroundAudioSource,
+  type BackgroundAudioStatus,
+  type ForegroundAudioState,
+  audio,
+} from "./audio.js";
 import {
   type CollectionCountOptions,
   type CollectionCreateOptions,
@@ -42,20 +59,42 @@ import {
 } from "./compute.js";
 import { env } from "./env.js";
 import { DaydreamError, toDaydreamError } from "./errors.js";
+import {
+  type HapticKind,
+  type LocationOptions,
+  type LocationPosition,
+  display as displayApi,
+  haptics as hapticsApi,
+  location as locationApi,
+} from "./extensions.js";
 import { type FilePickOptions, files } from "./files.js";
 import { host } from "./host-control.js";
 import { type KvValue, kv } from "./kv.js";
+import {
+  type CameraStreamHandle,
+  type CameraStreamOptions,
+  type CapturePhotoOptions,
+  type CapturedPhoto,
+  type MicrophoneStreamHandle,
+  type MicrophoneStreamOptions,
+  media,
+} from "./media.js";
 import { members } from "./members.js";
 import { net, type NetAccessStatus, type NetRequestInit, type NetResponse } from "./net.js";
 import { toast } from "./notifications.js";
+import { type PermissionRequestOptions, permissions } from "./permissions.js";
 import {
+  type BackgroundAudioStateEvent,
   type GuestEnvSnapshot,
   type GuestLaunchContext,
   type GuestSafeArea,
+  type MediaAudioFrameEvent,
+  type MediaVideoFrameEvent,
   registerAssetDisposer,
 } from "./runtime.js";
 import { type AnnounceOptions, social } from "./social.js";
 import { user } from "./user.js";
+import { type VaultEntryMeta, type VaultTier, type VaultValue, vault } from "./vault.js";
 
 export type NotifyOption = boolean | "none" | "success" | "error" | "all";
 
@@ -830,4 +869,934 @@ export function useCommand<T = unknown>(commandId: string): UseCommandResult<T> 
     progress,
     error,
   };
+}
+
+export interface UsePermissionResult {
+  status: PermissionStatusDto | null;
+  state: PermissionGrantState | null;
+  granted: boolean;
+  isLoading: boolean;
+  isRequesting: boolean;
+  error: DaydreamError | null;
+  request(options?: PermissionRequestOptions): Promise<PermissionStatusDto>;
+  openSettings(): Promise<void>;
+  refetch(): Promise<unknown>;
+}
+
+/** Reads and requests a permission, updating immediately on host changes. */
+export function usePermission(permission: PermissionId): UsePermissionResult {
+  const app = env.getApp();
+  const queryClient = useQueryClient();
+  const queryKey = ["daydream", "permission", app.slug, permission] as const;
+  const query = useQuery({
+    queryKey,
+    queryFn: () => permissions.query(permission),
+  });
+  const [isRequesting, setIsRequesting] = useState(false);
+  const [actionError, setActionError] = useState<DaydreamError | null>(null);
+  useEffect(() => {
+    return permissions.onPermissionChange(permission, (nextStatus) => {
+      queryClient.setQueryData(["daydream", "permission", app.slug, permission], nextStatus);
+    });
+  }, [permission, queryClient, app.slug]);
+  const request = async (options?: PermissionRequestOptions): Promise<PermissionStatusDto> => {
+    setIsRequesting(true);
+    setActionError(null);
+    try {
+      const status = await permissions.request(permission, options);
+      queryClient.setQueryData(queryKey, status);
+      return status;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsRequesting(false);
+    }
+  };
+  const openSettings = async (): Promise<void> => {
+    setIsRequesting(true);
+    setActionError(null);
+    try {
+      await permissions.openSettings(permission);
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsRequesting(false);
+    }
+  };
+  const status = query.data ?? null;
+  return {
+    status,
+    state: status?.state ?? null,
+    granted: status?.granted ?? false,
+    isLoading: query.isLoading,
+    isRequesting,
+    error: query.error ? toDaydreamError(query.error) : actionError,
+    request,
+    openSettings,
+    refetch: query.refetch,
+  };
+}
+
+export interface UseVaultOptions<T> {
+  defaultValue: T;
+  tier?: VaultTier;
+  useCas?: boolean;
+  ttlMs?: number;
+  notify?: NotifyOption;
+}
+
+export interface UseVaultResult<T> {
+  value: T;
+  version: number;
+  tier: VaultTier | null;
+  expiresAt: number | null;
+  isLocked: boolean;
+  isLoading: boolean;
+  isSaving: boolean;
+  error: DaydreamError | null;
+  setValue(nextValue: T, expectedVersion?: number): Promise<VaultEntryMeta>;
+  remove(): Promise<{ deleted: boolean }>;
+  lockProtected(): Promise<void>;
+  refetch(): Promise<unknown>;
+}
+
+/** Reads and mutates a dual-tier vault entry with optional CAS and notifications. */
+export function useVault<T>(key: string, options: UseVaultOptions<T>): UseVaultResult<T> {
+  const tier = options.tier;
+  const app = env.getApp();
+  const queryClient = useQueryClient();
+  const queryKey = ["daydream", "vault", app.slug, tier ?? "default", key] as const;
+  const query = useQuery({
+    queryKey,
+    queryFn: (): Promise<VaultValue<T>> =>
+      vault.get<T>(key, tier !== undefined ? { tier } : undefined),
+  });
+  const saveMutation = useMutation({
+    mutationFn: async (params: {
+      nextValue: T;
+      expectedVersion?: number;
+    }): Promise<VaultEntryMeta> =>
+      vault.set<T>(key, params.nextValue, {
+        ...(tier !== undefined ? { tier } : {}),
+        ...(params.expectedVersion !== undefined
+          ? { expectedVersion: params.expectedVersion }
+          : {}),
+        ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+      }),
+    onSuccess: (updated, params) => {
+      queryClient.setQueryData(queryKey, {
+        value: params.nextValue,
+        version: updated.version,
+        tier: updated.tier,
+        updatedAt: updated.updatedAt,
+        expiresAt: updated.expiresAt,
+      });
+      notifySuccess("保存成功", options.notify);
+    },
+    onError: (error) => {
+      const converted = toDaydreamError(error);
+      if (converted.code === "CONFLICT_VERSION") {
+        void queryClient.invalidateQueries({ queryKey });
+        if (notifyEnabled(options.notify, "error")) {
+          toast.warning("该配置刚被更新，已同步最新版本");
+        }
+      } else {
+        notifyError(converted, options.notify);
+      }
+    },
+  });
+  const deleteMutation = useMutation({
+    mutationFn: async (expectedVersion?: number): Promise<{ deleted: boolean }> =>
+      vault.delete(key, {
+        ...(tier !== undefined ? { tier } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      }),
+    onSuccess: () => {
+      queryClient.setQueryData(queryKey, {
+        value: null,
+        version: 0,
+        tier: tier ?? null,
+        updatedAt: null,
+        expiresAt: null,
+      });
+      notifySuccess("已删除", options.notify);
+    },
+    onError: (error) => {
+      notifyError(toDaydreamError(error), options.notify);
+    },
+  });
+  const lockMutation = useMutation({
+    mutationFn: (): Promise<void> => vault.lockProtected(),
+    onError: (error) => {
+      notifyError(toDaydreamError(error), options.notify);
+    },
+  });
+  const currentVersion = query.data?.version ?? 0;
+  const resolvedValue =
+    query.data && query.data.value !== null && query.data.value !== undefined
+      ? (query.data.value as T)
+      : options.defaultValue;
+  const mutationError = saveMutation.error ?? deleteMutation.error ?? lockMutation.error;
+  const error = query.error
+    ? toDaydreamError(query.error)
+    : mutationError
+      ? toDaydreamError(mutationError)
+      : null;
+  const resolvedTier: VaultTier | null = query.data?.tier ?? tier ?? null;
+  return {
+    value: resolvedValue,
+    version: currentVersion,
+    tier: resolvedTier,
+    expiresAt: query.data?.expiresAt ?? null,
+    isLocked: error?.code === "VAULT_LOCKED",
+    isLoading: query.isLoading,
+    isSaving: saveMutation.isPending || deleteMutation.isPending,
+    error,
+    setValue: async (nextValue: T, explicitExpectedVersion?: number): Promise<VaultEntryMeta> => {
+      const expectedVersion =
+        explicitExpectedVersion !== undefined
+          ? explicitExpectedVersion
+          : options.useCas
+            ? currentVersion
+            : undefined;
+      return saveMutation.mutateAsync({ nextValue, expectedVersion });
+    },
+    remove: (): Promise<{ deleted: boolean }> =>
+      deleteMutation.mutateAsync(options.useCas && currentVersion > 0 ? currentVersion : undefined),
+    lockProtected: (): Promise<void> => lockMutation.mutateAsync(),
+    refetch: query.refetch,
+  };
+}
+
+export interface UseMicrophoneResult {
+  stream: MicrophoneStreamHandle | null;
+  isActive: boolean;
+  isSuspended: boolean;
+  isOpening: boolean;
+  latestFrame: MediaAudioFrameEvent | null;
+  error: DaydreamError | null;
+  start(): Promise<MicrophoneStreamHandle>;
+  stop(): Promise<void>;
+}
+
+/** Manages a microphone stream handle lifecycle and audio frames. */
+export function useMicrophone(options: MicrophoneStreamOptions = {}): UseMicrophoneResult {
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const handleRef = useRef<MicrophoneStreamHandle | null>(null);
+  const cleanupsRef = useRef<Array<() => void>>([]);
+  const mountedRef = useRef(true);
+  const openSeqRef = useRef(0);
+  const [stream, setStream] = useState<MicrophoneStreamHandle | null>(null);
+  const [isActive, setIsActive] = useState(false);
+  const [isSuspended, setIsSuspended] = useState(false);
+  const [isOpening, setIsOpening] = useState(false);
+  const [latestFrame, setLatestFrame] = useState<MediaAudioFrameEvent | null>(null);
+  const [error, setError] = useState<DaydreamError | null>(null);
+
+  const cleanupListeners = (): void => {
+    for (const cleanup of cleanupsRef.current) {
+      try {
+        cleanup();
+      } catch {
+        // Listener cleanup must continue after a failure.
+      }
+    }
+    cleanupsRef.current = [];
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openSeqRef.current += 1;
+      for (const cleanup of cleanupsRef.current) {
+        try {
+          cleanup();
+        } catch {
+          // Listener cleanup must continue after a failure.
+        }
+      }
+      cleanupsRef.current = [];
+      const handle = handleRef.current;
+      handleRef.current = null;
+      if (handle) {
+        void handle.close().catch(() => {});
+      }
+    };
+  }, []);
+
+  const start = async (): Promise<MicrophoneStreamHandle> => {
+    const sequence = ++openSeqRef.current;
+    setError(null);
+    setIsOpening(true);
+    const previous = handleRef.current;
+    cleanupListeners();
+    handleRef.current = null;
+    if (previous) {
+      if (mountedRef.current) setStream(null);
+      try {
+        await previous.close();
+      } catch {
+        // Replacing a stale stream is best effort.
+      }
+    }
+    try {
+      const handle = await media.openMicrophone(optionsRef.current);
+      if (sequence !== openSeqRef.current || !mountedRef.current) {
+        void handle.close().catch(() => {});
+        return handle;
+      }
+      handleRef.current = handle;
+      setStream(handle);
+      setIsActive(handle.state === "active");
+      setIsSuspended(handle.state === "suspended");
+      setLatestFrame(null);
+      const offFrame = handle.onAudioFrame((frame) => {
+        if (mountedRef.current) setLatestFrame(frame);
+      });
+      const offState = handle.onStateChange((event) => {
+        if (!mountedRef.current) return;
+        setIsActive(event.state === "active");
+        setIsSuspended(event.state === "suspended");
+      });
+      cleanupsRef.current = [offFrame, offState];
+      return handle;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      if (mountedRef.current) {
+        setError(converted);
+        setStream(null);
+        setIsActive(false);
+        setIsSuspended(false);
+      }
+      throw converted;
+    } finally {
+      if (mountedRef.current) setIsOpening(false);
+    }
+  };
+
+  const stop = async (): Promise<void> => {
+    openSeqRef.current += 1;
+    const handle = handleRef.current;
+    cleanupListeners();
+    handleRef.current = null;
+    if (mountedRef.current) {
+      setStream(null);
+      setIsActive(false);
+      setIsSuspended(false);
+      setLatestFrame(null);
+    }
+    if (!handle) return;
+    try {
+      await handle.close();
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      if (mountedRef.current) setError(converted);
+      throw converted;
+    }
+  };
+
+  return {
+    stream,
+    isActive,
+    isSuspended,
+    isOpening,
+    latestFrame,
+    error,
+    start,
+    stop,
+  };
+}
+
+export interface UseCameraResult {
+  stream: CameraStreamHandle | null;
+  isActive: boolean;
+  isSuspended: boolean;
+  isOpening: boolean;
+  latestFrame: MediaVideoFrameEvent | null;
+  error: DaydreamError | null;
+  start(): Promise<CameraStreamHandle>;
+  stop(): Promise<void>;
+  capturePhoto(photoOptions?: CapturePhotoOptions): Promise<CapturedPhoto>;
+}
+
+/** Manages a camera stream handle lifecycle, video frames and photo capture. */
+export function useCamera(options: CameraStreamOptions = {}): UseCameraResult {
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const handleRef = useRef<CameraStreamHandle | null>(null);
+  const cleanupsRef = useRef<Array<() => void>>([]);
+  const mountedRef = useRef(true);
+  const openSeqRef = useRef(0);
+  const [stream, setStream] = useState<CameraStreamHandle | null>(null);
+  const [isActive, setIsActive] = useState(false);
+  const [isSuspended, setIsSuspended] = useState(false);
+  const [isOpening, setIsOpening] = useState(false);
+  const [latestFrame, setLatestFrame] = useState<MediaVideoFrameEvent | null>(null);
+  const [error, setError] = useState<DaydreamError | null>(null);
+
+  const cleanupListeners = (): void => {
+    for (const cleanup of cleanupsRef.current) {
+      try {
+        cleanup();
+      } catch {
+        // Listener cleanup must continue after a failure.
+      }
+    }
+    cleanupsRef.current = [];
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openSeqRef.current += 1;
+      for (const cleanup of cleanupsRef.current) {
+        try {
+          cleanup();
+        } catch {
+          // Listener cleanup must continue after a failure.
+        }
+      }
+      cleanupsRef.current = [];
+      const handle = handleRef.current;
+      handleRef.current = null;
+      if (handle) {
+        void handle.close().catch(() => {});
+      }
+    };
+  }, []);
+
+  const start = async (): Promise<CameraStreamHandle> => {
+    const sequence = ++openSeqRef.current;
+    setError(null);
+    setIsOpening(true);
+    const previous = handleRef.current;
+    cleanupListeners();
+    handleRef.current = null;
+    if (previous) {
+      if (mountedRef.current) setStream(null);
+      try {
+        await previous.close();
+      } catch {
+        // Replacing a stale stream is best effort.
+      }
+    }
+    try {
+      const handle = await media.openCamera(optionsRef.current);
+      if (sequence !== openSeqRef.current || !mountedRef.current) {
+        void handle.close().catch(() => {});
+        return handle;
+      }
+      handleRef.current = handle;
+      setStream(handle);
+      setIsActive(handle.state === "active");
+      setIsSuspended(handle.state === "suspended");
+      setLatestFrame(null);
+      const offFrame = handle.onVideoFrame((frame) => {
+        if (mountedRef.current) setLatestFrame(frame);
+      });
+      const offState = handle.onStateChange((event) => {
+        if (!mountedRef.current) return;
+        setIsActive(event.state === "active");
+        setIsSuspended(event.state === "suspended");
+      });
+      cleanupsRef.current = [offFrame, offState];
+      return handle;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      if (mountedRef.current) {
+        setError(converted);
+        setStream(null);
+        setIsActive(false);
+        setIsSuspended(false);
+      }
+      throw converted;
+    } finally {
+      if (mountedRef.current) setIsOpening(false);
+    }
+  };
+
+  const stop = async (): Promise<void> => {
+    openSeqRef.current += 1;
+    const handle = handleRef.current;
+    cleanupListeners();
+    handleRef.current = null;
+    if (mountedRef.current) {
+      setStream(null);
+      setIsActive(false);
+      setIsSuspended(false);
+      setLatestFrame(null);
+    }
+    if (!handle) return;
+    try {
+      await handle.close();
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      if (mountedRef.current) setError(converted);
+      throw converted;
+    }
+  };
+
+  const capturePhoto = async (photoOptions?: CapturePhotoOptions): Promise<CapturedPhoto> => {
+    setError(null);
+    try {
+      return await media.capturePhoto(photoOptions);
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      if (mountedRef.current) setError(converted);
+      throw converted;
+    }
+  };
+
+  return {
+    stream,
+    isActive,
+    isSuspended,
+    isOpening,
+    latestFrame,
+    error,
+    start,
+    stop,
+    capturePhoto,
+  };
+}
+
+export interface UseAudioPlayerResult {
+  muted: boolean;
+  allowed: boolean;
+  playing: boolean;
+  error: DaydreamError | null;
+  setPlaying(playing: boolean, title?: string): Promise<ForegroundAudioState>;
+}
+
+/** Coordinates foreground audio playback state with the host capsule controls. */
+export function useAudioPlayer(): UseAudioPlayerResult {
+  const [muted, setMuted] = useState(false);
+  const [allowed, setAllowed] = useState(true);
+  const [playing, setPlaying] = useState(false);
+  const [error, setError] = useState<DaydreamError | null>(null);
+  useEffect(() => {
+    return audio.onControl((event) => {
+      setMuted(event.muted);
+      if (event.action === "pause" || event.action === "stop") {
+        setPlaying(false);
+      } else if (event.action === "resume") {
+        setPlaying(true);
+      }
+    });
+  }, []);
+  const setPlayingState = async (
+    nextPlaying: boolean,
+    title?: string,
+  ): Promise<ForegroundAudioState> => {
+    setError(null);
+    try {
+      const result = await audio.reportPlaybackState(nextPlaying, title);
+      setMuted(result.muted);
+      setAllowed(result.allowed);
+      setPlaying(result.allowed ? nextPlaying : false);
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setError(converted);
+      throw converted;
+    }
+  };
+  return {
+    muted,
+    allowed,
+    playing,
+    error,
+    setPlaying: setPlayingState,
+  };
+}
+
+export interface UseBackgroundAudioResult {
+  status: BackgroundAudioStatus | null;
+  active: boolean;
+  playing: boolean;
+  positionSec: number;
+  durationSec: number;
+  title: string | null;
+  error: DaydreamError | null;
+  setSource(source: BackgroundAudioSource): Promise<{
+    playing: boolean;
+    durationSec: number;
+    positionSec: number;
+    title: string;
+  }>;
+  play(): Promise<{
+    playing: boolean;
+    durationSec: number;
+    positionSec: number;
+    active: boolean;
+  }>;
+  pause(): Promise<{
+    playing: boolean;
+    durationSec: number;
+    positionSec: number;
+    active: boolean;
+  }>;
+  stop(): Promise<{
+    playing: boolean;
+    durationSec: number;
+    positionSec: number;
+    active: boolean;
+  }>;
+  seek(positionSec: number): Promise<{
+    playing: boolean;
+    durationSec: number;
+    positionSec: number;
+    active: boolean;
+  }>;
+  refetch(): Promise<unknown>;
+}
+
+/** Reads and controls host background audio playback. */
+export function useBackgroundAudio(): UseBackgroundAudioResult {
+  const app = env.getApp();
+  const queryClient = useQueryClient();
+  const queryKey = ["daydream", "audio", app.slug, "background-status"] as const;
+  const query = useQuery({
+    queryKey,
+    queryFn: () => audio.background.getStatus(),
+  });
+  const [actionError, setActionError] = useState<DaydreamError | null>(null);
+  useEffect(() => {
+    return audio.background.onStateChange((event: BackgroundAudioStateEvent) => {
+      queryClient.setQueryData<BackgroundAudioStatus>(
+        ["daydream", "audio", app.slug, "background-status"],
+        (previous) => ({
+          active: event.active,
+          playing: event.playing,
+          durationSec: event.durationSec,
+          positionSec: event.positionSec,
+          title: event.title !== undefined ? event.title : (previous?.title ?? null),
+          subtitle: previous?.subtitle ?? null,
+        }),
+      );
+    });
+  }, [queryClient, app.slug]);
+  const updateStatus = (partial: Partial<BackgroundAudioStatus>): void => {
+    queryClient.setQueryData<BackgroundAudioStatus>(queryKey, (previous) => ({
+      active: previous?.active ?? false,
+      playing: previous?.playing ?? false,
+      durationSec: previous?.durationSec ?? 0,
+      positionSec: previous?.positionSec ?? 0,
+      title: previous?.title ?? null,
+      subtitle: previous?.subtitle ?? null,
+      ...partial,
+    }));
+  };
+  async function runAction<R>(action: () => Promise<R>, apply: (result: R) => void): Promise<R> {
+    setActionError(null);
+    try {
+      const result = await action();
+      apply(result);
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    }
+  }
+  const setSource = (source: BackgroundAudioSource) =>
+    runAction(
+      () => audio.background.setSource(source),
+      (result) => {
+        updateStatus({
+          active: true,
+          playing: result.playing,
+          positionSec: result.positionSec,
+          durationSec: result.durationSec,
+          title: result.title,
+          subtitle: source.subtitle ? source.subtitle.trim() : null,
+        });
+      },
+    );
+  const play = () =>
+    runAction(
+      () => audio.background.play(),
+      (result) => {
+        updateStatus({
+          active: result.active,
+          playing: result.playing,
+          positionSec: result.positionSec,
+          durationSec: result.durationSec,
+        });
+      },
+    );
+  const pause = () =>
+    runAction(
+      () => audio.background.pause(),
+      (result) => {
+        updateStatus({
+          active: result.active,
+          playing: result.playing,
+          positionSec: result.positionSec,
+          durationSec: result.durationSec,
+        });
+      },
+    );
+  const stop = () =>
+    runAction(
+      () => audio.background.stop(),
+      (result) => {
+        updateStatus({
+          active: result.active,
+          playing: result.playing,
+          positionSec: result.positionSec,
+          durationSec: result.durationSec,
+        });
+      },
+    );
+  const seek = (positionSec: number) =>
+    runAction(
+      () => audio.background.seek(positionSec),
+      (result) => {
+        updateStatus({
+          active: result.active,
+          playing: result.playing,
+          positionSec: result.positionSec,
+          durationSec: result.durationSec,
+        });
+      },
+    );
+  const status = query.data ?? null;
+  return {
+    status,
+    active: status?.active ?? false,
+    playing: status?.playing ?? false,
+    positionSec: status?.positionSec ?? 0,
+    durationSec: status?.durationSec ?? 0,
+    title: status?.title ?? null,
+    error: query.error ? toDaydreamError(query.error) : actionError,
+    setSource,
+    play,
+    pause,
+    stop,
+    seek,
+    refetch: query.refetch,
+  };
+}
+
+export interface UseLocationResult {
+  position: LocationPosition | null;
+  isLoading: boolean;
+  error: DaydreamError | null;
+  locate(overrideOptions?: LocationOptions): Promise<LocationPosition>;
+}
+
+/** Requests the current device position with optional overrides. */
+export function useLocation(options: LocationOptions = {}): UseLocationResult {
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const [position, setPosition] = useState<LocationPosition | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<DaydreamError | null>(null);
+  const locate = async (overrideOptions?: LocationOptions): Promise<LocationPosition> => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const result = await locationApi.getCurrentPosition({
+        ...optionsRef.current,
+        ...(overrideOptions ?? {}),
+      });
+      setPosition(result);
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setError(converted);
+      throw converted;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+  return { position, isLoading, error, locate };
+}
+
+export interface UseNotificationsResult {
+  scheduled: ScheduledNotificationItem[];
+  isLoading: boolean;
+  isSending: boolean;
+  error: DaydreamError | null;
+  send(input: NotificationSendInput): Promise<NotificationSendResult>;
+  schedule(input: NotificationScheduleInput): Promise<NotificationScheduleResult>;
+  cancel(id: string): Promise<{ cancelledCount: number }>;
+  cancelAll(): Promise<{ cancelledCount: number }>;
+  refetch(): Promise<unknown>;
+}
+
+/** Sends notifications and manages scheduled notification timers. */
+export function useNotifications(): UseNotificationsResult {
+  const app = env.getApp();
+  const query = useQuery({
+    queryKey: ["daydream", "notifications", app.slug],
+    queryFn: () => appNotifications.listScheduled(),
+  });
+  const [isSending, setIsSending] = useState(false);
+  const [actionError, setActionError] = useState<DaydreamError | null>(null);
+  const send = async (input: NotificationSendInput): Promise<NotificationSendResult> => {
+    setIsSending(true);
+    setActionError(null);
+    try {
+      return await appNotifications.send(input);
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsSending(false);
+    }
+  };
+  const schedule = async (
+    input: NotificationScheduleInput,
+  ): Promise<NotificationScheduleResult> => {
+    setIsSending(true);
+    setActionError(null);
+    try {
+      const result = await appNotifications.schedule(input);
+      await query.refetch();
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsSending(false);
+    }
+  };
+  const cancel = async (id: string): Promise<{ cancelledCount: number }> => {
+    setIsSending(true);
+    setActionError(null);
+    try {
+      const result = await appNotifications.cancel(id);
+      await query.refetch();
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsSending(false);
+    }
+  };
+  const cancelAll = async (): Promise<{ cancelledCount: number }> => {
+    setIsSending(true);
+    setActionError(null);
+    try {
+      const result = await appNotifications.cancelAll();
+      await query.refetch();
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setActionError(converted);
+      throw converted;
+    } finally {
+      setIsSending(false);
+    }
+  };
+  return {
+    scheduled: query.data ?? [],
+    isLoading: query.isLoading,
+    isSending,
+    error: query.error ? toDaydreamError(query.error) : actionError,
+    send,
+    schedule,
+    cancel,
+    cancelAll,
+    refetch: query.refetch,
+  };
+}
+
+export interface UseWakeLockResult {
+  active: boolean;
+  isPending: boolean;
+  error: DaydreamError | null;
+  request(): Promise<{ active: boolean }>;
+  release(): Promise<{ active: false }>;
+}
+
+/** Manages a display wake lock that is released on unmount or backgrounding. */
+export function useWakeLock(): UseWakeLockResult {
+  const [active, setActive] = useState(false);
+  const [isPending, setIsPending] = useState(false);
+  const [error, setError] = useState<DaydreamError | null>(null);
+  const activeRef = useRef(false);
+  useEffect(() => {
+    const offVisibility = env.onVisibilityChange((visible) => {
+      if (!visible) {
+        activeRef.current = false;
+        setActive(false);
+      }
+    });
+    return () => {
+      offVisibility();
+      if (activeRef.current) {
+        activeRef.current = false;
+        void displayApi.releaseWakeLock().catch(() => {});
+      }
+    };
+  }, []);
+  const request = async (): Promise<{ active: boolean }> => {
+    setIsPending(true);
+    setError(null);
+    try {
+      const result = await displayApi.requestWakeLock();
+      const nextActive = result.active === true;
+      activeRef.current = nextActive;
+      setActive(nextActive);
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setError(converted);
+      throw converted;
+    } finally {
+      setIsPending(false);
+    }
+  };
+  const release = async (): Promise<{ active: false }> => {
+    setIsPending(true);
+    setError(null);
+    try {
+      const result = await displayApi.releaseWakeLock();
+      activeRef.current = false;
+      setActive(false);
+      return result;
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setError(converted);
+      throw converted;
+    } finally {
+      setIsPending(false);
+    }
+  };
+  return { active, isPending, error, request, release };
+}
+
+export interface UseHapticsResult {
+  trigger(kind?: HapticKind): Promise<void>;
+  error: DaydreamError | null;
+}
+
+/** Triggers host haptic feedback patterns. */
+export function useHaptics(): UseHapticsResult {
+  const [error, setError] = useState<DaydreamError | null>(null);
+  const trigger = async (kind?: HapticKind): Promise<void> => {
+    setError(null);
+    try {
+      await hapticsApi.trigger(kind);
+    } catch (cause) {
+      const converted = toDaydreamError(cause);
+      setError(converted);
+      throw converted;
+    }
+  };
+  return { trigger, error };
 }

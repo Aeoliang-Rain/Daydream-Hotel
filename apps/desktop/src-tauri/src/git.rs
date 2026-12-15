@@ -1,5 +1,6 @@
 use super::*;
 use gix::protocol::transport::client::http;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -888,17 +889,25 @@ impl Host {
         let repo = self.at(g)?.repos.get(id).cloned().ok_or(DENY)?;
         let write = mode == "write";
         require(if write {
-            prefix == Some("refs/heads/feat/")
+            matches!(
+                prefix,
+                Some("refs/heads/feat/" | "refs/heads/main" | "refs/tags/v")
+            )
         } else {
             mode == "read" && prefix.is_none()
         })?;
-        if write {
-            require(self.os.confirm(&format!(
-                "是否允许本地进程对仓库 {} 执行一次写操作（仅允许推送前缀 {}）？同一系统账户下的其他进程必须可信。",
-                repo.repo_name,
-                prefix.unwrap_or("")
-            )))?;
-        }
+        let scope = match prefix {
+            Some("refs/heads/feat/") => "开发分支",
+            Some("refs/heads/main") => "主分支，仅更新",
+            Some("refs/tags/v") => "仅新增语义版本标签",
+            _ => "只读",
+        };
+        let operation = if write { "写操作" } else { "读取操作" };
+        require(self.os.confirm(&format!(
+            "是否允许本机进程对仓库 {} 执行一次{operation}（{scope}，{}）？同一系统账户下的其他进程必须可信。",
+            repo.repo_name,
+            prefix.unwrap_or("只读")
+        )))?;
         let listener = exclusive()?;
         let host = listener.local_addr().map_err(|_| NET)?.to_string();
         let key = format!("/{}/{}.git", random()?, id);
@@ -1037,7 +1046,61 @@ pub(super) fn exclusive() -> Res<TcpListener> {
     sock.set_nonblocking(true).map_err(|_| NET)?;
     TcpListener::from_std(sock.into()).map_err(|_| NET)
 }
+fn is_strict_semver_tag(name: &str) -> bool {
+    let Some(ver) = name.strip_prefix("refs/tags/v") else {
+        return false;
+    };
+    if ver.is_empty() || ver.len() > 64 {
+        return false;
+    }
+    let (core, pre) = match ver.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (ver, None),
+    };
+    let mut core_parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch)) = (
+        core_parts.next(),
+        core_parts.next(),
+        core_parts.next(),
+    ) else {
+        return false;
+    };
+    if core_parts.next().is_some() {
+        return false;
+    }
+    let valid_core = |segment: &str| {
+        !segment.is_empty()
+            && segment.bytes().all(|c| c.is_ascii_digit())
+            && (segment.len() == 1 || !segment.starts_with('0'))
+    };
+    if !(valid_core(major) && valid_core(minor) && valid_core(patch)) {
+        return false;
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty() {
+            return false;
+        }
+        for segment in pre.split('.') {
+            if segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                || (segment.len() > 1
+                    && segment.bytes().all(|c| c.is_ascii_digit())
+                    && segment.starts_with('0'))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 pub(super) fn refs(mut data: &[u8], prefix: &str) -> Res<()> {
+    require(matches!(
+        prefix,
+        "refs/heads/feat/" | "refs/heads/main" | "refs/tags/v"
+    ))?;
+    let mut seen = HashSet::new();
     let mut count = 0;
     loop {
         let size = usize::from_str_radix(
@@ -1051,21 +1114,30 @@ pub(super) fn refs(mut data: &[u8], prefix: &str) -> Res<()> {
         let line = std::str::from_utf8(data.get(4..size).ok_or(DENY)?).map_err(|_| DENY)?;
         let mut parts = line.trim_end_matches('\n').split('\0');
         let mut fields = parts.next().ok_or(DENY)?.split(' ');
-        for _ in 0..2 {
-            let id = fields.next().ok_or(DENY)?;
-            require(matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit()))?;
-        }
+        let old_id = fields.next().ok_or(DENY)?;
+        let new_id = fields.next().ok_or(DENY)?;
         let name = fields.next().ok_or(DENY)?;
         require(
-            name.starts_with(prefix)
-                && name.len() > prefix.len()
-                && !name.contains("..")
+            fields.next().is_none()
+                && matches!(old_id.len(), 40 | 64)
+                && old_id.len() == new_id.len()
+                && old_id.bytes().all(|c| c.is_ascii_hexdigit())
+                && new_id.bytes().all(|c| c.is_ascii_hexdigit()),
+        )?;
+        require(seen.insert(name.to_owned()))?;
+        require(
+            !name.contains("..")
                 && !name.contains("//")
                 && !name.ends_with('/')
                 && name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
-                && fields.next().is_none(),
+                && name.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && !segment.starts_with('.')
+                        && !segment.ends_with('.')
+                        && !segment.ends_with(".lock")
+                }),
         )?;
         if let Some(caps) = parts.next() {
             require(
@@ -1074,6 +1146,20 @@ pub(super) fn refs(mut data: &[u8], prefix: &str) -> Res<()> {
                     && !caps.contains(['\n', '\r'])
                     && parts.next().is_none(),
             )?;
+        }
+        let is_zero = |s: &str| s.bytes().all(|b| b == b'0');
+        if prefix == "refs/heads/main" {
+            require(name == "refs/heads/main" && !is_zero(new_id))?;
+        } else if prefix == "refs/tags/v" {
+            require(is_strict_semver_tag(name) && is_zero(old_id) && !is_zero(new_id))?;
+        } else {
+            require(name.starts_with("refs/heads/feat/") && name.len() > prefix.len())?;
+        }
+        if name == "refs/heads/main" {
+            require(!is_zero(new_id))?;
+        }
+        if name.starts_with("refs/tags/v") {
+            require(is_strict_semver_tag(name) && is_zero(old_id) && !is_zero(new_id))?;
         }
         data = &data[size..];
         count += 1;

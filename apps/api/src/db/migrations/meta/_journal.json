@@ -57,6 +57,13 @@
       "when": 1797246000007,
       "tag": "0007_forgejo_window_tickets",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797291600007,
+      "tag": "0008_sdk_v3_device_local_permissions",
+      "breakpoints": true
     }
   ]
 }

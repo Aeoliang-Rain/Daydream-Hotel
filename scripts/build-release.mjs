@@ -24,7 +24,13 @@ assert(
   !existsSync("miniapps") || !readdirSync("miniapps").length,
   "Release requires an empty plugin catalog",
 );
-for (const dir of ["apps/api/dist", "packages/contracts/dist", "apps/web/dist"])
+for (const dir of [
+  "apps/api/dist",
+  "packages/contracts/dist",
+  "packages/sdk/dist",
+  "packages/ui/dist",
+  "apps/web/dist",
+])
   rmSync(dir, { recursive: true, force: true });
 const output = "dist-release";
 const stage = join(output, `.tmp-${process.pid}`);
@@ -86,26 +92,40 @@ function evidence() {
 }
 function offlineBuild(path, file, image, expected) {
   const component = file.slice(0, -4);
-  const base = ["api", "signer"].includes(component) ? "node" : component;
+  const base = ["api", "signer", "builder"].includes(component) ? "node" : component;
   const temp = mkdtempSync(join(tmpdir(), "image-build-"));
   try {
     let spec = null;
-    if (component === "api" || component === "signer") {
+    if (component === "api" || component === "signer" || component === "builder") {
       const api = component === "api";
-      if (api) {
-        for (const name of [
-          "package.json",
-          "apps/api/package.json",
-          "packages/contracts/package.json",
-          "pnpm-workspace.yaml",
-          "pnpm-lock.yaml",
-        ])
-          cpSync(name, join(temp, name));
+      const builder = component === "builder";
+      if (api || builder) {
+        if (api) {
+          for (const name of [
+            "package.json",
+            "apps/api/package.json",
+            "packages/contracts/package.json",
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+          ])
+            cpSync(name, join(temp, name));
+        } else {
+          for (const name of [
+            "package.json",
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+            "packages/contracts/package.json",
+            "packages/sdk/package.json",
+            "packages/ui/package.json",
+            "apps/web/package.json",
+          ])
+            cpSync(name, join(temp, name));
+        }
         const command = [
           "install",
           "--offline",
+          ...(api ? ["--prod"] : []),
           "--frozen-lockfile",
-          "--prod",
           "--ignore-scripts",
           "--config.package-import-method=copy",
         ];
@@ -114,46 +134,67 @@ function offlineBuild(path, file, image, expected) {
           cwd: temp,
           stdio: "inherit",
         });
-        checkNotices(temp, true);
+        checkNotices(temp, api);
       }
-      const runtime = api
-        ? {
-            User: "node",
-            WorkingDir: "/app",
-            Cmd: ["node", "apps/api/dist/index.js"],
-            ExposedPorts: { "3000/tcp": {} },
-            Env: [
-              ...bases.node.config.config.Env,
-              "NODE_ENV=production",
-              "DEPLOYMENT_RUNTIME=docker",
-              "BUILTIN_PLUGIN_DIR=/app/plugins-builtin",
-              "PLUGIN_DIR=/data/plugins",
+      let runtime;
+      if (api) {
+        runtime = {
+          User: "node",
+          WorkingDir: "/app",
+          Cmd: ["node", "apps/api/dist/index.js"],
+          ExposedPorts: { "3000/tcp": {} },
+          Env: [
+            ...bases.node.config.config.Env,
+            "NODE_ENV=production",
+            "DEPLOYMENT_RUNTIME=docker",
+            "BUILTIN_PLUGIN_DIR=/app/plugins-builtin",
+            "PLUGIN_DIR=/data/plugins",
+          ],
+          Healthcheck: {
+            Test: [
+              "CMD",
+              "node",
+              "-e",
+              "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
             ],
-            Healthcheck: {
-              Test: [
-                "CMD",
-                "node",
-                "-e",
-                "fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
-              ],
-              Interval: 15000000000,
-              Timeout: 4000000000,
-              StartPeriod: 30000000000,
-            },
-          }
-        : { User: "node", Entrypoint: ["node", "/sign.mjs"], Cmd: [] };
-      const files = api
-        ? [...expected].map(([path, entry]) => ({ path, ...entry }))
-        : [
-            {
-              path: "sign.mjs",
-              type: "file",
-              sha256: createHash("sha256")
-                .update(readFileSync("deploy/forgejo/sign.mjs"))
-                .digest("hex"),
-            },
-          ];
+            Interval: 15000000000,
+            Timeout: 4000000000,
+            StartPeriod: 30000000000,
+          },
+        };
+      } else if (builder) {
+        runtime = {
+          User: "65534:65534",
+          WorkingDir: "/src",
+          Entrypoint: ["node", "/opt/daydream-builder/deploy/forgejo/compile-miniapp.mjs"],
+          Cmd: [],
+          Env: [
+            ...bases.node.config.config.Env,
+            "NODE_ENV=production",
+            "DAYDREAM_BUILDER_ROOT=/opt/daydream-builder",
+          ],
+        };
+      } else {
+        runtime = { User: "node", Entrypoint: ["node", "/sign.mjs"], Cmd: [] };
+      }
+      let files;
+      if (api || builder) {
+        files = [...expected].map(([p, entry]) => ({ path: p, ...entry }));
+      } else {
+        files = [
+          {
+            path: "sign.mjs",
+            type: "file",
+            sha256: createHash("sha256")
+              .update(readFileSync("deploy/forgejo/sign.mjs"))
+              .digest("hex"),
+          },
+        ];
+      }
       spec = { runtime, files, deps: temp };
+      if (builder) {
+        spec.prefix = "opt/daydream-builder/";
+      }
     }
     execFileSync(
       "python3",

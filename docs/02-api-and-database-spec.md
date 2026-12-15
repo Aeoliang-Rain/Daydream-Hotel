@@ -1,7 +1,7 @@
 # Daydream Hotel 后端接口文档与 PostgreSQL 数据模型规范
 
 - **文档编号**：`DH-SPEC-02`
-- **版本**：`v2.0.0`
+- **版本**：`v3.0.0`
 - **服务端技术栈**：`Hono` + `@hono/zod-openapi` + `Scalar` + `Better Auth` + `Drizzle ORM` + `PostgreSQL 17`
 
 ---
@@ -112,8 +112,6 @@ erDiagram
   users ||--o{ miniapp_comments : "authors"
   users ||--o{ miniapp_reactions : "toggles"
   users ||--o{ activity_events : "triggers"
-  users ||--o{ miniapp_consents : "grants"
-  users ||--o{ miniapp_egress_audit : "logs"
 
   users {
     uuid id PK
@@ -168,31 +166,6 @@ erDiagram
     timestamptz updated_at
   }
 
-  miniapp_consents {
-    uuid id PK
-    uuid user_id FK
-    varchar app_slug
-    varchar scope_kind "net | commands"
-    char policy_hash
-    jsonb policy_snapshot
-    varchar decision "granted | revoked"
-    timestamptz updated_at
-  }
-
-  miniapp_egress_audit {
-    uuid id PK
-    uuid user_id FK
-    varchar app_slug
-    varchar endpoint_id
-    text origin
-    varchar method
-    int status_code
-    int req_bytes
-    int res_bytes
-    int duration_ms
-    varchar outcome
-    timestamptz created_at
-  }
 
   files {
     uuid id PK
@@ -328,40 +301,6 @@ export const miniappRecords = pgTable('miniapp_records', {
   ),
 ]);
 
-// 5.1 小程序授权同意表（网络出口与计算命令，按用户 + 小程序 + 作用域唯一）
-export const miniappConsents = pgTable('miniapp_consents', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  appSlug: varchar('app_slug', { length: 64 }).notNull(),
-  scopeKind: varchar('scope_kind', { length: 16 }).$type<'net' | 'commands'>().notNull(),
-  policyHash: char('policy_hash', { length: 64 }).notNull(),
-  policySnapshot: jsonb('policy_snapshot').notNull(),
-  decision: varchar('decision', { length: 16 }).$type<'granted' | 'revoked'>().notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  unique('uq_miniapp_consents_user_app_scope').on(t.userId, t.appSlug, t.scopeKind),
-  check('chk_miniapp_consents_scope_kind', sql`${t.scopeKind} IN ('net', 'commands')`),
-  check('chk_miniapp_consents_decision', sql`${t.decision} IN ('granted', 'revoked')`),
-]);
-
-// 5.2 小程序出口审计表（只保存元数据，不保存请求/响应正文）
-export const miniappEgressAudit = pgTable('miniapp_egress_audit', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  appSlug: varchar('app_slug', { length: 64 }).notNull(),
-  endpointId: varchar('endpoint_id', { length: 64 }).notNull(),
-  origin: text('origin').notNull(),
-  method: varchar('method', { length: 16 }).notNull(),
-  statusCode: integer('status_code'),
-  reqBytes: integer('req_bytes').notNull().default(0),
-  resBytes: integer('res_bytes').notNull().default(0),
-  durationMs: integer('duration_ms').notNull().default(0),
-  outcome: varchar('outcome', { length: 32 }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('idx_miniapp_egress_audit_user_app').on(t.userId, t.appSlug, sql`${t.createdAt} DESC`),
-]);
-
 // 6. 受控文件托管表
 export const files = pgTable('files', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -420,7 +359,7 @@ export const activityEvents = pgTable('activity_events', {
 ```
 
 > [!NOTE]
-> 当 `miniapp_kv.scope` 为 `'app'` 或 `'shared'` 时，`owner_user_id` 为 `NULL`；仅 `scope = 'user'` 时指向当前成员。`chk_miniapp_kv_scope_owner` 约束保证作用域与所有者一致。迁移脚本对 `uq_miniapp_kv_slot` 唯一约束启用 `NULLS NOT DISTINCT (app_slug, scope, owner_user_id, key)`，确保应用级全局键和成员共享键严格唯一；`idx_miniapp_kv_prefix` 为 `scope/prefix` 键列表查询提供前缀索引。`miniapp_records` 的 `access_policy` 默认 `members_read`，`uq_miniapp_records_idempotency` 仅在 `idempotency_key IS NOT NULL` 时生效；迁移 `0006` 同时建立 `miniapp_consents` 与 `miniapp_egress_audit` 表。
+> 当 `miniapp_kv.scope` 为 `'app'` 或 `'shared'` 时，`owner_user_id` 为 `NULL`；仅 `scope = 'user'` 时指向当前成员。`chk_miniapp_kv_scope_owner` 约束保证作用域与所有者一致。迁移脚本对 `uq_miniapp_kv_slot` 唯一约束启用 `NULLS NOT DISTINCT (app_slug, scope, owner_user_id, key)`，确保应用级全局键和成员共享键严格唯一；`idx_miniapp_kv_prefix` 为 `scope/prefix` 键列表查询提供前缀索引。`miniapp_records` 的 `access_policy` 默认 `members_read`，`uq_miniapp_records_idempotency` 仅在 `idempotency_key IS NOT NULL` 时生效。
 
 ---
 
@@ -529,12 +468,11 @@ KV 支持 `scope=user|shared|app`。`scope=user` 以当前成员为所有者；`
   - 单事务执行，任一操作失败整体回滚；返回 `{ results: [{ op, record?, created?, id?, deleted? }] }`，提交后发布对应变更事件。
 - **删除集合记录**：`DELETE /api/v1/storage/:appSlug/collections/:collection/:recordId`。`private` 对非创建者/非管理员返回 404，其他策略非创建者非管理员返回 403 `FORBIDDEN_ROLE`；成功返回 `{ deleted: true }` 并发布 `deleted` 事件。
 
-#### 4) 小程序授权同意与出口审计（SDK 2.0）
-- **列出当前成员全部授权记录**：`GET /api/v1/miniapps/consents`，按 `appSlug`、`scopeKind` 排序。
-- **列出指定小程序授权记录**：`GET /api/v1/miniapps/:appSlug/consents`（`appSlug` 不能为 `shell` 或沙盒分区）。
-- **写入或更新授权记录**：`PUT /api/v1/miniapps/:appSlug/consents/:scopeKind`，`scopeKind` 为 `net` 或 `commands`；请求体 `{ "policyHash": "<64 位十六进制>", "policySnapshot": {...}, "decision": "granted" | "revoked" }`，`policySnapshot` 序列化后不超过 64 KiB。按 `user_id + app_slug + scope_kind` 幂等 upsert，返回包含 `appSlug`、`scope`/`scopeKind`、`decision`、`policyHash`、`policySnapshot`、`updatedAt` 的记录；每用户每小程序每分钟限 30 次写入。策略哈希变化时客户端应触发重新授权并展示端点或命令差异。
-- **读取出口审计**：`GET /api/v1/miniapps/:appSlug/egress-audit`，返回当前成员对指定小程序的最近 50 条元数据记录，按创建时间倒序。
-- **写入出口审计**：`POST /api/v1/miniapps/:appSlug/egress-audit`，请求体 `{ endpointId, origin, method, statusCode?, reqBytes, resBytes, durationMs, outcome }`，仅允许合法 HTTPS 源与元数据字段，不保存请求/响应正文、路径或凭据；成功后仅保留该用户与小程序最近 100 条记录，超出部分在同一事务内裁剪；每用户每小程序每分钟限 120 次写入。
+#### 4) SDK 3.0 本机权限与审计
+
+宿主按实例、成员和小程序分区保存授权、拒绝计数与审计元数据。正式包使用应用 UUID，调试包使用独立沙盒分区。切换设备后，涉及运行时权限的操作需要重新授权。新客户端通过 Protocol v3 访问宿主，原生连接桥仍使用 `bridgeVersion: 2`。
+
+升级前请备份数据库。迁移 `0007` 提供 Forgejo 窗口票据。`0008` 删除 `miniapp_consents` 和 `miniapp_egress_audit` 及其历史记录，不把旧授权自动导入设备。旧的 `consents` 和 `egress-audit` 端点已移除。需回滚时请同时恢复备份与匹配的客户端和服务版本。
 
 ---
 
@@ -631,7 +569,7 @@ KV 支持 `scope=user|shared|app`。`scope=user` 以当前成员为所有者；`
 | `POST /sandbox/partitions/{targetSlug}` | `targetSlug, partitionKey, generation, pendingDeletes`。重复申请返回稳定绑定 |
 | `DELETE /storage/sandbox/{targetSlug}?expectedGeneration=1&opId=<uuid>` | `cleared, targetSlug, partitionKey, generation, deletedFileIds`。只在磁盘确认删除后成功 |
 
-迁移 `0002` 用完整用户 UUID 与完整目标 slug 联合唯一，生成 `sbx-` 后接 32 位小写十六进制的随机键。正式插件名保留 `shell` 和 `sbx-` 前缀。宿主以 `X-Daydream-Caller-Scope` 发送实际分区、正式 slug 或 shell。沙盒还必须带正整数 `X-Daydream-Sandbox-Gen`。未知键、跨区及跨用户访问返回 403，管理员同样受限。请求携带的沙盒代次与分区当前代次不一致时返回 `409 SANDBOX_RESET`，客户端须刷新分区状态并使用新代次重试；清空后的旧代次视图同样不可读写。包读取并发 2、排队 8，超额 429。上传并发 1、排队 2。授权同意与出口审计接口（`/miniapps/{appSlug}/consents` 与 `/miniapps/{appSlug}/egress-audit`）仅适用于正式小程序 slug，并在 `miniapp_consents`、`miniapp_egress_audit` 中按用户与小程序隔离。
+迁移 `0002` 用完整用户 UUID 与完整目标 slug 联合唯一，生成 `sbx-` 后接 32 位小写十六进制的随机键。正式插件名保留 `shell` 和 `sbx-` 前缀。宿主以 `X-Daydream-Caller-Scope` 发送实际分区、正式 slug 或 shell。沙盒还必须带正整数 `X-Daydream-Sandbox-Gen`。未知键、跨区及跨用户访问返回 403，管理员同样受限。请求携带的沙盒代次与分区当前代次不一致时返回 `409 SANDBOX_RESET`，客户端须刷新分区状态并使用新代次重试；清空后的旧代次视图同样不可读写。包读取并发 2、排队 8，超额 429。上传并发 1、排队 2。
 
 按 ID 读删先反查业务行。事务内先对分区加共享锁并验所有人和代次，再锁业务行并复核原有 ACL。清空持分区排他锁。头像只绑定本人 shell 图片，跨区仅读活跃成员当前头像。缓存按会话、实际分区、代次和规范化 URL 隔离，使用前重新授权。沙盒不得收藏或广播。正式根评论与动态联动，Feed 和大堂在分页、聚合前排除沙盒。
 

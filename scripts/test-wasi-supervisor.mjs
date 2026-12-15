@@ -330,8 +330,8 @@ ${outputFiles[0].text}`,
     }
     for (const i of [0, 1]) {
       const { handshake, replies } = await a(`mount(${i})`);
-      assert.equal(handshake.protocol, 2);
-      assert.equal(handshake.sdkVersion, "2.0.0");
+      assert.equal(handshake.protocol, 3);
+      assert.equal(handshake.sdkVersion, "3.0.0");
       assert.equal(handshake.hasApp, true);
       assert.equal(handshake.hasEnv, true);
       assert.equal(handshake.hasUser, true);
@@ -356,7 +356,7 @@ ${outputFiles[0].text}`,
     console.log(
       product,
       "first visit, stream loss, reload, tab race, failed upgrade recovery, both rotation orders, revocation and signed RPC passed",
-      { protocol: 2 },
+      { protocol: 3 },
     );
   } finally {
     for (const targetId of targets) await send("Target.closeTarget", { targetId }).catch(() => {});
@@ -940,7 +940,7 @@ export async function sourceTests(db, query, work, user, client, service, sample
     assert.deepEqual(autoPublished.item.capabilities.optional, ["files.upload"]);
     assert.equal(await high(), 5);
     const sdkRangeChanged = entry(
-      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^2.1.0" },
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
       true,
       "5.0.1",
     );
@@ -964,7 +964,7 @@ export async function sourceTests(db, query, work, user, client, service, sample
       optional: ["files.upload"],
     };
     const netBase = entry(
-      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^2.1.0" },
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
       true,
       "5.2.0",
       {
@@ -980,7 +980,7 @@ export async function sourceTests(db, query, work, user, client, service, sample
     assert.equal(netPublished.item.version, "5.2.0");
     assert.equal(await high(), 7);
     const netChanged = entry(
-      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^2.1.0" },
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
       true,
       "5.2.1",
       {
@@ -1021,7 +1021,7 @@ export async function sourceTests(db, query, work, user, client, service, sample
       sourceId: "self",
       localAppUuid: uuid,
       slug: "remote-demo",
-      sdkRange: "^2.1.0",
+      sdkRange: "^3.1.0",
       wasiVersion: "preview1",
     };
     const commandsBase = entry(commandsBaseFields, false, "5.3.0", {
@@ -2428,7 +2428,7 @@ export async function fixture() {
     formFactors: ["desktop", "tablet", "mobile"],
     capabilities: { required: ["kv.storage"], optional: [] },
     wasiVersion: "none",
-    sdkRange: ">=2.0.0 <3.0.0",
+    sdkRange: ">=3.0.0 <4.0.0",
   };
   const manifest = {
     ...common,

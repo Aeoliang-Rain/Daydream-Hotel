@@ -29,8 +29,13 @@ import {
   KvPutRequestSchema,
   KvScopeSchema,
   KvValueDtoSchema,
+  LocationPermissionLevelSchema,
   MiniAppAccentPresetSchema,
   MiniAppDisplayModeSchema,
+  PermissionIdSchema,
+  PermissionStatusDtoSchema,
+  SDK_VERSION,
+  VaultKeySchema,
 } from "./miniapp.js";
 import { ActivityEventDtoSchema, AnnounceFeedRequestSchema } from "./social.js";
 
@@ -69,6 +74,18 @@ export const GuestErrorCodeSchema = z.union([
     "CONSENT_DENIED",
     "NOT_IMPLEMENTED",
     "PERMISSION_DENIED_BY_USER",
+    "PERMISSION_DENIED_ONCE",
+    "PERMISSION_DENIED_PERMANENTLY",
+    "NEEDS_RECONSENT",
+    "VAULT_LOCKED",
+    "VAULT_VERIFICATION_FAILED",
+    "VAULT_QUOTA_EXCEEDED",
+    "VAULT_INTEGRITY_ERROR",
+    "MEDIA_HARDWARE_UNAVAILABLE",
+    "MEDIA_SUSPENDED_BACKGROUND",
+    "MEDIA_STREAM_CLOSED",
+    "LOCATION_UNAVAILABLE",
+    "NOTIFICATION_RATE_LIMITED",
     "USER_GESTURE_REQUIRED",
     "CAPABILITY_NOT_DECLARED",
     "CAPABILITY_UNAVAILABLE",
@@ -181,8 +198,13 @@ export type GuestLaunch = z.infer<typeof GuestLaunchSchema>;
 export const GuestInitSchema = z
   .object({
     type: z.literal("init").optional(),
-    protocol: z.literal(2),
-    sdkVersion: z.string().min(1).max(64),
+    protocol: z.literal(3),
+    sdkVersion: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^3\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+      .default(SDK_VERSION),
     app: GuestAppSchema,
     user: CurrentUserDtoSchema,
     env: GuestEnvSchema,
@@ -246,6 +268,67 @@ export const GuestControlMessageSchema = z.discriminatedUnion("type", [
       timeoutMs: z.number().int().min(0).max(30000).optional(),
     })
     .passthrough(),
+  z
+    .object({
+      type: z.literal("permissionChanged"),
+      permission: PermissionIdSchema,
+      status: PermissionStatusDtoSchema,
+      epoch: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("mediaAudioFrame"),
+      streamId: z.string().uuid(),
+      sampleRate: z.number().int().min(8000).max(48000),
+      channels: z.literal(1),
+      pcm: z.custom<Float32Array>(
+        (value) => value instanceof Float32Array && value.byteLength <= 16384,
+      ),
+      seq: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("mediaVideoFrame"),
+      streamId: z.string().uuid(),
+      mimeType: z.enum(["image/jpeg", "image/webp"]),
+      width: z.number().int().min(1).max(1920),
+      height: z.number().int().min(1).max(1920),
+      frame: z.custom<Uint8Array>(
+        (value) => value instanceof Uint8Array && value.byteLength <= 262144,
+      ),
+      seq: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("mediaStreamState"),
+      streamId: z.string().uuid(),
+      kind: z.enum(["microphone", "camera", "screen"]),
+      state: z.enum(["active", "suspended", "ended", "revoked"]),
+      reason: z.string().max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("audioControl"),
+      muted: z.boolean(),
+      action: z.enum(["pause", "resume", "stop"]).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("backgroundAudioState"),
+      active: z.boolean(),
+      playing: z.boolean(),
+      positionSec: z.number().min(0),
+      durationSec: z.number().min(0),
+      title: z.string().max(80).nullable().optional(),
+      ended: z.boolean().optional(),
+      stoppedReason: z.string().max(128).optional(),
+    })
+    .strict(),
   z.object({ type: z.literal("invalidate"), fileId }).strict(),
 ]);
 export type GuestControlMessage = z.infer<typeof GuestControlMessageSchema>;
@@ -387,6 +470,17 @@ const fileSaveHandleArgs = z.union([
 ]);
 
 const ackSchema = z.union([z.literal(true), z.object({ ok: z.literal(true) }).strict()]);
+
+const DISPLAY_EMOJI_PATTERN =
+  /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
+const displayText = (limit: number) =>
+  z
+    .string()
+    .regex(/^[^\p{Cc}]*$/u, "展示文字不能包含控制字符")
+    .trim()
+    .min(1)
+    .max(limit)
+    .refine((value) => !DISPLAY_EMOJI_PATTERN.test(value), "展示文字不能包含 Emoji");
 
 const hostSetCapsuleArgs = z
   .object({
@@ -634,6 +728,167 @@ const computeCancelArgs = z
       value.slotId !== undefined,
   );
 
+const permissionQueryArgs = z.object({ permission: PermissionIdSchema }).strict();
+const permissionRequestArgs = z
+  .object({
+    permission: PermissionIdSchema,
+    desiredPrecision: LocationPermissionLevelSchema.optional(),
+  })
+  .strict();
+const permissionOpenSettingsArgs = z.object({ permission: PermissionIdSchema.optional() }).strict();
+
+const vaultTierSchema = z.enum(["standard", "protected"]);
+const vaultGetArgs = z
+  .object({
+    key: VaultKeySchema,
+    tier: vaultTierSchema.optional(),
+  })
+  .strict();
+const vaultSetArgs = z
+  .object({
+    key: VaultKeySchema,
+    value: z.unknown(),
+    tier: vaultTierSchema.default("standard"),
+    expectedVersion: z.number().int().min(0).optional(),
+    ifAbsent: z.boolean().optional(),
+    ttlMs: z.number().int().min(1000).max(315360000000).optional(),
+  })
+  .strict()
+  .refine((value) => !(value.expectedVersion !== undefined && value.ifAbsent === true), {
+    message: "ifAbsent 不能与 expectedVersion 同时使用",
+    path: ["expectedVersion"],
+  });
+const vaultDeleteArgs = z
+  .object({
+    key: VaultKeySchema,
+    tier: vaultTierSchema.optional(),
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+const vaultListArgs = z
+  .object({
+    prefix: z.string().max(128).optional(),
+    tier: vaultTierSchema.optional(),
+    limit: z.number().int().min(1).max(200).default(100),
+    cursor: z.string().max(256).optional(),
+  })
+  .strict();
+
+const mediaCapturePhotoArgs = z
+  .object({
+    facingMode: z.enum(["user", "environment"]).default("user"),
+    maxDimension: z.number().int().min(320).max(2560).default(1280),
+    quality: z.number().min(0.5).max(0.95).default(0.86),
+    mimeType: z.enum(["image/webp", "image/jpeg"]).default("image/webp"),
+  })
+  .strict();
+const mediaRecordAudioClipArgs = z
+  .object({ maxDurationSec: z.number().int().min(5).max(120).default(30) })
+  .strict();
+const mediaCaptureScreenArgs = z
+  .object({
+    maxWidth: z.number().int().min(640).max(1920).default(1280),
+    maxFps: z.number().int().min(1).max(15).default(5),
+  })
+  .strict();
+const mediaOpenStreamArgs = z
+  .object({
+    kind: z.enum(["microphone", "camera"]),
+    sampleRate: z
+      .union([z.literal(8000), z.literal(16000), z.literal(24000), z.literal(48000)])
+      .optional(),
+    facingMode: z.enum(["user", "environment"]).optional(),
+    maxWidth: z.number().int().min(160).max(1280).optional(),
+    maxHeight: z.number().int().min(120).max(720).optional(),
+    maxFps: z.number().int().min(1).max(30).optional(),
+  })
+  .strict();
+const mediaCloseStreamArgs = z.object({ streamId: z.string().uuid() }).strict();
+
+const audioSetStateArgs = z
+  .object({
+    playing: z.boolean(),
+    title: z.string().max(80).optional(),
+  })
+  .strict();
+const audioBackgroundTitle = displayText(80);
+const audioBackgroundSubtitle = displayText(120);
+const audioBackgroundSetSourceArgs = z.discriminatedUnion("sourceType", [
+  z
+    .object({
+      sourceType: z.literal("handle"),
+      handleId: z.string().uuid(),
+      title: audioBackgroundTitle,
+      subtitle: audioBackgroundSubtitle.optional(),
+      autoplay: z.boolean().default(true),
+      loop: z.boolean().default(false),
+    })
+    .strict(),
+  z
+    .object({
+      sourceType: z.literal("blob"),
+      blob: z.custom<Blob>(
+        (value) =>
+          typeof Blob !== "undefined" &&
+          value instanceof Blob &&
+          value.size > 0 &&
+          value.size <= 16 * 1048576,
+      ),
+      mimeType: z.enum([
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/wav",
+        "audio/webm",
+        "audio/mp4",
+        "audio/aac",
+      ]),
+      title: audioBackgroundTitle,
+      subtitle: audioBackgroundSubtitle.optional(),
+      autoplay: z.boolean().default(true),
+      loop: z.boolean().default(false),
+    })
+    .strict(),
+]);
+const audioBackgroundControlArgs = z
+  .object({
+    action: z.enum(["play", "pause", "stop", "seek"]),
+    positionSec: z.number().min(0).max(86400).optional(),
+  })
+  .strict();
+
+const notificationTagSchema = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
+const notificationsSendArgs = z
+  .object({
+    title: displayText(80),
+    body: displayText(200),
+    tag: notificationTagSchema.optional(),
+  })
+  .strict();
+const notificationsScheduleArgs = z
+  .object({
+    title: displayText(80),
+    body: displayText(200),
+    delayMs: z.number().int().min(1000).max(86400000),
+    tag: notificationTagSchema.optional(),
+  })
+  .strict();
+const notificationsCancelArgs = z
+  .object({
+    id: z.string().uuid().optional(),
+    all: z.boolean().optional(),
+  })
+  .strict();
+
+const locationGetCurrentPositionArgs = z
+  .object({
+    desiredAccuracy: LocationPermissionLevelSchema.default("coarse"),
+    timeoutMs: z.number().int().min(1000).max(15000).default(10000),
+  })
+  .strict();
+const hapticsTriggerArgs = z
+  .object({ kind: z.enum(["light", "medium", "heavy", "success", "warning", "error"]) })
+  .strict();
+
 export const GuestRequestSchema = z.discriminatedUnion("op", [
   request("members.list", empty),
   request("kv.get", kv),
@@ -686,6 +941,35 @@ export const GuestRequestSchema = z.discriminatedUnion("op", [
   request("compute.requestAccess", computeRequestAccessArgs),
   request("compute.run", computeRunArgs),
   request("compute.cancel", computeCancelArgs),
+  request("permissions.query", permissionQueryArgs),
+  request("permissions.queryAll", empty),
+  request("permissions.request", permissionRequestArgs),
+  request("permissions.openSettings", permissionOpenSettingsArgs),
+  request("vault.get", vaultGetArgs),
+  request("vault.set", vaultSetArgs),
+  request("vault.delete", vaultDeleteArgs),
+  request("vault.list", vaultListArgs),
+  request("vault.stats", empty),
+  request("vault.lockProtected", empty),
+  request("vault.clear", empty),
+  request("media.capturePhoto", mediaCapturePhotoArgs),
+  request("media.recordAudioClip", mediaRecordAudioClipArgs),
+  request("media.captureScreen", mediaCaptureScreenArgs),
+  request("media.openStream", mediaOpenStreamArgs),
+  request("media.closeStream", mediaCloseStreamArgs),
+  request("audio.setState", audioSetStateArgs),
+  request("audio.backgroundSetSource", audioBackgroundSetSourceArgs),
+  request("audio.backgroundControl", audioBackgroundControlArgs),
+  request("audio.backgroundStatus", empty),
+  request("clipboard.read", empty),
+  request("notifications.send", notificationsSendArgs),
+  request("notifications.schedule", notificationsScheduleArgs),
+  request("notifications.cancel", notificationsCancelArgs),
+  request("notifications.listScheduled", empty),
+  request("location.getCurrentPosition", locationGetCurrentPositionArgs),
+  request("display.requestWakeLock", empty),
+  request("display.releaseWakeLock", empty),
+  request("haptics.trigger", hapticsTriggerArgs),
 ]);
 export type GuestRequest = z.infer<typeof GuestRequestSchema>;
 
@@ -712,6 +996,181 @@ const collectionSubscribeResultSchema = z.union([
   z.object({ subscribed: z.boolean() }).strict(),
   z.literal(true),
 ]);
+
+const vaultEntrySchema = z
+  .object({
+    key: VaultKeySchema,
+    tier: vaultTierSchema,
+    version: z.number().int().min(1),
+    plaintextBytes: z.number().int().min(0),
+    updatedAt: z.string(),
+    expiresAt: z.number().int().nullable(),
+  })
+  .strict();
+
+const vaultGetResultSchema = z
+  .object({
+    value: z.unknown().nullable(),
+    version: z.number().int().min(0),
+    tier: vaultTierSchema.nullable().optional(),
+    updatedAt: z.string().nullable().optional(),
+    expiresAt: z.number().int().nullable().optional(),
+  })
+  .strict();
+
+const vaultSetResultSchema = z
+  .object({
+    key: VaultKeySchema,
+    version: z.number().int().min(1),
+    tier: vaultTierSchema,
+    plaintextBytes: z.number().int().min(0),
+    updatedAt: z.string(),
+    expiresAt: z.number().int().nullable(),
+  })
+  .strict();
+
+const vaultListResultSchema = z
+  .object({
+    items: z.array(vaultEntrySchema).max(200),
+    hasMore: z.boolean(),
+    nextCursor: z.string().nullable(),
+  })
+  .strict();
+
+const vaultStatsResultSchema = z
+  .object({
+    keyCount: z.number().int().min(0),
+    totalPlaintextBytes: z.number().int().min(0),
+    maxKeys: z.number().int().min(1),
+    maxTotalBytes: z.number().int().min(1),
+    maxEntryBytes: z.number().int().min(1),
+    protectedUnlocked: z.boolean(),
+    vaultEpoch: z.number().int().min(1),
+  })
+  .strict();
+
+const vaultClearResultSchema = z
+  .object({
+    cleared: z.literal(true),
+    vaultEpoch: z.number().int().min(1),
+  })
+  .strict();
+
+const mediaPhotoResultSchema = z
+  .object({
+    handleId: z.string().uuid(),
+    width: z.number().int().min(1),
+    height: z.number().int().min(1),
+    sizeBytes: z.number().int().min(1),
+    mimeType: z.string().min(1).max(128),
+  })
+  .strict();
+
+const mediaAudioClipResultSchema = z
+  .object({
+    handleId: z.string().uuid(),
+    durationMs: z.number().int().min(0),
+    sizeBytes: z.number().int().min(1),
+    mimeType: z.string().min(1).max(128),
+  })
+  .strict();
+
+const mediaCaptureScreenResultSchema = z
+  .object({
+    streamId: z.string().uuid(),
+    width: z.number().int().min(1),
+    height: z.number().int().min(1),
+  })
+  .strict();
+
+const mediaStreamResultSchema = z
+  .object({
+    streamId: z.string().uuid(),
+    kind: z.enum(["microphone", "camera"]),
+    sampleRate: z.number().int().optional(),
+    width: z.number().int().optional(),
+    height: z.number().int().optional(),
+  })
+  .strict();
+
+const audioPlaybackStateSchema = z
+  .object({
+    muted: z.boolean(),
+    allowed: z.boolean(),
+  })
+  .strict();
+
+const audioBackgroundStateSchema = z
+  .object({
+    playing: z.boolean(),
+    durationSec: z.number().min(0),
+    positionSec: z.number().min(0),
+    title: z.string(),
+  })
+  .strict();
+
+const audioBackgroundControlResultSchema = z
+  .object({
+    playing: z.boolean(),
+    durationSec: z.number().min(0),
+    positionSec: z.number().min(0),
+    active: z.boolean(),
+  })
+  .strict();
+
+const audioBackgroundStatusResultSchema = z
+  .object({
+    active: z.boolean(),
+    playing: z.boolean(),
+    durationSec: z.number().min(0),
+    positionSec: z.number().min(0),
+    title: z.string().nullable(),
+    subtitle: z.string().nullable(),
+  })
+  .strict();
+
+const clipboardReadResultSchema = z.object({ text: z.string().max(65536) }).strict();
+
+const notificationSendResultSchema = z
+  .object({
+    id: z.string().uuid(),
+    deliveredVia: z.enum(["system", "in_app"]),
+  })
+  .strict();
+
+const notificationScheduleResultSchema = z
+  .object({
+    id: z.string().uuid(),
+    fireAt: z.string(),
+  })
+  .strict();
+
+const notificationCancelResultSchema = z
+  .object({ cancelledCount: z.number().int().min(0) })
+  .strict();
+
+const notificationScheduledItemSchema = z
+  .object({
+    id: z.string().uuid(),
+    title: z.string(),
+    body: z.string(),
+    fireAt: z.string(),
+    tag: z.string().nullable(),
+  })
+  .strict();
+
+const locationPositionResultSchema = z
+  .object({
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
+    accuracyMeters: z.number().min(0),
+    precision: LocationPermissionLevelSchema,
+    timestamp: z.number().int().min(0),
+  })
+  .strict();
+
+const wakeLockResultSchema = z.object({ active: z.boolean() }).strict();
+const wakeLockReleasedResultSchema = z.object({ active: z.literal(false) }).strict();
 
 export const guestResults = {
   "members.list": z.array(MemberSummarySchema.strict()),
@@ -768,6 +1227,35 @@ export const guestResults = {
     z.object({ cancelled: z.boolean() }).strict(),
     z.object({ canceled: z.boolean() }).strict(),
   ]),
+  "permissions.query": PermissionStatusDtoSchema,
+  "permissions.queryAll": z.array(PermissionStatusDtoSchema),
+  "permissions.request": PermissionStatusDtoSchema,
+  "permissions.openSettings": ackSchema,
+  "vault.get": vaultGetResultSchema,
+  "vault.set": vaultSetResultSchema,
+  "vault.delete": deleted,
+  "vault.list": vaultListResultSchema,
+  "vault.stats": vaultStatsResultSchema,
+  "vault.lockProtected": ackSchema,
+  "vault.clear": vaultClearResultSchema,
+  "media.capturePhoto": mediaPhotoResultSchema,
+  "media.recordAudioClip": mediaAudioClipResultSchema,
+  "media.captureScreen": mediaCaptureScreenResultSchema,
+  "media.openStream": mediaStreamResultSchema,
+  "media.closeStream": ackSchema,
+  "audio.setState": audioPlaybackStateSchema,
+  "audio.backgroundSetSource": audioBackgroundStateSchema,
+  "audio.backgroundControl": audioBackgroundControlResultSchema,
+  "audio.backgroundStatus": audioBackgroundStatusResultSchema,
+  "clipboard.read": clipboardReadResultSchema,
+  "notifications.send": notificationSendResultSchema,
+  "notifications.schedule": notificationScheduleResultSchema,
+  "notifications.cancel": notificationCancelResultSchema,
+  "notifications.listScheduled": z.array(notificationScheduledItemSchema).max(8),
+  "location.getCurrentPosition": locationPositionResultSchema,
+  "display.requestWakeLock": wakeLockResultSchema,
+  "display.releaseWakeLock": wakeLockReleasedResultSchema,
+  "haptics.trigger": ackSchema,
 } as const;
 
 export type GuestResultMap = {

@@ -24,7 +24,11 @@ export const host = {
   /** Sets or clears the mini-app title. */
   async setTitle(title: string | null): Promise<void> {
     if (title !== null) {
-      if (typeof title !== "string" || title.trim().length === 0 || title.length > 80) {
+      if (typeof title !== "string") {
+        throw new DaydreamError("VALIDATION_FAILED", "Invalid host title");
+      }
+      const trimmed = title.trim();
+      if (trimmed.length === 0 || trimmed.length > 48) {
         throw new DaydreamError("VALIDATION_FAILED", "Invalid host title");
       }
     }
@@ -84,7 +88,7 @@ export const host = {
   clipboard: {
     /** Writes text to the host clipboard. */
     async writeText(text: string): Promise<void> {
-      if (typeof text !== "string" || text.length > 8192) {
+      if (typeof text !== "string" || new TextEncoder().encode(text).byteLength > 65536) {
         throw new DaydreamError("VALIDATION_FAILED", "Invalid clipboard text");
       }
       await rpc<unknown>("host.clipboardWrite", { text });

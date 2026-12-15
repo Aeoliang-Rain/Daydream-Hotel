@@ -27,6 +27,11 @@ import { createRoot } from "react-dom/client";
 import * as jsx from "react/jsx-runtime";
 import { z } from "zod";
 
+const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+const apply = Reflect.apply;
+const portPostMsg = MessagePort.prototype.postMessage;
+const protoIsTrustedGet = getOwnPropDesc(Event.prototype, "isTrusted")?.get;
+
 const bootNonce = document.currentScript?.getAttribute("data-boot");
 Object.defineProperty(window, "open", { value: () => null, writable: false, configurable: false });
 for (const type of ["click", "auxclick"])
@@ -140,6 +145,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
 function maxRequestBytesForOp(op: string): number {
+  if (op === "vault.set") return 5 * 1048576;
+  if (op === "audio.backgroundSetSource") return 16 * 1048576 + 327680;
   if (op === "compute.run") return 6 * 1048576;
   if (op === "net.request") return 2 * 1048576;
   if (op === "files.upload" || op === "files.saveHandle") return 25 * 1048576 + 327680;
@@ -244,15 +251,31 @@ function connect(event: MessageEvent) {
   if (event.source !== parent || event.ports.length !== 1 || event.data !== bootNonce) return;
   window.removeEventListener("message", connect);
   const port = event.ports[0]!;
+  const send = portPostMsg.bind(port);
   let started = false;
   let closed = false;
   let runtimeHandle: ReturnType<typeof connectGuestRuntime> | undefined;
+
+  const onTrustedGesture = (ev: Event) => {
+    if (closed || !(ev instanceof Event)) return;
+    const ownGet = getOwnPropDesc(ev, "isTrusted")?.get;
+    const getter = ownGet ?? protoIsTrustedGet;
+    const trusted = typeof getter === "function" && apply(getter, ev, []) === true;
+    if (!trusted) return;
+    try {
+      send({ type: "userGesture" });
+    } catch {
+      /* Port may already be closed. */
+    }
+  };
+  window.addEventListener("pointerdown", onTrustedGesture, true);
+  window.addEventListener("keydown", onTrustedGesture, true);
 
   function reportRuntimeError(message: string) {
     if (closed) return;
     const text = String(message || "Unknown runtime error").slice(0, 512);
     try {
-      port.postMessage({ type: "runtimeError", message: text });
+      send({ type: "runtimeError", message: text });
     } catch {
       /* The host channel may already be closed. */
     }
@@ -261,10 +284,12 @@ function connect(event: MessageEvent) {
   function close() {
     if (closed) return;
     closed = true;
+    window.removeEventListener("pointerdown", onTrustedGesture, true);
+    window.removeEventListener("keydown", onTrustedGesture, true);
     dropGuestAssets();
     runtimeHandle?.disconnect();
     try {
-      port.postMessage({ type: "fatal" });
+      send({ type: "fatal" });
     } catch {
       /* Port may already be closed. */
     }
@@ -319,7 +344,7 @@ function connect(event: MessageEvent) {
     const request = req;
     return new Promise<unknown>((resolve, reject) => {
       pending.set(request.id, { op: request.op, resolve, reject });
-      port.postMessage(request);
+      send(request);
     });
   }
 
@@ -362,7 +387,7 @@ function connect(event: MessageEvent) {
     if (timer !== undefined) clearTimeout(timer);
     if (!closed) {
       try {
-        port.postMessage({ type: "unmountAck" });
+        send({ type: "unmountAck" });
       } catch {
         /* Port may already be closed. */
       }
@@ -404,7 +429,7 @@ function connect(event: MessageEvent) {
         });
         function Mounted() {
           React.useLayoutEffect(() => {
-            if (!closed) port.postMessage({ type: "mounted" });
+            if (!closed) send({ type: "mounted" });
           }, []);
           return null;
         }
@@ -475,7 +500,7 @@ function connect(event: MessageEvent) {
     });
   };
   port.onmessageerror = close;
-  port.postMessage({ type: "ready" });
+  send({ type: "ready" });
 }
 
 window.addEventListener("message", connect);

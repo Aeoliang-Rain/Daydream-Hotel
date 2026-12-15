@@ -34,8 +34,8 @@ const hostApiNames = [
 
 describe("SDK 2.0 public boundary", () => {
   it("exposes only documented guest runtime entries and no host controls", () => {
-    expect(sdk.SDK_VERSION).toBe("2.0.0");
-    expect(sdk.PROTOCOL_VERSION).toBe(2);
+    expect(sdk.SDK_VERSION).toBe("3.0.0");
+    expect(sdk.PROTOCOL_VERSION).toBe(3);
     for (const name of hostApiNames) {
       expect((sdk as unknown as Record<string, unknown>)[name]).toBeUndefined();
       expect((sdkReact as unknown as Record<string, unknown>)[name]).toBeUndefined();

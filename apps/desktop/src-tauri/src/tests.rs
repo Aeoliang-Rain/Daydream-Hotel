@@ -221,7 +221,7 @@ async fn channel_constants_match_build_feature() {
     assert_eq!(
         channel::APP_VERSION,
         if preview {
-            "1.2.0-preview.1"
+            "1.4.0-preview.1"
         } else {
             env!("CARGO_PKG_VERSION")
         }
@@ -624,6 +624,14 @@ async fn seven_step_proofs_and_revocation() {
     let boundary = now();
     let a = issue("a", boundary - 1);
     let b = issue("b", boundary);
+    let future = sign(json!({
+        "iss":issuer, "sub":"member", "aud":"daydream-native", "iat":boundary,
+        "exp":boundary+120, "nbf":boundary+60, "nonce":"a"
+    }));
+    assert_eq!(
+        oidc::verify(&future, &a.1, &keys, issuer, "a"),
+        Err("LOGIN_CLOCK_SKEW")
+    );
     oidc::verify(&a.0, &a.1, &keys, issuer, "a").unwrap();
     assert!(oidc::verify(&a.0, &b.1, &keys, issuer, "a").is_err());
     assert!(oidc::verify(&a.0, &a.1, &keys, issuer.trim_end_matches('/'), "a").is_err());
@@ -661,6 +669,229 @@ fn packet(name: &str) -> Vec<u8> {
         "1".repeat(40)
     );
     format!("{:04x}{line}0000", 4 + line.len()).into_bytes()
+}
+fn packet_with(old: &str, new: &str, name: &str) -> Vec<u8> {
+    let line = format!("{old} {new} {name}\0report-status\n");
+    format!("{:04x}{line}0000", 4 + line.len()).into_bytes()
+}
+fn packets(commands: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut body = String::new();
+    for (old, new, name) in commands {
+        let line = format!("{old} {new} {name}\n");
+        body.push_str(&format!("{:04x}{line}", 4 + line.len()));
+    }
+    body.push_str("0000");
+    body.into_bytes()
+}
+#[test]
+fn refs_main_scope_and_deletion_protection() {
+    let zero = "0".repeat(40);
+    let one = "1".repeat(40);
+    let two = "2".repeat(40);
+    git::refs(
+        &packet_with(&zero, &one, "refs/heads/main"),
+        "refs/heads/main",
+    )
+    .unwrap();
+    git::refs(
+        &packet_with(&one, &two, "refs/heads/main"),
+        "refs/heads/main",
+    )
+    .unwrap();
+    assert!(git::refs(
+        &packet_with(&one, &two, "refs/heads/main-evil"),
+        "refs/heads/main"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&one, &zero, "refs/heads/main"),
+        "refs/heads/main"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&one, &two, "refs/heads/feat/x"),
+        "refs/heads/main"
+    )
+    .is_err());
+}
+#[test]
+fn refs_enforces_strict_semver_release_tags() {
+    let zero = "0".repeat(40);
+    let one = "1".repeat(40);
+    let two = "2".repeat(40);
+    for name in [
+        "refs/tags/v1.0.0",
+        "refs/tags/v1.2.3-rc.1",
+        "refs/tags/v0.0.1-alpha.0",
+    ] {
+        git::refs(&packet_with(&zero, &one, name), "refs/tags/v").unwrap();
+    }
+    assert!(git::refs(
+        &packet_with(&one, &two, "refs/tags/v1.0.0"),
+        "refs/tags/v"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&one, &zero, "refs/tags/v1.0.0"),
+        "refs/tags/v"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&zero, &zero, "refs/tags/v1.0.0"),
+        "refs/tags/v"
+    )
+    .is_err());
+    for name in [
+        "refs/tags/v01.0.0",
+        "refs/tags/v1.0.0-.foo",
+        "refs/tags/v1.0.0-foo.",
+        "refs/tags/v1.0.0-01",
+        "refs/tags/vbad",
+        "refs/tags/v1.0",
+        "refs/tags/v1.0.0+build",
+    ] {
+        assert!(
+            git::refs(&packet_with(&zero, &one, name), "refs/tags/v").is_err(),
+            "{name}"
+        );
+    }
+    assert!(git::refs(
+        &packet_with(&zero, &one, "refs/tags/v1.0.0"),
+        "refs/heads/feat/"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&one, &two, "refs/heads/main"),
+        "refs/tags/v"
+    )
+    .is_err());
+}
+#[test]
+fn refs_reject_duplicates_mixed_oids_and_unsafe_segments() {
+    let zero40 = "0".repeat(40);
+    let zero64 = "0".repeat(64);
+    let one40 = "1".repeat(40);
+    let one64 = "1".repeat(64);
+    let two40 = "2".repeat(40);
+    let duplicate = packets(&[
+        (zero40.as_str(), one40.as_str(), "refs/heads/feat/a"),
+        (zero40.as_str(), two40.as_str(), "refs/heads/feat/a"),
+    ]);
+    assert!(git::refs(&duplicate, "refs/heads/feat/").is_err());
+    let mixed = packets(&[(zero40.as_str(), one64.as_str(), "refs/heads/feat/a")]);
+    assert!(git::refs(&mixed, "refs/heads/feat/").is_err());
+    let multi = packets(&[
+        (zero40.as_str(), one40.as_str(), "refs/heads/feat/a"),
+        (zero40.as_str(), two40.as_str(), "refs/heads/feat/b"),
+    ]);
+    git::refs(&multi, "refs/heads/feat/").unwrap();
+    git::refs(
+        &packet_with(&zero64, &one64, "refs/heads/feat/a"),
+        "refs/heads/feat/",
+    )
+    .unwrap();
+    for name in [
+        "refs/heads/feat/.hidden",
+        "refs/heads/feat/foo.",
+        "refs/heads/feat/foo.lock",
+        "refs/heads/feat/a..b",
+        "refs/heads/feat//a",
+    ] {
+        assert!(
+            git::refs(&packet_with(&zero40, &one40, name), "refs/heads/feat/").is_err(),
+            "{name}"
+        );
+    }
+    assert!(git::refs(
+        &packet_with(&zero40, &one40, "refs/heads/feat/a"),
+        "refs/heads/"
+    )
+    .is_err());
+    assert!(git::refs(
+        &packet_with(&zero40, &one40, "refs/heads/feat/a"),
+        "refs/tags/"
+    )
+    .is_err());
+}
+#[tokio::test]
+async fn relay_requires_exact_write_scope() {
+    let (h, _os) = fixture();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let repo: git::Repo = parse(json!({
+        "immutableRepoId": "42",
+        "owner": "alice",
+        "repoName": "hello-app",
+        "defaultBranch": "main",
+        "cloneUrlHttps": "https://git.example.test/alice/hello-app.git"
+    }))
+    .unwrap();
+    {
+        let mut s = h.lock();
+        s.profiles
+            .entries
+            .get_mut("one")
+            .unwrap()
+            .services
+            .platform_origin = format!("http://127.0.0.1:{port}");
+        s.repos.insert("42".into(), repo);
+    }
+    for broad in ["refs/heads/", "refs/tags/"] {
+        assert_eq!(h.relay(7, "42", "write", Some(broad)).await, Err(DENY));
+    }
+    let server = std::thread::spawn(move || {
+        for (expected, credential) in [
+            ("refs/heads/main", "cred-main"),
+            ("refs/tags/v", "cred-tags"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let req = read_test_request(&mut stream);
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/forgejo/repos/42/git-credentials");
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["allowedRefPrefix"], expected);
+            let response = json!({
+                "ok": true,
+                "data": {
+                    "credentialId": credential,
+                    "instanceId": "one",
+                    "immutableRepoId": "42",
+                    "gitSmartHttpOrigin": "https://git.example.test",
+                    "mode": "write",
+                    "allowedRefPrefix": expected,
+                    "boundUserEpoch": "0",
+                    "httpBasicUsername": "member",
+                    "ephemeralSecret": "synthetic-git",
+                    "expiresAt": iso(now() + 300).unwrap()
+                }
+            })
+            .to_string();
+            write_test_response(&mut stream, "200 OK", "application/json", &[], &response);
+        }
+    });
+    for prefix in ["refs/heads/main", "refs/tags/v"] {
+        let result = h.relay(7, "42", "write", Some(prefix)).await.unwrap();
+        assert!(result["loopbackUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:"));
+        let lease = {
+            let mut s = h.lock();
+            s.relay.take().unwrap()
+        };
+        lease.stop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.lock().relay.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    server.join().unwrap();
 }
 #[tokio::test]
 async fn loopback_rejects_browser_wrong_repo_and_branch() {
@@ -1100,6 +1331,8 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
                         authorize_query["code_challenge"]
                     );
                     let mut claims = json!({"iss":issuer,"iat":now(),"exp":now()+120,"sub":"member","aud":"daydream-native"});
+                    // A real issuer can be ahead of the client by a second or two.
+                    claims["nbf"] = json!(now() + 2);
                     let access = sign(claims.clone());
                     claims["nonce"] = json!(authorize_query["nonce"]);
                     claims["at_hash"] = json!(B64.encode(&Sha512::digest(&access)[..32]));
@@ -1348,7 +1581,8 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
     assert_eq!(r.status().as_u16(), 200);
     assert!(r.headers().get("set-cookie").is_none());
     let complete = r.text().await.unwrap();
-    assert!(complete.contains("登录完成"));
+    assert!(complete.contains("正在登录"));
+    assert!(!complete.contains("登录完成"));
     assert!(
         !complete.contains("once")
             && !complete.contains(&query["state"])
@@ -1967,7 +2201,8 @@ async fn http_same_domain_login_isolates_credentials_and_auth_header() {
     assert!(r.headers().get("set-cookie").is_none());
     assert!(r.headers().get("x-private").is_none());
     let complete = r.text().await.unwrap();
-    assert!(complete.contains("登录完成"));
+    assert!(complete.contains("正在登录"));
+    assert!(!complete.contains("登录完成"));
     assert!(
         !complete.contains("once")
             && !complete.contains(&query["state"])

@@ -13,6 +13,8 @@ function exercise() {
   let id = 0;
   let writes = 0;
   let hellos = 0;
+  let readUser = false;
+  const userId = "829be08e-44cf-4e54-a359-c24bfee526dc";
   const live = new Map();
   const cap = "q".repeat(43);
   const first = "shared";
@@ -20,12 +22,12 @@ function exercise() {
     return {
       instanceId: "one",
       connectionGeneration: g,
-      authenticatedUserId: null,
+      authenticatedUserId: g === 14 ? userId : null,
       profile: {
         instanceId: "one",
         displayName: `Profile ${g}`,
         services: {
-          platformOrigin: "https://app.example.test",
+          platformOrigin: `https://app${g}.example.test`,
           authOrigin: "https://auth.example.test",
           gitOrigin: "https://git.example.test",
         },
@@ -62,10 +64,59 @@ function exercise() {
         case "unsubscribeHostEvents":
           if (live.get(args[0]) === args[1]) live.delete(args[0]);
           return setTimeout(() => reply(null), 100);
+        case "probeInstance": {
+          const profile = snapshot().profile;
+          if (args[0] !== generation || args[1].entryUrl !== profile.services.platformOrigin)
+            throw Error();
+          return reply({
+            ok: true,
+            instanceId: "one",
+            discoveredServices: profile.services,
+            oidcIssuerUrl: profile.oidcIssuerUrl,
+            checks: { platform: { status: "ok" }, auth: { status: "ok" }, git: { status: "ok" } },
+          });
+        }
+        case "saveInstanceProfile":
+          if (args[0] !== generation || args[1].instanceId !== "one") throw Error();
+          if (generation === 12) {
+            generation++;
+            live.clear();
+          }
+          return reply(snapshot());
+        case "apiRequest": {
+          if (args[0].expectedGeneration !== 14 || generation !== 14) throw Error();
+          const me = args[0].path === "/api/v1/auth/me";
+          if (me) readUser = true;
+          const data = me
+            ? {
+                id: userId,
+                username: "tester",
+                displayName: "Tester",
+                role: "member",
+                avatarUrl: null,
+                passkeys: [],
+                avatarFileId: null,
+                createdAt: new Date().toISOString(),
+              }
+            : [];
+          return reply({
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyBase64: btoa(JSON.stringify({ ok: true, data })),
+          });
+        }
         case "startOidcLogin": {
           if (args.length !== 2 || args[0] !== "one" || args[1] !== generation) throw Error();
           writes++;
           if (writes === 1) return reply(snapshot());
+          if (writes === 5) {
+            if (generation !== 13) throw Error();
+            return setTimeout(() => {
+              generation++;
+              live.clear();
+              reply(snapshot());
+            }, 170);
+          }
           const subscriptionId = [...live.keys()][0];
           const oldGeneration = generation;
           live.clear();
@@ -93,7 +144,9 @@ function exercise() {
   window.daydreamHostBridge = port;
   let stage = 0;
   const timer = setInterval(() => {
-    const visible = (g) => document.body?.innerText.includes(`Profile ${g}`);
+    const visible = (g) =>
+      document.querySelector("#platform")?.value === `https://app${g}.example.test` &&
+      !document.querySelector("button[type=submit]")?.disabled;
     const click = () =>
       [...document.querySelectorAll("button")].find((b) => b.innerText.includes("登录"))?.click();
     if (stage === 0 && visible(7)) {
@@ -124,15 +177,18 @@ function exercise() {
     } else if (stage === 4 && visible(11)) {
       stage++;
       click();
-    } else if (stage === 5 && visible(12)) {
+    } else if (stage === 5 && visible(12) && live.size === 1 && [...live.values()][0] === 12) {
+      stage++;
+      click();
+    } else if (stage === 6 && readUser && document.querySelector('[aria-label="打开成员设置"]')) {
       clearInterval(timer);
       setTimeout(() => {
         if (
-          writes === 4 &&
+          writes === 5 &&
           hellos === 1 &&
           live.size === 1 &&
-          [...live.values()][0] === 12 &&
-          visible(12) &&
+          [...live.values()][0] === 14 &&
+          !document.querySelector("#connection-form") &&
           !visible(7) &&
           !visible(8) &&
           !("capToken" in window) &&
@@ -194,12 +250,12 @@ function windowsExercise() {
   const timer = setInterval(() => {
     const text = document.body?.innerText ?? "";
     const form = document.querySelector("form");
-    const fields = ["id", "name", "platform", "git", "auth", "issuer", "kid", "key", "pin"];
+    const fields = ["platform"];
     const ready =
-      text.includes("配置实例") &&
-      text.includes("添加、更新或切换实例") &&
+      text.includes("登录到实例") &&
+      text.includes("输入服务器 URL") &&
       fields.every((key) => form?.querySelector(`#${key}`)) &&
-      [...document.querySelectorAll("button")].some((b) => b.innerText.includes("保存并连接"));
+      [...document.querySelectorAll("button")].some((b) => b.innerText === "登录" && b.disabled);
     if (!ready) return;
     clearInterval(timer);
     setTimeout(() => {
@@ -250,7 +306,7 @@ try {
     {
       path: "/native.html",
       verified: "single-subscription",
-      label: "native 7 → 9 → 10 → 11 → 12 passed",
+      label: "native 7 → 9 → 10 → 11 → 12 → save → login → lobby passed",
     },
     {
       path: "/native.html?windows",

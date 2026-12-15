@@ -21,6 +21,7 @@ import {
   requireCurrent,
   safePart,
 } from "./common.js";
+import { renderStarterRepositoryFiles } from "./starter.js";
 
 const id = z.string().transform(decStr);
 const actor = z.object({ id, login: z.string().transform(safePart) });
@@ -140,15 +141,22 @@ export class ForgeReader<T extends ReadSettings = ReadSettings> {
     ensure(path.startsWith("/") && !path.includes(".."));
     return `${this.serviceOrigin}${path}`;
   }
-  async request(path: string, token = this.config.readToken, body?: unknown) {
+  async request(
+    path: string,
+    token = this.config.readToken,
+    body?: unknown,
+    options?: { method?: "GET" | "POST" | "DELETE"; timeoutMs?: number },
+  ) {
     ensure(path.startsWith("/") && !path.includes(".."));
     try {
+      const method = options?.method ?? (body !== undefined ? "POST" : "GET");
+      const timeoutMs = options?.timeoutMs ?? 5000;
       return await fetch(this.endpoint(`/api/v1${path}`), {
-        method: body ? "POST" : "GET",
+        method,
         redirect: "error",
         headers: { Authorization: `token ${token}`, "Content-Type": "application/json" },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(5000),
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw forgeUnavailable();
@@ -292,7 +300,21 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
       )
     );
   }
-  async create(p: Principal, input: CreateMiniAppRepoRequest): Promise<CreateMiniAppRepoResponse> {
+  async deleteRepository(owner: string, name: string) {
+    const res = await this.request(
+      `/repos/${safePart(owner)}/${safePart(name)}`,
+      this.config.adminToken,
+      undefined,
+      { method: "DELETE", timeoutMs: 10000 },
+    );
+    await res.body?.cancel();
+    ensure(res.status === 204 || res.status === 200 || res.status === 404);
+  }
+  async create(
+    p: Principal,
+    input: CreateMiniAppRepoRequest,
+    options?: { authorDisplayName?: string },
+  ): Promise<CreateMiniAppRepoResponse> {
     ensure((await this.user(p.login)).id === p.actorId && p.login.toLowerCase() !== packageOrg);
     const response = await this.request(
       `/admin/users/${safePart(p.login)}/repos`,
@@ -315,6 +337,50 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
     }
     const r = repoSchema.parse(rawJson(await bounded(response, 4 * 1024 * 1024)));
     ensure(r.owner.id === p.actorId && r.name === input.slug && r.owner.login === p.login);
+    try {
+      if (input.template !== "empty") {
+        const starterFiles = renderStarterRepositoryFiles({
+          slug: input.slug,
+          description: input.description,
+          authorDisplayName: options?.authorDisplayName,
+          authorLogin: p.login,
+        });
+        const commitRes = await this.request(
+          `/repos/${safePart(r.owner.login)}/${safePart(r.name)}/contents`,
+          this.config.adminToken,
+          {
+            branch: r.default_branch,
+            message: "chore: initialize miniapp starter template",
+            files: starterFiles.map((file) => ({
+              operation: "create",
+              path: file.path,
+              content: Buffer.from(file.content, "utf8").toString("base64"),
+            })),
+          },
+          { method: "POST", timeoutMs: 15000 },
+        );
+        await commitRes.body?.cancel();
+        ensure(commitRes.status === 201);
+      }
+      const protectionRes = await this.request(
+        `/repos/${safePart(r.owner.login)}/${safePart(r.name)}/tag_protections`,
+        this.config.adminToken,
+        { name_pattern: "v*", whitelist_usernames: [p.login] },
+        { method: "POST", timeoutMs: 10000 },
+      );
+      if (protectionRes.status !== 201) {
+        await protectionRes.body?.cancel();
+        await this.protectedTag(
+          { id: r.id, owner: r.owner.login, name: r.name, ownerId: r.owner.id },
+          "v1.0.0",
+        );
+      } else {
+        await protectionRes.body?.cancel();
+      }
+    } catch (error) {
+      await this.deleteRepository(r.owner.login, r.name).catch(() => {});
+      throw error;
+    }
     return {
       immutableRepoId: r.id,
       owner: r.owner.login,

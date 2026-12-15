@@ -5,7 +5,13 @@ export {
   dropGuestAssets,
   getEnvSnapshot,
   installGuestRuntime,
+  onAudioControl,
+  onBackgroundAudioState,
   onComputeProgress,
+  onMediaAudioFrame,
+  onMediaStreamState,
+  onMediaVideoFrame,
+  onPermissionChanged,
   registerAssetDisposer,
   registerBeforeUnmount,
   registerCollectionListener,
@@ -17,6 +23,8 @@ export {
   subscribeVisibility,
 } from "./runtime.js";
 export type {
+  AudioControlEvent,
+  BackgroundAudioStateEvent,
   ComputeProgressEvent,
   DeclaredEndpoint,
   FormFactor,
@@ -30,4 +38,10 @@ export type {
   GuestRuntimeInvoke,
   GuestRuntimeRequestCall,
   GuestSafeArea,
+  MediaAudioFrameEvent,
+  MediaStreamKind,
+  MediaStreamLifecycleState,
+  MediaStreamStateEvent,
+  MediaVideoFrameEvent,
+  PermissionChangedEvent,
 } from "./runtime.js";

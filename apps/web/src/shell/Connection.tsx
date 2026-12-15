@@ -10,6 +10,7 @@ import type {
   ServiceProbeStatus,
 } from "@daydream/contracts";
 import {
+  type NativeAdapter,
   type SafeConnectionSnapshot,
   apiFetch,
   nativeHost,
@@ -44,7 +45,7 @@ import {
   Switch,
 } from "@fluentui/react-components";
 import { EyeOffRegular, EyeRegular } from "@fluentui/react-icons";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 const names = { platform: "平台", git: "Git", auth: "身份源" };
 const SERVICE_KEYS = ["platform", "auth", "git"] as const;
@@ -245,8 +246,11 @@ export function loginErrorMessage(error: unknown): string {
       return "无法读取身份服务配置";
     case "GATEWAY_ERROR":
       return "网关拒绝或上游不可达";
+    case "LOGIN_CLOCK_SKEW":
+      return "设备时间与身份服务不一致，请同步系统时间后重试";
     case "AUTH_FAILED":
-      return "身份验证失败";
+    case "TOKEN_PAIR_MISMATCH":
+      return "身份验证失败，未建立登录会话";
     case "EXTERNAL_BROWSER_INCOMPATIBLE":
       return "当前身份源配置不支持在客户端内完成登录";
     case "CONNECTION_CHANGED":
@@ -368,6 +372,42 @@ function targetWorktreePreview(parent: string, slug: string) {
   return `${normalized}${separator}${slug}`;
 }
 
+// Saving a profile changes the native connection generation and remounts the
+// form. Keep just the pending state and a safe error on the adapter, never
+// credentials, and ignore results belonging to a different connection.
+type LoginState = { generation: number; pending: boolean; error?: string };
+const loginStates = new WeakMap<NativeAdapter, LoginState>();
+const loginListeners = new Set<() => void>();
+function watchLogin(listener: () => void) {
+  loginListeners.add(listener);
+  return () => {
+    loginListeners.delete(listener);
+  };
+}
+function publishLogin(host: NativeAdapter, state?: LoginState) {
+  if (state) loginStates.set(host, state);
+  else loginStates.delete(host);
+  for (const listener of loginListeners) listener();
+}
+
+async function saveAndLogin(host: NativeAdapter, generation: number, profile: InstanceProfile) {
+  const saved = await host.saveInstanceProfile(generation, profile);
+  const current = saved.connectionGeneration;
+  if (saved.instanceId !== profile.instanceId) throw Error("CONNECTION_CHANGED");
+  const attempt = { generation: current, pending: true };
+  publishLogin(host, attempt);
+  try {
+    const session = await host.startOidcLogin(saved.instanceId, current);
+    if (session.instanceId !== saved.instanceId || !session.authenticatedUserId)
+      throw Error("AUTH_FAILED");
+    // bindNativeHost reconciles the new generation with the root observer.
+    if (loginStates.get(host) === attempt) publishLogin(host);
+  } catch (error) {
+    if (loginStates.get(host) === attempt)
+      publishLogin(host, { generation: current, pending: false, error: loginErrorMessage(error) });
+  }
+}
+
 export type ConnectionMode = "onboarding" | "settings" | "developer";
 
 export function Connection({
@@ -407,7 +447,11 @@ function ConnectionSettings({
   const host = nativeHost();
   const [snapshot, setSnapshot] = useState<SafeConnectionSnapshot>();
   const [loadFailed, setLoadFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const state = useSyncExternalStore(watchLogin, () => (host ? loginStates.get(host) : undefined));
+  const login =
+    !signedIn && state?.generation === snapshot?.connectionGeneration ? state : undefined;
+  const busy = working || !!login?.pending;
   const [actionError, setActionError] = useState<string | null>(null);
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [headers, setHeaders] = useState<HeaderMap>(() => cloneHeaders());
@@ -757,6 +801,7 @@ function ConnectionSettings({
     }
     setBusy(true);
     setActionError(null);
+    publishLogin(host);
     onLoginError?.(null);
     try {
       let result = probeResult && probedUrl === entryUrl ? probeResult : null;
@@ -782,18 +827,13 @@ function ConnectionSettings({
           return;
         }
       }
-      const merged = form;
+      const discovered = mergeProbeForm(form, result, entryUrl);
       const nextForm: FormValues = {
-        ...merged,
-        id: result.instanceId ?? merged.id,
-        name: merged.name.trim() || result.instanceId || entryUrl,
+        ...discovered,
         platform: entryUrl,
-        git: merged.git.trim() || result.discoveredServices?.gitOrigin || entryUrl,
-        auth: merged.auth.trim() || result.discoveredServices?.authOrigin || entryUrl,
-        issuer: merged.issuer.trim() || result.oidcIssuerUrl || "",
-        kid: result.catalog?.rootPublicKey?.kid ?? merged.kid,
-        key: result.catalog?.rootPublicKey?.publicKeyBase64 ?? merged.key,
-        pin: result.catalog?.rootPublicKey?.sha256Fingerprint ?? merged.pin,
+        git: overrideGit ? form.git.trim() : discovered.git || entryUrl,
+        auth: overrideAuth ? form.auth.trim() : discovered.auth || entryUrl,
+        issuer: overrideIssuer ? form.issuer.trim() : discovered.issuer,
       };
       const id = nextForm.id.trim();
       const services = {
@@ -840,15 +880,7 @@ function ConnectionSettings({
         setPendingHttp({ generation, profile: next, entries });
         return;
       }
-      const saved = await host.saveInstanceProfile(generation, next);
-      if (saved) setSnapshot((previous) => newerSnapshot(previous, saved));
-      const loginGeneration = saved?.connectionGeneration ?? generation;
-      const savedProfile = saved?.profile ?? next;
-      setForm(formFromProfile(savedProfile));
-      setProbeResult(result);
-      applyProbeResult(result, entryUrl);
-      const started = await host.startOidcLogin(savedProfile.instanceId, loginGeneration);
-      if (started) setSnapshot((previous) => newerSnapshot(previous, started));
+      await saveAndLogin(host, generation, next);
     } catch (error) {
       const message = loginErrorMessage(error);
       if (onLoginError) onLoginError(message);
@@ -890,7 +922,13 @@ function ConnectionSettings({
           setPendingHttp(null);
           rememberHttpConfirmation(nextProfile);
           setConfirmedHttp(profileKey(nextProfile));
-          void saveProfile(nextProfile, nextGeneration);
+          if (signedIn) void saveProfile(nextProfile, nextGeneration);
+          else {
+            setBusy(true);
+            void saveAndLogin(host, nextGeneration, nextProfile)
+              .catch((error) => setActionError(loginErrorMessage(error)))
+              .finally(() => setBusy(false));
+          }
         },
       }
     : oldHttpWarningOpen
@@ -1010,6 +1048,16 @@ function ConnectionSettings({
                   </Button>
                 </div>
               </MessageBarBody>
+            </MessageBar>
+          )}
+          {login?.pending && (
+            <MessageBar intent="info">
+              <MessageBarBody>正在等待身份验证并建立会话…</MessageBarBody>
+            </MessageBar>
+          )}
+          {login?.error && (
+            <MessageBar intent="error">
+              <MessageBarBody>{login.error}</MessageBarBody>
             </MessageBar>
           )}
           {actionError && (
@@ -1773,8 +1821,11 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
     }
   }
 
-  async function enableRelay(mode: "read" | "write") {
+  async function enableRelay(
+    scope: "read" | "refs/heads/feat/" | "refs/heads/main" | "refs/tags/v",
+  ) {
     if (!host || !snapshot || relayMode || actionsDisabled || !repoId) return;
+    const mode = scope === "read" ? "read" : "write";
     setRelayMode(mode);
     setToolError(null);
     try {
@@ -1785,7 +1836,7 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
               snapshot.connectionGeneration,
               repoId,
               "write",
-              "refs/heads/feat/",
+              scope,
             );
       setLoopbackUrl(result.loopbackUrl);
       setExpires(result.expiresAt);
@@ -2046,8 +2097,7 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
               <div>
                 <h3 className="text-sm font-semibold">临时回环 Git 代理</h3>
                 <p className="text-xs text-muted-foreground">
-                  回环代理仅供本机同账户使用。写入仅允许 feat/
-                  分支，限一次操作。退出登录将关闭代理。
+                  回环代理仅供本机同账户使用。每次仅允许一个范围内的一次操作，主分支禁止删除，版本标签仅限新建。退出登录将关闭代理。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2062,9 +2112,23 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
                 <Button
                   type="button"
                   disabled={Boolean(relayMode) || actionsDisabled || !repoId}
-                  onClick={() => void enableRelay("write")}
+                  onClick={() => void enableRelay("refs/heads/feat/")}
                 >
-                  开启临时写入代理
+                  推送 feat/* 分支
+                </Button>
+                <Button
+                  type="button"
+                  disabled={Boolean(relayMode) || actionsDisabled || !repoId}
+                  onClick={() => void enableRelay("refs/heads/main")}
+                >
+                  更新 main 分支
+                </Button>
+                <Button
+                  type="button"
+                  disabled={Boolean(relayMode) || actionsDisabled || !repoId}
+                  onClick={() => void enableRelay("refs/tags/v")}
+                >
+                  新建版本标签
                 </Button>
               </div>
               {!repoId && (

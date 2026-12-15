@@ -1,8 +1,8 @@
 # Daydream Hotel 总体架构与技术选型规范
 
 - **文档编号**：`DH-SPEC-00`
-- **版本**：`v2.0.0`
-- **适用范围** 可自托管的跨平台创意小程序平台（SDK 2.0）
+- **版本**：`v3.0.0`
+- **适用范围** 可自托管的跨平台创意小程序平台（SDK 3.0）
 
 ## 1. 平台边界
 
@@ -59,13 +59,13 @@ Web / PWA 宿主
                                 宿主权限与操作分派
 ```
 
-父页创建子帧前设置 `frame-src 'none'`、`object-src 'none'`、`base-uri 'self'`。初始 `srcdoc` 只含可信引导和 128 位一次性随机数。子帧使用 `sandbox="allow-scripts"`，不开放同源、表单导航、弹窗或顶层跳转。它禁止外连、嵌套、Worker 和外部脚本。父页核对当前窗口、空源、实例、登录代次和 5 秒期限，仅移交一次端口。专用端口就绪后才下发校验过的 Protocol v2 `init` 与样式，由子帧创建 Blob 加载；运行时通过 `globalThis.__runtime` 暴露 React、React DOM、JSX runtime、`@daydream/ui`、`@daydream/contracts`、`@daydream/sdk` 与 `@daydream/sdk/react`。重放不会获得端口。第二次加载、异常、离场、换号均销毁实例。
+父页创建子帧前设置 `frame-src 'none'`、`object-src 'none'`、`base-uri 'self'`。初始 `srcdoc` 只含可信引导和 128 位一次性随机数。子帧使用 `sandbox="allow-scripts"`，不开放同源、表单导航、弹窗或顶层跳转。它禁止外连、嵌套、Worker 和外部脚本。父页核对当前窗口、空源、实例、登录代次和 5 秒期限，仅移交一次端口。专用端口就绪后才下发校验过的 Protocol v3 `init` 与样式，由子帧创建 Blob 加载；运行时通过 `globalThis.__runtime` 暴露 React、React DOM、JSX runtime、`@daydream/ui`、`@daydream/contracts`、`@daydream/sdk` 与 `@daydream/sdk/react`。重放不会获得端口。第二次加载、异常、离场、换号均销毁实例。
 
-Protocol v2 端口双向校验 `GuestRequestSchema`、`ReplySchema` 与控制消息结构，支持 `theme`、`env`、`visibility`、`beforeUnmount`、`collectionEvent`、`computeProgress`、`invalidate` 等控制消息，错误统一收敛到 `GuestErrorCode`。每端口最多 32 个未决请求。双方验证结构和结果，宿主生成路径、请求头、存储键、出口端点匹配与沙盒代次。Guest 只能调用约定操作，动态导入与全局网络对象在源码 AST 和打包后 AST 双重拦截。原生桥、认证、文件鉴权、网络出口与计算监督帧均由宿主管理。宿主切换身份时作废查询、缓存、在途回调与调试包。详见[接口约定](02-api-and-database-spec.md)和[开发者指南](03-miniapp-developer-guide.md)。
+Protocol v3 端口双向校验 `GuestRequestSchema`、`ReplySchema` 与控制消息结构，支持 `theme`、`env`、`visibility`、`beforeUnmount`、`collectionEvent`、`computeProgress`、`invalidate` 等控制消息，错误统一收敛到 `GuestErrorCode`。每端口最多 32 个未决请求。双方验证结构和结果，宿主生成路径、请求头、存储键、出口端点匹配与沙盒代次。Guest 只能调用约定操作，动态导入与全局网络对象在源码 AST 和打包后 AST 双重拦截。原生桥、认证、文件鉴权、网络出口与计算监督帧均由宿主管理。宿主切换身份时作废查询、缓存、在途回调与调试包。详见[接口约定](02-api-and-database-spec.md)和[开发者指南](03-miniapp-developer-guide.md)。
 
 ### 3.1 受控网络出口双路径
 
-网络出口必须由清单 `permissions.net.endpoints` 明确声明，授权对话框在子帧之外展示并把 `policyHash` 与策略快照保存到 `miniapp_consents`；策略变化会触发差异展示与重新授权。出口请求元数据写入 `miniapp_egress_audit`，不保存正文。
+网络出口由清单 `permissions.net.endpoints` 声明，宿主在子帧外展示授权对话框。权限、策略快照和访问审计仅在当前设备保存，按实例、用户和应用隔离。网络或命令策略变更需要重新确认。服务器不接收这些授权决定与审计记录。
 
 - **原生路径**：桌面与移动端的 Rust 宿主解析域名并校验公网 IP 后绑定该 IP 建立 TLS 连接，重定向逐跳重校验并剥离跨源凭据，阻止回环、私网、链路本地、保留地址与不安全协议，防御 SSRF 与 DNS 重绑定；失败返回 `NET_REDIRECT_BLOCKED`、`NET_BLOCKED` 等统一错误。
 - **Web 路径**：浏览器宿主创建隐藏的 `EgressBrokerFrame`，使用 `sandbox="allow-scripts"` 与仅包含已声明端点 origin 的动态 CSP `connect-src`，以 `mode: "cors"`、`credentials: "omit"`、`redirect: "manual"` 发起请求。目标服务必须返回 `Access-Control-Allow-Origin: *`；3xx 直接以 `NET_REDIRECT_BLOCKED` 拒绝；浏览器无法在连接前校验解析后的 IP，DNS 重绑定探测局域网风险依赖浏览器 Private Network Access 缓解。
@@ -83,7 +83,7 @@ Protocol v2 端口双向校验 `GuestRequestSchema`、`ReplySchema` 与控制消
 | `apps/web` | 登录、大堂、动态、账户、胶囊、抽屉、子帧容器和延迟加载的 Guest |
 | `apps/api` | 认证、通用数据、受控文件、清单与沙盒。数据库变更由迁移管理 |
 | `packages/contracts` | 严格清单、指纹、DTO 与端口协议 |
-| `packages/sdk` | SDK 2.0 公共入口（`.`、`/react`、`/testing`、`/host`）与 `api-snapshot.json` 导出快照 |
+| `packages/sdk` | SDK 3.0 公共入口（`.`、`/react`、`/testing`、`/host`）与 `api-snapshot.json` 导出快照 |
 | `packages/ui` | 两侧共用的视觉组件和图标 |
 | `miniapps/<slug>` | 可独立删除的纯前端插件，独立依赖和锁文件，排除于根 workspace |
 | `dist-plugins` | 不可变 releases 和当前清单，容器内置副本只读 |

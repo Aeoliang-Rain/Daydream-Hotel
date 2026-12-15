@@ -17,7 +17,7 @@ export async function fixture(
     author: "Test",
     accentPreset: "amber",
     icon: "Box",
-    sdk: ">=2.0.0 <3.0.0",
+    sdk: ">=3.0.0 <4.0.0",
     wasiVersion: "none",
     permissions: { kv: true, members: true },
   });

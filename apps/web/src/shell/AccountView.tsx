@@ -51,7 +51,9 @@ import {
   PeopleRegular as Users,
 } from "@fluentui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from "react";
+import * as React from "react";
+import { type ChangeEvent, type FormEvent, Suspense, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 import { Connection, DeveloperToolsPanel } from "./Connection.js";
 import { MemberAvatar } from "./MemberAvatar.js";
 import { resetCatalogTrustAnchor } from "./catalog.js";
@@ -60,11 +62,14 @@ import { useShellStore } from "./store.js";
 
 const FALLBACK_APP_VERSION = "1.2.0";
 
+const PermissionsSettingsView = React.lazy(() => import("./PermissionsSettingsView.js"));
+
 const SETTINGS_SECTIONS = [
   { id: "settings-profile", label: "个人资料", icon: PersonIcon },
   { id: "settings-connection", label: "连接与实例", icon: GlobeIcon },
   { id: "settings-appearance", label: "外观", icon: ColorIcon },
   { id: "settings-members", label: "成员管理", icon: Users },
+  { id: "settings-permissions", label: "应用权限", icon: ShieldCheck },
   { id: "settings-developer", label: "开发者工具", icon: BoxIcon },
   { id: "settings-about", label: "关于", icon: BookIcon },
 ] as const;
@@ -305,6 +310,11 @@ export function AccountView({
   const host = nativeHost();
   const theme = useShellStore((state) => state.theme);
   const setTheme = useShellStore((state) => state.setTheme);
+  const [searchParams] = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  useEffect(() => {
+    if (tabParam === "permissions") setActiveSection("settings-permissions");
+  }, [tabParam]);
 
   const [activeSection, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id);
   const [displayName, setDisplayName] = useState(me.displayName);
@@ -491,7 +501,7 @@ export function AccountView({
       <div className="shrink-0 space-y-1">
         <h1 className="text-xl font-semibold tracking-[-0.02em]">设置</h1>
         <p className="text-xs text-muted-foreground">
-          管理个人资料、连接实例、外观、成员与开发者工具
+          管理个人资料、连接实例、外观、成员、应用权限与开发者工具
         </p>
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row md:items-stretch md:gap-6">
@@ -874,6 +884,28 @@ export function AccountView({
             </section>
           )}
 
+          {activeSection === "settings-permissions" && (
+            <section
+              id="panel-settings-permissions"
+              role="tabpanel"
+              aria-labelledby="tab-settings-permissions"
+              className="space-y-3"
+            >
+              <SectionHeading
+                title="应用权限"
+                description="管理本设备上的小程序运行时授权、定位精度、本地加密储存仓与最近 200 条本机隐私审计记录。"
+              />
+              <Suspense
+                fallback={
+                  <Card className="p-4 text-xs text-muted-foreground">
+                    正在加载应用权限管理器...
+                  </Card>
+                }
+              >
+                <PermissionsSettingsView />
+              </Suspense>
+            </section>
+          )}
           {activeSection === "settings-developer" && (
             <section
               id="panel-settings-developer"

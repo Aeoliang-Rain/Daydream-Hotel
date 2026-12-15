@@ -7,18 +7,22 @@ import {
   CommandDeclarationSchema,
   ERROR_HTTP_STATUS,
   EgressError,
+  GuestControlMessageSchema,
   GuestErrorCodeSchema,
   GuestErrorPayloadSchema,
   GuestInitSchema,
   GuestRequestSchema,
   KvKeySchema,
   KvPutRequestSchema,
+  MiniAppPermissionsSchema,
   NetEndpointDeclarationSchema,
   ReplySchema,
   buildCommandInvocation,
   checkMessage,
   computeCommandsPolicyHash,
   computeNetPolicyHash,
+  computePermissionsPolicyHash,
+  deriveCapabilities,
   diffCommandsPolicies,
   diffNetPolicies,
   guestResults,
@@ -261,8 +265,8 @@ const theme = {
 const memberId = crypto.randomUUID();
 const init = {
   type: "init",
-  protocol: 2,
-  sdkVersion: "2.0.0",
+  protocol: 3,
+  sdkVersion: "3.0.0",
   app: {
     slug: "demo-app",
     name: "Demo App",
@@ -304,7 +308,7 @@ assert.equal(
 );
 for (const bad of [
   { ...init, protocol: 1 },
-  { ...init, protocol: 3 },
+  { ...init, protocol: 2 },
   { ...init, extra: true },
   { ...init, app: {} },
   { ...init, user: {} },
@@ -1185,19 +1189,68 @@ assert.deepEqual(commandsDiff, {
   modulesChanged: ["compute/inspect.wasm"],
 });
 
-assert.equal(isSdkVersionCompatible("2.0.0", ">=2.0.0 <3.0.0"), true);
-assert.equal(isSdkVersionCompatible("2.0.0", "^2.0.0"), true);
-assert.equal(isSdkVersionCompatible("2.0.0", "2.0.0"), true);
-assert.equal(isSdkVersionCompatible("2.1.0", "^2.1.0"), true);
-assert.equal(isSdkVersionCompatible("2.1.0", "^2.2.0"), false);
-assert.equal(isSdkVersionCompatible("2.1.0", "2.1.0"), true);
-assert.equal(isSdkVersionCompatible("2.1.1", "2.1.0"), false);
 assert.equal(isSdkVersionCompatible("3.0.0", ">=2.0.0 <3.0.0"), false);
-assert.equal(isSdkVersionCompatible("1.9.9", ">=2.0.0 <3.0.0"), false);
-assert.equal(isSdkVersionCompatible("2.1.0+abc", "^2.1.0"), true);
-assert.equal(isSdkVersionCompatible("2.0", ">=2.0.0 <3.0.0"), false);
-assert.equal(isSdkVersionCompatible("2.0.0", ">=1.0.0"), false);
-assert.equal(isSdkVersionCompatible("2.0.0", "*"), false);
+for (const legacy of [
+  { files: { pick: true } },
+  { social: { shareCard: true } },
+  { externalLinks: true },
+  { camera: true },
+])
+  assert(!MiniAppPermissionsSchema.safeParse(legacy).success);
+const declarations = MiniAppPermissionsSchema.parse({
+  clipboard: { read: { rationale: "Paste a room code" }, write: true },
+  audio: { background: { rationale: "Continue listening" } },
+  location: { level: "coarse", rationale: "Show nearby rooms" },
+  camera: { rationale: "Video call" },
+  vault: { rationale: "Store local preferences" },
+});
+assert.deepEqual(deriveCapabilities(declarations).required.sort(), [
+  "audio.background",
+  "audio.playback",
+  "clipboard.read",
+  "clipboard.write",
+  "location",
+  "media.camera",
+  "storage.vault",
+]);
+assert.equal(
+  await computePermissionsPolicyHash({ audio: true, clipboard: true }),
+  await computePermissionsPolicyHash({ clipboard: { write: true }, audio: { playback: true } }),
+);
+assert.notEqual(
+  await computePermissionsPolicyHash(declarations),
+  await computePermissionsPolicyHash({
+    ...declarations,
+    location: { ...declarations.location, level: "precise" },
+  }),
+);
+const audioFrame = {
+  type: "mediaAudioFrame",
+  streamId: crypto.randomUUID(),
+  sampleRate: 48000,
+  channels: 1,
+  seq: 0,
+  pcm: new Float32Array(4096),
+};
+assert(GuestControlMessageSchema.safeParse(audioFrame).success);
+assert(
+  !GuestControlMessageSchema.safeParse({ ...audioFrame, pcm: new Float32Array(4097) }).success,
+);
+assert(!GuestControlMessageSchema.safeParse({ ...audioFrame, pcm: new Uint8Array(128) }).success);
+
+assert.equal(isSdkVersionCompatible("3.0.0", ">=3.0.0 <4.0.0"), true);
+assert.equal(isSdkVersionCompatible("3.0.0", "^3.0.0"), true);
+assert.equal(isSdkVersionCompatible("3.0.0", "3.0.0"), true);
+assert.equal(isSdkVersionCompatible("3.1.0", "^3.1.0"), true);
+assert.equal(isSdkVersionCompatible("3.1.0", "^3.2.0"), false);
+assert.equal(isSdkVersionCompatible("3.1.0", "3.1.0"), true);
+assert.equal(isSdkVersionCompatible("3.1.1", "3.1.0"), false);
+assert.equal(isSdkVersionCompatible("4.0.0", ">=3.0.0 <4.0.0"), false);
+assert.equal(isSdkVersionCompatible("1.9.9", ">=3.0.0 <4.0.0"), false);
+assert.equal(isSdkVersionCompatible("3.1.0+abc", "^3.1.0"), true);
+assert.equal(isSdkVersionCompatible("3.0", ">=3.0.0 <4.0.0"), false);
+assert.equal(isSdkVersionCompatible("3.0.0", ">=1.0.0"), false);
+assert.equal(isSdkVersionCompatible("3.0.0", "*"), false);
 
 for (const key of ["a", "a.b:c_d-1", ".env", "x".repeat(128)])
   assert.equal(KvKeySchema.parse(key), key);

@@ -6,22 +6,40 @@ import { principal, secretDigest } from "./access.js";
 import type { ForgeClient } from "./client.js";
 import { type Principal, type Repository, ensure, noBrowser, one, packageOrg } from "./common.js";
 
-export function checkRef(ref: string, prefix: string | null) {
-  ensure(
-    prefix &&
-      /^refs\/(heads|tags)\//.test(prefix) &&
-      ref.startsWith(prefix) &&
-      /^refs\/(heads|tags)\/[-\w./]+$/.test(ref),
+export const ALLOWED_WRITE_PREFIXES = [
+  "refs/heads/feat/",
+  "refs/heads/main",
+  "refs/tags/v",
+] as const;
+export const STRICT_SEMVER_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+export function isStrictSemverTag(ref: string): boolean {
+  return (
+    ref.startsWith("refs/tags/v") &&
+    ref.slice(11).length <= 64 &&
+    STRICT_SEMVER_RE.test(ref.slice(11))
   );
+}
+export function checkRef(ref: string, prefix: string | null) {
+  ensure(prefix !== null && (ALLOWED_WRITE_PREFIXES as readonly string[]).includes(prefix));
   ensure(
-    !ref.includes("..") &&
+    /^refs\/(heads|tags)\/[-\w./]+$/.test(ref) &&
+      !ref.includes("..") &&
       ref
         .split("/")
         .every((s) => s && !s.startsWith(".") && !s.endsWith(".lock") && !s.endsWith(".")),
   );
+  if (prefix === "refs/heads/main") {
+    ensure(ref === "refs/heads/main");
+  } else if (prefix === "refs/heads/feat/") {
+    ensure(ref.startsWith("refs/heads/feat/") && ref.length > prefix.length);
+  } else {
+    ensure(prefix === "refs/tags/v" && isStrictSemverTag(ref));
+  }
 }
 export function parseReceiveCommands(data: Buffer, prefix: string | null) {
   const refs: string[] = [];
+  const isZero = (oid: string) => /^0+$/.test(oid);
   let pos = 0;
   for (;;) {
     const hex = data.subarray(pos, pos + 4).toString("latin1");
@@ -37,9 +55,17 @@ export function parseReceiveCommands(data: Buffer, prefix: string | null) {
     const [cmd, caps, ...extra] = line.split("\0");
     ensure(cmd && !extra.length && (!caps || (!refs.length && !caps.includes("push-options"))));
     const match = /^([a-f0-9]{40}|[a-f0-9]{64}) ([a-f0-9]{40}|[a-f0-9]{64}) ([^ ]+)$/.exec(cmd);
-    ensure(match && match[1]!.length === match[2]!.length);
-    checkRef(match[3]!, prefix);
-    refs.push(match[3]!);
+    ensure(match);
+    ensure(match[1]!.length === match[2]!.length);
+    const oldOid = match[1]!;
+    const newOid = match[2]!;
+    const ref = match[3]!;
+    checkRef(ref, prefix);
+    if (ref === "refs/heads/main") ensure(!isZero(newOid));
+    if (ref.startsWith("refs/tags/v")) {
+      ensure(isStrictSemverTag(ref) && isZero(oldOid) && !isZero(newOid));
+    }
+    refs.push(ref);
   }
   ensure(refs.length && new Set(refs).size === refs.length);
   return refs;

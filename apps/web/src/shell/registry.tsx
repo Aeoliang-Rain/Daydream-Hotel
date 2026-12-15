@@ -18,6 +18,7 @@ import {
   currentSession,
   onSessionReset,
   scopeHeaders,
+  useCurrentUser,
 } from "@daydream/sdk/host";
 import {
   AlertDialog,
@@ -66,6 +67,7 @@ import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { z } from "zod";
 import { create } from "zustand";
+import { wipeSandboxAppState } from "./PermissionLedger.js";
 import { useShellStore } from "./store.js";
 
 const icons = {
@@ -312,11 +314,26 @@ async function fetchPartition(slug: string) {
 
 export function LocalPanel() {
   const { enabled, boxes } = useLocal();
+  const user = useCurrentUser();
   const navigate = useNavigate();
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  async function uninstall(box: Local) {
+    if (busy || box.clear || !useLocal.getState().boxes.includes(box)) return;
+    const session = currentSession();
+    setBusy(true);
+    try {
+      await wipeSandboxAppState(user.id, `sandbox:${box.partition.partitionKey}`);
+      if (currentSession() !== session) return;
+      useLocal.setState({ boxes: useLocal.getState().boxes.filter((x) => x !== box) });
+    } catch {
+      if (currentSession() === session) toast.error("本机沙盒数据清理失败，请重试卸载");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function clear(box: Local) {
     if (busy || !useLocal.getState().boxes.includes(box)) return;
     const session = currentSession();
@@ -357,6 +374,9 @@ export function LocalPanel() {
         }
       }
       if (currentSession() !== session) return;
+      if (action.state !== "conflict") {
+        await wipeSandboxAppState(user.id, `sandbox:${box.partition.partitionKey}`);
+      }
       const p = await fetchPartition(targetSlug);
       if (
         currentSession() !== session ||
@@ -385,7 +405,7 @@ export function LocalPanel() {
           <h3 className="text-sm font-semibold">本地开发沙盒</h3>
           <p className="text-xs text-muted-foreground">
             在当前登录会话内加载本地调试包，不写入远程目录。最多 5 个包，共 16 MiB（含已校验的 WASM
-            模块）。卸载后保留沙盒数据。
+            模块）。清空沙盒数据或卸载本地测试包时，将同步擦除该沙盒的本机权限、审计记录、本地加密储存仓、后台音频与待触发通知。
           </p>
         </div>
         <Switch
@@ -399,7 +419,8 @@ export function LocalPanel() {
           <MessageBar intent="info">
             <MessageBarBody>
               在当前登录会话内加载本地调试包，不写入远程目录。最多 5 个包，共 16 MiB（含已校验的
-              WASM 模块），卸载后保留沙盒数据。
+              WASM
+              模块），清空沙盒数据或卸载本地测试包时，将同步擦除该沙盒的本机权限、审计记录、本地加密储存仓、后台音频与待触发通知。
             </MessageBarBody>
           </MessageBar>
           <div className="flex flex-wrap items-center gap-2">
@@ -467,9 +488,9 @@ export function LocalPanel() {
                     </AlertDialog>
                   )}
                   <Button
-                    disabled={!!b.clear}
+                    disabled={busy || !!b.clear}
                     variant="ghost"
-                    onClick={() => useLocal.setState({ boxes: boxes.filter((x) => x !== b) })}
+                    onClick={() => void uninstall(b)}
                   >
                     卸载本地测试包
                   </Button>

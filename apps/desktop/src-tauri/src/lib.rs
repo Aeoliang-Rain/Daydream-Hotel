@@ -20,6 +20,8 @@ use url::Url;
 use zeroize::Zeroize;
 
 mod egress;
+mod permissions;
+mod vault;
 
 pub(crate) mod channel {
     pub const IS_PREVIEW: bool = cfg!(feature = "preview");
@@ -45,7 +47,7 @@ pub(crate) mod channel {
         "Daydream Hotel · 代码仓库"
     };
     pub const APP_VERSION: &str = if IS_PREVIEW {
-        "1.2.0-preview.1"
+        "1.4.0-preview.1"
     } else {
         env!("CARGO_PKG_VERSION")
     };
@@ -454,6 +456,7 @@ struct State {
     stop: watch::Sender<bool>,
     relay: Option<git::Lease>,
     readers: HashMap<String, git::Lease>,
+    pub(crate) protected_unlocks: HashMap<(String, String, String), std::time::Instant>,
 }
 
 impl State {
@@ -516,6 +519,12 @@ impl State {
         };
         transport::merge_custom_headers(&manual, discovered)
     }
+    pub(crate) fn authenticated_identity(&self, g: u64) -> Res<(String, String)> {
+        self.check(g)?;
+        let instance_id = self.active()?.instance_id.clone();
+        let user_id = self.session.as_ref().ok_or(DENY)?.user.clone();
+        Ok((instance_id, user_id))
+    }
     fn admit(&self, frame: &Frame, m: &Message) -> Res<u64> {
         frame.verify()?;
         require(self.issued && eq(&self.cap, m.cap_token.as_deref().ok_or(DENY)?))?;
@@ -526,7 +535,20 @@ impl State {
             | "subscribeHostEvents"
             | "listPendingQuarantinedShares"
             | "apiRequest"
-            | "miniappEgressRequest" => argc == 1,
+            | "miniappEgressRequest"
+            | "listDevicePermissions"
+            | "setDevicePermission"
+            | "resetAppPermissions"
+            | "appendDevicePermissionAudit"
+            | "listDevicePermissionAudit"
+            | "vaultGet"
+            | "vaultSet"
+            | "vaultDelete"
+            | "vaultList"
+            | "vaultStats"
+            | "vaultUnlockProtected"
+            | "vaultLockProtected"
+            | "vaultClear" => argc == 1,
             "saveInstanceProfile"
             | "probeInstance"
             | "cancelRepoOperation"
@@ -552,7 +574,21 @@ impl State {
                 require(m.args.is_empty())?;
                 return Ok(self.generation);
             }
-            "apiRequest" | "miniappEgressRequest" => {
+            "apiRequest"
+            | "miniappEgressRequest"
+            | "listDevicePermissions"
+            | "setDevicePermission"
+            | "resetAppPermissions"
+            | "appendDevicePermissionAudit"
+            | "listDevicePermissionAudit"
+            | "vaultGet"
+            | "vaultSet"
+            | "vaultDelete"
+            | "vaultList"
+            | "vaultStats"
+            | "vaultUnlockProtected"
+            | "vaultLockProtected"
+            | "vaultClear" => {
                 require(m.args.len() == 1)?;
                 self.check(m.args[0]["expectedGeneration"].as_u64().ok_or(DENY)?)?;
                 return Ok(self.generation);
@@ -596,6 +632,7 @@ impl State {
         self.tx = None;
         self.pending_logout = None;
         self.queue.clear();
+        self.protected_unlocks.clear();
         self.clear_shares();
         self.sockets.clear();
         self.repos.clear();
@@ -689,6 +726,7 @@ struct Host {
     state: Mutex<State>,
     net: transport::Clients,
     egress: egress::EgressLimiter,
+    pub(crate) device_store_lock: Mutex<()>,
 }
 
 impl Host {
@@ -799,6 +837,7 @@ impl Host {
             os,
             net: transport::Clients::new()?,
             egress: egress::EgressLimiter::new(),
+            device_store_lock: Mutex::new(()),
             state: Mutex::new(State {
                 generation: 1,
                 profiles,
@@ -818,6 +857,7 @@ impl Host {
                 stop: watch::channel(false).0,
                 relay: None,
                 readers: Default::default(),
+                protected_unlocks: HashMap::new(),
             }),
         }))
     }
@@ -883,15 +923,6 @@ impl Host {
         )?;
         s.profiles = profiles;
         Ok(())
-    }
-    fn custom_headers_for(
-        &self,
-        p: &Profile,
-        service: &str,
-        target_origin: &str,
-    ) -> Res<Vec<CustomHeader>> {
-        let s = self.lock();
-        s.effective_headers(p, service, target_origin)
     }
     // Slow vault I/O must not block revocation. Serialize only the actual
     // transfer (including child registration or acknowledgement) with close.
@@ -1222,6 +1253,28 @@ impl Host {
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,
             "miniappEgressRequest" => self.miniapp_egress(g, parse(a[0].clone())?).await?,
+            "listDevicePermissions" => {
+                self.list_device_permissions(g, parse(a[0].clone())?)?
+            }
+            "setDevicePermission" => self.set_device_permission(g, parse(a[0].clone())?)?,
+            "resetAppPermissions" => self.reset_app_permissions(g, parse(a[0].clone())?)?,
+            "appendDevicePermissionAudit" => {
+                self.append_device_permission_audit(g, parse(a[0].clone())?)?
+            }
+            "listDevicePermissionAudit" => {
+                self.list_device_permission_audit(g, parse(a[0].clone())?)?
+            }
+            "vaultGet" => self.vault_get(g, parse(a[0].clone())?)?,
+            "vaultSet" => self.vault_set(g, parse(a[0].clone())?)?,
+            "vaultDelete" => self.vault_delete(g, parse(a[0].clone())?)?,
+            "vaultList" => self.vault_list(g, parse(a[0].clone())?)?,
+            "vaultStats" => self.vault_stats(g, parse(a[0].clone())?)?,
+            "vaultUnlockProtected" => {
+                self.vault_unlock_protected(g, parse(a[0].clone())?)
+                    .await?
+            }
+            "vaultLockProtected" => self.vault_lock_protected(g, parse(a[0].clone())?)?,
+            "vaultClear" => self.vault_clear(g, parse(a[0].clone())?)?,
             "createAndCloneMiniAppRepo" => {
                 let task_id = match a.get(3) {
                     None | Some(Value::Null) => None,
