@@ -201,7 +201,8 @@ function storage() {
           const file = join(disk, "chat", b.blobId);
           assert.equal(statSync(file).size, b.actualDiskBytes);
           blobs.set(b.blobId, {
-            storagePath: file,
+            storagePath: `chat/${b.blobId}`,
+            file,
             refs: new Set([ref(b.initialRef)]),
             byteLength: b.actualDiskBytes,
           });
@@ -218,13 +219,22 @@ function storage() {
     },
     async acquireReadLease(_tx, _instance, _domain, id) {
       const b = blobs.get(id);
-      return b?.refs.size ? b : null;
+      return b?.refs.size
+        ? {
+            leaseId: randomUUID(),
+            signal: new AbortController().signal,
+            blobId: id,
+            storagePath: b.storagePath,
+            byteLength: b.byteLength,
+            bucket: "chat_media",
+          }
+        : null;
     },
     async releaseReadLease() {},
     async confirmPhysicalUnlinkAndRelease(id) {
       const b = blobs.get(id);
       assert(!b.refs.size);
-      unlinkSync(b.storagePath);
+      unlinkSync(b.file);
       blobs.delete(id);
     },
     async fenceAndDrainWrite(_, id) {
@@ -624,7 +634,7 @@ try {
       duplex: "half",
     });
     await assert.rejects(
-      upload(db.db, actor, req, join(disk, "chat"), quota),
+      upload(db.db, actor, req, disk, quota),
       (e) => e.status === (delta > 0 ? 413 : 400),
     );
     assert.equal(readdirSync(join(disk, "chat")).length, 0);
