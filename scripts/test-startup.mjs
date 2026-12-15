@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fixture } from "./plugin-fixtures.mjs";
 import { publish } from "./plugin-publish.mjs";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe } from "./test-ports.mjs";
 if (process.argv.includes("--require-positive") && !process.env.STARTUP_TEST_URL)
   throw Error("Missing STARTUP_TEST_URL");
 const local = "127.0.0.1";
@@ -18,23 +18,9 @@ const trap = createServer((s) => {
   hits++;
   s.destroy();
 });
-// Keep the two listeners in separate slots in the startup range (20–29).
-// A busy port is never contacted, and errors other than EADDRINUSE still fail.
-async function listenStartup(server, offset) {
-  for (let slot = offset; ; slot += 2) {
-    const requested = testPort(slot);
-    server.listen(requested, local);
-    try {
-      await once(server, "listening");
-      return server.address().port;
-    } catch (error) {
-      if (error.code !== "EADDRINUSE" || !requested || slot + 2 >= 30) throw error;
-    }
-  }
-}
-await listenStartup(trap, 20);
+await listenProbe(trap, 20);
 const free = createServer();
-const port = await listenStartup(free, 21);
+const port = await listenProbe(free, 21);
 await new Promise((resolve) => free.close(resolve));
 const upload = mkdtempSync(join(tmpdir(), "dh-start-"));
 const admin = "admin-subject";

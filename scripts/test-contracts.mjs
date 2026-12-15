@@ -38,7 +38,7 @@ import {
   validateSingleOriginNativeServices,
 } from "../packages/contracts/dist/index.js";
 import { guardSource, guardSources } from "./check-guards.mjs";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe, testPort } from "./test-ports.mjs";
 
 const origins = {
   platformOrigin: "https://app.example.test",
@@ -1764,6 +1764,21 @@ try {
   assert.equal(testPort(100), 0);
   process.env.DAYDREAM_TEST_PORT_BASE = "41000";
   assert.equal(testPort(999), 41999);
+  for (const offset of [20, 21, 30, 31]) {
+    const { EventEmitter } = await import("node:events");
+    const probe = new EventEmitter();
+    const attempts = [];
+    probe.listen = (port) => {
+      attempts.push(port);
+      queueMicrotask(() => {
+        if (attempts.length === 1) probe.emit("error", { code: "EADDRINUSE" });
+        else probe.emit("listening");
+      });
+    };
+    probe.address = () => ({ port: attempts.at(-1) });
+    assert.equal(await listenProbe(probe, offset), 41002 + offset);
+    assert.deepEqual(attempts, [41000 + offset, 41002 + offset]);
+  }
   assert.throws(() => testPort(1000));
   for (const value of ["", "65535", "0", "41000oops"]) {
     process.env.DAYDREAM_TEST_PORT_BASE = value;

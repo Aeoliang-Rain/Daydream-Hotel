@@ -6,7 +6,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, verifySite } from "./render-nginx-conf.mjs";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe } from "./test-ports.mjs";
 
 const work = mkdtempSync(join(tmpdir(), "dh-gateway-")).replaceAll("\\", "/");
 const local = "127.0.0.1";
@@ -26,8 +26,7 @@ async function listen(log, offset) {
     });
     res.end('{"ok":false,"error":{"code":"FORBIDDEN_ROLE","message":"denied"}}');
   });
-  server.listen(testPort(offset), local);
-  await once(server, "listening");
+  await listenProbe(server, offset);
   return server;
 }
 async function upstream(log) {
@@ -55,10 +54,10 @@ async function freePort() {
   await once(server, "close");
   return value;
 }
-const api = await listen(platform, 10);
-const free = await listen([], 11);
+const api = await listen(platform, 30);
+const free = await listen([], 31);
 const port = free.address().port;
-free.close();
+await new Promise((resolve) => free.close(resolve));
 const env = {
   APP_ORIGIN: "https://unit.invalid",
   AUTH_ORIGIN: "https://auth.unit.invalid",

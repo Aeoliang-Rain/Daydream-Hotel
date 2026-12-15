@@ -37,6 +37,7 @@ import {
   verifyPackage,
 } from "../packages/contracts/dist/index.js";
 import { DaydreamError, compute, isDaydreamError } from "../packages/sdk/dist/index.js";
+import { testPort } from "./test-ports.mjs";
 
 async function browserCatalog(send, product) {
   const require = createRequire(new URL("../apps/web/package.json", import.meta.url));
@@ -2394,7 +2395,8 @@ const sized = (obj, key, n) => {
   obj[key] += "x".repeat(padding);
   return obj;
 };
-let offset = 0;
+// Session fixtures use offsets through 655. Desktop probes start at 934.
+let offset = 700;
 export async function fixture() {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
@@ -2404,12 +2406,8 @@ export async function fixture() {
   const pin = { kid, publicKeyBase64: raw.toString("base64"), sha256Fingerprint: digest(raw) };
   const trust = { roots: [pin], instanceId, endorsements: [] };
   const server = signer({ key: privateKey, token, kid, instanceId });
-  server.listen(
-    process.env.DAYDREAM_TEST_PORT_BASE
-      ? Number(process.env.DAYDREAM_TEST_PORT_BASE) + offset++
-      : 0,
-    "127.0.0.1",
-  );
+  assert(offset < 934);
+  server.listen(testPort(offset++), "127.0.0.1");
   await once(server, "listening");
   const service = new SigningService(`http://127.0.0.1:${server.address().port}`, token, pin);
   const close = () => {
