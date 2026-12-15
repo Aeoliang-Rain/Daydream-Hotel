@@ -979,8 +979,18 @@ try {
       browser,
       `(()=>{const btn=[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="${label}"&&!b.disabled);if(!btn)return false;btn.click();return true})()`,
     );
+  const clickMoreMenu = async (browser, label) => {
+    await waitFor(
+      browser,
+      `(()=>{const btn=document.querySelector('button[aria-label="更多操作"]');if(!btn||btn.disabled)return false;btn.click();return true})()`,
+    );
+    await waitFor(
+      browser,
+      `(()=>{const item=[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.trim()==="${label}"&&el.getAttribute("aria-disabled")!=="true");if(!item)return false;item.click();return true})()`,
+    );
+  };
   await B.send("Page.navigate", { url: `${origin}/chat` });
-  await clickButton(B, "安全与设备");
+  await clickMoreMenu(B, "安全与设备");
   await clickButton(B, "显示安全码");
   const digits = 'document.querySelector("output")?.textContent.replace(/ /g,"")';
   await waitFor(B, `(${digits})?.length===60`);
@@ -1200,7 +1210,7 @@ try {
     [latest],
   );
   await E.send("Page.navigate", { url: `${origin}/chat` });
-  await clickButton(E, "安全与设备");
+  await clickMoreMenu(E, "安全与设备");
   const choose = async (id, phrase) => {
     await waitFor(
       E,
@@ -1269,7 +1279,7 @@ try {
       );
     }
   }
-  await clickButton(E, "安全与设备");
+  await clickMoreMenu(E, "安全与设备");
   await choose(one, passA);
   await waitFor(E, `${dialogText}?.includes("已恢复 1/1")`);
   await choose(alternative, passB);
@@ -1278,7 +1288,7 @@ try {
   await A.evaluate(`c.action("${historyIds[0]}","recall")`);
   await A.evaluate(`c.action("${historyIds[1]}","delete")`);
   await waitFor(E, `${pageCount}===3`);
-  await clickButton(E, "安全与设备");
+  await clickMoreMenu(E, "安全与设备");
   await choose(latest, passA);
   await waitFor(
     E,
@@ -1309,7 +1319,7 @@ try {
   await A.send("Page.navigate", { url: `${origin}/chat` });
   await waitFor(
     A,
-    'document.querySelector("textarea") && document.body.innerText.includes("纪元")',
+    'document.querySelector("textarea") && document.body.innerText.includes("加密公屏")',
   );
   await sleep(600);
   const selected = requests.length;
@@ -1327,7 +1337,7 @@ try {
   assert.equal(requests.length, selected);
   assert.equal(statSync(log).size, countBefore);
   await A.evaluate(
-    '[...document.querySelectorAll("button")].find(b=>b.innerText.includes("确认加密并发送")).click()',
+    'document.querySelector(\'button[aria-label="确认加密并发送"]\').click()',
   );
   await wait(
     () =>
