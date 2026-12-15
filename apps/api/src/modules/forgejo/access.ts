@@ -189,6 +189,48 @@ export const allocateForgeIdentity: AllocateIdentity = async (tx, instanceId, re
 export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: AllocateIdentity) {
   const router = createOpenApiRouter();
   const { instanceId, gitOrigin } = client.config;
+  async function ensurePrincipalMapping(
+    tx: Tx,
+    user: {
+      id: string;
+      username: string;
+      displayName: string;
+      oidcSubject: string | null;
+    },
+    sessionId: string,
+  ): Promise<void> {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended('forge_principal:' || ${instanceId}::text || ':' || ${user.id}::text, 0))`,
+    );
+    const live = await rows<{ id: string }>(
+      tx,
+      sql`select u.id from users u where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
+ and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${sessionId} and s.channel='native_rust' and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())
+ for share of u`,
+    );
+    requireCurrent(live.length === 1);
+    const existing = await rows<{ login: string }>(
+      tx,
+      sql`select login from forge_principals where instance_id=${instanceId} and user_id=${user.id}`,
+    );
+    if (existing.length) return;
+    const bound = await rows<{ id: string }>(
+      tx,
+      sql`select forge_id::text as id from forge_principals where instance_id=${instanceId}`,
+    );
+    const identity = await client.ensurePrincipalUser({
+      instanceId,
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      oidcSubject: user.oidcSubject ?? "",
+      boundForgeIds: new Set(bound.map((row) => row.id)),
+      oidcSourceId: client.config.oidcSourceId,
+    });
+    await tx.execute(
+      sql`insert into forge_principals(instance_id, user_id, login, forge_id) values(${instanceId}, ${user.id}, ${identity.login}, ${identity.id}) on conflict do nothing`,
+    );
+  }
   router.post("/forgejo/repos", async (c) => {
     noBrowser(c.req.raw);
     ensure(c.req.header("x-daydream-client") === "native-rust/2");
@@ -198,37 +240,7 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     ensure(session.channel === "native_rust");
     const input = createSchema.parse(await c.req.json());
     await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtextextended('forge_principal:' || ${instanceId}::text || ':' || ${user.id}::text, 0))`,
-      );
-      const live = await rows<{ id: string }>(
-        tx,
-        sql`select u.id from users u where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
- and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${session.id} and s.channel='native_rust' and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())
- for share of u`,
-      );
-      requireCurrent(live.length === 1);
-      const existing = await rows<{ login: string }>(
-        tx,
-        sql`select login from forge_principals where instance_id=${instanceId} and user_id=${user.id}`,
-      );
-      if (existing.length) return;
-      const bound = await rows<{ id: string }>(
-        tx,
-        sql`select forge_id::text as id from forge_principals where instance_id=${instanceId}`,
-      );
-      const identity = await client.ensurePrincipalUser({
-        instanceId,
-        userId: user.id,
-        username: user.username,
-        displayName: user.displayName,
-        oidcSubject: user.oidcSubject ?? "",
-        boundForgeIds: new Set(bound.map((row) => row.id)),
-        oidcSourceId: client.config.oidcSourceId,
-      });
-      await tx.execute(
-        sql`insert into forge_principals(instance_id, user_id, login, forge_id) values(${instanceId}, ${user.id}, ${identity.login}, ${identity.id}) on conflict do nothing`,
-      );
+      await ensurePrincipalMapping(tx, user, String(session.id));
     });
     const result = await db.transaction(async (tx) => {
       const p = await principal(tx, instanceId, user.id, session.id, true);
@@ -367,10 +379,11 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     const session = c.get("session");
     ensure(session);
     ensure(session.channel === "native_rust");
-    const p = await principal(db, instanceId, user.id, String(session.id));
     const ticket = randomBytes(32).toString("base64url");
     const hash = createHash("sha256").update(ticket).digest("hex");
     const expiresAt = await db.transaction(async (tx) => {
+      await ensurePrincipalMapping(tx, user, String(session.id));
+      const p = await principal(tx, instanceId, user.id, String(session.id), true);
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended('forge_window_ticket:' || ${String(session.id)}::text, 0))`,
       );

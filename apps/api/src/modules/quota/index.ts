@@ -480,8 +480,17 @@ export class StorageQuota implements StorageQuotaService<Tx> {
       // blob 级待删行按独立 blob id 走 helper 删除（含 chat/<id>）。
       if (!(lease && bucket === "chat_media")) {
         requireValid(rawPath);
-        if (bucket === "user_files") blobId = rawPath.split("/")[1]!.replace(/\.[a-z0-9]+$/, "");
-        if (bucket === "app_packages") blobId = rawPath;
+        if (bucket === "user_files") {
+          requireValid(/^\d{4}-(?:0[1-9]|1[0-2])\/[\w-]+\.[a-z0-9]+$/.test(rawPath));
+          const slash = rawPath.indexOf("/");
+          const filename = rawPath.slice(slash + 1);
+          requireValid(filename.length > 0 && filename.includes("."));
+          blobId = filename.slice(0, filename.lastIndexOf("."));
+        }
+        if (bucket === "app_packages") {
+          requireValid(/^[\w-]{1,200}$/.test(rawPath));
+          blobId = rawPath;
+        }
         const target = await resolveStoredPath({
           uploadDir: this.dir,
           bucket: asStorageBucket(bucket),

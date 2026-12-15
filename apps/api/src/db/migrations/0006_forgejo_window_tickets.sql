@@ -1,8 +1,8 @@
 CREATE TABLE forge_window_tickets (
   ticket_hash text PRIMARY KEY CHECK (ticket_hash ~ '^[0-9a-f]{64}$'),
-  instance_id uuid NOT NULL REFERENCES instances(instance_id),
-  user_id uuid NOT NULL REFERENCES users(id),
-  session_id uuid NOT NULL REFERENCES sessions(id),
+  instance_id uuid NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   authz_epoch bigint NOT NULL,
   login text NOT NULL CHECK (login <> '' AND login !~ '[[:cntrl:]]'),
   expires_at timestamptz NOT NULL,

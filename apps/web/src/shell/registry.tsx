@@ -322,7 +322,10 @@ export function LocalPanel() {
               }}
             />
             <Button type="button" variant="outline" onClick={() => fileInputRef.current?.click()}>
-              选择调试包文件
+              <span className="inline-flex items-center gap-2">
+                <FileIcon aria-hidden="true" />
+                选择调试包文件
+              </span>
             </Button>
             {selectedFiles.length > 0 && (
               <span className="break-all text-xs text-muted-foreground">

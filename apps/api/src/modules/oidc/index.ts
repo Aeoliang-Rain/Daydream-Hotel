@@ -17,6 +17,7 @@ import {
 } from "../../lib/auth.js";
 import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
+import { deleteSessionByDigest, deleteSessionById } from "../../lib/session-cleanup.js";
 import type { ApiEnv } from "../../types.js";
 import {
   authEndpoint,
@@ -119,8 +120,7 @@ async function exchange(
     if (!u) throw rejected();
     const token = randomToken();
     const previous = getCookie(c, sessionCookie);
-    if (isWeb && previous)
-      await tx.delete(sessions).where(eq(sessions.tokenDigest, digest(previous)));
+    if (isWeb && previous) await deleteSessionByDigest(tx, digest(previous));
     const [s] = await tx
       .insert(sessions)
       .values({
@@ -254,7 +254,7 @@ export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   });
   r.post("/auth/logout", async (c) => {
     const s = c.get("session")!;
-    await c.get("db").delete(sessions).where(eq(sessions.id, s.id));
+    await c.get("db").transaction((tx) => deleteSessionById(tx, s.id));
     if (s.channel === "web_cookie") cookie(c, sessionCookie, "", 0);
     return ok(c, { loggedOut: true });
   });

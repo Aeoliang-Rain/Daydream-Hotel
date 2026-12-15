@@ -153,11 +153,19 @@ export const FORBIDDEN_CUSTOM_HEADER_PREFIXES: readonly string[] = [
 ];
 
 const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const CONTROL_CHARACTERS = /[\p{Cc}]/u;
 const textEncoder = new TextEncoder();
 
 function byteLength(value: string): number {
   return textEncoder.encode(value).length;
+}
+
+/** Visible ASCII plus horizontal tab. Shared verbatim with the Rust host and fixtures. */
+function isHeaderCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code !== 0x09 && (code < 0x20 || code > 0x7e)) return false;
+  }
+  return true;
 }
 
 function invalidCustomHeaders(detail: string): never {
@@ -178,13 +186,14 @@ function normalizeHeaderItem(item: unknown): CustomHeader {
   }
   const rawName = entry.name;
   const rawValue = entry.value;
-  if (CONTROL_CHARACTERS.test(rawName) || CONTROL_CHARACTERS.test(rawValue)) {
-    invalidCustomHeaders("control");
+  if (!isHeaderCharacter(rawName) || !isHeaderCharacter(rawValue)) {
+    invalidCustomHeaders("character");
   }
   const name = rawName.trim();
   const value = rawValue.trim();
   if (!name) invalidCustomHeaders("name");
   if (!value) invalidCustomHeaders("value");
+  if (!isHeaderCharacter(value)) invalidCustomHeaders("character");
   if (!HEADER_NAME_TOKEN.test(name)) invalidCustomHeaders("name");
   const lower = name.toLowerCase();
   if (

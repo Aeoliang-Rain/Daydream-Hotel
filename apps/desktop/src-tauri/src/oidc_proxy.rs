@@ -1561,3 +1561,115 @@ async fn write_response(
     let _ = stream.shutdown().await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_jar_filters_by_origin_path_and_expiry() {
+        let mut jar = CookieJar { list: Vec::new() };
+        let origin = "https://app.example.test";
+        let now = Instant::now();
+        assert_eq!(
+            jar.update(
+                origin,
+                "/user/login",
+                &[
+                    HeaderValue::from_static("forge=abc; Path=/; HttpOnly; Secure; SameSite=Lax"),
+                    HeaderValue::from_static("scoped=1; Path=/user"),
+                    HeaderValue::from_static("short=1; Path=/; Max-Age=2"),
+                ],
+                now,
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            jar.header_for(origin, "/", now).unwrap().as_deref(),
+            Some("forge=abc; short=1")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now)
+                .unwrap()
+                .as_deref(),
+            Some("forge=abc; scoped=1; short=1")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/other", now).unwrap().as_deref(),
+            Some("forge=abc; short=1")
+        );
+        assert!(jar
+            .header_for("https://other.example.test", "/", now)
+            .unwrap()
+            .is_none());
+        assert!(jar
+            .header_for("https://app.example.test:8443", "/", now)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            jar.header_for(origin, "/", now + Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("forge=abc")
+        );
+        assert_eq!(
+            jar.update(
+                origin,
+                "/",
+                &[HeaderValue::from_static("forge=gone; Path=/; Max-Age=0")],
+                now + Duration::from_secs(2),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now + Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("scoped=1")
+        );
+        assert!(jar
+            .update(
+                origin,
+                "/",
+                &[HeaderValue::from_static("not-a-cookie")],
+                now,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn cookie_jar_enforces_secure_and_same_site_rules() {
+        let mut jar = CookieJar { list: Vec::new() };
+        let origin = "http://127.0.0.1:3000";
+        let now = Instant::now();
+        assert_eq!(
+            jar.update(
+                origin,
+                "/user/login",
+                &[
+                    HeaderValue::from_static("secure=1; Secure"),
+                    HeaderValue::from_static("none=1; SameSite=None"),
+                    HeaderValue::from_static("lax=1; SameSite=Lax"),
+                    HeaderValue::from_static("lax2=2"),
+                ],
+                now,
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now)
+                .unwrap()
+                .as_deref(),
+            Some("lax=1; lax2=2")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/other", now).unwrap().as_deref(),
+            None
+        );
+        jar.clear();
+        assert!(jar.header_for(origin, "/", now).unwrap().is_none());
+    }
+}

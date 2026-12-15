@@ -433,3 +433,121 @@ pub extern "system" fn Java_org_daydream_hotel_MainActivity_stop(env: JNIEnv, a:
         let _ = h.shutdown();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_with(git: &str, platform: &str, auth: &str) -> Profile {
+        serde_json::from_value(serde_json::json!({
+            "instanceId": "one",
+            "displayName": "Example",
+            "services": {
+                "platformOrigin": platform,
+                "gitOrigin": git,
+                "authOrigin": auth
+            },
+            "oidcIssuerUrl": "https://app.example.test/auth/v1/",
+            "catalogRootPublicKeys": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn loopback_launch_url_must_be_a_loopback_callback() {
+        assert_eq!(
+            loopback_port("http://127.0.0.1:43210/oauth/callback"),
+            Ok(43210)
+        );
+        for invalid in [
+            "https://127.0.0.1:43210/oauth/callback",
+            "http://localhost:43210/oauth/callback",
+            "http://127.0.0.1:80/oauth/callback",
+            "http://127.0.0.1:43210/",
+            "http://127.0.0.1:43210/oauth/callback#fragment",
+            "http://user@127.0.0.1:43210/oauth/callback",
+            "http://127.0.0.1:43210/oauth/ callback",
+            "http://127.0.0.1:43210/oauth\\callback",
+        ] {
+            assert!(loopback_port(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn git_base_and_target_enforce_origin_and_prefix_boundaries() {
+        let base = GitBase::parse("https://app.example.test/git/").unwrap();
+        assert_eq!(base.prefix, "/git");
+        assert!(base.allows("https://app.example.test/git/owner/repo.git"));
+        assert!(base.allows("https://app.example.test/git"));
+        assert!(!base.allows("https://app.example.test/gitx/owner/repo.git"));
+        assert!(!base.allows("https://app.example.test/git/a%2fb"));
+        assert!(!base.allows("https://app.example.test/git/a%2e"));
+        assert!(!base.allows("https://app.example.test/git/a b"));
+        assert!(!base.allows("https://user@app.example.test/git/repo"));
+        assert!(!base.allows("https://other.example.test/git/repo"));
+
+        assert_eq!(
+            git_target(
+                "https://app.example.test/git",
+                "https://app.example.test/git/owner/repo.git?ref=main"
+            ),
+            Ok("/owner/repo.git?ref=main".into())
+        );
+        assert_eq!(
+            git_target(
+                "https://app.example.test/git",
+                "https://app.example.test/git"
+            ),
+            Ok("/".into())
+        );
+        assert_eq!(
+            git_target(
+                "https://app.example.test",
+                "https://app.example.test/owner/repo"
+            ),
+            Ok("/owner/repo".into())
+        );
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://app.example.test/gitx/repo"
+        )
+        .is_err());
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://other.example.test/git/repo"
+        )
+        .is_err());
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://app.example.test/git/repo#fragment"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn git_route_excludes_more_specific_platform_and_auth_bases() {
+        let profile = profile_with(
+            "https://app.example.test",
+            "https://app.example.test/platform",
+            "https://app.example.test/auth/v1",
+        );
+        assert!(git_allowed(&profile, "https://app.example.test/git/repo").is_ok());
+        assert!(git_allowed(&profile, "https://app.example.test/platform/x").is_err());
+        assert!(git_allowed(&profile, "https://app.example.test/auth/v1/x").is_err());
+
+        let excluded: Vec<String> = git_excluded_bases(&profile)
+            .unwrap()
+            .into_iter()
+            .map(|base| base.prefix)
+            .collect();
+        assert_eq!(excluded, vec!["/platform", "/auth/v1"]);
+
+        let separate = profile_with(
+            "https://git.example.test",
+            "https://app.example.test/platform",
+            "https://auth.example.test/auth/v1",
+        );
+        assert!(git_allowed(&separate, "https://git.example.test/anything").is_ok());
+        assert!(git_excluded_bases(&separate).unwrap().is_empty());
+    }
+}

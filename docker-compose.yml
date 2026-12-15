@@ -182,6 +182,7 @@ services:
       FORGEJO__database__USER: ${FORGE_DB_USER:-forgejo}
       FORGEJO__database__PASSWD__FILE: /run/secrets/forge_database
       FORGEJO__server__ROOT_URL: ${GIT_ORIGIN:-}/
+      FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES: "127.0.0.0/8,::1/128,${FORGE_NETWORK_GATEWAY:-172.31.250.1}/32"
     ports:
       - "127.0.0.1:${GIT_LISTEN_PORT:-13002}:3000"
     secrets: [forge_database]
@@ -279,6 +280,11 @@ services:
       INSTANCE_ID: ${INSTANCE_ID:-}
     logging: *logs
 networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${FORGE_NETWORK_SUBNET:-172.31.250.0/24}
+          gateway: ${FORGE_NETWORK_GATEWAY:-172.31.250.1}
   auth:
     internal: true
   auth-backend:

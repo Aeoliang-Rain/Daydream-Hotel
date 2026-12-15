@@ -2724,6 +2724,328 @@ async fn probe_instance_same_origin_and_service_headers() {
 }
 
 #[tokio::test]
+async fn probe_failure_keeps_previous_discovery_record() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let entry = format!("http://127.0.0.1:{port}");
+    let issuer = format!("{entry}/auth/v1/");
+    let key = SigningKey::from_bytes(&[22; 32]);
+    let bytes = key.verifying_key().to_bytes();
+    let pin = json!({
+        "kid": "root-1",
+        "publicKeyBase64": STANDARD.encode(bytes),
+        "sha256Fingerprint": format!("{:x}", Sha256::digest(bytes))
+    });
+    let server_entry = entry.clone();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let server = serve_http(listener, 2, move |req, stream| {
+        assert_eq!(req.target, "/api/v1/auth/instance");
+        if server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            write_raw(
+                stream,
+                &raw_response(
+                    "500 Internal Server Error",
+                    Some("application/json"),
+                    &[],
+                    b"{}",
+                ),
+            );
+            return;
+        }
+        let body = json!({
+            "ok": true,
+            "data": {
+                "instanceId": "one",
+                "services": {
+                    "platformOrigin": server_entry.clone(),
+                    "gitOrigin": server_entry.clone(),
+                    "authOrigin": server_entry.clone()
+                },
+                "oidcIssuerUrl": format!("{server_entry}/auth/v1/"),
+                "registrationPolicy": "invite",
+                "catalog": {"enabled": true, "rootPublicKey": pin},
+                "customHeaders": {
+                    "platform": [{"name": "X-Platform-Key", "value": "platform"}]
+                }
+            }
+        })
+        .to_string();
+        write_raw(
+            stream,
+            &raw_response("200 OK", Some("application/json"), &[], body.as_bytes()),
+        );
+    });
+    let (h, _os) = fixture();
+    let services: Services = parse(json!({
+        "platformOrigin": entry.clone(),
+        "gitOrigin": entry.clone(),
+        "authOrigin": entry.clone()
+    }))
+    .unwrap();
+    let binding = binding_key("one", &services, &issuer);
+    let old_auth = VerifiedGroup {
+        origin: entry.clone(),
+        headers: vec![CustomHeader {
+            name: "X-Auth-Old".into(),
+            value: "auth".into(),
+        }],
+    };
+    let old_git = VerifiedGroup {
+        origin: entry.clone(),
+        headers: vec![CustomHeader {
+            name: "X-Git-Old".into(),
+            value: "git".into(),
+        }],
+    };
+    h.record_verified_services(
+        7,
+        &binding,
+        VerifiedServices {
+            platform: None,
+            auth: Some(old_auth.clone()),
+            git: Some(old_git.clone()),
+        },
+    )
+    .unwrap();
+
+    let request: probe::InstanceProbeRequest = parse(json!({
+        "entryUrl": entry,
+        "checkServices": false,
+        "customHeaders": {
+            "platform": [{"name": "X-Platform-Key", "value": "platform"}]
+        }
+    }))
+    .unwrap();
+    let result = json!(h.probe_instance(7, request).await.unwrap());
+    assert_eq!(result["ok"], true);
+    assert_eq!(
+        result["discoveredCustomHeaders"]["platform"][0]["value"],
+        "platform"
+    );
+    let expected = VerifiedServices {
+        platform: Some(VerifiedGroup {
+            origin: entry.clone(),
+            headers: vec![CustomHeader {
+                name: "X-Platform-Key".into(),
+                value: "platform".into(),
+            }],
+        }),
+        auth: Some(old_auth),
+        git: Some(old_git),
+    };
+    assert!(h.discoveries_for(7, &binding).unwrap() == expected);
+
+    let request: probe::InstanceProbeRequest = parse(json!({
+        "entryUrl": entry,
+        "checkServices": false
+    }))
+    .unwrap();
+    let failed = json!(h.probe_instance(7, request).await.unwrap());
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["checks"]["platform"]["status"], "gateway_rejected");
+    assert!(h.discoveries_for(7, &binding).unwrap() == expected);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    server.join().unwrap();
+}
+
+fn forge_proxy_config(
+    upstream_origin: &str,
+    ticket: Option<&str>,
+    login_path: Option<&str>,
+) -> oidc_proxy::Config {
+    oidc_proxy::Config {
+        redirect_uri: "http://127.0.0.1:1/oauth/callback".into(),
+        start_target: "/repo".into(),
+        auth_origin: upstream_origin.into(),
+        public_origin: upstream_origin.into(),
+        public_origins: vec![upstream_origin.into()],
+        state: "unused".into(),
+        issuer: String::new(),
+        instance_id: "one".into(),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap(),
+        mode: oidc_proxy::ProxyMode::Repository,
+        custom_headers: vec![CustomHeader {
+            name: "X-Git-Key".into(),
+            value: "git".into(),
+        }],
+        excluded_bases: vec![oidc_proxy::ExcludedBase {
+            prefix: "/auth".into(),
+        }],
+        window_ticket: ticket.map(|value| value.to_owned()),
+        forgejo_login_path: login_path.map(|value| value.to_owned()),
+    }
+}
+
+async fn start_forge_proxy(config: oidc_proxy::Config) -> oidc_proxy::Handle {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    oidc_proxy::start(listener, config).await.unwrap().0
+}
+
+#[tokio::test]
+async fn forge_proxy_preflight_sets_cookie_and_verifies_settings() {
+    let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let upstream_origin = format!("http://127.0.0.1:{port}");
+    let server = serve_http(upstream, 2, move |req, stream| match req.target.as_str() {
+        "/_daydream/forgejo/login" => {
+            assert_eq!(req.method, "GET");
+            assert_eq!(
+                req.headers
+                    .get("x-forgejo-login-ticket")
+                    .map(String::as_str),
+                Some("ticket-abc")
+            );
+            assert_eq!(
+                req.headers.get("x-git-key").map(String::as_str),
+                Some("git")
+            );
+            write_raw(
+                stream,
+                &raw_response(
+                    "303 See Other",
+                    Some("text/html"),
+                    &[
+                        ("Location", "/"),
+                        ("Set-Cookie", "forge=session; Path=/; HttpOnly"),
+                    ],
+                    b"",
+                ),
+            );
+        }
+        "/user/settings" => {
+            assert_eq!(req.method, "GET");
+            assert!(req
+                .headers
+                .get("cookie")
+                .is_some_and(|value| value.contains("forge=session")));
+            assert_eq!(
+                req.headers.get("x-git-key").map(String::as_str),
+                Some("git")
+            );
+            write_raw(
+                stream,
+                &raw_response(
+                    "200 OK",
+                    Some("text/html; charset=utf-8"),
+                    &[],
+                    b"<html><body>Account settings</body></html>",
+                ),
+            );
+        }
+        other => panic!("unexpected preflight target {other}"),
+    });
+    let handle = start_forge_proxy(forge_proxy_config(
+        &upstream_origin,
+        Some("ticket-abc"),
+        Some("/_daydream/forgejo/login"),
+    ))
+    .await;
+    handle.preflight_forgejo().await.unwrap();
+    handle.shutdown().await;
+    server.join().unwrap();
+}
+
+async fn expect_preflight_failure(
+    login_status: &'static str,
+    login_headers: &'static [(&'static str, &'static str)],
+    login_body: &'static [u8],
+    verify_body: Option<&'static [u8]>,
+) -> Res<()> {
+    let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let upstream_origin = format!("http://127.0.0.1:{port}");
+    let requests = if verify_body.is_some() { 2 } else { 1 };
+    let server = serve_http(upstream, requests, move |req, stream| {
+        if req.target == "/_daydream/forgejo/login" {
+            write_raw(
+                stream,
+                &raw_response(login_status, Some("text/html"), login_headers, login_body),
+            );
+        } else if req.target == "/user/settings" {
+            write_raw(
+                stream,
+                &raw_response(
+                    "200 OK",
+                    Some("text/html"),
+                    &[],
+                    verify_body.expect("verify body"),
+                ),
+            );
+        } else {
+            panic!("unexpected preflight target {}", req.target);
+        }
+    });
+    let handle = start_forge_proxy(forge_proxy_config(
+        &upstream_origin,
+        Some("ticket-abc"),
+        Some("/_daydream/forgejo/login"),
+    ))
+    .await;
+    let result = handle.preflight_forgejo().await;
+    handle.shutdown().await;
+    server.join().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn forge_proxy_preflight_rejects_incomplete_login() {
+    assert_eq!(
+        expect_preflight_failure("200 OK", &[], b"<html></html>", None).await,
+        Err("FORGE_AUTOLOGIN_FAILED")
+    );
+    assert_eq!(
+        expect_preflight_failure("303 See Other", &[], b"", None).await,
+        Err("FORGE_AUTOLOGIN_FAILED")
+    );
+    let cookie: &'static [(&'static str, &'static str)] =
+        &[("Set-Cookie", "forge=session; Path=/; HttpOnly")];
+    assert_eq!(
+        expect_preflight_failure(
+            "303 See Other",
+            cookie,
+            b"",
+            Some(&b"<form><input name=\"password\"></form>"[..])
+        )
+        .await,
+        Err("FORGE_AUTOLOGIN_FAILED")
+    );
+}
+
+#[tokio::test]
+async fn forge_proxy_start_requires_valid_ticket_configuration() {
+    const LOGIN: &str = "/_daydream/forgejo/login";
+    for (ticket, path) in [
+        (Some(""), Some(LOGIN)),
+        (Some("ticket"), Some("/wrong")),
+        (Some("ticket"), None),
+        (None, Some(LOGIN)),
+        (Some("bad\nticket"), Some(LOGIN)),
+    ] {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let result = oidc_proxy::start(
+            listener,
+            forge_proxy_config("http://127.0.0.1:1", ticket, path),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "ticket={ticket:?} path={path:?} should be rejected"
+        );
+    }
+}
+
+#[tokio::test]
 async fn update_catalog_trust_pins_keeps_session_and_emits_reason() {
     let (h, os) = fixture();
     let subscription = h

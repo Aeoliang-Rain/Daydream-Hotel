@@ -155,7 +155,29 @@ function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
       ]);
   return { internal, login };
 }
-function checkForge(active, { token, singleOrigin, gitPort }) {
+function forgeLocation(active, path) {
+  const marker = `location = ${path} {`;
+  check(active.indexOf(marker) === active.lastIndexOf(marker), "forge location");
+  const start = active.indexOf(marker);
+  check(start >= 0, "forge location");
+  let depth = 0;
+  let end = -1;
+  for (let index = start; index < active.length; index++) {
+    if (active[index] === "{") depth++;
+    if (active[index] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = index + 1;
+        break;
+      }
+    }
+  }
+  check(end > start, "forge location block");
+  return active.slice(start, end);
+}
+function checkForge(active, { token, singleOrigin, gitPort, apiPort }) {
+  const internal = forgeLocation(active, "/_internal/forgejo/window-auth");
+  const login = forgeLocation(active, "/_daydream/forgejo/login");
   for (const line of [
     'proxy_set_header X-WEBAUTH-EMAIL "";',
     'proxy_set_header X-WEBAUTH-FULLNAME "";',
@@ -166,43 +188,68 @@ function checkForge(active, { token, singleOrigin, gitPort }) {
   ]) {
     check(active.includes(line), "forge header clears");
   }
-  check(active.includes("location = /_internal/forgejo/window-auth {"), "forge internal location");
-  check(active.includes("location = /_daydream/forgejo/login {"), "forge login location");
+  check(
+    !/proxy_set_header\s+X-WEBAUTH-USER\s+\$http_/i.test(active) &&
+      !/proxy_set_header\s+X-Forwarded-User\s+\$http_/i.test(active),
+    "forge identity source",
+  );
   if (!token) {
     check(
-      !active.includes("/_internal/forgejo/window-auth {\n        internal;"),
-      "forge disabled",
-    );
-    check(
-      !active.includes("X-Forgejo-Login-Ticket $http_x_forgejo_login_ticket"),
+      /^location = \/_internal\/forgejo\/window-auth \{\s*return 404;\s*\}$/.test(internal) &&
+        /^location = \/_daydream\/forgejo\/login \{\s*return 404;\s*\}$/.test(login),
       "forge disabled",
     );
     return;
   }
+  for (const line of [
+    'proxy_set_header X-WEBAUTH-EMAIL "";',
+    'proxy_set_header X-WEBAUTH-FULLNAME "";',
+    'proxy_set_header X-Remote-User "";',
+    'proxy_set_header X-Forwarded-User "";',
+  ]) {
+    check(internal.includes(line) && login.includes(line), "forge location clears");
+  }
+  for (const line of [
+    'proxy_set_header X-Forgejo-Login-Ticket "";',
+    'proxy_set_header X-Catalog-Service "";',
+  ]) {
+    check(login.includes(line), "forge login clears");
+  }
   check(
-    active.includes("internal;") &&
-      active.includes("proxy_method POST;") &&
-      active.includes("proxy_pass_request_body off;") &&
-      active.includes("proxy_pass http://127.0.0.1:") &&
-      active.includes("/internal/forgejo/window-auth;") &&
-      active.includes(`proxy_set_header X-Catalog-Service "${token}";`) &&
-      active.includes("proxy_set_header X-Forgejo-Login-Ticket $http_x_forgejo_login_ticket;") &&
-      active.includes("limit_except GET { deny all; }") &&
-      active.includes("auth_request /_internal/forgejo/window-auth;") &&
-      active.includes("auth_request_set $forge_user $upstream_http_x_forgejo_user;") &&
-      active.includes("proxy_set_header X-WEBAUTH-USER $forge_user;") &&
-      active.includes('proxy_set_header Content-Length "";'),
-    "forge login",
+    internal.includes("internal;") &&
+      internal.includes("proxy_method POST;") &&
+      internal.includes("proxy_pass_request_body off;") &&
+      internal.includes(`proxy_pass http://127.0.0.1:${apiPort}/internal/forgejo/window-auth;`) &&
+      internal.includes('proxy_set_header Content-Length "";') &&
+      internal.includes('proxy_set_header Cookie "";') &&
+      internal.includes('proxy_set_header X-WEBAUTH-USER "";') &&
+      internal.includes(`proxy_set_header X-Catalog-Service "${token}";`) &&
+      internal.includes("proxy_set_header X-Forgejo-Login-Ticket $http_x_forgejo_login_ticket;") &&
+      !internal.includes("auth_request"),
+    "forge internal location",
+  );
+  check(
+    /limit_except GET \{ deny all; \}/.test(login) &&
+      !/limit_except\s+(?!GET\b)/.test(login) &&
+      login.includes("auth_request /_internal/forgejo/window-auth;") &&
+      login.includes("auth_request_set $forge_user $upstream_http_x_forgejo_user;") &&
+      login.includes("proxy_set_header X-WEBAUTH-USER $forge_user;") &&
+      login.split("proxy_set_header X-WEBAUTH-USER").length === 2 &&
+      login.includes('proxy_set_header Content-Length "";') &&
+      login.includes("proxy_set_header Cookie $daydream_cookie;") === singleOrigin,
+    "forge login location",
   );
   if (singleOrigin) {
     check(
-      active.includes('if ($daydream_allowed_target != "git") { return 404; }') &&
-        active.includes("proxy_pass $daydream_backend/user/login;"),
-      "forge single origin",
+      login.includes('if ($daydream_backend = "") { return 404; }') &&
+        login.includes('if ($daydream_allowed_target != "git") { return 404; }') &&
+        login.includes("proxy_pass $daydream_backend/user/login;") &&
+        !login.includes(`127.0.0.1:${gitPort}/user/login`),
+      "forge single origin login",
     );
   } else {
     check(
-      active.includes(`proxy_pass http://127.0.0.1:${gitPort}/user/login;`),
+      login.includes(`proxy_pass http://127.0.0.1:${gitPort}/user/login;`),
       "forge gateway login",
     );
   }
@@ -292,7 +339,12 @@ export function render(env, { testPort } = {}) {
       check(Object.hasOwn(fields, k), k);
       return fields[k];
     });
-    checkForge(rendered, { token: forgeToken, singleOrigin: true, gitPort: common.GIT_PORT });
+    checkForge(rendered, {
+      token: forgeToken,
+      singleOrigin: true,
+      gitPort: common.GIT_PORT,
+      apiPort: common.PORT,
+    });
     return rendered;
   }
   const web = safePath(env.PLATFORM_ROOT);
@@ -312,7 +364,12 @@ export function render(env, { testPort } = {}) {
     check(Object.hasOwn(fields, k), k);
     return fields[k];
   });
-  checkForge(rendered, { token: forgeToken, singleOrigin: false, gitPort: common.GIT_PORT });
+  checkForge(rendered, {
+    token: forgeToken,
+    singleOrigin: false,
+    gitPort: common.GIT_PORT,
+    apiPort: common.PORT,
+  });
   return rendered;
 }
 // The only accepted site is the generated complete server, including internal redirects and logging.

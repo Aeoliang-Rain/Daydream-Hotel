@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { AppException, fail } from "../apps/api/dist/lib/http.js";
 import {
   ApiErrorEnvelopeSchema,
   ERROR_HTTP_STATUS,
   GuestRequestSchema,
   guestResults,
+  validateCustomHeadersGroup,
   validateDistinctHttpsServices,
+  validateMergedCustomHeaders,
   validateSingleOriginNativeServices,
 } from "../packages/contracts/dist/index.js";
 import { guardSource, guardSources } from "./check-guards.mjs";
@@ -17,6 +20,42 @@ const origins = {
   authOrigin: "https://auth.example.test",
 };
 const issuer = "https://auth.example.test/auth/v1/";
+const headerFixture = JSON.parse(
+  readFileSync(
+    new URL("../packages/contracts/fixtures/custom-header-vectors.json", import.meta.url),
+    "utf8",
+  ),
+);
+assert(headerFixture.cases.length > 0);
+for (const entry of headerFixture.cases) {
+  const input = [{ name: entry.name, value: entry.value }];
+  if (entry.valid) {
+    assert.deepEqual(validateCustomHeadersGroup(input), [entry.expected], JSON.stringify(entry));
+  } else {
+    assert.throws(() => validateCustomHeadersGroup(input), /INVALID_CUSTOM_HEADERS/);
+  }
+}
+assert.deepEqual(
+  validateMergedCustomHeaders(
+    [{ name: "X-Test", value: "manual" }],
+    [{ name: "x-test", value: "discovered" }],
+    "https://app.example.test",
+    true,
+  ),
+  [{ name: "X-Test", value: "manual" }],
+);
+assert.deepEqual(
+  validateMergedCustomHeaders(
+    [{ name: "X-Other", value: "manual" }],
+    [{ name: "x-test", value: "discovered" }],
+    "https://app.example.test",
+    true,
+  ),
+  [
+    { name: "x-test", value: "discovered" },
+    { name: "X-Other", value: "manual" },
+  ],
+);
 validateDistinctHttpsServices(origins, issuer, true);
 for (const auth of [
   issuer.slice(0, -1),

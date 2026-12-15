@@ -397,6 +397,19 @@ fn parse_platform(body: &[u8], latency: u64, http_status: u16) -> Result<ParsedP
         .get("data")
         .and_then(Value::as_object)
         .ok_or_else(|| invalid("平台响应缺少 data 对象"))?;
+    if data.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "instanceId"
+                | "services"
+                | "oidcIssuerUrl"
+                | "registrationPolicy"
+                | "catalog"
+                | "customHeaders"
+        )
+    }) {
+        return Err(invalid("平台响应 data 包含未知字段"));
+    }
     let instance_id = data
         .get("instanceId")
         .and_then(Value::as_str)
@@ -951,5 +964,95 @@ impl Host {
                 git: git_status,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"{"ok":true,"data":{"instanceId":"one","services":{"platformOrigin":"https://app.example.test","gitOrigin":"https://app.example.test","authOrigin":"https://app.example.test"},"oidcIssuerUrl":"https://app.example.test/auth/v1/"}}"#;
+
+    fn parse_error(body: &str) -> &'static str {
+        match parse_platform(body.as_bytes(), 1, 200) {
+            Ok(_) => panic!("expected invalid platform payload"),
+            Err(status) => status.status,
+        }
+    }
+
+    fn with_data_extra(extra: &str) -> String {
+        BASE.replacen(
+            r#""instanceId":"one""#,
+            &format!(r#""instanceId":"one",{extra}"#),
+            1,
+        )
+    }
+
+    fn with_headers(custom_headers: &str) -> String {
+        BASE.replacen(
+            r#""oidcIssuerUrl""#,
+            &format!(r#""customHeaders":{custom_headers},"oidcIssuerUrl""#),
+            1,
+        )
+    }
+
+    #[test]
+    fn platform_payload_is_strict_but_tolerates_future_top_level_fields() {
+        assert!(parse_platform(BASE.as_bytes(), 1, 200).is_ok());
+        let future_top = BASE.replacen(
+            r#"{"ok":true,"data""#,
+            r#"{"ok":true,"futureField":1,"data""#,
+            1,
+        );
+        assert!(parse_platform(future_top.as_bytes(), 1, 200).is_ok());
+        assert_eq!(
+            parse_error(&with_data_extra(r#""echo":"test-canary""#)),
+            "invalid_payload"
+        );
+        assert_eq!(
+            parse_error(&BASE.replacen(
+                r#""instanceId":"one""#,
+                r#""instanceId":"one","instanceId":"one""#,
+                1,
+            )),
+            "invalid_payload"
+        );
+        assert_eq!(
+            parse_error(&BASE.replacen(
+                r#""authOrigin":"https://app.example.test""#,
+                r#""authOrigin":"https://app.example.test","extra":"https://app.example.test""#,
+                1,
+            )),
+            "invalid_payload"
+        );
+    }
+
+    #[test]
+    fn discovered_custom_headers_are_strict_and_normalized() {
+        let valid = with_headers(
+            r#"{"platform":[{"name":" X-Test ","value":"\tv\t"}]}"#,
+        );
+        let parsed = parse_platform(valid.as_bytes(), 1, 200).unwrap();
+        let headers = parsed.custom_headers.unwrap().platform;
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "X-Test");
+        assert_eq!(headers[0].value, "v");
+
+        for invalid in [
+            r#"{"other":[]}"#,
+            r#"{"platform":null}"#,
+            r#"{"platform":{}}"#,
+            r#"{"platform":[{"name":"X","value":"v","extra":"x"}]}"#,
+            r#"{"platform":[{"name":"X","name":"Y","value":"v"}]}"#,
+            r#"{"platform":[{"name":"X"}]}"#,
+            r#"{"platform":[{"name":"X","value":"bad\u0001"}]}"#,
+            r#"{"platform":[{"name":"Bad Name","value":"v"}]}"#,
+        ] {
+            assert_eq!(
+                parse_error(&with_headers(invalid)),
+                "invalid_payload",
+                "{invalid}"
+            );
+        }
     }
 }

@@ -173,12 +173,13 @@ pub(super) fn valid_custom_headers(headers: &[CustomHeader]) -> Res<Vec<CustomHe
         let value = header.value.trim();
         require(!name.is_empty() && !value.is_empty())?;
         require(name.len() <= MAX_CUSTOM_HEADER_NAME && value.len() <= MAX_CUSTOM_HEADER_VALUE)?;
+        // Visible ASCII plus horizontal tab is the exact shared character set.
+        let valid_char = |c: char| c == '\t' || matches!(c, '\x20'..='\x7e');
         require(
-            !header.name.chars().any(char::is_control)
-                && !header
-                    .value
-                    .chars()
-                    .any(|c| c.is_control() || c == '\r' || c == '\n'),
+            header.name.chars().all(valid_char)
+                && header.value.chars().all(valid_char)
+                && name.chars().all(valid_char)
+                && value.chars().all(valid_char),
         )?;
         let lower = name.to_ascii_lowercase();
         require(
@@ -695,6 +696,55 @@ mod checks {
         CustomHeader {
             name: name.into(),
             value: value.into(),
+        }
+    }
+
+    #[test]
+    fn shared_custom_header_fixture_vectors() {
+        let fixture = include_str!(
+            "../../../../packages/contracts/fixtures/custom-header-vectors.json"
+        );
+        let document: Value = serde_json::from_str(fixture).unwrap();
+        let cases = document["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = header(
+                case["name"].as_str().unwrap(),
+                case["value"].as_str().unwrap(),
+            );
+            let valid = case["valid"].as_bool().unwrap();
+            let result = valid_custom_headers(&[input]);
+            assert_eq!(result.is_ok(), valid, "{case}");
+            if let Some(expected) = case.get("expected") {
+                let normalized = result.unwrap();
+                assert_eq!(normalized.len(), 1);
+                assert_eq!(normalized[0].name, expected["name"].as_str().unwrap());
+                assert_eq!(normalized[0].value, expected["value"].as_str().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn status_codes_map_to_stable_errors() {
+        for (status, expected) in [
+            (300, PROTOCOL_VIOLATION),
+            (399, PROTOCOL_VIOLATION),
+            (400, "VALIDATION_FAILED"),
+            (401, "AUTH_REQUIRED"),
+            (403, REQUEST_FORBIDDEN),
+            (404, "RESOURCE_NOT_FOUND"),
+            (408, TIMEOUT),
+            (409, "CONFLICT_VERSION"),
+            (413, PAYLOAD_TOO_LARGE),
+            (418, REQUEST_FORBIDDEN),
+            (422, "VALIDATION_FAILED"),
+            (429, "RATE_LIMITED"),
+            (500, NET),
+            (504, TIMEOUT),
+            (599, NET),
+            (600, REQUEST_FORBIDDEN),
+        ] {
+            assert_eq!(status_error_code(status), expected, "status {status}");
         }
     }
 

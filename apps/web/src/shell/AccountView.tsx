@@ -632,7 +632,7 @@ export function AccountView({
             >
               <SectionHeading
                 title="连接与实例"
-                description="查看实例服务地址、实例切换、自定义请求头与目录信任锚点。"
+                description="查看实例服务地址、自定义请求头与目录信任锚点。"
               />
               <Connection signedIn mode="settings" />
               {host && (

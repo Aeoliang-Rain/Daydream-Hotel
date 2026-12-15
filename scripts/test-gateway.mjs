@@ -66,6 +66,7 @@ const env = {
   OIDC_ISSUER_URL: "https://auth.unit.invalid/auth/v1/",
   INTERNAL_PROXY_SECRET: internal,
   AUTH_SECRET: auth,
+  FORGE_CATALOG_TOKEN: "forge".repeat(8),
   PLATFORM_ROOT: `${work}/platform`,
   MAX_UPLOAD_SIZE_MB: "1",
   API_LISTEN_PORT: api.address().port,
@@ -110,6 +111,15 @@ try {
   const site = render(env, options);
   verifySite(site, env, options);
   assert.throws(() => verifySite(`${site}#`, env, options));
+  assert.match(site, /location = \/_internal\/forgejo\/window-auth \{/);
+  assert.match(site, /location = \/_daydream\/forgejo\/login \{/);
+  assert.match(site, /auth_request \/_internal\/forgejo\/window-auth;/);
+  assert.match(site, /proxy_set_header X-WEBAUTH-USER \$forge_user;/);
+  assert.match(site, /limit_except GET \{ deny all; \}/);
+  const noForgeEnv = { ...env, FORGE_CATALOG_TOKEN: undefined };
+  const noForgeSite = render(noForgeEnv, options);
+  verifySite(noForgeSite, noForgeEnv, options);
+  assert.match(noForgeSite, /location = \/_internal\/forgejo\/window-auth \{\s*return 404;/);
   for (const patch of [
     { APP_ORIGIN: "http://unit.invalid" },
     { INTERNAL_PROXY_SECRET: auth },
@@ -240,6 +250,7 @@ ${site}
       GIT_INTERNAL_ORIGIN: "http://127.0.0.1:13002",
       INTERNAL_PROXY_SECRET: internal,
       AUTH_SECRET: auth,
+      FORGE_CATALOG_TOKEN: "forge".repeat(8),
       MAX_UPLOAD_SIZE_MB: "1",
       API_LISTEN_PORT: String(platformServer.address().port),
       AUTH_LISTEN_PORT: String(authServer.address().port),
@@ -249,6 +260,9 @@ ${site}
     const singleSite = render(singleEnv, singleOptions);
     verifySite(singleSite, singleEnv, singleOptions);
     assert.throws(() => verifySite(`${singleSite}#`, singleEnv, singleOptions));
+    assert.match(singleSite, /location = \/_internal\/forgejo\/window-auth \{/);
+    assert.match(singleSite, /auth_request \/_internal\/forgejo\/window-auth;/);
+    assert.match(singleSite, /proxy_set_header Cookie \$daydream_cookie;/);
     for (const patch of [
       { SINGLE_ORIGIN_NATIVE: "yes" },
       { SINGLE_ORIGIN_NATIVE: "false" },
