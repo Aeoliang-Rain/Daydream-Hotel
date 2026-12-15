@@ -501,11 +501,13 @@ impl Inner {
         let origin = login_url.origin().ascii_serialization();
         require(origin == canonical_origin(&self.config.auth_origin).map_err(|_| FAILED)?)
             .map_err(|_| FAILED)?;
+        // `Config.client` is created with redirects disabled (Policy::none) by
+        // every producer, so redirect responses reach the checks below instead
+        // of being followed by reqwest.
         let mut request = self
             .config
             .client
             .get(login_url.clone())
-            .redirect(reqwest::redirect::Policy::none())
             .header("accept-encoding", "identity")
             .header("X-Forgejo-Login-Ticket", ticket)
             .timeout(UPSTREAM_TIMEOUT);
@@ -537,11 +539,12 @@ impl Inner {
                 .map_err(|_| FAILED)?
         }
         .ok_or(FAILED)?;
+        // Same as above: never follow redirects when reading the session
+        // identity from the configured origin.
         let mut verify = self
             .config
             .client
             .get(verify_url)
-            .redirect(reqwest::redirect::Policy::none())
             .header("accept-encoding", "identity")
             .header("cookie", cookie.as_str())
             .timeout(UPSTREAM_TIMEOUT);

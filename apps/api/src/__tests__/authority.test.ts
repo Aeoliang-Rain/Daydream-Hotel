@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "drizzle-orm";
@@ -43,6 +43,7 @@ const config = loadConfig({
 let dir: string;
 let q: StorageQuota;
 let adminId: string;
+const chatPath = (blobId: string) => join(dir, "chat", blobId);
 beforeAll(async () => {
   expect(await first(root.db, sql`show server_version_num`)).toMatchObject({
     server_version_num: "170012",
@@ -52,6 +53,7 @@ beforeAll(async () => {
   await ensureBootstrapAdmin(db, config);
   await ensureBootstrapAdmin(db, config);
   dir = await mkdtemp(join(tmpdir(), "storage-"));
+  await mkdir(join(dir, "chat"));
   q = new StorageQuota(db, dir);
   adminId = (await first<{ id: string }>(db, sql`select id from users`))!.id;
   await db.execute(
@@ -121,7 +123,7 @@ it("binds the original day, protects shared blocks and waits for a remote reader
   const blobId = randomUUID();
   const ref = { instanceId, authDomain, refKind: "chat_original" as const, refId: "one", blobId };
   const pin = { ...ref, refKind: "chat_pin" as const, refId: "pin" };
-  await writeFile(join(dir, blobId), "abc");
+  await writeFile(chatPath(blobId), "abc");
   await db.transaction((tx) =>
     q.finalizeWrite(tx, r.receiptId, r.fencingToken, {
       primaryBlob: {
@@ -138,7 +140,7 @@ it("binds the original day, protects shared blocks and waits for a remote reader
     tombstoned: false,
     protectedRefCount: 1,
   });
-  expect((await stat(join(dir, blobId))).size).toBe(3);
+  expect((await stat(chatPath(blobId))).size).toBe(3);
   const reader = await db.transaction((tx) =>
     newDay.acquireReadLease(tx, instanceId, authDomain, blobId),
   );
@@ -168,10 +170,10 @@ it("binds the original day, protects shared blocks and waits for a remote reader
   expect(
     await first(db, sql`SELECT active_readers FROM physical_blobs WHERE blob_id=${blobId}`),
   ).toEqual({ active_readers: 1 });
-  expect((await stat(join(dir, blobId))).size).toBe(3);
+  expect((await stat(chatPath(blobId))).size).toBe(3);
   await recovery.releaseReadLease(abandoned!.leaseId);
   await newDay.releaseReadLease(reader!.leaseId);
-  await expect(stat(join(dir, blobId))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(chatPath(blobId))).rejects.toMatchObject({ code: "ENOENT" });
   expect((await q.confirmPhysicalUnlinkAndRelease(blobId)).releasedBytes).toBe(0);
 });
 it("reaps a lost connection without explicit release and refunds only once, including ENOENT", async () => {
@@ -187,7 +189,7 @@ it("reaps a lost connection without explicit release and refunds only once, incl
     const r = await db.transaction((tx) =>
       q.reserveBeforeWrite(tx, { ...input(blobId), worstCaseThumbnailBytes: 0 }),
     );
-    await writeFile(join(dir, blobId), "a");
+    await writeFile(chatPath(blobId), "a");
     await db.transaction((tx) =>
       q.finalizeWrite(tx, r.receiptId, r.fencingToken, {
         primaryBlob: {
@@ -208,19 +210,19 @@ it("reaps a lost connection without explicit release and refunds only once, incl
       expect(lease).toBeTruthy();
       await db.transaction((tx) => q.unlinkReference(tx, ref));
       await q.recover(instanceId);
-      expect((await stat(join(dir, blobId))).size).toBe(1);
+      expect((await stat(chatPath(blobId))).size).toBe(1);
       expect(await first(db, sql`SELECT pending FROM global_pool`)).toEqual({ pending: "1" });
     } finally {
       await h.close();
     }
-    if (missing) await rm(join(dir, blobId));
+    if (missing) await rm(chatPath(blobId));
     const restarted = new StorageQuota(db, dir);
     await Promise.all([q.recover(instanceId), restarted.recover(instanceId)]);
     await restarted.recover(instanceId);
     expect(
       await first(db, sql`SELECT active_readers FROM physical_blobs WHERE blob_id=${blobId}`),
     ).toEqual({ active_readers: 0 });
-    await expect(stat(join(dir, blobId))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(chatPath(blobId))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await first(db, sql`SELECT pending FROM global_pool`)).toEqual({ pending: "0" });
     expect(await first(db, sql`SELECT pending FROM bucket_pool WHERE bucket='chat_media'`)).toEqual(
       { pending: "0" },

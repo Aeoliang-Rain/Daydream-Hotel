@@ -40,7 +40,7 @@ pub(super) struct InstanceProbeRequest {
 }
 
 #[allow(dead_code)]
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ServiceProbeStatus {
     status: &'static str,

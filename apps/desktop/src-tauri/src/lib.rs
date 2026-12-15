@@ -514,42 +514,6 @@ impl State {
         };
         transport::merge_custom_headers(&manual, discovered)
     }
-    fn discoveries_for(&self, g: u64, binding: &str) -> Res<VerifiedServices> {
-        let s = self.at(g)?;
-        Ok(s.profiles
-            .discoveries
-            .get(binding)
-            .cloned()
-            .unwrap_or_default())
-    }
-    fn record_verified_services(
-        &self,
-        g: u64,
-        binding: &str,
-        record: VerifiedServices,
-    ) -> Res<()> {
-        let mut s = self.at(g)?;
-        let mut profiles = s.profiles.clone();
-        let empty =
-            record.platform.is_none() && record.auth.is_none() && record.git.is_none();
-        let previous = profiles.discoveries.get(binding).cloned();
-        if empty {
-            profiles.discoveries.remove(binding);
-        } else {
-            profiles.discoveries.insert(binding.to_owned(), record);
-        }
-        let current = profiles.discoveries.get(binding).cloned();
-        if previous == current {
-            return Ok(());
-        }
-        persist(
-            &self.os.path(),
-            "profiles.json",
-            &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
-        )?;
-        s.profiles = profiles;
-        Ok(())
-    }
     fn admit(&self, frame: &Frame, m: &Message) -> Res<u64> {
         frame.verify()?;
         require(self.issued && eq(&self.cap, m.cap_token.as_deref().ok_or(DENY)?))?;
@@ -875,6 +839,42 @@ impl Host {
         let s = self.lock();
         s.check(g)?;
         Ok(s)
+    }
+    fn discoveries_for(&self, g: u64, binding: &str) -> Res<VerifiedServices> {
+        let s = self.at(g)?;
+        Ok(s.profiles
+            .discoveries
+            .get(binding)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn record_verified_services(
+        &self,
+        g: u64,
+        binding: &str,
+        record: VerifiedServices,
+    ) -> Res<()> {
+        let mut s = self.at(g)?;
+        let mut profiles = s.profiles.clone();
+        let empty =
+            record.platform.is_none() && record.auth.is_none() && record.git.is_none();
+        let previous = profiles.discoveries.get(binding).cloned();
+        if empty {
+            profiles.discoveries.remove(binding);
+        } else {
+            profiles.discoveries.insert(binding.to_owned(), record);
+        }
+        let current = profiles.discoveries.get(binding).cloned();
+        if previous == current {
+            return Ok(());
+        }
+        persist(
+            &self.os.path(),
+            "profiles.json",
+            &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
+        )?;
+        s.profiles = profiles;
+        Ok(())
     }
     fn custom_headers_for(
         &self,
