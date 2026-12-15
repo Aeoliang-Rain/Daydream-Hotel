@@ -171,6 +171,7 @@ export class Coordinator {
           manifest.kid === this.signer.pin.kid &&
             manifest.instanceId === config.instanceId &&
             manifest.sourceId === "self" &&
+            manifest.sourceCommitSha === jwt.sha &&
             item.immutableUpstreamAppId === repo.id &&
             item.slug === binding.slug &&
             manifest.localAppUuid === binding.local_app_uuid &&
@@ -268,6 +269,7 @@ export class Coordinator {
     await this.advance(id, "CONSUMED_SIGNING", async (tx, d) => {
       if (d.frozen_tier2_envelope_utf8) return;
       await this.stillAuthorized(tx, d);
+      ensure(d.manifest.sourceCommitSha === d.resolved_commit_sha);
       const raw = await this.signer.sign("tier2", attestation(d), d.manifest);
       await this.stillAuthorized(tx, d, true);
       await tx.execute(

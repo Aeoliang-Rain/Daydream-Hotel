@@ -5,6 +5,9 @@ import type { WasiRuntimeVersion } from "./catalog.js";
 export const WASI_SUPERVISOR_CSP =
   "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src data:; connect-src 'none'; form-action 'none'" as const;
 
+export const WASI_COMMAND_MAX_TIMEOUT_MS = 30000;
+export const WASI_COMMAND_MIN_TIMEOUT_MS = 100;
+
 export type WasiErrorCode =
   | "CAPABILITY_UNAVAILABLE"
   | "PERMISSION_DENIED"
@@ -13,7 +16,33 @@ export type WasiErrorCode =
   | "EXEC_TIMEOUT"
   | "MEMORY_LIMIT_EXCEEDED"
   | "VFS_QUOTA_EXCEEDED"
-  | "INVALID_WASM_MODULE";
+  | "INVALID_WASM_MODULE"
+  | "INVALID_COMMAND_ARGS"
+  | "COMMAND_NOT_FOUND"
+  | "COMMAND_TIMEOUT"
+  | "COMMAND_CANCELLED"
+  | "COMMAND_FAILED"
+  | "OUTPUT_LIMIT_EXCEEDED";
+
+export interface WasiCommandReadFile {
+  name: string;
+  virtualPath: string;
+  handleId: string;
+  maxBytes: number;
+}
+
+export interface WasiCommandWriteFile {
+  name: string;
+  virtualPath: string;
+  maxBytes: number;
+}
+
+export interface WasiCommandOutput {
+  name: string;
+  virtualPath: string;
+  handleId: string;
+  bytes: number;
+}
 
 export type WasiSupervisorControlMessage =
   | {
@@ -32,6 +61,26 @@ export type WasiSupervisorControlMessage =
       callId: string;
       exportName: string;
       argsJson: string;
+    }
+  | {
+      type: "WASI_RUN_COMMAND";
+      execGeneration: number;
+      callId: string;
+      slotId: string;
+      commandId: string;
+      argv: string[];
+      stdinText?: string;
+      stdinBase64?: string;
+      timeoutMs: number;
+      readFiles?: WasiCommandReadFile[];
+      writeFiles?: WasiCommandWriteFile[];
+    }
+  | {
+      type: "WASI_CANCEL";
+      execGeneration: number;
+      callId: string;
+      slotId?: string;
+      reason?: "user" | "timeout" | "permission_revoked" | "room_closed" | "instance_switched";
     }
   | {
       type: "WASI_TERMINATE";
@@ -57,6 +106,29 @@ export type WasiSupervisorEventMessage =
       degraded?: boolean;
       code: WasiErrorCode;
       capability?: string;
+    }
+  | {
+      type: "WASI_PROGRESS";
+      execGeneration: number;
+      callId: string;
+      slotId: string;
+      timeoutMs: number;
+      stdoutBytes?: number;
+      stderrText?: string;
+      elapsedMs?: number;
+    }
+  | {
+      type: "WASI_COMMAND_RESULT";
+      execGeneration: number;
+      callId: string;
+      slotId: string;
+      exitCode: number;
+      stdoutBytes: number;
+      stdoutText?: string;
+      stderrText: string;
+      outputs: WasiCommandOutput[];
+      timeoutMs: number;
+      durationMs?: number;
     }
   | { type: "WASI_TERMINATED_ACK"; execGeneration: number };
 

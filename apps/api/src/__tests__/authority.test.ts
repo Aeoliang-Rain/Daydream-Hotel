@@ -663,6 +663,70 @@ it("checks target hint during atomic web invite redemption and prevents concurre
   }
 });
 
+it("returns SANDBOX_RESET when a sandbox generation is stale or cleared", async () => {
+  const token = randomToken();
+  await db.execute(
+    sql`INSERT INTO sessions(user_id,channel,session_epoch,token_digest,expires_at,absolute_expires_at) VALUES(${adminId},'web_cookie',0,${digest(token)},now()+interval '1 hour',now()+interval '1 hour')`,
+  );
+  const app = createApp({ db, config });
+  const headers = {
+    Cookie: `__Host-dh_session=${token}`,
+    Origin: config.appOrigin,
+    "X-Daydream-CSRF": mac(config.authSecret, `csrf:${token}`),
+    "Content-Type": "application/json",
+  };
+  const partitionResponse = await app.request("/api/v1/sandbox/partitions/authority-sandbox", {
+    method: "POST",
+    headers,
+  });
+  expect(partitionResponse.status).toBe(200);
+  const partition = (
+    (await partitionResponse.json()) as {
+      data: { partitionKey: string; generation: number };
+    }
+  ).data;
+  expect(partition.generation).toBe(1);
+  const scopedHeaders = {
+    ...headers,
+    "X-Daydream-Caller-Scope": partition.partitionKey,
+    "X-Daydream-Sandbox-Gen": "1",
+  };
+  const kvPath = `/api/v1/storage/${partition.partitionKey}/kv/stale`;
+  const current = await app.request(kvPath, {
+    method: "PUT",
+    headers: scopedHeaders,
+    body: JSON.stringify({ value: 1 }),
+  });
+  expect(current.status).toBe(200);
+  const stale = await app.request(kvPath, {
+    method: "PUT",
+    headers: { ...scopedHeaders, "X-Daydream-Sandbox-Gen": "2" },
+    body: JSON.stringify({ value: 2 }),
+  });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ ok: false, error: { code: "SANDBOX_RESET" } });
+  const staleClear = await app.request(
+    `/api/v1/storage/sandbox/authority-sandbox?expectedGeneration=2&opId=${randomUUID()}`,
+    {
+      method: "DELETE",
+      headers: { ...scopedHeaders, "X-Daydream-Sandbox-Gen": "2" },
+    },
+  );
+  expect(staleClear.status).toBe(409);
+  expect(await staleClear.json()).toMatchObject({ ok: false, error: { code: "SANDBOX_RESET" } });
+  const cleared = await app.request(
+    `/api/v1/storage/sandbox/authority-sandbox?expectedGeneration=1&opId=${randomUUID()}`,
+    { method: "DELETE", headers: scopedHeaders },
+  );
+  expect(cleared.status).toBe(200);
+  const oldGenerationRead = await app.request(kvPath, { headers: scopedHeaders });
+  expect(oldGenerationRead.status).toBe(409);
+  expect(await oldGenerationRead.json()).toMatchObject({
+    ok: false,
+    error: { code: "SANDBOX_RESET" },
+  });
+});
+
 it("exposes only the two exact source GET routes", () => {
   for (const path of ["/api/v1/meta/source", "/api/v1/meta/source/archive"]) {
     expect(isPublicWhitelistedRoute("GET", path)).toBe(true);

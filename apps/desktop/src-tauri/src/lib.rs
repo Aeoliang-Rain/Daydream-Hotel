@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 use url::Url;
 use zeroize::Zeroize;
 
+mod egress;
+
 pub(crate) mod channel {
     pub const IS_PREVIEW: bool = cfg!(feature = "preview");
     pub const CHANNEL_NAME: &str = if IS_PREVIEW { "preview" } else { "stable" };
@@ -523,7 +525,8 @@ impl State {
             "logout"
             | "subscribeHostEvents"
             | "listPendingQuarantinedShares"
-            | "apiRequest" => argc == 1,
+            | "apiRequest"
+            | "miniappEgressRequest" => argc == 1,
             "saveInstanceProfile"
             | "probeInstance"
             | "cancelRepoOperation"
@@ -545,8 +548,11 @@ impl State {
             _ => false,
         })?;
         let index = match m.method.as_str() {
-            "getConnectionSnapshot" => return Ok(self.generation),
-            "apiRequest" => {
+            "getConnectionSnapshot" => {
+                require(m.args.is_empty())?;
+                return Ok(self.generation);
+            }
+            "apiRequest" | "miniappEgressRequest" => {
                 require(m.args.len() == 1)?;
                 self.check(m.args[0]["expectedGeneration"].as_u64().ok_or(DENY)?)?;
                 return Ok(self.generation);
@@ -682,6 +688,7 @@ struct Host {
     os: Arc<dyn Platform>,
     state: Mutex<State>,
     net: transport::Clients,
+    egress: egress::EgressLimiter,
 }
 
 impl Host {
@@ -791,6 +798,7 @@ impl Host {
         Ok(Arc::new(Self {
             os,
             net: transport::Clients::new()?,
+            egress: egress::EgressLimiter::new(),
             state: Mutex::new(State {
                 generation: 1,
                 profiles,
@@ -1213,6 +1221,7 @@ impl Host {
             "startOidcLogin" => return updated(self.login(g, arg(0)?).await?),
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,
+            "miniappEgressRequest" => self.miniapp_egress(g, parse(a[0].clone())?).await?,
             "createAndCloneMiniAppRepo" => {
                 let task_id = match a.get(3) {
                     None | Some(Value::Null) => None,

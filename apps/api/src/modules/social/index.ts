@@ -170,6 +170,15 @@ export function createSocialModule() {
       const body = c.req.valid("json");
 
       formal(c, body.appSlug);
+      c.get("limits").socialAnnounceLimiter.consume(`${user.id}:${body.appSlug}`);
+      const payloadBytes = Buffer.byteLength(JSON.stringify(body.payload ?? null), "utf8");
+      if (payloadBytes > 8192) {
+        throw new AppException("PAYLOAD_TOO_LARGE", "动态 payload 超出 8KB 上限", {
+          sizeBytes: payloadBytes,
+          maxBytes: 8192,
+        });
+      }
+
       const [created] = await db
         .insert(schema.activityEvents)
         .values({

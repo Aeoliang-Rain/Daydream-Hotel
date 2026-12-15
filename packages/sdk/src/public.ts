@@ -1,16 +1,19 @@
 import type { ErrorCode } from "@daydream/contracts";
+import { DaydreamError, type GuestErrorCode, type GuestErrorDetails } from "./errors.js";
+
 export type DaydreamErrorCode =
   | ErrorCode
+  | GuestErrorCode
   | "REQUEST_FORBIDDEN"
   | "SERVICE_UNAVAILABLE"
   | "TIMEOUT"
   | "CONNECTION_CHANGED"
   | "CATALOG_UNAVAILABLE"
   | "PROTOCOL_VIOLATION";
-export class DaydreamApiError extends Error {
-  public readonly code: DaydreamErrorCode;
-  public readonly status: number;
-  public readonly details?: Record<string, unknown>;
+
+/** Error created by the host API client; extends the SDK structured error. */
+export class DaydreamApiError extends DaydreamError {
+  public override readonly status: number;
 
   constructor(
     code: DaydreamErrorCode,
@@ -18,28 +21,11 @@ export class DaydreamApiError extends Error {
     status: number,
     details?: Record<string, unknown>,
   ) {
-    super(message);
-    this.name = "DaydreamApiError";
-    this.code = code;
+    super(code, message, {
+      status,
+      details: details as unknown as GuestErrorDetails | undefined,
+    });
     this.status = status;
-    this.details = details;
+    this.name = "DaydreamApiError";
   }
-}
-
-let max = 15 * 1048576;
-export function setLimit(bytes: number) {
-  max = bytes;
-}
-export function maxUploadBytes() {
-  return max;
-}
-export function extractControlledFileId(path: string) {
-  const id = /^\/api\/v1\/files\/([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})(?:\?[^#\s]*)?$/i.exec(
-    path,
-  )?.[1];
-  if (!id) throw Error("无效文件地址");
-  return id.toLowerCase();
-}
-export function resolveFileUrl(path: string) {
-  return `/api/v1/files/${extractControlledFileId(path)}`;
 }

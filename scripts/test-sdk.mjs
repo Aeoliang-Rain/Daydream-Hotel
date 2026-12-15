@@ -20,15 +20,10 @@ import {
   resolveFileUrl,
   retainAuthenticatedAsset,
 } from "../packages/sdk/dist/host.js";
+import * as sdkIndex from "../packages/sdk/dist/index.js";
+import * as sdkReact from "../packages/sdk/dist/react.js";
+import * as sdkTesting from "../packages/sdk/dist/testing.js";
 import { testPort } from "./test-ports.mjs";
-for (const drawer of [true, { deprecated: true, code: "DEPRECATED_COMMENT_DRAWER" }]) {
-  const actions = createSocialActions(async (op, args) => {
-    assert.equal(op, "drawer");
-    assert.deepEqual(args, {});
-    return drawer;
-  });
-  assert.deepEqual(await actions.openCommentDrawer(), drawer);
-}
 const card = { title: "Example", summary: "A summary" };
 for (const reply of [
   { ok: true, messageId: "m", eventSeq: "9007199254740993" },
@@ -48,7 +43,6 @@ for (const reply of [
   assert.deepEqual(await actions.requestShareCard(card), reply);
 }
 const invalidActions = createSocialActions(async () => ({ ok: true }));
-await assert.rejects(invalidActions.openCommentDrawer());
 await assert.rejects(invalidActions.requestShareCard(card));
 
 const id = "01234567-89ab-4cde-8fab-0123456789ab";
@@ -1148,6 +1142,28 @@ for (const stale of [false, true]) {
     cloneUrlHttps: "https://git.example.test/org/repo-1",
     worktreePath: "C:\\work\\repo-1",
   };
+  const egressRequest = {
+    expectedGeneration: 7,
+    appSlug: "probe",
+    url: "https://api.vendor.test/v1/data",
+    method: "GET",
+    headers: { accept: "application/json" },
+    timeoutMs: 5000,
+    endpoints: [
+      {
+        id: "vendor",
+        origin: "https://api.vendor.test",
+        paths: ["/v1/"],
+        methods: ["GET"],
+      },
+    ],
+  };
+  const egressResult = {
+    ok: true,
+    status: 200,
+    headers: { "content-type": "application/json" },
+    bodyBase64: Buffer.from("{}").toString("base64"),
+  };
   const bridge = bindNativeHost(cap, async (method, key, args) => {
     assert.equal(key, cap);
     recorded.push([method, args]);
@@ -1157,6 +1173,7 @@ for (const stale of [false, true]) {
     if (method === "cancelRepoOperation") return undefined;
     if (method === "cloneExistingMiniAppRepo") return cloned;
     if (method === "createAndCloneMiniAppRepo") return cloned;
+    if (method === "miniappEgressRequest") return egressResult;
     throw Error(method);
   });
   assert.equal("openNativeSecretHeaderEditor" in bridge, false);
@@ -1170,6 +1187,8 @@ for (const stale of [false, true]) {
     cloned,
   );
   assert.deepEqual(await bridge.createAndCloneMiniAppRepo(7, "slug", "C:\\work", "task-3"), cloned);
+  assert.deepEqual(await bridge.miniappEgressRequest(egressRequest), egressResult);
+  assert.equal(bridge.bridgeVersion, 2);
   assert.deepEqual(recorded, [
     ["probeInstance", [7, probeRequest]],
     ["updateCatalogTrustPins", [7, "a", pins]],
@@ -1178,6 +1197,7 @@ for (const stale of [false, true]) {
     ["cancelRepoOperation", [7, "task-1"]],
     ["cloneExistingMiniAppRepo", [7, "repo-1", "C:\\work", "task-2"]],
     ["createAndCloneMiniAppRepo", [7, "slug", "C:\\work", "task-3"]],
+    ["miniappEgressRequest", [egressRequest]],
   ]);
 }
 connection = nativeA;
@@ -1470,3 +1490,954 @@ assert.deepEqual(resetEvents, [
   { wipeStorage: false },
 ]);
 console.log("Native HTTP(S) prefixes, private addresses, catalog bytes and isolation passed");
+
+async function sdkV2Tests() {
+  const {
+    DaydreamError,
+    PROTOCOL_VERSION,
+    SDK_VERSION,
+    collection,
+    compute,
+    env,
+    host,
+    isDaydreamError,
+    kv,
+    members,
+    net,
+    social,
+    user,
+  } = sdkIndex;
+  assert.equal(SDK_VERSION, "2.0.0");
+  assert.equal(PROTOCOL_VERSION, 2);
+  for (const name of [
+    "DaydreamError",
+    "PROTOCOL_VERSION",
+    "SDK_VERSION",
+    "collection",
+    "compute",
+    "env",
+    "files",
+    "host",
+    "isDaydreamError",
+    "kv",
+    "members",
+    "net",
+    "social",
+    "user",
+  ])
+    assert(name in sdkIndex, name);
+  for (const name of [
+    "AuthenticatedImage",
+    "useAuthenticatedAsset",
+    "useBeforeUnmount",
+    "useCapabilities",
+    "useCollection",
+    "useCollectionCount",
+    "useCommand",
+    "useCurrentUser",
+    "useEnv",
+    "useFilePicker",
+    "useFileUpload",
+    "useHost",
+    "useKV",
+    "useLaunch",
+    "useMembers",
+    "useNet",
+    "useRecord",
+    "useSafeArea",
+    "useSocial",
+    "useTheme",
+    "useVisibility",
+  ])
+    assert.equal(typeof sdkReact[name], "function", name);
+  assert.equal(typeof sdkTesting.createMockHost, "function");
+  assert.equal(typeof sdkTesting.MockHostProvider, "function");
+
+  const retryable = new DaydreamError("RATE_LIMITED", "slow down");
+  assert.equal(retryable.name, "DaydreamError");
+  assert.equal(retryable.code, "RATE_LIMITED");
+  assert.equal(retryable.retryable, true);
+  assert.equal(isDaydreamError(retryable), true);
+  assert.equal(isDaydreamError(new Error("plain")), false);
+  assert.equal(isDaydreamError({ code: "RATE_LIMITED" }), false);
+  assert.equal(new DaydreamError("VALIDATION_FAILED", "bad").retryable, false);
+  assert.equal(new DaydreamError("INTERNAL_ERROR", "x", { status: 500 }).retryable, true);
+  assert.equal(new DaydreamError("INTERNAL_ERROR", "x", { status: 501 }).retryable, false);
+  assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { status: 503 }).retryable, true);
+  assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { status: 429 }).retryable, true);
+  assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { retryAfterMs: 500 }).retryable, true);
+  assert.equal(new DaydreamError("RATE_LIMITED", "x", { retryable: false }).retryable, false);
+  assert.equal(new DaydreamError("VALIDATION_FAILED", "x", { retryable: true }).retryable, true);
+  for (const [code, expected] of [
+    ["NET_REDIRECT_BLOCKED", false],
+    ["NET_TIMEOUT", true],
+    ["PERMISSION_DENIED_BY_USER", false],
+    ["USER_GESTURE_REQUIRED", false],
+    ["COMPUTE_TIMEOUT", true],
+    ["TIMEOUT", true],
+  ]) {
+    const error = new DaydreamError(code, code);
+    assert.equal(error.code, code);
+    assert.equal(error.retryable, expected, code);
+    assert.equal(
+      new DaydreamError(code, code, { retryable: !expected }).retryable,
+      !expected,
+      code,
+    );
+  }
+  const detailed = new DaydreamError("CONFLICT_VERSION", "conflict", {
+    status: 409,
+    retryAfterMs: 250,
+    details: { conflict: true, currentVersion: 2, expectedVersion: 1 },
+  });
+  assert.equal(detailed.status, 409);
+  assert.equal(detailed.retryAfterMs, 250);
+  assert.deepEqual(detailed.details, {
+    conflict: true,
+    currentVersion: 2,
+    expectedVersion: 1,
+  });
+
+  const currentUserId = "11111111-1111-4111-8111-111111111111";
+  const otherUserId = "22222222-2222-4222-8222-222222222222";
+  const endpoint = {
+    id: "vendor",
+    origin: "https://api.vendor.test",
+    paths: ["/v1/"],
+    methods: ["GET", "POST"],
+  };
+  const hostA = sdkTesting.createMockHost({
+    app: { slug: "probe", name: "Probe" },
+    user: {
+      id: currentUserId,
+      username: "tester",
+      displayName: "Tester",
+      role: "member",
+    },
+    members: [
+      {
+        id: currentUserId,
+        username: "tester",
+        displayName: "Tester",
+        avatarUrl: "/api/v1/files/01234567-89AB-4CDE-8FAB-0123456789AB",
+      },
+      {
+        id: otherUserId,
+        username: "other",
+        displayName: "Other",
+        avatarUrl: "javascript:alert(1)",
+      },
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        username: "invalid",
+        displayName: "Invalid",
+        avatarUrl: "https://evil.test/avatar.png",
+      },
+    ],
+    launch: { state: { page: 2 } },
+    endpoints: [endpoint],
+    limits: { maxNetRequestBytes: 16, maxNetResponseBytes: 64 },
+    net: { consent: null, approve: true, endpoints: [endpoint] },
+  });
+  const restoreA = hostA.connect();
+  try {
+    const listed = await members.list();
+    assert.equal(listed.length, 3);
+    assert.equal(listed[0].avatarUrl, "/api/v1/files/01234567-89ab-4cde-8fab-0123456789ab");
+    assert.equal(listed[1].avatarUrl, null);
+    assert.equal(listed[2].avatarUrl, null);
+    assert.equal(user.getCurrentUser().id, currentUserId);
+    assert.equal(env.getApp().slug, "probe");
+    assert.deepEqual(env.getLaunch(), { state: { page: 2 } });
+    assert.equal(env.hasCapability("kv.storage"), true);
+    assert.equal(env.hasCapability("net.egress"), true);
+    assert.equal(env.getSnapshot().formFactor, "desktop");
+    assert.equal(env.getSnapshot().visible, true);
+    assert.equal(typeof env.getSnapshot().safeArea.top, "string");
+
+    const envEvents = [];
+    const visibleEvents = [];
+    const stopEnv = env.onChange((snapshot) => envEvents.push(snapshot));
+    const stopVisible = env.onVisibilityChange((visible) => visibleEvents.push(visible));
+    await hostA.setEnv({ formFactor: "mobile", customFlag: "yes" });
+    assert.equal(env.getSnapshot().formFactor, "mobile");
+    assert.equal(env.getSnapshot().customFlag, "yes");
+    await hostA.setVisibility(false);
+    assert.equal(env.getSnapshot().visible, false);
+    assert.deepEqual(visibleEvents, [false]);
+    assert(envEvents.length >= 2);
+    stopEnv();
+    stopVisible();
+    const cleanups = [];
+    const stopCleanupA = env.onBeforeUnmount(() => {
+      cleanups.push("first");
+    });
+    const stopCleanupB = env.onBeforeUnmount(async () => {
+      cleanups.push("second");
+    });
+    await hostA.triggerBeforeUnmount("unmount");
+    assert.deepEqual(cleanups, ["first", "second"]);
+    stopCleanupA();
+    stopCleanupB();
+
+    assert.deepEqual(await kv.get("missing"), { value: null, version: 0 });
+    for (const badKey of [".", ".."]) {
+      await assert.rejects(
+        () => kv.get(badKey),
+        (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+        badKey,
+      );
+      await assert.rejects(
+        () => kv.set(badKey, 1),
+        (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+        badKey,
+      );
+    }
+    const firstSet = await kv.set("pref", { theme: "dark" }, { scope: "user", ifAbsent: true });
+    assert.equal(firstSet.version, 1);
+    assert.deepEqual(firstSet.value, { theme: "dark" });
+    await assert.rejects(
+      () => kv.set("pref", { theme: "light" }, { scope: "user", ifAbsent: true }),
+      (error) =>
+        isDaydreamError(error) &&
+        error.code === "CONFLICT_VERSION" &&
+        error.status === 409 &&
+        error.details?.currentVersion === 1 &&
+        error.details?.expectedVersion === 0,
+    );
+    const casUpdate = await kv.set(
+      "pref",
+      { theme: "light" },
+      { scope: "user", expectedVersion: 1 },
+    );
+    assert.equal(casUpdate.version, 2);
+    await assert.rejects(
+      () => kv.set("pref", { theme: "other" }, { scope: "user", expectedVersion: 1 }),
+      (error) =>
+        isDaydreamError(error) &&
+        error.code === "CONFLICT_VERSION" &&
+        error.details?.currentVersion === 2 &&
+        error.details?.expectedVersion === 1,
+    );
+    await assert.rejects(
+      () => kv.set("pref", 1, { scope: "app", ifAbsent: true, expectedVersion: 2 }),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await kv.set("shared-key", "shared", { scope: "shared" });
+    await kv.set("app-key", 42, { scope: "app" });
+    assert.deepEqual((await kv.get("shared-key", { scope: "shared" })).value, "shared");
+    assert.equal((await kv.get("app-key", { scope: "app" })).value, 42);
+    assert.equal((await kv.get("shared-key", { scope: "user" })).value, null);
+    assert.equal((await kv.get("app-key", { scope: "user" })).value, null);
+    await kv.set("a:1", 1, { scope: "shared" });
+    await kv.set("a:2", 2, { scope: "shared" });
+    await kv.set("b:1", 3, { scope: "shared" });
+    const kvPage1 = await kv.list({ scope: "shared", prefix: "a:", limit: 1 });
+    assert.equal(kvPage1.data.length, 1);
+    assert.equal(kvPage1.data[0].key, "a:1");
+    assert.equal(kvPage1.meta.hasMore, true);
+    assert.equal(kvPage1.meta.nextCursor, "a:1");
+    const kvPage2 = await kv.list({
+      scope: "shared",
+      prefix: "a:",
+      limit: 1,
+      cursor: kvPage1.meta.nextCursor,
+    });
+    assert.equal(kvPage2.data.length, 1);
+    assert.equal(kvPage2.data[0].key, "a:2");
+    assert.equal(kvPage2.meta.hasMore, false);
+    assert.equal(kvPage2.meta.nextCursor, null);
+    assert.deepEqual(await kv.delete("app-key", { scope: "app" }), { deleted: true });
+    assert.deepEqual(await kv.delete("app-key", { scope: "app" }), { deleted: false });
+
+    const notes = collection("notes");
+    const privateSeed = hostA.collections.seed(
+      "notes",
+      { title: "secret" },
+      { access: "private", createdBy: otherUserId, createdAt: "2026-01-01T00:00:00.000Z" },
+    );
+    const readSeed = hostA.collections.seed(
+      "notes",
+      { title: "shared read" },
+      { access: "members_read", createdBy: otherUserId, createdAt: "2026-01-02T00:00:00.000Z" },
+    );
+    const writeSeed = hostA.collections.seed(
+      "notes",
+      { title: "shared write", votes: 1 },
+      { access: "members_write", createdBy: otherUserId, createdAt: "2026-01-03T00:00:00.000Z" },
+    );
+    const visible = await notes.list({
+      orderBy: "createdAt",
+      order: "asc",
+      limit: 50,
+      fetchAll: false,
+    });
+    assert.deepEqual(visible.map((record) => record.id).sort(), [readSeed.id, writeSeed.id].sort());
+    assert.equal(await notes.count(), 2);
+    assert.equal(await notes.count({ filter: { title: "secret" } }), 0);
+    assert.equal(await notes.count({ mineOnly: true }), 0);
+    await assert.rejects(
+      () => notes.get(privateSeed.id),
+      (error) =>
+        isDaydreamError(error) && error.code === "RESOURCE_NOT_FOUND" && error.status === 404,
+    );
+    await assert.rejects(
+      () => notes.update(privateSeed.id, { patch: { title: "hacked" } }),
+      (error) => isDaydreamError(error) && error.code === "RESOURCE_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => notes.delete(privateSeed.id),
+      (error) => isDaydreamError(error) && error.code === "RESOURCE_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => notes.update(readSeed.id, { patch: { title: "blocked" } }),
+      (error) => isDaydreamError(error) && error.code === "FORBIDDEN_ROLE" && error.status === 403,
+    );
+    await assert.rejects(
+      () => notes.delete(readSeed.id),
+      (error) => isDaydreamError(error) && error.code === "FORBIDDEN_ROLE",
+    );
+    const writeUpdated = await notes.update(writeSeed.id, {
+      patch: { votes: 2 },
+      mode: "shallow_merge",
+      expectedVersion: 1,
+    });
+    assert.equal(writeUpdated.version, 2);
+    assert.equal(writeUpdated.updatedBy?.id, currentUserId);
+    assert.equal(writeUpdated.data.votes, 2);
+    assert.equal(writeUpdated.data.title, "shared write");
+    await assert.rejects(
+      () => notes.update(writeSeed.id, { access: "private" }),
+      (error) => isDaydreamError(error) && error.code === "FORBIDDEN_ROLE",
+    );
+    await assert.rejects(
+      () => notes.delete(writeSeed.id),
+      (error) => isDaydreamError(error) && error.code === "FORBIDDEN_ROLE",
+    );
+    hostA.user = { ...hostA.user, role: "admin" };
+    assert.equal((await notes.get(privateSeed.id)).id, privateSeed.id);
+    assert.equal((await notes.list({ fetchAll: false, limit: 50 })).length, 3);
+    hostA.user = { ...hostA.user, role: "member" };
+
+    const mixed = collection("mixed");
+    hostA.collections.seedMany("mixed", [
+      { label: "alpha", value: 5, tags: ["a"], present: true, meta: { stats: { score: 10 } } },
+      { label: "beta", value: "7", tags: ["b"], present: null, meta: { stats: { score: 20 } } },
+      { label: "gamma", value: null, tags: ["a"], meta: { other: true } },
+      { label: "delta", value: 15, nested: { deep: { value: "x" } } },
+      { label: "epsilon", value: true },
+    ]);
+    const numericFiltered = await mixed.list({
+      filter: { value: { $gt: 4 } },
+      fetchAll: true,
+    });
+    assert.deepEqual(numericFiltered.map((record) => record.data.label).sort(), ["alpha", "delta"]);
+    const stringFiltered = await mixed.list({
+      filter: JSON.stringify({ value: { $gt: "6" } }),
+      fetchAll: true,
+    });
+    assert.deepEqual(
+      stringFiltered.map((record) => record.data.label),
+      ["beta"],
+    );
+    const inFiltered = await mixed.list({
+      filter: { label: { $in: ["alpha", "gamma"] } },
+      fetchAll: true,
+    });
+    assert.deepEqual(inFiltered.map((record) => record.data.label).sort(), ["alpha", "gamma"]);
+    const existsFiltered = await mixed.list({
+      filter: { present: { $exists: true } },
+      fetchAll: true,
+    });
+    assert.deepEqual(
+      existsFiltered.map((record) => record.data.label),
+      ["alpha"],
+    );
+    const neFiltered = await mixed.list({
+      filter: { value: { $ne: 5 } },
+      fetchAll: true,
+    });
+    assert.deepEqual(neFiltered.map((record) => record.data.label).sort(), [
+      "beta",
+      "delta",
+      "epsilon",
+      "gamma",
+    ]);
+    const nestedFiltered = await mixed.list({
+      filter: { "meta.stats.score": { $gte: 10 } },
+      fetchAll: true,
+    });
+    assert.deepEqual(nestedFiltered.map((record) => record.data.label).sort(), ["alpha", "beta"]);
+    for (const badFilter of [
+      "{",
+      "[]",
+      "null",
+      '{"a.b.c.d":1}',
+      '{"bad/key":1}',
+      '{"value":{"$gt":5,"eq":1}}',
+      '{"value":{"$bad":1}}',
+      '{"value":{"$in":"x"}}',
+      JSON.stringify({ value: { $in: Array.from({ length: 51 }, (_, index) => index) } }),
+      JSON.stringify(
+        Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`f${index}`, 1])),
+      ),
+      '{"value":{"$gt":null}}',
+      '{"value":{"$exists":"yes"}}',
+      `{"value":"${"x".repeat(9000)}"}`,
+    ])
+      await assert.rejects(
+        () => mixed.list({ filter: badFilter }),
+        (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+        String(badFilter).slice(0, 40),
+      );
+
+    const ranked = collection("ranked");
+    hostA.collections.seedMany("ranked", [
+      { label: "low", rank: 1, tag: "b" },
+      { label: "missing" },
+      { label: "high", rank: 3, tag: "a" },
+      { label: "string", rank: "2" },
+      { label: "null", rank: null },
+      { label: "mid", rank: 2, tag: "c" },
+      { label: "mid2", rank: 2, tag: "d" },
+    ]);
+    async function collectFully(options) {
+      const seen = [];
+      let cursor;
+      let pages = 0;
+      for (;;) {
+        const page = await ranked.list({
+          ...options,
+          limit: 2,
+          fetchAll: false,
+          ...(cursor !== undefined ? { cursor } : {}),
+        });
+        pages++;
+        seen.push(...page.data);
+        if (!page.meta.hasMore) {
+          assert.equal(page.meta.nextCursor, null);
+          break;
+        }
+        assert.equal(typeof page.meta.nextCursor, "string");
+        cursor = page.meta.nextCursor;
+        if (pages > 10) throw Error("too many pages");
+      }
+      assert.equal(new Set(seen.map((record) => record.id)).size, seen.length);
+      return seen;
+    }
+    const ascRank = await collectFully({
+      orderBy: "data.rank",
+      sortType: "number",
+      order: "asc",
+    });
+    const ascLabels = ascRank.map((record) => record.data.label);
+    assert.equal(ascLabels[0], "low");
+    assert.deepEqual(ascLabels.slice(1, 3).sort(), ["mid", "mid2"]);
+    assert.equal(ascLabels[3], "high");
+    assert.deepEqual(ascLabels.slice(4).sort(), ["missing", "null", "string"]);
+    const descRank = await collectFully({
+      orderBy: "data.rank",
+      sortType: "number",
+      order: "desc",
+    });
+    const descLabels = descRank.map((record) => record.data.label);
+    assert.equal(descLabels[0], "high");
+    assert.deepEqual(descLabels.slice(1, 3).sort(), ["mid", "mid2"]);
+    assert.equal(descLabels[3], "low");
+    assert.deepEqual(descLabels.slice(4).sort(), ["missing", "null", "string"]);
+    const ascTag = await collectFully({
+      orderBy: "data.tag",
+      sortType: "string",
+      order: "asc",
+    });
+    assert.deepEqual(
+      ascTag.slice(0, 4).map((record) => record.data.label),
+      ["high", "low", "mid", "mid2"],
+    );
+    assert.deepEqual(
+      ascTag
+        .slice(4)
+        .map((record) => record.data.label)
+        .sort(),
+      ["missing", "null", "string"],
+    );
+    const descTag = await collectFully({
+      orderBy: "data.tag",
+      sortType: "string",
+      order: "desc",
+    });
+    assert.deepEqual(
+      descTag.slice(0, 4).map((record) => record.data.label),
+      ["mid2", "mid", "low", "high"],
+    );
+    assert.deepEqual(
+      descTag
+        .slice(4)
+        .map((record) => record.data.label)
+        .sort(),
+      ["missing", "null", "string"],
+    );
+    const rankPage = await ranked.list({
+      orderBy: "data.rank",
+      sortType: "number",
+      order: "asc",
+      limit: 2,
+      fetchAll: false,
+    });
+    assert.equal(typeof rankPage.meta.nextCursor, "string");
+    for (const mismatch of [
+      { orderBy: "data.rank", sortType: "string", order: "asc" },
+      { orderBy: "data.rank", sortType: "number", order: "desc" },
+      { orderBy: "createdAt", sortType: "number", order: "asc" },
+    ])
+      await assert.rejects(
+        () =>
+          ranked.list({
+            ...mismatch,
+            limit: 2,
+            fetchAll: false,
+            cursor: rankPage.meta.nextCursor,
+          }),
+        (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+      );
+    await assert.rejects(
+      () =>
+        ranked.list({
+          orderBy: "data.rank",
+          sortType: "number",
+          order: "asc",
+          limit: 2,
+          fetchAll: false,
+          cursor: "not-a-cursor",
+        }),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await assert.rejects(
+      () => ranked.list({ orderBy: "data..bad" }),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+
+    const items = collection("items");
+    const created = await items.create(
+      { name: "one" },
+      { idempotencyKey: "key-1", access: "members_read" },
+    );
+    assert.equal(created.version, 1);
+    assert.equal(created.createdBy.id, currentUserId);
+    assert.equal(created.accessPolicy, "members_read");
+    const replayed = await items.create(
+      { name: "one" },
+      { idempotencyKey: "key-1", access: "members_read" },
+    );
+    assert.equal(replayed.id, created.id);
+    await assert.rejects(
+      () => items.create({ name: "two" }, { idempotencyKey: "key-1" }),
+      (error) =>
+        isDaydreamError(error) && error.code === "IDEMPOTENCY_CONFLICT" && error.status === 409,
+    );
+    await assert.rejects(
+      () => items.create({ name: "one" }, { idempotencyKey: "key-1", access: "private" }),
+      (error) => isDaydreamError(error) && error.code === "IDEMPOTENCY_CONFLICT",
+    );
+    const batchResult = await items.batch([
+      { op: "create", data: { name: "batch-a" } },
+      { op: "create", data: { name: "batch-b" }, access: "private" },
+    ]);
+    assert.equal(batchResult.results.length, 2);
+    assert.equal(batchResult.results[0].op, "create");
+    assert.equal(batchResult.results[0].created, true);
+    assert.equal(batchResult.results[1].op, "create");
+    assert.equal(batchResult.results[1].record.accessPolicy, "private");
+    const batchUpdated = await items.batch([
+      {
+        op: "update",
+        id: created.id,
+        patch: { name: "one-updated" },
+        mode: "shallow_merge",
+        expectedVersion: 1,
+      },
+    ]);
+    assert.equal(batchUpdated.results[0].op, "update");
+    assert.equal(batchUpdated.results[0].record.version, 2);
+    assert.equal(batchUpdated.results[0].record.data.name, "one-updated");
+    await assert.rejects(
+      () =>
+        items.batch([
+          { op: "create", data: { name: "rollback" } },
+          {
+            op: "update",
+            id: "00000000-0000-4000-8000-000000000000",
+            patch: { name: "missing" },
+          },
+        ]),
+      (error) => isDaydreamError(error) && error.code === "RESOURCE_NOT_FOUND",
+    );
+    assert(
+      !(await items.list({ fetchAll: false, limit: 50 })).some(
+        (record) => record.data.name === "rollback",
+      ),
+    );
+    const idemBatchOne = await items.batch([
+      { op: "create", data: { name: "idem-batch" }, idempotencyKey: "batch-key-1" },
+    ]);
+    const idemBatchTwo = await items.batch([
+      { op: "create", data: { name: "idem-batch" }, idempotencyKey: "batch-key-1" },
+    ]);
+    assert.equal(idemBatchOne.results[0].created, true);
+    assert.equal(idemBatchTwo.results[0].created, false);
+    assert.equal(idemBatchOne.results[0].record.id, idemBatchTwo.results[0].record.id);
+
+    const liveEvents = [];
+    assert.throws(
+      () => items.subscribe(null),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    const unsubscribe = items.subscribe((event) => liveEvents.push(event));
+    await tick();
+    assert.equal(hostA.collections.subscribed.get("items"), 1);
+    const liveCreated = await items.create({ name: "live" });
+    await tick();
+    assert(
+      liveEvents.some((event) => event.type === "created" && event.recordId === liveCreated.id),
+    );
+    unsubscribe();
+    await tick();
+    assert.equal(hostA.collections.subscribed.has("items"), false);
+
+    const netStatusInitial = await net.getAccessStatus();
+    assert.equal(netStatusInitial.available, true);
+    assert.equal(netStatusInitial.granted, false);
+    assert.equal(netStatusInitial.consent, null);
+    assert.deepEqual(netStatusInitial.endpoints, ["vendor"]);
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) =>
+        isDaydreamError(error) && error.code === "NET_CONSENT_REQUIRED" && error.status === 403,
+    );
+    assert.equal(await net.requestAccess(), true);
+    const netStatusGranted = await net.getAccessStatus();
+    assert.equal(netStatusGranted.granted, true);
+    assert.equal(netStatusGranted.consent, "granted");
+    hostA.net.setHandler((request) => {
+      assert.equal(request.method, "GET");
+      assert.equal(request.url, "https://api.vendor.test/v1/data?q=1");
+      assert.equal(request.path, "/v1/data");
+      assert.equal(request.endpointId, "vendor");
+      assert.equal(request.headers.accept, "application/json");
+      assert.equal(request.query?.q, "1");
+      return {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-trace-id": "abc",
+          "set-cookie": "secret=1",
+        },
+        json: { ok: true },
+      };
+    });
+    const netResponse = await net.request("https://api.vendor.test/v1/data", {
+      headers: { accept: "application/json" },
+      query: { q: "1" },
+    });
+    assert.equal(netResponse.status, 200);
+    assert.equal(netResponse.ok, true);
+    assert.deepEqual(await netResponse.json(), { ok: true });
+    assert.equal(await netResponse.text(), '{"ok":true}');
+    assert.equal(netResponse.headers.get("x-trace-id"), "abc");
+    assert.equal(netResponse.headers.get("set-cookie"), null);
+    assert.equal(netResponse.headers["content-type"], "application/json");
+    assert.equal((await netResponse.blob()).type, "application/json");
+    assert.equal(new TextDecoder().decode(await netResponse.arrayBuffer()), '{"ok":true}');
+    await assert.rejects(
+      () =>
+        net.request("https://api.vendor.test/v1/data", {
+          method: "POST",
+          body: "x".repeat(17),
+        }),
+      (error) => isDaydreamError(error) && error.code === "PAYLOAD_TOO_LARGE",
+    );
+    hostA.net.setHandler(() => ({ text: "y".repeat(65) }));
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) => isDaydreamError(error) && error.code === "NET_RESPONSE_TOO_LARGE",
+    );
+    hostA.net.setHandler(() => {
+      throw new Error("upstream failure");
+    });
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) => isDaydreamError(error) && error.code === "NET_UPSTREAM_ERROR",
+    );
+    for (const [url, init, code] of [
+      ["https://api.vendor.test/other", {}, "NET_NOT_DECLARED"],
+      ["http://api.vendor.test/v1/data", {}, "NET_BLOCKED"],
+      ["https://api.vendor.test:8443/v1/data", {}, "NET_BLOCKED"],
+      ["https://user:pass@api.vendor.test/v1/data", {}, "NET_BLOCKED"],
+      ["https://api.vendor.test/v1/../secret", {}, "NET_BLOCKED"],
+      ["https://api.vendor.test/v1/data", { headers: { cookie: "secret=1" } }, "NET_BLOCKED"],
+      [
+        "https://api.vendor.test/v1/data",
+        { headers: { accept: "text/plain\r\nx: y" } },
+        "VALIDATION_FAILED",
+      ],
+    ])
+      await assert.rejects(
+        () => net.request(url, init),
+        (error) => isDaydreamError(error) && error.code === code,
+        `${code} ${url}`,
+      );
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data", { signal: aborted.signal }),
+      (error) => error?.name === "AbortError",
+    );
+    hostA.net.revoke();
+    const netStatusRevoked = await net.getAccessStatus();
+    assert.equal(netStatusRevoked.granted, false);
+    assert.equal(netStatusRevoked.consent, "revoked");
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) =>
+        isDaydreamError(error) && error.code === "NET_CONSENT_REVOKED" && error.status === 403,
+    );
+
+    await host.setTitle("Room Title");
+    assert.equal(hostA.host.title, "Room Title");
+    assert.deepEqual(hostA.host.titles, ["Room Title"]);
+    await host.setTitle(null);
+    assert.equal(hostA.host.title, null);
+    await assert.rejects(
+      () => host.setTitle(""),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await assert.rejects(
+      () => host.setTitle("x".repeat(81)),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await host.setCapsule({ tone: "dark" });
+    assert.deepEqual(hostA.host.capsule, { tone: "dark" });
+    await assert.rejects(
+      () => host.setCapsule({ tone: "neon" }),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    assert.equal(
+      await host.confirm({
+        title: "Proceed",
+        body: "Continue?",
+        confirmLabel: "Yes",
+        cancelLabel: "No",
+        destructive: true,
+      }),
+      true,
+    );
+    assert.deepEqual(hostA.host.confirmations.at(-1), {
+      title: "Proceed",
+      body: "Continue?",
+      confirmLabel: "Yes",
+      cancelLabel: "No",
+      destructive: true,
+    });
+    hostA.host.setConfirmResult(false);
+    assert.equal(await host.confirm({ title: "Title", body: "Body" }), false);
+    await assert.rejects(
+      () => host.confirm({ title: " ", body: "Body" }),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await host.openExternal("https://example.test/path");
+    assert.deepEqual(hostA.host.openedExternal, ["https://example.test/path"]);
+    assert.deepEqual(hostA.host.externalLinks, ["https://example.test/path"]);
+    await assert.rejects(
+      () => host.openExternal("http://example.test"),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await assert.rejects(
+      () => host.openExternal("not a url"),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await host.clipboard.writeText("copy text");
+    assert.equal(hostA.host.clipboardText, "copy text");
+    assert.deepEqual(hostA.host.clipboardWrites, ["copy text"]);
+    await assert.rejects(
+      () => host.clipboard.writeText("x".repeat(8193)),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    await host.close();
+    assert.equal(hostA.host.closed, true);
+    assert.equal(hostA.host.closeCount, 1);
+
+    const shareResult = await social.requestShareCard({ title: "Demo", summary: "Summary" });
+    assert.equal(shareResult.ok, true);
+    if (shareResult.ok) {
+      assert.equal(typeof shareResult.messageId, "string");
+      assert.match(shareResult.eventSeq, /^[1-9][0-9]*$/);
+    }
+    const announcement = await social.announce("Milestone reached", {
+      eventType: "app_updated",
+      payload: { value: 1 },
+    });
+    assert.equal(announcement.appSlug, "probe");
+    assert.equal(announcement.eventType, "app_updated");
+    assert.equal(announcement.summary, "Milestone reached");
+    assert.equal(hostA.social.requests.length, 1);
+    assert.equal(hostA.social.announcements.length, 1);
+  } finally {
+    restoreA();
+  }
+  const hostNoNet = sdkTesting.createMockHost({
+    app: { slug: "no-net" },
+    user: { id: currentUserId, username: "tester", displayName: "Tester" },
+  });
+  const restoreNoNet = hostNoNet.connect();
+  try {
+    await assert.rejects(
+      () => net.request("https://api.vendor.test/v1/data"),
+      (error) =>
+        isDaydreamError(error) &&
+        error.code === "NET_NOT_DECLARED" &&
+        error.retryable === false &&
+        error.code !== "VALIDATION_FAILED",
+    );
+  } finally {
+    restoreNoNet();
+  }
+  await assert.rejects(
+    () => kv.get("missing"),
+    (error) => isDaydreamError(error) && error.code === "NOT_IMPLEMENTED",
+  );
+
+  const hostC = sdkTesting.createMockHost({
+    app: { slug: "compute-app" },
+    compute: {
+      consent: null,
+      approve: true,
+      wasiVersion: "preview1",
+      commands: {
+        echo: (args, context) => {
+          context.report({ percent: 40, message: "halfway" });
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ echoed: args.text, stdin: context.stdin.text }),
+            stderrText: "diagnostic",
+            outputs: [
+              {
+                name: "out",
+                virtualPath: "/out/out",
+                bytes: 3,
+                handleId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              },
+            ],
+          };
+        },
+        slow: () => new Promise(() => {}),
+        fail: () => {
+          throw new Error("boom");
+        },
+      },
+    },
+  });
+  const restoreC = hostC.connect();
+  try {
+    const computeStatusInitial = await compute.getAccessStatus();
+    assert.equal(computeStatusInitial.available, true);
+    assert.equal(computeStatusInitial.granted, false);
+    assert.equal(computeStatusInitial.consent, null);
+    assert.equal(computeStatusInitial.wasiVersion, "preview1");
+    assert.deepEqual(computeStatusInitial.commands, ["echo", "slow", "fail"]);
+    await assert.rejects(
+      () => compute.run("echo", { text: "hi" }),
+      (error) =>
+        isDaydreamError(error) && error.code === "COMMAND_CONSENT_REQUIRED" && error.status === 403,
+    );
+    assert.equal(await compute.requestAccess(), true);
+    const computeStatusGranted = await compute.getAccessStatus();
+    assert.equal(computeStatusGranted.granted, true);
+    assert.equal(computeStatusGranted.consent, "granted");
+    const progressEvents = [];
+    const progressRun = compute.run("echo", { text: "hi" }, { stdin: "stdin value" });
+    progressRun.onProgress((event) => progressEvents.push(event));
+    const echoResult = await progressRun;
+    assert.equal(echoResult.ok, true);
+    assert.equal(echoResult.degraded, false);
+    assert.equal(echoResult.exitCode, 0);
+    assert.equal(echoResult.stderr, "diagnostic");
+    assert.equal(echoResult.stderrText, "diagnostic");
+    assert.equal(echoResult.stdout, JSON.stringify({ echoed: "hi", stdin: "stdin value" }));
+    assert.deepEqual(echoResult.data, { echoed: "hi", stdin: "stdin value" });
+    assert.deepEqual(echoResult.result, echoResult.data);
+    assert.deepEqual(echoResult.json, echoResult.data);
+    assert.equal(echoResult.stdoutBytes, echoResult.stdoutText.length);
+    assert.equal(echoResult.outputs.length, 1);
+    assert.deepEqual(
+      {
+        name: echoResult.outputs[0].name,
+        virtualPath: echoResult.outputs[0].virtualPath,
+        bytes: echoResult.outputs[0].bytes,
+      },
+      { name: "out", virtualPath: "/out/out", bytes: 3 },
+    );
+    assert(
+      progressEvents.some(
+        (event) =>
+          event.percent === 40 &&
+          event.message === "halfway" &&
+          event.commandId === "echo" &&
+          typeof event.slotId === "string" &&
+          typeof event.callId === "string",
+      ),
+    );
+    await assert.rejects(
+      () => compute.run("missing"),
+      (error) =>
+        isDaydreamError(error) && error.code === "COMMAND_NOT_FOUND" && error.status === 404,
+    );
+    await assert.rejects(
+      () => compute.run("fail"),
+      (error) => isDaydreamError(error) && error.code === "COMMAND_FAILED" && error.status === 500,
+    );
+    await assert.rejects(
+      () => compute.run("Bad Id"),
+      (error) => isDaydreamError(error) && error.code === "VALIDATION_FAILED",
+    );
+    const slowRun = compute.run("slow", {}, { slotId: "slot-slow" });
+    await tick();
+    assert.equal(await slowRun.cancel(), true);
+    await assert.rejects(
+      slowRun,
+      (error) => isDaydreamError(error) && error.code === "COMMAND_CANCELLED",
+    );
+    assert(hostC.compute.cancelRequests.some((request) => request.slotId === "slot-slow"));
+    const abortController = new AbortController();
+    const abortRun = compute.run(
+      "slow",
+      {},
+      {
+        slotId: "slot-abort",
+        signal: abortController.signal,
+      },
+    );
+    await tick();
+    abortController.abort();
+    await assert.rejects(abortRun, (error) => error?.name === "AbortError");
+    const preAborted = compute.run("echo", {}, { signal: AbortSignal.abort() });
+    await assert.rejects(preAborted, (error) => error?.name === "AbortError");
+    const timeoutRun = compute.run("slow", {}, { timeoutMs: 100 });
+    await assert.rejects(
+      timeoutRun,
+      (error) => isDaydreamError(error) && error.code === "COMMAND_TIMEOUT" && error.status === 504,
+    );
+    hostC.compute.revoke();
+    const computeStatusRevoked = await compute.getAccessStatus();
+    assert.equal(computeStatusRevoked.granted, false);
+    assert.equal(computeStatusRevoked.consent, "revoked");
+    await assert.rejects(
+      () => compute.run("echo", { text: "x" }),
+      (error) =>
+        isDaydreamError(error) && error.code === "COMMAND_CONSENT_REVOKED" && error.status === 403,
+    );
+  } finally {
+    restoreC();
+  }
+  console.log("SDK 2.0 runtime, testing host, bridge bindings and security boundaries passed");
+}
+await sdkV2Tests();

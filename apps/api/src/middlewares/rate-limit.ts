@@ -44,6 +44,10 @@ export function createLimiters(now = Date.now) {
     passwordChangeLimiter: new BoundedRateLimiter(8, 600000, now),
     passkeyAuthLimiter: new BoundedRateLimiter(20, 300000, now),
     fileUploadLimiter: new BoundedRateLimiter(30, 300000, now),
+    storageWriteLimiter: new BoundedRateLimiter(120, 60000, now),
+    socialAnnounceLimiter: new BoundedRateLimiter(10, 600000, now),
+    consentWriteLimiter: new BoundedRateLimiter(30, 60000, now),
+    egressAuditLimiter: new BoundedRateLimiter(120, 60000, now),
   };
 }
 export function peer(c: Context<ApiEnv>) {

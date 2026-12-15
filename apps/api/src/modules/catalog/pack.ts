@@ -87,6 +87,7 @@ export function unpack(compressed: Buffer) {
     "formFactors",
     "capabilities",
     "wasiVersion",
+    "sdkRange",
   ] as const)
     ensure(canonicalJcs(item[k]) === canonicalJcs(manifest[k]));
   return { manifest, item, files, map, total };

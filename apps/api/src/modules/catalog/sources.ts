@@ -3,8 +3,13 @@ import {
   type CatalogTier1Item,
   type CatalogTrust,
   type CatalogWatermark,
+  type PackageTier2Payload,
+  PackageTier2Schema,
   PluginAppSlugSchema,
   canonicalJcs,
+  computeCommandsPolicyHash,
+  computeNetPolicyHash,
+  parseEnvelope,
   verifyCatalog,
   verifyPackage,
 } from "@daydream/contracts";
@@ -49,23 +54,28 @@ async function existing(db: Db, instance: string, policy: Source, from: CatalogT
     Pick<
       Evidence,
       "upstream_origin" | "upstream_instance_id" | "upstream_source_id" | "upstream_uuid"
-    > & { item: CatalogTier1Item }
+    > & { item: CatalogTier1Item; tier2_envelope_utf8: Buffer | null }
   >(
     db,
-    sql`select p.item,s.upstream_origin,s.upstream_instance_id,s.upstream_source_id,s.upstream_uuid
+    sql`select p.item,p.tier2_envelope_utf8,s.upstream_origin,s.upstream_instance_id,s.upstream_source_id,s.upstream_uuid
       from catalog_packages p join app_identities a using(instance_id,local_app_uuid)
       join source_imports s on s.instance_id=p.instance_id and s.id=p.import_id
       where p.instance_id=${instance} and a.trusted_source_id=${namespace(policy.id, from.sourceId)}
         and a.immutable_upstream_app_id=${from.immutableUpstreamAppId} and p.active`,
   );
-  if (old)
-    ensure(
-      old.upstream_origin === policy.origin &&
-        old.upstream_instance_id === policy.trust.instanceId &&
-        old.upstream_source_id === from.sourceId &&
-        old.upstream_uuid === from.localAppUuid,
-    );
-  return old;
+  if (!old) return undefined;
+  ensure(
+    old.upstream_origin === policy.origin &&
+      old.upstream_instance_id === policy.trust.instanceId &&
+      old.upstream_source_id === from.sourceId &&
+      old.upstream_uuid === from.localAppUuid,
+  );
+  const envelope = old.tier2_envelope_utf8;
+  ensure(envelope);
+  const manifest = PackageTier2Schema.parse(
+    parseEnvelope<PackageTier2Payload>(envelope, 65536).payload,
+  );
+  return { ...old, manifest };
 }
 async function previous(db: Db, instance: string, source: string) {
   const [last] = await rows<CatalogWatermark>(
@@ -128,7 +138,8 @@ export class Subscriptions {
         sql`insert into source_imports(id,instance_id,source_id,upstream_id,upstream_origin,upstream_instance_id,upstream_source_id,upstream_uuid,tier1,tier2,user_id,blob_id,state)
           values(${uuid},${this.instance},${id},${upstreamId},${source.origin},${catalog.instanceId},${item.sourceId},${item.localAppUuid},${raw},${signed},${user},${uuid},'PENDING')`,
       );
-      const canUpdate = old && sameScope(old.item, item) && old.item.slug === item.slug;
+      const canUpdate =
+        old && (await sameScope(old, { item, manifest })) && old.item.slug === item.slug;
       return { id: uuid, canUpdate };
     });
     if (result.canUpdate) return this.publish(result.id);
@@ -177,7 +188,13 @@ export class Subscriptions {
       );
       const old = await existing(tx, instance, policy, from);
       if (reviewer) await admin(tx, instance, reviewer);
-      else ensure(old && sameScope(old.item, from) && old.item.slug === from.slug && !alias);
+      else
+        ensure(
+          old &&
+            (await sameScope(old, { item: from, manifest: signed })) &&
+            old.item.slug === from.slug &&
+            !alias,
+        );
       const slug = PluginAppSlugSchema.parse(alias ?? old?.item.slug ?? from.slug);
       let uuid = old?.item.localAppUuid;
       if (!uuid) {
@@ -253,12 +270,45 @@ export class Subscriptions {
     });
   }
 }
-function sameScope(before: CatalogTier1Item, next: CatalogTier1Item) {
-  return (
-    before.wasiVersion === next.wasiVersion &&
-    next.capabilities.required.every((c) => before.capabilities.required.includes(c)) &&
-    next.capabilities.optional.every((c) =>
-      [...before.capabilities.required, ...before.capabilities.optional].includes(c),
-    )
+function wasmDigests(manifest: PackageTier2Payload): Record<string, string> {
+  return Object.fromEntries(
+    manifest.assets
+      .filter((asset) => asset.kind === "wasm")
+      .map((asset) => [asset.path, asset.sha256]),
   );
+}
+async function sameScope(
+  before: { item: CatalogTier1Item; manifest: PackageTier2Payload },
+  next: { item: CatalogTier1Item; manifest: PackageTier2Payload },
+) {
+  if (
+    before.item.wasiVersion !== next.item.wasiVersion ||
+    !next.item.capabilities.required.every((c) => before.item.capabilities.required.includes(c)) ||
+    !next.item.capabilities.optional.every((c) =>
+      [...before.item.capabilities.required, ...before.item.capabilities.optional].includes(c),
+    )
+  )
+    return false;
+  if (before.manifest.sdkRange !== next.manifest.sdkRange) return false;
+  const beforeNet = before.manifest.permissions.net;
+  const nextNet = next.manifest.permissions.net;
+  if (Boolean(beforeNet) !== Boolean(nextNet)) return false;
+  if (
+    beforeNet &&
+    nextNet &&
+    (await computeNetPolicyHash(beforeNet)) !== (await computeNetPolicyHash(nextNet))
+  )
+    return false;
+  const beforeCommands = before.manifest.permissions.commands;
+  const nextCommands = next.manifest.permissions.commands;
+  if (Boolean(beforeCommands) !== Boolean(nextCommands)) return false;
+  if (beforeCommands && nextCommands) {
+    const beforeHash = await computeCommandsPolicyHash(
+      beforeCommands,
+      wasmDigests(before.manifest),
+    );
+    const nextHash = await computeCommandsPolicyHash(nextCommands, wasmDigests(next.manifest));
+    if (beforeHash !== nextHash) return false;
+  }
+  return true;
 }

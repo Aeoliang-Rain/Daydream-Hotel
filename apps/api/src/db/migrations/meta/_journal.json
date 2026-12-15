@@ -48,7 +48,14 @@
       "idx": 6,
       "version": "7",
       "when": 1797246000006,
-      "tag": "0006_forgejo_window_tickets",
+      "tag": "0006_sdk_v2_platform_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797246000007,
+      "tag": "0007_forgejo_window_tickets",
       "breakpoints": true
     }
   ]

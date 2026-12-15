@@ -4,6 +4,7 @@ import { clearAuthenticatedAssets, invalidateAuthenticatedAsset } from "./asset-
 import { SandboxClearRequestQuerySchema, SandboxClearResultDtoSchema } from "@daydream/contracts";
 import { DaydreamApiError, type DaydreamErrorCode } from "./public.js";
 export { DaydreamApiError };
+export type { DaydreamErrorCode } from "./public.js";
 import type { NativeAdapter, SafeConnectionSnapshot } from "./desktop-bridge.js";
 
 export interface SdkClientConfig {

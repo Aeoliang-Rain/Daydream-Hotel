@@ -46,6 +46,37 @@ export type NativeHostInboundEvent =
     }
   | ({ kind: "repo_op_progress" } & RepoOperationProgressEvent);
 
+export interface DeclaredEgressEndpoint {
+  id: string;
+  origin: string;
+  paths: string[];
+  methods: string[];
+}
+
+export interface MiniAppEgressRequest {
+  expectedGeneration: number;
+  appSlug: string;
+  url: string;
+  method: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  timeoutMs?: number;
+  endpoints: DeclaredEgressEndpoint[];
+}
+
+export type MiniAppEgressErrorCode =
+  | "NET_BLOCKED"
+  | "NET_NOT_DECLARED"
+  | "NET_REDIRECT_BLOCKED"
+  | "NET_TIMEOUT"
+  | "NET_RESPONSE_TOO_LARGE"
+  | "NET_UPSTREAM_ERROR"
+  | "RATE_LIMITED";
+
+export type MiniAppEgressResult =
+  | { ok: true; status: number; headers: Record<string, string>; bodyBase64: string }
+  | { ok: false; code: MiniAppEgressErrorCode; message: string };
+
 // biome-ignore format: Preserve the published host interface.
 export interface DaydreamNativeHostBridge {
   readonly bridgeVersion: 2;
@@ -69,6 +100,11 @@ export interface DaydreamNativeHostBridge {
     capToken: string,
     req: { expectedGeneration: number; method: string; path: string; headers?: Record<string, string>; bodyBase64?: string }
   ): Promise<{ status: number; headers: Record<string, string>; bodyBase64: string }>;
+  /** 受限第三方出口代理：严格 HTTPS 默认端口、公网 IP 校验与钉扎、逐跳重定向校验、跨源剥离 Authorization、响应仅回传白名单头 */
+  miniappEgressRequest(
+    capToken: string,
+    req: MiniAppEgressRequest
+  ): Promise<MiniAppEgressResult>;
   openChatSocket(capToken: string, expectedGeneration: number, lastEventSeq: string | null): Promise<{ socketId: string }>;
   sendChatSocket(capToken: string, socketId: string, expectedGeneration: number, payloadJson: string): Promise<void>;
   closeChatSocket(capToken: string, socketId: string, expectedGeneration: number): Promise<void>;
@@ -282,6 +318,7 @@ export function bindNativeHost(
     "startOidcLogin",
     "logout",
     "apiRequest",
+    "miniappEgressRequest",
     "openChatSocket",
     "sendChatSocket",
     "closeChatSocket",
