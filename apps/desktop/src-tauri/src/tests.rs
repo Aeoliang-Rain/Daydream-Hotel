@@ -1446,7 +1446,7 @@ async fn tls_gateway_credentials_revoke_and_proxy() {
     .await
     .unwrap();
     assert!(http.get(info).send().await.is_err());
-    assert_eq!(h.proxy(8, req()).await, Err(CHANGED));
+    assert_eq!(h.proxy(8, req()).await, Err("AUTH_REQUIRED"));
     assert_eq!(h.lock().generation, 9);
     assert!(os.read(&session_key).unwrap().is_none());
     assert!(h.lock().session.is_none());
@@ -1668,7 +1668,7 @@ async fn http_same_domain_login_isolates_credentials_and_auth_header() {
                         &[
                             (
                                 "Set-Cookie".into(),
-                                "rauthy_session=plain-upstream; Path=/; HttpOnly; Secure; SameSite=Lax"
+                                "rauthy_session=plain-upstream; Path=/; HttpOnly; SameSite=Lax"
                                     .into(),
                             ),
                             (

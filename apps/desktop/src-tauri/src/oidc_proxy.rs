@@ -1672,6 +1672,17 @@ mod tests {
             jar.header_for(origin, "/other", now).unwrap().as_deref(),
             None
         );
+        // Secure and SameSite=None cookies offered over plain HTTP must be
+        // rejected, and the remaining cookies must stay bound to this exact
+        // scheme/host/port origin.
+        assert!(jar
+            .header_for("https://127.0.0.1:3000", "/user/settings", now)
+            .unwrap()
+            .is_none());
+        assert!(jar
+            .header_for("http://127.0.0.1:3001", "/user/settings", now)
+            .unwrap()
+            .is_none());
         jar.clear();
         assert!(jar.header_for(origin, "/", now).unwrap().is_none());
     }
