@@ -18,13 +18,24 @@ const trap = createServer((s) => {
   hits++;
   s.destroy();
 });
-trap.listen(testPort(20), local);
-await once(trap, "listening");
+// Keep the two listeners in separate slots in the startup range (20–29).
+// A busy port is never contacted, and errors other than EADDRINUSE still fail.
+async function listenStartup(server, offset) {
+  for (let slot = offset; ; slot += 2) {
+    const requested = testPort(slot);
+    server.listen(requested, local);
+    try {
+      await once(server, "listening");
+      return server.address().port;
+    } catch (error) {
+      if (error.code !== "EADDRINUSE" || !requested || slot + 2 >= 30) throw error;
+    }
+  }
+}
+await listenStartup(trap, 20);
 const free = createServer();
-free.listen(testPort(21), local);
-await once(free, "listening");
-const port = free.address().port;
-free.close();
+const port = await listenStartup(free, 21);
+await new Promise((resolve) => free.close(resolve));
 const upload = mkdtempSync(join(tmpdir(), "dh-start-"));
 const admin = "admin-subject";
 const base = {
