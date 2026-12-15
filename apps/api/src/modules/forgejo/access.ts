@@ -360,5 +360,32 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     );
     return c.body(null, 204);
   });
+  router.post("/forgejo/window-ticket", async (c) => {
+    noBrowser(c.req.raw);
+    ensure(c.req.header("x-daydream-client") === "native-rust/2");
+    const user = requireAuthUser(c);
+    const session = c.get("session");
+    ensure(session);
+    ensure(session.channel === "native_rust");
+    const p = await principal(db, instanceId, user.id, String(session.id));
+    const ticket = randomBytes(32).toString("base64url");
+    const hash = createHash("sha256").update(ticket).digest("hex");
+    const expiresAt = await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended('forge_window_ticket:' || ${String(session.id)}::text, 0))`,
+      );
+      await tx.execute(sql`delete from forge_window_tickets where expires_at <= clock_timestamp()`);
+      await tx.execute(
+        sql`delete from forge_window_tickets where instance_id=${instanceId} and session_id=${String(session.id)}`,
+      );
+      return one<{ expiresAt: string }>(
+        tx,
+        sql`insert into forge_window_tickets(ticket_hash,instance_id,user_id,session_id,authz_epoch,login,expires_at)
+ values(${hash},${instanceId},${user.id},${String(session.id)},${p.epoch},${p.login},clock_timestamp()+interval '60 seconds')
+ returning expires_at::text as "expiresAt"`,
+      );
+    });
+    return ok(c, { ticket, expiresAt: new Date(expiresAt.expiresAt).toISOString() });
+  });
   return router;
 }

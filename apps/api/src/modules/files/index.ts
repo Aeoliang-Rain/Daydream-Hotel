@@ -14,6 +14,7 @@ import { createOpenApiRouter, openApiErrorResponses } from "../../lib/openapi.js
 import { assertScope, denyScope, lockScope, scoped } from "../../lib/scope.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import { readBounded } from "../../middlewares/boundary.js";
+import { resolveStoredPath } from "./paths.js";
 
 function sanitizeFilename(name: string): string {
   const cleaned = name.replace(/[^\w.\-\u4e00-\u9fa5]/g, "_").slice(0, 180);
@@ -52,16 +53,10 @@ export async function storedFilePath(
   }: Pick<typeof schema.files.$inferSelect, "id" | "storagePath" | "mimeType">,
 ) {
   const bucket = storagePath.slice(0, 7);
-  if (
-    (await lstat(uploadDir).catch(ignoreMissing))?.isSymbolicLink() ||
-    !/^\d{4}-\d{2}$/.test(bucket) ||
-    storagePath !== `${bucket}/${id}${extensionForMime(mimeType)}` ||
-    (await lstat(resolve(uploadDir, bucket)).catch(ignoreMissing))?.isSymbolicLink() ||
-    (await lstat(resolve(uploadDir, storagePath)).catch(ignoreMissing))?.isSymbolicLink()
-  ) {
+  if (storagePath !== `${bucket}/${id}${extensionForMime(mimeType)}`) {
     throw new AppException("FORBIDDEN_ROLE", "文件存储路径无效");
   }
-  return resolve(uploadDir, storagePath);
+  return resolveStoredPath({ uploadDir, bucket: "user_files", blobId: id, storagePath });
 }
 
 sharp.cache(false);
@@ -251,10 +246,8 @@ export function createFilesModule() {
             idempotencyKey: fileId,
             worstCaseFinalBytes: finalBuffer.length,
             worstCaseStagingBytes: 0,
+            storagePath: relativeStoragePath,
           });
-          await tx.execute(
-            sql`UPDATE write_leases SET storage_path=${relativeStoragePath} WHERE receipt_id=${lease.receiptId}`,
-          );
           return lease;
         });
         try {
@@ -283,6 +276,7 @@ export function createFilesModule() {
                 contentSha256: createHash("sha256").update(finalBuffer).digest("hex"),
                 actualDiskBytes: finalBuffer.length,
                 deduplicatedExistingBlob: false,
+                storagePath: relativeStoragePath,
                 initialRef: {
                   instanceId: config.instanceId,
                   authDomain,

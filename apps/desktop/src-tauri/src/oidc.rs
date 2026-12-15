@@ -234,11 +234,29 @@ pub(super) fn verify(id: &str, access: &str, keys: &Value, issuer: &str, nonce: 
 }
 impl Host {
     pub(super) async fn login(&self, g: u64, id: &str) -> Res<Value> {
+        let result = self.login_inner(g, id).await;
+        if result.is_err() {
+            if let Ok(mut s) = self.at(g) {
+                let binding = s.active().ok().map(Profile::binding);
+                if binding.is_some_and(|binding| {
+                    s.profiles.discoveries.remove(&binding).is_some()
+                }) {
+                    if let Ok(bytes) = serde_json::to_vec(&s.profiles) {
+                        let _ = persist(&self.os.path(), "profiles.json", &bytes);
+                    }
+                }
+            }
+        }
+        result
+    }
+    async fn login_inner(&self, g: u64, id: &str) -> Res<Value> {
         let mut api = self.api(g)?;
         api.session = None;
         let p = &api.profile;
         require(id == p.instance_id)?;
-        let auth_headers = p.service_headers("auth")?;
+        let auth_headers =
+            self.at(g)?
+                .effective_headers(p, "auth", &p.services.auth_origin)?;
         // Prove that a write/read/delete round trip works before opening a window.
         let probe = random()?;
         self.os.write(&probe, Some(&probe))?;
@@ -310,6 +328,8 @@ impl Host {
             mode: oidc_proxy::ProxyMode::Oidc,
             custom_headers: auth_headers.clone(),
             excluded_bases: Vec::new(),
+            window_ticket: None,
+            forgejo_login_path: None,
         };
         let (handle, callback) = oidc_proxy::start(listener, config).await?;
         {

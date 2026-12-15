@@ -37,6 +37,7 @@ const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "x-method-override",
     "x-original-url",
     "x-rewrite-url",
+    "x-catalog-service",
 ];
 const FORBIDDEN_HEADER_PREFIXES: &[&str] = &[
     "sec-websocket-",
@@ -44,11 +45,15 @@ const FORBIDDEN_HEADER_PREFIXES: &[&str] = &[
     "x-daydream-",
     "x-internal-",
     "x-forwarded-",
+    "x-webauth-",
+    "x-forgejo-",
 ];
 const MAX_CUSTOM_HEADERS: usize = 64;
 const MAX_CUSTOM_HEADER_NAME: usize = 128;
 const MAX_CUSTOM_HEADER_VALUE: usize = 2048;
 const MAX_CUSTOM_HEADER_TOTAL: usize = 16 * 1024;
+const MAX_MERGED_HEADERS: usize = 128;
+const MAX_MERGED_TOTAL: usize = 32 * 1024;
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len
@@ -197,6 +202,58 @@ pub(super) fn valid_custom_headers(headers: &[CustomHeader]) -> Res<Vec<CustomHe
     Ok(normalized)
 }
 
+// Merges manual and server-discovered headers for one service. Manual headers
+// win over same-name discovered headers (case-insensitive) without being
+// treated as a duplicate; each group is validated independently first. The
+// merged result is bounded by 128 entries / 32 KiB and fails closed instead of
+// truncating.
+pub(super) fn merge_custom_headers(
+    manual: &[CustomHeader],
+    discovered: &[CustomHeader],
+) -> Res<Vec<CustomHeader>> {
+    let manual = valid_custom_headers(manual)?;
+    let discovered = valid_custom_headers(discovered)?;
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(manual.len() + discovered.len());
+    for header in manual {
+        seen.insert(header.name.to_ascii_lowercase());
+        merged.push(header);
+    }
+    for header in discovered {
+        if seen.insert(header.name.to_ascii_lowercase()) {
+            merged.push(header);
+        }
+    }
+    require(merged.len() <= MAX_MERGED_HEADERS)?;
+    let mut total = 0usize;
+    for header in &merged {
+        total = total
+            .checked_add(header.name.len() + header.value.len())
+            .ok_or(DENY)?;
+        require(total <= MAX_MERGED_TOTAL)?;
+    }
+    Ok(merged)
+}
+
+// Maps a non-success HTTP status to a recoverable client error code. 3xx stays
+// a permanent protocol violation, 401 is handled by the caller as an auth
+// invalidation, and unknown 4xx are treated as forbidden requests.
+pub(super) fn status_error_code(status: u16) -> &'static str {
+    match status {
+        300..=399 => PROTOCOL_VIOLATION,
+        400 | 422 => "VALIDATION_FAILED",
+        401 => "AUTH_REQUIRED",
+        403 => REQUEST_FORBIDDEN,
+        404 => "RESOURCE_NOT_FOUND",
+        408 | 504 => TIMEOUT,
+        409 => "CONFLICT_VERSION",
+        413 => PAYLOAD_TOO_LARGE,
+        429 => "RATE_LIMITED",
+        500..=599 => NET,
+        _ => REQUEST_FORBIDDEN,
+    }
+}
+
 pub(super) struct Clients {
     pub platform: Client,
     pub git: Client,
@@ -246,9 +303,11 @@ pub(super) async fn json_response(req: RequestBuilder) -> Res<Value> {
         .await
         .map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?;
     if r.status() == 401 {
-        return Err("UNAUTHORIZED");
+        return Err("AUTH_REQUIRED");
     }
-    require(r.status().is_success())?;
+    if !r.status().is_success() {
+        return Err(status_error_code(r.status().as_u16()));
+    }
     let b = bytes(r, 1024 * 1024).await?;
     if b.is_empty() {
         return Ok(Value::Null);
@@ -468,7 +527,11 @@ impl Host {
     pub(super) fn api(&self, g: u64) -> Res<Api> {
         let s = self.at(g)?;
         let profile = s.active()?.clone();
-        let custom_headers = self.custom_headers(&profile, "platform")?;
+        let custom_headers = s.effective_headers(
+            &profile,
+            "platform",
+            &profile.services.platform_origin,
+        )?;
         Ok(Api {
             profile,
             client: self.net.platform.clone(),
@@ -502,7 +565,7 @@ impl Host {
         let status = r.status().as_u16();
         if status == 401 {
             self.revoke(g, "revoked")?;
-            return Err(CHANGED);
+            return Err("AUTH_REQUIRED");
         }
         if r.status().is_redirection() {
             return Err(PROTOCOL_VIOLATION);
@@ -585,6 +648,9 @@ impl Host {
                 body = serde_json::to_vec(&v).map_err(|_| PROTOCOL_VIOLATION)?;
                 scan_token_body(&body, &secrets)?;
             } else {
+                if !(200..300).contains(&status) {
+                    return Err(status_error_code(status));
+                }
                 if !headers
                     .get("x-daydream-file")
                     .is_some_and(|value| !value.is_empty())

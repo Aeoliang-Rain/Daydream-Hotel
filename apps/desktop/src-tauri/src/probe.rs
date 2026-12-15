@@ -1,5 +1,8 @@
 use super::*;
 use reqwest::{header::HeaderMap, Client};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::Deserializer;
+use std::fmt;
 use std::time::Instant;
 
 #[derive(Default, Deserialize)]
@@ -84,7 +87,78 @@ pub(super) struct InstanceProbeResult {
     registration_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<ProbeCatalog>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovered_custom_headers: Option<ServiceCustomHeaders>,
     checks: ProbeChecks,
+}
+
+// Rejects duplicate object keys at any nesting level while building a JSON
+// value. serde_json's default Value parser silently keeps the last key.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(value)))
+            }
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(value.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(value)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                UniqueJson::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueJson>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueJson(Value::Array(items)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom("duplicate object key"));
+                    }
+                    let value = map.next_value::<UniqueJson>()?;
+                    object.insert(key, value.0);
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+        }
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn parse_json_unique(body: &[u8]) -> Result<Value, ()> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let value = UniqueJson::deserialize(&mut deserializer).map_err(|_| ())?;
+    deserializer.end().map_err(|_| ())?;
+    Ok(value.0)
 }
 
 struct ProbeHttp {
@@ -296,6 +370,12 @@ struct ParsedPlatform {
     oidc_issuer_url: String,
     registration_policy: Option<String>,
     catalog: Option<ProbeCatalog>,
+    custom_headers: Option<ServiceCustomHeaders>,
+}
+
+struct ProbedService {
+    status: ServiceProbeStatus,
+    verified: Option<VerifiedGroup>,
 }
 
 fn invalid_payload(latency: u64, http_status: u16, message: &str) -> ServiceProbeStatus {
@@ -309,7 +389,7 @@ fn invalid_payload(latency: u64, http_status: u16, message: &str) -> ServiceProb
 
 fn parse_platform(body: &[u8], latency: u64, http_status: u16) -> Result<ParsedPlatform, ServiceProbeStatus> {
     let invalid = |message: &str| invalid_payload(latency, http_status, message);
-    let value: Value = serde_json::from_slice(body).map_err(|_| invalid("平台响应不是有效的 JSON"))?;
+    let value: Value = parse_json_unique(body).map_err(|_| invalid("平台响应不是有效的 JSON"))?;
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(invalid("平台响应未确认探测成功"));
     }
@@ -381,19 +461,69 @@ fn parse_platform(body: &[u8], latency: u64, http_status: u16) -> Result<ParsedP
             })
         }
     };
+    let custom_headers = parse_discovered_custom_headers(data, &invalid)?;
     Ok(ParsedPlatform {
         instance_id,
         services,
         oidc_issuer_url,
         registration_policy,
         catalog,
+        custom_headers,
     })
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
+fn parse_discovered_custom_headers(
+    data: &serde_json::Map<String, Value>,
+    invalid: &dyn Fn(&str) -> ServiceProbeStatus,
+) -> Result<Option<ServiceCustomHeaders>, ServiceProbeStatus> {
+    let Some(raw) = data.get("customHeaders") else {
+        return Ok(None);
+    };
+    let object = raw
+        .as_object()
+        .ok_or_else(|| invalid("平台响应中的自定义请求头配置无效"))?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "platform" | "auth" | "git"))
+    {
+        return Err(invalid("平台响应中的自定义请求头包含未知分组"));
+    }
+    let group = |name: &str| -> Result<Vec<CustomHeader>, ServiceProbeStatus> {
+        let Some(raw) = object.get(name) else {
+            return Ok(Vec::new());
+        };
+        let array = raw
+            .as_array()
+            .ok_or_else(|| invalid("平台响应中的自定义请求头分组无效"))?;
+        let mut headers = Vec::with_capacity(array.len());
+        for item in array {
+            let entry = item
+                .as_object()
+                .ok_or_else(|| invalid("平台响应中的自定义请求头项无效"))?;
+            if entry.len() != 2 || !entry.contains_key("name") || !entry.contains_key("value") {
+                return Err(invalid("平台响应中的自定义请求头项无效"));
+            }
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("平台响应中的自定义请求头名称无效"))?;
+            let value = entry
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("平台响应中的自定义请求头值无效"))?;
+            headers.push(CustomHeader {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        transport::valid_custom_headers(&headers)
+            .map_err(|_| invalid("平台响应中的自定义请求头无效"))
+    };
+    Ok(Some(ServiceCustomHeaders {
+        platform: group("platform")?,
+        auth: group("auth")?,
+        git: group("git")?,
+    }))
 }
 
 async fn probe_auth(
@@ -404,7 +534,7 @@ async fn probe_auth(
     headers: &[CustomHeader],
     stop: &mut watch::Receiver<bool>,
     session_token: Option<&str>,
-) -> Res<ServiceProbeStatus> {
+) -> Res<ProbedService> {
     let entry = transport::base_url(entry_url)?;
     let raw_issuer = overrides
         .oidc_issuer_url
@@ -417,47 +547,82 @@ async fn probe_auth(
     };
     let issuer = match transport::base_url(&issuer_text) {
         Ok(url) => url,
-        Err(_) => return Ok(status("invalid_payload", None, None, Some("认证签发者 URL 无效"))),
+        Err(_) => {
+            return Ok(ProbedService {
+                status: status("invalid_payload", None, None, Some("认证签发者 URL 无效")),
+                verified: None,
+            })
+        }
     };
-    let explicit = overrides.oidc_issuer_url.is_some() || overrides.auth_origin.is_some();
+    // An issuer override only points at discovery metadata; it never grants
+    // origin-override probing rights for the auth service itself.
+    let explicit = overrides.auth_origin.is_some();
     let target = if let Some(auth_origin) = overrides.auth_origin.as_deref() {
         let path = format!("{}.well-known/openid-configuration", issuer.path());
         match transport::route(auth_origin, &path) {
             Ok(url) => url,
             Err(_) => {
-                return Ok(status(
-                    "invalid_payload",
-                    None,
-                    None,
-                    Some("认证服务覆盖地址无效"),
-                ))
+                return Ok(ProbedService {
+                    status: status(
+                        "invalid_payload",
+                        None,
+                        None,
+                        Some("认证服务覆盖地址无效"),
+                    ),
+                    verified: None,
+                })
             }
         }
     } else {
         match issuer.join(".well-known/openid-configuration") {
             Ok(url) => url,
             Err(_) => {
-                return Ok(status(
-                    "invalid_payload",
-                    None,
-                    None,
-                    Some("认证发现地址无效"),
-                ))
+                return Ok(ProbedService {
+                    status: status("invalid_payload", None, None, Some("认证发现地址无效")),
+                    verified: None,
+                })
             }
         }
     };
-    if !explicit && !same_origin(&target, &entry) {
-        return Ok(status(
-            "unprobed_external_origin",
-            None,
-            None,
-            Some("认证服务位于外部源，未自动发起探测"),
-        ));
+    let target_origin = target.origin().ascii_serialization();
+    let entry_origin = entry.origin().ascii_serialization();
+    let discovered_origin = canonical_origin(&parsed.services.auth_origin)?;
+    if !explicit && target_origin != entry_origin {
+        return Ok(ProbedService {
+            status: status(
+                "unprobed_external_origin",
+                None,
+                None,
+                Some("认证服务位于外部源，未自动发起探测"),
+            ),
+            verified: None,
+        });
     }
+    let eligible = target_origin == entry_origin
+        || (explicit && target_origin == discovered_origin);
+    let discovered: &[CustomHeader] = if eligible && target_origin == discovered_origin {
+        parsed
+            .custom_headers
+            .as_ref()
+            .map(|headers| headers.auth.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let manual_names: Vec<String> = headers
+        .iter()
+        .map(|header| header.name.to_ascii_lowercase())
+        .collect();
+    let sent_discovered: Vec<CustomHeader> = discovered
+        .iter()
+        .filter(|header| !manual_names.contains(&header.name.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let merged = transport::merge_custom_headers(headers, discovered)?;
     let fetched = match probe_get(
         client,
         target,
-        headers,
+        &merged,
         stop,
         256 * 1024,
         false,
@@ -466,29 +631,48 @@ async fn probe_auth(
     .await?
     {
         Ok(value) => value,
-        Err(failure) => return Ok(failure),
+        Err(failure) => {
+            return Ok(ProbedService {
+                status: failure,
+                verified: None,
+            })
+        }
     };
     let code = fetched.status.as_u16();
     let value: Value = match serde_json::from_slice(&fetched.body) {
         Ok(value @ Value::Object(_)) => value,
-        _ => return Ok(invalid_payload(fetched.latency_ms, code, "认证发现响应不是有效的 JSON 对象")),
+        _ => {
+            return Ok(ProbedService {
+                status: invalid_payload(fetched.latency_ms, code, "认证发现响应不是有效的 JSON 对象"),
+                verified: None,
+            })
+        }
     };
     if !value
         .get("issuer")
         .and_then(Value::as_str)
         .is_some_and(|issuer| !issuer.is_empty())
     {
-        return Ok(invalid_payload(
-            fetched.latency_ms,
-            code,
-            "认证发现响应缺少有效的签发者字段",
-        ));
+        return Ok(ProbedService {
+            status: invalid_payload(
+                fetched.latency_ms,
+                code,
+                "认证发现响应缺少有效的签发者字段",
+            ),
+            verified: None,
+        });
     }
-    Ok(ServiceProbeStatus {
-        status: "ok",
-        http_status: Some(code),
-        latency_ms: Some(fetched.latency_ms),
-        message: None,
+    Ok(ProbedService {
+        status: ServiceProbeStatus {
+            status: "ok",
+            http_status: Some(code),
+            latency_ms: Some(fetched.latency_ms),
+            message: None,
+        },
+        verified: eligible.then(|| VerifiedGroup {
+            origin: target_origin,
+            headers: sent_discovered,
+        }),
     })
 }
 
@@ -500,7 +684,7 @@ async fn probe_git(
     headers: &[CustomHeader],
     stop: &mut watch::Receiver<bool>,
     session_token: Option<&str>,
-) -> Res<ServiceProbeStatus> {
+) -> Res<ProbedService> {
     let entry = transport::base_url(entry_url)?;
     let (raw, explicit) = match overrides.git_origin.as_deref() {
         Some(value) => (value, true),
@@ -508,24 +692,62 @@ async fn probe_git(
     };
     let git_url = match transport::base_url(raw) {
         Ok(url) => url,
-        Err(_) => return Ok(status("invalid_payload", None, None, Some("Git 服务地址无效"))),
+        Err(_) => {
+            return Ok(ProbedService {
+                status: status("invalid_payload", None, None, Some("Git 服务地址无效")),
+                verified: None,
+            })
+        }
     };
     let target = match transport::route(raw, "/") {
         Ok(url) => url,
-        Err(_) => return Ok(status("invalid_payload", None, None, Some("Git 服务探测地址无效"))),
+        Err(_) => {
+            return Ok(ProbedService {
+                status: status("invalid_payload", None, None, Some("Git 服务探测地址无效")),
+                verified: None,
+            })
+        }
     };
-    if !explicit && !same_origin(&git_url, &entry) {
-        return Ok(status(
-            "unprobed_external_origin",
-            None,
-            None,
-            Some("Git 服务位于外部源，未自动发起探测"),
-        ));
+    let target_origin = target.origin().ascii_serialization();
+    let entry_origin = entry.origin().ascii_serialization();
+    let discovered_origin = canonical_origin(&parsed.services.git_origin)?;
+    if !explicit && target_origin != entry_origin {
+        return Ok(ProbedService {
+            status: status(
+                "unprobed_external_origin",
+                None,
+                None,
+                Some("Git 服务位于外部源，未自动发起探测"),
+            ),
+            verified: None,
+        });
     }
+    // `git_url` is the discovered origin for eligibility purposes.
+    let eligible = target_origin == entry_origin
+        || (explicit && canonical_origin(git_url.as_str())? == discovered_origin);
+    let discovered: &[CustomHeader] = if eligible && target_origin == discovered_origin {
+        parsed
+            .custom_headers
+            .as_ref()
+            .map(|headers| headers.git.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let manual_names: Vec<String> = headers
+        .iter()
+        .map(|header| header.name.to_ascii_lowercase())
+        .collect();
+    let sent_discovered: Vec<CustomHeader> = discovered
+        .iter()
+        .filter(|header| !manual_names.contains(&header.name.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let merged = transport::merge_custom_headers(headers, discovered)?;
     let fetched = match probe_get(
         client,
         target,
-        headers,
+        &merged,
         stop,
         256 * 1024,
         false,
@@ -534,13 +756,24 @@ async fn probe_git(
     .await?
     {
         Ok(value) => value,
-        Err(failure) => return Ok(failure),
+        Err(failure) => {
+            return Ok(ProbedService {
+                status: failure,
+                verified: None,
+            })
+        }
     };
-    Ok(ServiceProbeStatus {
-        status: "ok",
-        http_status: Some(fetched.status.as_u16()),
-        latency_ms: Some(fetched.latency_ms),
-        message: None,
+    Ok(ProbedService {
+        status: ServiceProbeStatus {
+            status: "ok",
+            http_status: Some(fetched.status.as_u16()),
+            latency_ms: Some(fetched.latency_ms),
+            message: None,
+        },
+        verified: eligible.then(|| VerifiedGroup {
+            origin: target_origin,
+            headers: sent_discovered,
+        }),
     })
 }
 
@@ -610,6 +843,7 @@ impl Host {
                     oidc_issuer_url: None,
                     registration_policy: None,
                     catalog: None,
+                    discovered_custom_headers: None,
                     checks: ProbeChecks {
                         platform: failure,
                         auth: None,
@@ -629,6 +863,7 @@ impl Host {
                     oidc_issuer_url: None,
                     registration_policy: None,
                     catalog: None,
+                    discovered_custom_headers: None,
                     checks: ProbeChecks {
                         platform: failure,
                         auth: None,
@@ -645,10 +880,11 @@ impl Host {
         };
         let mut auth_status = None;
         let mut git_status = None;
+        let mut auth_verified = None;
+        let mut git_verified = None;
         if check_services.unwrap_or(false) {
             let overrides = overrides.unwrap_or_default();
-            auth_status = Some(
-                probe_auth(
+            let auth = probe_auth(
                     &client,
                     &entry_url,
                     &parsed,
@@ -657,10 +893,10 @@ impl Host {
                     &mut stop,
                     session_token.as_deref(),
                 )
-                .await?,
-            );
-            git_status = Some(
-                probe_git(
+                .await?;
+            auth_status = Some(auth.status);
+            auth_verified = auth.verified;
+            let git = probe_git(
                     &client,
                     &entry_url,
                     &parsed,
@@ -669,9 +905,37 @@ impl Host {
                     &mut stop,
                     session_token.as_deref(),
                 )
-                .await?,
-            );
+                .await?;
+            git_status = Some(git.status);
+            git_verified = git.verified;
         }
+        let entry_origin = canonical_origin(&entry_url)?;
+        let platform_origin = canonical_origin(&parsed.services.platform_origin)?;
+        let binding = binding_key(
+            &parsed.instance_id,
+            &parsed.services,
+            &parsed.oidc_issuer_url,
+        );
+        let mut record = self.discoveries_for(g, &binding)?;
+        if check_services.unwrap_or(false) {
+            if let Some(verified) = auth_verified {
+                record.auth = Some(verified);
+            }
+            if let Some(verified) = git_verified {
+                record.git = Some(verified);
+            }
+        }
+        if platform_origin == entry_origin {
+            record.platform = Some(VerifiedGroup {
+                origin: entry_origin,
+                headers: parsed
+                    .custom_headers
+                    .as_ref()
+                    .map(|headers| headers.platform.clone())
+                    .unwrap_or_default(),
+            });
+        }
+        self.record_verified_services(g, &binding, record)?;
         drop(self.at(g)?);
         Ok(InstanceProbeResult {
             ok: true,
@@ -680,6 +944,7 @@ impl Host {
             oidc_issuer_url: Some(parsed.oidc_issuer_url),
             registration_policy: parsed.registration_policy,
             catalog: parsed.catalog,
+            discovered_custom_headers: parsed.custom_headers,
             checks: ProbeChecks {
                 platform: platform_status,
                 auth: auth_status,

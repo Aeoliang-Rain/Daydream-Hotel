@@ -7,6 +7,7 @@ export * from "./social.js";
 export * from "./plugins.js";
 export * from "./plugin-rpc.js";
 export * from "./instance.js";
+export * from "./json.js";
 export * from "./oidc.js";
 export * from "./quota.js";
 export * from "./catalog.js";

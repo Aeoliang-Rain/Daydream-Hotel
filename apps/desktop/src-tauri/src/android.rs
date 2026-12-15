@@ -188,6 +188,9 @@ impl Android {
     }
 }
 impl Platform for Android {
+    fn cold_restore_allowed(&self) -> bool {
+        true
+    }
     fn share_clock(&self) -> u64 {
         self.call("elapsed", Value::Null)
             .ok()
@@ -220,40 +223,67 @@ impl Platform for Android {
     fn confirm(&self, msg: &str) -> bool {
         self.call("confirm", json!(msg)).as_deref() == Ok("ok")
     }
-    fn repo(&self, _: u64, p: &Profile, url: &str, headers: Vec<CustomHeader>) -> Res<()> {
+    fn repo(
+        &self,
+        _: u64,
+        p: &Profile,
+        url: &str,
+        headers: Vec<CustomHeader>,
+        ticket: Option<&str>,
+    ) -> Res<()> {
         git_allowed(p, url)?;
         let target = git_target(&p.services.git_origin, url)?;
         let excluded_bases = git_excluded_bases(p)?;
         let base = transport::base_url(&p.services.git_origin)?;
         let public_origin = base.origin().ascii_serialization();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
-        listener.set_nonblocking(true).map_err(|_| NET)?;
-        let addr = listener.local_addr().map_err(|_| NET)?;
-        require(addr.ip().is_loopback() && addr.port() >= 1024)?;
-        let port = addr.port();
-        let config = oidc_proxy::Config {
-            redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
-            start_target: target,
-            auth_origin: p.services.git_origin.clone(),
-            public_origin: public_origin.clone(),
-            public_origins: vec![public_origin],
-            state: random()?,
-            issuer: String::new(),
-            instance_id: p.instance_id.clone(),
-            client: self.git_client()?,
-            mode: oidc_proxy::ProxyMode::Repository,
-            custom_headers: headers,
-            excluded_bases,
+        let client = self.git_client()?;
+        let start_proxy = |ticket: Option<String>| -> Res<oidc_proxy::Handle> {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
+            listener.set_nonblocking(true).map_err(|_| NET)?;
+            let addr = listener.local_addr().map_err(|_| NET)?;
+            require(addr.ip().is_loopback() && addr.port() >= 1024)?;
+            let port = addr.port();
+            let config = oidc_proxy::Config {
+                redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
+                start_target: target.clone(),
+                auth_origin: p.services.git_origin.clone(),
+                public_origin: public_origin.clone(),
+                public_origins: vec![public_origin.clone()],
+                state: random()?,
+                issuer: String::new(),
+                instance_id: p.instance_id.clone(),
+                client: client.clone(),
+                mode: oidc_proxy::ProxyMode::Repository,
+                custom_headers: headers.clone(),
+                excluded_bases: excluded_bases.clone(),
+                forgejo_login_path: ticket
+                    .as_ref()
+                    .map(|_| "/_daydream/forgejo/login".to_owned()),
+                window_ticket: ticket,
+            };
+            let started = {
+                let _guard = runtime().enter();
+                let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
+                oidc_proxy::start(listener, config).now_or_never()
+            };
+            let Some(started) = started else {
+                return Err(NET);
+            };
+            let (handle, _) = started?;
+            Ok(handle)
         };
-        let started = {
-            let _guard = runtime().enter();
-            let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
-            oidc_proxy::start(listener, config).now_or_never()
-        };
-        let Some(started) = started else {
-            return Err(NET);
-        };
-        let (handle, _callback) = started?;
+        let mut handle = start_proxy(ticket.map(str::to_owned))?;
+        if ticket.is_some()
+            && tokio::task::block_in_place(|| runtime().block_on(handle.preflight_forgejo()))
+                .is_err()
+        {
+            let _ = tokio::task::block_in_place(|| runtime().block_on(handle.shutdown()));
+            handle = start_proxy(None)?;
+        }
+        let port = Url::parse(handle.entry_url())
+            .ok()
+            .and_then(|value| value.port())
+            .ok_or(NET)?;
         let entry = handle.entry_url().to_owned();
         let origin = format!("http://127.0.0.1:{port}");
         {

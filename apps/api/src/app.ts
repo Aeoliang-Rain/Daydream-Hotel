@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRoute, z } from "@hono/zod-openapi";
 import { apiReference } from "@scalar/hono-api-reference";
 
 import type { AppMaintainerResolver, ErrorCode } from "@daydream/contracts";
+import { sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import type { AppConfig } from "./config.js";
 import type { AppDatabase } from "./db/index.js";
@@ -70,6 +71,53 @@ export function createApp({
     bodyLimitMiddleware,
   );
   if (forge) {
+    app.post("/internal/forgejo/window-auth", async (c) => {
+      if (!forge.internal(c.req.raw)) return c.body(null, 403);
+      const ticket = c.req.header("x-forgejo-login-ticket") ?? "";
+      if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) return c.body(null, 401);
+      const hash = createHash("sha256").update(ticket).digest("hex");
+      const login = await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`delete from forge_window_tickets where expires_at <= clock_timestamp()`,
+        );
+        const claimedResult = (await tx.execute(sql`delete from forge_window_tickets
+ where ticket_hash=${hash} and expires_at > clock_timestamp()
+ returning instance_id::text as "instanceId",user_id::text as "userId",session_id::text as "sessionId",authz_epoch::text as "epoch",login as "login"`)) as unknown as {
+          rows: Array<{
+            instanceId: string;
+            userId: string;
+            sessionId: string;
+            epoch: string;
+            login: string;
+          }>;
+        };
+        const claimed = claimedResult.rows;
+        if (claimed.length !== 1) return null;
+        const ticket = claimed[0]!;
+        if (ticket.instanceId !== forge.client.config.instanceId) return null;
+        if (
+          typeof ticket.login !== "string" ||
+          ticket.login.length === 0 ||
+          ticket.login.length > 255 ||
+          /[\r\n\0]/.test(ticket.login)
+        )
+          return null;
+        const liveResult = (await tx.execute(sql`select u.id
+ from users u join forge_principals p on p.instance_id=u.instance_id and p.user_id=u.id
+ where u.id=${ticket.userId} and u.instance_id=${ticket.instanceId} and u.status='active'
+ and p.login=${ticket.login} and u.authz_revocation_epoch::text=${ticket.epoch}
+ and exists(select 1 from sessions s where s.id::text=${ticket.sessionId} and s.user_id=u.id
+ and s.channel='native_rust' and s.session_epoch=u.authz_revocation_epoch
+ and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())`)) as unknown as {
+          rows: Array<{ id: string }>;
+        };
+        const live = liveResult.rows;
+        return live.length === 1 ? ticket.login : null;
+      });
+      if (!login) return c.body(null, 401);
+      c.header("X-Forgejo-User", login);
+      return c.body(null, 204);
+    });
     app.all("/internal/git/*", async (c) => {
       if (!forge.internal(c.req.raw)) return c.body(null, 403);
       const url = new URL(c.req.url);

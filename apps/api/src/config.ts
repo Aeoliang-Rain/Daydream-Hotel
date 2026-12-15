@@ -2,8 +2,81 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { domainToASCII } from "node:url";
-import type { InstanceServiceOrigins, RegistrationPolicy } from "@daydream/contracts";
-import { UsernameSchema } from "@daydream/contracts";
+import type {
+  InstanceServiceOrigins,
+  RegistrationPolicy,
+  ServiceCustomHeaders,
+} from "@daydream/contracts";
+import {
+  UsernameSchema,
+  parseJsonWithoutDuplicateKeys,
+  parseServiceCustomHeadersShape,
+  validateCustomHeadersGroup,
+} from "@daydream/contracts";
+
+const CUSTOM_HEADER_GROUPS = ["platform", "auth", "git"] as const;
+
+/**
+ * Parses a strict custom header document. Errors only carry the variable name
+ * and a coarse position, never caller-supplied header names or values.
+ */
+export function parseCustomHeadersDocument(
+  raw: string,
+  variableName = "CLIENT_CUSTOM_HEADERS_JSON",
+): ServiceCustomHeaders | undefined {
+  const fail = (position?: string): never => {
+    throw new Error(`配置无效 ${variableName}${position ? `（${position}）` : ""}`);
+  };
+  let parsed: unknown;
+  try {
+    parsed = parseJsonWithoutDuplicateKeys(raw);
+  } catch {
+    return fail();
+  }
+  let shaped: ReturnType<typeof parseServiceCustomHeadersShape>;
+  try {
+    shaped = parseServiceCustomHeadersShape(parsed);
+  } catch {
+    return fail();
+  }
+  const normalized: ServiceCustomHeaders = { platform: [], auth: [], git: [] };
+  for (const group of CUSTOM_HEADER_GROUPS) {
+    try {
+      normalized[group] = validateCustomHeadersGroup(shaped[group]);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.split(": ")[1] : undefined;
+      return fail(detail ? `${group}:${detail}` : group);
+    }
+  }
+  if (
+    normalized.platform.length === 0 &&
+    normalized.auth.length === 0 &&
+    normalized.git.length === 0
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function parseCustomHeadersOverride(value: unknown): ServiceCustomHeaders | undefined {
+  try {
+    const shaped = parseServiceCustomHeadersShape(value);
+    const normalized: ServiceCustomHeaders = { platform: [], auth: [], git: [] };
+    for (const group of CUSTOM_HEADER_GROUPS) {
+      normalized[group] = validateCustomHeadersGroup(shaped[group]);
+    }
+    if (
+      normalized.platform.length === 0 &&
+      normalized.auth.length === 0 &&
+      normalized.git.length === 0
+    ) {
+      return undefined;
+    }
+    return normalized;
+  } catch {
+    throw new Error("配置无效 CLIENT_CUSTOM_HEADERS_JSON（overrides）");
+  }
+}
 
 function publicHost(raw: string) {
   const u = new URL(raw);
@@ -119,6 +192,8 @@ export interface AppConfig extends InstanceServiceOrigins {
   singleOriginNative: boolean;
   authInternalOrigin: string | null;
   gitInternalOrigin: string | null;
+  /** 手动自定义请求头配置（不含服务端发现的头） */
+  customHeaders?: ServiceCustomHeaders;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -164,6 +239,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     singleOriginNative: e.SINGLE_ORIGIN_NATIVE === "true",
     authInternalOrigin: e.AUTH_INTERNAL_ORIGIN?.trim() || null,
     gitInternalOrigin: e.GIT_INTERNAL_ORIGIN?.trim() || null,
+    customHeaders:
+      e.CLIENT_CUSTOM_HEADERS_JSON !== undefined && e.CLIENT_CUSTOM_HEADERS_JSON.trim() !== ""
+        ? parseCustomHeadersDocument(e.CLIENT_CUSTOM_HEADERS_JSON)
+        : undefined,
     ...overrides,
   };
 }
@@ -224,6 +303,22 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[1-9]\d*$/.test(rawEnv.API_PORT ?? "3000"),
     "API_PORT",
   );
+  check(
+    rawEnv.CLIENT_CUSTOM_HEADERS_JSON === undefined ||
+      rawEnv.CLIENT_CUSTOM_HEADERS_JSON.trim() === "" ||
+      (() => {
+        try {
+          parseCustomHeadersDocument(rawEnv.CLIENT_CUSTOM_HEADERS_JSON);
+          return true;
+        } catch {
+          return false;
+        }
+      })(),
+    "CLIENT_CUSTOM_HEADERS_JSON",
+  );
+  if (c.customHeaders !== undefined) {
+    c.customHeaders = parseCustomHeadersOverride(c.customHeaders);
+  }
 
   check(["bare", "docker"].includes(c.deploymentRuntime), "RUNTIME");
   if (!c.isProduction) return;

@@ -88,6 +88,8 @@ export interface InstanceProbeResult {
   ok: boolean;
   instanceId?: string;
   discoveredServices?: InstanceServiceOrigins;
+  /** 由服务端响应严格校验并规范化后的发现自定义请求头（只读展示用途） */
+  discoveredCustomHeaders?: ServiceCustomHeaders;
   oidcIssuerUrl?: string;
   registrationPolicy?: string;
   catalog?: InstanceProbeCatalogInfo;
@@ -96,6 +98,176 @@ export interface InstanceProbeResult {
     auth?: ServiceProbeStatus;
     git?: ServiceProbeStatus;
   };
+}
+
+/** 自定义请求头校验限制（与 Rust 宿主 `transport.rs` 保持逐字节一致） */
+export const CUSTOM_HEADER_LIMITS = {
+  maxGroupHeaders: 64,
+  maxNameBytes: 128,
+  maxValueBytes: 2048,
+  maxGroupTotalBytes: 16 * 1024,
+  maxMergedHeaders: 128,
+  maxMergedTotalBytes: 32 * 1024,
+} as const;
+
+/** 禁用头名（小写）——与 Rust `FORBIDDEN_HEADER_NAMES` 完全一致 */
+export const FORBIDDEN_CUSTOM_HEADER_NAMES: readonly string[] = [
+  "host",
+  "cookie",
+  "set-cookie",
+  "authorization",
+  "proxy-authorization",
+  "content-type",
+  "content-length",
+  "content-encoding",
+  "accept-encoding",
+  "transfer-encoding",
+  "connection",
+  "proxy-connection",
+  "upgrade",
+  "keep-alive",
+  "te",
+  "trailer",
+  "expect",
+  "origin",
+  "referer",
+  "forwarded",
+  "via",
+  "x-real-ip",
+  "x-http-method-override",
+  "x-method-override",
+  "x-original-url",
+  "x-rewrite-url",
+  "x-catalog-service",
+];
+
+/** 禁用头名前缀（小写）——与 Rust `FORBIDDEN_HEADER_PREFIXES` 完全一致 */
+export const FORBIDDEN_CUSTOM_HEADER_PREFIXES: readonly string[] = [
+  "sec-websocket-",
+  "sec-fetch-",
+  "x-daydream-",
+  "x-internal-",
+  "x-forwarded-",
+  "x-webauth-",
+  "x-forgejo-",
+];
+
+const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const CONTROL_CHARACTERS = /[\p{Cc}]/u;
+const textEncoder = new TextEncoder();
+
+function byteLength(value: string): number {
+  return textEncoder.encode(value).length;
+}
+
+function invalidCustomHeaders(detail: string): never {
+  throw new Error(`INVALID_CUSTOM_HEADERS: ${detail}`);
+}
+
+function normalizeHeaderItem(item: unknown): CustomHeader {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    invalidCustomHeaders("item");
+  }
+  const entry = item as Record<string, unknown>;
+  const keys = Object.keys(entry);
+  if (keys.length !== 2 || !keys.includes("name") || !keys.includes("value")) {
+    invalidCustomHeaders("item");
+  }
+  if (typeof entry.name !== "string" || typeof entry.value !== "string") {
+    invalidCustomHeaders("item");
+  }
+  const rawName = entry.name;
+  const rawValue = entry.value;
+  if (CONTROL_CHARACTERS.test(rawName) || CONTROL_CHARACTERS.test(rawValue)) {
+    invalidCustomHeaders("control");
+  }
+  const name = rawName.trim();
+  const value = rawValue.trim();
+  if (!name) invalidCustomHeaders("name");
+  if (!value) invalidCustomHeaders("value");
+  if (!HEADER_NAME_TOKEN.test(name)) invalidCustomHeaders("name");
+  const lower = name.toLowerCase();
+  if (
+    FORBIDDEN_CUSTOM_HEADER_NAMES.includes(lower) ||
+    FORBIDDEN_CUSTOM_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
+    invalidCustomHeaders("forbidden");
+  }
+  if (byteLength(name) > CUSTOM_HEADER_LIMITS.maxNameBytes) invalidCustomHeaders("name");
+  if (byteLength(value) > CUSTOM_HEADER_LIMITS.maxValueBytes) invalidCustomHeaders("value");
+  return { name, value };
+}
+
+/**
+ * Validates and normalizes a single custom header group. Throws
+ * `INVALID_CUSTOM_HEADERS: <detail>` on any violation; never silently drops or
+ * deduplicates entries. An undefined/null group is treated as empty only for
+ * optional request groups; callers pass concrete arrays for stored config.
+ */
+export function validateCustomHeadersGroup(group: unknown): CustomHeader[] {
+  if (group === undefined || group === null) return [];
+  if (!Array.isArray(group)) invalidCustomHeaders("group");
+  if (group.length > CUSTOM_HEADER_LIMITS.maxGroupHeaders) invalidCustomHeaders("count");
+  const seen = new Set<string>();
+  const result: CustomHeader[] = [];
+  let total = 0;
+  for (const item of group) {
+    const header = normalizeHeaderItem(item);
+    const lower = header.name.toLowerCase();
+    if (seen.has(lower)) invalidCustomHeaders("duplicate");
+    seen.add(lower);
+    total += byteLength(header.name) + byteLength(header.value);
+    if (total > CUSTOM_HEADER_LIMITS.maxGroupTotalBytes) invalidCustomHeaders("size");
+    result.push(header);
+  }
+  return result;
+}
+
+function isCanonicalOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      !url.username &&
+      !url.password &&
+      origin === url.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Produces the effective header list for one service target.
+ *
+ * - Manual headers always win over same-name discovered headers (case
+ *   insensitive) without counting as a group duplicate.
+ * - Discovered headers are only considered when `allowDiscovered` is true and
+ *   `targetOrigin` is a canonical HTTP(S) origin.
+ * - The merged list is bounded by 128 entries / 32 KiB (name + value bytes);
+ *   exceeding the limit fails the whole request instead of truncating.
+ */
+export function validateMergedCustomHeaders(
+  manual: readonly CustomHeader[] | undefined | null,
+  discovered: readonly CustomHeader[] | undefined | null,
+  targetOrigin: string,
+  allowDiscovered: boolean,
+): CustomHeader[] {
+  const normalizedManual = validateCustomHeadersGroup(manual ?? []);
+  if (!allowDiscovered) return normalizedManual;
+  const normalizedDiscovered = validateCustomHeadersGroup(discovered ?? []);
+  if (!isCanonicalOrigin(targetOrigin)) invalidCustomHeaders("origin");
+  const merged = new Map<string, CustomHeader>();
+  for (const header of normalizedDiscovered) merged.set(header.name.toLowerCase(), header);
+  for (const header of normalizedManual) merged.set(header.name.toLowerCase(), header);
+  if (merged.size > CUSTOM_HEADER_LIMITS.maxMergedHeaders) invalidCustomHeaders("count");
+  let total = 0;
+  const result = [...merged.values()];
+  for (const header of result) {
+    total += byteLength(header.name) + byteLength(header.value);
+    if (total > CUSTOM_HEADER_LIMITS.maxMergedTotalBytes) invalidCustomHeaders("size");
+  }
+  return result;
 }
 
 export type RepoOperationStage =

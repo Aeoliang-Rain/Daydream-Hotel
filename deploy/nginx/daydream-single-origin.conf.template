@@ -112,8 +112,17 @@ server {
     proxy_set_header X-Gateway-Route "";
     proxy_set_header X-Daydream-Route "";
     proxy_set_header Cookie $daydream_cookie;
+    proxy_set_header X-WEBAUTH-USER "";
+    proxy_set_header X-WEBAUTH-EMAIL "";
+    proxy_set_header X-WEBAUTH-FULLNAME "";
+    proxy_set_header X-Remote-User "";
+    proxy_set_header X-Forwarded-User "";
+    proxy_set_header X-Forgejo-Login-Ticket "";
+    proxy_set_header X-Catalog-Service "";
     location ^~ /api/v1/internal/ { return 404; }
     location ^~ /internal/ { return 404; }
+    @@FORGE_INTERNAL_LOCATION@@
+    @@FORGE_LOGIN_LOCATION@@
     location = /_share-target { client_max_body_size 1k; access_log off; return 405; }
     location = /.well-known/daydream-native-oidc/callback { access_log off; return 404; }
     location = /api/v1/catalog/packages/quarantine-upload {
@@ -153,5 +162,25 @@ server {
     location / {
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
+        proxy_set_header Host $daydream_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
+        proxy_set_header Via "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Internal-Proxy-Secret $daydream_internal_secret;
+        proxy_set_header X-Gateway-Route "";
+        proxy_set_header X-Daydream-Route "";
+        proxy_set_header Cookie $daydream_cookie;
+        proxy_set_header X-WEBAUTH-USER "";
+        proxy_set_header X-WEBAUTH-EMAIL "";
+        proxy_set_header X-WEBAUTH-FULLNAME "";
+        proxy_set_header X-Remote-User "";
+        proxy_set_header X-Forwarded-User "";
+        proxy_set_header X-Forgejo-Login-Ticket "";
+        proxy_set_header X-Catalog-Service "";
     }
 }

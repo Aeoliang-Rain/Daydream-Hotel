@@ -41,7 +41,9 @@ import {
   MessageBarTitle,
   ProgressBar,
   Spinner,
+  Switch,
 } from "@fluentui/react-components";
+import { EyeOffRegular, EyeRegular } from "@fluentui/react-icons";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
 const names = { platform: "平台", git: "Git", auth: "身份源" };
@@ -52,6 +54,12 @@ const SERVICE_LABELS: Record<ServiceKey, string> = {
   auth: "身份服务",
   git: "代码托管",
 };
+
+function maskDiscoveredHeaderValue(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= 4) return "••••";
+  return `${trimmed.slice(0, 2)}••••${trimmed.slice(-2)}`;
+}
 
 type HttpWarningEntry = { label: string; url: string };
 type PendingHttpSave = {
@@ -403,9 +411,14 @@ function ConnectionSettings({
   const [actionError, setActionError] = useState<string | null>(null);
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [headers, setHeaders] = useState<HeaderMap>(() => cloneHeaders());
-  const [showAdvanced, setShowAdvanced] = useState(true);
-  const [showHeaders, setShowHeaders] = useState(true);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [probeResult, setProbeResult] = useState<InstanceProbeResult | null>(null);
+  const [discoveredHeaders, setDiscoveredHeaders] = useState<ServiceCustomHeaders | null>(null);
+  const [probedUrl, setProbedUrl] = useState("");
+  const [overrideAuth, setOverrideAuth] = useState(false);
+  const [overrideGit, setOverrideGit] = useState(false);
+  const [overrideIssuer, setOverrideIssuer] = useState(false);
+  const [revealedHeaders, setRevealedHeaders] = useState<Set<string>>(() => new Set());
   const [pendingHttp, setPendingHttp] = useState<PendingHttpSave | null>(null);
   const [confirmedHttp, setConfirmedHttp] = useState("");
   const [dismissedHttp, setDismissedHttp] = useState<DismissedHttp | null>(null);
@@ -434,9 +447,13 @@ function ConnectionSettings({
     if (!snapshot) return;
     setForm(formFromProfile(snapshot.profile));
     setHeaders(cloneHeaders(snapshot.profile.customHeaders));
-    setShowAdvanced(!snapshot.instanceId);
-    setShowHeaders(true);
+    setShowAdvanced(false);
     setProbeResult(null);
+    setDiscoveredHeaders(null);
+    setProbedUrl("");
+    setOverrideAuth(false);
+    setOverrideGit(false);
+    setOverrideIssuer(false);
     setActionError(null);
   }, [snapshot]);
 
@@ -470,6 +487,11 @@ function ConnectionSettings({
 
   function updateForm(field: keyof FormValues, value: string) {
     setForm((previous) => ({ ...previous, [field]: value }) as FormValues);
+    if (field === "platform" && value.trim() !== probedUrl) {
+      setProbeResult(null);
+      setDiscoveredHeaders(null);
+      setProbedUrl("");
+    }
   }
 
   function updateHeader(
@@ -531,10 +553,14 @@ function ConnectionSettings({
         [service]: [...rows, createHeaderRow("X-Gateway-Route", service)],
       } as HeaderMap;
     });
-    setShowHeaders(true);
+    setShowAdvanced(true);
   }
 
-  function applyProbeResult(result: InstanceProbeResult, entryUrl: string) {
+  function mergeProbeForm(
+    previous: FormValues,
+    result: InstanceProbeResult,
+    entryUrl: string,
+  ): FormValues {
     const discovered = result.discoveredServices;
     const rootPin = result.catalog?.rootPublicKey;
     const clearPin = Boolean(result.catalog && !rootPin);
@@ -545,7 +571,7 @@ function ConnectionSettings({
       discovered?.platformOrigin === discovered?.authOrigin &&
       discovered?.authOrigin === discovered?.gitOrigin &&
       normalizeBase(entryUrl) !== normalizeBase(discovered?.platformOrigin);
-    setForm((previous) => ({
+    return {
       id: result.instanceId ?? previous.id,
       name: previous.name.trim() || result.instanceId || entryUrl || previous.name,
       platform: isSingleOriginMapped
@@ -561,7 +587,15 @@ function ConnectionSettings({
       kid: rootPin?.kid ?? (clearPin ? "" : previous.kid),
       key: rootPin?.publicKeyBase64 ?? (clearPin ? "" : previous.key),
       pin: rootPin?.sha256Fingerprint ?? (clearPin ? "" : previous.pin),
-    }));
+    };
+  }
+
+  function applyProbeResult(result: InstanceProbeResult, entryUrl: string): FormValues {
+    const merged = mergeProbeForm(form, result, entryUrl);
+    setForm(merged);
+    setDiscoveredHeaders(result.discoveredCustomHeaders ?? null);
+    setProbedUrl(entryUrl.trim());
+    return merged;
   }
 
   async function saveProfile(next: InstanceProfile, expectedGeneration: number) {
@@ -673,11 +707,13 @@ function ConnectionSettings({
     setBusy(true);
     setActionError(null);
     setProbeResult(null);
+    setDiscoveredHeaders(null);
+    setProbedUrl("");
     try {
       const overrides: { authOrigin?: string; gitOrigin?: string; oidcIssuerUrl?: string } = {};
-      if (form.auth.trim()) overrides.authOrigin = form.auth.trim();
-      if (form.git.trim()) overrides.gitOrigin = form.git.trim();
-      if (form.issuer.trim()) overrides.oidcIssuerUrl = form.issuer.trim();
+      if (overrideAuth && form.auth.trim()) overrides.authOrigin = form.auth.trim();
+      if (overrideGit && form.git.trim()) overrides.gitOrigin = form.git.trim();
+      if (overrideIssuer && form.issuer.trim()) overrides.oidcIssuerUrl = form.issuer.trim();
       const result = await host.probeInstance(generation, {
         entryUrl,
         overrides,
@@ -701,35 +737,118 @@ function ConnectionSettings({
     }
   }
 
-  async function handleSwitchById() {
+  async function handlePrimary() {
     if (!host || busy) return;
-    const id = form.id.trim();
-    if (!id) {
-      setActionError("请填写要切换的实例 ID");
+    if (signedIn) {
+      // 已登录保存配置：沿用表单提交逻辑
+      const formElement = document.getElementById("connection-form") as HTMLFormElement | null;
+      if (formElement) formElement.requestSubmit();
+      return;
+    }
+    const entryUrl = form.platform.trim();
+    if (!entryUrl) {
+      setActionError("请先输入服务器 URL");
+      return;
+    }
+    const built = buildCustomHeaders(headers);
+    if ("error" in built) {
+      setActionError(built.error);
       return;
     }
     setBusy(true);
     setActionError(null);
-    try {
-      const saved = await host.switchInstance(id, generation);
-      if (saved) setSnapshot((previous) => newerSnapshot(previous, saved));
-    } catch (error) {
-      const message = connectionErrorMessage(error, "无法切换到指定实例，请检查实例 ID");
-      setActionError(message);
-      toast.error(message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleLogin() {
-    if (!host || busy || !instanceId) return;
-    setBusy(true);
-    setActionError(null);
     onLoginError?.(null);
     try {
-      const saved = await host.startOidcLogin(instanceId, generation);
+      let result = probeResult && probedUrl === entryUrl ? probeResult : null;
+      if (!result || !result.ok) {
+        setProbeResult(null);
+        setDiscoveredHeaders(null);
+        setProbedUrl("");
+        const overrides: { authOrigin?: string; gitOrigin?: string; oidcIssuerUrl?: string } = {};
+        if (overrideAuth && form.auth.trim()) overrides.authOrigin = form.auth.trim();
+        if (overrideGit && form.git.trim()) overrides.gitOrigin = form.git.trim();
+        if (overrideIssuer && form.issuer.trim()) overrides.oidcIssuerUrl = form.issuer.trim();
+        result = await host.probeInstance(generation, {
+          entryUrl,
+          overrides,
+          customHeaders: built.headers,
+          checkServices: true,
+        });
+        setProbeResult(result);
+        if (!result.ok) {
+          const message = "连接测试未通过，请先测试连接并修正配置";
+          if (onLoginError) onLoginError(message);
+          else setActionError(message);
+          return;
+        }
+      }
+      const merged = form;
+      const nextForm: FormValues = {
+        ...merged,
+        id: result.instanceId ?? merged.id,
+        name: merged.name.trim() || result.instanceId || entryUrl,
+        platform: entryUrl,
+        git: merged.git.trim() || result.discoveredServices?.gitOrigin || entryUrl,
+        auth: merged.auth.trim() || result.discoveredServices?.authOrigin || entryUrl,
+        issuer: merged.issuer.trim() || result.oidcIssuerUrl || "",
+        kid: result.catalog?.rootPublicKey?.kid ?? merged.kid,
+        key: result.catalog?.rootPublicKey?.publicKeyBase64 ?? merged.key,
+        pin: result.catalog?.rootPublicKey?.sha256Fingerprint ?? merged.pin,
+      };
+      const id = nextForm.id.trim();
+      const services = {
+        platformOrigin: nextForm.platform.trim(),
+        gitOrigin: nextForm.git.trim(),
+        authOrigin: nextForm.auth.trim(),
+      };
+      const oidcIssuerUrl = nextForm.issuer.trim();
+      if (
+        !id ||
+        !services.platformOrigin ||
+        !services.gitOrigin ||
+        !services.authOrigin ||
+        !oidcIssuerUrl
+      ) {
+        setActionError("探测结果缺少实例或服务信息，请展开高级选项核对");
+        return;
+      }
+      try {
+        validateDistinctHttpsServices(services, oidcIssuerUrl);
+      } catch {
+        setActionError("服务地址格式无效，请填写有效的 HTTP 或 HTTPS URL");
+        return;
+      }
+      const next: InstanceProfile = {
+        instanceId: id,
+        displayName: nextForm.name.trim() || id,
+        services,
+        oidcIssuerUrl,
+        catalogRootPublicKeys:
+          nextForm.kid.trim() && nextForm.key.trim() && nextForm.pin.trim()
+            ? [
+                {
+                  kid: nextForm.kid.trim(),
+                  publicKeyBase64: nextForm.key.trim(),
+                  sha256Fingerprint: nextForm.pin.trim(),
+                },
+              ]
+            : [],
+        customHeaders: built.headers,
+      };
+      const entries = insecureServices(next);
+      if (entries.length > 0) {
+        setPendingHttp({ generation, profile: next, entries });
+        return;
+      }
+      const saved = await host.saveInstanceProfile(generation, next);
       if (saved) setSnapshot((previous) => newerSnapshot(previous, saved));
+      const loginGeneration = saved?.connectionGeneration ?? generation;
+      const savedProfile = saved?.profile ?? next;
+      setForm(formFromProfile(savedProfile));
+      setProbeResult(result);
+      applyProbeResult(result, entryUrl);
+      const started = await host.startOidcLogin(savedProfile.instanceId, loginGeneration);
+      if (started) setSnapshot((previous) => newerSnapshot(previous, started));
     } catch (error) {
       const message = loginErrorMessage(error);
       if (onLoginError) onLoginError(message);
@@ -800,6 +919,11 @@ function ConnectionSettings({
         (status) => status?.status === "unprobed_external_origin",
       )
     : false;
+  const discoveredRows = discoveredHeaders
+    ? SERVICE_KEYS.flatMap((service) =>
+        (discoveredHeaders[service] ?? []).map((header) => ({ service, header })),
+      )
+    : [];
 
   return (
     <>
@@ -841,17 +965,11 @@ function ConnectionSettings({
       )}
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle>配置实例</CardTitle>
-              <Badge variant="secondary">{mode === "settings" ? "连接与实例" : "首次引导"}</Badge>
-            </div>
-            {profile.displayName && <Badge variant="outline">{profile.displayName}</Badge>}
-          </div>
+          <CardTitle>{signedIn ? "连接配置" : "登录到实例"}</CardTitle>
           <CardDescription>
-            {instanceId
-              ? `当前实例：${profile.displayName || instanceId}`
-              : "输入入口 URL，测试连接并自动发现，或手动填写后保存并连接。"}
+            {signedIn
+              ? "输入服务器 URL 后可测试连接；高级选项用于自定义请求头、服务地址覆盖与目录信任锚点。"
+              : "输入服务器 URL，测试连接并登录。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4 text-sm">
@@ -899,108 +1017,42 @@ function ConnectionSettings({
               <MessageBarBody>{actionError}</MessageBarBody>
             </MessageBar>
           )}
-          {instanceId && (
-            <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold">当前实例</span>
-                <div className="flex flex-wrap items-center gap-2">
-                  {snapshot.channel && (
-                    <Badge variant="outline">
-                      {snapshot.channel === "preview" ? "Preview" : "Stable"}
-                    </Badge>
-                  )}
-                  {snapshot.appVersion && (
-                    <Badge variant="secondary">版本 {snapshot.appVersion}</Badge>
-                  )}
-                </div>
-              </div>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                <dt className="text-muted-foreground">实例 ID</dt>
-                <dd className="break-all">{instanceId}</dd>
-                <dt className="text-muted-foreground">平台服务</dt>
-                <dd className="break-all">{profile.services.platformOrigin}</dd>
-                <dt className="text-muted-foreground">代码托管</dt>
-                <dd className="break-all">{profile.services.gitOrigin}</dd>
-                <dt className="text-muted-foreground">身份服务</dt>
-                <dd className="break-all">{profile.services.authOrigin}</dd>
-                <dt className="text-muted-foreground">OIDC 签发者</dt>
-                <dd className="break-all">{profile.oidcIssuerUrl}</dd>
-                <dt className="text-muted-foreground">目录公钥</dt>
-                <dd className="break-all">
-                  {pin ? `${pin.kid} · ${pin.sha256Fingerprint}` : "尚未配置"}
-                </dd>
-              </dl>
-            </div>
-          )}
-          {!signedIn && (
-            <div className="space-y-3 rounded-md border border-border p-3">
-              <div className="space-y-1">
-                <h3 className="text-sm font-semibold">应用内登录</h3>
-                <p className="text-xs text-muted-foreground">
-                  在当前客户端窗口内前往身份服务完成登录，凭据仅保存在系统凭据库。
-                </p>
-              </div>
-              <Button
-                type="button"
-                disabled={busy || oldHttpUnconfirmed || !instanceId}
-                onClick={() => void handleLogin()}
-              >
-                前往身份服务登录（应用内窗口）
-              </Button>
-              {!instanceId && (
-                <p className="text-xs text-muted-foreground">
-                  请先保存并连接一个实例，再前往身份服务登录。
-                </p>
-              )}
-            </div>
-          )}
-          {!signedIn && instanceId && (
-            <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
-              <h3 className="text-sm font-semibold">本机凭据</h3>
-              <p className="text-xs text-muted-foreground">
-                如果本机残留凭据或上次注销未确认，可在此独立重试注销和本机清理，不影响上方登录操作。
-              </p>
+          <form
+            id="connection-form"
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (signedIn) void handleSubmit(event);
+              else void handlePrimary();
+            }}
+          >
+            <Field label="服务器 URL">
+              <Input
+                id="platform"
+                name="platform"
+                placeholder="https://app.example.com"
+                value={form.platform}
+                onChange={(event) => updateForm("platform", event.target.value)}
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy || oldHttpUnconfirmed}
-                onClick={() => void handleLocalCleanup()}
+                disabled={busy || !form.platform.trim()}
+                onClick={() => void handleProbe()}
               >
-                清理本机凭据 / 重试注销
+                测试连接
+              </Button>
+              <Button
+                type="submit"
+                disabled={busy || oldHttpUnconfirmed || (!signedIn && !form.platform.trim())}
+              >
+                {signedIn ? "保存并连接" : "登录"}
               </Button>
             </div>
-          )}
-          <form className="space-y-4" onSubmit={(event) => void handleSubmit(event)}>
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold">连接服务器</h3>
-                  <p className="text-xs text-muted-foreground">
-                    输入入口 URL 后测试连接并自动发现平台、身份服务、代码托管与目录公钥信息。
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy || !form.platform.trim()}
-                  onClick={() => void handleProbe()}
-                >
-                  测试连接并自动发现
-                </Button>
-              </div>
-              <div className="space-y-1">
-                <label htmlFor="platform" className="block text-xs font-medium">
-                  入口 URL（平台服务地址）
-                </label>
-                <Input
-                  id="platform"
-                  name="platform"
-                  placeholder="https://app.example.com"
-                  value={form.platform}
-                  onChange={(event) => updateForm("platform", event.target.value)}
-                />
-              </div>
-              {probeResult && (
+            {probeResult && (
+              <div className="space-y-2 rounded-md border border-border p-3">
                 <MessageBar intent={probeResult.ok ? "success" : "error"}>
                   <MessageBarBody>
                     <MessageBarTitle>
@@ -1015,12 +1067,20 @@ function ConnectionSettings({
                     </div>
                     {hasUnprobed && (
                       <p className="pt-1 text-xs">
-                        身份服务或代码托管位于外部源，未自动发起探测。可在下方高级区填写独立地址后重新测试连接。
+                        身份服务或代码托管位于外部源，未自动发起探测。可在高级选项中填写独立地址后重新测试连接。
                       </p>
                     )}
-                    {probeResult.ok && probeResult.discoveredServices && (
+                    {probeResult.ok && (
                       <p className="pt-1 text-xs">
-                        已发现服务地址，并自动回填实例 ID、服务地址、OIDC 发行者与目录公钥信息。
+                        {[
+                          probeResult.instanceId ? `实例：${probeResult.instanceId}` : "",
+                          probeResult.discoveredServices ? "已发现服务地址" : "",
+                          discoveredRows.length > 0
+                            ? `服务端下发请求头：${discoveredRows.length} 个`
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join("；")}
                       </p>
                     )}
                     {probeResult.ok && (
@@ -1032,226 +1092,323 @@ function ConnectionSettings({
                     )}
                   </MessageBarBody>
                 </MessageBar>
-              )}
-            </div>
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold">自定义请求头</h3>
-                  <p className="text-xs text-muted-foreground">
-                    URL 高阶额外信息：按服务分组管理不限数量的请求头，可用于同域单入口网关路由。
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-expanded={showHeaders}
-                  onClick={() => setShowHeaders((value) => !value)}
-                >
-                  {showHeaders ? "收起自定义请求头" : "展开自定义请求头"}
-                </Button>
               </div>
-              <div hidden={!showHeaders} className="space-y-3">
-                {SERVICE_KEYS.map((service) => (
-                  <div
-                    key={service}
-                    className="space-y-2 rounded-md border border-border bg-secondary/40 p-3"
-                  >
+            )}
+          </form>
+          <div className="space-y-3">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-expanded={showAdvanced}
+              aria-controls="connection-advanced"
+              onClick={() => setShowAdvanced((value) => !value)}
+            >
+              {showAdvanced ? "收起高级选项" : "展开高级选项"}
+            </Button>
+            {showAdvanced && (
+              <div
+                id="connection-advanced"
+                className="space-y-4 rounded-md border border-border p-3 text-sm"
+              >
+                {instanceId && (
+                  <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold">
-                        {SERVICE_LABELS[service]}请求头（{service}）
-                      </span>
+                      <span className="text-xs font-semibold">当前实例</span>
                       <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => applyGatewayRoutePreset(service)}
-                        >
-                          {`填充 X-Gateway-Route（${service}）`}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => addHeaderRow(service)}
-                        >
-                          添加请求头
-                        </Button>
+                        {snapshot.channel && (
+                          <Badge variant="outline">
+                            {snapshot.channel === "preview" ? "Preview" : "Stable"}
+                          </Badge>
+                        )}
+                        {snapshot.appVersion && (
+                          <Badge variant="secondary">版本 {snapshot.appVersion}</Badge>
+                        )}
                       </div>
                     </div>
-                    {headers[service].length === 0 ? (
-                      <p className="text-xs text-muted-foreground">未配置请求头</p>
-                    ) : (
-                      <div className="space-y-2">
-                        {headers[service].map((header) => (
-                          <div key={header.id} className="flex flex-wrap items-center gap-2">
-                            <div className="min-w-40 flex-1">
-                              <Input
-                                aria-label={`${SERVICE_LABELS[service]}请求头名称`}
-                                placeholder="Header 名称"
-                                value={header.name}
-                                onChange={(event) =>
-                                  updateHeader(service, header.id, "name", event.target.value)
-                                }
-                              />
-                            </div>
-                            <div className="min-w-40 flex-1">
-                              <Input
-                                aria-label={`${SERVICE_LABELS[service]}请求头值`}
-                                placeholder="Header 值"
-                                value={header.value}
-                                onChange={(event) =>
-                                  updateHeader(service, header.id, "value", event.target.value)
-                                }
-                              />
-                            </div>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => removeHeaderRow(service, header.id)}
-                            >
-                              移除
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                      <dt className="text-muted-foreground">实例 ID</dt>
+                      <dd className="break-all">{instanceId}</dd>
+                      <dt className="text-muted-foreground">平台服务</dt>
+                      <dd className="break-all">{profile.services.platformOrigin}</dd>
+                      <dt className="text-muted-foreground">代码托管</dt>
+                      <dd className="break-all">{profile.services.gitOrigin}</dd>
+                      <dt className="text-muted-foreground">身份服务</dt>
+                      <dd className="break-all">{profile.services.authOrigin}</dd>
+                      <dt className="text-muted-foreground">OIDC 签发者</dt>
+                      <dd className="break-all">{profile.oidcIssuerUrl}</dd>
+                      <dt className="text-muted-foreground">目录公钥</dt>
+                      <dd className="break-all">
+                        {pin ? `${pin.kid} · ${pin.sha256Fingerprint}` : "尚未配置"}
+                      </dd>
+                    </dl>
                   </div>
-                ))}
-              </div>
-            </div>
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold">添加、更新或切换实例</h3>
+                )}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="实例 ID">
+                    <Input
+                      id="id"
+                      name="id"
+                      value={form.id}
+                      onChange={(event) => updateForm("id", event.target.value)}
+                    />
+                  </Field>
+                  <Field label="实例名称">
+                    <Input
+                      id="name"
+                      name="name"
+                      value={form.name}
+                      onChange={(event) => updateForm("name", event.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold">服务地址覆盖</h3>
                   <p className="text-xs text-muted-foreground">
-                    高级独立地址与目录信任锚点配置；更改配置会结束当前会话。
+                    自动发现的服务地址仅在开启对应覆盖时才作为请求地址提交；关闭时不发送。
+                  </p>
+                  <div className="space-y-2">
+                    <Switch
+                      checked={overrideAuth}
+                      onChange={(_, data) => setOverrideAuth(data.checked)}
+                      label="覆盖 Auth 服务地址"
+                    />
+                    <Input
+                      id="auth"
+                      name="auth"
+                      aria-label="Auth 服务地址"
+                      disabled={!overrideAuth}
+                      placeholder={
+                        probeResult?.discoveredServices?.authOrigin ?? "https://auth.example.com"
+                      }
+                      value={form.auth}
+                      onChange={(event) => updateForm("auth", event.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Switch
+                      checked={overrideGit}
+                      onChange={(_, data) => setOverrideGit(data.checked)}
+                      label="覆盖 Git 服务地址"
+                    />
+                    <Input
+                      id="git"
+                      name="git"
+                      aria-label="Git 服务地址"
+                      disabled={!overrideGit}
+                      placeholder={
+                        probeResult?.discoveredServices?.gitOrigin ?? "https://git.example.com"
+                      }
+                      value={form.git}
+                      onChange={(event) => updateForm("git", event.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Switch
+                      checked={overrideIssuer}
+                      onChange={(_, data) => setOverrideIssuer(data.checked)}
+                      label="覆盖 OIDC 发行者 URL"
+                    />
+                    <Input
+                      id="issuer"
+                      name="issuer"
+                      aria-label="OIDC 发行者 URL"
+                      disabled={!overrideIssuer}
+                      placeholder={
+                        probeResult?.oidcIssuerUrl ?? "https://auth.example.com/auth/v1/"
+                      }
+                      value={form.issuer}
+                      onChange={(event) => updateForm("issuer", event.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold">自定义请求头</h3>
+                    <p className="text-xs text-muted-foreground">
+                      按服务分组管理请求头，可用于同域单入口网关路由。保存时只提交此处的手动配置。
+                    </p>
+                  </div>
+                  {SERVICE_KEYS.map((service) => (
+                    <div
+                      key={service}
+                      className="space-y-2 rounded-md border border-border bg-secondary/40 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold">
+                          {SERVICE_LABELS[service]}请求头（{service}）
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => applyGatewayRoutePreset(service)}
+                          >
+                            {`填充 X-Gateway-Route（${service}）`}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => addHeaderRow(service)}
+                          >
+                            添加请求头
+                          </Button>
+                        </div>
+                      </div>
+                      {headers[service].length === 0 ? (
+                        <p className="text-xs text-muted-foreground">未配置请求头</p>
+                      ) : (
+                        <div className="space-y-2">
+                          {headers[service].map((header) => {
+                            const revealed = revealedHeaders.has(header.id);
+                            return (
+                              <div key={header.id} className="flex flex-wrap items-center gap-2">
+                                <div className="min-w-40 flex-1">
+                                  <Input
+                                    aria-label={`${SERVICE_LABELS[service]}请求头名称`}
+                                    placeholder="Header 名称"
+                                    value={header.name}
+                                    onChange={(event) =>
+                                      updateHeader(service, header.id, "name", event.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="flex min-w-40 flex-1 items-center gap-1">
+                                  <Input
+                                    aria-label={`${SERVICE_LABELS[service]}请求头值`}
+                                    placeholder="Header 值"
+                                    type={revealed ? "text" : "password"}
+                                    value={header.value}
+                                    onChange={(event) =>
+                                      updateHeader(service, header.id, "value", event.target.value)
+                                    }
+                                  />
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-label={revealed ? "隐藏请求头值" : "显示请求头值"}
+                                    onClick={() =>
+                                      setRevealedHeaders((previous) => {
+                                        const next = new Set(previous);
+                                        if (next.has(header.id)) next.delete(header.id);
+                                        else next.add(header.id);
+                                        return next;
+                                      })
+                                    }
+                                  >
+                                    {revealed ? <EyeOffRegular /> : <EyeRegular />}
+                                  </Button>
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => removeHeaderRow(service, header.id)}
+                                >
+                                  移除
+                                </Button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <div className="space-y-2">
+                  <h3 className="text-sm font-semibold">服务端下发（自动）</h3>
+                  <p className="text-xs text-muted-foreground">
+                    以下请求头由服务端探测发现，仅只读展示，不会写入本地配置；同名时手动配置优先。
+                  </p>
+                  {discoveredRows.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">暂无</p>
+                  ) : (
+                    <ul className="space-y-1 rounded-md border border-border p-3 text-xs">
+                      {discoveredRows.map(({ service, header }) => {
+                        const manualWins = headers[service].some(
+                          (manual) =>
+                            manual.name.trim().toLowerCase() === header.name.trim().toLowerCase(),
+                        );
+                        return (
+                          <li
+                            key={`${service}-${header.name}`}
+                            className="flex flex-wrap items-center gap-2"
+                          >
+                            <Badge variant="outline">{SERVICE_LABELS[service]}</Badge>
+                            <span className="font-medium">{header.name}</span>
+                            <span className="break-all text-muted-foreground">
+                              {maskDiscoveredHeaderValue(header.value)}
+                            </span>
+                            {manualWins && <Badge variant="accent">手动优先</Badge>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold">目录信任锚点</h3>
+                    <p className="text-xs text-muted-foreground">
+                      服务地址支持 HTTP 或 HTTPS、路径前缀、内网与 IP 地址；使用 HTTP
+                      将在保存前确认风险。
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="目录密钥 ID">
+                      <Input
+                        id="kid"
+                        name="kid"
+                        value={form.kid}
+                        onChange={(event) => updateForm("kid", event.target.value)}
+                      />
+                    </Field>
+                    <Field label="目录公钥（Base64）">
+                      <Input
+                        id="key"
+                        name="key"
+                        value={form.key}
+                        onChange={(event) => updateForm("key", event.target.value)}
+                      />
+                    </Field>
+                    <div className="sm:col-span-2">
+                      <Field label="从可信渠道核对的 SHA-256 指纹">
+                        <Input
+                          id="pin"
+                          name="pin"
+                          value={form.pin}
+                          onChange={(event) => updateForm("pin", event.target.value)}
+                        />
+                      </Field>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    目录公钥可以留空后直接保存并登录；填写时请完整填写密钥 ID、公钥与 SHA-256 指纹。
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-expanded={showAdvanced}
-                  onClick={() => setShowAdvanced((value) => !value)}
-                >
-                  {showAdvanced ? "收起高级配置" : "展开高级配置"}
-                </Button>
+                {!signedIn && instanceId && (
+                  <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+                    <h3 className="text-sm font-semibold">本机凭据</h3>
+                    <p className="text-xs text-muted-foreground">
+                      如果本机残留凭据或上次注销未确认，可在此独立重试注销和本机清理。
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy || oldHttpUnconfirmed}
+                      onClick={() => void handleLocalCleanup()}
+                    >
+                      清理本机凭据 / 重试注销
+                    </Button>
+                  </div>
+                )}
+                <p className="text-xs text-muted-foreground">更改配置会结束当前会话。</p>
               </div>
-              <div hidden={!showAdvanced} className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label htmlFor="id" className="block text-xs font-medium">
-                    实例 ID
-                  </label>
-                  <Input
-                    id="id"
-                    name="id"
-                    value={form.id}
-                    onChange={(event) => updateForm("id", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="name" className="block text-xs font-medium">
-                    实例名称
-                  </label>
-                  <Input
-                    id="name"
-                    name="name"
-                    value={form.name}
-                    onChange={(event) => updateForm("name", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="git" className="block text-xs font-medium">
-                    Git 服务 URL
-                  </label>
-                  <Input
-                    id="git"
-                    name="git"
-                    value={form.git}
-                    onChange={(event) => updateForm("git", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="auth" className="block text-xs font-medium">
-                    身份源服务 URL
-                  </label>
-                  <Input
-                    id="auth"
-                    name="auth"
-                    value={form.auth}
-                    onChange={(event) => updateForm("auth", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1 sm:col-span-2">
-                  <label htmlFor="issuer" className="block text-xs font-medium">
-                    OIDC 发行者 URL
-                  </label>
-                  <Input
-                    id="issuer"
-                    name="issuer"
-                    value={form.issuer}
-                    onChange={(event) => updateForm("issuer", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="kid" className="block text-xs font-medium">
-                    目录密钥 ID
-                  </label>
-                  <Input
-                    id="kid"
-                    name="kid"
-                    value={form.kid}
-                    onChange={(event) => updateForm("kid", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="key" className="block text-xs font-medium">
-                    目录公钥（Base64）
-                  </label>
-                  <Input
-                    id="key"
-                    name="key"
-                    value={form.key}
-                    onChange={(event) => updateForm("key", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1 sm:col-span-2">
-                  <label htmlFor="pin" className="block text-xs font-medium">
-                    从可信渠道核对的 SHA-256 指纹
-                  </label>
-                  <Input
-                    id="pin"
-                    name="pin"
-                    value={form.pin}
-                    onChange={(event) => updateForm("pin", event.target.value)}
-                  />
-                </div>
-                <p className="text-xs text-muted-foreground sm:col-span-2">
-                  目录公钥可以留空后直接保存并登录；填写时请完整填写密钥 ID、公钥与 SHA-256
-                  指纹。服务地址支持 HTTP 或 HTTPS、路径前缀、内网与 IP 地址；使用 HTTP
-                  将在保存前确认风险。
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button type="submit" disabled={busy}>
-                保存并连接
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy || !form.id.trim()}
-                onClick={() => void handleSwitchById()}
-              >
-                按 ID 切换
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">更改配置会结束当前会话。</p>
-          </form>
+            )}
+          </div>
         </CardContent>
       </Card>
     </>

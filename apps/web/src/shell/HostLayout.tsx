@@ -4,14 +4,15 @@ import {
   PulseRegular as Activity,
   ChevronRightRegular as ChevronRight,
   AppsRegular as LayoutGrid,
+  NavigationRegular as MenuIcon,
   ChatMultipleRegular as MessagesSquare,
   ShieldCheckmarkRegular as ShieldCheck,
   PersonRegular as UserRound,
 } from "@fluentui/react-icons";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
+import { AppMenuProviderState, useAppMenu } from "./AppMenuDrawer.js";
 import { MemberAvatar } from "./MemberAvatar.js";
-import { ThemeMenu } from "./ThemeMenu.js";
 import { formatRelativeTime, useActivityFeedQuery } from "./queries.js";
 import { useRegistry } from "./registry.js";
 
@@ -22,13 +23,14 @@ const NAV_ITEMS = [
   { path: "/account", label: "成员与设置", icon: UserRound },
 ] as const;
 
-export function HostLayout({ children }: { children: ReactNode }) {
+function HostLayoutView({ children }: { children: ReactNode }) {
   const me = useCurrentUser();
   const { members } = useMembers();
   const location = useLocation();
   const registry = useRegistry();
   const getMiniAppBySlug = (slug: string) => registry.data?.plugins.find((p) => p.slug === slug);
   const navigate = useNavigate();
+  const menu = useAppMenu();
 
   const isPreview = import.meta.env.VITE_APP_CHANNEL === "preview";
   const isChatRoute = location.pathname === "/chat";
@@ -37,28 +39,36 @@ export function HostLayout({ children }: { children: ReactNode }) {
   const isLobbyRoute = location.pathname === "/";
 
   return (
-    <div className="flex min-h-dvh flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      {/* 移动端顶部 52px 毛玻璃品牌栏（< 768px） */}
-      <header className="sticky top-0 z-30 flex min-h-13 items-center justify-between gap-2 border-b border-border bg-card/85 px-4 pt-[env(safe-area-inset-top,0px)] backdrop-blur-md md:hidden">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <DaydreamBrandIcon size={16} />
-          </div>
-          <div className="min-w-0">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-sm font-semibold leading-none tracking-[-0.015em]">
-                Daydream Hotel
-              </span>
-              {isPreview && <Badge variant="accent">Preview</Badge>}
+    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground md:flex-row">
+      {/* 移动端顶部品牌栏（< 768px）；公屏路由由 ChatView 自带头部，避免重复标题 */}
+      {!isChatRoute && (
+        <header className="sticky top-0 z-30 flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/85 px-3 pt-[env(safe-area-inset-top,0px)] backdrop-blur-md md:hidden">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => menu?.openMenu()}
+              aria-label="打开导航菜单"
+              aria-haspopup="dialog"
+              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+            >
+              <MenuIcon width={20} height={20} />
+            </button>
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+              <DaydreamBrandIcon size={16} />
             </div>
-            <div className="mt-1 truncate text-xs leading-none text-muted-foreground">
-              创意小程序宿主
+            <div className="min-w-0">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-sm font-semibold leading-none tracking-[-0.015em]">
+                  Daydream Hotel
+                </span>
+                {isPreview && <Badge variant="accent">Preview</Badge>}
+              </div>
+              <div className="mt-1 truncate text-xs leading-none text-muted-foreground">
+                创意小程序宿主
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <ThemeMenu compact />
           <button
             type="button"
             onClick={() => navigate("/account")}
@@ -71,13 +81,13 @@ export function HostLayout({ children }: { children: ReactNode }) {
               size="sm"
             />
           </button>
-        </div>
-      </header>
+        </header>
+      )}
 
       {/* 桌面与平板左侧 224px 导航侧栏（>= 768px） */}
-      <aside className="hidden w-56 shrink-0 flex-col justify-between border-r border-border bg-card p-4 md:sticky md:top-0 md:flex md:h-dvh">
+      <aside className="hidden w-56 shrink-0 flex-col justify-between border-r border-border bg-card px-3 py-4 md:sticky md:top-0 md:flex md:h-dvh">
         <div className="space-y-5">
-          <div className="flex min-w-0 items-center gap-2.5 px-1">
+          <div className="flex min-w-0 items-center gap-2.5 px-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
               <DaydreamBrandIcon size={16} />
             </div>
@@ -122,31 +132,32 @@ export function HostLayout({ children }: { children: ReactNode }) {
           </nav>
         </div>
 
-        <div className="space-y-3 border-t border-border pt-3">
-          <ThemeMenu />
-
-          <div className="flex items-center justify-between gap-2 px-1">
-            <button
-              type="button"
-              onClick={() => navigate("/account")}
-              className="flex min-w-0 items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-secondary cursor-pointer"
-            >
-              <MemberAvatar
-                displayName={me.displayName}
-                avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
-                size="sm"
-              />
-              <div className="min-w-0">
-                <div className="truncate text-xs font-medium text-foreground">{me.displayName}</div>
-                <div className="truncate text-xs text-muted-foreground tabular-nums">
-                  {members.length || 1} 位成员
-                </div>
+        <div className="border-t border-border pt-3">
+          <button
+            type="button"
+            onClick={() => menu?.openMenu()}
+            aria-haspopup="dialog"
+            className="flex min-h-11 w-full items-center gap-2.5 rounded-md px-3 py-2 text-left transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+          >
+            <MemberAvatar
+              displayName={me.displayName}
+              avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
+              size="sm"
+            />
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-foreground">{me.displayName}</div>
+              <div className="truncate text-xs text-muted-foreground tabular-nums">
+                {members.length || 1} 位成员
               </div>
-            </button>
-            <span className="shrink-0 text-muted-foreground" title="成员鉴权已开启">
+            </div>
+            <span
+              className="ml-auto shrink-0 text-muted-foreground"
+              title="成员鉴权已开启"
+              aria-hidden="true"
+            >
               <ShieldCheck width={15} height={15} />
             </span>
-          </div>
+          </button>
         </div>
       </aside>
 
@@ -154,8 +165,8 @@ export function HostLayout({ children }: { children: ReactNode }) {
       <main
         className={
           isChatRoute
-            ? "flex flex-col h-[calc(100dvh-52px)] md:h-dvh p-0 min-h-0 min-w-0 flex-1 overflow-y-auto pb-20 md:pb-0"
-            : "min-w-0 flex-1 p-4 pb-24 md:p-6 md:pb-6"
+            ? "flex h-dvh min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-0"
+            : "min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:p-6"
         }
       >
         {children}
@@ -211,31 +222,14 @@ export function HostLayout({ children }: { children: ReactNode }) {
           )}
         </aside>
       )}
-
-      {/* 移动端底部固定 TabBar（触控高度 >= 48px + 底部安全区） */}
-      <nav
-        aria-label="主导航"
-        className="fixed inset-x-0 bottom-0 z-30 grid min-h-12 grid-cols-4 border-t border-border bg-card/90 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 backdrop-blur-md md:hidden"
-      >
-        {NAV_ITEMS.map((item) => {
-          const IconComp = item.icon;
-          const active = location.pathname === item.path;
-          return (
-            <button
-              key={item.path}
-              type="button"
-              onClick={() => navigate(item.path)}
-              aria-current={active ? "page" : undefined}
-              className={`flex min-h-12 flex-col items-center justify-center gap-1 px-1 text-xs font-medium transition-colors cursor-pointer ${
-                active ? "text-accent" : "text-muted-foreground"
-              }`}
-            >
-              <IconComp width={18} height={18} />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
     </div>
+  );
+}
+
+export function HostLayout({ children }: { children: ReactNode }) {
+  return (
+    <AppMenuProviderState>
+      <HostLayoutView>{children}</HostLayoutView>
+    </AppMenuProviderState>
   );
 }

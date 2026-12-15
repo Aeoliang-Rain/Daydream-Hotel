@@ -43,6 +43,13 @@
       "when": 1797159600005,
       "tag": "0005_stage3_e2ee_public_chat",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797246000006,
+      "tag": "0006_forgejo_window_tickets",
+      "breakpoints": true
     }
   ]
 }

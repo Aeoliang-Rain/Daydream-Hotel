@@ -33,6 +33,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
     location = /api/v1/chat/ws {
@@ -52,6 +53,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
     location = /api/v1/chat/media/upload {
@@ -70,6 +72,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
     location = /api/v1/files/upload {
@@ -88,6 +91,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
     location ^~ /api/v1/storage/ {
@@ -106,6 +110,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
     location ~ ^/api(?:/|$) {
@@ -122,6 +127,7 @@ server {
         proxy_set_header Forwarded "";
         proxy_set_header Via "";
         proxy_set_header X-Internal-Proxy-Secret "@@INTERNAL@@";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@PORT@@;
     }
 }
@@ -139,6 +145,7 @@ server {
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Forwarded "";
         proxy_set_header X-Internal-Proxy-Secret "";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@AUTH_PORT@@;
     }
 }
@@ -148,6 +155,8 @@ server {
     access_log off;
     error_log logs/daydream-error.log crit;
     location ^~ /internal/ { return 404; }
+    @@FORGE_INTERNAL_LOCATION@@
+    @@FORGE_LOGIN_LOCATION@@
     location / {
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -156,6 +165,7 @@ server {
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Forwarded "";
         proxy_set_header X-Internal-Proxy-Secret "";
+        @@FORGE_HEADER_CLEARS@@
         proxy_pass http://127.0.0.1:@@GIT_PORT@@;
     }
 }

@@ -71,77 +71,6 @@ function useServices() {
   });
 }
 
-export function ServiceOrigins() {
-  const { data, error } = useServices();
-  if (!data)
-    return (
-      <output className="block text-xs text-muted-foreground">
-        {error ? "无法验证实例服务地址" : "正在核对服务地址…"}
-      </output>
-    );
-  const native = Boolean(nativeHost());
-  const pins = data.catalogRootPublicKeys ?? [];
-  return (
-    <Card>
-      <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle>实例服务</CardTitle>
-          {data.channel && (
-            <Badge variant={data.channel === "preview" ? "accent" : "secondary"}>
-              {data.channel === "preview" ? "Preview" : "Stable"}
-            </Badge>
-          )}
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 break-all text-xs">
-          {native && (
-            <>
-              <dt>实例 ID</dt>
-              <dd>{data.instanceId || "尚未配置"}</dd>
-            </>
-          )}
-          <dt>平台</dt>
-          <dd>{data.services.platformOrigin || "尚未配置"}</dd>
-          <dt>代码托管</dt>
-          <dd>{data.services.gitOrigin || "尚未配置"}</dd>
-          <dt>身份服务</dt>
-          <dd>{data.services.authOrigin || "尚未配置"}</dd>
-          <dt>OIDC 签发者</dt>
-          <dd>{data.oidcIssuerUrl || "尚未配置"}</dd>
-        </dl>
-        {native && (
-          <div className="space-y-1 text-xs">
-            <div className="font-medium">目录公钥指纹</div>
-            {pins.length === 0 ? (
-              <p className="text-muted-foreground">尚未配置</p>
-            ) : (
-              <ul className="space-y-1">
-                {pins.map((pin) => (
-                  <li key={`${pin.kid}-${pin.sha256Fingerprint}`} className="break-all font-mono">
-                    {pin.kid} · {pin.sha256Fingerprint}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {native && (data.channel || data.appVersion) && (
-          <p className="text-xs text-muted-foreground">
-            客户端通道：
-            {data.channel === "preview"
-              ? "Preview"
-              : data.channel === "stable"
-                ? "Stable"
-                : "未标注"}
-            {data.appVersion ? ` · 版本 ${data.appVersion}` : ""}
-          </p>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => void }) {
   const { data, error } = useServices();
   const host = nativeHost();
@@ -182,7 +111,6 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
             </MessageBar>
           )}
           <Connection signedIn={false} onLoginError={setLoginError} />
-          <ServiceOrigins />
         </>
       ) : (
         <>
@@ -196,7 +124,7 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
           )}
           <Card>
             <CardHeader>
-              <CardTitle>Daydream Hotel · 成员登录</CardTitle>
+              <CardTitle>通过身份服务登录</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               <p className="text-sm text-muted-foreground">
@@ -219,7 +147,6 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
               </Button>
             </CardContent>
           </Card>
-          <ServiceOrigins />
         </>
       )}
     </main>

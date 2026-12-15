@@ -2,6 +2,7 @@ import type { CurrentUserDto, InviteGrantSummary } from "@daydream/contracts";
 import {
   type SafeConnectionSnapshot,
   apiFetch,
+  apiFetchRawJson,
   nativeHost,
   resolveApiUrl,
   useCurrentUser,
@@ -35,6 +36,8 @@ import {
   Radio,
   RadioGroup,
   Spinner,
+  Tab,
+  TabList,
 } from "@fluentui/react-components";
 import {
   BookRegular as BookIcon,
@@ -49,11 +52,9 @@ import {
 } from "@fluentui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from "react";
-import { ServiceOrigins } from "./AuthGate.js";
 import { Connection, DeveloperToolsPanel } from "./Connection.js";
 import { MemberAvatar } from "./MemberAvatar.js";
 import { resetCatalogTrustAnchor } from "./catalog.js";
-import { exportSanitizedDiagnostics } from "./diagnostics.js";
 import { LocalPanel } from "./registry.js";
 import { useShellStore } from "./store.js";
 
@@ -316,7 +317,6 @@ export function AccountView({
   const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
   const [inviteCopyStatus, setInviteCopyStatus] = useState<"copied" | "failed" | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
-  const [diagnosticsStatus, setDiagnosticsStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   const invites = useQuery({
     queryKey: ["invites", me.id],
@@ -334,9 +334,8 @@ export function AccountView({
   });
   const sourceQuery = useQuery({
     queryKey: ["meta", "source"],
-    enabled: host ? typeof host.apiRequest === "function" : true,
     retry: false,
-    queryFn: () => apiFetch<SourceMeta>("/api/v1/meta/source"),
+    queryFn: () => apiFetchRawJson<SourceMeta>("/api/v1/meta/source"),
   });
 
   const updateProfileMutation = useMutation({
@@ -358,41 +357,10 @@ export function AccountView({
     setDisplayName(me.displayName);
   }, [me.displayName]);
 
-  useEffect(() => {
-    const update = () => {
-      let current: (typeof SETTINGS_SECTIONS)[number]["id"] = SETTINGS_SECTIONS[0].id;
-      for (const section of SETTINGS_SECTIONS) {
-        const element = document.getElementById(section.id);
-        if (!element) continue;
-        const rect = element.getBoundingClientRect();
-        if (rect.height === 0 && rect.top === 0 && rect.bottom === 0) continue;
-        if (rect.top <= 160) current = section.id;
-      }
-      setActiveSection(current);
-    };
-    update();
-    window.addEventListener("scroll", update, { passive: true });
-    window.addEventListener("resize", update);
-    return () => {
-      window.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
-    };
-  }, []);
-
   const snapshot = snapshotQuery.data;
   const sourceMeta = readSourceMeta(sourceQuery.data);
   const channel = snapshot?.channel ?? "stable";
   const appVersion = snapshot?.appVersion ?? FALLBACK_APP_VERSION;
-
-  function jumpToSection(id: string) {
-    setActiveSection(id);
-    const target = document.getElementById(id);
-    if (!target) return;
-    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-    if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
-    }
-  }
 
   async function handleAvatarSelect(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -518,466 +486,467 @@ export function AccountView({
     }
   }
 
-  async function handleCopyDiagnostics() {
-    const report = exportSanitizedDiagnostics({
-      source: "settings_about",
-      instanceId: snapshot?.instanceId || null,
-      channel,
-      appVersion,
-      theme,
-    });
-    try {
-      await navigator.clipboard.writeText(report);
-      setDiagnosticsStatus("copied");
-      toast.success("脱敏诊断报告已复制");
-    } catch {
-      setDiagnosticsStatus("failed");
-      toast.error("复制失败，请检查剪贴板权限");
-    }
-  }
-
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-4">
-      <div className="space-y-1">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-6xl flex-col gap-3">
+      <div className="shrink-0 space-y-1">
         <h1 className="text-xl font-semibold tracking-[-0.02em]">设置</h1>
         <p className="text-xs text-muted-foreground">
           管理个人资料、连接实例、外观、成员与开发者工具
         </p>
       </div>
-      <div className="flex flex-col gap-4 md:flex-row md:items-start md:gap-6">
-        <nav
+      <div className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row md:items-stretch md:gap-6">
+        <TabList
+          vertical
           aria-label="设置分区"
-          className="sticky top-13 z-20 -mx-4 flex gap-1 overflow-x-auto border-b border-border bg-background px-4 py-2 md:top-4 md:mx-0 md:w-[200px] md:shrink-0 md:flex-col md:overflow-visible md:rounded-lg md:border md:bg-card md:p-2"
+          selectedValue={activeSection}
+          onTabSelect={(_, data) => setActiveSection(String(data.value))}
+          className="-mx-4 flex shrink-0 !flex-row gap-1 overflow-x-auto border-b border-border bg-background px-4 py-2 md:mx-0 md:w-[200px] md:!flex-col md:overflow-visible md:rounded-lg md:border md:bg-card md:p-2"
         >
           {SETTINGS_SECTIONS.map((section) => {
             const Icon = section.icon;
-            const active = activeSection === section.id;
             return (
-              <button
+              <Tab
                 key={section.id}
-                type="button"
-                onClick={() => jumpToSection(section.id)}
-                aria-current={active ? "true" : undefined}
-                className={`flex h-9 shrink-0 items-center gap-2 rounded-md px-3 text-left text-xs font-medium transition-colors cursor-pointer md:w-full ${
-                  active
-                    ? "bg-secondary text-foreground"
-                    : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                }`}
+                value={section.id}
+                id={`tab-${section.id}`}
+                aria-controls={`panel-${section.id}`}
+                icon={<Icon />}
+                className="shrink-0 justify-start text-xs"
               >
-                <Icon width={15} height={15} />
-                <span>{section.label}</span>
-              </button>
+                {section.label}
+              </Tab>
             );
           })}
-        </nav>
+        </TabList>
 
-        <div className="min-w-0 flex-1 space-y-5">
-          <section id="settings-profile" className="scroll-mt-24 space-y-3">
-            <SectionHeading title="个人资料" description="管理头像、显示昵称与账号身份信息。" />
-            <Card className="p-4">
-              <CardContent className="space-y-4 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3.5">
-                    <MemberAvatar
-                      displayName={me.displayName}
-                      avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
-                      size="lg"
-                    />
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-base font-semibold">{me.displayName}</span>
-                        <Badge mono>@{me.username}</Badge>
-                        <Badge variant={me.role === "admin" ? "accent" : "secondary"}>
-                          {me.role === "admin" ? "平台管理员" : "成员"}
-                        </Badge>
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto md:pr-1">
+          {activeSection === "settings-profile" && (
+            <section
+              id="panel-settings-profile"
+              role="tabpanel"
+              aria-labelledby="tab-settings-profile"
+              className="space-y-3"
+            >
+              <SectionHeading title="个人资料" description="管理头像、显示昵称与账号身份信息。" />
+              <Card className="p-4">
+                <CardContent className="space-y-4 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3.5">
+                      <MemberAvatar
+                        displayName={me.displayName}
+                        avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
+                        size="lg"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-base font-semibold">{me.displayName}</span>
+                          <Badge mono>@{me.username}</Badge>
+                          <Badge variant={me.role === "admin" ? "accent" : "secondary"}>
+                            {me.role === "admin" ? "平台管理员" : "成员"}
+                          </Badge>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          角色：{me.role === "admin" ? "平台管理员 (admin)" : "受邀成员 (member)"}
+                        </p>
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        角色：{me.role === "admin" ? "平台管理员 (admin)" : "受邀成员 (member)"}
-                      </p>
                     </div>
+                    <Badge variant="secondary">
+                      <ShieldCheck width={13} height={13} />
+                      <span>账号与安全</span>
+                    </Badge>
                   </div>
-                  <Badge variant="secondary">
-                    <ShieldCheck width={13} height={13} />
-                    <span>账号与安全</span>
-                  </Badge>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
-                    className="hidden"
-                    aria-label="选择头像文件"
-                    onChange={(event) => void handleAvatarSelect(event)}
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={isUploading || updateProfileMutation.isPending}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <Upload width={14} height={14} />
-                    <span>{isUploading ? "处理并上传中..." : "上传新头像"}</span>
-                  </Button>
-                  {me.avatarFileId && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      className="hidden"
+                      aria-label="选择头像文件"
+                      onChange={(event) => void handleAvatarSelect(event)}
+                    />
                     <Button
                       type="button"
-                      variant="ghost"
-                      disabled={updateProfileMutation.isPending}
-                      onClick={() => void handleRestoreAvatar()}
+                      variant="secondary"
+                      disabled={isUploading || updateProfileMutation.isPending}
+                      onClick={() => fileInputRef.current?.click()}
                     >
-                      恢复首字头像
+                      <Upload width={14} height={14} />
+                      <span>{isUploading ? "处理并上传中..." : "上传新头像"}</span>
                     </Button>
-                  )}
-                </div>
-                {profileError && (
-                  <MessageBar intent="error">
-                    <MessageBarBody>{profileError}</MessageBarBody>
-                  </MessageBar>
-                )}
-                <form
-                  onSubmit={(event) => void handleSaveDisplayName(event)}
-                  className="flex flex-wrap items-end gap-2 sm:flex-nowrap"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <label htmlFor="profile-display-name" className="block text-xs font-medium">
-                      显示昵称
-                    </label>
-                    <Input
-                      id="profile-display-name"
-                      aria-label="显示昵称"
-                      value={displayName}
-                      onChange={(event) => setDisplayName(event.target.value)}
-                      maxLength={48}
-                      placeholder="输入成员显示昵称"
-                    />
+                    {me.avatarFileId && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={updateProfileMutation.isPending}
+                        onClick={() => void handleRestoreAvatar()}
+                      >
+                        恢复首字头像
+                      </Button>
+                    )}
                   </div>
-                  <Button
-                    type="submit"
-                    disabled={
-                      !displayName.trim() ||
-                      displayName.trim() === me.displayName ||
-                      updateProfileMutation.isPending
-                    }
-                    className="shrink-0"
-                  >
-                    保存昵称
-                  </Button>
-                </form>
-              </CardContent>
-            </Card>
-          </section>
-
-          <section id="settings-connection" className="scroll-mt-24 space-y-3">
-            <SectionHeading
-              title="连接与实例"
-              description="查看实例服务地址、实例切换、自定义请求头与目录信任锚点。"
-            />
-            <ServiceOrigins />
-            <Connection signedIn mode="settings" />
-            {host && (
-              <CatalogTrustCard
-                snapshot={snapshot}
-                loading={snapshotQuery.isLoading}
-                failed={snapshotQuery.isError}
-                onRetry={() => void snapshotQuery.refetch()}
-              />
-            )}
-            <Card className="p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <h3 className="text-sm font-semibold">会话与退出</h3>
-                  <p className="text-xs text-muted-foreground">
-                    {host
-                      ? "退出后会清理本机会话并通知服务端注销。"
-                      : "退出后将清除浏览器会话并返回登录页。"}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={loggingOut}
-                  onClick={() => void handleLogout()}
-                >
-                  <LogOut width={14} height={14} />
-                  <span>{loggingOut ? "正在退出..." : "退出登录"}</span>
-                </Button>
-              </div>
-            </Card>
-          </section>
-
-          <section id="settings-appearance" className="scroll-mt-24 space-y-3">
-            <SectionHeading
-              title="外观"
-              description="选择界面主题，切换后立即生效并应用到整个客户端。"
-            />
-            <Card className="p-4">
-              <CardContent className="space-y-3">
-                <RadioGroup
-                  aria-label="外观主题"
-                  layout="horizontal"
-                  value={theme}
-                  onChange={(_, data) => {
-                    if (
-                      data.value === "light" ||
-                      data.value === "dark" ||
-                      data.value === "highContrast"
-                    ) {
-                      setTheme(data.value);
-                    }
-                  }}
-                >
-                  <Radio value="light" label="浅色" />
-                  <Radio value="dark" label="深色" />
-                  <Radio value="highContrast" label="高对比度" />
-                </RadioGroup>
-                <p className="text-xs text-muted-foreground">
-                  当前主题：
-                  {theme === "light" ? "浅色" : theme === "dark" ? "深色" : "高对比度"}
-                </p>
-              </CardContent>
-            </Card>
-          </section>
-
-          <section id="settings-members" className="scroll-mt-24 space-y-3">
-            <SectionHeading
-              title="成员管理"
-              description="查看活跃成员名录；管理员可签发或撤销一次性邀请。"
-            />
-            <Card className="p-4">
-              <CardContent className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Users width={15} height={15} />
-                    <span className="text-sm font-semibold">成员名录</span>
-                  </div>
-                  <Badge variant="secondary">
-                    <span className="tabular-nums">{members.length} 位活跃成员</span>
-                  </Badge>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  各小程序选人、分账与协作组件直接共享此名录
-                </p>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {members.map((member) => (
-                    <div
-                      key={member.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <MemberAvatar
-                          displayName={member.displayName}
-                          avatarUrl={member.avatarUrl}
-                          size="sm"
-                        />
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-foreground">
-                            {member.displayName}
-                          </div>
-                          <div className="truncate font-mono text-muted-foreground">
-                            @{member.username}
-                          </div>
-                        </div>
-                      </div>
-                      <Badge variant={member.role === "admin" ? "accent" : "outline"}>
-                        {member.role === "admin" ? "管理员" : "成员"}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
-              </CardContent>
-            </Card>
-            {me.role === "admin" && (
-              <Card className="p-4">
-                <CardContent className="space-y-4">
-                  <div className="space-y-1">
-                    <h3 className="text-sm font-semibold">一次性邀请</h3>
-                    <p className="text-xs text-muted-foreground">
-                      签发仅可使用一次、绑定受邀主体的邀请代码；仅管理员可见。
-                    </p>
-                  </div>
-                  {inviteError && (
+                  {profileError && (
                     <MessageBar intent="error">
-                      <MessageBarBody>{inviteError}</MessageBarBody>
+                      <MessageBarBody>{profileError}</MessageBarBody>
                     </MessageBar>
                   )}
-                  <form onSubmit={(event) => void issue(event)} className="space-y-3">
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <Field label="受邀主体" required>
-                        <Input
-                          aria-label="受邀主体"
-                          value={targetHint}
-                          onChange={(event) => setTarget(event.target.value)}
-                          placeholder="身份服务中的主体标识"
-                          required
-                        />
-                      </Field>
-                      <Field label="邀请用途" required>
-                        <Input
-                          aria-label="邀请用途"
-                          value={purpose}
-                          onChange={(event) => setPurpose(event.target.value)}
-                          placeholder="邀请用途"
-                          required
-                        />
-                      </Field>
+                  <form
+                    onSubmit={(event) => void handleSaveDisplayName(event)}
+                    className="flex flex-wrap items-end gap-2 sm:flex-nowrap"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <label htmlFor="profile-display-name" className="block text-xs font-medium">
+                        显示昵称
+                      </label>
+                      <Input
+                        id="profile-display-name"
+                        aria-label="显示昵称"
+                        value={displayName}
+                        onChange={(event) => setDisplayName(event.target.value)}
+                        maxLength={48}
+                        placeholder="输入成员显示昵称"
+                      />
                     </div>
                     <Button
                       type="submit"
-                      disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
+                      disabled={
+                        !displayName.trim() ||
+                        displayName.trim() === me.displayName ||
+                        updateProfileMutation.isPending
+                      }
+                      className="shrink-0"
                     >
-                      {inviteBusy ? "正在签发..." : "签发邀请"}
+                      保存昵称
                     </Button>
                   </form>
-                  {issued && (
-                    <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
-                      <div className="text-xs font-medium">仅显示一次的邀请代码</div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code className="break-all font-mono text-xs">{issued}</code>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void copyInvite()}
-                        >
-                          复制邀请码
-                        </Button>
-                      </div>
-                      {inviteCopyStatus === "copied" && (
-                        <output className="block text-xs text-muted-foreground">
-                          已复制邀请码
-                        </output>
-                      )}
-                      {inviteCopyStatus === "failed" && (
-                        <output className="block text-xs text-destructive">
-                          复制失败，请手动选择邀请码复制
-                        </output>
-                      )}
-                    </div>
-                  )}
-                  <div className="space-y-2">
-                    {(invites.data ?? []).length === 0 ? (
-                      <p className="text-xs text-muted-foreground">暂无邀请记录</p>
-                    ) : (
-                      (invites.data ?? []).map((invite) => (
-                        <div
-                          key={invite.inviteId}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="truncate font-medium">{invite.purpose}</div>
-                            <div className="truncate font-mono text-muted-foreground">
-                              {invite.targetHint}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            {invite.revokedAt ? (
-                              <Badge variant="outline">已撤销</Badge>
-                            ) : invite.consumedAt ? (
-                              <Badge variant="outline">已使用</Badge>
-                            ) : (
-                              <>
-                                <Badge variant="accent">可使用</Badge>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={revokeBusyId === invite.inviteId}
-                                  onClick={() => void revokeInvite(invite.inviteId)}
-                                >
-                                  {revokeBusyId === invite.inviteId ? "正在撤销..." : "撤销"}
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
                 </CardContent>
               </Card>
-            )}
-          </section>
+            </section>
+          )}
 
-          <section id="settings-developer" className="scroll-mt-24 space-y-3">
-            <SectionHeading
-              title="开发者工具"
-              description="桌面端仓库与代码托管工具，以及当前会话内的本地开发沙盒调试包管理。"
-            />
-            {host && <DeveloperToolsPanel />}
-            <LocalPanel />
-          </section>
-
-          <section id="settings-about" className="scroll-mt-24 space-y-3">
-            <SectionHeading
-              title="关于"
-              description="应用版本、开源许可、源码元信息与脱敏诊断报告。"
-            />
-            <Card className="p-4">
-              <CardContent className="space-y-4 text-sm">
+          {activeSection === "settings-connection" && (
+            <section
+              id="panel-settings-connection"
+              role="tabpanel"
+              aria-labelledby="tab-settings-connection"
+              className="space-y-3"
+            >
+              <SectionHeading
+                title="连接与实例"
+                description="查看实例服务地址、实例切换、自定义请求头与目录信任锚点。"
+              />
+              <Connection signedIn mode="settings" />
+              {host && (
+                <CatalogTrustCard
+                  snapshot={snapshot}
+                  loading={snapshotQuery.isLoading}
+                  failed={snapshotQuery.isError}
+                  onRetry={() => void snapshotQuery.refetch()}
+                />
+              )}
+              <Card className="p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                      <DaydreamBrandIcon size={20} />
-                    </div>
-                    <div className="space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold">Daydream Hotel</span>
-                        <Badge variant={channel === "preview" ? "accent" : "secondary"}>
-                          {channel === "preview" ? "Preview" : "Stable"}
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-muted-foreground">版本 {appVersion}</p>
-                    </div>
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold">会话与退出</h3>
+                    <p className="text-xs text-muted-foreground">
+                      {host
+                        ? "退出后会清理本机会话并通知服务端注销。"
+                        : "退出后将清除浏览器会话并返回登录页。"}
+                    </p>
                   </div>
                   <Button
                     type="button"
                     variant="outline"
-                    onClick={() => void handleCopyDiagnostics()}
+                    disabled={loggingOut}
+                    onClick={() => void handleLogout()}
                   >
-                    复制脱敏诊断报告
+                    <LogOut width={14} height={14} />
+                    <span>{loggingOut ? "正在退出..." : "退出登录"}</span>
                   </Button>
                 </div>
-                {diagnosticsStatus === "copied" && (
-                  <MessageBar intent="success">
-                    <MessageBarBody>脱敏诊断报告已复制到剪贴板。</MessageBarBody>
-                  </MessageBar>
-                )}
-                {diagnosticsStatus === "failed" && (
-                  <MessageBar intent="error">
-                    <MessageBarBody>复制失败，请检查剪贴板权限后重试。</MessageBarBody>
-                  </MessageBar>
-                )}
-                <Divider />
-                <div className="space-y-2">
-                  <h3 className="text-sm font-semibold">开源许可与源码元信息</h3>
-                  {sourceQuery.isLoading ? (
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <Spinner size="tiny" />
-                      <span>正在读取源码元信息…</span>
+              </Card>
+            </section>
+          )}
+
+          {activeSection === "settings-appearance" && (
+            <section
+              id="panel-settings-appearance"
+              role="tabpanel"
+              aria-labelledby="tab-settings-appearance"
+              className="space-y-3"
+            >
+              <SectionHeading
+                title="外观"
+                description="选择界面主题，切换后立即生效并应用到整个客户端。"
+              />
+              <Card className="p-4">
+                <CardContent className="space-y-3">
+                  <RadioGroup
+                    aria-label="外观主题"
+                    layout="horizontal"
+                    value={theme}
+                    onChange={(_, data) => {
+                      if (
+                        data.value === "light" ||
+                        data.value === "dark" ||
+                        data.value === "highContrast"
+                      ) {
+                        setTheme(data.value);
+                      }
+                    }}
+                  >
+                    <Radio value="light" label="浅色" />
+                    <Radio value="dark" label="深色" />
+                    <Radio value="highContrast" label="高对比度" />
+                  </RadioGroup>
+                  <p className="text-xs text-muted-foreground">
+                    当前主题：
+                    {theme === "light" ? "浅色" : theme === "dark" ? "深色" : "高对比度"}
+                  </p>
+                </CardContent>
+              </Card>
+            </section>
+          )}
+
+          {activeSection === "settings-members" && (
+            <section
+              id="panel-settings-members"
+              role="tabpanel"
+              aria-labelledby="tab-settings-members"
+              className="space-y-3"
+            >
+              <SectionHeading
+                title="成员管理"
+                description="查看活跃成员名录；管理员可签发或撤销一次性邀请。"
+              />
+              <Card className="p-4">
+                <CardContent className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Users width={15} height={15} />
+                      <span className="text-sm font-semibold">成员名录</span>
                     </div>
-                  ) : sourceQuery.isError || !sourceMeta ? (
-                    <MessageBar intent="warning">
-                      <MessageBarBody>暂时无法读取源码元信息，请稍后重试。</MessageBarBody>
-                    </MessageBar>
-                  ) : (
-                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 break-all text-xs">
-                      <dt className="text-muted-foreground">开源许可</dt>
-                      <dd>{sourceMeta.license ?? "未知"}</dd>
-                      <dt className="text-muted-foreground">源码版本</dt>
-                      <dd>{sourceMeta.version ?? "未知"}</dd>
-                      <dt className="text-muted-foreground">源码根树</dt>
-                      <dd className="font-mono">{sourceMeta.rootTreeOid ?? "未知"}</dd>
-                      <dt className="text-muted-foreground">归档 SHA-256</dt>
-                      <dd className="font-mono">{sourceMeta.sha256 ?? "未知"}</dd>
-                      <dt className="text-muted-foreground">归档路径</dt>
-                      <dd className="font-mono">{sourceMeta.url ?? "未知"}</dd>
-                    </dl>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-          </section>
+                    <Badge variant="secondary">
+                      <span className="tabular-nums">{members.length} 位活跃成员</span>
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    各小程序选人、分账与协作组件直接共享此名录
+                  </p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {members.map((member) => (
+                      <div
+                        key={member.id}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <MemberAvatar
+                            displayName={member.displayName}
+                            avatarUrl={member.avatarUrl}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-foreground">
+                              {member.displayName}
+                            </div>
+                            <div className="truncate font-mono text-muted-foreground">
+                              @{member.username}
+                            </div>
+                          </div>
+                        </div>
+                        <Badge variant={member.role === "admin" ? "accent" : "outline"}>
+                          {member.role === "admin" ? "管理员" : "成员"}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                </CardContent>
+              </Card>
+              {me.role === "admin" && (
+                <Card className="p-4">
+                  <CardContent className="space-y-4">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-semibold">一次性邀请</h3>
+                      <p className="text-xs text-muted-foreground">
+                        签发仅可使用一次、绑定受邀主体的邀请代码；仅管理员可见。
+                      </p>
+                    </div>
+                    {inviteError && (
+                      <MessageBar intent="error">
+                        <MessageBarBody>{inviteError}</MessageBarBody>
+                      </MessageBar>
+                    )}
+                    <form onSubmit={(event) => void issue(event)} className="space-y-3">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <Field label="受邀主体" required>
+                          <Input
+                            aria-label="受邀主体"
+                            value={targetHint}
+                            onChange={(event) => setTarget(event.target.value)}
+                            placeholder="身份服务中的主体标识"
+                            required
+                          />
+                        </Field>
+                        <Field label="邀请用途" required>
+                          <Input
+                            aria-label="邀请用途"
+                            value={purpose}
+                            onChange={(event) => setPurpose(event.target.value)}
+                            placeholder="邀请用途"
+                            required
+                          />
+                        </Field>
+                      </div>
+                      <Button
+                        type="submit"
+                        disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
+                      >
+                        {inviteBusy ? "正在签发..." : "签发邀请"}
+                      </Button>
+                    </form>
+                    {issued && (
+                      <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+                        <div className="text-xs font-medium">仅显示一次的邀请代码</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code className="break-all font-mono text-xs">{issued}</code>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void copyInvite()}
+                          >
+                            复制邀请码
+                          </Button>
+                        </div>
+                        {inviteCopyStatus === "copied" && (
+                          <output className="block text-xs text-muted-foreground">
+                            已复制邀请码
+                          </output>
+                        )}
+                        {inviteCopyStatus === "failed" && (
+                          <output className="block text-xs text-destructive">
+                            复制失败，请手动选择邀请码复制
+                          </output>
+                        )}
+                      </div>
+                    )}
+                    <div className="space-y-2">
+                      {(invites.data ?? []).length === 0 ? (
+                        <p className="text-xs text-muted-foreground">暂无邀请记录</p>
+                      ) : (
+                        (invites.data ?? []).map((invite) => (
+                          <div
+                            key={invite.inviteId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="truncate font-medium">{invite.purpose}</div>
+                              <div className="truncate font-mono text-muted-foreground">
+                                {invite.targetHint}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {invite.revokedAt ? (
+                                <Badge variant="outline">已撤销</Badge>
+                              ) : invite.consumedAt ? (
+                                <Badge variant="outline">已使用</Badge>
+                              ) : (
+                                <>
+                                  <Badge variant="accent">可使用</Badge>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={revokeBusyId === invite.inviteId}
+                                    onClick={() => void revokeInvite(invite.inviteId)}
+                                  >
+                                    {revokeBusyId === invite.inviteId ? "正在撤销..." : "撤销"}
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+            </section>
+          )}
+
+          {activeSection === "settings-developer" && (
+            <section
+              id="panel-settings-developer"
+              role="tabpanel"
+              aria-labelledby="tab-settings-developer"
+              className="space-y-3"
+            >
+              <SectionHeading
+                title="开发者工具"
+                description="桌面端仓库与代码托管工具，以及当前会话内的本地开发沙盒调试包管理。"
+              />
+              {host && <DeveloperToolsPanel />}
+              <LocalPanel />
+            </section>
+          )}
+
+          {activeSection === "settings-about" && (
+            <section
+              id="panel-settings-about"
+              role="tabpanel"
+              aria-labelledby="tab-settings-about"
+              className="space-y-3"
+            >
+              <SectionHeading title="关于" description="应用版本、开源许可与源码元信息。" />
+              <Card className="p-4">
+                <CardContent className="space-y-4 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+                        <DaydreamBrandIcon size={20} />
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold">Daydream Hotel</span>
+                          <Badge variant={channel === "preview" ? "accent" : "secondary"}>
+                            {channel === "preview" ? "Preview" : "Stable"}
+                          </Badge>
+                        </div>
+                        <p className="text-xs text-muted-foreground">版本 {appVersion}</p>
+                      </div>
+                    </div>
+                  </div>
+                  <Divider />
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-semibold">开源许可与源码元信息</h3>
+                    {sourceQuery.isLoading ? (
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Spinner size="tiny" />
+                        <span>正在读取源码元信息…</span>
+                      </div>
+                    ) : sourceQuery.isError || !sourceMeta ? (
+                      <MessageBar intent="warning">
+                        <MessageBarBody>暂时无法读取源码元信息，请稍后重试。</MessageBarBody>
+                      </MessageBar>
+                    ) : (
+                      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 break-all text-xs">
+                        <dt className="text-muted-foreground">开源许可</dt>
+                        <dd>{sourceMeta.license ?? "未知"}</dd>
+                        <dt className="text-muted-foreground">源码版本</dt>
+                        <dd>{sourceMeta.version ?? "未知"}</dd>
+                        <dt className="text-muted-foreground">源码根树</dt>
+                        <dd className="font-mono">{sourceMeta.rootTreeOid ?? "未知"}</dd>
+                        <dt className="text-muted-foreground">归档 SHA-256</dt>
+                        <dd className="font-mono">{sourceMeta.sha256 ?? "未知"}</dd>
+                        <dt className="text-muted-foreground">归档路径</dt>
+                        <dd className="font-mono">{sourceMeta.url ?? "未知"}</dd>
+                      </dl>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            </section>
+          )}
         </div>
       </div>
     </div>

@@ -1,5 +1,4 @@
-import { lstat, statfs, unlink } from "node:fs/promises";
-import { resolve } from "node:path";
+import { statfs, unlink } from "node:fs/promises";
 import type {
   BlobReferenceKey,
   ChatMediaReclaimProvider,
@@ -14,6 +13,7 @@ import type {
 import { sql } from "drizzle-orm";
 import { type Tx, first, readOwner, rows } from "../../db/index.js";
 import { AppException } from "../../lib/http.js";
+import { asStorageBucket, normalizeStoragePath, resolveStoredPath } from "../files/paths.js";
 
 type Lease = {
   receipt_id: string;
@@ -208,8 +208,17 @@ export class StorageQuota implements StorageQuotaService<Tx> {
       worstCaseFinalBytes: o,
       worstCaseThumbnailBytes: t = 0,
       worstCaseStagingBytes: s,
+      storagePath,
     } = i;
     requireValid(authDomain && key);
+    const storedPath =
+      storagePath === undefined
+        ? null
+        : normalizeStoragePath({
+            bucket,
+            blobId: key,
+            storagePath,
+          });
     await lockGlobal(tx, id);
     const old = await first<Lease>(
       tx,
@@ -233,8 +242,8 @@ export class StorageQuota implements StorageQuotaService<Tx> {
     await this.check(pools, bucket, o, t, s);
     const l = await first<Lease>(
       tx,
-      sql`INSERT INTO write_leases(instance_id,user_id,auth_domain,bucket,idempotency_key,accounting_day,original,thumbnail,staging)
- VALUES(${id},${uid},${authDomain},${bucket},${key},${now.day},${o},${t},${s}) RETURNING ${leaseFields}`,
+      sql`INSERT INTO write_leases(instance_id,user_id,auth_domain,bucket,idempotency_key,accounting_day,original,thumbnail,staging,storage_path)
+ VALUES(${id},${uid},${authDomain},${bucket},${key},${now.day},${o},${t},${s},${storedPath}) RETURNING ${leaseFields}`,
     );
     requireValid(l);
     await change(tx, l, o + t, t, s);
@@ -268,6 +277,17 @@ export class StorageQuota implements StorageQuotaService<Tx> {
     const settle = async (part: FinalizeWriteActuals["primaryBlob"], thumb: boolean) => {
       if (!part) return 0;
       const { initialRef: r, blobId: id, actualDiskBytes: size, contentSha256: sha } = part;
+      const storagePath =
+        part.storagePath ??
+        (l.bucket === "app_packages"
+          ? id
+          : l.bucket === "chat_media"
+            ? `chat/${id}`
+            : (l.storage_path ?? undefined));
+      const relativePath =
+        l.bucket === "user_files" && !storagePath
+          ? normalizeStoragePath({ bucket: l.bucket, blobId: id, storagePath: l.storage_path })
+          : normalizeStoragePath({ bucket: l.bucket, blobId: id, storagePath });
       requireValid(
         bytes(size) <= Number(thumb ? l.thumbnail : l.original) &&
           r.instanceId === l.instance_id &&
@@ -280,12 +300,12 @@ export class StorageQuota implements StorageQuotaService<Tx> {
           await first(
             tx,
             sql`SELECT blob_id FROM physical_blobs WHERE blob_id=${id} AND instance_id=${l.instance_id} AND bucket=${l.bucket}
- AND auth_domain=${l.auth_domain} AND thumbnail=${thumb} AND content_sha256=${sha} AND byte_length=${size} AND NOT tombstoned FOR UPDATE`,
+ AND auth_domain=${l.auth_domain} AND thumbnail=${thumb} AND content_sha256=${sha} AND byte_length=${size} AND storage_path=${relativePath} AND NOT tombstoned FOR UPDATE`,
           ),
         );
       } else {
         await tx.execute(sql`INSERT INTO physical_blobs(blob_id,instance_id,auth_domain,bucket,storage_path,content_sha256,byte_length,thumbnail)
- VALUES(${id},${l.instance_id},${l.auth_domain},${l.bucket},${(!thumb && l.storage_path) || id},${sha},${size},${thumb})`);
+ VALUES(${id},${l.instance_id},${l.auth_domain},${l.bucket},${relativePath},${sha},${size},${thumb})`);
       }
       await this.addReference(tx, { ...r, blobId: id });
       return part.deduplicatedExistingBlob ? 0 : size;
@@ -396,6 +416,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
       blobId: id,
       storagePath: b.storage_path,
       byteLength: +b.byte_length,
+      bucket: b.bucket as QuotaBucketKind,
     };
   }
   async releaseReadLease(leaseId: string) {
@@ -424,7 +445,8 @@ export class StorageQuota implements StorageQuotaService<Tx> {
       let t: number;
       let instance: string;
       let bucket: string;
-      let path: string;
+      let rawPath: string | null = null;
+      let blobId = id;
       let lease: Lease | undefined;
       if (p.receipt_id) {
         lease = (await lockedLease(tx, p.receipt_id)).lease;
@@ -433,7 +455,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
         bucket = lease.bucket;
         t = +lease.thumbnail;
         n = +lease.original + t;
-        path = lease.storage_path ?? id;
+        rawPath = lease.storage_path;
       } else {
         const hint = await first<BlobRow>(
           tx,
@@ -451,13 +473,23 @@ export class StorageQuota implements StorageQuotaService<Tx> {
         if (b.active_readers) return unchanged;
         n = +b.byte_length;
         t = b.thumbnail ? n : 0;
-        path = b.storage_path;
+        rawPath = b.storage_path;
+        blobId = b.blob_id;
       }
-      requireValid(/^(?:\d{4}-\d{2}\/)?[\w-]+(?:\.[a-z]+)?$/.test(path));
-      const target = resolve(this.dir, path);
-      for (const part of [this.dir, resolve(target, ".."), target])
-        requireValid(!(await lstat(part).catch(missing))?.isSymbolicLink());
-      await unlink(target).catch(missing);
+      // 租约级 chat_media 待删行的物理文件由 chat/media.ts 统一 unlink，quota 只结算账目；
+      // blob 级待删行按独立 blob id 走 helper 删除（含 chat/<id>）。
+      if (!(lease && bucket === "chat_media")) {
+        requireValid(rawPath);
+        if (bucket === "user_files") blobId = rawPath.split("/")[1]!.replace(/\.[a-z0-9]+$/, "");
+        if (bucket === "app_packages") blobId = rawPath;
+        const target = await resolveStoredPath({
+          uploadDir: this.dir,
+          bucket: asStorageBucket(bucket),
+          blobId,
+          storagePath: bucket === "chat_media" && rawPath === id ? undefined : rawPath,
+        });
+        await unlink(target).catch(missing);
+      }
       if (lease) {
         await change(tx, lease, 0, 0, -Number(lease.staging), 0, 0, -n, -t);
         await tx.execute(sql`UPDATE write_leases SET state='RELEASED' WHERE receipt_id=${id}`);
@@ -512,7 +544,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
     const expired = await rows<{ receipt_id: string; fencing_token: string }>(
       this.db,
       sql`SELECT receipt_id, fencing_token::text FROM write_leases
-      WHERE instance_id=${instanceId} AND bucket='user_files' AND storage_path IS NOT NULL AND state IN ('ACTIVE','FENCED_DRAINING')
+      WHERE instance_id=${instanceId} AND bucket IN ('user_files','app_packages') AND storage_path IS NOT NULL AND state IN ('ACTIVE','FENCED_DRAINING')
       AND expires_at<=clock_timestamp() ORDER BY expires_at LIMIT 50`,
     );
     for (const { receipt_id: id, fencing_token: token } of expired) {

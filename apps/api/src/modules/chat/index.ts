@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import type { KeyTransparencyLogEntry, SealedEpochSenderKeyEnvelope } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import { getCookie } from "hono/cookie";
@@ -110,7 +109,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           );
         }
         if (kind === "media" && (action === "original" || action === "thumbnail") && !tail)
-          return await download(db, a, uuid.parse(id), action === "thumbnail", q);
+          return await download(db, a, uuid.parse(id), action === "thumbnail", q, config.uploadDir);
         if (kind === "devices" && action === "mailbox" && !extra) {
           const since = tail && seq.parse(tail);
           const device = uuid.parse(id);
@@ -209,7 +208,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         );
       }
       if (path === "media/upload") {
-        const response = await upload(db, a, req, join(config.uploadDir, "chat"), q);
+        const response = await upload(db, a, req, config.uploadDir, q);
         return ok(c, response);
       }
       requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
@@ -313,7 +312,7 @@ export async function maintain(db: AppDatabase, services: Services, uploadDir?: 
       and b.part>0 and b.created_at < now()-interval '24 hours'
       and not exists(select 1 from chat_encrypted_key_backups h where h.instance_id=b.instance_id
         and h.user_id=b.user_id and h.archive_id=b.archive_id and h.part=0)`);
-    if (uploadDir) await recoverWrites(tx, i, join(uploadDir, "chat"), q);
+    if (uploadDir) await recoverWrites(tx, i, uploadDir, q);
     return detach(tx, i, q);
   });
   for (const blob of pending) await q.confirmPhysicalUnlinkAndRelease(blob);

@@ -153,13 +153,21 @@ async function exchange(
 export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   const r = createOpenApiRouter();
   r.get("/auth/instance", (c) => {
-    const { instanceId, platformOrigin, gitOrigin, authOrigin, oidcIssuerUrl, registrationPolicy } =
-      c.get("config");
+    const {
+      instanceId,
+      platformOrigin,
+      gitOrigin,
+      authOrigin,
+      oidcIssuerUrl,
+      registrationPolicy,
+      customHeaders,
+    } = c.get("config");
     return ok(c, {
       instanceId,
       services: { platformOrigin, gitOrigin, authOrigin },
       oidcIssuerUrl,
       registrationPolicy,
+      ...(customHeaders !== undefined ? { customHeaders } : {}),
       catalog: options?.catalogPin
         ? { enabled: true as const, rootPublicKey: options.catalogPin }
         : { enabled: false as const },

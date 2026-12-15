@@ -1,5 +1,12 @@
 import type { ErrorCode } from "@daydream/contracts";
-export type DaydreamErrorCode = ErrorCode | "REQUEST_FORBIDDEN" | "SERVICE_UNAVAILABLE" | "TIMEOUT";
+export type DaydreamErrorCode =
+  | ErrorCode
+  | "REQUEST_FORBIDDEN"
+  | "SERVICE_UNAVAILABLE"
+  | "TIMEOUT"
+  | "CONNECTION_CHANGED"
+  | "CATALOG_UNAVAILABLE"
+  | "PROTOCOL_VIOLATION";
 export class DaydreamApiError extends Error {
   public readonly code: DaydreamErrorCode;
   public readonly status: number;

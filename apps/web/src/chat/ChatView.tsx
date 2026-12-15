@@ -15,6 +15,12 @@ import {
   DrawerHeaderTitle,
   Badge as FluentBadge,
   Input,
+  Menu,
+  MenuDivider,
+  MenuItem,
+  MenuList,
+  MenuPopover,
+  MenuTrigger,
   MessageBar,
   MessageBarBody,
   OverlayDrawer,
@@ -35,20 +41,22 @@ import {
   Dismiss20Regular,
   Document20Regular,
   ErrorCircle20Regular,
-  Eye20Regular,
   LockClosed20Regular,
+  NavigationRegular as MenuIcon,
+  MoreHorizontal20Regular,
   Open20Regular,
   Pin20Regular,
   Send20Regular,
   ShieldCheckmark20Regular,
   Star20Filled,
   Star20Regular,
-  ThumbLike20Regular,
 } from "@fluentui/react-icons";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
+import { useAppMenu } from "../shell/AppMenuDrawer.js";
 import { MemberAvatar } from "../shell/MemberAvatar.js";
 import { Markdown } from "./Markdown";
+import { PlainText } from "./PlainText.js";
 import { ChatClient, type View } from "./client";
 import { type Device, safetyBinding } from "./crypto";
 import { placeholder } from "./history";
@@ -62,22 +70,22 @@ type ConnectionInfo = {
 
 function connectionInfo(client?: ChatClient): ConnectionInfo {
   if (!client || client.status === "connecting") {
-    return { label: "正在连接…", spinning: true, error: false };
+    return { label: "连接中", spinning: true, error: false };
   }
   if (client.status === "registering_device") {
-    return { label: "正在注册设备…", spinning: true, error: false };
+    return { label: "注册设备中", spinning: true, error: false };
   }
   if (client.status === "syncing") {
-    return { label: "正在同步消息…", spinning: true, error: false };
+    return { label: "同步中", spinning: true, error: false };
   }
   if (client.status === "online") {
-    return { label: "已加密连接", spinning: false, error: false };
+    return { label: "已加密", spinning: false, error: false };
   }
   if (client.status === "reconnecting") {
-    return { label: "网络重连中…", spinning: true, error: false };
+    return { label: "重连中", spinning: true, error: false };
   }
   return {
-    label: client.statusError || (client.status === "offline" ? "连接已断开" : "连接失败"),
+    label: client.status === "offline" ? "连接已断开" : "连接失败",
     spinning: false,
     error: true,
   };
@@ -171,41 +179,62 @@ function Media({ id, item, evicted }: { id: string; item: Attachment; evicted: b
   const image = item.mediaKind === "image";
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      {image && url && (
-        <button
-          type="button"
-          aria-label={`放大预览 ${item.originalFileName}`}
-          disabled={evicted}
-          onClick={() => setPreviewOpen(true)}
-          className="block max-w-full cursor-pointer overflow-hidden rounded-md border border-border p-0 disabled:cursor-default"
-        >
-          <img src={url} alt={item.originalFileName} className="max-h-48 max-w-full object-cover" />
-        </button>
-      )}
-      <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <Document20Regular className="shrink-0 text-muted-foreground" />
-          <div className="min-w-0">
-            <div className="truncate text-xs font-medium text-foreground">
-              {item.originalFileName}
+      {image ? (
+        <>
+          {url ? (
+            <button
+              type="button"
+              aria-label={`放大预览 ${item.originalFileName}`}
+              disabled={evicted}
+              onClick={() => setPreviewOpen(true)}
+              className="block max-w-full cursor-pointer overflow-hidden rounded-md border border-border p-0 disabled:cursor-default"
+            >
+              <img
+                src={url}
+                alt={item.originalFileName}
+                loading="lazy"
+                className="max-h-48 max-w-full object-cover"
+              />
+            </button>
+          ) : (
+            <div
+              className="flex h-32 w-48 max-w-full items-center justify-center rounded-md border border-border bg-secondary text-xs text-muted-foreground"
+              role="img"
+              aria-label={error ? "图片加载失败" : "正在加载图片"}
+            >
+              {error ? "图片不可用" : <Spinner size="tiny" />}
             </div>
-            <div className="text-xs text-muted-foreground">
-              {formatBytes(item.origCipherSize)}
-              {evicted ? " · 原图已按存储配额策略清理" : ""}
+          )}
+          {evicted && (
+            <span className="text-xs text-muted-foreground">原图已按存储配额策略清理</span>
+          )}
+          {error && <span className="text-xs text-muted-foreground">附件不可用</span>}
+        </>
+      ) : (
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Document20Regular className="shrink-0 text-muted-foreground" />
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-foreground">
+                {item.originalFileName}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {formatBytes(item.origCipherSize)}
+                {evicted ? " · 已按存储配额策略清理" : ""}
+              </div>
             </div>
           </div>
+          <Button
+            size="small"
+            appearance="subtle"
+            icon={<ArrowDown20Regular />}
+            disabled={evicted}
+            onClick={download}
+          >
+            下载
+          </Button>
         </div>
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<ArrowDown20Regular />}
-          disabled={evicted}
-          onClick={download}
-        >
-          下载
-        </Button>
-      </div>
-      {error && <span className="text-xs text-muted-foreground">附件不可用</span>}
+      )}
       {image && (
         <Dialog
           open={previewOpen}
@@ -256,6 +285,7 @@ export default function ChatView() {
   const [client, setClient] = useState<ChatClient>();
   const [, update] = useState(0);
   const [error, setErrorMessage] = useState("");
+  const [securityError, setSecurityError] = useState("");
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -266,16 +296,16 @@ export default function ChatView() {
   const [archiveId, setArchiveId] = useState("");
   const [recovery, setRecovery] = useState<Awaited<ReturnType<ChatClient["unlock"]>>>();
   const [replyId, setReplyId] = useState<string>();
-  const [previewMode, setPreviewMode] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
-  const [hasNew, setHasNew] = useState(false);
+  const [menuMessageId, setMenuMessageId] = useState<string>();
   const [highlightId, setHighlightId] = useState<string>();
   const [connectKey, setConnectKey] = useState(0);
   const { members } = useMembers();
   const navigate = useNavigate();
+  const appMenu = useAppMenu();
   const input = useRef<HTMLInputElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const highlightTimer = useRef<number | undefined>(undefined);
+  const longPressTimer = useRef<number | undefined>(undefined);
   const seenLatest = useRef<string | undefined>(undefined);
   const wasEarlier = useRef(false);
 
@@ -291,7 +321,6 @@ export default function ChatView() {
   const state = history?.state;
   const me = session?.userId;
   const admin = Boolean(session?.admin);
-  const epoch = state?.epoch;
   const devices: Device[] = client && history && state ? client.devices : [];
   const deviceId = client && history && state ? client.device.deviceId : undefined;
   const earlier = client?.earlier;
@@ -331,24 +360,6 @@ export default function ChatView() {
   const memberName = (userId: string) => memberMap.get(userId)?.displayName ?? "未知成员";
   const memberAvatar = (userId: string) => memberMap.get(userId)?.avatarUrl ?? null;
 
-  const scrollLogToBottom = (behavior: ScrollBehavior = "smooth") => {
-    const log = logRef.current;
-    if (!log) return;
-    if (typeof log.scrollTo === "function") {
-      log.scrollTo({ top: log.scrollHeight, behavior });
-    } else {
-      log.scrollTop = log.scrollHeight;
-    }
-  };
-
-  const handleScroll = () => {
-    const log = logRef.current;
-    if (!log) return;
-    const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
-    setAtBottom(bottom);
-    if (bottom && !earlier) setHasNew(false);
-  };
-
   const jumpToMessage = (messageId: string) => {
     const target = document.getElementById(`message-${messageId}`);
     if (!target) return;
@@ -358,14 +369,17 @@ export default function ChatView() {
     highlightTimer.current = window.setTimeout(() => setHighlightId(undefined), 2200);
   };
 
-  const run = async (fn: () => Promise<unknown>) => {
+  const run = async (
+    fn: () => Promise<unknown>,
+    onError: (message: string) => void = setErrorMessage,
+  ) => {
     if (busy) return;
     setBusy(true);
-    setErrorMessage("");
+    onError("");
     try {
       await fn();
     } catch (e) {
-      setErrorMessage(e instanceof Error ? e.message : "操作失败");
+      onError(e instanceof Error ? e.message : "操作失败");
     } finally {
       setBusy(false);
     }
@@ -414,14 +428,10 @@ export default function ChatView() {
       await client?.showLatest();
     });
 
-  const goToLatest = async () => {
-    if (earlier) await showLatestPage();
-    setHasNew(false);
-    scrollLogToBottom("smooth");
-  };
-
   const reconnect = () => {
     setErrorMessage("");
+    setSecurityError("");
+    setMenuMessageId(undefined);
     setShown(undefined);
     setSettings(false);
     setReplyId(undefined);
@@ -429,8 +439,6 @@ export default function ChatView() {
     setArchiveId("");
     setRecovery(undefined);
     setBackups([]);
-    setHasNew(false);
-    setAtBottom(true);
     setClient(undefined);
     setConnectKey((key) => key + 1);
   };
@@ -463,6 +471,8 @@ export default function ChatView() {
       setPass("");
       setFiles([]);
       setSettings(false);
+      setSecurityError("");
+      setMenuMessageId(undefined);
     }
   }, [version]);
 
@@ -478,7 +488,7 @@ export default function ChatView() {
         if (live) setBackups(list);
       },
       () => {
-        if (live) setErrorMessage("读取备份列表失败");
+        if (live) setSecurityError("读取备份列表失败");
       },
     );
     return () => {
@@ -488,7 +498,6 @@ export default function ChatView() {
 
   useEffect(() => {
     if (wasEarlier.current && !earlier) {
-      setHasNew(false);
       const log = logRef.current;
       if (log) log.scrollTop = log.scrollHeight;
     }
@@ -505,17 +514,16 @@ export default function ChatView() {
       return;
     }
     if (previous === latestLastId) return;
-    if (!earlier && atBottom) {
+    if (!earlier) {
       const log = logRef.current;
       if (log) log.scrollTop = log.scrollHeight;
-    } else {
-      setHasNew(true);
     }
-  }, [latestLastId, earlier, atBottom]);
+  }, [latestLastId, earlier]);
 
   useEffect(
     () => () => {
       window.clearTimeout(highlightTimer.current);
+      window.clearTimeout(longPressTimer.current);
     },
     [],
   );
@@ -523,7 +531,7 @@ export default function ChatView() {
   return (
     <>
       <section
-        className="mx-auto flex h-full min-h-[75dvh] max-h-[calc(100dvh-1rem)] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-border bg-background shadow-[var(--shadow-card)]"
+        className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-background"
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -536,75 +544,86 @@ export default function ChatView() {
           }
         }}
       >
-        <header className="flex shrink-0 flex-col gap-2 border-b border-border bg-card px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-              <h1 className="text-lg font-semibold tracking-[-0.015em] text-foreground">
-                加密公屏
-              </h1>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1">
-                  <LockClosed20Regular />
-                  端到端加密 · 纪元 {epoch ?? "—"}
-                </span>
-                <FluentBadge
-                  color={connection.error ? "danger" : connection.spinning ? "warning" : "success"}
-                  appearance="tint"
-                >
-                  {connection.spinning ? (
-                    <Spinner size="tiny" />
-                  ) : connection.error ? (
-                    <ErrorCircle20Regular />
-                  ) : (
-                    <CheckmarkCircle20Regular />
-                  )}
-                  <span className="max-w-56 truncate" title={connection.label}>
-                    {connection.label}
-                  </span>
-                </FluentBadge>
-                {connection.error && (
-                  <Button
-                    size="small"
-                    appearance="secondary"
+        <header className="flex min-h-12 shrink-0 items-center gap-1.5 border-b border-border bg-card px-2 pt-[env(safe-area-inset-top,0px)] sm:gap-2 sm:px-3">
+          <Button
+            appearance="subtle"
+            aria-label="打开导航菜单"
+            aria-haspopup="dialog"
+            icon={<MenuIcon />}
+            onClick={() => appMenu?.openMenu()}
+            className="!min-h-11 !min-w-11 md:hidden"
+          />
+          <h1 className="min-w-0 flex-1 truncate text-base font-semibold tracking-[-0.015em] text-foreground">
+            加密公屏
+          </h1>
+          <div className="flex shrink-0 items-center gap-1">
+            {changed && (
+              <FluentBadge color="danger" appearance="filled" size="small">
+                需核对
+              </FluentBadge>
+            )}
+            <FluentBadge
+              color={connection.error ? "danger" : connection.spinning ? "warning" : "success"}
+              appearance="tint"
+            >
+              {connection.spinning ? (
+                <Spinner size="tiny" />
+              ) : connection.error ? (
+                <ErrorCircle20Regular />
+              ) : (
+                <CheckmarkCircle20Regular />
+              )}
+              <span className="max-w-20 truncate" title={connection.label}>
+                {connection.label}
+              </span>
+            </FluentBadge>
+            {connection.error && (
+              <Button
+                appearance="subtle"
+                aria-label="重新连接"
+                title="重新连接"
+                icon={<ArrowClockwise20Regular />}
+                disabled={busy}
+                onClick={reconnect}
+                className="!min-h-11 !min-w-11"
+              />
+            )}
+            <Menu>
+              <MenuTrigger disableButtonEnhancement>
+                <Button
+                  appearance="subtle"
+                  aria-label="更多操作"
+                  title="更多"
+                  icon={<MoreHorizontal20Regular />}
+                  className="!min-h-11 !min-w-11"
+                />
+              </MenuTrigger>
+              <MenuPopover>
+                <MenuList>
+                  <MenuItem
+                    icon={<ShieldCheckmark20Regular />}
+                    disabled={!inspectable}
+                    onClick={() => {
+                      setArchiveId("");
+                      setRecovery(undefined);
+                      setSecurityError("");
+                      setSettings(true);
+                    }}
+                  >
+                    安全与设备
+                  </MenuItem>
+                  <MenuDivider />
+                  <MenuItem
                     icon={<ArrowClockwise20Regular />}
-                    disabled={busy}
+                    disabled={busy || !client}
                     onClick={reconnect}
                   >
                     重新连接
-                  </Button>
-                )}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              {changed && (
-                <FluentBadge color="danger" appearance="filled" size="small">
-                  需核对
-                </FluentBadge>
-              )}
-              <Button
-                appearance="secondary"
-                icon={<ShieldCheckmark20Regular />}
-                disabled={!inspectable}
-                onClick={() => {
-                  setArchiveId("");
-                  setRecovery(undefined);
-                  setSettings(true);
-                }}
-              >
-                安全与设备
-              </Button>
-            </div>
+                  </MenuItem>
+                </MenuList>
+              </MenuPopover>
+            </Menu>
           </div>
-          {changed && (
-            <MessageBar intent="warning">
-              <MessageBarBody>设备列表已变更，请重新核对 60 位安全码</MessageBarBody>
-            </MessageBar>
-          )}
-          {shownError && (
-            <MessageBar intent="error">
-              <MessageBarBody>{shownError}</MessageBarBody>
-            </MessageBar>
-          )}
         </header>
 
         <div className="relative flex min-h-0 flex-1 flex-col">
@@ -612,9 +631,18 @@ export default function ChatView() {
             ref={logRef}
             role="log"
             aria-label="加密公屏消息流"
-            onScroll={handleScroll}
-            className="flex flex-1 flex-col gap-1 overflow-y-auto px-4 py-3"
+            className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-3 py-2 sm:px-4 sm:py-3"
           >
+            {changed && (
+              <MessageBar intent="warning">
+                <MessageBarBody>设备列表已变更，请重新核对 60 位安全码</MessageBarBody>
+              </MessageBar>
+            )}
+            {connection.error && client?.statusError && views.length > 0 && (
+              <MessageBar intent="error">
+                <MessageBarBody>{client.statusError}</MessageBarBody>
+              </MessageBar>
+            )}
             {(views.length === 100 || earlier) && (
               <div className="flex flex-wrap items-center justify-center gap-2 pb-1">
                 {views.length === 100 ? (
@@ -720,6 +748,16 @@ export default function ChatView() {
                       x.message.lifecycleState === "active",
                   )
                 : undefined;
+              const canMenu = active && !earlier;
+              const startLongPress = () => {
+                if (!canMenu) return;
+                window.clearTimeout(longPressTimer.current);
+                longPressTimer.current = window.setTimeout(
+                  () => setMenuMessageId(m.messageId),
+                  500,
+                );
+              };
+              const cancelLongPress = () => window.clearTimeout(longPressTimer.current);
               return (
                 <Fragment key={m.messageId}>
                   {showDate && (
@@ -735,6 +773,15 @@ export default function ChatView() {
                     id={`message-${m.messageId}`}
                     aria-label={`${memberName(m.senderUserId)} 于 ${created.toLocaleString()} 发送的消息`}
                     className={`flex w-full min-w-0 gap-2 ${own ? "flex-row-reverse" : "flex-row"} ${firstInGroup ? "mt-3" : "mt-1"} ${highlighted ? "rounded-lg bg-secondary p-1" : ""}`}
+                    onContextMenu={(event) => {
+                      if (!canMenu) return;
+                      event.preventDefault();
+                      setMenuMessageId(m.messageId);
+                    }}
+                    onTouchStart={startLongPress}
+                    onTouchMove={cancelLongPress}
+                    onTouchEnd={cancelLongPress}
+                    onTouchCancel={cancelLongPress}
                   >
                     {!own && (
                       <div className="w-7 shrink-0">
@@ -748,8 +795,75 @@ export default function ChatView() {
                       </div>
                     )}
                     <div
-                      className={`flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%] ${own ? "items-end" : "items-start"}`}
+                      className={`group relative flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%] ${own ? "items-end" : "items-start"}`}
                     >
+                      {canMenu && (
+                        <Menu
+                          open={menuMessageId === m.messageId}
+                          onOpenChange={(_: unknown, data: { open: boolean }) =>
+                            setMenuMessageId(data.open ? m.messageId : undefined)
+                          }
+                        >
+                          <MenuTrigger disableButtonEnhancement>
+                            <Button
+                              appearance="subtle"
+                              size="small"
+                              aria-label="消息操作"
+                              title="更多操作"
+                              icon={<MoreHorizontal20Regular />}
+                              className={`absolute top-0 z-10 !min-h-11 !min-w-11 opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100 ${own ? "-left-12" : "-right-12"}`}
+                            />
+                          </MenuTrigger>
+                          <MenuPopover>
+                            <MenuList>
+                              <MenuItem
+                                icon={m.starredByMe ? <Star20Filled /> : <Star20Regular />}
+                                disabled={!canWrite || busy}
+                                onClick={() => action(v, "star", !m.starredByMe)}
+                              >
+                                {m.starredByMe ? "取消标星" : "标星"}
+                              </MenuItem>
+                              {c?.kind === "text" && (
+                                <MenuItem
+                                  icon={<ArrowReply20Regular />}
+                                  disabled={!canWrite || busy}
+                                  onClick={() => setReplyId(v.message.messageId)}
+                                >
+                                  引用
+                                </MenuItem>
+                              )}
+                              {own && Date.now() - Date.parse(m.createdAt) <= 120000 && (
+                                <MenuItem
+                                  icon={<ArrowUndo20Regular />}
+                                  disabled={!canWrite || busy}
+                                  onClick={() => action(v, "recall")}
+                                >
+                                  撤回
+                                </MenuItem>
+                              )}
+                              {admin && (
+                                <>
+                                  <MenuDivider />
+                                  <MenuItem
+                                    icon={<Pin20Regular />}
+                                    disabled={!canWrite || busy}
+                                    onClick={() => action(v, "pin", !m.pinned)}
+                                  >
+                                    {m.pinned ? "取消置顶" : "置顶"}
+                                  </MenuItem>
+                                  <MenuItem
+                                    icon={<Delete20Regular />}
+                                    disabled={!canWrite || busy}
+                                    onClick={() => action(v, "delete")}
+                                  >
+                                    删除
+                                  </MenuItem>
+                                </>
+                              )}
+                            </MenuList>
+                          </MenuPopover>
+                        </Menu>
+                      )}
                       {firstInGroup && (
                         <div
                           className={`flex flex-wrap items-center gap-1.5 px-1 text-xs text-muted-foreground ${own ? "justify-end" : ""}`}
@@ -801,9 +915,9 @@ export default function ChatView() {
                                 </span>
                               </button>
                             )}
-                            <Markdown value={c.markdown} />
+                            <PlainText value={c.markdown} />
                             {c.mentions?.map((name) => (
-                              <Markdown key={name} value={name} />
+                              <PlainText key={name} value={name} />
                             ))}
                             {c.attachments?.map((item, n) => (
                               <Media
@@ -845,123 +959,19 @@ export default function ChatView() {
                           </span>
                         )}
                       </Card>
-                      {active && !earlier && (
-                        <div
-                          className={`flex flex-wrap items-center gap-0.5 ${own ? "justify-end" : "justify-start"}`}
-                        >
-                          <Button
-                            size="small"
-                            appearance="subtle"
-                            aria-label={m.starredByMe ? "取消标星" : "标星"}
-                            title={m.starredByMe ? "取消标星" : "标星"}
-                            disabled={!canWrite || busy}
-                            icon={m.starredByMe ? <Star20Filled /> : <Star20Regular />}
-                            onClick={() => action(v, "star", !m.starredByMe)}
-                          />
-                          {c?.kind === "text" && (
-                            <Button
-                              size="small"
-                              appearance="subtle"
-                              icon={<ArrowReply20Regular />}
-                              disabled={!canWrite || busy}
-                              onClick={() => setReplyId(v.message.messageId)}
-                            >
-                              引用
-                            </Button>
-                          )}
-                          <Button
-                            size="small"
-                            appearance="subtle"
-                            aria-label="点赞回应"
-                            title="点赞回应"
-                            disabled={!canWrite || busy}
-                            icon={<ThumbLike20Regular />}
-                            onClick={() =>
-                              run(async () =>
-                                client?.send({
-                                  kind: "reaction",
-                                  targetMessageId: m.messageId,
-                                  reactionKey: "thumbs_up",
-                                  active: true,
-                                }),
-                              )
-                            }
-                          />
-                          {own && Date.now() - Date.parse(m.createdAt) <= 120000 && (
-                            <Button
-                              size="small"
-                              appearance="subtle"
-                              icon={<ArrowUndo20Regular />}
-                              disabled={!canWrite || busy}
-                              onClick={() => action(v, "recall")}
-                            >
-                              撤回
-                            </Button>
-                          )}
-                          {admin && (
-                            <>
-                              <Button
-                                size="small"
-                                appearance="subtle"
-                                icon={<Pin20Regular />}
-                                disabled={!canWrite || busy}
-                                onClick={() => action(v, "pin", !m.pinned)}
-                              >
-                                {m.pinned ? "取消置顶" : "置顶"}
-                              </Button>
-                              <Button
-                                size="small"
-                                appearance="subtle"
-                                icon={<Delete20Regular />}
-                                disabled={!canWrite || busy}
-                                onClick={() => action(v, "delete")}
-                              >
-                                删除
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      )}
                     </div>
                   </article>
                 </Fragment>
               );
             })}
           </div>
-          {(hasNew || (!atBottom && views.length > 0)) && (
-            <Button
-              appearance="primary"
-              size="small"
-              icon={<ArrowDown20Regular />}
-              className="absolute right-4 bottom-4 z-10 shadow-[var(--shadow-card)]"
-              onClick={() => void goToLatest()}
-            >
-              {hasNew ? "有新消息 · 回到底部" : "回到底部"}
-            </Button>
-          )}
         </div>
 
-        <footer className="flex shrink-0 flex-col gap-2 border-t border-border bg-card px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="small"
-              appearance={previewMode ? "secondary" : "subtle"}
-              aria-pressed={previewMode}
-              icon={<Eye20Regular />}
-              onClick={() => setPreviewMode((value) => !value)}
-            >
-              预览 Markdown
-            </Button>
-            <span className="text-xs text-muted-foreground">支持拖放或粘贴文件</span>
-          </div>
-          {previewMode && (
-            <div className="max-h-40 overflow-y-auto rounded-md border border-border bg-background px-3 py-2">
-              {text.trim() ? (
-                <Markdown value={text} />
-              ) : (
-                <p className="text-xs text-muted-foreground">输入 Markdown 后可在此实时预览。</p>
-              )}
-            </div>
+        <footer className="flex shrink-0 flex-col gap-2 border-t border-border bg-card px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4">
+          {error && (
+            <MessageBar intent="error">
+              <MessageBarBody>{error}</MessageBarBody>
+            </MessageBar>
           )}
           {reply && (
             <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2">
@@ -1012,31 +1022,31 @@ export default function ChatView() {
               </Button>
             </div>
           )}
-          <Textarea
-            aria-label="加密消息"
-            className="w-full"
-            resize="vertical"
-            placeholder="输入消息，或粘贴、拖入文件"
-            value={text}
-            onChange={(_, data) => setText(data.value)}
-            onKeyDown={(event) => {
-              if (
-                event.key === "Enter" &&
-                !event.shiftKey &&
-                !event.ctrlKey &&
-                !event.metaKey &&
-                !event.altKey &&
-                !event.nativeEvent.isComposing &&
-                typeof window !== "undefined" &&
-                window.innerWidth >= 768
-              ) {
-                event.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
+          <div className="relative">
+            <Textarea
+              aria-label="加密消息"
+              className="w-full !min-h-20 !pb-12 !pl-12 !pr-14"
+              resize="vertical"
+              placeholder="输入消息，或粘贴、拖入文件"
+              value={text}
+              onChange={(_, data) => setText(data.value)}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  !event.shiftKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  !event.altKey &&
+                  !event.nativeEvent.isComposing &&
+                  typeof window !== "undefined" &&
+                  window.innerWidth >= 768
+                ) {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+            />
+            <div className="absolute bottom-1.5 left-1.5">
               <input
                 ref={input}
                 type="file"
@@ -1050,23 +1060,23 @@ export default function ChatView() {
               <Button
                 icon={<Attach24Regular />}
                 appearance="subtle"
+                aria-label="选择附件"
+                title="选择附件"
+                disabled={!canWrite}
                 onClick={() => input.current?.click()}
-              >
-                选择附件
-              </Button>
+                className="!min-h-11 !min-w-11"
+              />
             </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <span className="hidden text-xs text-muted-foreground md:inline">
-                Enter 发送 · Shift+Enter 换行
-              </span>
+            <div className="absolute bottom-1.5 right-1.5">
               <Button
                 appearance="primary"
                 icon={<Send20Regular />}
+                aria-label={busy ? "处理中…" : files.length ? "确认加密并发送" : "发送"}
+                title={busy ? "处理中…" : files.length ? "确认加密并发送" : "发送"}
                 disabled={!canWrite || busy || (!text.trim() && !files.length)}
                 onClick={() => void send()}
-              >
-                {busy ? "处理中…" : files.length ? "确认加密并发送" : "发送"}
-              </Button>
+                className="!min-h-11 !min-w-11"
+              />
             </div>
           </div>
         </footer>
@@ -1079,7 +1089,10 @@ export default function ChatView() {
         open={settings}
         onOpenChange={(_: unknown, data: { open: boolean }) => {
           setSettings(data.open);
-          setPass("");
+          if (!data.open) {
+            setPass("");
+            setSecurityError("");
+          }
         }}
       >
         <DrawerHeader>
@@ -1091,6 +1104,7 @@ export default function ChatView() {
                 onClick={() => {
                   setSettings(false);
                   setPass("");
+                  setSecurityError("");
                 }}
               >
                 完成
@@ -1100,13 +1114,7 @@ export default function ChatView() {
             安全与设备
           </DrawerHeaderTitle>
         </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
-          {shownError && (
-            <MessageBar intent="error" politeness="assertive" role="alert">
-              <MessageBarBody>{shownError}</MessageBarBody>
-            </MessageBar>
-          )}
-
+        <DrawerBody className="flex flex-col gap-4 overflow-y-auto pb-[max(1rem,env(safe-area-inset-bottom))]">
           <section className="flex flex-col gap-2">
             <div>
               <h2 className="text-sm font-semibold text-foreground">成员设备</h2>
@@ -1166,7 +1174,7 @@ export default function ChatView() {
                                 onClick={() =>
                                   run(async () => {
                                     await client?.revoke(device.deviceId);
-                                  })
+                                  }, setSecurityError)
                                 }
                               >
                                 吊销
@@ -1180,7 +1188,7 @@ export default function ChatView() {
                               onClick={() =>
                                 run(async () => {
                                   if (client) setShown(await client.showSafety(device.userId));
-                                })
+                                }, setSecurityError)
                               }
                             >
                               显示安全码
@@ -1245,7 +1253,7 @@ export default function ChatView() {
                     onClick={() =>
                       run(async () => {
                         await client?.confirmSafety(code.peer, code.binding);
-                      })
+                      }, setSecurityError)
                     }
                   >
                     确认已核对
@@ -1280,7 +1288,7 @@ export default function ChatView() {
                 onChange={(_, data) => {
                   setArchiveId(data.value);
                   setRecovery(undefined);
-                  setErrorMessage("");
+                  setSecurityError("");
                 }}
               >
                 <option value="">最新备份（验证失败时停止）</option>
@@ -1318,7 +1326,7 @@ export default function ChatView() {
                       setBackups(await client.listBackups());
                       setArchiveId("");
                       setPass("");
-                    })
+                    }, setSecurityError)
                   }
                 >
                   加密备份
@@ -1334,7 +1342,7 @@ export default function ChatView() {
                       const result = await client.unlock(pass, archiveId);
                       setRecovery(result);
                       setPass("");
-                    })
+                    }, setSecurityError)
                   }
                 >
                   解锁历史
@@ -1353,6 +1361,11 @@ export default function ChatView() {
               </MessageBar>
             )}
           </section>
+          {securityError && (
+            <MessageBar intent="error" politeness="assertive" role="alert">
+              <MessageBarBody>{securityError}</MessageBarBody>
+            </MessageBar>
+          )}
         </DrawerBody>
       </OverlayDrawer>
     </>

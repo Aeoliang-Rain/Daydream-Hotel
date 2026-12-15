@@ -105,6 +105,7 @@ impl Platform for Harness {
         _: &Profile,
         _: &str,
         headers: Vec<CustomHeader>,
+        _: Option<&str>,
     ) -> Res<()> {
         self.opened.lock().unwrap().push(g);
         self.repo_headers.lock().unwrap().push(headers);
@@ -2999,6 +3000,8 @@ async fn oidc_proxy_repository_mode_sliding_methods_exclusion_nosniff_and_downlo
         excluded_bases: vec![oidc_proxy::ExcludedBase {
             prefix: "/auth".into(),
         }],
+        window_ticket: None,
+        forgejo_login_path: None,
     };
     let (handle, _callback) = oidc_proxy::start(listener, config).await.unwrap();
     let entry = handle.entry_url().to_owned();

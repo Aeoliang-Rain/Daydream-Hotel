@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname } from "node:path";
 import type {
   BlobRefKind,
   ChatMediaReclaimProvider,
@@ -8,6 +8,7 @@ import type {
 } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import type { AppDatabase } from "../../db/index.js";
+import { resolveStoredPath } from "../files/paths.js";
 import {
   type Actor,
   type State,
@@ -47,7 +48,7 @@ const domain = (i: string) => `chat:${i}`;
 function ref(instanceId: string, blobId: string, refKind: BlobRefKind, refId: string) {
   return { instanceId, blobId, refId, refKind, authDomain: domain(instanceId) };
 }
-export async function upload(db: AppDatabase, a: Actor, req: Request, dir: string, q: Quota) {
+export async function upload(db: AppDatabase, a: Actor, req: Request, uploadDir: string, q: Quota) {
   const i = a.instance;
   const u = a.user;
   const key = req.headers.get("X-Daydream-Idempotency-Key");
@@ -143,10 +144,15 @@ export async function upload(db: AppDatabase, a: Actor, req: Request, dir: strin
               head.readUInt32BE(10) === thumb,
           );
           if (start.lease) {
-            await mkdir(dir, { recursive: true });
             for (const id of [original, thumbnail])
               if (id) {
-                const path = join(dir, id);
+                const path = await resolveStoredPath({
+                  uploadDir,
+                  bucket: "chat_media",
+                  blobId: id,
+                  storagePath: `chat/${id}`,
+                });
+                await mkdir(dirname(path), { recursive: true });
                 files.push(await open(path, "wx", 0o600));
                 paths.push(path);
               }
@@ -191,6 +197,7 @@ export async function upload(db: AppDatabase, a: Actor, req: Request, dir: strin
         actualDiskBytes,
         contentSha256,
         deduplicatedExistingBlob: false,
+        storagePath: `chat/${blobId}`,
         initialRef: {
           instanceId: i,
           authDomain: domain(i),
@@ -232,7 +239,7 @@ export async function upload(db: AppDatabase, a: Actor, req: Request, dir: strin
   }
 }
 // A writer has a two-minute deadline. Reap abandoned reservations only after the lease is fenced.
-export async function recoverWrites(tx: Tx, i: string, dir: string, q: Quota) {
+export async function recoverWrites(tx: Tx, i: string, uploadDir: string, q: Quota) {
   const abandoned = await rows<Media>(
     tx,
     sql`select * from chat_media_uploads where instance_id=${i} and status='WRITING' and expires_at<now() order by expires_at limit 50 for update`,
@@ -241,7 +248,14 @@ export async function recoverWrites(tx: Tx, i: string, dir: string, q: Quota) {
     await q.fenceAndDrainWrite(tx, row.receipt_id, "restart_recovery");
     for (const id of [row.orig_blob, row.thumb_blob])
       if (id)
-        await unlink(join(dir, id)).catch((error) => {
+        await unlink(
+          await resolveStoredPath({
+            uploadDir,
+            bucket: "chat_media",
+            blobId: id,
+            storagePath: `chat/${id}`,
+          }),
+        ).catch((error) => {
           if (error.code !== "ENOENT") throw error;
         });
     await q.confirmDrainedToPendingDelete(tx, row.receipt_id, row.fencing_token);
@@ -338,7 +352,14 @@ export function reclaimProvider(q: Quota): ChatMediaReclaimProvider<Tx> {
     },
   };
 }
-export async function download(db: AppDatabase, a: Actor, m: string, thumb: boolean, q: Quota) {
+export async function download(
+  db: AppDatabase,
+  a: Actor,
+  m: string,
+  thumb: boolean,
+  q: Quota,
+  uploadDir: string,
+) {
   const lease = await db.transaction(async (tx) => {
     const row = await one<Media>(
       tx,
@@ -351,7 +372,14 @@ export async function download(db: AppDatabase, a: Actor, m: string, thumb: bool
   });
   requireThat(lease, 410, "RESOURCE_NOT_FOUND");
   try {
-    const file = await open(lease.storagePath, "r");
+    const path = await resolveStoredPath({
+      uploadDir,
+      bucket: "chat_media",
+      blobId: lease.blobId,
+      storagePath:
+        lease.storagePath === lease.blobId || !lease.storagePath ? undefined : lease.storagePath,
+    });
+    const file = await open(path, "r");
     try {
       const value = await file.readFile();
       requireThat(value.length === lease.byteLength);

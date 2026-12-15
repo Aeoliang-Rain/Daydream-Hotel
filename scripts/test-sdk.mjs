@@ -7,12 +7,14 @@ import {
   apiFetch,
   apiFetchBytes,
   apiFetchPaginated,
+  apiFetchRawJson,
   authenticatedBlob,
   clearLocalSession,
   configureDaydreamSdk,
   createSocialActions,
   invalidateAuthenticatedAsset,
   isGateLocked,
+  onSessionReset,
   passkeyAvailable,
   resolveApiUrl,
   resolveFileUrl,
@@ -95,6 +97,7 @@ const native = {
       },
       connection,
     );
+    if (reply == null) return reply;
     return {
       ...reply,
       bodyBase64:
@@ -149,49 +152,29 @@ for (const read of [
   assert.equal(isGateLocked(), false);
 }
 
-const badResponses = [
-  ...[204, 205, 304].map((status) => [
-    String(status),
+const structuralResponses = [
+  [
+    "304",
     () => ({
-      status,
+      status: 304,
       headers: { "content-type": "image/webp", "x-daydream-file": id },
       body: new ArrayBuffer(0),
     }),
-  ]),
-  ["HTML", () => answer("public", { "content-type": "text/html" })],
-  ["missing envelope", () => answer('{"data":"public"}')],
+  ],
   ["not a response", () => null],
   ["invalid status", () => ({ ...answer(json(1)), status: 600 })],
   ["invalid headers", () => answer(json(1), { "bad name": "x" })],
   ["invalid body", () => ({ ...answer(json(1)), body: json(1) })],
-  [
-    "bridge rejected",
-    async () => {
-      throw new Error("bridge failure");
-    },
-  ],
   [
     "protocol violation",
     async () => {
       throw { code: "PROTOCOL_VIOLATION" };
     },
   ],
-  [
-    "bridge forbidden",
-    async () => {
-      throw { code: "FORBIDDEN" };
-    },
-  ],
-  [
-    "secure storage unavailable",
-    async () => {
-      throw { code: "SECURE_STORAGE_UNAVAILABLE" };
-    },
-  ],
   ["redirect", () => ({ ...answer(json(1)), status: 302 })],
   ["redirect status", () => ({ ...answer(json(1)), status: 308 })],
 ];
-for (const [name, respond] of badResponses) {
+for (const [name, respond] of structuralResponses) {
   for (const read of [
     () => apiFetch(me),
     () => apiFetchPaginated(me),
@@ -209,7 +192,104 @@ for (const [name, respond] of badResponses) {
     assert.equal(reads, 1, name);
   }
 }
-console.log("Bridge mismatches locked before retry:", badResponses.length * 3);
+console.log("Bridge structural violations locked before retry:", structuralResponses.length * 3);
+
+const recoverableResponses = [
+  [
+    "204",
+    () => ({
+      status: 204,
+      headers: { "content-type": "image/webp", "x-daydream-file": id },
+      body: new ArrayBuffer(0),
+    }),
+    "SERVICE_UNAVAILABLE",
+    204,
+  ],
+  [
+    "205",
+    () => ({
+      status: 205,
+      headers: { "content-type": "image/webp", "x-daydream-file": id },
+      body: new ArrayBuffer(0),
+    }),
+    "SERVICE_UNAVAILABLE",
+    205,
+  ],
+  ["HTML", () => answer("public", { "content-type": "text/html" }), "SERVICE_UNAVAILABLE", 200],
+  ["missing envelope", () => answer('{"data":"public"}'), "SERVICE_UNAVAILABLE", 200],
+  ["missing success data", () => answer('{"ok":true}'), "SERVICE_UNAVAILABLE", 200],
+  ["missing error payload", () => answer('{"ok":false,"error":{}}'), "SERVICE_UNAVAILABLE", 200],
+  [
+    "bridge rejected",
+    async () => {
+      throw new Error("bridge failure");
+    },
+    "SERVICE_UNAVAILABLE",
+    0,
+  ],
+  [
+    "bridge forbidden",
+    async () => {
+      throw { code: "FORBIDDEN" };
+    },
+    "FORBIDDEN",
+    0,
+  ],
+  [
+    "secure storage unavailable",
+    async () => {
+      throw { code: "SECURE_STORAGE_UNAVAILABLE" };
+    },
+    "SECURE_STORAGE_UNAVAILABLE",
+    0,
+  ],
+];
+for (const [name, respond, code, status] of recoverableResponses) {
+  for (const read of [() => apiFetch(me), () => apiFetchPaginated(me)]) {
+    configureDaydreamSdk(config);
+    handler = respond;
+    calls = reads = 0;
+    await assert.rejects(read(), { name: "DaydreamApiError", code, status }, name);
+    assert.equal(isGateLocked(), false, name);
+    assert.deepEqual([reads, calls], [1, 1], name);
+    handler = (req) => {
+      assert.equal(req.path, "/api/v1/members/me");
+      assert.equal(req.method, "PATCH");
+      return answer(json("ok"));
+    };
+    assert.equal(await apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), "ok", name);
+    assert.equal(isGateLocked(), false, name);
+  }
+}
+console.log("Recoverable protocol responses did not lock:", recoverableResponses.length * 2);
+
+for (const status of [204, 205]) {
+  configureDaydreamSdk(config);
+  handler = () => ({
+    status,
+    headers: { "content-type": "image/webp", "x-daydream-file": id },
+    body: new ArrayBuffer(0),
+  });
+  await assert.rejects(authenticatedBlob(file), {
+    name: "DaydreamApiError",
+    code: "SERVICE_UNAVAILABLE",
+    status,
+  });
+  assert.equal(isGateLocked(), false);
+  handler = () => imageReply(id);
+  assert.equal(await (await authenticatedBlob(file)).text(), "sample");
+  assert.equal(isGateLocked(), false);
+}
+for (const [name, respond] of [
+  ["HTML asset", () => answer("public", { "content-type": "text/html" })],
+  ["missing asset header", () => answer('{"data":"public"}')],
+]) {
+  configureDaydreamSdk(config);
+  handler = respond;
+  await assert.rejects(authenticatedBlob(file), /平台连接已锁定/, name);
+  assert.equal(isGateLocked(), true, name);
+}
+console.log("File response header/MIME safety locks preserved");
 
 const recoverableBridgeCodes = [
   "REQUEST_FORBIDDEN",
@@ -234,6 +314,167 @@ for (const code of recoverableBridgeCodes) {
   assert.equal(isGateLocked(), false, code);
 }
 console.log("Recoverable bridge errors preserved session:", recoverableBridgeCodes.length);
+
+const resetOptions = [];
+const stopResets = onSessionReset((options) => resetOptions.push(options));
+const statusCases = [
+  [400, "VALIDATION_FAILED"],
+  [401, "AUTH_REQUIRED"],
+  [403, "REQUEST_FORBIDDEN"],
+  [404, "RESOURCE_NOT_FOUND"],
+  [408, "TIMEOUT"],
+  [409, "CONFLICT_VERSION"],
+  [413, "PAYLOAD_TOO_LARGE"],
+  [422, "VALIDATION_FAILED"],
+  [429, "RATE_LIMITED"],
+  [500, "SERVICE_UNAVAILABLE"],
+  [502, "SERVICE_UNAVAILABLE"],
+  [504, "TIMEOUT"],
+];
+for (const [status, code] of statusCases) {
+  for (const envelope of [true, false]) {
+    configureDaydreamSdk(config);
+    resetOptions.length = 0;
+    handler = () =>
+      envelope
+        ? {
+            ...answer(JSON.stringify({ ok: false, error: { code, message: "mapped" } })),
+            status,
+          }
+        : { ...answer("upstream failure", { "content-type": "text/plain" }), status };
+    await assert.rejects(
+      apiFetch(me),
+      { name: "DaydreamApiError", code, status },
+      `${status}/${envelope}`,
+    );
+    assert.equal(isGateLocked(), false, `${status}/${envelope}`);
+    assert.deepEqual(
+      resetOptions,
+      status === 401 ? [{ wipeStorage: false }] : [],
+      `${status}/${envelope}`,
+    );
+  }
+}
+console.log("Bridge HTTP status mapping and auth session clearing passed:", statusCases.length * 2);
+
+{
+  const originalFetch = globalThis.fetch;
+  try {
+    const fetched = [];
+    let reply = {
+      status: 200,
+      headers: { "content-type": "application/json", "x-daydream-csrf": "csrf-1" },
+      body: JSON.stringify({ ok: true, data: { ok: true } }),
+    };
+    globalThis.fetch = async (url, init) => {
+      fetched.push({ url: String(url), method: init.method, headers: new Headers(init.headers) });
+      return new Response(reply.body, { status: reply.status, headers: reply.headers });
+    };
+    configureDaydreamSdk({ apiBaseUrl: "https://suite.invalid" });
+    resetOptions.length = 0;
+    assert.deepEqual(await apiFetch(me), { ok: true });
+    assert.equal(fetched.at(-1).headers.get("x-daydream-csrf"), null);
+    reply = {
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: true, data: { updated: true } }),
+    };
+    assert.deepEqual(await apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), {
+      updated: true,
+    });
+    assert.equal(fetched.at(-1).headers.get("x-daydream-csrf"), "csrf-1");
+    reply = {
+      status: 401,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: false, error: { code: "AUTH_REQUIRED", message: "expired" } }),
+    };
+    await assert.rejects(apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), {
+      name: "DaydreamApiError",
+      code: "AUTH_REQUIRED",
+      status: 401,
+    });
+    assert.equal(isGateLocked(), false);
+    assert.deepEqual(resetOptions, [{ wipeStorage: false }]);
+    reply = {
+      status: 403,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: false, error: { code: "FORBIDDEN_ROLE", message: "denied" } }),
+    };
+    await assert.rejects(apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), {
+      name: "DaydreamApiError",
+      code: "FORBIDDEN_ROLE",
+      status: 403,
+    });
+    assert.equal(fetched.at(-1).headers.get("x-daydream-csrf"), null);
+    assert.equal(isGateLocked(), false);
+    reply = {
+      status: 502,
+      headers: { "content-type": "text/html" },
+      body: "bad gateway",
+    };
+    await assert.rejects(apiFetch(me), {
+      name: "DaydreamApiError",
+      code: "SERVICE_UNAVAILABLE",
+      status: 502,
+    });
+    assert.equal(isGateLocked(), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+console.log("Browser CSRF/session/error mapping passed");
+
+configureDaydreamSdk(config);
+handler = (req) => {
+  assert.equal(req.path, "/api/v1/meta/source");
+  assert.equal(req.method, "GET");
+  return answer(JSON.stringify({ name: "source", version: 1 }));
+};
+assert.deepEqual(await apiFetchRawJson("/api/v1/meta/source"), { name: "source", version: 1 });
+assert.equal(isGateLocked(), false);
+calls = reads = 0;
+await assert.rejects(apiFetchRawJson("/api/v1/members/me"), {
+  name: "DaydreamApiError",
+  code: "SERVICE_UNAVAILABLE",
+  status: 0,
+});
+assert.deepEqual([reads, calls], [0, 0]);
+for (const [name, respond, code, status] of [
+  [
+    "invalid json",
+    () => answer("not json", { "content-type": "text/plain" }),
+    "SERVICE_UNAVAILABLE",
+    0,
+  ],
+  ["null json", () => answer("null"), "SERVICE_UNAVAILABLE", 0],
+  ["array json", () => answer("[]"), "SERVICE_UNAVAILABLE", 0],
+  [
+    "server failure",
+    () => ({ ...answer("oops", { "content-type": "text/plain" }), status: 502 }),
+    "SERVICE_UNAVAILABLE",
+    502,
+  ],
+  [
+    "no content",
+    () => ({ status: 204, headers: {}, body: new ArrayBuffer(0) }),
+    "SERVICE_UNAVAILABLE",
+    204,
+  ],
+  ["unauthorized", () => ({ ...answer("{}"), status: 401 }), "AUTH_REQUIRED", 401],
+]) {
+  configureDaydreamSdk(config);
+  resetOptions.length = 0;
+  handler = respond;
+  await assert.rejects(
+    apiFetchRawJson("/api/v1/meta/source"),
+    { name: "DaydreamApiError", code, status },
+    name,
+  );
+  assert.equal(isGateLocked(), false, name);
+  assert.deepEqual(resetOptions, status === 401 ? [{ wipeStorage: false }] : [], name);
+}
+stopResets();
+console.log("Raw /meta/source success and recoverable failures passed");
 
 configureDaydreamSdk(config);
 calls = reads = 0;
@@ -312,7 +553,7 @@ for (const read of [apiFetch, apiFetchPaginated]) {
   calls = reads = 0;
   await assert.rejects(read(me, { signal: AbortSignal.abort() }), { name: "AbortError" });
   assert.deepEqual([reads, calls, isGateLocked()], [0, 0, false]);
-  for (const [name, respond] of badResponses) {
+  for (const [name, respond] of structuralResponses) {
     for (const stale of [false, true]) {
       configureDaydreamSdk(config);
       calls = reads = 0;
@@ -329,6 +570,21 @@ for (const read of [apiFetch, apiFetchPaginated]) {
       assert.deepEqual([reads, calls], stale ? [2, 2] : [1, 1], name);
     }
   }
+  for (const [name, respond] of recoverableResponses) {
+    for (const stale of [false, true]) {
+      configureDaydreamSdk(config);
+      calls = reads = 0;
+      const { controller, response, reply } = await dispatch((signal) => read(me, { signal }));
+      if (stale) clearLocalSession();
+      else controller.abort();
+      reply.resolve(respond());
+      await assert.rejects(response, stale ? /会话已变更/ : { name: "AbortError" }, name);
+      assert.deepEqual([isGateLocked(), reads, calls], [false, 1, 1], name);
+      handler = () => answer(json(1));
+      assert.equal(await apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), 1, name);
+      assert.deepEqual([reads, calls], [2, 2], name);
+    }
+  }
 }
 for (const start of [
   (signal) => apiFetch(me, { signal }),
@@ -342,7 +598,10 @@ for (const start of [
   await assert.rejects(response, { name: "AbortError" });
   assert.equal(isGateLocked(), false);
 }
-console.log("Bridge cancellation and stale-session mismatch checks:", badResponses.length * 4);
+console.log(
+  "Bridge cancellation and stale-session mismatch checks:",
+  (structuralResponses.length + recoverableResponses.length) * 4,
+);
 const login = "/api/v1/auth/login";
 const verify = "/api/v1/auth/passkey/verify-authentication";
 const signIns = [login, "/api/v1/auth/register-with-invite", verify];
@@ -388,17 +647,28 @@ for (const path of signIns) {
         if (cancel) controller.abort();
         await interruptSignIn(path, phase);
         reply.resolve(answer("public", { "content-type": "text/html" }));
-        await assert.rejects(response, cancel ? { name: "AbortError" } : /已锁定/);
-        assert(isGateLocked());
-        const before = [reads, calls];
-        await assert.rejects(apiFetch("/api/v1/members/me", { method: "PATCH" }), /已锁定/);
-        assert.deepEqual([reads, calls], before);
+        await assert.rejects(
+          response,
+          phase === "denied"
+            ? /会话已变更/
+            : cancel
+              ? { name: "AbortError" }
+              : { name: "DaydreamApiError" },
+        );
+        assert.equal(isGateLocked(), false);
+        handler = (req) => {
+          assert.equal(req.path, "/api/v1/members/me");
+          assert.equal(req.method, "PATCH");
+          return answer(json("ok"));
+        };
+        assert.equal(await apiFetch("/api/v1/members/me", { method: "PATCH", body: "{}" }), "ok");
+        assert.equal(isGateLocked(), false);
       }
     }
   }
 }
 console.log(
-  "Gate mismatches across interrupted sign-ins:",
+  "Recoverable mismatches across interrupted sign-ins:",
   signIns.length * interruptions.length * 4,
 );
 
@@ -511,11 +781,12 @@ for (const { action, path, phase } of assetCases) {
       if (action === "cancel-delete") controller.abort();
       if (phase) {
         await interruptSignIn(path, phase);
-        assert.equal(first.current(), oldUrl);
-        if (oldUrl) assert(resolveObjectURL(oldUrl));
+        assert.equal(first.current(), phase === "denied" ? null : oldUrl);
+        if (oldUrl) assert.equal(!!resolveObjectURL(oldUrl), phase !== "denied");
       }
       reply.resolve(deleted());
-      if (controller.signal.aborted) await assert.rejects(response, { name: "AbortError" });
+      if (phase === "denied") await assert.rejects(response, /会话已变更/);
+      else if (controller.signal.aborted) await assert.rejects(response, { name: "AbortError" });
       else assert.deepEqual(await response, { deleted: true });
       assert.equal(isGateLocked(), false);
     }
@@ -525,7 +796,7 @@ for (const { action, path, phase } of assetCases) {
     assert.equal(first.current(), null);
     assert.equal(second.current(), null);
     if (oldUrl) assert.equal(resolveObjectURL(oldUrl), undefined);
-    const changedSession = action === "login" || action === "logout";
+    const changedSession = action === "login" || action === "logout" || phase === "denied";
     assert.equal(unrelated.current(), changedSession ? null : otherUrl);
     assert.equal(!!resolveObjectURL(otherUrl), !changedSession);
     const before = [[...first.values], [...second.values]];
@@ -586,7 +857,6 @@ for (const cancel of [false, true]) {
     assert(resolveObjectURL(url));
     const { controller, response, reply } = await dispatch(deleteFile);
     if (cancel) controller.abort();
-    const mismatch = typeof status !== "number";
     if (status === "rejected") reply.reject(new Error("offline"));
     else if (status === "invalid") reply.resolve(answer(json({ deleted: false })));
     else
@@ -596,9 +866,8 @@ for (const cancel of [false, true]) {
         ),
         status,
       });
-    const failure = mismatch ? /已锁定/ : { name: "DaydreamApiError", status };
-    await assert.rejects(response, cancel ? { name: "AbortError" } : failure);
-    assert.equal(isGateLocked(), mismatch);
+    await assert.rejects(response, cancel ? { name: "AbortError" } : { name: "DaydreamApiError" });
+    assert.equal(isGateLocked(), false);
     assert.equal(first.current(), url);
     assert.equal(second.current(), url);
     assert(resolveObjectURL(url));
@@ -713,8 +982,13 @@ for (const [path, method] of [
     const run = await dispatch(invoke);
     if (delayed) run.controller.abort();
     run.reply.resolve({ ...answer(""), status: 205 });
-    await assert.rejects(run.response);
-    assert(isGateLocked());
+    await assert.rejects(
+      run.response,
+      delayed
+        ? { name: "AbortError" }
+        : { name: "DaydreamApiError", code: "SERVICE_UNAVAILABLE", status: 205 },
+    );
+    assert.equal(isGateLocked(), false);
   }
 }
 
@@ -816,8 +1090,8 @@ for (const next of [nativeB, snapshot("a", 3)]) {
   const pending = apiFetch(me);
   connection = next;
   delayed.resolve(nativeA);
-  await assert.rejects(pending);
-  assert.deepEqual([calls, rejected, isGateLocked()], [0, 1, true]);
+  await assert.rejects(pending, { name: "DaydreamApiError", code: "CONNECTION_CHANGED" });
+  assert.deepEqual([calls, rejected, isGateLocked()], [0, 1, false]);
   connection = nativeA;
   configureDaydreamSdk(config);
   const old = await dispatch(() => apiFetch(me));
@@ -832,8 +1106,11 @@ for (const stale of [false, true]) {
   const pending = await dispatch(() => apiFetch(me));
   if (stale) configureDaydreamSdk(config);
   pending.reply.reject({ code: "CONNECTION_CHANGED" });
-  await assert.rejects(pending.response);
-  assert.equal(isGateLocked(), !stale);
+  await assert.rejects(
+    pending.response,
+    stale ? /会话已变更/ : { name: "DaydreamApiError", code: "CONNECTION_CHANGED" },
+  );
+  assert.equal(isGateLocked(), false);
 }
 {
   const cap = "a".repeat(43);

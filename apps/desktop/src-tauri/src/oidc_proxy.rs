@@ -56,6 +56,8 @@ pub struct Config {
     pub mode: ProxyMode,
     pub custom_headers: Vec<CustomHeader>,
     pub excluded_bases: Vec<ExcludedBase>,
+    pub window_ticket: Option<String>,
+    pub forgejo_login_path: Option<String>,
 }
 
 pub struct Handle {
@@ -81,6 +83,10 @@ impl Handle {
 
     pub async fn download_bytes(&self, target_path_and_query: &str) -> Res<Vec<u8>> {
         self.inner.download_bytes(target_path_and_query).await
+    }
+
+    pub async fn preflight_forgejo(&self) -> Res<()> {
+        self.inner.preflight_forgejo().await
     }
 }
 
@@ -108,6 +114,7 @@ struct CookieJar {
 }
 
 struct Cookie {
+    origin: String,
     name: String,
     value: String,
     path: String,
@@ -126,12 +133,12 @@ impl CookieJar {
         self.list.clear();
     }
 
-    fn header_for(&mut self, path: &str, at: Instant) -> Res<Option<String>> {
+    fn header_for(&mut self, origin: &str, path: &str, at: Instant) -> Res<Option<String>> {
         self.list.retain(|c| c.expires.is_none_or(|e| e > at));
         let mut out = String::new();
         let mut count = 0;
         for c in &self.list {
-            if !path_matches(path, &c.path) {
+            if c.origin != origin || !path_matches(path, &c.path) {
                 continue;
             }
             count += 1;
@@ -150,8 +157,21 @@ impl CookieJar {
         Ok((!out.is_empty()).then_some(out))
     }
 
-    fn update(&mut self, request_path: &str, headers: &[HeaderValue], at: Instant) -> Res<()> {
+    fn update(
+        &mut self,
+        origin: &str,
+        request_path: &str,
+        headers: &[HeaderValue],
+        at: Instant,
+    ) -> Res<usize> {
         require(headers.len() <= MAX_COOKIES)?;
+        let request_url = transport::base_url(origin)?;
+        let secure_request = request_url.scheme() == "https";
+        let request_host = request_url
+            .host_str()
+            .ok_or(DENY)?
+            .to_ascii_lowercase();
+        let mut accepted = 0usize;
         for raw in headers {
             let s = raw.to_str().map_err(|_| DENY)?;
             require(
@@ -167,6 +187,9 @@ impl CookieJar {
             let mut path = default_cookie_path(request_path);
             let mut max_age = None;
             let mut expires_at = None;
+            let mut domain: Option<String> = None;
+            let mut secure = false;
+            let mut invalid = false;
             for attr in parts {
                 let attr = attr.trim();
                 if attr.is_empty() {
@@ -199,15 +222,43 @@ impl CookieJar {
                     }
                 } else if key.eq_ignore_ascii_case("domain") {
                     if let Some(v) = val {
-                        require(
-                            !v.is_empty()
-                                && v.len() <= 256
-                                && !v
-                                    .chars()
-                                    .any(|c| c.is_control() || c == ';' || c.is_whitespace()),
-                        )?;
+                        let candidate = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                        let valid = !candidate.is_empty()
+                            && candidate.len() <= 253
+                            && !candidate.starts_with('.')
+                            && !candidate.ends_with('.')
+                            && candidate
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+                        if !valid || !domain_matches(&request_host, &candidate) {
+                            invalid = true;
+                        } else {
+                            domain = Some(candidate);
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("secure") {
+                    require(val.is_none())?;
+                    secure = true;
+                } else if key.eq_ignore_ascii_case("httponly") {
+                    require(val.is_none())?;
+                } else if key.eq_ignore_ascii_case("samesite") {
+                    let Some(v) = val else {
+                        invalid = true;
+                        continue;
+                    };
+                    if v.eq_ignore_ascii_case("none") {
+                        if !secure_request {
+                            invalid = true;
+                        }
+                    } else if !v.eq_ignore_ascii_case("lax")
+                        && !v.eq_ignore_ascii_case("strict")
+                    {
+                        invalid = true;
                     }
                 }
+            }
+            if invalid || (secure && !secure_request) {
+                continue;
             }
             let expires = match (max_age, expires_at) {
                 (Some(n), _) if n <= 0 => Some(at),
@@ -222,20 +273,36 @@ impl CookieJar {
                 (None, None) => None,
             };
             self.list
-                .retain(|c| !(c.name.as_str() == name && c.path.as_str() == path.as_str()));
+                .retain(|c| {
+                    !(c.origin.as_str() == origin
+                        && c.name.as_str() == name
+                        && c.path.as_str() == path.as_str())
+                });
             if expires.is_some_and(|e| e <= at) {
                 continue;
             }
             require(self.list.len() < MAX_COOKIES)?;
             self.list.push(Cookie {
+                origin: origin.to_owned(),
                 name: name.to_owned(),
                 value: value.to_owned(),
                 path,
                 expires,
             });
+            accepted += 1;
         }
-        Ok(())
+        Ok(accepted)
     }
+}
+
+fn domain_matches(request_host: &str, domain: &str) -> bool {
+    if request_host.parse::<std::net::IpAddr>().is_ok() {
+        return request_host == domain;
+    }
+    request_host == domain
+        || (request_host.len() > domain.len()
+            && request_host.ends_with(domain)
+            && request_host.as_bytes()[request_host.len() - domain.len() - 1] == b'.')
 }
 
 fn time_now() -> Instant {
@@ -330,6 +397,9 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.bootstrap.zeroize();
+        if let Some(ticket) = self.config.window_ticket.as_mut() {
+            ticket.zeroize();
+        }
         for header in &mut self.config.custom_headers {
             header.value.zeroize();
         }
@@ -366,8 +436,9 @@ impl Inner {
             Err(_) => false,
         };
         require(active)?;
+        let origin = upstream.origin().ascii_serialization();
         let cookie = match self.jar.lock() {
-            Ok(mut jar) => jar.header_for(upstream.path(), time_now()),
+            Ok(mut jar) => jar.header_for(&origin, upstream.path(), time_now()),
             Err(_) => Err(DENY),
         }?;
         let mut req = self
@@ -397,7 +468,7 @@ impl Inner {
         let body = read_upstream(response, MAX_RESPONSE_REPOSITORY).await?;
         if let Ok(mut jar) = self.jar.lock() {
             if jar
-                .update(upstream.path(), &set_cookies, time_now())
+                .update(&origin, upstream.path(), &set_cookies, time_now())
                 .is_err()
             {
                 jar.clear();
@@ -405,6 +476,97 @@ impl Inner {
             }
         }
         Ok(body)
+    }
+
+    async fn preflight_forgejo(&self) -> Res<()> {
+        let result = self.preflight_forgejo_inner().await;
+        if result.is_err() {
+            if let Ok(mut jar) = self.jar.lock() {
+                jar.clear();
+            }
+        }
+        result
+    }
+
+    async fn preflight_forgejo_inner(&self) -> Res<()> {
+        const FAILED: &str = "FORGE_AUTOLOGIN_FAILED";
+        require(self.config.mode == ProxyMode::Repository).map_err(|_| FAILED)?;
+        let login_path = self
+            .config
+            .forgejo_login_path
+            .as_deref()
+            .ok_or(FAILED)?;
+        let ticket = self.config.window_ticket.as_deref().ok_or(FAILED)?;
+        let login_url = transport::route(&self.config.auth_origin, login_path).map_err(|_| FAILED)?;
+        let origin = login_url.origin().ascii_serialization();
+        require(origin == canonical_origin(&self.config.auth_origin).map_err(|_| FAILED)?)
+            .map_err(|_| FAILED)?;
+        let mut request = self
+            .config
+            .client
+            .get(login_url.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .header("accept-encoding", "identity")
+            .header("X-Forgejo-Login-Ticket", ticket)
+            .timeout(UPSTREAM_TIMEOUT);
+        for header in &self.config.custom_headers {
+            request = request.header(header.name.as_str(), header.value.as_str());
+        }
+        let response = request.send().await.map_err(|_| FAILED)?;
+        let status = response.status();
+        require(status.is_redirection()).map_err(|_| FAILED)?;
+        let headers = response.headers().clone();
+        let set_cookies: Vec<HeaderValue> = headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        require(!set_cookies.is_empty()).map_err(|_| FAILED)?;
+        {
+            let mut jar = self.jar.lock().map_err(|_| FAILED)?;
+            let accepted = jar
+                .update(&origin, login_path, &set_cookies, time_now())
+                .map_err(|_| FAILED)?;
+            require(accepted > 0).map_err(|_| FAILED)?;
+        }
+        let verify_url = transport::route(&self.config.auth_origin, "/user/settings")
+            .map_err(|_| FAILED)?;
+        let cookie = {
+            let mut jar = self.jar.lock().map_err(|_| FAILED)?;
+            jar.header_for(&origin, verify_url.path(), time_now())
+                .map_err(|_| FAILED)?
+        }
+        .ok_or(FAILED)?;
+        let mut verify = self
+            .config
+            .client
+            .get(verify_url)
+            .redirect(reqwest::redirect::Policy::none())
+            .header("accept-encoding", "identity")
+            .header("cookie", cookie.as_str())
+            .timeout(UPSTREAM_TIMEOUT);
+        for header in &self.config.custom_headers {
+            verify = verify.header(header.name.as_str(), header.value.as_str());
+        }
+        let response = verify.send().await.map_err(|_| FAILED)?;
+        require(response.status() == 200).map_err(|_| FAILED)?;
+        let content_type = response_header(response.headers(), "content-type")
+            .map_err(|_| FAILED)?;
+        require(
+            content_type
+                .as_deref()
+                .is_some_and(|value| value.to_ascii_lowercase().contains("text/html")),
+        )
+        .map_err(|_| FAILED)?;
+        let body = read_upstream(response, 512 * 1024)
+            .await
+            .map_err(|_| FAILED)?;
+        let text = String::from_utf8_lossy(&body);
+        require(
+            !text.contains("name=\"user_name\"") && !text.contains("name=\"password\""),
+        )
+        .map_err(|_| FAILED)?;
+        Ok(())
     }
 }
 
@@ -414,6 +576,21 @@ pub(super) async fn start(
 ) -> Res<(Handle, oneshot::Receiver<Res<String>>)> {
     let normalized_headers = transport::valid_custom_headers(&config.custom_headers)?;
     config.custom_headers = normalized_headers;
+    if config.window_ticket.is_some() || config.forgejo_login_path.is_some() {
+        require(config.mode == ProxyMode::Repository)?;
+        require(config.window_ticket.as_deref().is_some_and(|ticket| {
+            !ticket.is_empty()
+                && ticket.len() <= 4096
+                && !ticket.chars().any(char::is_control)
+        }))?;
+        let path = config
+            .forgejo_login_path
+            .as_deref()
+            .ok_or(DENY)?;
+        require(
+            path == "/_daydream/forgejo/login",
+        )?;
+    }
     if config.mode == ProxyMode::Repository {
         for base in &config.excluded_bases {
             require(
@@ -1009,7 +1186,11 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         forward.push(("referer".into(), value));
     }
     let upstream_cookie = match inner.jar.lock() {
-        Ok(mut jar) => jar.header_for(upstream.path(), time_now()),
+        Ok(mut jar) => jar.header_for(
+            &upstream.origin().ascii_serialization(),
+            upstream.path(),
+            time_now(),
+        ),
         Err(_) => Err(DENY),
     }
     .map_err(|_| 502u16)?;
@@ -1085,7 +1266,12 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     match inner.jar.lock() {
         Ok(mut jar) => {
             if jar
-                .update(upstream.path(), &set_cookies, time_now())
+                .update(
+                    &upstream.origin().ascii_serialization(),
+                    upstream.path(),
+                    &set_cookies,
+                    time_now(),
+                )
                 .is_err()
             {
                 jar.clear();

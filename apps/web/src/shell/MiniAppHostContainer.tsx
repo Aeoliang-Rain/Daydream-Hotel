@@ -12,7 +12,6 @@ import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useSearchParams } from "react-router";
 import { PluginFrame } from "./PluginFrame.js";
-import { ThemeMenu } from "./ThemeMenu.js";
 import { pluginIcon, useLocal, useRegistry } from "./registry.js";
 let mountSeq = 0;
 import { MiniAppErrorBoundary } from "./MiniAppErrorBoundary.js";
@@ -44,7 +43,6 @@ function HostCapsuleBar({
       aria-label="小程序宿主胶囊栏"
       className="inline-flex h-8 shrink-0 items-center rounded-full bg-card/92 px-1 shadow-[var(--shadow-capsule)] backdrop-blur-md"
     >
-      <ThemeMenu compact />
       <button
         type="button"
         onClick={onOpenChat}

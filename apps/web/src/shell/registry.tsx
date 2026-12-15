@@ -59,7 +59,7 @@ import {
   TimerRegular as Timer,
 } from "@fluentui/react-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { z } from "zod";
 import { create } from "zustand";
@@ -219,6 +219,8 @@ export function LocalPanel() {
   const navigate = useNavigate();
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   async function clear(box: Local) {
     if (busy || !useLocal.getState().boxes.includes(box)) return;
     const session = currentSession();
@@ -302,20 +304,32 @@ export function LocalPanel() {
               开发沙盒仅在本次登录中加载，最多 5 个包，共 2 MiB。卸载后保留沙盒数据。
             </MessageBarBody>
           </MessageBar>
-          <input
-            aria-label="导入调试包"
-            type="file"
-            className="w-full text-xs"
-            multiple
-            accept=".json,.js,.css"
-            onChange={(e) => {
-              const list = Array.from(e.target.files ?? []);
-              e.target.value = "";
-              void importLocal(list).catch(() =>
-                toast.error("导入失败，请检查文件组合、摘要和容量"),
-              );
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              id="local-panel-file"
+              type="file"
+              className="sr-only"
+              multiple
+              accept=".json,.js,.css"
+              onChange={(e) => {
+                const list = Array.from(e.target.files ?? []);
+                setSelectedFiles(list.map((file) => file.name));
+                e.target.value = "";
+                void importLocal(list).catch(() =>
+                  toast.error("导入失败，请检查文件组合、摘要和容量"),
+                );
+              }}
+            />
+            <Button type="button" variant="outline" onClick={() => fileInputRef.current?.click()}>
+              选择调试包文件
+            </Button>
+            {selectedFiles.length > 0 && (
+              <span className="break-all text-xs text-muted-foreground">
+                已选择：{selectedFiles.join("、")}
+              </span>
+            )}
+          </div>
           {boxes.map((b) => (
             <div
               key={b.item.slug}
