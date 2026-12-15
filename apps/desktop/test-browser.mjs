@@ -252,13 +252,17 @@ function windowsExercise() {
     const form = document.querySelector("form");
     const fields = ["platform"];
     const ready =
-      text.includes("登录到实例") &&
-      text.includes("输入服务器 URL") &&
+      text.includes("欢迎回来") &&
+      text.includes("服务器 URL") &&
       fields.every((key) => form?.querySelector(`#${key}`)) &&
-      [...document.querySelectorAll("button")].some((b) => b.innerText === "登录" && b.disabled);
+      [...document.querySelectorAll("button")].some(
+        (b) => b.innerText.trim() === "登录" && b.disabled,
+      );
     if (!ready) return;
     clearInterval(timer);
-    const button = [...document.querySelectorAll("button")].find((b) => b.innerText === "受邀注册");
+    const button = [...document.querySelectorAll("button")].find(
+      (b) => b.getAttribute("role") === "tab" && b.textContent.includes("受邀注册"),
+    );
     const panel = document.querySelector(".moon-panel");
     if (
       !button ||
@@ -270,7 +274,7 @@ function windowsExercise() {
     setTimeout(() => {
       if (
         !document.querySelector("input[name=invite]") ||
-        !document.querySelector("input[name=confirm]")
+        !document.querySelector("input[name=confirm]")?.closest("[hidden]")
       )
         document.documentElement.dataset.verified = "missing-form";
     }, 80);

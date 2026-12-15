@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -186,16 +186,90 @@ describe("UI 轨回归", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "展开高级选项" }));
+    const parts = screen.getByRole("navigation", { name: "连接设置分区" });
+    fireEvent.click(within(parts).getByText("请求头管理"));
     expect(await screen.findByText("服务端下发（自动）")).toBeTruthy();
     expect(screen.getByText("X-Discovered")).toBeTruthy();
     expect(screen.getByText("se••••ue")).toBeTruthy();
     expect(document.body.textContent).not.toContain("secret-value");
+    fireEvent.click(within(parts).getByText("服务地址"));
     const authInput = screen.getByLabelText("Auth 服务地址") as HTMLInputElement;
     expect(authInput.value).toBe("https://auth.example.com");
     expect(authInput.disabled).toBe(true);
     expect(
       (screen.getByRole("switch", { name: "覆盖 Auth 服务地址" }) as HTMLInputElement).checked,
     ).toBe(false);
+  });
+
+  it("受邀注册分步填写，丢弃跨实例的设置草稿后保留原步骤和输入", async () => {
+    const probe = vi.fn();
+    const save = vi.fn();
+    const login = vi.fn();
+    hostState.current = {
+      getConnectionSnapshot: async () => snapshot(),
+      probeInstance: probe,
+      saveInstanceProfile: save,
+      startOidcLogin: login,
+    };
+    render(<Connection signedIn={false} />);
+    const url = await screen.findByDisplayValue("https://app.example.com");
+    const click = (name: string) => fireEvent.click(screen.getByText(name));
+    fireEvent.click(screen.getByRole("tab", { name: "受邀注册" }));
+    expect(screen.getByRole("tablist").getAttribute("data-register")).toBe("true");
+    const code = "i".repeat(43);
+    fireEvent.change(screen.getByPlaceholderText("43 位一次性邀请码"), { target: { value: code } });
+    click("下一步");
+    const email = screen.getByPlaceholderText("name@example.com") as HTMLInputElement;
+    expect(email.closest("[hidden]")).toBeNull();
+    fireEvent.change(email, { target: { value: "demo@example.com" } });
+    click("高级选项");
+    const address = document.getElementById("advanced-platform") as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "invalid" } });
+    click("保存并返回");
+    expect(await screen.findByText("请填写有效的 HTTP 或 HTTPS 服务器 URL")).toBeTruthy();
+    fireEvent(window, new Event("daydream-back", { cancelable: true }));
+    click("继续编辑");
+    expect(address.value).toBe("invalid");
+    click("取消");
+    click("放弃更改");
+    expect(email.closest("[hidden]")).toBeNull();
+    expect(email.value).toBe("demo@example.com");
+    click("上一步");
+    expect(screen.getByDisplayValue(code)).toBeTruthy();
+    expect(screen.getByDisplayValue("https://app.example.com")).toBe(url);
+    expect(probe).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(login).not.toHaveBeenCalled();
+  });
+
+  it("高级设置保存后按新实例探测公开注册策略，不触发登录", async () => {
+    const save = vi.fn();
+    const login = vi.fn();
+    const probe = vi.fn(async () => ({
+      ok: true,
+      instanceId: "other",
+      registrationPolicy: "open",
+      checks: { platform: { status: "ok" } },
+    }));
+    hostState.current = {
+      getConnectionSnapshot: async () => snapshot(),
+      probeInstance: probe,
+      saveInstanceProfile: save,
+      startOidcLogin: login,
+    };
+    render(<Connection signedIn={false} />);
+    await screen.findByDisplayValue("https://app.example.com");
+    fireEvent.click(screen.getByRole("button", { name: "展开高级选项" }));
+    const address = document.getElementById("advanced-platform") as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "https://open.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并返回" }));
+    expect(await screen.findByDisplayValue("https://open.example.com")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByRole("button", { name: "登录或注册" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "受邀注册" })).toBeNull();
+    expect(probe).toHaveBeenCalledOnce();
+    expect(login).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("保存配置触发重挂载后仍显示换票进度和错误，允许重试", async () => {

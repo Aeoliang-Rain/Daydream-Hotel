@@ -103,8 +103,29 @@ class MainActivity : Activity() {
                 view.url == DOCUMENT && message.type == WebMessageCompat.TYPE_STRING &&
                 message.data == "pick") openFiles(reply)
         }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { navigateBack() }
+        }
         view.loadUrl(DOCUMENT)
         handle(intent, savedInstanceState != null)
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() = navigateBack()
+
+    private fun navigateBack() {
+        if (!active || view.url != DOCUMENT) {
+            finish()
+            return
+        }
+        // Only the local host may consume Back. Never pass page data or navigate the WebView.
+        view.evaluateJavascript(
+            "window.dispatchEvent(new Event('daydream-back',{cancelable:true}))"
+        ) { unhandled ->
+            if (unhandled == "true" && active && view.url == DOCUMENT) moveTaskToBack(true)
+        }
     }
 
     // Only the authenticated top-level host can initiate a picker. No URI is exposed to page code.

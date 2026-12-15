@@ -9,7 +9,7 @@ import { apiFetch, nativeHost } from "@daydream/sdk/host";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Connection, loginErrorMessage } from "./Connection.js";
-import { EntryStatus, EntryTabs, MoonGate, SignupFields, registrationFrom } from "./MoonGate.js";
+import { EntryForm, EntryStatus, MoonGate, registrationFrom } from "./MoonGate.js";
 
 type InstanceInfo = {
   instanceId: string;
@@ -90,29 +90,24 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
         )
       ) : (
         <>
-          {data.registrationPolicy === "invite_only" && (
-            <EntryTabs
-              register={register}
-              busy={busy}
-              change={(value) => {
-                setRegister(value);
-                setProblem("");
-                setDone(false);
-              }}
-            />
-          )}
-          <div className="moon-intro">
-            <h2>{register ? "创建成员账号" : "欢迎回来"}</h2>
-            <p>{new URL(data.services.platformOrigin).host}</p>
-          </div>
-          {problem && <p role="alert">{problem}</p>}
-          {done && (
-            <output className="moon-success">注册成功。请使用刚设置的邮箱和密码登录。</output>
-          )}
-          {busy && <EntryStatus>{register ? "正在创建账号…" : "正在前往身份验证…"}</EntryStatus>}
-          <form
-            onSubmit={async (event) => {
-              event.preventDefault();
+          <EntryForm
+            register={register}
+            busy={busy}
+            canSubmit={window.top === window}
+            inviteAvailable={data.registrationPolicy === "invite_only"}
+            change={(value) => {
+              setRegister(value);
+              setProblem("");
+              setDone(false);
+            }}
+            address={
+              <div className="moon-origin">
+                <span>当前服务器</span>
+                <strong>{new URL(data.services.platformOrigin).host}</strong>
+              </div>
+            }
+            primary={data.registrationPolicy === "open" ? "登录或注册" : "登录"}
+            submit={async (element) => {
               if (busy || window.top !== window) return;
               setBusy(true);
               setProblem("");
@@ -123,7 +118,7 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
                 }
                 await apiFetch("/api/v1/auth/invite-registration", {
                   method: "POST",
-                  body: JSON.stringify(registrationFrom(event.currentTarget)),
+                  body: JSON.stringify(registrationFrom(element)),
                 });
                 setDone(true);
                 setRegister(false);
@@ -132,12 +127,12 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
               }
               setBusy(false);
             }}
-          >
-            {register && <SignupFields />}
-            <button type="submit" className="moon-action" disabled={busy || window.top !== window}>
-              {register ? "注册并加入" : data.registrationPolicy === "open" ? "登录或注册" : "登录"}
-            </button>
-          </form>
+          />
+          {problem && <p role="alert">{problem}</p>}
+          {done && (
+            <output className="moon-success">注册成功。请使用刚设置的邮箱和密码登录。</output>
+          )}
+          {busy && <EntryStatus>{register ? "正在创建账号…" : "正在前往身份验证…"}</EntryStatus>}
         </>
       )}
     </MoonGate>

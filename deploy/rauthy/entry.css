@@ -12,26 +12,11 @@ body:has(main.public-page) {
   --paper: #fffdfd;
   --face: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --title: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
-  --desk: min(440px, 41vw);
-  --inset: max(6vw, (100vw - 1410px) / 2);
-  background: var(--night) url("./sky.svg") center / 100% 100% fixed no-repeat !important;
   color: var(--ink);
   font: 15px / 1.55 var(--face);
   color-scheme: light;
   margin: 0;
   isolation: isolate;
-}
-.moon-gate,
-body main.public-page.ui-shell {
-  position: relative;
-  min-height: 100dvh;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  width: 100%;
-  box-sizing: border-box;
-  padding: 40px var(--inset) 40px 0;
-  overflow: clip;
 }
 body main.public-page.ui-shell {
   background: transparent !important;
@@ -40,106 +25,6 @@ body main.public-page.ui-shell {
 body main.public-page * {
   box-sizing: border-box;
 }
-.moon-view,
-body main.public-page:before {
-  content: "";
-  pointer-events: none;
-  position: fixed;
-  left: calc((100vw - var(--desk) - var(--inset)) / 2 + 1vw);
-  top: 50%;
-  width: min(65vw, calc(98vw - var(--desk) - var(--inset)), 86dvh);
-  aspect-ratio: 1;
-  transform: translate(-50%, -50%);
-  perspective: 950px;
-  z-index: -1;
-}
-.moon-world,
-.moon-world > *,
-.moon-view:before,
-.moon-view:after {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-.moon-world {
-  transform-style: preserve-3d;
-  transform: rotateY(var(--orbit, 0deg)) rotateX(var(--tilt, 0deg));
-  transition: transform 1100ms cubic-bezier(0.15, 0.76, 0.25, 1);
-}
-.moon-view[data-orbit="left"] {
-  --orbit: -5deg;
-}
-.moon-view[data-orbit="right"] {
-  --orbit: 5deg;
-}
-.moon-view[data-tilt="up"] {
-  --tilt: 3deg;
-}
-.moon-view[data-tilt="down"] {
-  --tilt: -3deg;
-}
-.moon-world i,
-body main.public-page:before {
-  background: url("./hotel.svg") center / contain no-repeat;
-  filter: drop-shadow(0 20px 20px #19144644);
-}
-.moon-world i {
-  animation: levitate 8s ease-in-out infinite;
-  transform: translateZ(32px);
-}
-.moon-world b,
-.moon-world span {
-  background: radial-gradient(circle, #fff8b9 0 1.6px, #ffc7637a 2px, transparent 5px) 0 0 / 127px
-    151px, radial-gradient(circle, #fff9dc 0 1px, #f4ccfa26 2px, transparent 4px) 0 0 / 99px 173px;
-  transform: translateZ(100px);
-  mask-image: radial-gradient(ellipse, #0000 24%, #000 61%, #0000 73%);
-  animation: glitter 9s ease-in-out infinite alternate;
-}
-.moon-world span {
-  animation-delay: -6s;
-  inset: 6% -14%;
-  background-size: 164px 121px, 151px 134px;
-}
-.moon-view:before,
-.moon-view:after {
-  content: "";
-  top: 6%;
-  left: 82%;
-  width: 24%;
-  height: 2px;
-  background: linear-gradient(90deg, #ffebba, transparent);
-  box-shadow: -4px 0 8px #fff8c4;
-  transform-origin: left;
-  opacity: 0;
-  animation: shower 11s linear infinite;
-}
-.moon-view:after {
-  left: 45%;
-  top: 12%;
-  animation-delay: -6s;
-  animation-duration: 16s;
-}
-.moon-wordmark {
-  position: fixed;
-  left: 3.6vw;
-  top: 4.5vh;
-  color: #fff5db;
-  font: small-caps 600 19px / 1.2 var(--title);
-  letter-spacing: .13em;
-}
-.moon-wordmark:before,
-.moon-heading p:before,
-.moon-heading p:after {
-  content: "✦";
-  font-size: 12px;
-  vertical-align: middle;
-  margin-right: 11px;
-  color: #ffc36c;
-}
-.moon-heading p:after {
-  margin: 0 0 0 5px;
-}
-.moon-panel,
 body main.public-page .public-card {
   padding: clamp(24px, 3vw, 42px);
   width: var(--desk);
@@ -151,84 +36,22 @@ body main.public-page .public-card {
   outline-offset: 5px;
   box-shadow: inset 0 3px 12px #fff, 0 30px 80px #15133459, 0 8px 24px #37226629;
   color: var(--ink);
-  animation: arrival .56s cubic-bezier(0.16, 0.78, 0.2, 1) both;
 }
 .moon-panel :where(h1, h2, p) {
   margin: 0;
 }
-.moon-heading,
 body main.public-page .public-card .head {
   display: flex;
   align-items: center;
   gap: 16px;
   margin: 0 0 26px;
 }
-.moon-heading img {
-  width: 60px;
-  height: 60px;
-  border-radius: 18px;
-  box-shadow: 0 5px 15px #4b437e33;
-}
-.moon-heading h1,
 body main.public-page .login-card .name:before {
   font: 700 clamp(24px, 2.25vw, 32px) / 1.2 var(--title);
   letter-spacing: -.035em;
   margin: 0;
   color: var(--ink);
 }
-.moon-heading p {
-  letter-spacing: .36em;
-  font-size: 12px;
-  color: var(--violet);
-  font-weight: 600;
-  margin-top: 5px;
-}
-.moon-panel .fui-Card,
-.moon-panel .fui-CardPreview {
-  display: block !important;
-  padding: 0 !important;
-  overflow: visible !important;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  border-radius: 0 !important;
-  color: var(--ink) !important;
-}
-.moon-panel .fui-Card:after {
-  display: none !important;
-}
-.moon-tabs {
-  display: flex;
-  gap: 4px;
-  background: #e9e9fa;
-  border: 1px solid #dfdff4;
-  border-radius: 15px;
-  padding: 4px;
-}
-.moon-tabs button {
-  width: 50%;
-  border: 0;
-  background: none;
-  font: 600 14px / 1.3 var(--face);
-  color: var(--soft);
-  padding: 10px 0;
-  cursor: pointer;
-  border-radius: 11px;
-  transition: color .2s, background .2s;
-}
-.moon-tabs [aria-pressed="true"] {
-  color: var(--violet);
-  background: white;
-  box-shadow: 0 2px 6px #34306916;
-}
-.moon-intro {
-  margin: 24px 0 19px;
-}
-.moon-intro h2 {
-  font: 650 21px / 1.4 var(--face);
-  color: var(--ink);
-}
-.moon-intro p,
 .moon-panel .moon-success,
 .moon-panel p[role="alert"] {
   margin-top: 6px;
@@ -260,20 +83,11 @@ body main.public-page .login-card .name:before {
   border-top-color: var(--violet);
   animation: turn 1.2s linear infinite;
 }
-.moon-signup {
-  display: grid;
-  gap: 12px;
-  margin-top: 14px;
-}
-.moon-signup label,
-.moon-panel #connection-form label,
 body main.public-page .public-card label {
   display: block;
   color: var(--ink);
   font: 600 14px / 1.55 var(--face);
 }
-.moon-panel .moon-signup input,
-.moon-panel #connection-form .fui-Input,
 body main.public-page .public-card input:not([type="checkbox"], [type="hidden"]) {
   border: 1px solid #c4c7e4 !important;
   background: #fff !important;
@@ -286,34 +100,16 @@ body main.public-page .public-card input:not([type="checkbox"], [type="hidden"])
   box-shadow: 0 2px 5px #32257008;
   transition: box-shadow .22s, border-color .22s;
 }
-.moon-panel .moon-signup input {
-  display: block;
-  margin-top: 5px;
-}
-.moon-panel #connection-form .fui-Input input {
-  padding: 0;
-  font-size: 15px;
-  color: var(--ink);
-}
 .moon-panel input::placeholder,
 body main.public-page input::placeholder {
   color: #777e9e !important;
   font-size: 14px;
 }
-.moon-panel #connection-form .fui-Input:focus-within,
-.moon-panel .moon-signup input:focus,
 body main.public-page input:focus {
   outline: none !important;
   box-shadow: 0 0 0 4px #8a76e625 !important;
   border-color: #7768d0 !important;
 }
-.moon-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 22px;
-}
-.moon-actions button,
 .moon-action,
 body main.public-page .public-card .btn > button {
   display: flex;
@@ -333,7 +129,6 @@ body main.public-page .public-card .btn > button {
   width: 100%;
   margin-top: 20px;
 }
-.moon-actions button[type="submit"],
 .moon-action,
 body main.public-page .public-card button[type="submit"] {
   flex: 1;
@@ -344,54 +139,9 @@ body main.public-page .public-card button[type="submit"] {
   border-color: #5e55ab !important;
   box-shadow: 0 7px 18px #5e4cab3d, inset 0 1px 0 #a99ae1;
 }
-.moon-actions button[type="submit"]:after,
-.moon-action:after {
-  content: "";
-  position: absolute;
-  width: 24%;
-  height: 200%;
-  background: linear-gradient(90deg, transparent, #fff3, transparent);
-  animation: sheen 6s ease-in-out infinite;
-}
-.moon-actions button:enabled:hover,
-.moon-action:enabled:hover,
-body main.public-page .btn button:enabled:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 9px 20px #5e4cab40;
-}
-.moon-actions button:disabled,
 .moon-action:disabled {
   opacity: 0.63;
   cursor: default;
-}
-.moon-panel button[aria-controls="connection-advanced"] {
-  display: flex;
-  margin: 18px auto 0 !important;
-  color: var(--soft) !important;
-  font: 500 13px var(--face) !important;
-}
-.moon-panel button[aria-controls="connection-advanced"]:after {
-  content: "";
-  display: block;
-  width: 7px;
-  height: 7px;
-  transform: rotate(45deg);
-  border: solid currentColor;
-  border-width: 0 1px 1px 0;
-  margin: -3px 0 0 4px;
-}
-.moon-panel button[aria-expanded="true"][aria-controls="connection-advanced"]:after {
-  transform: rotate(225deg);
-  margin-top: 4px;
-}
-.moon-panel #connection-advanced {
-  overflow-wrap: anywhere;
-  max-width: 100%;
-  min-width: 0;
-}
-.moon-panel #connection-advanced * {
-  min-width: 0;
-  max-width: 100%;
 }
 body main.public-page .page-column {
   width: var(--desk);
@@ -438,160 +188,6 @@ body main.public-page .preferences {
     transform: rotate(1turn);
   }
 }
-@keyframes levitate {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 28px);
-  }
-  50% {
-    transform: translate3d(0, -9px, 36px);
-  }
-}
-@keyframes glitter {
-  from {
-    transform: translate3d(0, 1%, 94px);
-    opacity: 0.3;
-  }
-  to {
-    transform: translate3d(1%, -6%, 128px);
-    opacity: 0.92;
-  }
-}
-@keyframes shower {
-  0%,
-  68%,
-  78%,
-  100% {
-    opacity: 0;
-    transform: rotate(-31deg) translateX(10%);
-  }
-  69% {
-    opacity: 1;
-  }
-  77% {
-    transform: rotate(-31deg) translateX(-230%);
-    opacity: 0;
-  }
-}
-@keyframes arrival {
-  from {
-    opacity: 0;
-    transform: perspective(1100px) translateY(12px) rotateY(-5deg);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-@keyframes sheen {
-  0%,
-  60% {
-    transform: skewX(-20deg) translateX(-420%);
-  }
-  90%,
-  100% {
-    transform: skewX(-20deg) translateX(420%);
-  }
-}
-@media (max-width: 760px), (max-aspect-ratio: 9 / 10) {
-  .moon-wordmark {
-    display: none;
-  }
-  .moon-gate,
-  body:has(main.public-page) {
-    --desk: min(100%, 430px);
-    background-size: 160svh 100% !important;
-  }
-  .moon-gate,
-  body main.public-page.ui-shell {
-    flex-direction: column;
-    justify-content: flex-start;
-    padding: max(15px, env(safe-area-inset-top)) 18px max(30px, env(safe-area-inset-bottom));
-    overflow: visible;
-    overflow-x: clip;
-  }
-  .moon-view,
-  body main.public-page:before {
-    position: relative;
-    inset: auto;
-    transform: none;
-    flex: none;
-    width: clamp(190px, 37svh, 360px);
-    margin: -1% 0 -5%;
-    z-index: -1;
-  }
-  .moon-panel,
-  body main.public-page .public-card {
-    border-radius: 24px;
-    padding: 23px;
-  }
-  .moon-heading {
-    margin-bottom: 18px;
-  }
-  .moon-heading img {
-    width: 48px;
-    height: 48px;
-  }
-  .moon-intro {
-    margin: 16px 0 14px;
-  }
-  .moon-actions button {
-    padding-inline: 12px !important;
-  }
-  .moon-panel:has(.moon-signup) .moon-intro {
-    display: none;
-  }
-  .moon-panel .moon-signup input,
-  .moon-panel #connection-form .fui-Input input {
-    font-size: 16px;
-  }
-  .moon-tabs button {
-    padding: 9px 0;
-  }
-}
-@media (max-height: 540px) and (max-width: 760px) {
-  .moon-view,
-  body main.public-page:before {
-    display: none;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .moon-panel,
-  .moon-panel *,
-  .moon-gate *,
-  .moon-gate *:after,
-  .moon-gate *:before,
-  body main.public-page .public-card {
-    animation: none !important;
-    transition: none !important;
-    transform: none !important;
-  }
-  .moon-view:before,
-  .moon-view:after,
-  .moon-action:after,
-  .moon-actions button[type="submit"]:after {
-    display: none !important;
-  }
-  .moon-gate .moon-view {
-    transform: translate(-50%, -50%) !important;
-  }
-}
-@media (prefers-reduced-motion: reduce) and (max-width: 760px),
-  (prefers-reduced-motion: reduce) and (max-aspect-ratio: 9 / 10) {
-  .moon-gate .moon-view {
-    transform: none !important;
-  }
-}
-@media (forced-colors: active) {
-  .moon-tabs [aria-pressed="true"] {
-    outline: 2px solid Highlight;
-  }
-  .moon-wordmark,
-  .moon-view {
-    display: none;
-  }
-}
-
 /* Override the provider's responsive column without touching field visibility. */
 body main.public-page.ui-shell {
   flex-direction: row !important;
@@ -657,35 +253,660 @@ body main.public-page .public-card .public-divider {
 body main.public-page .public-card .public-divider:after,
 body main.public-page .public-card .public-divider:before {
   background: var(--edge) !important;
+} /* Keep the scene anchored to the viewport. Only the active fields change. */
+.moon-gate,
+body:has(main.public-page) {
+  --desk: clamp(404px, 36vw, 474px);
+  --inset: max(6vw, (100vw - 1410px) / 2);
+  --scene: max(101vw, 162svh);
+  --sky: #151c47;
+  background: var(--sky) !important;
 }
-.moon-panel:has(.moon-signup) {
-  --desk: min(500px, 43vw);
-  padding-block: 26px;
+.moon-gate,
+body main.public-page.ui-shell {
+  isolation: isolate;
+  min-height: 100svh;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  position: relative;
+  overflow-x: clip;
+  padding: 32px var(--inset) 32px 0;
 }
-.moon-panel:has(.moon-signup) .moon-heading {
-  margin-bottom: 16px;
+.moon-view,
+body main.public-page:before {
+  content: "";
+  position: fixed;
+  width: var(--scene);
+  aspect-ratio: 1.6;
+  left: -.5vw;
+  top: calc((100svh - var(--scene) * 0.625) * 0.36);
+  background-image: url("./sky.svg");
+  background-position: center;
+  background-size: cover;
+  z-index: -1;
+  pointer-events: none;
 }
-.moon-panel:has(.moon-signup) .moon-intro {
-  margin: 14px 0;
+body main.public-page:before {
+  background-image: url("./hotel.svg"), url("./sky.svg");
 }
-.moon-panel:has(.moon-signup) .moon-signup {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 12px;
+.moon-view {
+  perspective: 1500px;
+  perspective-origin: 27% 50%;
 }
-.moon-signup label:first-child {
-  grid-column: 1 / -1;
+.moon-world,
+.moon-world i,
+.moon-world b,
+.moon-world span {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: block;
 }
-.moon-panel:has(.moon-signup) .moon-signup input {
-  height: 43px !important;
+.moon-world {
+  transform-style: preserve-3d;
+  transform: translate3d(var(--orbit, 0px), var(--tilt, 0px), 6px);
+  transition: transform .75s ease-out;
 }
-.moon-panel:has(.moon-signup) .moon-signup label:not(:first-child) input {
-  padding: 0 10px !important;
+.moon-world i {
+  background: url("./hotel.svg") center / cover no-repeat;
 }
-@media (max-width: 760px), (max-aspect-ratio: 9 / 10) {
+.moon-view[data-orbit="left"] {
+  --orbit: 4px;
+}
+.moon-view[data-orbit="right"] {
+  --orbit: -4px;
+}
+.moon-view[data-tilt="up"] {
+  --tilt: 2px;
+}
+.moon-view[data-tilt="down"] {
+  --tilt: -2px;
+}
+.moon-world b,
+.moon-world span {
+  background: radial-gradient(ellipse 3px 3px at 13% 83%, #ffe3a1, transparent),
+    radial-gradient(ellipse 4px 4px at 31% 72%, #ffc066, transparent),
+    radial-gradient(ellipse 5px 4px at 8% 71%, #ffefa7, transparent),
+    radial-gradient(ellipse 4px 4px at 22% 67%, #ffdf81, transparent),
+    radial-gradient(ellipse 2% 1.4px at 25% 80%, #ffeab3, transparent),
+    radial-gradient(ellipse 1.7% 2px at 23% 85%, #ffdf9c, transparent),
+    radial-gradient(ellipse 1% 1.6px at 34% 78%, #ffd885, transparent);
+  filter: drop-shadow(0 0 4px #ffae2a);
+  animation: lake-light 3.2s ease-in-out infinite alternate;
+}
+.moon-world span {
+  inset: 4% 2% -4% -2%;
+  animation-delay: -3s;
+}
+@keyframes lake-light {
+  from {
+    opacity: 0.16;
+    transform: translate3d(-3px, 2px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(4px, -2px, 30px);
+  }
+}
+@keyframes lake-fade {
+  from {
+    opacity: 0.3;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.moon-panel {
+  width: var(--desk);
+  max-width: 100%;
+  --space: clamp(24px, 2.6vw, 36px);
+  --row: 80px;
+  --gap: 18px;
+  position: relative;
+  padding: var(--space);
+  border: 1px solid #fff;
+  border-radius: 26px;
+  box-shadow: 0 25px 90px #100e3d55, 0 5px 20px #10173d33;
+  outline: 1px solid #fff0d999;
+  outline-offset: 4px;
+  background: linear-gradient(141deg, #fffef9, #fdfcff 38%, #f3f3ff);
+  animation: lake-fade .16s ease-out;
+}
+.moon-panel [hidden],
+.lake-primary[hidden] {
+  display: none !important;
+}
+.moon-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 60px;
+  margin-bottom: 26px;
+}
+.moon-heading img {
+  flex: none;
+  width: 58px;
+  height: 58px;
+  border-radius: 17px;
+  box-shadow: 0 5px 11px #46337b24;
+}
+.moon-heading h1 {
+  font: 700 clamp(25px, 2.14vw, 30px) / 1.15 Georgia, serif;
+  letter-spacing: -1px;
+  white-space: nowrap;
+  color: #20244d;
+}
+.moon-heading p {
+  color: var(--violet);
+  letter-spacing: .32em;
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 3px;
+}
+.moon-panel .letter-thread {
+  stroke: #b3a9dd;
+}
+.moon-panel .letter-ink {
+  fill: #8b7ac4;
+}
+.moon-panel .letter-starlight {
+  fill: #e3ad63;
+}
+.moon-panel .letter-halo {
+  fill: #ece9fc;
+}
+.moon-panel .letter-inner {
+  fill: #f8f7ff;
+  stroke: #bdb2e2;
+}
+.moon-panel .letter-paper {
+  fill: #fff;
+  stroke: #8d80c4;
+}
+.moon-panel .letter-moon {
+  fill: #ffdf96;
+}
+.moon-panel .letter-back {
+  fill: #cbc2f1;
+  stroke: #8b7ccd;
+}
+.moon-panel .letter-flap {
+  fill: #e0dbf9;
+  stroke: #8b7ccd;
+}
+.moon-panel .letter-wax {
+  fill: #f6ba6b;
+  stroke: #cc8750;
+}
+.moon-panel .letter-glow {
+  fill: #fff6d9;
+}
+.moon-panel .letter-gold {
+  fill: #e2a35c;
+}
+.moon-panel .letter-dot {
+  fill: #ae94dc;
+}
+.moon-stars {
+  width: 60px;
+  height: 52px;
+  margin-left: auto;
+  min-width: 0;
+}
+.moon-panel .moon-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  isolation: isolate;
+  position: relative;
+  padding: 4px;
+  background: #ebebf9;
+  border-radius: 13px;
+  box-shadow: inset 0 0 0 1px #dedff2;
+  margin-bottom: 22px;
+}
+.moon-tabs:before {
+  content: "";
+  position: absolute;
+  inset: 4px 50% 4px 4px;
+  background: #fff;
+  border-radius: 10px;
+  box-shadow: 0 2px 6px #22285a16, 0 1px 1px #22285a0a;
+  z-index: -1;
+  transition: transform .16s cubic-bezier(0.18, 0.7, 0.19, 1);
+}
+.moon-tabs[data-register="true"]:before {
+  transform: translateX(100%);
+}
+.moon-panel .moon-tabs [role="tab"] {
+  min-height: 40px;
+  justify-content: center;
+  border-radius: 10px;
+  font: 500 15px var(--face);
+  color: var(--soft);
+}
+.moon-panel .moon-tabs [role="tab"]:before,
+.moon-panel .moon-tabs [role="tab"]:after {
+  display: none;
+}
+.moon-panel .moon-tabs [aria-selected="true"] {
+  color: var(--violet);
+  font-weight: 700;
+}
+.moon-pair,
+.moon-new {
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: minmax(0, 1fr);
+}
+.moon-new,
+.moon-welcome {
+  position: relative;
+  animation: lake-fade .14s ease-out;
+}
+.moon-pair .fui-Field,
+.moon-origin {
+  display: flex;
+  min-height: var(--row);
+  flex-direction: column;
+  justify-content: space-between;
+}
+.moon-origin {
+  justify-content: center;
+  overflow-wrap: anywhere;
+}
+.moon-origin span {
+  font-size: 14px;
+  color: var(--soft);
+}
+.moon-count {
+  position: absolute;
+  top: 0;
+  right: 0;
+  color: var(--soft);
+  font-size: 13px;
+}
+.moon-panel .fui-Field label {
+  font: 600 14px / 22px var(--face);
+  color: #31345c;
+}
+.moon-pair .fui-Input {
+  width: 100%;
+  min-height: 48px;
+  background: #fff !important;
+  color: var(--ink);
+  padding-inline: 12px;
+  border: 1px solid var(--edge);
+  border-bottom-color: #9899b1;
+  border-radius: 10px;
+}
+.moon-pair .fui-Input input {
+  padding-inline: 4px;
+  color: var(--ink);
+  font: 15px var(--face);
+  min-width: 0;
+}
+.moon-pair .fui-Input svg {
+  color: var(--soft);
+}
+.moon-pair .lake-test {
+  min-height: 46px;
+  background: transparent;
+  white-space: nowrap;
+  color: var(--violet);
+  border-radius: 0 10px 10px 0;
+  margin-right: -12px;
+  min-width: auto;
+  padding: 0 12px;
+}
+.moon-pair .lake-test:enabled:hover {
+  background: var(--lilac);
+}
+.moon-pair .lake-test:before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 26%;
+  height: 48%;
+  border-left: 1px solid var(--edge);
+}
+.moon-welcome {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--row);
+}
+.moon-welcome svg {
+  height: 64px;
+  width: 68px;
+  flex: none;
+}
+.moon-welcome h2 {
+  font: 600 17px / 1.6 var(--face);
+}
+.moon-welcome p {
+  font: 13px / 1.6 var(--face);
+  color: var(--soft);
+}
+.moon-form .moon-action {
+  font: 600 16px var(--face);
+  min-height: 49px;
+  margin-top: 24px;
+  border-radius: 11px !important;
+}
+.moon-form .moon-action:after {
+  display: none;
+}
+.moon-foot {
+  margin: 12px 0 -12px;
+  min-height: 42px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.moon-foot:empty {
+  display: none;
+}
+.moon-foot .fui-Button {
+  font: 500 14px var(--face);
+  color: #555a7a;
+  min-height: 42px;
+  border-radius: 9px;
+}
+.moon-foot svg {
+  width: 18px;
+  height: 18px;
+}
+.moon-foot .fui-Button:hover {
+  background: #eae9fc;
+  color: var(--violet);
+}
+.lake-feedback {
+  min-width: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  margin-top: 16px;
+}
+.moon-panel .lake-feedback {
+  max-height: 30svh;
+  overflow: auto;
+}
+.moon-panel .lake-feedback .fui-MessageBar {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  white-space: normal;
+}
+.moon-panel .lake-feedback .fui-MessageBarBody {
+  min-width: 0;
+  white-space: normal;
+}
+.lake-settings {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  background: #14163b77;
+  backdrop-filter: blur(12px);
+  animation: lake-fade .16s ease-out;
+}
+.lake-sheet {
+  width: min(100%, 1080px);
+  min-width: 0;
+  height: min(100%, 760px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 22px;
+  box-shadow: 0 20px 90px #090c2f66;
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.lake-sheet header,
+.lake-sheet footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 18px 24px;
+}
+.lake-sheet header {
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.lake-sheet h2 {
+  font-size: 20px;
+  font-weight: 600;
+}
+.lake-sheet footer {
+  border-top: 1px solid var(--colorNeutralStroke2);
+  justify-content: flex-end;
+}
+.lake-sheet footer button:first-child {
+  margin-right: auto;
+}
+.lake-sheet .fui-Button {
+  min-height: 40px;
+  border-radius: 10px;
+}
+.lake-layout {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+}
+.lake-layout nav,
+.lake-edit {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 24px;
+  min-width: 0;
+}
+.lake-layout nav {
+  background: var(--colorNeutralBackground2);
+  width: 228px;
+  padding: 20px 12px;
+}
+.lake-layout nav button {
+  width: 100%;
+  min-height: 48px;
+  justify-content: flex-start;
+  font-weight: 500;
+  gap: 10px;
+}
+.lake-layout nav button[aria-current] {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+  font-weight: 600;
+}
+.lake-edit {
+  flex: 1;
+  padding: 28px 36px;
+  overflow-wrap: anywhere;
+}
+.lake-edit > h3 {
+  font-size: 22px;
+  line-height: 1.4;
+  font-weight: 600;
+  margin: 0 0 20px;
+}
+.lake-edit > div {
+  animation: lake-fade .14s ease-out;
+}
+.lake-edit .fui-Input {
+  min-height: 40px;
+  border-radius: 8px;
+}
+.lake-edit input,
+.lake-edit .fui-Field {
+  min-width: 0;
+}
+.lake-edit .fui-Field label {
+  font-weight: 500;
+}
+.lake-sheet .lake-feedback {
+  overflow: auto;
+  max-height: 22dvh;
+  padding: 4px 20px 12px;
+  margin: 0;
+}
+.lake-sheet .fui-MessageBarBody {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  white-space: normal;
+}
+.lake-sheet footer .fui-Button {
+  min-width: 0;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .lake-settings {
+    padding: 0;
+  }
+  .lake-sheet {
+    height: 100dvh;
+    max-height: 100dvh;
+    max-width: 100vw;
+    border: 0;
+    border-radius: 0;
+    padding: max(10px, env(safe-area-inset-top)) env(safe-area-inset-right)
+      max(10px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  }
+  .lake-sheet header,
+  .lake-sheet footer {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  .lake-sheet header h2 {
+    font-size: 18px;
+  }
+  .lake-layout nav {
+    width: 100%;
+  }
+  .lake-layout nav button > svg:last-child {
+    margin-left: auto;
+  }
+  .lake-edit {
+    padding: 16px;
+  }
+  .lake-sheet .fui-Button,
+  .lake-edit .fui-Input {
+    min-height: 48px;
+  }
+  .lake-sheet footer button {
+    font-size: 14px;
+    padding-inline: 10px;
+  }
+  .lake-edit input {
+    font-size: 16px;
+  }
+}
+@media (max-height: 500px) {
+  .lake-settings {
+    padding-block: 0;
+  }
+  .lake-sheet {
+    max-height: 100dvh;
+    overflow: auto;
+  }
+  .lake-layout {
+    flex: none;
+    min-height: 0;
+  }
+  .lake-layout nav,
+  .lake-edit,
+  .lake-sheet .lake-feedback {
+    max-height: none;
+    overflow: visible;
+  }
+}
+@media (max-width: 850px), (max-aspect-ratio: 1 / 1) {
+  .moon-gate,
+  body:has(main.public-page) {
+    --desk: min(100%, 438px);
+    --hero: max(
+      calc(155px + env(safe-area-inset-top)),
+      calc(100svh - 462px - max(24px, env(safe-area-inset-bottom)))
+    );
+    --scene: max(101vw, calc(var(--hero) * 2.035));
+  }
+  .moon-gate,
   body main.public-page.ui-shell {
     flex-direction: column !important;
     justify-content: flex-start !important;
-    padding: max(15px, env(safe-area-inset-top)) 18px max(30px, env(safe-area-inset-bottom)) !important;
+    align-items: center !important;
+    padding: var(--hero) max(16px, env(safe-area-inset-right))
+      max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)) !important;
+  }
+  .moon-view,
+  body main.public-page:before {
+    position: absolute;
+    top: min(0px, calc(var(--hero) - var(--scene) * 0.493));
+    left: min(0px, calc(50vw - var(--scene) * 0.269));
+    mask-image: linear-gradient(black 83%, transparent);
+  }
+  .moon-panel {
+    --space: clamp(18px, 6vw, 26px);
+    --row: 76px;
+    --gap: 14px;
+    border-radius: 22px;
+    outline-offset: 3px;
+  }
+  .moon-heading {
+    min-height: 50px;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .moon-heading img {
+    width: 47px;
+    height: 47px;
+    border-radius: 14px;
+  }
+  .moon-heading h1 {
+    font-size: clamp(21px, 6.28vw, 27px);
+    letter-spacing: -.7px;
+  }
+  .moon-heading p {
+    font-size: 12px;
+  }
+  .moon-stars {
+    width: 40px;
+  }
+  .moon-panel .moon-tabs {
+    margin-bottom: 18px;
+  }
+  .moon-panel .moon-tabs [role="tab"],
+  .moon-foot .fui-Button {
+    min-height: 48px;
+  }
+  .moon-foot {
+    margin: 6px 0 -10px;
+  }
+  .moon-welcome {
+    gap: 8px;
+  }
+  .moon-welcome svg {
+    width: 54px;
+  }
+  .moon-welcome h2 {
+    font-size: 16px;
+  }
+  .moon-welcome p {
+    font-size: 12.5px;
+  }
+  .moon-pair .fui-Input input {
+    font-size: 16px;
+  }
+  .moon-pair .lake-test {
+    padding: 0 10px;
+  }
+  .moon-form .moon-action {
+    min-height: 48px;
+    margin-top: 16px;
   }
   body main.public-page .page-column .public-card {
     padding: 23px !important;
@@ -695,27 +916,53 @@ body main.public-page .public-card .public-divider:before {
     width: 46px;
     height: 46px;
   }
-  .moon-panel:has(.moon-signup) {
-    --desk: min(100%, 430px);
+}
+@media (max-width: 382px) {
+  .moon-stars,
+  .moon-pair .fui-Input svg {
+    display: none;
   }
-  .moon-gate:has(.moon-signup) .moon-view {
-    width: 150px;
-    margin-bottom: -8px;
-  }
-  .moon-panel:has(.moon-signup) .moon-tabs {
-    margin-bottom: 15px;
-  }
-  .moon-panel:has(.moon-signup) .moon-signup {
-    grid-template-columns: 1fr;
+  .moon-welcome svg {
+    width: 42px;
   }
 }
-@media (prefers-reduced-motion: no-preference) {
-  body main.public-page:before {
-    animation: rise 8s ease-in-out infinite;
+@media (max-height: 520px) and (orientation: landscape) {
+  .moon-gate,
+  body main.public-page.ui-shell {
+    padding-block: 24px !important;
   }
-  @keyframes rise {
-    50% {
-      translate: 0 -8px;
-    }
+}
+@media (prefers-reduced-motion: reduce) {
+  .moon-gate *,
+  .moon-gate *:before,
+  .moon-gate *:after,
+  .lake-settings,
+  .lake-settings *,
+  body main.public-page .public-card {
+    animation: none !important;
+    transition: none !important;
+  }
+  .moon-world {
+    transform: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .moon-tabs [aria-selected="true"] {
+    outline: 2px solid Highlight;
+  }
+  .moon-view,
+  body main.public-page:before {
+    display: none;
+  }
+}
+
+.moon-gate {
+  align-items: flex-start;
+  padding-top: max(32px, calc((100svh - 524px) / 2));
+}
+@media (max-width: 850px), (max-aspect-ratio: 1 / 1) {
+  .moon-gate {
+    align-items: center;
+    padding-top: var(--hero);
   }
 }

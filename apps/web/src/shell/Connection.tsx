@@ -46,11 +46,12 @@ import {
   Spinner,
   Switch,
 } from "@fluentui/react-components";
-import { EyeOffRegular, EyeRegular } from "@fluentui/react-icons";
-import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { EyeOffRegular, EyeRegular, GlobeRegular, OptionsRegular } from "@fluentui/react-icons";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { AdvancedConnection, type ConnectionPart } from "./AdvancedConnection.js";
 import { DataManager } from "./DataManager.js";
 
-import { EntryStatus, EntryTabs, MoonGate, SignupFields, registrationFrom } from "./MoonGate.js";
+import { EntryForm, EntryStatus, MoonGate, registrationFrom } from "./MoonGate.js";
 const names = { platform: "平台", git: "Git", auth: "身份源" };
 const SERVICE_KEYS = ["platform", "auth", "git"] as const;
 type ServiceKey = (typeof SERVICE_KEYS)[number];
@@ -504,7 +505,7 @@ function ConnectionSettings({
   }, [login]);
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [headers, setHeaders] = useState<HeaderMap>(() => cloneHeaders());
-  const [showAdvanced, setShowAdvanced] = useState(false);
+
   const [probeResult, setProbeResult] = useState<InstanceProbeResult | null>(null);
   const [discoveredHeaders, setDiscoveredHeaders] = useState<ServiceCustomHeaders | null>(null);
   const [probedUrl, setProbedUrl] = useState("");
@@ -512,6 +513,71 @@ function ConnectionSettings({
   const [overrideGit, setOverrideGit] = useState(false);
   const [overrideIssuer, setOverrideIssuer] = useState(false);
   const [revealedHeaders, setRevealedHeaders] = useState<Set<string>>(() => new Set());
+  const editable = { form, headers, overrideAuth, overrideGit, overrideIssuer };
+  const [draft, setDraft] = useState<{
+    values: typeof editable;
+    result: InstanceProbeResult | null;
+    discovered: ServiceCustomHeaders | null;
+    url: string;
+    error: string | null;
+  } | null>(null);
+  const [section, select] = useState<ConnectionPart | null>(null);
+  const [scope, setScope] = useState(0);
+  const opener = useRef<HTMLButtonElement>(null);
+  const showAdvanced = !!draft;
+  const [manualPin, setManualPin] = useState(false);
+  useEffect(() => {
+    if (
+      !draft &&
+      probeResult?.ok &&
+      probeResult.registrationPolicy &&
+      probeResult.registrationPolicy !== "invite_only"
+    )
+      setRegister(false);
+  }, [draft, probeResult]);
+  function edit() {
+    setDraft({
+      values: editable,
+      result: probeResult,
+      discovered: discoveredHeaders,
+      url: probedUrl,
+      error: actionError,
+    });
+    setActionError(null);
+    setRevealedHeaders(new Set());
+    select(null);
+  }
+  function restoreFocus() {
+    setDraft(null);
+    setRevealedHeaders(new Set());
+    requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
+  }
+  function cancelAdvanced() {
+    if (!draft) return;
+    const base = draft.values;
+    setForm(base.form);
+    setHeaders(base.headers);
+    setOverrideAuth(base.overrideAuth);
+    setOverrideGit(base.overrideGit);
+    setOverrideIssuer(base.overrideIssuer);
+    setProbeResult(draft.result);
+    setDiscoveredHeaders(draft.discovered);
+    setProbedUrl(draft.url);
+    setActionError(draft.error);
+    restoreFocus();
+  }
+  function issue(part: ConnectionPart, text: string, field?: string) {
+    setActionError(text);
+    if (!draft) return;
+    select(part);
+    requestAnimationFrame(() => {
+      const input = field
+        ? document.getElementById(field)
+        : document.querySelector<HTMLElement>(".lake-edit input:not([disabled])");
+      input?.focus();
+    });
+  }
+
   const [pendingHttp, setPendingHttp] = useState<PendingHttpSave | null>(null);
   const [confirmedHttp, setConfirmedHttp] = useState("");
   const [dismissedHttp, setDismissedHttp] = useState<DismissedHttp | null>(null);
@@ -540,7 +606,8 @@ function ConnectionSettings({
     if (!snapshot) return;
     setForm(formFromProfile(snapshot.profile));
     setHeaders(cloneHeaders(snapshot.profile.customHeaders));
-    setShowAdvanced(false);
+    setDraft(null);
+    setManualPin(false);
     setProbeResult(null);
     setDiscoveredHeaders(null);
     setProbedUrl("");
@@ -580,19 +647,32 @@ function ConnectionSettings({
 
   function updateForm(field: keyof FormValues, value: string) {
     setForm((previous) => ({ ...previous, [field]: value }) as FormValues);
-    if (field === "platform" && value.trim() !== probedUrl) {
+    if (field === "platform" && value !== form.platform) {
+      setForm({ ...EMPTY_FORM, platform: value });
+      setHeaders(cloneHeaders());
+      setOverrideAuth(false);
+      setOverrideGit(false);
+      setOverrideIssuer(false);
+    }
+    if (field === "platform" || field === "auth" || field === "git" || field === "issuer") {
       setProbeResult(null);
       setDiscoveredHeaders(null);
       setProbedUrl("");
     }
   }
 
+  function invalidateProbe() {
+    setProbeResult(null);
+    setProbedUrl("");
+    setDiscoveredHeaders(null);
+  }
   function updateHeader(
     service: ServiceKey,
     rowId: string,
     field: "name" | "value",
     value: string,
   ) {
+    invalidateProbe();
     setHeaders(
       (previous) =>
         ({
@@ -606,6 +686,7 @@ function ConnectionSettings({
   }
 
   function addHeaderRow(service: ServiceKey) {
+    invalidateProbe();
     setHeaders(
       (previous) =>
         ({
@@ -616,6 +697,7 @@ function ConnectionSettings({
   }
 
   function removeHeaderRow(service: ServiceKey, rowId: string) {
+    invalidateProbe();
     setHeaders(
       (previous) =>
         ({
@@ -626,6 +708,7 @@ function ConnectionSettings({
   }
 
   function applyGatewayRoutePreset(service: ServiceKey) {
+    invalidateProbe();
     setHeaders((previous) => {
       const rows = previous[service];
       const hasRoute = rows.some(
@@ -646,7 +729,6 @@ function ConnectionSettings({
         [service]: [...rows, createHeaderRow("X-Gateway-Route", service)],
       } as HeaderMap;
     });
-    setShowAdvanced(true);
   }
 
   function mergeProbeForm(
@@ -684,7 +766,21 @@ function ConnectionSettings({
   }
 
   function applyProbeResult(result: InstanceProbeResult, entryUrl: string): FormValues {
-    const merged = mergeProbeForm(form, result, entryUrl);
+    const found = mergeProbeForm(form, result, entryUrl);
+    const merged = {
+      ...found,
+      auth: overrideAuth ? form.auth : found.auth,
+      git: overrideGit ? form.git : found.git,
+      issuer: overrideIssuer ? form.issuer : found.issuer,
+      ...((manualPin && (!draft || draft.values.form.platform === form.platform)) ||
+      (draft &&
+        draft.values.form.platform === form.platform &&
+        (draft.values.form.kid !== form.kid ||
+          draft.values.form.key !== form.key ||
+          draft.values.form.pin !== form.pin))
+        ? { kid: form.kid, key: form.key, pin: form.pin }
+        : {}),
+    };
     setForm(merged);
     setDiscoveredHeaders(result.discoveredCustomHeaders ?? null);
     setProbedUrl(entryUrl.trim());
@@ -697,6 +793,7 @@ function ConnectionSettings({
     setActionError(null);
     try {
       const saved = await host.saveInstanceProfile(expectedGeneration, next);
+      if (saved && draft) restoreFocus();
       if (saved) setSnapshot((previous) => newerSnapshot(previous, saved));
       toast.success("实例配置已保存");
     } catch (error) {
@@ -708,8 +805,7 @@ function ConnectionSettings({
     }
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function handleSubmit() {
     if (busy) return;
     const id = form.id.trim();
     const displayName = form.name.trim();
@@ -719,27 +815,49 @@ function ConnectionSettings({
       authOrigin: form.auth.trim(),
     };
     const oidcIssuerUrl = form.issuer.trim();
-    if (!id) {
-      setActionError("请填写实例 ID");
+    if (signedIn && !id) {
+      issue("instance", "请填写实例 ID", "id");
       return;
     }
-    if (!displayName) {
-      setActionError("请填写实例名称");
+    if (signedIn && !displayName) {
+      issue("instance", "请填写实例名称", "name");
       return;
     }
-    if (!services.platformOrigin || !services.gitOrigin || !services.authOrigin || !oidcIssuerUrl) {
-      setActionError("请完整填写平台、Git、身份服务地址与 OIDC 发行者 URL，或先测试连接并自动发现");
+    if (!services.platformOrigin)
+      return issue("instance", "请先输入服务器 URL", "advanced-platform");
+    try {
+      const url = services.platformOrigin;
+      validateDistinctHttpsServices({ platformOrigin: url, authOrigin: url, gitOrigin: url }, url);
+    } catch {
+      return issue("instance", "请填写有效的 HTTP 或 HTTPS 服务器 URL", "advanced-platform");
+    }
+    if (
+      ((signedIn || overrideGit) && !services.gitOrigin) ||
+      ((signedIn || overrideAuth) && !services.authOrigin) ||
+      ((signedIn || overrideIssuer) && !oidcIssuerUrl)
+    ) {
+      issue(
+        "services",
+        "请完整填写平台、Git、身份服务地址与 OIDC 发行者 URL，或先测试连接并自动发现",
+      );
       return;
     }
     try {
-      validateDistinctHttpsServices(services, oidcIssuerUrl);
+      validateDistinctHttpsServices(
+        {
+          platformOrigin: services.platformOrigin,
+          gitOrigin: services.gitOrigin || services.platformOrigin,
+          authOrigin: services.authOrigin || services.platformOrigin,
+        },
+        oidcIssuerUrl || services.platformOrigin,
+      );
     } catch {
-      setActionError("服务地址格式无效，请填写有效的 HTTP 或 HTTPS URL");
+      issue("services", "服务地址格式无效，请填写有效的 HTTP 或 HTTPS URL");
       return;
     }
     const built = buildCustomHeaders(headers);
     if ("error" in built) {
-      setActionError(built.error);
+      issue("headers", built.error);
       return;
     }
     const kid = form.kid.trim();
@@ -748,7 +866,7 @@ function ConnectionSettings({
     let catalogRootPublicKeys: CatalogRootKeyPin[] = [];
     if (kid || key || pinValue) {
       if (!kid || !key || !pinValue) {
-        setActionError("请完整填写目录密钥 ID、公钥与 SHA-256 指纹，或全部留空");
+        issue("trust", "请完整填写目录密钥 ID、公钥与 SHA-256 指纹，或全部留空", "kid");
         return;
       }
       let fingerprint: string;
@@ -759,15 +877,34 @@ function ConnectionSettings({
           b.toString(16).padStart(2, "0"),
         ).join("");
       } catch {
-        setActionError("目录公钥不是有效的 Base64 编码");
+        issue("trust", "目录公钥不是有效的 Base64 编码", "key");
         return;
       }
       if (fingerprint !== pinValue) {
-        setActionError("目录公钥与可信指纹不符");
+        issue("trust", "目录公钥与可信指纹不符", "pin");
         toast.error("目录公钥与可信指纹不符");
         return;
       }
       catalogRootPublicKeys = [{ kid, publicKeyBase64: key, sha256Fingerprint: fingerprint }];
+    }
+    if (!signedIn && draft) {
+      const original = draft.values.form;
+      if (
+        original.platform !== form.platform ||
+        (original.id && original.id !== form.id) ||
+        (overrideAuth && original.auth !== form.auth) ||
+        (overrideIssuer && original.issuer !== form.issuer) ||
+        (overrideGit && original.git !== form.git) ||
+        draft.values.overrideAuth !== overrideAuth ||
+        draft.values.overrideIssuer !== overrideIssuer ||
+        draft.values.overrideGit !== overrideGit
+      ) {
+        setScope((n) => n + 1);
+      }
+      setManualPin(!!kid);
+      setActionError(null);
+      restoreFocus();
+      return;
     }
     const next: InstanceProfile = {
       instanceId: id,
@@ -789,12 +926,12 @@ function ConnectionSettings({
     if (!host || busy) return;
     const entryUrl = form.platform.trim();
     if (!entryUrl) {
-      setActionError("请先输入入口 URL（平台服务地址）");
+      issue("instance", "请先输入入口 URL（平台服务地址）", "advanced-platform");
       return;
     }
     const built = buildCustomHeaders(headers);
     if ("error" in built) {
-      setActionError(built.error);
+      issue("headers", built.error);
       return;
     }
     setBusy(true);
@@ -832,12 +969,6 @@ function ConnectionSettings({
 
   async function handlePrimary(element: HTMLFormElement) {
     if (!host || busy) return;
-    if (signedIn) {
-      // 已登录保存配置：沿用表单提交逻辑
-      const formElement = document.getElementById("connection-form") as HTMLFormElement | null;
-      if (formElement) formElement.requestSubmit();
-      return;
-    }
     const entryUrl = form.platform.trim();
     if (!entryUrl) {
       setActionError("请先输入服务器 URL");
@@ -845,7 +976,7 @@ function ConnectionSettings({
     }
     const built = buildCustomHeaders(headers);
     if ("error" in built) {
-      setActionError(built.error);
+      issue("headers", built.error);
       return;
     }
     setBusy(true);
@@ -853,7 +984,7 @@ function ConnectionSettings({
     publishLogin(host);
     onLoginError?.(null);
     try {
-      const registration = register ? registrationFrom(element) : undefined;
+      const registration = register && available ? registrationFrom(element) : undefined;
       let result = probeResult && probedUrl === entryUrl ? probeResult : null;
       if (!result || !result.ok) {
         setProbeResult(null);
@@ -880,6 +1011,7 @@ function ConnectionSettings({
       const discovered = mergeProbeForm(form, result, entryUrl);
       const nextForm: FormValues = {
         ...discovered,
+        ...(manualPin ? { kid: form.kid, key: form.key, pin: form.pin } : {}),
         platform: entryUrl,
         git: overrideGit ? form.git.trim() : discovered.git || entryUrl,
         auth: overrideAuth ? form.auth.trim() : discovered.auth || entryUrl,
@@ -905,7 +1037,7 @@ function ConnectionSettings({
       try {
         validateDistinctHttpsServices(services, oidcIssuerUrl);
       } catch {
-        setActionError("服务地址格式无效，请填写有效的 HTTP 或 HTTPS URL");
+        issue("services", "服务地址格式无效，请填写有效的 HTTP 或 HTTPS URL");
         return;
       }
       const next: InstanceProfile = {
@@ -931,7 +1063,7 @@ function ConnectionSettings({
       if (registration && result.registrationPolicy !== "invite_only")
         return setActionError(
           result.registrationPolicy === "open"
-            ? "此实例允许公开注册，请切换到已有账号并前往身份服务注册。"
+            ? "此实例允许公开注册，请点击「登录或注册」前往身份服务注册。"
             : "此实例没有开放受邀注册。",
         );
       if (entries.length) {
@@ -1021,6 +1153,185 @@ function ConnectionSettings({
       )
     : [];
 
+  const changeServer = (value: string) => {
+    if (form.platform !== value) {
+      setScope((v) => v + 1);
+      setManualPin(false);
+      setHeaders(cloneHeaders());
+      setForm({ ...EMPTY_FORM, platform: value });
+      setOverrideAuth(false);
+      setOverrideGit(false);
+      setOverrideIssuer(false);
+      setDiscoveredHeaders(null);
+      setProbedUrl("");
+      setProbeResult(null);
+      setActionError(null);
+    }
+  };
+  const advancedButton = (
+    <Button
+      ref={opener}
+      type="button"
+      variant="ghost"
+      disabled={busy}
+      onClick={edit}
+      aria-label="展开高级选项"
+    >
+      <OptionsRegular /> 高级选项
+    </Button>
+  );
+  const feedback =
+    busy ||
+    login?.registered ||
+    login?.error ||
+    actionError ||
+    probeResult ||
+    oldHttpUnconfirmed ||
+    migrationWarnings.length > 0 ? (
+      <div className="lake-feedback space-y-2" aria-live="polite">
+        {migrationWarnings.length > 0 && (
+          <MessageBar intent="warning">
+            <MessageBarBody>
+              <MessageBarTitle>请核对已迁移的自定义请求头</MessageBarTitle>
+              <ul className="list-disc space-y-1 pl-4 text-xs">
+                {migrationWarnings.map((item) => (
+                  <li key={item} className="break-all">
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </MessageBarBody>
+          </MessageBar>
+        )}
+        {oldHttpUnconfirmed && !oldHttpWarningOpen && (
+          <MessageBar intent="warning">
+            <MessageBarBody>
+              <MessageBarTitle>当前配置使用未加密的 HTTP 服务地址</MessageBarTitle>
+              <p>确认风险后才能继续使用：</p>
+              <ul className="list-disc space-y-1 pl-4 text-xs">
+                {oldHttpEntries.map((entry) => (
+                  <li key={entry.label} className="break-all">
+                    {entry.label}：{entry.url}
+                  </li>
+                ))}
+              </ul>
+              <div className="pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => setDismissedHttp(null)}
+                >
+                  查看 HTTP 风险并确认
+                </Button>
+              </div>
+            </MessageBarBody>
+          </MessageBar>
+        )}
+        {busy && !signedIn && (
+          <EntryStatus>
+            {login?.pending
+              ? login.registering
+                ? "正在创建账号…"
+                : "正在等待身份验证并建立会话…"
+              : "正在连接服务器…"}
+          </EntryStatus>
+        )}
+        {login?.registered && (
+          <output className="moon-success">
+            注册成功。请点击登录，用刚设置的邮箱和密码进入大堂。
+          </output>
+        )}
+        {login?.error && (
+          <MessageBar intent="error">
+            <MessageBarBody>{login.error}</MessageBarBody>
+          </MessageBar>
+        )}
+        {actionError && (
+          <MessageBar intent="error">
+            <MessageBarBody>{actionError}</MessageBarBody>
+          </MessageBar>
+        )}
+        {busy && signedIn && <Spinner size="tiny" label="正在处理…" />}
+        {probeResult && (!actionError || draft) && (
+          <div className="space-y-2 rounded-md border border-border p-3">
+            <MessageBar intent={probeResult.ok ? "success" : "error"}>
+              <MessageBarBody>
+                <MessageBarTitle>
+                  {probeResult.ok ? "连接探测完成" : "连接探测未通过"}
+                </MessageBarTitle>
+                {(draft || !probeResult.ok || signedIn) && (
+                  <>
+                    {" "}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {probeChecks.map(({ label, status }) => (
+                        <Badge key={label} variant={status?.status === "ok" ? "accent" : "outline"}>
+                          {`${label}：${status ? probeStatusLabel(status.status) : "未检查"}`}
+                        </Badge>
+                      ))}
+                    </div>
+                    {hasUnprobed && (
+                      <p className="pt-1 text-xs">
+                        身份服务或代码托管位于外部源，未自动发起探测。可在高级选项中填写独立地址后重新测试连接。
+                      </p>
+                    )}
+                    {probeResult.ok && (
+                      <p className="pt-1 text-xs">
+                        {[
+                          probeResult.instanceId ? `实例：${probeResult.instanceId}` : "",
+                          probeResult.discoveredServices ? "已发现服务地址" : "",
+                          discoveredRows.length > 0
+                            ? `服务端下发请求头：${discoveredRows.length} 个`
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join("；")}
+                      </p>
+                    )}
+                    {probeResult.ok && (
+                      <p className="pt-1 break-all text-xs">
+                        {probeResult.catalog?.rootPublicKey
+                          ? `目录根公钥：${probeResult.catalog.rootPublicKey.kid} · ${probeResult.catalog.rootPublicKey.sha256Fingerprint}`
+                          : "未发现目录根公钥，可留空目录公钥直接保存并登录。"}
+                      </p>
+                    )}
+                  </>
+                )}
+              </MessageBarBody>
+            </MessageBar>
+          </div>
+        )}
+      </div>
+    ) : null;
+  const activeProbe = draft ? draft.result : probeResult;
+  const available =
+    !activeProbe?.ok ||
+    !activeProbe.registrationPolicy ||
+    activeProbe.registrationPolicy === "invite_only";
+  const address = (
+    <Field label="服务器 URL">
+      <Input
+        id="platform"
+        name="platform"
+        placeholder="https://app.example.com"
+        value={form.platform}
+        disabled={busy}
+        onChange={(e) => changeServer(e.target.value)}
+        contentBefore={<GlobeRegular />}
+        contentAfter={
+          <Button
+            type="button"
+            className="lake-test"
+            variant="ghost"
+            disabled={busy || !form.platform.trim()}
+            onClick={() => void handleProbe()}
+          >
+            测试连接
+          </Button>
+        }
+      />
+    </Field>
+  );
   return (
     <>
       {warning && (
@@ -1059,199 +1370,77 @@ function ConnectionSettings({
           </DialogSurface>
         </Dialog>
       )}
-      <Card>
+      <div hidden={showAdvanced} className={signedIn ? "space-y-3" : "lake-primary"}>
         {signedIn ? (
-          <CardHeader>
-            <CardTitle>连接配置</CardTitle>
-            <CardDescription>
-              测试服务器连接，在高级选项中配置请求头、服务地址和目录信任锚点。
-            </CardDescription>
-          </CardHeader>
-        ) : (
-          <>
-            <EntryTabs
-              register={register}
-              busy={busy}
-              change={(value) => {
-                publishLogin(host);
-                setActionError(null);
-                setRegister(value);
-              }}
-            />
-            <div className="moon-intro">
-              <h2>{register ? "创建成员账号" : "登录到实例"}</h2>
-              <p>
-                {register
-                  ? "确认服务器地址后，使用一次性邀请码加入。"
-                  : "输入服务器 URL，继续验证你的身份。"}
-              </p>
-            </div>
-          </>
-        )}
-        <CardContent className="space-y-4 text-sm">
-          {migrationWarnings.length > 0 && (
-            <MessageBar intent="warning">
-              <MessageBarBody>
-                <MessageBarTitle>请核对已迁移的自定义请求头</MessageBarTitle>
-                <ul className="list-disc space-y-1 pl-4 text-xs">
-                  {migrationWarnings.map((item) => (
-                    <li key={item} className="break-all">
-                      {item}
-                    </li>
-                  ))}
-                </ul>
-              </MessageBarBody>
-            </MessageBar>
-          )}
-          {oldHttpUnconfirmed && !oldHttpWarningOpen && (
-            <MessageBar intent="warning">
-              <MessageBarBody>
-                <MessageBarTitle>当前配置使用未加密的 HTTP 服务地址</MessageBarTitle>
-                <p>确认风险后才能继续使用：</p>
-                <ul className="list-disc space-y-1 pl-4 text-xs">
-                  {oldHttpEntries.map((entry) => (
-                    <li key={entry.label} className="break-all">
-                      {entry.label}：{entry.url}
-                    </li>
-                  ))}
-                </ul>
-                <div className="pt-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>连接配置</CardTitle>
+              <CardDescription>管理服务器地址、服务请求头和目录信任。</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <form
+                id="connection-form"
+                className="space-y-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleSubmit();
+                }}
+              >
+                {address}
+                <div className="flex flex-wrap gap-2">
                   <Button
-                    type="button"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => setDismissedHttp(null)}
+                    type="submit"
+                    disabled={busy || oldHttpUnconfirmed || !form.platform.trim()}
                   >
-                    查看 HTTP 风险并确认
+                    保存并连接
                   </Button>
+                  {advancedButton}
                 </div>
-              </MessageBarBody>
-            </MessageBar>
-          )}
-          {busy && !signedIn && (
-            <EntryStatus>
-              {login?.pending
-                ? login.registering
-                  ? "正在创建账号…"
-                  : "正在等待身份验证并建立会话…"
-                : "正在连接服务器…"}
-            </EntryStatus>
-          )}
-          {login?.registered && (
-            <output className="moon-success">
-              注册成功。请点击登录，用刚设置的邮箱和密码进入大堂。
-            </output>
-          )}
-          {login?.error && (
-            <MessageBar intent="error">
-              <MessageBarBody>{login.error}</MessageBarBody>
-            </MessageBar>
-          )}
-          {actionError && (
-            <MessageBar intent="error">
-              <MessageBarBody>{actionError}</MessageBarBody>
-            </MessageBar>
-          )}
-          <form
-            id="connection-form"
-            className="space-y-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (signedIn) void handleSubmit(event);
-              else void handlePrimary(event.currentTarget);
+              </form>
+            </CardContent>
+          </Card>
+        ) : (
+          <EntryForm
+            register={register && available}
+            inviteAvailable={available}
+            scope={scope}
+            change={(value) => {
+              publishLogin(host);
+              setActionError(null);
+              setRegister(value);
             }}
-          >
-            <Field label="服务器 URL">
-              <Input
-                id="platform"
-                name="platform"
-                placeholder="https://app.example.com"
-                value={form.platform}
-                onChange={(event) => updateForm("platform", event.target.value)}
-              />
-            </Field>
-            {!signedIn && probeResult?.registrationPolicy === "open" && (
-              <p className="text-sm text-muted-foreground">
-                此实例开放注册，可在身份服务登录页创建账号。
-              </p>
-            )}
-            {!signedIn && register && <SignupFields />}
-            <div className={signedIn ? "flex flex-wrap items-center gap-2" : "moon-actions"}>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy || !form.platform.trim()}
-                onClick={() => void handleProbe()}
-              >
-                测试连接
-              </Button>
-              <Button
-                type="submit"
-                disabled={busy || oldHttpUnconfirmed || (!signedIn && !form.platform.trim())}
-              >
-                {signedIn ? "保存并连接" : register ? "注册并加入" : "登录"}
-              </Button>
-            </div>
-            {probeResult && (
-              <div className="space-y-2 rounded-md border border-border p-3">
-                <MessageBar intent={probeResult.ok ? "success" : "error"}>
-                  <MessageBarBody>
-                    <MessageBarTitle>
-                      {probeResult.ok ? "连接探测完成" : "连接探测未通过"}
-                    </MessageBarTitle>
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      {probeChecks.map(({ label, status }) => (
-                        <Badge key={label} variant={status?.status === "ok" ? "accent" : "outline"}>
-                          {`${label}：${status ? probeStatusLabel(status.status) : "未检查"}`}
-                        </Badge>
-                      ))}
-                    </div>
-                    {hasUnprobed && (
-                      <p className="pt-1 text-xs">
-                        身份服务或代码托管位于外部源，未自动发起探测。可在高级选项中填写独立地址后重新测试连接。
-                      </p>
-                    )}
-                    {probeResult.ok && (
-                      <p className="pt-1 text-xs">
-                        {[
-                          probeResult.instanceId ? `实例：${probeResult.instanceId}` : "",
-                          probeResult.discoveredServices ? "已发现服务地址" : "",
-                          discoveredRows.length > 0
-                            ? `服务端下发请求头：${discoveredRows.length} 个`
-                            : "",
-                        ]
-                          .filter(Boolean)
-                          .join("；")}
-                      </p>
-                    )}
-                    {probeResult.ok && (
-                      <p className="pt-1 break-all text-xs">
-                        {probeResult.catalog?.rootPublicKey
-                          ? `目录根公钥：${probeResult.catalog.rootPublicKey.kid} · ${probeResult.catalog.rootPublicKey.sha256Fingerprint}`
-                          : "未发现目录根公钥，可留空目录公钥直接保存并登录。"}
-                      </p>
-                    )}
-                  </MessageBarBody>
-                </MessageBar>
-              </div>
-            )}
-          </form>
-          <div className="space-y-3">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-expanded={showAdvanced}
-              aria-controls="connection-advanced"
-              onClick={() => setShowAdvanced((value) => !value)}
-            >
-              {showAdvanced ? "收起高级选项" : "展开高级选项"}
-            </Button>
-            {showAdvanced && (
-              <div
-                id="connection-advanced"
-                className="space-y-4 rounded-md border border-border p-3 text-sm"
-              >
+            busy={busy}
+            canSubmit={!oldHttpUnconfirmed && !!form.platform.trim()}
+            address={address}
+            primary={probeResult?.registrationPolicy === "open" ? "登录或注册" : "登录"}
+            advanced={advancedButton}
+            submit={(element) => void handlePrimary(element)}
+          />
+        )}
+        {!showAdvanced && feedback}
+      </div>
+      {draft && (
+        <AdvancedConnection
+          section={section}
+          select={select}
+          busy={busy}
+          signedIn={signedIn}
+          warning={!!warning}
+          dirty={JSON.stringify(draft.values) !== JSON.stringify(editable)}
+          save={() => void handleSubmit()}
+          cancel={cancelAdvanced}
+          probe={() => void handleProbe()}
+          feedback={feedback}
+          sections={{
+            instance: (
+              <>
+                <Field label="服务器 URL">
+                  <Input
+                    id="advanced-platform"
+                    value={form.platform}
+                    onChange={(e) => updateForm("platform", e.target.value)}
+                  />
+                </Field>
                 {instanceId && (
                   <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1303,6 +1492,12 @@ function ConnectionSettings({
                     />
                   </Field>
                 </div>
+                {signedIn && <p>更改配置会结束当前会话。</p>}
+              </>
+            ),
+            services: (
+              <>
+                {" "}
                 <div className="space-y-3">
                   <h3 className="text-sm font-semibold">服务地址覆盖</h3>
                   <p className="text-xs text-muted-foreground">
@@ -1311,7 +1506,10 @@ function ConnectionSettings({
                   <div className="space-y-2">
                     <Switch
                       checked={overrideAuth}
-                      onChange={(_, data) => setOverrideAuth(data.checked)}
+                      onChange={(_, data) => {
+                        invalidateProbe();
+                        setOverrideAuth(data.checked);
+                      }}
                       label="覆盖 Auth 服务地址"
                     />
                     <Input
@@ -1329,7 +1527,10 @@ function ConnectionSettings({
                   <div className="space-y-2">
                     <Switch
                       checked={overrideGit}
-                      onChange={(_, data) => setOverrideGit(data.checked)}
+                      onChange={(_, data) => {
+                        invalidateProbe();
+                        setOverrideGit(data.checked);
+                      }}
                       label="覆盖 Git 服务地址"
                     />
                     <Input
@@ -1347,7 +1548,10 @@ function ConnectionSettings({
                   <div className="space-y-2">
                     <Switch
                       checked={overrideIssuer}
-                      onChange={(_, data) => setOverrideIssuer(data.checked)}
+                      onChange={(_, data) => {
+                        invalidateProbe();
+                        setOverrideIssuer(data.checked);
+                      }}
                       label="覆盖 OIDC 发行者 URL"
                     />
                     <Input
@@ -1363,6 +1567,11 @@ function ConnectionSettings({
                     />
                   </div>
                 </div>
+              </>
+            ),
+            headers: (
+              <>
+                {" "}
                 <div className="space-y-3">
                   <div>
                     <h3 className="text-sm font-semibold">自定义请求头</h3>
@@ -1490,6 +1699,11 @@ function ConnectionSettings({
                     </ul>
                   )}
                 </div>
+              </>
+            ),
+            trust: (
+              <>
+                {" "}
                 <div className="space-y-3">
                   <div>
                     <h3 className="text-sm font-semibold">目录信任锚点</h3>
@@ -1530,28 +1744,28 @@ function ConnectionSettings({
                     目录公钥可以留空后直接保存并登录；填写时请完整填写密钥 ID、公钥与 SHA-256 指纹。
                   </p>
                 </div>
-                {!signedIn && instanceId && (
-                  <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
-                    <h3 className="text-sm font-semibold">本机凭据</h3>
-                    <p className="text-xs text-muted-foreground">
-                      如果本机残留凭据或上次注销未确认，可在此独立重试注销和本机清理。
-                    </p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={busy || oldHttpUnconfirmed}
-                      onClick={() => void handleLocalCleanup()}
-                    >
-                      清理本机凭据 / 重试注销
-                    </Button>
-                  </div>
-                )}
-                <p className="text-xs text-muted-foreground">更改配置会结束当前会话。</p>
-              </div>
-            )}
-          </div>
-        </CardContent>
-      </Card>
+              </>
+            ),
+            credentials:
+              !signedIn && instanceId ? (
+                <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+                  <h3 className="text-sm font-semibold">本机凭据</h3>
+                  <p className="text-xs text-muted-foreground">
+                    如果本机残留凭据或上次注销未确认，可在此独立重试注销和本机清理。
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy || oldHttpUnconfirmed}
+                    onClick={() => void handleLocalCleanup()}
+                  >
+                    清理本机凭据 / 重试注销
+                  </Button>
+                </div>
+              ) : null,
+          }}
+        />
+      )}
     </>
   );
 }
