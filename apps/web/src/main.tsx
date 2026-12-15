@@ -11,6 +11,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { Connection, needsHttpConfirmation } from "./shell/Connection.js";
+import { EntryStatus, MoonGate } from "./shell/MoonGate.js";
 import { OverlayBoundary } from "./shell/OverlayBoundary";
 import { configureCatalogFromProfile } from "./shell/catalog.js";
 import { installGlobalDiagnosticHooks } from "./shell/diagnostics.js";
@@ -35,7 +36,11 @@ export async function mount(bridge?: NativeAdapter) {
     configureDaydreamSdk({ requireBridge: true }, { wipeStorage });
     if (wipeStorage) {
       queryClient?.clear();
-      root.render(null);
+      root.render(
+        <MoonGate>
+          <EntryStatus>正在切换连接…</EntryStatus>
+        </MoonGate>,
+      );
     }
   };
   const render = (snapshot?: SafeConnectionSnapshot) => {
@@ -62,7 +67,7 @@ export async function mount(bridge?: NativeAdapter) {
         <QueryClientProvider key={g} client={queryClient}>
           {connection ? (
             <ThemeProvider theme={guestTheme("light")}>
-              <main className="mx-auto max-w-2xl p-4">
+              <>
                 <Connection
                   signedIn={!!connection.authenticatedUserId}
                   onHttpConfirmed={confirmHttp ? () => render(connection) : undefined}
@@ -70,7 +75,7 @@ export async function mount(bridge?: NativeAdapter) {
                 <OverlayBoundary name="通知">
                   <Toaster />
                 </OverlayBoundary>
-              </main>
+              </>
             </ThemeProvider>
           ) : (
             <App />
@@ -80,9 +85,21 @@ export async function mount(bridge?: NativeAdapter) {
     );
   };
   if (!bridge) return render();
+  root.render(
+    <MoonGate>
+      <EntryStatus>正在读取本机配置…</EntryStatus>
+    </MoonGate>,
+  );
   await watchNativeConnection(bridge, reset, render, () => {
     reset();
-    root.render(<p role="alert">无法验证当前连接，请重新打开客户端。</p>);
+    root.render(
+      <MoonGate>
+        <p role="alert">无法验证当前连接。</p>
+        <button type="button" className="moon-action" onClick={() => location.reload()}>
+          重新连接
+        </button>
+      </MoonGate>,
+    );
   });
 }
 if (import.meta.env.VITE_REQUIRE_BRIDGE !== "true") void mount();

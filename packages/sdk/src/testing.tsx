@@ -1,4 +1,13 @@
-import { defaultLimits } from "@daydream/contracts";
+import {
+  DataItem,
+  DataListArgs,
+  DataPage,
+  type DataPageResult,
+  DataPutArgs,
+  type DataQuery,
+  type DataWrite,
+  defaultLimits,
+} from "@daydream/contracts";
 import type {
   ActivityEventDto,
   AuthorBadge,
@@ -618,6 +627,12 @@ export interface MockHapticsController {
 }
 
 export interface MockHostConfig {
+  managedData?: {
+    list: (args: DataQuery) => Promise<DataPageResult> | DataPageResult;
+    put: (
+      args: DataWrite,
+    ) => Promise<DataPageResult["items"][number]> | DataPageResult["items"][number];
+  };
   app?: Partial<GuestApp>;
   user?: Partial<CurrentUserDto>;
   members?: readonly Partial<MemberSummary>[];
@@ -5103,6 +5118,19 @@ function createMockHostImpl(config: MockHostConfig = {}): MockHost {
         await authorizePermission("members");
         result = mock.members.map((member) => ({ ...member }));
         break;
+      case "data.list":
+      case "data.put": {
+        await authorizePermission("collections");
+        if (!config.managedData)
+          throw validationError(
+            "Managed data requires a published contract or a migration fixture",
+          );
+        result =
+          op === "data.list"
+            ? DataPage.parse(await config.managedData.list(DataListArgs.parse(args)))
+            : DataItem.parse(await config.managedData.put(DataPutArgs.parse(args)));
+        break;
+      }
       case "kv.get": {
         const key = requireKvKey(args.key);
         const scope = requireScope(args.scope);

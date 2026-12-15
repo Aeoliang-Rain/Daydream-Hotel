@@ -11,6 +11,7 @@ import {
 import { CursorPaginationMetaSchema } from "./envelope.js";
 import { ErrorCodeSchema } from "./errors.js";
 import { UploadedFileDtoSchema } from "./files.js";
+import { DataItem, DataListArgs, DataPage, DataPutArgs } from "./managed-data.js";
 import {
   CollectionBatchRequestSchema,
   CollectionCreateRequestSchema,
@@ -891,6 +892,8 @@ const hapticsTriggerArgs = z
 
 export const GuestRequestSchema = z.discriminatedUnion("op", [
   request("members.list", empty),
+  request("data.list", DataListArgs),
+  request("data.put", DataPutArgs),
   request("kv.get", kv),
   request("kv.set", z.object({ key, body: KvPutRequestSchema }).strict()),
   request("kv.delete", kv),
@@ -1174,6 +1177,8 @@ const wakeLockReleasedResultSchema = z.object({ active: z.literal(false) }).stri
 
 export const guestResults = {
   "members.list": z.array(MemberSummarySchema.strict()),
+  "data.list": DataPage,
+  "data.put": DataItem,
   "kv.get": KvValueDtoSchema.strict(),
   "kv.set": KvValueDtoSchema.strict(),
   "kv.delete": deleted,

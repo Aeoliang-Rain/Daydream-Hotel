@@ -4,6 +4,7 @@ import type {
   InstanceProbeRequest,
   InstanceProbeResult,
   InstanceProfile,
+  InviteRegistration,
   LocationPermissionLevel,
   PermissionId,
   PermissionState,
@@ -294,7 +295,8 @@ export interface DaydreamNativeHostBridge {
   ): Promise<SafeConnectionSnapshot>;
   pickDirectory(capToken: string, expectedGeneration: number, defaultDir?: string): Promise<string | null>;
   switchInstance(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
-  startOidcLogin(capToken: string, instanceId: string, expectedGeneration: number,invite?:string): Promise<SafeConnectionSnapshot>;
+  registerWithInvite(capToken:string, instanceId:string,expectedGeneration:number,input:InviteRegistration):Promise<boolean>;
+  startOidcLogin(capToken: string, instanceId: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   logout(capToken: string, expectedGeneration: number): Promise<SafeConnectionSnapshot>;
   /** 受限业务 API 代理：Rust 禁止调用方传入 Cookie、Authorization、Origin、Referer、以 Sec-Fetch- 开头的请求头及一切保留头，禁止直调 /api/v1/auth/native/session 与 /git-credentials，响应剥离 Set-Cookie 与一切可重用秘密 */
   apiRequest(
@@ -540,6 +542,7 @@ export function bindNativeHost(
     "pickDirectory",
     "switchInstance",
     "startOidcLogin",
+    "registerWithInvite",
     "logout",
     "apiRequest",
     "miniappEgressRequest",

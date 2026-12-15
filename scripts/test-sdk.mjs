@@ -1606,7 +1606,22 @@ async function sdkV2Tests() {
     paths: ["/v1/"],
     methods: ["GET", "POST"],
   };
+  const managedItem = {
+    id: "e009f603-4ada-4477-b38e-ca314df86ff6",
+    key: "book1",
+    revision: 1,
+    value: { title: "Cloud" },
+  };
   const hostA = sdkTesting.createMockHost({
+    managedData: {
+      list: ({ entity }) => ({
+        epoch: 1,
+        schemaVersion: 1,
+        more: false,
+        items: entity === "books" ? [managedItem] : [],
+      }),
+      put: ({ key, value }) => ({ ...managedItem, key, value }),
+    },
     app: { slug: "probe", name: "Probe" },
     user: {
       id: currentUserId,
@@ -1762,6 +1777,17 @@ async function sdkV2Tests() {
     assert.deepEqual(await kv.delete("app-key", { scope: "app" }), { deleted: false });
 
     const notes = collection("notes");
+    const books = await sdk.managedData.list({ entity: "books" });
+    assert.deepEqual(books.items[0], managedItem);
+    const updated = await sdk.managedData.put({
+      entity: "progress",
+      key: "p",
+      value: { isbn: managedItem.key },
+      epoch: books.epoch,
+      expectedRevision: 0,
+    });
+    assert.equal(updated.value.isbn, managedItem.key);
+    await assert.rejects(async () => sdk.managedData.list({ entity: "books", limit: 25 }));
     const privateSeed = hostA.collections.seed(
       "notes",
       { title: "secret" },

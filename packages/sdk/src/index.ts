@@ -32,6 +32,7 @@ export { user } from "./user.js";
 export { members } from "./members.js";
 export {
   kv,
+  managedData,
   type KvDeleteOptions,
   type KvGetOptions,
   type KvListOptions,

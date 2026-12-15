@@ -78,6 +78,27 @@
       "when": 1797340000001,
       "tag": "0010_forge_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797340000002,
+      "tag": "0011_invite_signup",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797340000003,
+      "tag": "0012_local_device_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797340000004,
+      "tag": "0013_managed_data",
+      "breakpoints": true
     }
   ]
 }

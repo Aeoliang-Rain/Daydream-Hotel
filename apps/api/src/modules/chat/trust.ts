@@ -129,7 +129,7 @@ export async function manage(tx: Tx, a: Actor, s: State, tag: string, data: unkn
     await tx.execute(
       sql`update chat_device_requests set status='cancelled',changed_at=clock_timestamp() where instance_id=${i} and user_id=${u} and expires_at<=now() and status in ('pending','recovery','approved')`,
     );
-    const [prior] = await rows<Application & { decided_by: string; signer: string }>(
+    const [prior] = await rows<Application & { decided_by: string | null; signer: string | null }>(
       tx,
       sql`select ${columns},decided_by,signer from chat_device_requests where instance_id=${i} and device_id=${d} and expires_at>now() order by created_at desc limit 1`,
     );
@@ -138,10 +138,21 @@ export async function manage(tx: Tx, a: Actor, s: State, tag: string, data: unkn
       if (prior.status === "approved") {
         if (!bundle) return { status: "enroll" };
         // Re-check the signer at consumption. An expired approval cannot orphan the account.
-        const approver = { instance: i, user: prior.decided_by, admin: false };
-        await active(tx, approver);
-        deny(approver.user === u || approver.admin);
-        await lockDevice(tx, i, prior.signer, prior.decided_by);
+        if (prior.decided_by === null && prior.signer === null) {
+          const [receipt] = await rows(
+            tx,
+            sql`update chat_local_recoveries set consumed_at=clock_timestamp()
+where request_id=${prior.id} and instance_id=${i} and user_id=${u} and device_id=${d}
+and identity=${JSON.stringify(device)}::jsonb and consumed_at is null returning request_id`,
+          );
+          deny(receipt);
+        } else {
+          requireThat(prior.signer && prior.decided_by, 403, "FORBIDDEN_ROLE");
+          const approver = { instance: i, user: prior.decided_by, admin: false };
+          await active(tx, approver);
+          deny(approver.user === u || approver.admin);
+          await lockDevice(tx, i, prior.signer, prior.decided_by);
+        }
         if (prior.decided_by !== u) {
           const all = await rows<{ id: string }>(
             tx,
@@ -196,6 +207,14 @@ export async function manage(tx: Tx, a: Actor, s: State, tag: string, data: unkn
   if (operation === "revoke") {
     const id = uuid.parse(target);
     await lockDevice(tx, i, id, u);
+    // manage runs under the instance state FOR UPDATE lock, also held across
+    // enrollment and rotation. Two concurrent revocations cannot both pass.
+    const [remaining] = await rows(
+      tx,
+      sql`select 1 from chat_device_keys where instance_id=${i}
+      and user_id=${u} and device_id<>${id} and revoked_at is null limit 1`,
+    );
+    requireThat(remaining, 409, "CONFLICT_VERSION");
     await revocationHook.onPrincipalRevoked(tx, {
       instanceId: i,
       userId: u,

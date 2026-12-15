@@ -6,20 +6,10 @@ import type {
   RegistrationPolicy,
 } from "@daydream/contracts";
 import { apiFetch, nativeHost } from "@daydream/sdk/host";
-import {
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-  DaydreamBrandIcon,
-  Input,
-} from "@daydream/ui";
-import { MessageBar, MessageBarBody, MessageBarTitle } from "@fluentui/react-components";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Connection } from "./Connection.js";
+import { Connection, loginErrorMessage } from "./Connection.js";
+import { EntryStatus, EntryTabs, MoonGate, SignupFields, registrationFrom } from "./MoonGate.js";
 
 type InstanceInfo = {
   instanceId: string;
@@ -72,115 +62,84 @@ function useServices() {
 }
 
 export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => void }) {
-  const { data, error } = useServices();
-  const host = nativeHost();
-  const [invite, setInvite] = useState("");
+  const { data, error, refetch, isFetching } = useServices();
+  const [register, setRegister] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(() => {
+  const [done, setDone] = useState(false);
+  const [problem, setProblem] = useState(() => {
     const result = new URLSearchParams(location.search).get("login");
     return result === "invite"
-      ? "加入失败。请检查邀请码、有效期和身份服务的已验证邮箱。已有成员请留空邀请码。"
+      ? "此账号尚未加入，请先完成受邀注册。"
       : result === "retry"
-        ? "身份验证未完成，请重新登录。"
-        : null;
+        ? "身份验证未完成，请重试。"
+        : "";
   });
-
-  async function loginWeb() {
-    if (!data || busy) return;
-    if (window.top !== window) return;
-    setBusy(true);
-    try {
-      if (!invite.trim()) return location.assign("/api/v1/auth/oidc/login");
-      const { url } = await apiFetch<{ url: string }>("/api/v1/auth/oidc/login", {
-        method: "POST",
-        body: JSON.stringify({ invite: invite.trim() }),
-      });
-      if (new URL(url).origin !== new URL(data.oidcIssuerUrl).origin) throw Error();
-      setInvite("");
-      location.assign(url);
-    } catch {
-      setLoginError("无法开始登录，请检查邀请码和身份服务。");
-      setBusy(false);
-    }
-  }
-
-  const channel = data?.channel;
+  if (nativeHost()) return <Connection />;
   return (
-    <main className="grid min-h-dvh bg-background px-4 py-6 md:place-items-center md:px-8">
-      <div className="mx-auto my-auto grid w-full max-w-6xl overflow-hidden rounded-2xl bg-card shadow-xs md:grid-cols-2">
-        <aside className="hidden min-h-[70dvh] flex-col items-center justify-center gap-8 bg-secondary p-8 text-center md:flex">
-          <img src="./icons/icon.svg" alt="" width="256" height="256" />
-          <p className="text-2xl font-semibold">夜深了，灯还亮着。</p>
-        </aside>
-        <div className="flex min-w-0 flex-col justify-center gap-4 px-4 py-8 md:px-8">
-          <header className="flex flex-col items-center gap-2 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-              <DaydreamBrandIcon size={48} />
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <h1 className="text-xl font-semibold tracking-[-0.02em]">Daydream Hotel</h1>
-              {channel === "preview" && <Badge variant="accent">Preview</Badge>}
-            </div>
-            <p className="text-sm text-muted-foreground">欢迎回来，连接你的旅馆</p>
-          </header>
-          {host ? (
-            <>
-              {loginError && (
-                <MessageBar intent="error">
-                  <MessageBarBody>
-                    <MessageBarTitle>登录未完成</MessageBarTitle>
-                    {loginError}
-                  </MessageBarBody>
-                </MessageBar>
-              )}
-              <Connection signedIn={false} onLoginError={setLoginError} />
-            </>
-          ) : (
-            <>
-              {loginError && <p role="alert">{loginError}</p>}
-              {error && (
-                <MessageBar intent="error">
-                  <MessageBarBody>
-                    <MessageBarTitle>无法验证实例服务地址</MessageBarTitle>
-                    请检查部署拓扑配置，或稍后重试。
-                  </MessageBarBody>
-                </MessageBar>
-              )}
-              <Card>
-                <CardHeader>
-                  <CardTitle>通过身份服务登录</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <p className="text-sm text-muted-foreground">
-                    {data?.registrationPolicy === "open"
-                      ? "首次加入可在身份服务注册账号，验证后自动进入大堂。"
-                      : data?.registrationPolicy === "invite_only"
-                        ? "首次加入请填写邀请码，再用身份服务账号登录。已有成员直接登录。"
-                        : "仅已有成员可登录。"}
-                  </p>
-                  {data?.registrationPolicy === "invite_only" && (
-                    <Input
-                      type="password"
-                      autoComplete="off"
-                      aria-label="邀请代码"
-                      placeholder="首次加入时填写邀请代码"
-                      value={invite}
-                      onChange={(e) => setInvite(e.target.value)}
-                    />
-                  )}
-                  <Button
-                    className="w-full"
-                    disabled={!data || busy || window.top !== window}
-                    onClick={() => void loginWeb()}
-                  >
-                    {data?.registrationPolicy === "open" ? "登录或注册" : "前往身份服务登录"}
-                  </Button>
-                </CardContent>
-              </Card>
-            </>
+    <MoonGate>
+      {!data ? (
+        isFetching ? (
+          <EntryStatus>正在连接旅馆…</EntryStatus>
+        ) : (
+          <>
+            <p role="alert">{error ? "无法读取服务器配置，请检查网络。" : "暂时无法连接。"}</p>
+            <button type="button" className="moon-action" onClick={() => void refetch()}>
+              重新连接
+            </button>
+          </>
+        )
+      ) : (
+        <>
+          {data.registrationPolicy === "invite_only" && (
+            <EntryTabs
+              register={register}
+              busy={busy}
+              change={(value) => {
+                setRegister(value);
+                setProblem("");
+                setDone(false);
+              }}
+            />
           )}
-        </div>
-      </div>
-    </main>
+          <div className="moon-intro">
+            <h2>{register ? "创建成员账号" : "欢迎回来"}</h2>
+            <p>{new URL(data.services.platformOrigin).host}</p>
+          </div>
+          {problem && <p role="alert">{problem}</p>}
+          {done && (
+            <output className="moon-success">注册成功。请使用刚设置的邮箱和密码登录。</output>
+          )}
+          {busy && <EntryStatus>{register ? "正在创建账号…" : "正在前往身份验证…"}</EntryStatus>}
+          <form
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (busy || window.top !== window) return;
+              setBusy(true);
+              setProblem("");
+              try {
+                if (!register) {
+                  location.assign("/api/v1/auth/oidc/login");
+                  return;
+                }
+                await apiFetch("/api/v1/auth/invite-registration", {
+                  method: "POST",
+                  body: JSON.stringify(registrationFrom(event.currentTarget)),
+                });
+                setDone(true);
+                setRegister(false);
+              } catch (e) {
+                setProblem(loginErrorMessage(e));
+              }
+              setBusy(false);
+            }}
+          >
+            {register && <SignupFields />}
+            <button type="submit" className="moon-action" disabled={busy || window.top !== window}>
+              {register ? "注册并加入" : data.registrationPolicy === "open" ? "登录或注册" : "登录"}
+            </button>
+          </form>
+        </>
+      )}
+    </MoonGate>
   );
 }

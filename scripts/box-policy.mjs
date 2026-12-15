@@ -368,7 +368,7 @@ export function starter() {
   assert.equal(sha256(files.get(".forgejo/workflows/release.yml")), RELEASE_WORKFLOW_SHA256);
   assert.equal(
     new TextDecoder("utf-8", { fatal: true }).decode(files.get(".gitignore")),
-    "node_modules/\ndist/\n.cache/\n",
+    "node_modules/\ndist/\n.cache/\n*.dddata\n*.sqlite\n*.jsonl\n*.csv\n",
   );
   license(files.get("LICENSE"));
   const decode = (bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes);

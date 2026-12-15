@@ -14,6 +14,7 @@ import {
   parseServiceCustomHeadersShape,
   validateCustomHeadersGroup,
 } from "@daydream/contracts";
+import { z } from "zod";
 
 const CUSTOM_HEADER_GROUPS = ["platform", "auth", "git"] as const;
 
@@ -167,7 +168,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   introspectionClientId: string;
   introspectionSecret: string;
   rauthyAdminKey: string;
-  inviteCreateKey?: string;
+  inviteSignupKey?: string;
   verifierUrl: string;
   verifierToken: string;
   registrationPolicy: RegistrationPolicy;
@@ -191,6 +192,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   uploadDir: string;
   maxUploadSizeMb: number;
   guestLimits?: Partial<EffectiveLimits>;
+  dataPolicy?: z.infer<typeof DataPolicy>;
   isProduction: boolean;
   singleOriginNative: boolean;
   authInternalOrigin: string | null;
@@ -199,6 +201,29 @@ export interface AppConfig extends InstanceServiceOrigins {
   customHeaders?: ServiceCustomHeaders;
 }
 
+const DataPolicy = z
+  .object({
+    maxRows: z.number().int().min(1).max(1000).default(1000),
+    maxBytes: z.number().int().min(1024).max(1048576).default(1048576),
+    maxPackageBytes: z.number().int().min(1024).max(225280).default(225280),
+    maxPlans: z.number().int().min(1).max(5).default(5),
+    reviewMinutes: z.number().int().min(1).max(15).default(15),
+  })
+  .strict();
+export function parseDataPolicy(raw?: string) {
+  try {
+    return DataPolicy.parse(parseJsonWithoutDuplicateKeys(raw || "{}"));
+  } catch {
+    throw Error("配置无效 MANAGED_DATA_LIMITS_JSON");
+  }
+}
+export function dataPolicy(config: AppConfig) {
+  const policy = config.dataPolicy ?? parseDataPolicy();
+  return {
+    ...policy,
+    maxRows: Math.min(policy.maxRows, deploymentLimits(config).maxCollectionRecords),
+  };
+}
 function parseLimitPolicy(raw?: string) {
   try {
     const limits = LimitOverridesSchema.parse(parseJsonWithoutDuplicateKeys(raw || "{}"));
@@ -236,7 +261,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     introspectionClientId: e.OIDC_INTROSPECTION_CLIENT_ID ?? "daydream-web",
     introspectionSecret: e.OIDC_INTROSPECTION_SECRET ?? "",
     rauthyAdminKey: e.RAUTHY_ADMIN_KEY ?? "",
-    inviteCreateKey: e.RAUTHY_INVITE_CREATE_KEY || undefined,
+    inviteSignupKey: e.RAUTHY_INVITE_SIGNUP_KEY || undefined,
     verifierUrl: e.RAUTHY_REVOCATION_VERIFIER_URL ?? "http://rauthy-revocation-verifier:9091",
     verifierToken: e.RAUTHY_REVOCATION_VERIFIER_TOKEN ?? "",
     bootstrapAdminUsername: e.BOOTSTRAP_ADMIN_USERNAME ?? "admin",
@@ -258,6 +283,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     uploadDir: resolve(e.UPLOAD_DIR ?? "./data/uploads"),
     maxUploadSizeMb: Number(e.MAX_UPLOAD_SIZE_MB ?? 15),
     guestLimits: parseLimitPolicy(e.MINIAPP_LIMITS_JSON),
+    dataPolicy: parseDataPolicy(e.MANAGED_DATA_LIMITS_JSON),
     singleOriginNative: e.SINGLE_ORIGIN_NATIVE === "true",
     authInternalOrigin: e.AUTH_INTERNAL_ORIGIN?.trim() || null,
     gitInternalOrigin: e.GIT_INTERNAL_ORIGIN?.trim() || null,
@@ -302,11 +328,16 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.instanceId),
     "INSTANCE_ID",
   );
-  if (c.inviteCreateKey)
+  if (c.inviteSignupKey)
     check(
-      c.inviteCreateKey !== c.rauthyAdminKey &&
-        /^[a-zA-Z0-9_-]{1,64}\$[^\s$]{64}$/.test(c.inviteCreateKey),
-      "RAUTHY_INVITE_CREATE_KEY",
+      /^[a-zA-Z0-9_-]{1,64}\$[^\s$]{64}$/.test(c.inviteSignupKey) &&
+        ![c.rauthyAdminKey].some(
+          (k) =>
+            k &&
+            (k.split("$")[0] === c.inviteSignupKey?.split("$")[0] ||
+              k.split("$")[1] === c.inviteSignupKey?.split("$")[1]),
+        ),
+      "RAUTHY_INVITE_SIGNUP_KEY",
     );
   check(["open", "invite_only", "closed"].includes(c.registrationPolicy), "REGISTRATION_POLICY");
   check(c.instanceTimezone && !/^[+-]/.test(c.instanceTimezone), "INSTANCE_TIMEZONE");

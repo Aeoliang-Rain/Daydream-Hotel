@@ -26,6 +26,8 @@ import {
   requireCurrent,
   rows,
 } from "../forgejo/common.js";
+import { gateRelease } from "../miniapps/generations.js";
+import { bindings, canRelease, planHash } from "../miniapps/jobs.js";
 import { type PackageStorage, unpack } from "./pack.js";
 import { actionsIdentity, bindProducer, hash, outcome } from "./producer.js";
 export type ImportProof = {
@@ -139,6 +141,10 @@ export class Coordinator {
     readonly store: PackageStorage,
     readonly signer: SigningService,
     readonly publishObject: PublishObject,
+    private readonly validateData?: (
+      app: string,
+      job: import("../miniapps/generations.js").Job,
+    ) => void,
   ) {}
   async stage(req: Request) {
     const config = this.client.config;
@@ -355,6 +361,34 @@ export class Coordinator {
         await tx.execute(sql`update provenance_drafts set state='REJECTED' where id=${id}`);
         return;
       }
+      if (
+        !(await gateRelease(
+          tx,
+          instanceId,
+          item.localAppUuid,
+          d.package_manifest_digest,
+          d.manifest.data,
+          async (actor, job) => {
+            ensure(this.validateData);
+            this.validateData(item.localAppUuid, job);
+            const proof = (job.report as { ownerProof: string | null }).ownerProof;
+            if (proof)
+              ensure(
+                proof ===
+                  planHash([
+                    ...(await bindings(
+                      tx,
+                      item.localAppUuid,
+                      instanceId,
+                      job.contract.sourceNamespace,
+                    )),
+                  ]),
+              );
+            ensure(await canRelease(tx, this.client, actor, d.immutable_repo_id));
+          },
+        ))
+      )
+        return;
       const now = Date.now();
       const payload: CatalogTier1Payload = {
         instanceId,

@@ -308,13 +308,17 @@ pub(super) async fn json_response(req: RequestBuilder) -> Res<Value> {
     }
     if !r.status().is_success() {
         let status=r.status().as_u16();
-        if matches!(status, 403 | 409 | 503) {
+        if matches!(status, 400 | 403 | 409 | 422 | 503) {
             if let Ok(body)=bytes(r,16384).await {
                 if let Ok(value)=serde_json::from_slice::<Value>(&body) {
                     match value["error"]["code"].as_str() {
                         Some("REPO_ALREADY_EXISTS")=>return Err("REPO_ALREADY_EXISTS"),
                         Some("REPO_SETUP_PENDING")=>return Err("REPO_SETUP_PENDING"),
                         Some("FORGE_UNAVAILABLE")=>return Err("FORGE_UNAVAILABLE"),
+                        Some("INVITE_INVALID")=>return Err("INVITE_INVALID"),
+                        Some("DUPLICATE_ENTRY")=>return Err("DUPLICATE_ENTRY"),
+                        Some("VALIDATION_FAILED")=>return Err("VALIDATION_FAILED"),
+                        Some("FORBIDDEN_ROLE") if status==403 => return Err("FORBIDDEN_ROLE"),
                         Some("INVITE_TARGET_MISMATCH")=>return Err("INVITE_TARGET_MISMATCH"),
                         _=>{}
                     }

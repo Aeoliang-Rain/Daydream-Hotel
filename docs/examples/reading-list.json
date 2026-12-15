@@ -1,0 +1,100 @@
+{
+  "format": 1,
+  "sourceNamespace": "legacy-library",
+  "schemaVersion": 3,
+  "versions": [
+    {
+      "version": 1,
+      "entities": [
+        {
+          "name": "books",
+          "access": "dataset",
+          "fields": {
+            "title": "string"
+          }
+        },
+        {
+          "name": "progress",
+          "access": "private",
+          "fields": {
+            "isbn": "ref:books",
+            "finished": "boolean"
+          }
+        }
+      ]
+    },
+    {
+      "version": 2,
+      "entities": [
+        {
+          "name": "books",
+          "access": "dataset",
+          "fields": {
+            "title": "string"
+          }
+        },
+        {
+          "name": "progress",
+          "access": "private",
+          "fields": {
+            "isbn": "ref:books",
+            "finished": "boolean",
+            "status": "string"
+          }
+        }
+      ],
+      "step": {
+        "id": "expand",
+        "operations": [
+          {
+            "op": "mapBoolean",
+            "target": "progress",
+            "field": "finished",
+            "into": "status",
+            "mapping": {
+              "true": "finished",
+              "false": "unfinished"
+            }
+          }
+        ],
+        "from": 1
+      }
+    },
+    {
+      "version": 3,
+      "entities": [
+        {
+          "name": "books",
+          "access": "dataset",
+          "fields": {
+            "title": "string"
+          }
+        },
+        {
+          "name": "progress",
+          "access": "private",
+          "fields": {
+            "isbn": "ref:books",
+            "status": "string"
+          }
+        }
+      ],
+      "step": {
+        "id": "contract",
+        "operations": [
+          {
+            "op": "dropAfterMatch",
+            "target": "progress",
+            "field": "finished",
+            "check": "status",
+            "mapping": {
+              "true": "finished",
+              "false": "unfinished"
+            }
+          }
+        ],
+        "from": 2
+      }
+    }
+  ]
+}

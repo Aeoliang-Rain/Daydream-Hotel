@@ -184,6 +184,10 @@ function storage() {
     backgroundThumbBytes: 0,
     async reclaimChatMediaIfNeeded() {},
     async reserveBeforeWrite(_, r) {
+      if (this.full) {
+        this.rejections = (this.rejections ?? 0) + 1;
+        throw Object.assign(Error("capacity"), { code: "INSUFFICIENT_STORAGE" });
+      }
       assert.equal(r.worstCaseStagingBytes, r.worstCaseFinalBytes + r.worstCaseThumbnailBytes);
       assert(r.worstCaseThumbnailBytes <= 20480);
       const reserved = [...leases.values()].reduce((n, l) => n + l.worstCaseThumbnailBytes, 0);
@@ -1385,6 +1389,29 @@ try {
     [1, 2, 3].map((i) => `${marker}-queued-${i}`),
   );
   apiInfo("Three queued messages accepted before first ACK and delivered once in order");
+  quota.full = true;
+  await A.evaluate(`(()=>{
+    c.enqueue({kind:"text",markdown:"${marker}-photo"},[new File(["quota"],"fixture.txt",{type:"text/plain"})]);
+    c.enqueue({kind:"text",markdown:"${marker}-after-507"},[]);
+  })()`);
+  await waitFor(
+    A,
+    `c.outbox.length===1&&c.outbox[0].storageHold&&c.views.some(v=>v.clear?.markdown==="${marker}-after-507")`,
+  );
+  const heldId = await A.evaluate("c.outbox[0].id");
+  await A.evaluate("c.close();start()");
+  await waitFor(A, "c.outbox.length===1&&c.outbox[0].storageHold");
+  assert.equal(await A.evaluate("c.outbox[0].id"), heldId);
+  assert.equal(quota.rejections, 1);
+  quota.full = false;
+  await A.evaluate("c.retryItem(c.outbox[0])");
+  await waitFor(
+    A,
+    `!c.outbox.length&&c.views.filter(v=>v.clear?.markdown==="${marker}-photo").length===1`,
+  );
+  apiInfo(
+    "507 pauses only rejected upload across restart, later text delivered, manual retry successful",
+  );
   await pg.query(
     "INSERT INTO users(instance_id,oidc_issuer,oidc_subject,username,display_name,email) VALUES($1,$2,'restore-subject','member_restore','Restore','restore@example.test')",
     [instanceId, config.oidcIssuerUrl],
@@ -1411,6 +1438,71 @@ try {
   await replacement.evaluate("c.close();start()");
   assert.deepEqual(await activeIds(), [incoming.deviceId]);
   apiInfo("Replacement consumed administrator approval and revoked the old device atomically");
+  assert.equal(
+    await replacement.evaluate(`c.revoke("${incoming.deviceId}").catch(e=>e.status)`),
+    409,
+  );
+  {
+    const freshInstall = await browser(chrome, "local-rescue", "/protocol.html");
+    const fresh = await login(freshInstall, "member_restore");
+    const ticket = await freshInstall.evaluate("c.waiting.id");
+    const rescue = (user) =>
+      execFileSync(
+        process.execPath,
+        [
+          "apps/api/dist/recover-device.js",
+          user,
+          ticket,
+          fresh.deviceId,
+          "isolated rescue exercise",
+        ],
+        {
+          env: { ...process.env, INSTANCE_ID: instanceId, DATABASE_URL: dbUrl.href },
+          stdio: "pipe",
+        },
+      );
+    assert.throws(() => rescue("admin"));
+    rescue("member_restore");
+    assert.throws(() => rescue("member_restore"));
+    assert.deepEqual(await activeIds(), [incoming.deviceId]);
+    await freshInstall.evaluate("c.close();start()");
+    assert.deepEqual(await activeIds(), [fresh.deviceId]);
+    assert.equal(
+      (
+        await query(
+          "select 1 from chat_local_recoveries where request_id=$1 and consumed_at is not null",
+          [ticket],
+        )
+      ).length,
+      1,
+    );
+    apiInfo("Last device protected and local rescue bound to one pending device");
+    const peer = await browser(edge, "parallel-revoke", "/protocol.html");
+    const peerId = (await login(peer, "member_restore")).deviceId;
+    const pending = await freshInstall.evaluate(
+      `c.request("trust").then(rs=>rs.find(r=>r.deviceId==="${peerId}"))`,
+    );
+    await freshInstall.evaluate(`c.review(${JSON.stringify(pending)},"approve")`);
+    await peer.evaluate("c.close();start()");
+    assert.equal((await activeIds()).length, 2);
+    const results = await Promise.all([
+      freshInstall.evaluate(`c.revoke("${fresh.deviceId}").then(()=>200,e=>e.status)`),
+      peer.evaluate(`c.revoke("${peerId}").then(()=>200,e=>e.status)`),
+    ]);
+    assert.deepEqual(results.sort(), [200, 409]);
+    assert.equal((await activeIds()).length, 1);
+    apiInfo("Concurrent self-revocations leave exactly one trusted device");
+    const own = await browser(chrome, "self-recovery", "/protocol.html");
+    await login(own, "admin");
+    const selfRequest = await own.evaluate("c.requestRecovery().then(()=>c.waiting)");
+    assert.equal(selfRequest.status, "recovery");
+    assert.equal(
+      await A.evaluate(`c.review(${JSON.stringify(selfRequest)},"reset").catch(e=>e.status)`),
+      403,
+    );
+    await own.evaluate("c.requestRecovery(true)");
+    apiInfo("Administrator cannot approve own recovery");
+  }
   await audit();
   cpSync(resolve("apps/web/dist"), site, { recursive: true });
   const manifest = join(site, "manifest.webmanifest");
@@ -1427,6 +1519,9 @@ try {
     'document.querySelector("textarea") && document.body.innerText.includes("加密公屏")',
   );
   await sleep(600);
+  const [linkedBefore] = await query(
+    "select count(*)::int as n from chat_media_uploads where status='LINKED'",
+  );
   const selected = requests.length;
   const countBefore = statSync(log).size;
   for (const mode of ["input", "paste", "drop"]) {
@@ -1445,7 +1540,7 @@ try {
   await wait(
     () =>
       query("select count(*)::int as n from chat_media_uploads where status='LINKED'").then(
-        (rows) => rows[0].n === 3,
+        (rows) => rows[0].n === linkedBefore.n + 3,
       ),
     "confirmed upload",
   );

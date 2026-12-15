@@ -1,0 +1,721 @@
+/* Shared artwork and controls for the shell and the identity origin.
+   The identity service keeps sole control over the form and its scripts. */
+.moon-gate,
+body:has(main.public-page) {
+  --night: #121b46;
+  --ink: #202655;
+  --soft: #62678a;
+  --gold: #ffdea4;
+  --edge: #d1d4ee;
+  --lilac: #efeffd;
+  --violet: #50469c;
+  --paper: #fffdfd;
+  --face: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --title: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --desk: min(440px, 41vw);
+  --inset: max(6vw, (100vw - 1410px) / 2);
+  background: var(--night) url("./sky.svg") center / 100% 100% fixed no-repeat !important;
+  color: var(--ink);
+  font: 15px / 1.55 var(--face);
+  color-scheme: light;
+  margin: 0;
+  isolation: isolate;
+}
+.moon-gate,
+body main.public-page.ui-shell {
+  position: relative;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 40px var(--inset) 40px 0;
+  overflow: clip;
+}
+body main.public-page.ui-shell {
+  background: transparent !important;
+}
+.moon-gate *,
+body main.public-page * {
+  box-sizing: border-box;
+}
+.moon-view,
+body main.public-page:before {
+  content: "";
+  pointer-events: none;
+  position: fixed;
+  left: calc((100vw - var(--desk) - var(--inset)) / 2 + 1vw);
+  top: 50%;
+  width: min(65vw, calc(98vw - var(--desk) - var(--inset)), 86dvh);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  perspective: 950px;
+  z-index: -1;
+}
+.moon-world,
+.moon-world > *,
+.moon-view:before,
+.moon-view:after {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.moon-world {
+  transform-style: preserve-3d;
+  transform: rotateY(var(--orbit, 0deg)) rotateX(var(--tilt, 0deg));
+  transition: transform 1100ms cubic-bezier(0.15, 0.76, 0.25, 1);
+}
+.moon-view[data-orbit="left"] {
+  --orbit: -5deg;
+}
+.moon-view[data-orbit="right"] {
+  --orbit: 5deg;
+}
+.moon-view[data-tilt="up"] {
+  --tilt: 3deg;
+}
+.moon-view[data-tilt="down"] {
+  --tilt: -3deg;
+}
+.moon-world i,
+body main.public-page:before {
+  background: url("./hotel.svg") center / contain no-repeat;
+  filter: drop-shadow(0 20px 20px #19144644);
+}
+.moon-world i {
+  animation: levitate 8s ease-in-out infinite;
+  transform: translateZ(32px);
+}
+.moon-world b,
+.moon-world span {
+  background: radial-gradient(circle, #fff8b9 0 1.6px, #ffc7637a 2px, transparent 5px) 0 0 / 127px
+    151px, radial-gradient(circle, #fff9dc 0 1px, #f4ccfa26 2px, transparent 4px) 0 0 / 99px 173px;
+  transform: translateZ(100px);
+  mask-image: radial-gradient(ellipse, #0000 24%, #000 61%, #0000 73%);
+  animation: glitter 9s ease-in-out infinite alternate;
+}
+.moon-world span {
+  animation-delay: -6s;
+  inset: 6% -14%;
+  background-size: 164px 121px, 151px 134px;
+}
+.moon-view:before,
+.moon-view:after {
+  content: "";
+  top: 6%;
+  left: 82%;
+  width: 24%;
+  height: 2px;
+  background: linear-gradient(90deg, #ffebba, transparent);
+  box-shadow: -4px 0 8px #fff8c4;
+  transform-origin: left;
+  opacity: 0;
+  animation: shower 11s linear infinite;
+}
+.moon-view:after {
+  left: 45%;
+  top: 12%;
+  animation-delay: -6s;
+  animation-duration: 16s;
+}
+.moon-wordmark {
+  position: fixed;
+  left: 3.6vw;
+  top: 4.5vh;
+  color: #fff5db;
+  font: small-caps 600 19px / 1.2 var(--title);
+  letter-spacing: .13em;
+}
+.moon-wordmark:before,
+.moon-heading p:before,
+.moon-heading p:after {
+  content: "✦";
+  font-size: 12px;
+  vertical-align: middle;
+  margin-right: 11px;
+  color: #ffc36c;
+}
+.moon-heading p:after {
+  margin: 0 0 0 5px;
+}
+.moon-panel,
+body main.public-page .public-card {
+  padding: clamp(24px, 3vw, 42px);
+  width: var(--desk);
+  max-width: 100%;
+  border-radius: 30px;
+  background: linear-gradient(152deg, #fffefa 6%, #faf9ff 54%, #eeeefe 100%) !important;
+  border: 1px solid #fffef7;
+  outline: 1px solid #ffebc888;
+  outline-offset: 5px;
+  box-shadow: inset 0 3px 12px #fff, 0 30px 80px #15133459, 0 8px 24px #37226629;
+  color: var(--ink);
+  animation: arrival .56s cubic-bezier(0.16, 0.78, 0.2, 1) both;
+}
+.moon-panel :where(h1, h2, p) {
+  margin: 0;
+}
+.moon-heading,
+body main.public-page .public-card .head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 0 0 26px;
+}
+.moon-heading img {
+  width: 60px;
+  height: 60px;
+  border-radius: 18px;
+  box-shadow: 0 5px 15px #4b437e33;
+}
+.moon-heading h1,
+body main.public-page .login-card .name:before {
+  font: 700 clamp(24px, 2.25vw, 32px) / 1.2 var(--title);
+  letter-spacing: -.035em;
+  margin: 0;
+  color: var(--ink);
+}
+.moon-heading p {
+  letter-spacing: .36em;
+  font-size: 12px;
+  color: var(--violet);
+  font-weight: 600;
+  margin-top: 5px;
+}
+.moon-panel .fui-Card,
+.moon-panel .fui-CardPreview {
+  display: block !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  color: var(--ink) !important;
+}
+.moon-panel .fui-Card:after {
+  display: none !important;
+}
+.moon-tabs {
+  display: flex;
+  gap: 4px;
+  background: #e9e9fa;
+  border: 1px solid #dfdff4;
+  border-radius: 15px;
+  padding: 4px;
+}
+.moon-tabs button {
+  width: 50%;
+  border: 0;
+  background: none;
+  font: 600 14px / 1.3 var(--face);
+  color: var(--soft);
+  padding: 10px 0;
+  cursor: pointer;
+  border-radius: 11px;
+  transition: color .2s, background .2s;
+}
+.moon-tabs [aria-pressed="true"] {
+  color: var(--violet);
+  background: white;
+  box-shadow: 0 2px 6px #34306916;
+}
+.moon-intro {
+  margin: 24px 0 19px;
+}
+.moon-intro h2 {
+  font: 650 21px / 1.4 var(--face);
+  color: var(--ink);
+}
+.moon-intro p,
+.moon-panel .moon-success,
+.moon-panel p[role="alert"] {
+  margin-top: 6px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.moon-panel p[role="alert"] {
+  color: #a52550;
+}
+.moon-panel .moon-success {
+  display: block;
+  color: #236756;
+}
+.moon-status {
+  color: var(--violet);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  font-size: 14px;
+}
+.moon-status span {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid #ded9fb;
+  border-top-color: var(--violet);
+  animation: turn 1.2s linear infinite;
+}
+.moon-signup {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+.moon-signup label,
+.moon-panel #connection-form label,
+body main.public-page .public-card label {
+  display: block;
+  color: var(--ink);
+  font: 600 14px / 1.55 var(--face);
+}
+.moon-panel .moon-signup input,
+.moon-panel #connection-form .fui-Input,
+body main.public-page .public-card input:not([type="checkbox"], [type="hidden"]) {
+  border: 1px solid #c4c7e4 !important;
+  background: #fff !important;
+  border-radius: 13px !important;
+  padding: 0 14px !important;
+  height: 48px !important;
+  width: 100%;
+  font: 400 15px / 1.45 var(--face);
+  color: var(--ink) !important;
+  box-shadow: 0 2px 5px #32257008;
+  transition: box-shadow .22s, border-color .22s;
+}
+.moon-panel .moon-signup input {
+  display: block;
+  margin-top: 5px;
+}
+.moon-panel #connection-form .fui-Input input {
+  padding: 0;
+  font-size: 15px;
+  color: var(--ink);
+}
+.moon-panel input::placeholder,
+body main.public-page input::placeholder {
+  color: #777e9e !important;
+  font-size: 14px;
+}
+.moon-panel #connection-form .fui-Input:focus-within,
+.moon-panel .moon-signup input:focus,
+body main.public-page input:focus {
+  outline: none !important;
+  box-shadow: 0 0 0 4px #8a76e625 !important;
+  border-color: #7768d0 !important;
+}
+.moon-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 22px;
+}
+.moon-actions button,
+.moon-action,
+body main.public-page .public-card .btn > button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 47px;
+  cursor: pointer;
+  border-radius: 13px !important;
+  font: 600 15px / 1.3 var(--face);
+  border: 1px solid var(--edge);
+  padding: 10px 16px !important;
+  color: var(--violet);
+  background: #fff;
+  transition: transform .24s, box-shadow .24s;
+}
+.moon-action {
+  width: 100%;
+  margin-top: 20px;
+}
+.moon-actions button[type="submit"],
+.moon-action,
+body main.public-page .public-card button[type="submit"] {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  color: #fff !important;
+  background: linear-gradient(115deg, #424289, #6455ba 65%, #7861c2) !important;
+  border-color: #5e55ab !important;
+  box-shadow: 0 7px 18px #5e4cab3d, inset 0 1px 0 #a99ae1;
+}
+.moon-actions button[type="submit"]:after,
+.moon-action:after {
+  content: "";
+  position: absolute;
+  width: 24%;
+  height: 200%;
+  background: linear-gradient(90deg, transparent, #fff3, transparent);
+  animation: sheen 6s ease-in-out infinite;
+}
+.moon-actions button:enabled:hover,
+.moon-action:enabled:hover,
+body main.public-page .btn button:enabled:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 9px 20px #5e4cab40;
+}
+.moon-actions button:disabled,
+.moon-action:disabled {
+  opacity: 0.63;
+  cursor: default;
+}
+.moon-panel button[aria-controls="connection-advanced"] {
+  display: flex;
+  margin: 18px auto 0 !important;
+  color: var(--soft) !important;
+  font: 500 13px var(--face) !important;
+}
+.moon-panel button[aria-controls="connection-advanced"]:after {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  margin: -3px 0 0 4px;
+}
+.moon-panel button[aria-expanded="true"][aria-controls="connection-advanced"]:after {
+  transform: rotate(225deg);
+  margin-top: 4px;
+}
+.moon-panel #connection-advanced {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  min-width: 0;
+}
+.moon-panel #connection-advanced * {
+  min-width: 0;
+  max-width: 100%;
+}
+body main.public-page .page-column {
+  width: var(--desk);
+  max-width: 100%;
+  margin: 0;
+  position: relative;
+}
+body main.public-page .public-card {
+  font-family: var(--face);
+  --text: var(--ink);
+  --accent: var(--violet);
+}
+body main.public-page .public-card .logo,
+body main.public-page .login-card .name h2 {
+  display: none;
+}
+body main.public-page .login-card .name:before {
+  content: "Daydream Hotel";
+  display: block;
+  margin-bottom: 5px;
+}
+body main.public-page .login-card .name:after {
+  content: "眠 月 旅 馆    /    身 份 验 证";
+  font: 600 12px var(--face);
+  color: var(--violet);
+  white-space: pre;
+}
+body main.public-page .public-card .control {
+  background: none !important;
+  border: 0 !important;
+}
+body main.public-page .public-divider {
+  color: var(--soft);
+  font-size: 13px;
+}
+body main.public-page .public-card .btn button * {
+  color: inherit;
+}
+body main.public-page .preferences {
+  margin-top: 16px;
+}
+@keyframes turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@keyframes levitate {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 28px);
+  }
+  50% {
+    transform: translate3d(0, -9px, 36px);
+  }
+}
+@keyframes glitter {
+  from {
+    transform: translate3d(0, 1%, 94px);
+    opacity: 0.3;
+  }
+  to {
+    transform: translate3d(1%, -6%, 128px);
+    opacity: 0.92;
+  }
+}
+@keyframes shower {
+  0%,
+  68%,
+  78%,
+  100% {
+    opacity: 0;
+    transform: rotate(-31deg) translateX(10%);
+  }
+  69% {
+    opacity: 1;
+  }
+  77% {
+    transform: rotate(-31deg) translateX(-230%);
+    opacity: 0;
+  }
+}
+@keyframes arrival {
+  from {
+    opacity: 0;
+    transform: perspective(1100px) translateY(12px) rotateY(-5deg);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes sheen {
+  0%,
+  60% {
+    transform: skewX(-20deg) translateX(-420%);
+  }
+  90%,
+  100% {
+    transform: skewX(-20deg) translateX(420%);
+  }
+}
+@media (max-width: 760px), (max-aspect-ratio: 9 / 10) {
+  .moon-wordmark {
+    display: none;
+  }
+  .moon-gate,
+  body:has(main.public-page) {
+    --desk: min(100%, 430px);
+    background-size: 160svh 100% !important;
+  }
+  .moon-gate,
+  body main.public-page.ui-shell {
+    flex-direction: column;
+    justify-content: flex-start;
+    padding: max(15px, env(safe-area-inset-top)) 18px max(30px, env(safe-area-inset-bottom));
+    overflow: visible;
+    overflow-x: clip;
+  }
+  .moon-view,
+  body main.public-page:before {
+    position: relative;
+    inset: auto;
+    transform: none;
+    flex: none;
+    width: clamp(190px, 37svh, 360px);
+    margin: -1% 0 -5%;
+    z-index: -1;
+  }
+  .moon-panel,
+  body main.public-page .public-card {
+    border-radius: 24px;
+    padding: 23px;
+  }
+  .moon-heading {
+    margin-bottom: 18px;
+  }
+  .moon-heading img {
+    width: 48px;
+    height: 48px;
+  }
+  .moon-intro {
+    margin: 16px 0 14px;
+  }
+  .moon-actions button {
+    padding-inline: 12px !important;
+  }
+  .moon-panel:has(.moon-signup) .moon-intro {
+    display: none;
+  }
+  .moon-panel .moon-signup input,
+  .moon-panel #connection-form .fui-Input input {
+    font-size: 16px;
+  }
+  .moon-tabs button {
+    padding: 9px 0;
+  }
+}
+@media (max-height: 540px) and (max-width: 760px) {
+  .moon-view,
+  body main.public-page:before {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .moon-panel,
+  .moon-panel *,
+  .moon-gate *,
+  .moon-gate *:after,
+  .moon-gate *:before,
+  body main.public-page .public-card {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+  .moon-view:before,
+  .moon-view:after,
+  .moon-action:after,
+  .moon-actions button[type="submit"]:after {
+    display: none !important;
+  }
+  .moon-gate .moon-view {
+    transform: translate(-50%, -50%) !important;
+  }
+}
+@media (prefers-reduced-motion: reduce) and (max-width: 760px),
+  (prefers-reduced-motion: reduce) and (max-aspect-ratio: 9 / 10) {
+  .moon-gate .moon-view {
+    transform: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .moon-tabs [aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+  .moon-wordmark,
+  .moon-view {
+    display: none;
+  }
+}
+
+/* Override the provider's responsive column without touching field visibility. */
+body main.public-page.ui-shell {
+  flex-direction: row !important;
+  justify-content: flex-end !important;
+  align-items: center !important;
+  padding: 40px var(--inset) 40px 0 !important;
+  height: auto !important;
+}
+body main.public-page.ui-shell .page-column {
+  margin: 0 !important;
+  padding: 0 !important;
+  flex: none !important;
+  width: var(--desk) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  gap: 8px !important;
+}
+body main.public-page .page-column .public-card {
+  width: 100% !important;
+  border-radius: 30px !important;
+  padding: clamp(24px, 3vw, 42px) !important;
+  border-color: var(--paper) !important;
+  box-shadow: 0 30px 80px #15133459 !important;
+}
+body main.public-page .login-card .head {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 14px !important;
+  height: auto !important;
+  margin: 0 0 22px !important;
+  padding: 0 !important;
+}
+body main.public-page .login-card .head:before {
+  content: "";
+  display: block;
+  width: 62px;
+  height: 62px;
+  flex: none;
+  background: var(--night) url("./icon.svg") center / 100% no-repeat;
+  border-radius: 17px;
+}
+body main.public-page .login-card .name {
+  margin: 0 !important;
+}
+body main.public-page .public-card .btn button:not([type="submit"]) {
+  color: var(--violet) !important;
+  background: var(--paper) !important;
+}
+body main.public-page .public-card .btn button {
+  height: 47px !important;
+}
+body main.public-page .public-card .btn button svg {
+  color: inherit !important;
+}
+body main.public-page .public-card .btn button:disabled {
+  opacity: 0.7 !important;
+}
+body main.public-page .public-card .public-divider {
+  color: var(--soft) !important;
+}
+body main.public-page .public-card .public-divider:after,
+body main.public-page .public-card .public-divider:before {
+  background: var(--edge) !important;
+}
+.moon-panel:has(.moon-signup) {
+  --desk: min(500px, 43vw);
+  padding-block: 26px;
+}
+.moon-panel:has(.moon-signup) .moon-heading {
+  margin-bottom: 16px;
+}
+.moon-panel:has(.moon-signup) .moon-intro {
+  margin: 14px 0;
+}
+.moon-panel:has(.moon-signup) .moon-signup {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.moon-signup label:first-child {
+  grid-column: 1 / -1;
+}
+.moon-panel:has(.moon-signup) .moon-signup input {
+  height: 43px !important;
+}
+.moon-panel:has(.moon-signup) .moon-signup label:not(:first-child) input {
+  padding: 0 10px !important;
+}
+@media (max-width: 760px), (max-aspect-ratio: 9 / 10) {
+  body main.public-page.ui-shell {
+    flex-direction: column !important;
+    justify-content: flex-start !important;
+    padding: max(15px, env(safe-area-inset-top)) 18px max(30px, env(safe-area-inset-bottom)) !important;
+  }
+  body main.public-page .page-column .public-card {
+    padding: 23px !important;
+    border-radius: 24px !important;
+  }
+  body main.public-page .login-card .head:before {
+    width: 46px;
+    height: 46px;
+  }
+  .moon-panel:has(.moon-signup) {
+    --desk: min(100%, 430px);
+  }
+  .moon-gate:has(.moon-signup) .moon-view {
+    width: 150px;
+    margin-bottom: -8px;
+  }
+  .moon-panel:has(.moon-signup) .moon-tabs {
+    margin-bottom: 15px;
+  }
+  .moon-panel:has(.moon-signup) .moon-signup {
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body main.public-page:before {
+    animation: rise 8s ease-in-out infinite;
+  }
+  @keyframes rise {
+    50% {
+      translate: 0 -8px;
+    }
+  }
+}

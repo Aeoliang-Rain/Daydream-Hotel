@@ -559,7 +559,8 @@ impl State {
             | "inspectQuarantinedShare"
             | "discardQuarantinedShare"
             | "closeChatSocket" => argc == 2,
-            "startOidcLogin" => matches!(argc, 2 | 3),
+            "startOidcLogin" => argc == 2,
+            "registerWithInvite" => argc == 3,
             "updateCatalogTrustPins" | "sendChatSocket" => argc == 3,
             "claimQuarantinedShareBytes"
             | "cloneExistingMiniAppRepo" => argc == 4,
@@ -610,6 +611,7 @@ impl State {
             | "listPendingQuarantinedShares"
             | "openChatSocket" => 0,
             "switchInstance"
+            | "registerWithInvite"
             | "startOidcLogin"
             | "sendChatSocket"
             | "closeChatSocket"
@@ -1177,7 +1179,7 @@ impl Host {
         };
         let mut result = self.execute(g, &m).await;
         if matches!(result, Err("UNAUTHORIZED") | Err("AUTH_REQUIRED"))
-            && m.method != "startOidcLogin"
+            && !matches!(m.method.as_str(),"startOidcLogin" | "registerWithInvite")
         {
             let _ = self.revoke(g, "revoked");
             result = Err("AUTH_REQUIRED");
@@ -1251,13 +1253,18 @@ impl Host {
                 self.cancel_repo_operation(g, arg(1)?)?;
                 Value::Null
             }
-            "startOidcLogin" => {
-                if m.args.len() == 2 {
-                    return updated(self.login(g, arg(0)?).await?);
-                }
-                let invite = arg(2)?;
-                require(invite.len() == 43 && invite.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))?;
-                return updated(self.login_with_invite(g, arg(0)?, Some(invite)).await?);
+            "startOidcLogin" => return updated(self.login(g, arg(0)?).await?),
+            "registerWithInvite" => {
+                let api = self.api(g)?;
+                require(api.session.is_none() && api.profile.instance_id == arg(0)?
+                    && api.profile.services.platform_origin.starts_with("https://"))?;
+                let input = a[2].as_object().ok_or(DENY)?;
+                require(input.len()==4 && ["invite","username","email","password"].iter()
+                    .all(|key|input.get(*key).is_some_and(Value::is_string))
+                    && a[2].to_string().len()<=4096)?;
+                let result = api.call("POST", "/api/v1/auth/invite-registration", Some(a[2].clone())).await?;
+                require(result["registered"]==true)?;
+                json!(true)
             }
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,

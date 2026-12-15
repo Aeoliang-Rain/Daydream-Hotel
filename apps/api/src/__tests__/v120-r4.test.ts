@@ -263,8 +263,8 @@ describe("v120 R4 window ticket lifecycle", () => {
     const binding = randomToken();
     const nonce = randomToken();
     await db.execute(
-      sql`INSERT INTO oidc_transactions(state_digest,binding_digest,instance_id,oidc_issuer,nonce,invite_digest,expires_at)
- VALUES(${digest(state)},${digest(binding)},${config.instanceId},${config.oidcIssuerUrl},${nonce},NULL,clock_timestamp()+interval '60 seconds')`,
+      sql`INSERT INTO oidc_transactions(state_digest,binding_digest,instance_id,oidc_issuer,nonce,expires_at)
+ VALUES(${digest(state)},${digest(binding)},${config.instanceId},${config.oidcIssuerUrl},${nonce},clock_timestamp()+interval '60 seconds')`,
     );
     oidcMock.subject = subject;
     const response = await app.request(

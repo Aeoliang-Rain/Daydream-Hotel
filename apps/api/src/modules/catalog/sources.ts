@@ -16,6 +16,7 @@ import {
 } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import { type Db, type Tx, ensure, one, rows } from "../forgejo/common.js";
+import { gateRelease } from "../miniapps/generations.js";
 import type { Coordinator, ImportProof } from "./coordinator.js";
 import { type Destination, Downloader } from "./download.js";
 import { unpack } from "./pack.js";
@@ -250,6 +251,8 @@ export class Subscriptions {
         revokedKids: local.revoked,
         items: [...current.map((r) => r.item), item],
       });
+      // Upstream packages may never submit data or authorize local imports.
+      ensure(await gateRelease(tx, instance, uuid, item.packageManifestDigest, signed.data));
       await co.publishObject(local.org, slug, item.version, item.packageManifestDigest, tier2);
       await verifyCatalog(evidence.tier1, policy.trust, last);
       await tx.execute(

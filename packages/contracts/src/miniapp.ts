@@ -8,6 +8,7 @@ import {
   normalizeNetPermissions,
 } from "./egress.js";
 import { LimitRequirementsSchema, compatibleRequirements } from "./limits.js";
+import { ManagedDataSchema } from "./managed-data.js";
 
 export const PROTOCOL_VERSION = 3 as const;
 export const SDK_VERSION = "3.1.0" as const;
@@ -775,13 +776,14 @@ export const MiniAppManifestFields = z
       .refine((c) => unique([...c.required, ...c.optional]))
       .optional(),
     wasi: WasiBuildSpecSchema.optional(),
+    data: ManagedDataSchema.optional(),
     requirements: LimitRequirementsSchema.optional(),
   })
   .strict();
 export const MiniAppPluginManifestSchema = MiniAppManifestFields.refine(
   (v) => compatibleRequirements(v.sdk, v.requirements),
   "限额声明需要 SDK 3.1 或更高版本",
-);
+).refine((v) => !v.data || v.permissions.collections === true, "迁移数据需要 collections 权限");
 export type MiniAppManifest = z.infer<typeof MiniAppPluginManifestSchema>;
 export const ForgeBuildContextSchema = z
   .object({
@@ -995,6 +997,7 @@ export const CatalogTier1Schema = z
 export const PackageTier2Schema = z
   .object({
     ...common,
+    data: ManagedDataSchema.optional(),
     requirements: LimitRequirementsSchema.optional(),
     instanceId: token,
     kid: token,
@@ -1024,6 +1027,7 @@ export const PackageTier2Schema = z
   .strict()
   .refine(matchesRuntime)
   .refine((v) => compatibleRequirements(v.sdkRange, v.requirements))
+  .refine((v) => !v.data || v.permissions.collections === true)
   .refine(({ assets, wasiVersion, capabilities }) => {
     if (!unique(assets.map((a) => a.path))) return false;
     let js = 0;
@@ -1224,6 +1228,7 @@ export function resolveCatalogMetadata(
     packageManifestSize: 1,
   };
   const manifestBase: Omit<z.infer<typeof PackageTier2Schema>, "assets"> = {
+    ...(manifest.data ? { data: manifest.data } : {}),
     ...(manifest.requirements ? { requirements: manifest.requirements } : {}),
     instanceId: ctx.instanceId,
     sourceId: ctx.sourceId,

@@ -1,3 +1,4 @@
+import type { DataPageResult, DataQuery, DataWrite } from "@daydream/contracts";
 import type { CursorPaginationMeta, KvListItem, KvScope, KvValueDto } from "@daydream/contracts";
 import { DaydreamError } from "./errors.js";
 import { rpc } from "./runtime.js";
@@ -108,4 +109,10 @@ export const kv = {
       },
     };
   },
+};
+
+/** Declared datasets are read-only. Private rows use the epoch returned by list and compare-and-set revisions. */
+export const managedData = {
+  list: (input: DataQuery) => rpc<DataPageResult>("data.list", input),
+  put: (input: DataWrite) => rpc<DataPageResult["items"][number]>("data.put", input),
 };

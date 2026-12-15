@@ -258,6 +258,22 @@ function windowsExercise() {
       [...document.querySelectorAll("button")].some((b) => b.innerText === "登录" && b.disabled);
     if (!ready) return;
     clearInterval(timer);
+    const button = [...document.querySelectorAll("button")].find((b) => b.innerText === "受邀注册");
+    const panel = document.querySelector(".moon-panel");
+    if (
+      !button ||
+      !panel ||
+      !getComputedStyle(document.querySelector(".moon-world i")).backgroundImage.includes("hotel")
+    )
+      return;
+    button.click();
+    setTimeout(() => {
+      if (
+        !document.querySelector("input[name=invite]") ||
+        !document.querySelector("input[name=confirm]")
+      )
+        document.documentElement.dataset.verified = "missing-form";
+    }, 80);
     setTimeout(() => {
       if (!document.documentElement.dataset.verified)
         document.documentElement.dataset.verified = "windows-empty-profile";
@@ -283,6 +299,10 @@ const server = createServer((req, res) => {
         `<head><script src="/port.js${windows ? "?windows" : ""}"></script>`,
       ),
     );
+  }
+  if (/^\/(assets|icons)\/[\w.-]+\.svg$/.test(url.pathname)) {
+    res.setHeader("Content-Type", "image/svg+xml");
+    return res.end(readFileSync(new URL(`dist${url.pathname}`, import.meta.url)));
   }
   if (/^\/assets\/[\w.-]+\.(css|js)$/.test(url.pathname)) {
     res.setHeader("Content-Type", url.pathname.endsWith(".js") ? "text/javascript" : "text/css");

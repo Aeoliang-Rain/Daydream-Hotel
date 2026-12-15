@@ -1,4 +1,5 @@
 // Rauthy-only ingress. This process has no platform, database or API credentials.
+import { readFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -21,6 +22,16 @@ export function accepted(value) {
 }
 const upstream = process.env.RAUTHY_HTTP_ADDRESS ?? "http://rauthy:8080";
 const writes = new Set(["POST", "PUT", "PATCH"]);
+const themePath = "/auth/v1/assets/miantsuki/";
+const files = new Map(
+  ["entry.css", "hotel.svg", "sky.svg", "icon.svg"].map((name) => [
+    themePath + name,
+    {
+      type: name.endsWith("css") ? "text/css" : "image/svg+xml",
+      name,
+    },
+  ]),
+);
 export function guard() {
   return createServer(async (req, res) => {
     const reject = (status) => {
@@ -38,6 +49,16 @@ export function guard() {
         (writes.has(req.method) && path.includes("%"))
       )
         return reject(400);
+      const asset = files.get(path);
+      if (asset && req.method === "GET") {
+        const data = readFileSync(new URL(asset.name, import.meta.url));
+        res.writeHead(200, {
+          "content-type": asset.type,
+          "x-content-type-options": "nosniff",
+          "cache-control": "public,max-age=300",
+        });
+        return res.end(data);
+      }
       if (writes.has(req.method) && path === "/auth/v1/password_policy") return reject(403);
       if (
         writes.has(req.method) &&
@@ -63,6 +84,15 @@ export function guard() {
       }
       const headers = { ...req.headers, connection: "close" };
       Reflect.deleteProperty(headers, "upgrade");
+      const page =
+        req.method === "GET" &&
+        path.startsWith("/auth/v1/") &&
+        req.headers.accept?.includes("text/html");
+      if (page) {
+        headers["accept-encoding"] = "identity";
+        Reflect.deleteProperty(headers, "if-none-match");
+        Reflect.deleteProperty(headers, "if-modified-since");
+      }
       if (body) {
         Reflect.deleteProperty(headers, "transfer-encoding");
         headers["content-length"] = String(body.length);
@@ -77,6 +107,47 @@ export function guard() {
           headers,
         },
         (reply) => {
+          // Theme only the public identity page. Preserve the original form,
+          // scripts, CSP, cookies, validation, MFA and passkey challenge.
+          if (
+            page &&
+            reply.headers["content-type"]?.includes("text/html") &&
+            (!reply.headers["content-encoding"] ||
+              ["none", "identity"].includes(reply.headers["content-encoding"]))
+          ) {
+            const parts = [];
+            let size = 0;
+            reply.on("error", () => res.destroy());
+            reply.on("data", (chunk) => {
+              size += chunk.length;
+              if (size > 2 * 1024 * 1024) {
+                reply.destroy();
+                return reject(502);
+              }
+              parts.push(chunk);
+            });
+            reply.on("end", () => {
+              const html = Buffer.concat(parts)
+                .toString("utf8")
+                .replace("</head>", `<link rel="stylesheet" href="${themePath}entry.css"></head>`);
+              const out = {
+                ...reply.headers,
+                "cache-control": "no-store",
+                "content-length": Buffer.byteLength(html),
+              };
+              for (const key of [
+                "etag",
+                "content-encoding",
+                "transfer-encoding",
+                "last-modified",
+                "content-md5",
+              ])
+                Reflect.deleteProperty(out, key);
+              res.writeHead(reply.statusCode, out);
+              res.end(html);
+            });
+            return;
+          }
           res.writeHead(reply.statusCode, reply.headers);
           reply.on("error", () => res.destroy());
           reply.pipe(res);

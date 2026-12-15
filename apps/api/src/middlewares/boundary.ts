@@ -50,6 +50,7 @@ export const internalProxyGuardMiddleware = createMiddleware<ApiEnv>(async (c, n
 });
 
 export function transportLimit(method: string, path: string) {
+  if (method === "POST" && path === "/api/v1/auth/invite-registration") return 4096;
   if (method === "POST" && path === "/api/v1/files/upload") return null;
   if (
     method === "POST" &&

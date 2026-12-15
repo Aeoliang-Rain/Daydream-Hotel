@@ -4,6 +4,7 @@ import type {
   CustomHeader,
   InstanceProbeResult,
   InstanceProfile,
+  InviteRegistration,
   ManagedForgeRepoSummary,
   RepoOperationStage,
   ServiceCustomHeaders,
@@ -47,7 +48,9 @@ import {
 } from "@fluentui/react-components";
 import { EyeOffRegular, EyeRegular } from "@fluentui/react-icons";
 import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { DataManager } from "./DataManager.js";
 
+import { EntryStatus, EntryTabs, MoonGate, SignupFields, registrationFrom } from "./MoonGate.js";
 const names = { platform: "平台", git: "Git", auth: "身份源" };
 const SERVICE_KEYS = ["platform", "auth", "git"] as const;
 type ServiceKey = (typeof SERVICE_KEYS)[number];
@@ -240,7 +243,19 @@ export function loginErrorMessage(error: unknown): string {
   const code = errorCodeOf(error);
   switch (code) {
     case "INVITE_TARGET_MISMATCH":
-      return "首次加入请核对邀请码和已验证邮箱。已有成员无需邀请码。";
+      return "此账号尚未加入，请先完成受邀注册。";
+    case "INVITE_INVALID":
+      return "邀请码已使用、过期或被撤销，请联系管理员。";
+    case "PASSWORD_MISMATCH":
+      return "两次输入的密码不一致。";
+    case "VALIDATION_FAILED":
+      return "请检查账号和邮箱，使用 15–128 个字符的强密码。";
+    case "DUPLICATE_ENTRY":
+      return "用户名或邮箱已被使用，请更换或直接登录。";
+    case "FORBIDDEN_ROLE":
+      return "此实例未启用受邀注册。";
+    case "CONFLICT_VERSION":
+      return "开户结果尚未确认，请先尝试登录，或请管理员核查。";
     case "LOGIN_CANCELLED":
       return "已取消登录";
     case "LOGIN_TIMEOUT":
@@ -380,7 +395,13 @@ function targetWorktreePreview(parent: string, slug: string) {
 // Saving a profile changes the native connection generation and remounts the
 // form. Keep just the pending state and a safe error on the adapter, never
 // credentials, and ignore results belonging to a different connection.
-type LoginState = { generation: number; pending: boolean; error?: string };
+type LoginState = {
+  generation: number;
+  pending: boolean;
+  registering?: boolean;
+  registered?: boolean;
+  error?: string;
+};
 const loginStates = new WeakMap<NativeAdapter, LoginState>();
 const loginListeners = new Set<() => void>();
 function watchLogin(listener: () => void) {
@@ -399,24 +420,34 @@ async function saveAndLogin(
   host: NativeAdapter,
   generation: number,
   profile: InstanceProfile,
-  invite = "",
+  registration?: InviteRegistration,
 ) {
   const saved = await host.saveInstanceProfile(generation, profile);
   const current = saved.connectionGeneration;
   if (saved.instanceId !== profile.instanceId) throw Error("CONNECTION_CHANGED");
-  const attempt = { generation: current, pending: true };
+  const attempt = { generation: current, pending: true, registering: !!registration };
   publishLogin(host, attempt);
   try {
-    const session = invite.trim()
-      ? await host.startOidcLogin(saved.instanceId, current, invite.trim())
-      : await host.startOidcLogin(saved.instanceId, current);
+    if (registration) {
+      if (!(await host.registerWithInvite(saved.instanceId, current, registration)))
+        throw Error("CONFLICT_VERSION");
+      if (loginStates.get(host) === attempt)
+        publishLogin(host, { generation: current, pending: false, registered: true });
+      return;
+    }
+    const session = await host.startOidcLogin(saved.instanceId, current);
     if (session.instanceId !== saved.instanceId || !session.authenticatedUserId)
       throw Error("AUTH_FAILED");
     // bindNativeHost reconciles the new generation with the root observer.
     if (loginStates.get(host) === attempt) publishLogin(host);
   } catch (error) {
     if (loginStates.get(host) === attempt)
-      publishLogin(host, { generation: current, pending: false, error: loginErrorMessage(error) });
+      publishLogin(host, {
+        generation: current,
+        pending: false,
+        registering: !!registration,
+        error: loginErrorMessage(error),
+      });
   }
 }
 
@@ -435,7 +466,7 @@ export function Connection({
 }) {
   const resolvedMode = mode ?? (signedIn ? "settings" : "onboarding");
   if (resolvedMode === "developer") return <DeveloperToolsPanel />;
-  return (
+  const settings = (
     <ConnectionSettings
       signedIn={signedIn}
       mode={resolvedMode}
@@ -443,6 +474,7 @@ export function Connection({
       onLoginError={onLoginError}
     />
   );
+  return signedIn ? settings : <MoonGate>{settings}</MoonGate>;
 }
 
 function ConnectionSettings({
@@ -465,7 +497,11 @@ function ConnectionSettings({
     !signedIn && state?.generation === snapshot?.connectionGeneration ? state : undefined;
   const busy = working || !!login?.pending;
   const [actionError, setActionError] = useState<string | null>(null);
-  const [invite, setInvite] = useState("");
+  const [register, setRegister] = useState(false);
+  useEffect(() => {
+    if (login?.registered) setRegister(false);
+    else if (login?.registering) setRegister(true);
+  }, [login]);
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [headers, setHeaders] = useState<HeaderMap>(() => cloneHeaders());
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -794,7 +830,7 @@ function ConnectionSettings({
     }
   }
 
-  async function handlePrimary() {
+  async function handlePrimary(element: HTMLFormElement) {
     if (!host || busy) return;
     if (signedIn) {
       // 已登录保存配置：沿用表单提交逻辑
@@ -817,6 +853,7 @@ function ConnectionSettings({
     publishLogin(host);
     onLoginError?.(null);
     try {
+      const registration = register ? registrationFrom(element) : undefined;
       let result = probeResult && probedUrl === entryUrl ? probeResult : null;
       if (!result || !result.ok) {
         setProbeResult(null);
@@ -889,12 +926,19 @@ function ConnectionSettings({
         customHeaders: built.headers,
       };
       const entries = insecureServices(next);
-      if (entries.length > 0) {
+      if (registration && (entries.length || !entryUrl.startsWith("https://")))
+        return setActionError("受邀注册需要 HTTPS 连接。");
+      if (registration && result.registrationPolicy !== "invite_only")
+        return setActionError(
+          result.registrationPolicy === "open"
+            ? "此实例允许公开注册，请切换到已有账号并前往身份服务注册。"
+            : "此实例没有开放受邀注册。",
+        );
+      if (entries.length) {
         setPendingHttp({ generation, profile: next, entries });
         return;
       }
-      await saveAndLogin(host, generation, next, invite);
-      setInvite("");
+      await saveAndLogin(host, generation, next, registration);
     } catch (error) {
       const message = loginErrorMessage(error);
       if (onLoginError) onLoginError(message);
@@ -939,7 +983,7 @@ function ConnectionSettings({
           if (signedIn) void saveProfile(nextProfile, nextGeneration);
           else {
             setBusy(true);
-            void saveAndLogin(host, nextGeneration, nextProfile, invite)
+            void saveAndLogin(host, nextGeneration, nextProfile)
               .catch((error) => setActionError(loginErrorMessage(error)))
               .finally(() => setBusy(false));
           }
@@ -1016,14 +1060,34 @@ function ConnectionSettings({
         </Dialog>
       )}
       <Card>
-        <CardHeader>
-          <CardTitle>{signedIn ? "连接配置" : "登录到实例"}</CardTitle>
-          <CardDescription>
-            {signedIn
-              ? "输入服务器 URL 后可测试连接；高级选项用于自定义请求头、服务地址覆盖与目录信任锚点。"
-              : "输入服务器 URL，测试连接并登录。"}
-          </CardDescription>
-        </CardHeader>
+        {signedIn ? (
+          <CardHeader>
+            <CardTitle>连接配置</CardTitle>
+            <CardDescription>
+              测试服务器连接，在高级选项中配置请求头、服务地址和目录信任锚点。
+            </CardDescription>
+          </CardHeader>
+        ) : (
+          <>
+            <EntryTabs
+              register={register}
+              busy={busy}
+              change={(value) => {
+                publishLogin(host);
+                setActionError(null);
+                setRegister(value);
+              }}
+            />
+            <div className="moon-intro">
+              <h2>{register ? "创建成员账号" : "登录到实例"}</h2>
+              <p>
+                {register
+                  ? "确认服务器地址后，使用一次性邀请码加入。"
+                  : "输入服务器 URL，继续验证你的身份。"}
+              </p>
+            </div>
+          </>
+        )}
         <CardContent className="space-y-4 text-sm">
           {migrationWarnings.length > 0 && (
             <MessageBar intent="warning">
@@ -1064,10 +1128,19 @@ function ConnectionSettings({
               </MessageBarBody>
             </MessageBar>
           )}
-          {login?.pending && (
-            <MessageBar intent="info">
-              <MessageBarBody>正在等待身份验证并建立会话…</MessageBarBody>
-            </MessageBar>
+          {busy && !signedIn && (
+            <EntryStatus>
+              {login?.pending
+                ? login.registering
+                  ? "正在创建账号…"
+                  : "正在等待身份验证并建立会话…"
+                : "正在连接服务器…"}
+            </EntryStatus>
+          )}
+          {login?.registered && (
+            <output className="moon-success">
+              注册成功。请点击登录，用刚设置的邮箱和密码进入大堂。
+            </output>
           )}
           {login?.error && (
             <MessageBar intent="error">
@@ -1085,7 +1158,7 @@ function ConnectionSettings({
             onSubmit={(event) => {
               event.preventDefault();
               if (signedIn) void handleSubmit(event);
-              else void handlePrimary();
+              else void handlePrimary(event.currentTarget);
             }}
           >
             <Field label="服务器 URL">
@@ -1102,24 +1175,8 @@ function ConnectionSettings({
                 此实例开放注册，可在身份服务登录页创建账号。
               </p>
             )}
-            {!signedIn &&
-              probeResult?.registrationPolicy !== "open" &&
-              probeResult?.registrationPolicy !== "closed" && (
-                <details>
-                  <summary className="cursor-pointer text-sm text-muted-foreground">
-                    首次加入受邀实例
-                  </summary>
-                  <Input
-                    type="password"
-                    autoComplete="off"
-                    aria-label="邀请码"
-                    placeholder="邀请码只在首次加入时填写"
-                    value={invite}
-                    onChange={(e) => setInvite(e.target.value)}
-                  />
-                </details>
-              )}
-            <div className="flex flex-wrap items-center gap-2">
+            {!signedIn && register && <SignupFields />}
+            <div className={signedIn ? "flex flex-wrap items-center gap-2" : "moon-actions"}>
               <Button
                 type="button"
                 variant="outline"
@@ -1132,7 +1189,7 @@ function ConnectionSettings({
                 type="submit"
                 disabled={busy || oldHttpUnconfirmed || (!signedIn && !form.platform.trim())}
               >
-                {signedIn ? "保存并连接" : "登录"}
+                {signedIn ? "保存并连接" : register ? "注册并加入" : "登录"}
               </Button>
             </div>
             {probeResult && (
@@ -2139,6 +2196,7 @@ export function DeveloperToolsPanel({ disabled = false }: { disabled?: boolean }
                           打开仓库
                         </Button>
                       </div>
+                      <DataManager repo={repo.immutableRepoId} slug={repo.slug} />
                     </div>
                   ))}
                 </div>

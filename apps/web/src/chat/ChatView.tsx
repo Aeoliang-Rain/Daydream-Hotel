@@ -639,6 +639,10 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
               : "申请已结束，可重新发起。"}
         </p>
         <p className="break-all text-sm">本机编号 {deviceId}</p>
+        <p className="break-all text-sm">申请编号 {client.waiting.id}</p>
+        <p className="text-sm">
+          没有可用的可信设备时，可请服务器管理员核对两个编号并在服务器本地恢复信任。此操作会撤销旧设备，无法找回历史密钥。
+        </p>
         <Button appearance="primary" onClick={reconnect}>
           检查审批状态
         </Button>
@@ -1293,7 +1297,10 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
                     <div className="whitespace-pre-wrap">{row.payload.markdown}</div>
                   )}
                   {row.files.map((f) => f.name).join("、")}{" "}
-                  <span className="text-xs text-muted-foreground">{row.status}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {row.status}
+                    {row.storageHold ? " · 服务器空间或配额不足，释放空间后请手动重试" : ""}
+                  </span>
                   {row.status === "发送失败" && (
                     <>
                       <Button size="small" onClick={() => client.retryItem(row)}>
@@ -1544,7 +1551,11 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
                                 </FluentBadge>
                               )}
                             </div>
-                            {isCurrent ? (
+                            {group.devices.length === 1 ? (
+                              <p className="text-sm text-muted-foreground">
+                                这是最后一台可信设备。换机请先在新设备登录，在这里批准并等它上线后再移除本机。普通退出登录会保留密钥。
+                              </p>
+                            ) : isCurrent ? (
                               <Button
                                 size="small"
                                 disabled={busy || !canWrite || !!client?.outbox.length}

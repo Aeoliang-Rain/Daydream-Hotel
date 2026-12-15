@@ -323,14 +323,11 @@ export function AccountView({
   const [activeSection, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id);
   const [displayName, setDisplayName] = useState(me.displayName);
   const [profileError, setProfileError] = useState<string | null>(null);
-  const [targetHint, setTarget] = useState("");
   const [hours, setHours] = useState("72");
-  const [activation, setActivation] = useState(false);
-  const [activationNotice, setActivationNotice] = useState("");
   const registration = useQuery({
     queryKey: ["invites", "policy", me.id],
     enabled: me.role === "admin",
-    queryFn: () => apiFetch<{ policy: string; canActivate: boolean }>("/api/v1/invites/policy"),
+    queryFn: () => apiFetch<{ policy: string; canSignup: boolean }>("/api/v1/invites/policy"),
   });
   const [purpose, setPurpose] = useState("");
   const [issued, setIssued] = useState("");
@@ -430,33 +427,21 @@ export function AccountView({
     event.preventDefault();
     if (inviteBusy) return;
     setInviteError(null);
+    setIssued("");
     setInviteBusy(true);
     try {
-      const result = await apiFetch<{ code: string; activation: string }>("/api/v1/invites", {
+      const result = await apiFetch<{ code: string }>("/api/v1/invites", {
         method: "POST",
         body: JSON.stringify({
-          targetHint:
-            targetHint.includes("@") && !targetHint.startsWith("email:")
-              ? `email:${targetHint.trim()}`
-              : targetHint,
           purpose,
           expiresInHours: Number(hours),
-          activate: activation,
         }),
       });
       setIssued(result.code);
-      setActivation(false);
-      setActivationNotice(
-        result.activation === "requested"
-          ? "开户请求已受理，请受邀人查看身份服务邮件。"
-          : result.activation === "unconfirmed"
-            ? "开户结果未确认。请先核查身份服务中的账号，再交付邀请码。"
-            : "",
-      );
       setInviteCopyStatus(null);
       void invites.refetch();
     } catch (error) {
-      const message = profileErrorMessage(error, "无法签发邀请，请检查注册策略与主体标识");
+      const message = profileErrorMessage(error, "无法签发邀请，请检查注册策略和服务配置");
       setInviteError(message);
       toast.error(message);
     } finally {
@@ -761,9 +746,9 @@ export function AccountView({
                     <Card className="p-4">
                       <CardContent className="space-y-4">
                         <div className="space-y-1">
-                          <h3 className="text-sm font-semibold">一次性邀请</h3>
+                          <h3 className="text-sm font-semibold">邀请注册</h3>
                           <p className="text-xs text-muted-foreground">
-                            请先在身份服务中创建账号或确认受邀人已有账号。邀请码只在首次加入时填写，登录仍使用身份服务密码。
+                            将一次性邀请码私下交给受邀人。对方在登录页选择「受邀注册」，自行设置用户名、邮箱和密码。持码人可创建一个普通成员账号。
                           </p>
                         </div>
                         {inviteError && (
@@ -773,15 +758,6 @@ export function AccountView({
                         )}
                         <form onSubmit={(event) => void issue(event)} className="space-y-3">
                           <div className="grid gap-3 sm:grid-cols-2">
-                            <Field label="受邀主体" required>
-                              <Input
-                                aria-label="受邀主体"
-                                value={targetHint}
-                                onChange={(event) => setTarget(event.target.value)}
-                                placeholder="已验证邮箱或身份服务主体标识"
-                                required
-                              />
-                            </Field>
                             <Field label="邀请用途" required>
                               <Input
                                 aria-label="邀请用途"
@@ -802,25 +778,22 @@ export function AccountView({
                               onChange={(e) => setHours(e.target.value)}
                             />
                           </Field>
-                          {registration.data?.canActivate && (
-                            <label className="flex items-center gap-2 text-sm">
-                              <input
-                                type="checkbox"
-                                checked={activation}
-                                onChange={(e) => setActivation(e.target.checked)}
-                              />
-                              为新邮箱创建身份并发送激活邮件
-                            </label>
-                          )}
-                          <p className="text-xs text-muted-foreground">
-                            重新签发会撤销同一收件人尚未兑换的旧邀请。
-                          </p>
-                          {activationNotice && (
-                            <output className="block text-sm">{activationNotice}</output>
+                          {!registration.data?.canSignup && (
+                            <output>
+                              {registration.isLoading
+                                ? "正在读取注册策略…"
+                                : registration.isError
+                                  ? "无法获取注册策略"
+                                  : registration.data?.policy === "open"
+                                    ? "当前为公开注册，无需邀请码。"
+                                    : "请配置受邀注册策略和身份服务专用密钥。"}
+                            </output>
                           )}
                           <Button
                             type="submit"
-                            disabled={inviteBusy || !targetHint.trim() || !purpose.trim()}
+                            disabled={
+                              inviteBusy || !registration.data?.canSignup || !purpose.trim()
+                            }
                           >
                             {inviteBusy ? "正在签发..." : "签发邀请"}
                           </Button>
@@ -863,8 +836,7 @@ export function AccountView({
                                 <div className="min-w-0 space-y-0.5">
                                   <div className="truncate font-medium">{invite.purpose}</div>
                                   <div className="truncate font-mono text-muted-foreground">
-                                    {invite.targetHint} · 到期{" "}
-                                    {new Date(invite.expiresAt).toLocaleString()}
+                                    到期 {new Date(invite.expiresAt).toLocaleString()}
                                   </div>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
@@ -874,7 +846,13 @@ export function AccountView({
                                     <Badge variant="outline">已使用</Badge>
                                   ) : (
                                     <>
-                                      <Badge variant="accent">可使用</Badge>
+                                      <Badge variant="accent">
+                                        {Date.parse(invite.expiresAt) <= Date.now()
+                                          ? "已过期"
+                                          : invite.startedAt
+                                            ? "注册中或待核查"
+                                            : "可使用"}
+                                      </Badge>
                                       <Button
                                         type="button"
                                         variant="ghost"

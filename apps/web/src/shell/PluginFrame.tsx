@@ -270,6 +270,7 @@ export interface PluginFrameController {
 export interface PluginFrameProps {
   item: PluginRegistryItem & {
     summaryItem?: {
+      packageManifestDigest?: string;
       localAppUuid?: string;
       sourceId?: string;
     };
@@ -2780,6 +2781,28 @@ export function PluginFrame(props: PluginFrameProps) {
       requestSignal: AbortSignal,
     ): Promise<unknown> {
       switch (req.op) {
+        case "data.list":
+        case "data.put": {
+          const binding = item.summaryItem;
+          if (
+            partition ||
+            !binding?.localAppUuid ||
+            slug !== item.slug ||
+            !binding.packageManifestDigest
+          )
+            throw codedError("FORBIDDEN_ROLE", "需要正式签名包");
+          return storageJson(
+            `${storageBase()}/managed`,
+            "POST",
+            {
+              op: req.op,
+              args: req.args,
+              appId: binding.localAppUuid,
+              packageDigest: binding.packageManifestDigest,
+            },
+            requestSignal,
+          );
+        }
         case "members.list":
           return storageJson("/api/v1/members", "GET", undefined, requestSignal);
         case "kv.get":
@@ -2914,6 +2937,8 @@ export function PluginFrame(props: PluginFrameProps) {
           requireCapability("kv.storage");
           await assertL1Permission("kv.storage");
           return dispatchStorage(req, requestSignal);
+        case "data.list":
+        case "data.put":
         case "collection.list":
         case "collection.get":
         case "collection.count":

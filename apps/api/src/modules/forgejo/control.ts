@@ -53,7 +53,7 @@ function bridgeRequest(
 export interface ForgeControl
   extends Pick<
     ForgeBindings,
-    "config" | "allocate" | "register" | "quota" | "directory" | "sources"
+    "validateData" | "config" | "allocate" | "register" | "quota" | "directory" | "sources"
   > {
   signerOrigin: string;
   signerToken: string;

@@ -196,6 +196,16 @@ export class ForgeReader<T extends ReadSettings = ReadSettings> {
       defaultBranch: r.default_branch,
     };
   }
+  async canPublishData(r: Repository, login: string) {
+    const rules = z
+      .array(
+        z.object({ name_pattern: z.string(), whitelist_usernames: z.array(z.string()).nullish() }),
+      )
+      .parse(await this.json(`${repoPath(r)}/tag_protections`));
+    return rules.some(
+      (rule) => rule.name_pattern === "v*" && rule.whitelist_usernames?.includes(login),
+    );
+  }
   async protectedTag(r: Repository, tag: string) {
     const path = repoPath(r);
     const rules = z

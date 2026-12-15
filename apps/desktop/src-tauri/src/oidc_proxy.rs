@@ -729,7 +729,7 @@ impl ResponseMsg {
 
 fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
     let body = format!(
-        r##"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title><style>body{{margin:0;display:grid;min-height:100dvh;place-items:center;background:#111a37;color:#f4efff;font:16px system-ui}}main{{text-align:center;padding:2rem}}b{{display:block;font-size:3rem;color:#ffebb0}}small{{letter-spacing:.18em;color:#ceb9f6}}</style></head><body><main><b>☾</b><small>DAYDREAM HOTEL</small><h1>{title}</h1><p>{message}</p></main></body></html>"##
+        r##"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title><style>body{{margin:0;display:grid;min-height:100dvh;place-items:center;background:radial-gradient(ellipse at 20% 90%,#806eb4,transparent 58%),linear-gradient(#11183f,#4555a1);color:#f4efff;font:16px system-ui}}main{{max-width:80vw;text-align:center;padding:2rem 3rem;border-radius:32px;box-shadow:0 18px 80px #12163766;border:1px solid #ffe5b955;background:#23275099}}b{{animation:drift 2.5s ease-in-out infinite}}@keyframes drift{{50%{{transform:translateY(-6px);text-shadow:0 0 25px #ffdcaa}}}}@media(prefers-reduced-motion:reduce){{b{{animation:none}}}}b{{display:block;font-size:3rem;color:#ffebb0}}small{{letter-spacing:.18em;color:#ceb9f6}}</style></head><body><main><b>☾</b><small>DAYDREAM HOTEL</small><h1>{title}</h1><p>{message}</p></main></body></html>"##
     );
     ResponseMsg::new(
         status,

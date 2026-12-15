@@ -231,7 +231,7 @@ export class History {
     if (!pinned) await put(index, this.prefix);
     return this.state;
   }
-  async stage(id: string, payload: Plain, files: File[]) {
+  async stage(id: string, payload: Plain, files: File[], storageHold = false) {
     this.valid();
     const attachments = await Promise.all(
       files.map(async (f) => ({
@@ -240,7 +240,7 @@ export class History {
         body: b64(new Uint8Array(await f.arrayBuffer())),
       })),
     );
-    const record = utf(JSON.stringify({ payload, attachments }));
+    const record = utf(JSON.stringify({ payload, attachments, storageHold }));
     try {
       const data = await this.protect(`out:${id}`, record);
       this.valid();
@@ -269,13 +269,17 @@ export class History {
       rows.map(async ([id, data]) => {
         const raw = await this.reveal(`out:${id}`, data);
         try {
-          const { payload, attachments } = JSON.parse(new TextDecoder().decode(raw)) as {
+          const { payload, attachments, storageHold } = JSON.parse(
+            new TextDecoder().decode(raw),
+          ) as {
             payload: Plain;
+            storageHold?: boolean;
             attachments: { name: string; body: string; type: string }[];
           };
           return {
             id,
             payload,
+            storageHold: storageHold === true,
             files: attachments.map((f) => new File([bytes(f.body)], f.name, { type: f.type })),
           };
         } finally {

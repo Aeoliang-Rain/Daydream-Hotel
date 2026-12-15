@@ -17,3 +17,4 @@ export * from "./wasi.js";
 export * from "./snapshots.js";
 export * from "./chat.js";
 export * from "./limits.js";
+export * from "./managed-data.js";

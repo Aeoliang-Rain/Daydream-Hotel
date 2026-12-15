@@ -47,7 +47,7 @@ export async function sessions({ send, evaluate, poll }) {
     3,
   );
   const dom = async (expr) => poll(() => evaluate(expr).catch(() => false));
-  async function login(url) {
+  async function login(url, email = env.TEST_LOGIN_EMAIL, password = env.TEST_LOGIN) {
     await send("Network.clearBrowserCookies");
     await send("Page.bringToFront");
     const ready = (selector) =>
@@ -67,9 +67,14 @@ export async function sessions({ send, evaluate, poll }) {
       }
     }
     for (const [type, value] of [
-      ["email", env.TEST_LOGIN_EMAIL],
-      ["password", env.TEST_LOGIN],
+      ["email", email],
+      ["password", password],
     ]) {
+      if (env.TEST_LOCAL_IDENTITY === "true") {
+        await dom(
+          `getComputedStyle(document.body).getPropertyValue("--night").trim().length>0 && document.querySelector(".public-card")?.offsetWidth>0`,
+        );
+      }
       const selector = `input[type=${type}][name=${type}]`;
       await poll(() => ready(`${selector}:enabled`));
       await send("Page.bringToFront");
@@ -133,6 +138,24 @@ export async function sessions({ send, evaluate, poll }) {
         c.name.startsWith("__Host-dh_"),
       ),
     );
+  let member;
+  if (env.TEST_LOCAL_IDENTITY === "true") {
+    const code = await evaluate(`(async()=>{
+      const me=await fetch("/api/v1/auth/me");
+      const r=await fetch("/api/v1/invites",{method:"POST",headers:{"Content-Type":"application/json","X-Daydream-CSRF":me.headers.get("X-Daydream-CSRF")},body:JSON.stringify({purpose:"temporary browser fixture"})});
+      return (await r.json()).data?.code;
+    })()`);
+    assert(typeof code === "string");
+    const username = `guest${randomBytes(5).toString("hex")}`;
+    member = { username, email: `${username}@example.test`, password: `${random()}!a7A` };
+    const registered = await nativeRequest("invite-registration", { invite: code, ...member });
+    assert.equal(registered.status, 201, registered.error?.code);
+    assert.equal(registered.data.registered, true);
+    assert.equal(
+      (await nativeRequest("invite-registration", { invite: code, ...member })).status,
+      403,
+    );
+  }
   const statuses = await evaluate(`(async()=>{
  const me=await fetch("/api/v1/auth/me");
  const csrf=me.headers.get("X-Daydream-CSRF");
@@ -141,6 +164,16 @@ export async function sessions({ send, evaluate, poll }) {
  })()`);
   assert.deepEqual(statuses, [200, true, 403, 200, 401]);
   console.log("OIDC Web TLS, host isolation, CSRF, logout OK");
+  if (member) {
+    await login(`${app + api}oidc/login`, member.email, member.password);
+    await dom(
+      `location.origin===${JSON.stringify(app)} && location.pathname==="/" && document.readyState==="complete"`,
+    );
+    const profile = await evaluate('fetch("/api/v1/auth/me").then(r=>r.json()).then(r=>r.data)');
+    assert.equal(profile?.username, member.username);
+    assert.equal(profile?.role, "member");
+    console.log("Single-use registration and first real OIDC login OK");
+  }
   const meta = await (
     await fetch(`${issuer.slice(0, -1)}/.well-known/openid-configuration`)
   ).json();

@@ -80,7 +80,10 @@ try {
       readFileSync("deploy/forgejo/release.yml"),
     ),
   );
-  assert.equal(readFileSync(join(sample, ".gitignore"), "utf8"), "node_modules/\ndist/\n.cache/\n");
+  assert.equal(
+    readFileSync(join(sample, ".gitignore"), "utf8"),
+    "node_modules/\ndist/\n.cache/\n*.dddata\n*.sqlite\n*.jsonl\n*.csv\n",
+  );
   inspectBundleAst("const obj = { fetch: () => 1 }; export default obj.fetch();", "safe-fetch.tsx");
   for (const [name, code] of [
     ["sendBeacon", 'navigator.sendBeacon("/x")'],

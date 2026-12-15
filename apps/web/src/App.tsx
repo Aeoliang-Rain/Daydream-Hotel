@@ -1,13 +1,6 @@
 import type { CurrentUserDto } from "@daydream/contracts";
 import { DaydreamHostProvider, apiFetch, onSessionReset, resolveApiUrl } from "@daydream/sdk/host";
-import {
-  Button,
-  DaydreamBrandIcon,
-  Skeleton,
-  ThemeProvider,
-  Toaster,
-  guestTheme,
-} from "@daydream/ui";
+import { Button, Skeleton, ThemeProvider, Toaster, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Component,
@@ -23,6 +16,7 @@ import { AuthGate } from "./shell/AuthGate.js";
 import { FeedView } from "./shell/FeedView.js";
 import { HostLayout } from "./shell/HostLayout.js";
 import { LobbyView } from "./shell/LobbyView.js";
+import { EntryStatus, MoonGate } from "./shell/MoonGate.js";
 import { exportSanitizedDiagnostics, recordDiagnostic } from "./shell/diagnostics.js";
 import { useShellStore } from "./shell/store.js";
 
@@ -157,16 +151,12 @@ function Session() {
     };
   }, []);
 
-  if (checkingSession) {
+  if (checkingSession)
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background p-4">
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-          <DaydreamBrandIcon size={20} />
-        </div>
-        <Skeleton className="h-4 w-36 rounded-md" />
-      </div>
+      <MoonGate>
+        <EntryStatus>正在验证会话，准备进入大堂…</EntryStatus>
+      </MoonGate>
     );
-  }
 
   return (
     <>

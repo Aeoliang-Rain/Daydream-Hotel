@@ -159,13 +159,29 @@ async function change(
 }
 const isProtected = (r: BlobReferenceKey) =>
   ["chat_pin", "chat_star", "snapshot_baseline"].includes(r.refKind);
+export function diskPolicy(env: NodeJS.ProcessEnv = process.env) {
+  const floor = Number(env.STORAGE_RESERVE_PERCENT ?? 15);
+  const warning = Number(env.STORAGE_WARNING_PERCENT ?? Math.max(20, floor));
+  if (
+    !Number.isInteger(floor) ||
+    floor < 1 ||
+    floor > 90 ||
+    !Number.isInteger(warning) ||
+    warning < floor ||
+    warning > 99
+  )
+    throw Error("Invalid STORAGE_RESERVE_PERCENT / STORAGE_WARNING_PERCENT");
+  return { floor: BigInt(floor), warning: BigInt(warning) };
+}
 export class StorageQuota implements StorageQuotaService<Tx> {
+  private nextWarning = 0;
   private provider?: ChatMediaReclaimProvider<Tx>;
   constructor(
     private db: Tx,
     private dir: string,
     private timezone = "UTC",
     private disk = () => statfs(dir, { bigint: true }),
+    private policy = diskPolicy(),
   ) {}
   private async check(
     p: Awaited<ReturnType<typeof lockPools>>,
@@ -190,11 +206,21 @@ export class StorageQuota implements StorageQuotaService<Tx> {
       throw new AppException("THUMBNAIL_QUOTA_EXCEEDED", "缩略图空间不足");
     }
     const { blocks, bsize, bavail } = await this.disk();
+    const left = bavail * bsize - BigInt(global.reserved) - BigInt(temp.reserved) - sum - stage;
+    const total = blocks * bsize;
+    if (left * 100n < total * this.policy.warning && Date.now() >= this.nextWarning) {
+      this.nextWarning = Date.now() + 60000;
+      console.warn("STORAGE_LOW_SPACE", {
+        availableBytes: String(left),
+        reservePercent: Number(this.policy.floor),
+        warningPercent: Number(this.policy.warning),
+      });
+    }
     if (
       [global, pool, daily].some((r) => committed(r) + sum > BigInt(r.capacity)) ||
       committed(temp) + stage > BigInt(temp.capacity) ||
-      bavail * bsize - BigInt(global.reserved) - BigInt(temp.reserved) - sum - stage <
-        (blocks * bsize * 15n + 99n) / 100n
+      total <= 0n ||
+      left * 100n < total * this.policy.floor
     )
       throw new AppException("INSUFFICIENT_STORAGE", "写入空间不足");
   }

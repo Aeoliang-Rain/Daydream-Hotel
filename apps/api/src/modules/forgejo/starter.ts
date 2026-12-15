@@ -49,7 +49,8 @@ export const STARTER_LICENSE = [
   "",
 ].join("\n");
 
-export const STARTER_GITIGNORE = "node_modules/\ndist/\n.cache/\n";
+export const STARTER_GITIGNORE =
+  "node_modules/\ndist/\n.cache/\n*.dddata\n*.sqlite\n*.jsonl\n*.csv\n";
 
 export const STARTER_INDEX_TSX = [
   'import { useCurrentUser, useKV } from "@daydream/sdk/react";',

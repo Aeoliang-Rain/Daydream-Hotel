@@ -51,6 +51,9 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:?required}
       INSTANCE_ID: ${INSTANCE_ID:?required}
       INSTANCE_TIMEZONE: ${INSTANCE_TIMEZONE:-UTC}
+      MANAGED_DATA_LIMITS_JSON: ${MANAGED_DATA_LIMITS_JSON:-}
+      STORAGE_RESERVE_PERCENT: ${STORAGE_RESERVE_PERCENT:-15}
+      STORAGE_WARNING_PERCENT: ${STORAGE_WARNING_PERCENT:-20}
       API_NODE_ID: ${API_NODE_ID:-gateway}
       GIT_ORIGIN: ${GIT_ORIGIN:?required}
       AUTH_ORIGIN: ${AUTH_ORIGIN:?required}
@@ -58,7 +61,7 @@ services:
       SINGLE_ORIGIN_NATIVE: ${SINGLE_ORIGIN_NATIVE:-false}
       AUTH_INTERNAL_ORIGIN: "http://rauthy-password-guard:8080"
       GIT_INTERNAL_ORIGIN: "http://forgejo:3000"
-      RAUTHY_INVITE_CREATE_KEY: ${RAUTHY_INVITE_CREATE_KEY:-}
+      RAUTHY_INVITE_SIGNUP_KEY: ${RAUTHY_INVITE_SIGNUP_KEY:-}
       MINIAPP_LIMITS_JSON: ${MINIAPP_LIMITS_JSON:-}
       REGISTRATION_POLICY: ${REGISTRATION_POLICY:-closed}
       OIDC_WEB_CLIENT_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
@@ -136,6 +139,10 @@ services:
       - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
     volumes:
       - ./deploy/rauthy/password-guard.mjs:/app/apps/api/password-guard.mjs:ro
+      - ./deploy/rauthy/entry.css:/app/apps/api/entry.css:ro
+      - ./deploy/rauthy/hotel.svg:/app/apps/api/hotel.svg:ro
+      - ./deploy/rauthy/icon.svg:/app/apps/api/icon.svg:ro
+      - ./deploy/rauthy/sky.svg:/app/apps/api/sky.svg:ro
   rauthy-verifier-grants:
     image: postgres:17-alpine
     pull_policy: never

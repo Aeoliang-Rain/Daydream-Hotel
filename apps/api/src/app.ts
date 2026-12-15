@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createRoute, z } from "@hono/zod-openapi";
 import { apiReference } from "@scalar/hono-api-reference";
+import { managedRuntime } from "./modules/miniapps/generations.js";
+import { dataJobs } from "./modules/miniapps/jobs.js";
 
 import type { AppMaintainerResolver, ErrorCode } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
@@ -166,12 +168,14 @@ export function createApp({
   v1.route("/", createAuthModule(revocations));
   v1.route("/", createOidcModule({ catalogPin: forge?.coordinator.signer.pin }));
   v1.route("/", createSnapshotsModule(maintainers));
+  v1.route("/", managedRuntime());
   v1.route("/", createMiniAppsModule());
   v1.route("/", createFilesModule());
   v1.route("/", createSocialModule());
   v1.route("/chat", mountChat(db, config, config.chat));
   v1.route("/", createSandboxModule());
   if (forge) {
+    v1.route("/", dataJobs(forge.client));
     v1.route("/", forgeRoutes(db, forge.client, forge.allocate));
     v1.route("/", catalogRoutes(forge.coordinator, forge.sources));
   } else {

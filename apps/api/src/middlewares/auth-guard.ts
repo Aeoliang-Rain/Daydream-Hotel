@@ -19,7 +19,7 @@ export function isPublicWhitelistedRoute(method: string, path: string) {
         "/api/v1/auth/oidc/callback",
       ].includes(path)) ||
     (method === "POST" &&
-      (path === "/api/v1/auth/native/session" || path === "/api/v1/auth/oidc/login"))
+      (path === "/api/v1/auth/native/session" || path === "/api/v1/auth/invite-registration"))
   );
 }
 export const authGuardMiddleware = createMiddleware<ApiEnv>(async (c, next) => {

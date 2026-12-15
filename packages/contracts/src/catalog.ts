@@ -1,8 +1,4 @@
-import type {
-  MiniAppAccentPreset,
-  MiniAppDisplayMode,
-  MiniAppPermissions,
-} from "./miniapp.js";
+import type { MiniAppAccentPreset, MiniAppDisplayMode, MiniAppPermissions } from "./miniapp.js";
 
 export type TargetPlatform = "web" | "pwa" | "windows" | "android" | "ios-pwa";
 export type TargetFormFactor = "desktop" | "mobile" | "tablet";
@@ -19,8 +15,8 @@ export interface KeyRotationEndorsementPayload {
   oldKid: string;
   oldPubKeySha256: string; // 64 hex
   newKid: string;
-  newPubKeyBytes: string;  // 32 字节裸公钥 Base64
-  issuedAt: string;        // RFC 3339 UTC "...Z"
+  newPubKeyBytes: string; // 32 字节裸公钥 Base64
+  issuedAt: string; // RFC 3339 UTC "...Z"
   notBefore: string;
   expiresAt: string;
 }
@@ -60,6 +56,7 @@ export interface CatalogTier1Payload {
 
 /** 二级包清单已签载荷（先验未解析原始信封字节长度与 SHA-256 === item.packageManifestDigest，再验签 "daydream-pkg-manifest-v2\0" + JCS(payload)） */
 export interface PackageTier2Payload {
+  data?: import("./managed-data.js").ManagedData;
   instanceId: string;
   sourceId: string;
   localAppUuid: string;
@@ -83,5 +80,12 @@ export interface PackageTier2Payload {
 }
 
 export type CatalogLaunchEvaluation =
-  | { runnable: false; reasonCode: "UNSUPPORTED_PLATFORM" | "UNSUPPORTED_FORM_FACTOR" | "MISSING_REQUIRED_CAPABILITY" | "MISSING_REQUIRED_WASI" }
+  | {
+      runnable: false;
+      reasonCode:
+        | "UNSUPPORTED_PLATFORM"
+        | "UNSUPPORTED_FORM_FACTOR"
+        | "MISSING_REQUIRED_CAPABILITY"
+        | "MISSING_REQUIRED_WASI";
+    }
   | { runnable: true; wasiEnabled: boolean; degradedOptionalCapabilities: string[] };

@@ -31,12 +31,12 @@ impl Transaction {
             expires_at: now() + 300,
         })
     }
-    fn authorization(&self, mut endpoint: Url,with_email:bool) -> String {
+    fn authorization(&self, mut endpoint: Url) -> String {
         let challenge = B64.encode(Sha256::digest(self.pkce_verifier_s256.as_bytes()));
         endpoint.query_pairs_mut().extend_pairs([
             ("client_id", CLIENT),
             ("response_type", "code"),
-            ("scope", if with_email {"openid profile email"}else{"openid profile"}),
+            ("scope", "openid profile"),
             ("state", &self.state),
             ("nonce", &self.nonce),
             ("code_challenge_method", "S256"),
@@ -265,10 +265,7 @@ pub(super) fn verify(id: &str, access: &str, keys: &Value, issuer: &str, nonce: 
 }
 impl Host {
     pub(super) async fn login(&self, g: u64, id: &str) -> Res<Value> {
-        self.login_with_invite(g,id,None).await
-    }
-    pub(super) async fn login_with_invite(&self,g:u64,id:&str,invite:Option<&str>)->Res<Value>{
-        let result = self.login_inner(g, id,invite).await;
+        let result = self.login_inner(g, id).await;
         if result.is_err() {
             if let Ok(mut s) = self.at(g) {
                 let binding = s.active().ok().map(Profile::binding);
@@ -283,7 +280,7 @@ impl Host {
         }
         result
     }
-    async fn login_inner(&self, g: u64, id: &str,invite:Option<&str>) -> Res<Value> {
+    async fn login_inner(&self, g: u64, id: &str) -> Res<Value> {
         let mut api = self.api(g)?;
         api.session = None;
         let p = &api.profile;
@@ -335,7 +332,7 @@ impl Host {
         require(self.at(g)?.tx.is_none())?;
         let (listener, redirect_uri) = listen().await?;
         let tx = Transaction::new(id.into(), g, redirect_uri.clone())?;
-        let authorize_url = tx.authorization(auth_declared.clone(),invite.is_some());
+        let authorize_url = tx.authorization(auth_declared.clone());
         let authorize_url = Url::parse(&authorize_url).map_err(|_| DENY)?;
         let start_target = url_target(&authorize_url)?;
         let auth_origin_url = Url::parse(&p.services.auth_origin).map_err(|_| DENY)?;
@@ -430,8 +427,7 @@ impl Host {
                 Err(_) => return Err("AUTH_FAILED"),
             }
             drop(self.at(g)?);
-            let mut payload = json!({"instanceId":id,"idToken":id_token,"accessToken":access});
-            if let Some(code)=invite { payload["invite"]=json!(code); }
+            let payload = json!({"instanceId":id,"idToken":id_token,"accessToken":access});
             let session = api
                 .call(
                     "POST",

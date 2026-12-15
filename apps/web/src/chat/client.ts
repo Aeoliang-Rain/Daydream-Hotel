@@ -69,7 +69,8 @@ type Outgoing = {
   id: string;
   payload: Plain;
   files: File[];
-  status: "暂存中" | "发送中" | "等待连接" | "发送失败";
+  status: "暂存中" | "排队中" | "发送中" | "等待连接" | "发送失败";
+  storageHold?: boolean;
   saved: boolean;
   tries: number;
 };
@@ -102,6 +103,15 @@ function isFatalChatError(error: unknown) {
     (error instanceof Error && /本设备已被吊销|会话或设备已失效/.test(error.message))
   );
 }
+function capacityFailure(e: unknown) {
+  const error = e as { status?: number; code?: string } | null;
+  return (
+    error?.status === 507 ||
+    error?.code === "INSUFFICIENT_STORAGE" ||
+    error?.code === "THUMBNAIL_QUOTA_EXCEEDED"
+  );
+}
+class UploadRejected extends Error {}
 export class ChatClient {
   session!: Session;
   history!: History;
@@ -293,7 +303,7 @@ export class ChatClient {
           ...row,
           tries: 0,
           saved: true,
-          status: "发送中" as const,
+          status: row.storageHold ? "发送失败" : "排队中",
         }));
         if (
           this.history.state.pending &&
@@ -760,8 +770,15 @@ export class ChatClient {
     this.render();
   }
   async revoke(id: string) {
-    await this.deviceOperation("revoke", id);
-    if (id === this.device.deviceId) {
+    const self = id === this.device.deviceId;
+    try {
+      await this.deviceOperation("revoke", id);
+    } catch (error) {
+      // The signed roster or revocation frame may arrive before the HTTP
+      // acknowledgement and abort the request. A disconnect alone is insufficient.
+      if (!self || !this.deviceRevoked) throw error;
+    }
+    if (self) {
       await this.history.forgetDevice();
       this.terminate("已移除此设备，本机聊天密钥已删除", false);
       return;
@@ -864,7 +881,8 @@ export class ChatClient {
         this.valid();
         await this.history.stage(row.id, row.payload, row.files);
         row.saved = true;
-        row.status = "发送中";
+        row.storageHold = false;
+        row.status = "排队中";
         this.render();
         void this.drain();
       })
@@ -876,7 +894,8 @@ export class ChatClient {
   retryItem(row: Outgoing) {
     if (row.status !== "发送失败") return;
     row.tries = 0;
-    row.status = row.saved ? "发送中" : "暂存中";
+    if (row.storageHold) row.saved = false;
+    row.status = row.saved ? "排队中" : "暂存中";
     this.render();
     if (row.saved) void this.drain();
     else this.stage(row);
@@ -897,16 +916,49 @@ export class ChatClient {
     this.draining = true;
     try {
       while (this.outbox.length) {
-        const row = this.outbox[0];
+        // An unacknowledged encrypted body always wins. A rejected upload
+        // precedes ratchet advancement and can safely wait for manual retry.
+        const pending = this.history.state.pending?.id;
+        const row =
+          (pending && this.outbox.find((x) => x.id === pending)) ||
+          this.outbox.find((x) => !x.storageHold || !x.saved);
         if (!row || !row.saved || row.status === "发送失败") return;
         row.status = "发送中";
         this.render();
         try {
           await this.send(row.payload, row.files, row.id);
-          this.outbox.shift();
+          this.outbox = this.outbox.filter((item) => item !== row);
           this.render();
         } catch (e) {
           if (this.signal.aborted) return;
+          if (e instanceof UploadRejected || capacityFailure(e)) {
+            // Never restage an acknowledged ciphertext after a refresh failure.
+            if (!(await this.history.hasStaged(row.id))) {
+              this.outbox = this.outbox.filter((item) => item !== row);
+              this.render();
+              continue;
+            }
+            const blocked = !!this.history.state.pending;
+            if (!blocked && !(e instanceof UploadRejected)) {
+              row.status = "发送失败";
+              this.error("服务器存储空间不足，请稍后手动重试。");
+              this.render();
+              return;
+            }
+            try {
+              await this.history.stage(row.id, row.payload, row.files, true);
+              row.storageHold = true;
+            } catch {
+              row.status = "发送失败";
+              this.error("无法保存暂停状态，请检查本机空间。");
+              this.render();
+              return;
+            }
+            row.status = "发送失败";
+            this.render();
+            if (blocked) return;
+            continue;
+          }
           const transient =
             !(e instanceof DaydreamApiError) ||
             e.status >= 500 ||
@@ -978,7 +1030,10 @@ export class ChatClient {
                 "media/upload",
                 undefined,
                 request,
-              ),
+              ).catch((error: unknown) => {
+                if (queuedId && capacityFailure(error)) throw new UploadRejected();
+                throw error;
+              }),
             ),
           );
         clear = { ...clear, attachments };
