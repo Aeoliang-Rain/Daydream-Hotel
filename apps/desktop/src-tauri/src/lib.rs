@@ -541,6 +541,7 @@ impl State {
             | "resetAppPermissions"
             | "appendDevicePermissionAudit"
             | "listDevicePermissionAudit"
+            | "chatStorageKey"
             | "vaultGet"
             | "vaultSet"
             | "vaultDelete"
@@ -581,6 +582,7 @@ impl State {
             | "resetAppPermissions"
             | "appendDevicePermissionAudit"
             | "listDevicePermissionAudit"
+            | "chatStorageKey"
             | "vaultGet"
             | "vaultSet"
             | "vaultDelete"
@@ -1271,6 +1273,7 @@ impl Host {
             "listDevicePermissionAudit" => {
                 self.list_device_permission_audit(g, parse(a[0].clone())?)?
             }
+            "chatStorageKey" => self.chat_storage_key(g, parse(a[0].clone())?)?,
             "vaultGet" => self.vault_get(g, parse(a[0].clone())?)?,
             "vaultSet" => self.vault_set(g, parse(a[0].clone())?)?,
             "vaultDelete" => self.vault_delete(g, parse(a[0].clone())?)?,

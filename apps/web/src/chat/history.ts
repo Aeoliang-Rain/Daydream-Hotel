@@ -20,7 +20,7 @@ import {
   utf,
 } from "./crypto";
 
-type Wrapped = { iv: Bytes; body: Bytes };
+type Wrapped = { iv: Bytes; body: Bytes; native?: { salt: string; iv: Bytes } };
 type StoredChain = { chain: Bytes; step: number; skipped: [number, Bytes][] };
 type State = {
   identity: Identity;
@@ -105,6 +105,52 @@ export class History {
   private local = generation;
   private key?: CryptoKey;
   private deviceKey?: CryptoKey;
+  private native?: { key: CryptoKey; salt: string };
+  private async bindNative(wrapped?: Wrapped) {
+    const existing = wrapped?.native;
+    if (!this.derive) {
+      check(!existing, "此加密身份必须由原客户端打开");
+      return;
+    }
+    if (this.native) {
+      check(!wrapped || existing?.salt === this.native.salt, "本机身份发生变化，请重新连接");
+      return;
+    }
+    const salt = existing?.salt ?? b64(random());
+    const raw = bytes(await this.derive(salt, !existing), 32);
+    try {
+      const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, [
+        "encrypt",
+        "decrypt",
+      ]);
+      this.valid();
+      this.native = { key, salt };
+    } finally {
+      raw.fill(0);
+    }
+  }
+  private async wrapState(record: Wrapped): Promise<Wrapped> {
+    if (!this.native) {
+      check(!this.derive);
+      return record;
+    }
+    const { key, salt } = this.native;
+    const iv = random(12);
+    const body = await aes("encrypt", key, iv, record.body, utf(`${this.prefix}native-state-v1`));
+    return { iv: record.iv, body, native: { salt, iv } };
+  }
+  private async openState(record: Wrapped) {
+    if (!record.native) return this.reveal("state", record);
+    check(this.native && this.native.salt === record.native.salt);
+    const body = await aes(
+      "decrypt",
+      this.native.key,
+      record.native.iv,
+      record.body,
+      utf(`${this.prefix}native-state-v1`),
+    );
+    return this.reveal("state", { iv: record.iv, body });
+  }
   private async cryptKey(name: string) {
     const id = this.prefix + name;
     const stored = await get<CryptoKey>(id);
@@ -136,6 +182,7 @@ export class History {
     public instance: string,
     public user: string,
     tag: string,
+    private readonly derive?: (salt: string, initialize: boolean) => Promise<string>,
   ) {
     this.binding = jcs([instance, user]);
     // Session rotation must not replace a device identity or reset a sender ratchet.
@@ -162,12 +209,19 @@ export class History {
     this.deviceKey = await this.cryptKey("device-key");
     this.key = await this.cryptKey("view:key");
     const wrapped = await get<Wrapped>(`${this.prefix}state`);
+    await this.bindNative(wrapped);
     if (wrapped) {
-      const data = await this.reveal("state", wrapped);
+      const data = await this.openState(wrapped);
       try {
         const state: State = JSON.parse(new TextDecoder().decode(data), (_, v) =>
           v && typeof v === "object" && typeof v.bytes === "string" ? bytes(v.bytes) : v,
         );
+        // Authenticate the old ciphertext first. Replace it atomically under the chat Web Lock.
+        if (this.native && !wrapped.native) {
+          const upgraded = await this.wrapState(wrapped);
+          this.valid();
+          await put(`${this.prefix}state`, upgraded);
+        }
         this.state = state;
       } finally {
         data.fill(0);
@@ -259,7 +313,7 @@ export class History {
       JSON.stringify(next, (_, v) => (v instanceof Uint8Array ? { bytes: b64(v) } : v)),
     );
     try {
-      const wrapped = await this.protect("state", data);
+      const wrapped = await this.wrapState(await this.protect("state", data));
       this.valid();
       await access((store) => {
         const write = () => {
@@ -424,6 +478,7 @@ export class History {
     await this.load();
   }
   dispose() {
+    this.native = undefined;
     this.deviceKey = undefined;
     this.key = undefined;
     if (!this.state) return;

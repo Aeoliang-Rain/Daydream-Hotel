@@ -342,6 +342,8 @@ try {
   stopChat = attachChat(server, app, db.db, config, config.chat);
   const contents = [
     'import {ChatClient} from "./src/chat/client";',
+    'import {History as ChatHistory} from "./src/chat/history";',
+    "window.ChatHistory=ChatHistory;",
     'import {encrypt,messageAad,Ratchet} from "./src/chat/crypto";',
     "Object.assign(window,{encrypt,messageAad,Ratchet});",
     'import {cleanMarkdown} from "./src/chat/sanitize";',
@@ -431,6 +433,37 @@ try {
     assert(result.success);
     return b.evaluate("start()");
   };
+  // Migrate an earlier Web Crypto record on a native host. An unavailable or
+  // different OS key must fail without overwriting the original encrypted state.
+  assert.equal(
+    await A.evaluate(`(async()=>{
+    const open=(tag,derive)=>new ChatHistory("migration","fixture",tag,derive);
+    const original=open("legacy");
+    await original.load();
+    original.state={cursor:"retained"};
+    await original.save();
+    const scoped=btoa("a".repeat(32));
+    let nonce;
+    const native=open("first",async(salt,create)=>{
+      if (!create) throw Error("expected migration");
+      nonce=salt;
+      return scoped;
+    });
+    if((await native.load()).cursor!=="retained")return false;
+    for(const invalid of [undefined,async()=>btoa("z".repeat(32)),async()=>{throw Error("locked")}]){
+      try{await open("blocked",invalid).load();return false;}catch{}
+    }
+    const resumed=open("renewed",async(salt,create)=>{
+      if(create||nonce!==salt)throw Error("unexpected replacement");
+      return scoped;
+    });
+    const found=await resumed.load();
+    found.cursor="rotated";
+    await resumed.save();
+    return (await resumed.load()).cursor==="rotated";
+  })()`),
+    true,
+  );
   const a = await login(A, "admin");
   const bounded = await A.evaluate(`new Promise((resolve,reject)=>{
     const ws=new WebSocket("ws://"+location.host+"/api/v1/chat/ws");let replies=0;

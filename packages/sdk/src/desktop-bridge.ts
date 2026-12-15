@@ -363,6 +363,7 @@ export interface DaydreamNativeHostBridge {
     capToken: string,
     req: ListDevicePermissionAuditRequest
   ): Promise<NativeDevicePermissionAuditEntry[]>;
+  chatStorageKey(capToken: string, req: {expectedGeneration:number;instanceId:string;userId:string;salt:string;initialize:boolean}): Promise<string>;
   vaultGet(capToken: string, req: VaultGetRequest): Promise<VaultGetResult>;
   vaultSet(capToken: string, req: VaultSetRequest): Promise<VaultSetResult>;
   vaultDelete(capToken: string, req: VaultDeleteRequest): Promise<VaultDeleteResult>;
@@ -562,6 +563,7 @@ export function bindNativeHost(
     "resetAppPermissions",
     "appendDevicePermissionAudit",
     "listDevicePermissionAudit",
+    "chatStorageKey",
     "vaultGet",
     "vaultSet",
     "vaultDelete",

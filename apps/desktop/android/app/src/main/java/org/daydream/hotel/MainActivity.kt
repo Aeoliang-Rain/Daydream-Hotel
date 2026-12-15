@@ -233,22 +233,24 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private val master by lazy {
+    private val master by lazy { createMaster(ALIAS) }
+    private val chatMaster by lazy { createMaster("daydream.chat.storage.v1") }
+    private fun createMaster(alias: String): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val secret = (store.getKey(ALIAS, null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        val secret = (store.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256).build())
             generateKey()
         }
         val info = SecretKeyFactory.getInstance("AES", "AndroidKeyStore").getKeySpec(secret, KeyInfo::class.java) as KeyInfo
         check(secret.encoded == null && info.isInsideSecureHardware && info.keySize == 256)
-        secret
+        return secret
     }
     private fun vault(name: String, write: Boolean, value: String?): String {
         val prefs = getSharedPreferences("sealed", MODE_PRIVATE)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val key = master
+        val key = if (name == "daydream.chat.storage.v1") chatMaster else master
         if (write) {
             val edit = prefs.edit()
             if (value == null) edit.remove(name) else {

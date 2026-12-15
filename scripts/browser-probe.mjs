@@ -6,7 +6,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bundleMeta, describePlugin, registryDigest } from "../packages/contracts/dist/index.js";
+import {
+  bundleMeta,
+  defaultLimits,
+  describePlugin,
+  registryDigest,
+} from "../packages/contracts/dist/index.js";
 import { testPort } from "./test-ports.mjs";
 
 import { sessions } from "./test-sessions.mjs";
@@ -166,30 +171,32 @@ const site = createServer(async (req, res) => {
       return;
     }
     if (req.method === "PUT" && url.includes("/kv/")) writes.push(req.headers);
-    const data = url.endsWith("/auth/me")
-      ? user
-      : url.endsWith("/auth/instance")
-        ? {
-            services: {
-              platformOrigin: "http://127.0.0.1",
-              gitOrigin: "https://git.example.test",
-              authOrigin: "https://auth.example.test",
-            },
-            oidcIssuerUrl: "https://auth.example.test/auth/v1/",
-          }
-        : url.endsWith("/registry")
-          ? registry
-          : url.endsWith("/bundle")
-            ? { ...bundleMeta(official.item), code, css }
-            : url.includes("partitions/")
-              ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
-              : url.includes("lobby-meta")
-                ? { apps: {}, favorites: [] }
-                : url.includes("/kv/")
-                  ? { value: keep, version: 1 }
-                  : url.includes("summary")
-                    ? discussion
-                    : [];
+    const data = url.endsWith("/miniapps/limits")
+      ? defaultLimits
+      : url.endsWith("/auth/me")
+        ? user
+        : url.endsWith("/auth/instance")
+          ? {
+              services: {
+                platformOrigin: "http://127.0.0.1",
+                gitOrigin: "https://git.example.test",
+                authOrigin: "https://auth.example.test",
+              },
+              oidcIssuerUrl: "https://auth.example.test/auth/v1/",
+            }
+          : url.endsWith("/registry")
+            ? registry
+            : url.endsWith("/bundle")
+              ? { ...bundleMeta(official.item), code, css }
+              : url.includes("partitions/")
+                ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
+                : url.includes("lobby-meta")
+                  ? { apps: {}, favorites: [] }
+                  : url.includes("/kv/")
+                    ? { value: keep, version: 1 }
+                    : url.includes("summary")
+                      ? discussion
+                      : [];
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, data, meta: { hasMore: false, nextCursor: null } }));
     return;

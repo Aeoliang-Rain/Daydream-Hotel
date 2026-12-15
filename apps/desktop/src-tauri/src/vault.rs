@@ -7,6 +7,18 @@ use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+const CHAT_MASTER_KEY: &str = "daydream.chat.storage.v1";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ChatStorageRequest {
+    expected_generation: u64,
+    instance_id: String,
+    user_id: String,
+    salt: String,
+    initialize: bool,
+}
+
 const VAULT_MASTER_KEY: &str = "daydream.device.vault_master.v3";
 const META_FILE: &str = "meta.v3.json";
 const NONCE_LEN: usize = 12;
@@ -585,6 +597,35 @@ fn empty_get_result() -> Value {
 }
 
 impl Host {
+    // Only the authenticated top-level client can derive its own installation key.
+    // The OS master and the signing/exchange keys never cross this IPC method.
+    pub(crate) fn chat_storage_key(&self, g: u64, req: ChatStorageRequest) -> Res<Value> {
+        if req.expected_generation != g {
+            return Err(CHANGED);
+        }
+        require(req.salt.len() == 44)?;
+        let salt = decode_key32(&req.salt).ok_or(DENY)?;
+        let _store = self.device_store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let s = self.at(g)?;
+        let (instance, user) = s.authenticated_identity(g)?;
+        require(req.instance_id == instance && req.user_id == user)?;
+        let master = match self.os.read(CHAT_MASTER_KEY)? {
+            Some(raw) => decode_key32(&Zeroizing::new(raw)).ok_or(VAULT_INTEGRITY_ERROR)?,
+            None if req.initialize => {
+                let secret = random_bytes_32()?;
+                let encoded = Zeroizing::new(B64.encode(secret.as_slice()));
+                self.os.write(CHAT_MASTER_KEY, Some(encoded.as_str()))?;
+                let check = Zeroizing::new(self.os.read(CHAT_MASTER_KEY)?.ok_or(STORE)?);
+                require(eq(&encoded, &check))?;
+                secret
+            }
+            None => return Err(VAULT_INTEGRITY_ERROR),
+        };
+        let context = json!([CHAT_MASTER_KEY, channel::CHANNEL_NAME, instance, user]).to_string();
+        let scoped = hkdf_key(&master, &salt, context.as_bytes())?;
+        Ok(Value::String(STANDARD.encode(scoped.as_slice())))
+    }
+
     fn read_master(&self) -> Res<Option<Zeroizing<Vec<u8>>>> {
         match self.os.read(VAULT_MASTER_KEY)? {
             None => Ok(None),
@@ -1256,6 +1297,32 @@ mod tests {
             .join("vault")
             .join(vault_partition_hash(instance, user, app_key))
             .join("entries")
+    }
+
+    #[test]
+    fn chat_storage_scopes_the_os_key_and_preserves_it_on_session_rotation() {
+        let (host, os) = fixture();
+        let req = |g, user: &str, salt, initialize| ChatStorageRequest {
+            expected_generation: g,
+            instance_id: "one".into(),
+            user_id: user.into(),
+            salt: STANDARD.encode([salt; 32]),
+            initialize,
+        };
+        let derive = |g, user, salt, init| host.chat_storage_key(g, req(g, user, salt, init));
+        assert!(derive(7, "member", 1, false).is_err());
+        assert!(derive(7, "other", 1, true).is_err());
+        assert!(derive(6, "member", 1, true).is_err());
+        let first = derive(7, "member", 1, true).unwrap();
+        assert_ne!(first, derive(7, "member", 2, false).unwrap());
+        host.lock().generation = 8;
+        assert_eq!(first, derive(8, "member", 1, false).unwrap());
+        host.lock().session.as_mut().unwrap().user = "other".into();
+        assert_ne!(first, derive(8, "other", 1, false).unwrap());
+        assert!(derive(8, "member", 1, true).is_err());
+        os.written.lock().unwrap().remove(CHAT_MASTER_KEY);
+        assert!(derive(8, "other", 1, false).is_err());
+        assert!(!os.written.lock().unwrap().contains_key(CHAT_MASTER_KEY));
     }
 
     #[test]

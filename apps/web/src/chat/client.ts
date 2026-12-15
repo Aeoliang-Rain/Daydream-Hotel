@@ -254,10 +254,26 @@ export class ChatClient {
       this.setStatus("connecting");
       this.session = await this.request<Session>("session");
       const { instanceId, userId, csrf } = this.session;
+      const host = currentNativeHost();
       this.history = new History(
         instanceId,
         userId,
         this.session.historyKeyTag ?? hash(utf(csrf ?? "")),
+        host
+          ? async (salt, initialize) => {
+              const { connectionGeneration } = await host.getConnectionSnapshot();
+              this.valid();
+              const key = await host.chatStorageKey({
+                expectedGeneration: connectionGeneration,
+                instanceId,
+                userId,
+                salt,
+                initialize,
+              });
+              this.valid();
+              return key;
+            }
+          : undefined,
       );
       await this.exclusive(async () => {
         if (!this.history.state) {
