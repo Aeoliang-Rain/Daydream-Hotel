@@ -267,7 +267,8 @@ function windowsExercise() {
     if (
       !button ||
       !panel ||
-      !getComputedStyle(document.querySelector(".moon-world i")).backgroundImage.includes("hotel")
+      document.querySelectorAll(".gate-desktop .moon-view canvas").length !== 3 ||
+      !text.includes("白日梦酒店")
     )
       return;
     button.click();

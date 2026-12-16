@@ -79,7 +79,7 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
     <MoonGate>
       {!data ? (
         isFetching ? (
-          <EntryStatus>正在连接旅馆…</EntryStatus>
+          <EntryStatus>正在连接酒店…</EntryStatus>
         ) : (
           <>
             <p role="alert">{error ? "无法读取服务器配置，请检查网络。" : "暂时无法连接。"}</p>
@@ -91,6 +91,21 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
       ) : (
         <>
           <EntryForm
+            feedback={
+              (problem || done || busy) && (
+                <>
+                  {problem && <p role="alert">{problem}</p>}
+                  {done && (
+                    <output className="moon-success">
+                      注册成功。请使用刚设置的邮箱和密码登录。
+                    </output>
+                  )}
+                  {busy && (
+                    <EntryStatus>{register ? "正在创建账号…" : "正在前往身份验证…"}</EntryStatus>
+                  )}
+                </>
+              )
+            }
             register={register}
             busy={busy}
             canSubmit={window.top === window}
@@ -128,11 +143,6 @@ export function AuthGate(_props: { onAuthenticated: (user: CurrentUserDto) => vo
               setBusy(false);
             }}
           />
-          {problem && <p role="alert">{problem}</p>}
-          {done && (
-            <output className="moon-success">注册成功。请使用刚设置的邮箱和密码登录。</output>
-          )}
-          {busy && <EntryStatus>{register ? "正在创建账号…" : "正在前往身份验证…"}</EntryStatus>}
         </>
       )}
     </MoonGate>

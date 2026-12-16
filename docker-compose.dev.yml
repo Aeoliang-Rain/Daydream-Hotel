@@ -74,6 +74,11 @@ services:
       - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
     volumes:
       - ./deploy/rauthy/password-guard.mjs:/app/apps/api/password-guard.mjs:ro
+      - ./deploy/rauthy/gate:/app/apps/api/gate:ro
+      - ./deploy/rauthy/entry.css:/app/apps/api/entry.css:ro
+      - ./deploy/rauthy/icon.svg:/app/apps/api/icon.svg:ro
+      - ./deploy/rauthy/sky.svg:/app/apps/api/sky.svg:ro
+      - ./deploy/rauthy/hotel.svg:/app/apps/api/hotel.svg:ro
   rauthy-verifier-grants:
     image: postgres:17-alpine
     pull_policy: never

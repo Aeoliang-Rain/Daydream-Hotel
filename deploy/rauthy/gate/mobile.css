@@ -1,0 +1,210 @@
+#scene {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  inset: 0;
+  margin: auto;
+  width: var(--screen);
+  background: linear-gradient(165deg, #111942, #202753 65%, #111630);
+}
+#scene #frame {
+  width: 1600px;
+  height: 1000px;
+  inset: 0;
+  position: absolute;
+  transform-origin: 0 0;
+  overflow: hidden;
+  mask-image: linear-gradient(black 71%, #000e 75%, #0005 86%, transparent 99%);
+}
+#scene #frame canvas,
+#scene .motes {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+}
+#scene #pool {
+  width: 100%;
+  height: 100%;
+}
+#scene .motes i {
+  position: absolute;
+  animation: firefly 4.7s ease-in-out infinite alternate;
+  border-radius: 100%;
+  box-shadow: 0 0 5px 1px #ffb94bab;
+  background: #fff2b7;
+}
+@keyframes firefly {
+  from {
+    opacity: 0.12;
+    transform: translate3d(-2px, 1px, 0);
+  }
+  to {
+    opacity: 0.9;
+    transform: translate3d(1px, -5px, 0);
+  }
+}
+
+.gate-mobile.moon-gate {
+  --tower: clamp(188px, min(45.5svh, 103vw, 100svh - 406px), 536px);
+  --safe: max(14px, env(safe-area-inset-bottom));
+  --touch: 48px;
+  --control: 52px;
+  --hint: 98px;
+  --button: linear-gradient(113deg, #e3d4ff, #c2befb 68%, #b5c8ff);
+  --on: #211b4c;
+  --label: #fff;
+  --muted: #d2d8f1;
+  --accent: #ede7ff;
+  --line: #abafde;
+  --surface: linear-gradient(108deg, #323864ed, #1c2449ed);
+  --hover: #b0abff2e;
+  --danger: #ffbdca;
+  --screen: 100%;
+  display: block;
+  background: #101735;
+  padding: max(var(--tower), calc(env(safe-area-inset-top) + 62px))
+    max(25px, env(safe-area-inset-right)) var(--safe) max(25px, env(safe-area-inset-left));
+}
+.gate-mobile :is(.moon-panel, .page-column) {
+  position: static;
+  width: min(100%, 380px);
+  margin-inline: auto;
+}
+.gate-mobile
+  :is(
+    .gate-brand,
+    .moon-form,
+    .identity-card,
+    .preferences,
+    .moon-panel > .lake-primary > .lake-feedback
+  ) {
+  position: relative;
+  z-index: 1;
+}
+.gate-mobile .gate-brand {
+  text-align: center;
+  margin-bottom: clamp(12px, 2svh, 24px);
+  color: #fff2db;
+}
+.gate-mobile .gate-brand h1 {
+  font: 600 clamp(26px, 8.1vw, 36px) / 1.35 "Songti SC", "Noto Serif CJK SC", "STSong", "SimSun",
+    serif;
+  letter-spacing: .135em;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  text-shadow: 0 2px 14px #0a0b2aaa, 0 0 26px #fbc88043;
+  padding-inline-start: .135em;
+  color: #fff2db;
+}
+.gate-mobile .gate-brand i {
+  width: 36px;
+  height: 1px;
+  position: relative;
+  background: linear-gradient(90deg, transparent, #f5d99c);
+}
+.gate-mobile .gate-brand i:after {
+  content: "";
+  position: absolute;
+  inset: -5px -2px auto auto;
+  width: 8px;
+  height: 11px;
+  background: #ffe5a7;
+  clip-path: polygon(50% 0, 66% 36%, 100% 50%, 66% 64%, 50% 100%, 34% 64%, 0 50%, 34% 36%);
+}
+.gate-mobile .gate-brand i:last-child {
+  transform: rotate(180deg);
+}
+.gate-mobile .gate-brand p {
+  text-transform: uppercase;
+  font: 500 12px / 1.65 Georgia, serif;
+  letter-spacing: .29em;
+  margin: 5px 0 0;
+  color: #f0d9bd;
+}
+.gate-mobile .gate-motion,
+.gate-mobile .phone-back button,
+.gate-mobile .identity-back {
+  position: fixed;
+  z-index: 4;
+  top: max(14px, calc(env(safe-area-inset-top) + 6px));
+  left: max(16px, env(safe-area-inset-left));
+  background: #10143e85;
+  border: 1px solid #e2d9ff47;
+  border-radius: 28px;
+  backdrop-filter: blur(12px);
+  color: white;
+}
+.gate-mobile button.gate-motion {
+  right: max(16px, env(safe-area-inset-right));
+  left: auto;
+}
+.phone-switch {
+  min-height: var(--touch);
+  margin-bottom: 12px;
+}
+.gate-mobile .gate-hint {
+  font-size: 13px;
+}
+.gate-mobile .gate-fields .fui-Input {
+  box-shadow: inset 0 1px #fff2, 0 10px 24px #0707201f !important;
+}
+.gate-mobile .moon-tabs [role="tab"] {
+  color: var(--muted);
+}
+.gate-mobile .moon-tabs [aria-selected="true"] {
+  color: #fff5e4;
+  border: 1px solid #efe3ff38;
+}
+@media (max-width: 355px) {
+  .gate-mobile.moon-gate {
+    padding-inline: 18px;
+  }
+  .gate-mobile .gate-brand h1 {
+    gap: 9px;
+  }
+}
+@media (max-height: 740px) and (orientation: portrait) {
+  .gate-mobile.moon-gate {
+    --tower: clamp(155px, min(43svh, 100vw, 100svh - 410px), 345px);
+  }
+}
+@media (min-width: 540px) and (orientation: landscape) and (max-height: 549px) {
+  .gate-mobile #scene {
+    mask-image: linear-gradient(90deg, black 32%, #0009 45%, #0003 55%, #0000 88%);
+  }
+  .gate-mobile.moon-gate {
+    padding: max(8px, env(safe-area-inset-top), calc((100svh - 342px) / 2))
+      max(20px, env(safe-area-inset-right)) var(--safe) 49vw;
+  }
+  .gate-mobile .gate-brand {
+    margin-bottom: 6px;
+  }
+  .gate-mobile .gate-brand h1 {
+    font-size: 24px;
+  }
+  .gate-mobile .gate-brand p {
+    display: none;
+  }
+  .gate-mobile button.gate-motion {
+    top: auto;
+    right: auto;
+    left: max(18px, env(safe-area-inset-left));
+    bottom: max(10px, env(safe-area-inset-bottom));
+  }
+  .gate-mobile .moon-foot {
+    position: fixed;
+    left: calc(24vw - 50px);
+    bottom: max(10px, env(safe-area-inset-bottom));
+    gap: 4px;
+  }
+  .gate-mobile .moon-foot button {
+    background: #10143ea6;
+    border-radius: 24px;
+  }
+  .phone-switch {
+    margin-bottom: 6px;
+  }
+}

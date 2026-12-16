@@ -1,968 +1,729 @@
-/* Shared artwork and controls for the shell and the identity origin.
-   The identity service keeps sole control over the form and its scripts. */
-.moon-gate,
+/* The shell and the isolated identity page render in different documents.
+   Keep the geometry of each platform in one stylesheet. */
+@import "./gate/desktop.css";
+@import "./gate/mobile.css";
 body:has(main.public-page) {
-  --night: #121b46;
-  --ink: #202655;
-  --soft: #62678a;
-  --gold: #ffdea4;
-  --edge: #d1d4ee;
-  --lilac: #efeffd;
-  --violet: #50469c;
-  --paper: #fffdfd;
+  margin: 0 !important;
+  background: #14193a !important;
+}
+html:has(.moon-gate),
+body:has(.moon-gate) {
+  margin: 0;
+  overflow: auto;
+}
+.moon-gate {
   --face: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  --title: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
-  color: var(--ink);
-  font: 15px / 1.55 var(--face);
-  color-scheme: light;
-  margin: 0;
-  isolation: isolate;
-}
-body main.public-page.ui-shell {
-  background: transparent !important;
-}
-.moon-gate *,
-body main.public-page * {
-  box-sizing: border-box;
-}
-body main.public-page .public-card {
-  padding: clamp(24px, 3vw, 42px);
-  width: var(--desk);
-  max-width: 100%;
-  border-radius: 30px;
-  background: linear-gradient(152deg, #fffefa 6%, #faf9ff 54%, #eeeefe 100%) !important;
-  border: 1px solid #fffef7;
-  outline: 1px solid #ffebc888;
-  outline-offset: 5px;
-  box-shadow: inset 0 3px 12px #fff, 0 30px 80px #15133459, 0 8px 24px #37226629;
-  color: var(--ink);
-}
-.moon-panel :where(h1, h2, p) {
-  margin: 0;
-}
-body main.public-page .public-card .head {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  margin: 0 0 26px;
-}
-body main.public-page .login-card .name:before {
-  font: 700 clamp(24px, 2.25vw, 32px) / 1.2 var(--title);
-  letter-spacing: -.035em;
-  margin: 0;
-  color: var(--ink);
-}
-.moon-panel .moon-success,
-.moon-panel p[role="alert"] {
-  margin-top: 6px;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--soft);
-  overflow-wrap: anywhere;
-}
-.moon-panel p[role="alert"] {
-  color: #a52550;
-}
-.moon-panel .moon-success {
-  display: block;
-  color: #236756;
-}
-.moon-status {
-  color: var(--violet);
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 0;
-  font-size: 14px;
-}
-.moon-status span {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 2px solid #ded9fb;
-  border-top-color: var(--violet);
-  animation: turn 1.2s linear infinite;
-}
-body main.public-page .public-card label {
-  display: block;
-  color: var(--ink);
-  font: 600 14px / 1.55 var(--face);
-}
-body main.public-page .public-card input:not([type="checkbox"], [type="hidden"]) {
-  border: 1px solid #c4c7e4 !important;
-  background: #fff !important;
-  border-radius: 13px !important;
-  padding: 0 14px !important;
-  height: 48px !important;
-  width: 100%;
-  font: 400 15px / 1.45 var(--face);
-  color: var(--ink) !important;
-  box-shadow: 0 2px 5px #32257008;
-  transition: box-shadow .22s, border-color .22s;
-}
-.moon-panel input::placeholder,
-body main.public-page input::placeholder {
-  color: #777e9e !important;
-  font-size: 14px;
-}
-body main.public-page input:focus {
-  outline: none !important;
-  box-shadow: 0 0 0 4px #8a76e625 !important;
-  border-color: #7768d0 !important;
-}
-.moon-action,
-body main.public-page .public-card .btn > button {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 47px;
-  cursor: pointer;
-  border-radius: 13px !important;
-  font: 600 15px / 1.3 var(--face);
-  border: 1px solid var(--edge);
-  padding: 10px 16px !important;
-  color: var(--violet);
-  background: #fff;
-  transition: transform .24s, box-shadow .24s;
-}
-.moon-action {
-  width: 100%;
-  margin-top: 20px;
-}
-.moon-action,
-body main.public-page .public-card button[type="submit"] {
-  flex: 1;
+  --button: linear-gradient(113deg, #574ba9, #6453bd 56%, #4b5ba4);
+  --label: #272c58;
+  --muted: #555d82;
+  --accent: #5346ae;
+  --line: #b7bedb;
+  --surface: #ffffffea;
+  --hover: #6253be16;
+  --on: #fff;
+  --danger: #a32345;
+  --touch: 44px;
+  --control: 48px;
+  --gutter: 24px;
+  --hint: 84px;
   position: relative;
-  overflow: hidden;
-  color: #fff !important;
-  background: linear-gradient(115deg, #424289, #6455ba 65%, #7861c2) !important;
-  border-color: #5e55ab !important;
-  box-shadow: 0 7px 18px #5e4cab3d, inset 0 1px 0 #a99ae1;
-}
-.moon-action:disabled {
-  opacity: 0.63;
-  cursor: default;
-}
-body main.public-page .page-column {
-  width: var(--desk);
-  max-width: 100%;
-  margin: 0;
-  position: relative;
-}
-body main.public-page .public-card {
-  font-family: var(--face);
-  --text: var(--ink);
-  --accent: var(--violet);
-}
-body main.public-page .public-card .logo,
-body main.public-page .login-card .name h2 {
-  display: none;
-}
-body main.public-page .login-card .name:before {
-  content: "Daydream Hotel";
-  display: block;
-  margin-bottom: 5px;
-}
-body main.public-page .login-card .name:after {
-  content: "眠 月 旅 馆    /    身 份 验 证";
-  font: 600 12px var(--face);
-  color: var(--violet);
-  white-space: pre;
-}
-body main.public-page .public-card .control {
-  background: none !important;
-  border: 0 !important;
-}
-body main.public-page .public-divider {
-  color: var(--soft);
-  font-size: 13px;
-}
-body main.public-page .public-card .btn button * {
-  color: inherit;
-}
-body main.public-page .preferences {
-  margin-top: 16px;
-}
-@keyframes turn {
-  to {
-    transform: rotate(1turn);
-  }
-}
-/* Override the provider's responsive column without touching field visibility. */
-body main.public-page.ui-shell {
-  flex-direction: row !important;
-  justify-content: flex-end !important;
-  align-items: center !important;
-  padding: 40px var(--inset) 40px 0 !important;
-  height: auto !important;
-}
-body main.public-page.ui-shell .page-column {
-  margin: 0 !important;
-  padding: 0 !important;
-  flex: none !important;
-  width: var(--desk) !important;
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  gap: 8px !important;
-}
-body main.public-page .page-column .public-card {
-  width: 100% !important;
-  border-radius: 30px !important;
-  padding: clamp(24px, 3vw, 42px) !important;
-  border-color: var(--paper) !important;
-  box-shadow: 0 30px 80px #15133459 !important;
-}
-body main.public-page .login-card .head {
-  display: flex !important;
-  flex-direction: row !important;
-  align-items: center !important;
-  gap: 14px !important;
-  height: auto !important;
-  margin: 0 0 22px !important;
-  padding: 0 !important;
-}
-body main.public-page .login-card .head:before {
-  content: "";
-  display: block;
-  width: 62px;
-  height: 62px;
-  flex: none;
-  background: var(--night) url("./icon.svg") center / 100% no-repeat;
-  border-radius: 17px;
-}
-body main.public-page .login-card .name {
-  margin: 0 !important;
-}
-body main.public-page .public-card .btn button:not([type="submit"]) {
-  color: var(--violet) !important;
-  background: var(--paper) !important;
-}
-body main.public-page .public-card .btn button {
-  height: 47px !important;
-}
-body main.public-page .public-card .btn button svg {
-  color: inherit !important;
-}
-body main.public-page .public-card .btn button:disabled {
-  opacity: 0.7 !important;
-}
-body main.public-page .public-card .public-divider {
-  color: var(--soft) !important;
-}
-body main.public-page .public-card .public-divider:after,
-body main.public-page .public-card .public-divider:before {
-  background: var(--edge) !important;
-} /* Keep the scene anchored to the viewport. Only the active fields change. */
-.moon-gate,
-body:has(main.public-page) {
-  --desk: clamp(404px, 36vw, 474px);
-  --inset: max(6vw, (100vw - 1410px) / 2);
-  --scene: max(101vw, 162svh);
-  --sky: #151c47;
-  background: var(--sky) !important;
-}
-.moon-gate,
-body main.public-page.ui-shell {
   isolation: isolate;
+  font: 400 16px / 1.5 var(--face);
+  letter-spacing: normal;
+  color: var(--label);
+  margin: 0;
+  width: 100%;
+  max-width: none;
+  min-height: 100vh;
   min-height: 100svh;
+  background: #14193a;
+  overflow-wrap: anywhere;
   box-sizing: border-box;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  position: relative;
-  overflow-x: clip;
-  padding: 32px var(--inset) 32px 0;
 }
-.moon-view,
-body main.public-page:before {
-  content: "";
+.moon-gate * {
+  box-sizing: border-box;
+}
+.moon-gate :is(.moon-panel, .page-column) {
+  min-width: 0;
+  z-index: 1;
+  flex: none;
+}
+.gate-desktop :is(.moon-panel, .page-column) {
+  position: relative;
+}
+.moon-gate .moon-view {
   position: fixed;
-  width: var(--scene);
-  aspect-ratio: 1.6;
-  left: -.5vw;
-  top: calc((100svh - var(--scene) * 0.625) * 0.36);
-  background-image: url("./sky.svg");
-  background-position: center;
-  background-size: cover;
-  z-index: -1;
-  pointer-events: none;
+  z-index: 0;
 }
-body main.public-page:before {
-  background-image: url("./hotel.svg"), url("./sky.svg");
+.moon-gate .gate-brand :is(h1, p),
+.desk-caption h2,
+.moon-gate .moon-form {
+  margin: 0;
 }
-.moon-view {
-  perspective: 1500px;
-  perspective-origin: 27% 50%;
-}
-.moon-world,
-.moon-world i,
-.moon-world b,
-.moon-world span {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  display: block;
-}
-.moon-world {
-  transform-style: preserve-3d;
-  transform: translate3d(var(--orbit, 0px), var(--tilt, 0px), 6px);
-  transition: transform .75s ease-out;
-}
-.moon-world i {
-  background: url("./hotel.svg") center / cover no-repeat;
-}
-.moon-view[data-orbit="left"] {
-  --orbit: 4px;
-}
-.moon-view[data-orbit="right"] {
-  --orbit: -4px;
-}
-.moon-view[data-tilt="up"] {
-  --tilt: 2px;
-}
-.moon-view[data-tilt="down"] {
-  --tilt: -2px;
-}
-.moon-world b,
-.moon-world span {
-  background: radial-gradient(ellipse 3px 3px at 13% 83%, #ffe3a1, transparent),
-    radial-gradient(ellipse 4px 4px at 31% 72%, #ffc066, transparent),
-    radial-gradient(ellipse 5px 4px at 8% 71%, #ffefa7, transparent),
-    radial-gradient(ellipse 4px 4px at 22% 67%, #ffdf81, transparent),
-    radial-gradient(ellipse 2% 1.4px at 25% 80%, #ffeab3, transparent),
-    radial-gradient(ellipse 1.7% 2px at 23% 85%, #ffdf9c, transparent),
-    radial-gradient(ellipse 1% 1.6px at 34% 78%, #ffd885, transparent);
-  filter: drop-shadow(0 0 4px #ffae2a);
-  animation: lake-light 3.2s ease-in-out infinite alternate;
-}
-.moon-world span {
-  inset: 4% 2% -4% -2%;
-  animation-delay: -3s;
-}
-@keyframes lake-light {
-  from {
-    opacity: 0.16;
-    transform: translate3d(-3px, 2px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(4px, -2px, 30px);
-  }
-}
-@keyframes lake-fade {
-  from {
-    opacity: 0.3;
-  }
-  to {
-    opacity: 1;
-  }
-}
-.moon-panel {
-  width: var(--desk);
-  max-width: 100%;
-  --space: clamp(24px, 2.6vw, 36px);
-  --row: 80px;
-  --gap: 18px;
-  position: relative;
-  padding: var(--space);
-  border: 1px solid #fff;
-  border-radius: 26px;
-  box-shadow: 0 25px 90px #100e3d55, 0 5px 20px #10173d33;
-  outline: 1px solid #fff0d999;
-  outline-offset: 4px;
-  background: linear-gradient(141deg, #fffef9, #fdfcff 38%, #f3f3ff);
-  animation: lake-fade .16s ease-out;
-}
-.moon-panel [hidden],
-.lake-primary[hidden] {
+.moon-gate [hidden] {
   display: none !important;
 }
-.moon-heading {
-  display: flex;
+.moon-gate .gate-motion,
+.moon-gate .phone-back button,
+.moon-gate .identity-back,
+.moon-gate .moon-foot button,
+.moon-gate .desk-caption button {
+  display: inline-flex;
   align-items: center;
-  gap: 14px;
-  min-height: 60px;
-  margin-bottom: 26px;
-}
-.moon-heading img {
-  flex: none;
-  width: 58px;
-  height: 58px;
-  border-radius: 17px;
-  box-shadow: 0 5px 11px #46337b24;
-}
-.moon-heading h1 {
-  font: 700 clamp(25px, 2.14vw, 30px) / 1.15 Georgia, serif;
-  letter-spacing: -1px;
-  white-space: nowrap;
-  color: #20244d;
-}
-.moon-heading p {
-  color: var(--violet);
-  letter-spacing: .32em;
-  font-size: 13px;
-  font-weight: 600;
-  margin-top: 3px;
-}
-.moon-panel .letter-thread {
-  stroke: #b3a9dd;
-}
-.moon-panel .letter-ink {
-  fill: #8b7ac4;
-}
-.moon-panel .letter-starlight {
-  fill: #e3ad63;
-}
-.moon-panel .letter-halo {
-  fill: #ece9fc;
-}
-.moon-panel .letter-inner {
-  fill: #f8f7ff;
-  stroke: #bdb2e2;
-}
-.moon-panel .letter-paper {
-  fill: #fff;
-  stroke: #8d80c4;
-}
-.moon-panel .letter-moon {
-  fill: #ffdf96;
-}
-.moon-panel .letter-back {
-  fill: #cbc2f1;
-  stroke: #8b7ccd;
-}
-.moon-panel .letter-flap {
-  fill: #e0dbf9;
-  stroke: #8b7ccd;
-}
-.moon-panel .letter-wax {
-  fill: #f6ba6b;
-  stroke: #cc8750;
-}
-.moon-panel .letter-glow {
-  fill: #fff6d9;
-}
-.moon-panel .letter-gold {
-  fill: #e2a35c;
-}
-.moon-panel .letter-dot {
-  fill: #ae94dc;
-}
-.moon-stars {
-  width: 60px;
-  height: 52px;
-  margin-left: auto;
-  min-width: 0;
-}
-.moon-panel .moon-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  isolation: isolate;
-  position: relative;
-  padding: 4px;
-  background: #ebebf9;
-  border-radius: 13px;
-  box-shadow: inset 0 0 0 1px #dedff2;
-  margin-bottom: 22px;
-}
-.moon-tabs:before {
-  content: "";
-  position: absolute;
-  inset: 4px 50% 4px 4px;
-  background: #fff;
-  border-radius: 10px;
-  box-shadow: 0 2px 6px #22285a16, 0 1px 1px #22285a0a;
-  z-index: -1;
-  transition: transform .16s cubic-bezier(0.18, 0.7, 0.19, 1);
-}
-.moon-tabs[data-register="true"]:before {
-  transform: translateX(100%);
-}
-.moon-panel .moon-tabs [role="tab"] {
-  min-height: 40px;
   justify-content: center;
-  border-radius: 10px;
-  font: 500 15px var(--face);
-  color: var(--soft);
-}
-.moon-panel .moon-tabs [role="tab"]:before,
-.moon-panel .moon-tabs [role="tab"]:after {
-  display: none;
-}
-.moon-panel .moon-tabs [aria-selected="true"] {
-  color: var(--violet);
-  font-weight: 700;
-}
-.moon-pair,
-.moon-new {
-  display: grid;
-  gap: var(--gap);
-  grid-template-columns: minmax(0, 1fr);
-}
-.moon-new,
-.moon-welcome {
-  position: relative;
-  animation: lake-fade .14s ease-out;
-}
-.moon-pair .fui-Field,
-.moon-origin {
-  display: flex;
-  min-height: var(--row);
-  flex-direction: column;
-  justify-content: space-between;
-}
-.moon-origin {
-  justify-content: center;
-  overflow-wrap: anywhere;
-}
-.moon-origin span {
-  font-size: 14px;
-  color: var(--soft);
-}
-.moon-count {
-  position: absolute;
-  top: 0;
-  right: 0;
-  color: var(--soft);
-  font-size: 13px;
-}
-.moon-panel .fui-Field label {
-  font: 600 14px / 22px var(--face);
-  color: #31345c;
-}
-.moon-pair .fui-Input {
-  width: 100%;
-  min-height: 48px;
-  background: #fff !important;
-  color: var(--ink);
-  padding-inline: 12px;
-  border: 1px solid var(--edge);
-  border-bottom-color: #9899b1;
-  border-radius: 10px;
-}
-.moon-pair .fui-Input input {
-  padding-inline: 4px;
-  color: var(--ink);
-  font: 15px var(--face);
-  min-width: 0;
-}
-.moon-pair .fui-Input svg {
-  color: var(--soft);
-}
-.moon-pair .lake-test {
-  min-height: 46px;
+  min-width: var(--touch);
+  min-height: var(--touch);
+  height: auto;
+  padding: 5px 10px;
+  border: 1px solid transparent;
   background: transparent;
-  white-space: nowrap;
-  color: var(--violet);
-  border-radius: 0 10px 10px 0;
-  margin-right: -12px;
-  min-width: auto;
-  padding: 0 12px;
+  color: var(--accent);
+  font: 500 14px / 1.5 var(--face);
+  border-radius: 16px;
+  gap: 6px;
+  cursor: pointer;
 }
-.moon-pair .lake-test:enabled:hover {
-  background: var(--lilac);
-}
-.moon-pair .lake-test:before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 26%;
-  height: 48%;
-  border-left: 1px solid var(--edge);
-}
-.moon-welcome {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: var(--row);
-}
-.moon-welcome svg {
-  height: 64px;
-  width: 68px;
+.moon-gate .gate-motion {
+  padding: 0;
+  border-radius: 50%;
+  width: var(--touch);
+  height: var(--touch);
   flex: none;
 }
-.moon-welcome h2 {
-  font: 600 17px / 1.6 var(--face);
+.moon-gate .gate-motion svg {
+  width: 21px;
+  height: 21px;
 }
-.moon-welcome p {
-  font: 13px / 1.6 var(--face);
-  color: var(--soft);
+.moon-gate
+  :is(
+    button.gate-motion,
+    button.identity-back,
+    .moon-foot button,
+    .desk-caption button
+  ):enabled:hover {
+  background-color: var(--hover);
 }
-.moon-form .moon-action {
-  font: 600 16px var(--face);
-  min-height: 49px;
-  margin-top: 24px;
-  border-radius: 11px !important;
+.moon-gate[data-still="true"] .moon-view * {
+  animation-play-state: paused !important;
+  transition: none !important;
 }
-.moon-form .moon-action:after {
-  display: none;
-}
-.moon-foot {
-  margin: 12px 0 -12px;
-  min-height: 42px;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-.moon-foot:empty {
-  display: none;
-}
-.moon-foot .fui-Button {
-  font: 500 14px var(--face);
-  color: #555a7a;
-  min-height: 42px;
-  border-radius: 9px;
-}
-.moon-foot svg {
-  width: 18px;
-  height: 18px;
-}
-.moon-foot .fui-Button:hover {
-  background: #eae9fc;
-  color: var(--violet);
-}
-.lake-feedback {
-  min-width: 0;
-  font-size: 14px;
-  overflow-wrap: anywhere;
-  margin-top: 16px;
-}
-.moon-panel .lake-feedback {
-  max-height: 30svh;
-  overflow: auto;
-}
-.moon-panel .lake-feedback .fui-MessageBar {
-  display: flex;
-  align-items: flex-start;
-  min-width: 0;
-  white-space: normal;
-}
-.moon-panel .lake-feedback .fui-MessageBarBody {
-  min-width: 0;
-  white-space: normal;
-}
-.lake-settings {
-  position: fixed;
-  inset: 0;
-  z-index: 500;
-  display: grid;
-  place-items: center;
-  padding: 32px;
-  background: #14163b77;
-  backdrop-filter: blur(12px);
-  animation: lake-fade .16s ease-out;
-}
-.lake-sheet {
-  width: min(100%, 1080px);
-  min-width: 0;
-  height: min(100%, 760px);
-  max-height: calc(100dvh - 64px);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-radius: 22px;
-  box-shadow: 0 20px 90px #090c2f66;
-  color: var(--colorNeutralForeground1);
-  background: var(--colorNeutralBackground1);
-  border: 1px solid var(--colorNeutralStroke2);
-}
-.lake-sheet header,
-.lake-sheet footer {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: none;
-  padding: 18px 24px;
-}
-.lake-sheet header {
-  border-bottom: 1px solid var(--colorNeutralStroke2);
-}
-.lake-sheet h2 {
-  font-size: 20px;
-  font-weight: 600;
-}
-.lake-sheet footer {
-  border-top: 1px solid var(--colorNeutralStroke2);
-  justify-content: flex-end;
-}
-.lake-sheet footer button:first-child {
-  margin-right: auto;
-}
-.lake-sheet .fui-Button {
-  min-height: 40px;
-  border-radius: 10px;
-}
-.lake-layout {
-  flex: 1;
-  display: flex;
-  min-height: 0;
-  min-width: 0;
-}
-.lake-layout nav,
-.lake-edit {
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 24px;
-  min-width: 0;
-}
-.lake-layout nav {
-  background: var(--colorNeutralBackground2);
-  width: 228px;
-  padding: 20px 12px;
-}
-.lake-layout nav button {
+.moon-gate .moon-tabs,
+.identity-steps {
   width: 100%;
-  min-height: 48px;
-  justify-content: flex-start;
-  font-weight: 500;
-  gap: 10px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  min-height: var(--touch);
 }
-.lake-layout nav button[aria-current] {
-  background: var(--colorBrandBackground2);
-  color: var(--colorBrandForeground1);
-  font-weight: 600;
-}
-.lake-edit {
+.moon-gate .moon-tabs [role="tab"] {
+  padding: 0 12px;
+  min-height: var(--touch);
   flex: 1;
-  padding: 28px 36px;
-  overflow-wrap: anywhere;
+  justify-content: center;
+  color: var(--muted);
+  font: 500 15px / 1.4 var(--face);
+  border-radius: 12px;
 }
-.lake-edit > h3 {
-  font-size: 22px;
-  line-height: 1.4;
-  font-weight: 600;
-  margin: 0 0 20px;
+.moon-gate .moon-tabs [aria-selected="true"] {
+  background: var(--hover);
+  color: var(--accent);
 }
-.lake-edit > div {
-  animation: lake-fade .14s ease-out;
+.moon-gate .moon-tabs [role="tab"]:after,
+.moon-gate .moon-tabs [role="tab"]:before {
+  display: none;
 }
-.lake-edit .fui-Input {
-  min-height: 40px;
-  border-radius: 8px;
+.moon-gate .moon-new {
+  display: contents;
 }
-.lake-edit input,
-.lake-edit .fui-Field {
+.moon-gate .gate-fields,
+.moon-gate .moon-origin {
+  display: grid;
   min-width: 0;
+  gap: 8px;
 }
-.lake-edit .fui-Field label {
-  font-weight: 500;
+.moon-gate .gate-fields .fui-Field {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
 }
-.lake-sheet .lake-feedback {
-  overflow: auto;
-  max-height: 22dvh;
-  padding: 4px 20px 12px;
+.moon-gate .gate-fields label,
+.moon-gate .moon-origin span,
+.identity-card form .label label {
+  color: var(--label) !important;
+  font: 600 14px / 22px var(--face) !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  letter-spacing: 0 !important;
+}
+.moon-gate .gate-fields .fui-Input,
+.moon-gate .moon-origin strong,
+.identity-card form input:not([hidden]) {
+  width: 100% !important;
+  min-width: 0;
+  min-height: var(--control) !important;
+  height: auto !important;
+  border-radius: 14px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--surface) !important;
+  padding: 0 14px !important;
+  font: 400 16px / 1.45 var(--face) !important;
+  color: var(--label) !important;
+  box-shadow: 0 3px 12px #14164509 !important;
+}
+.moon-gate .moon-origin strong {
+  display: flex;
+  align-items: center;
+}
+.moon-gate .gate-fields .fui-Input input {
+  min-width: 0;
+  color: var(--label);
+  font: inherit;
+  width: 100%;
+  padding: 0;
+}
+.moon-gate .gate-fields .fui-Input:after {
+  display: none;
+}
+.moon-gate .gate-fields input::placeholder,
+.identity-card form input::placeholder {
+  color: var(--muted) !important;
+  opacity: 0.86;
+}
+.moon-gate .gate-fields .lake-test {
+  min-height: var(--touch);
+  height: auto;
+  min-width: max-content;
+  font: 500 13px var(--face);
+  color: var(--accent);
+  padding: 0 8px;
+  margin-right: -9px;
+  background: none;
+}
+.moon-gate .gate-fields .lake-test:enabled:hover {
+  background: var(--hover);
+}
+.moon-gate .gate-fields .fui-Input__contentBefore {
+  color: var(--muted);
+}
+.moon-gate :is(button, a):focus-visible,
+.moon-gate .gate-fields .fui-Input:focus-within,
+.identity-card input:focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+.moon-gate .gate-hint {
+  min-height: var(--hint);
+  padding: 10px 1px 12px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 21px;
+}
+
+.moon-gate .gate-hint .lake-feedback {
   margin: 0;
 }
-.lake-sheet .fui-MessageBarBody {
-  overflow-wrap: anywhere;
+.moon-gate .gate-hint .fui-MessageBar {
+  background: transparent;
+  color: var(--label);
+  padding: 0;
+  border: 0;
+}
+.moon-gate .gate-hint .fui-MessageBar__body {
+  color: inherit;
+}
+.moon-gate .gate-hint .lake-feedback:has(.fui-MessageBar__icon) {
+  color: var(--danger);
+}
+.moon-gate .fui-Field__validationMessage,
+.moon-gate p[role="alert"],
+.identity-card .error {
+  color: var(--danger) !important;
+}
+.moon-gate .moon-action,
+.identity-card form > .btn > button[type="submit"] {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100% !important;
   min-width: 0;
-  white-space: normal;
+  background: var(--button) !important;
+  color: var(--on) !important;
+  border: 1px solid #ffffff40 !important;
+  border-radius: 15px !important;
+  min-height: var(--control) !important;
+  font: 600 16px / 1.5 var(--face) !important;
+  padding: 8px 12px !important;
+  box-shadow: inset 0 1px #ffffff38, 0 5px 22px #41369f22;
+  transition: filter .12s;
 }
-.lake-sheet footer .fui-Button {
-  min-width: 0;
-  white-space: nowrap;
+.moon-gate .moon-action:enabled:hover,
+.identity-card button[type="submit"]:enabled:hover {
+  filter: brightness(1.09);
 }
-@media (max-width: 760px) {
-  .lake-settings {
-    padding: 0;
-  }
-  .lake-sheet {
-    height: 100dvh;
-    max-height: 100dvh;
-    max-width: 100vw;
-    border: 0;
-    border-radius: 0;
-    padding: max(10px, env(safe-area-inset-top)) env(safe-area-inset-right)
-      max(10px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
-  }
-  .lake-sheet header,
-  .lake-sheet footer {
-    padding: 8px 12px;
-    gap: 6px;
-  }
-  .lake-sheet header h2 {
-    font-size: 18px;
-  }
-  .lake-layout nav {
-    width: 100%;
-  }
-  .lake-layout nav button > svg:last-child {
-    margin-left: auto;
-  }
-  .lake-edit {
-    padding: 16px;
-  }
-  .lake-sheet .fui-Button,
-  .lake-edit .fui-Input {
-    min-height: 48px;
-  }
-  .lake-sheet footer button {
-    font-size: 14px;
-    padding-inline: 10px;
-  }
-  .lake-edit input {
-    font-size: 16px;
-  }
+.moon-gate .moon-action:disabled,
+.identity-card button[type="submit"]:disabled {
+  opacity: 0.66 !important;
 }
-@media (max-height: 500px) {
-  .lake-settings {
-    padding-block: 0;
-  }
-  .lake-sheet {
-    max-height: 100dvh;
-    overflow: auto;
-  }
-  .lake-layout {
-    flex: none;
-    min-height: 0;
-  }
-  .lake-layout nav,
-  .lake-edit,
-  .lake-sheet .lake-feedback {
-    max-height: none;
-    overflow: visible;
+.moon-gate .moon-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 8px;
+  min-height: var(--touch);
+}
+.moon-gate .moon-foot svg {
+  font-size: 18px;
+}
+.moon-gate .moon-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.moon-gate .moon-status > span {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid;
+  border-top-color: transparent;
+  animation: gate-spin 1s linear infinite;
+}
+@keyframes gate-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
-@media (max-width: 850px), (max-aspect-ratio: 1 / 1) {
-  .moon-gate,
-  body:has(main.public-page) {
-    --desk: min(100%, 438px);
-    --hero: max(
-      calc(155px + env(safe-area-inset-top)),
-      calc(100svh - 462px - max(24px, env(safe-area-inset-bottom)))
-    );
-    --scene: max(101vw, calc(var(--hero) * 2.035));
+@keyframes gate-in {
+  from {
+    opacity: 0.5;
   }
-  .moon-gate,
-  body main.public-page.ui-shell {
-    flex-direction: column !important;
-    justify-content: flex-start !important;
-    align-items: center !important;
-    padding: var(--hero) max(16px, env(safe-area-inset-right))
-      max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)) !important;
-  }
-  .moon-view,
-  body main.public-page:before {
-    position: absolute;
-    top: min(0px, calc(var(--hero) - var(--scene) * 0.493));
-    left: min(0px, calc(50vw - var(--scene) * 0.269));
-    mask-image: linear-gradient(black 83%, transparent);
-  }
-  .moon-panel {
-    --space: clamp(18px, 6vw, 26px);
-    --row: 76px;
-    --gap: 14px;
-    border-radius: 22px;
-    outline-offset: 3px;
-  }
-  .moon-heading {
-    min-height: 50px;
-    gap: 12px;
-    margin-bottom: 18px;
-  }
-  .moon-heading img {
-    width: 47px;
-    height: 47px;
-    border-radius: 14px;
-  }
-  .moon-heading h1 {
-    font-size: clamp(21px, 6.28vw, 27px);
-    letter-spacing: -.7px;
-  }
-  .moon-heading p {
-    font-size: 12px;
-  }
-  .moon-stars {
-    width: 40px;
-  }
-  .moon-panel .moon-tabs {
-    margin-bottom: 18px;
-  }
-  .moon-panel .moon-tabs [role="tab"],
-  .moon-foot .fui-Button {
-    min-height: 48px;
-  }
-  .moon-foot {
-    margin: 6px 0 -10px;
-  }
-  .moon-welcome {
-    gap: 8px;
-  }
-  .moon-welcome svg {
-    width: 54px;
-  }
-  .moon-welcome h2 {
-    font-size: 16px;
-  }
-  .moon-welcome p {
-    font-size: 12.5px;
-  }
-  .moon-pair .fui-Input input {
-    font-size: 16px;
-  }
-  .moon-pair .lake-test {
-    padding: 0 10px;
-  }
-  .moon-form .moon-action {
-    min-height: 48px;
-    margin-top: 16px;
-  }
-  body main.public-page .page-column .public-card {
-    padding: 23px !important;
-    border-radius: 24px !important;
-  }
-  body main.public-page .login-card .head:before {
-    width: 46px;
-    height: 46px;
+  to {
+    opacity: 1;
   }
 }
-@media (max-width: 382px) {
-  .moon-stars,
-  .moon-pair .fui-Input svg {
-    display: none;
-  }
-  .moon-welcome svg {
-    width: 42px;
-  }
-}
-@media (max-height: 520px) and (orientation: landscape) {
-  .moon-gate,
-  body main.public-page.ui-shell {
-    padding-block: 24px !important;
-  }
+.moon-gate .moon-new:not([hidden]) .fui-Field,
+.identity-card .admin-password-field {
+  animation: gate-in .12s ease-out;
 }
 @media (prefers-reduced-motion: reduce) {
-  .moon-gate *,
-  .moon-gate *:before,
-  .moon-gate *:after,
-  .lake-settings,
-  .lake-settings *,
-  body main.public-page .public-card {
+  .moon-gate * {
     animation: none !important;
     transition: none !important;
   }
-  .moon-world {
-    transform: none !important;
+  .moon-gate .gate-motion {
+    visibility: hidden;
   }
 }
 @media (forced-colors: active) {
-  .moon-tabs [aria-selected="true"] {
+  .moon-gate .moon-view {
+    display: none;
+  }
+  .moon-gate button,
+  .moon-gate input,
+  .moon-gate [aria-selected="true"] {
+    border: 1px solid ButtonText !important;
+  }
+  .moon-gate [aria-selected="true"] {
     outline: 2px solid Highlight;
   }
-  .moon-view,
-  body main.public-page:before {
+  .moon-gate .gate-motion {
     display: none;
   }
 }
 
-.moon-gate {
-  align-items: flex-start;
-  padding-top: max(32px, calc((100svh - 524px) / 2));
+/* Rauthy still renders and submits its own form, including MFA and passkeys. */
+body:has(main.public-page) {
+  display: block !important;
+  min-width: 0 !important;
 }
-@media (max-width: 850px), (max-aspect-ratio: 1 / 1) {
-  .moon-gate {
-    align-items: center;
-    padding-top: var(--hero);
+body main.public-page:not(.moon-gate) {
+  background: linear-gradient(165deg, #14193a, #313e78) !important;
+  min-height: 100svh;
+}
+body main.public-page:not(.moon-gate) .public-card {
+  border-radius: 24px;
+}
+body main.public-page.moon-gate {
+  gap: 0 !important;
+  max-height: none !important;
+  overflow: visible !important;
+  flex-direction: row !important;
+}
+.moon-gate .page-column {
+  display: block !important;
+  gap: 0 !important;
+  max-width: 100% !important;
+}
+.moon-gate.gate-desktop .page-column {
+  margin: 0 !important;
+}
+.moon-gate .public-card.identity-card {
+  display: block !important;
+  border: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  background: none !important;
+  overflow: visible !important;
+  color: var(--label) !important;
+}
+.identity-steps {
+  justify-content: space-around;
+  list-style: none;
+  color: var(--muted);
+  font: 500 14px / 1.4 var(--face);
+}
+.identity-steps li {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: auto;
+}
+.identity-steps li:before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.4;
+}
+.identity-steps [aria-current] {
+  color: var(--accent);
+  font-weight: 600;
+}
+.identity-steps [aria-current]:before {
+  opacity: 1;
+  box-shadow: 0 0 0 5px var(--hover);
+}
+.gate-mobile .gate-caption {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.gate-mobile .identity-steps {
+  position: relative;
+  z-index: 1;
+}
+.moon-gate .gate-motion:empty:before {
+  content: "";
+  width: 12px;
+  height: 16px;
+  border-inline: 4px solid currentColor;
+  box-sizing: border-box;
+}
+.moon-gate .gate-motion[data-paused="true"]:empty:before {
+  border: 8px solid transparent;
+  border-left: 13px solid currentColor;
+  width: 0;
+  height: 0;
+  margin-left: 10px;
+}
+.identity-card > .head,
+.identity-card.standard-step .public-divider {
+  display: none !important;
+}
+.identity-card.standard-step form,
+.identity-card.standard-step form > div:first-of-type,
+.identity-card.standard-step .admin-input-field,
+.identity-card.standard-step .admin-password-field {
+  display: block !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  gap: 0 !important;
+  padding: 0 !important;
+  width: 100% !important;
+}
+.identity-card.standard-step form > div:first-of-type,
+.identity-card.standard-step .admin-password-field {
+  min-height: calc(26px + var(--control) + var(--hint)) !important;
+}
+.identity-card.standard-step.password-step form > div:first-of-type:not(.admin-password-field) {
+  display: none !important;
+}
+.identity-card .label {
+  display: flex !important;
+  align-items: center;
+  height: 22px !important;
+  margin: 0 0 4px !important;
+  padding: 0 !important;
+}
+.identity-card form input:not([hidden]) {
+  box-sizing: border-box !important;
+}
+.identity-card .admin-password-field .input-row {
+  position: relative;
+}
+.identity-card form input[name="password"] {
+  padding-right: 50px !important;
+}
+.identity-card .admin-password-field .input-row button {
+  color: var(--accent) !important;
+  min-width: var(--touch) !important;
+  min-height: var(--touch) !important;
+}
+.identity-card .error {
+  position: static !important;
+  display: block !important;
+  line-height: 21px !important;
+  margin: 8px 0 0 !important;
+  font: 400 14px / 21px var(--face) !important;
+}
+.identity-card.standard-step form > .btn {
+  margin: 0 !important;
+  padding: 0 !important;
+  display: block !important;
+  width: 100% !important;
+}
+.identity-card.standard-step .providers {
+  margin: 8px 0 0 !important;
+  gap: 0 !important;
+}
+.identity-card .providers button,
+.moon-gate .preferences button {
+  color: var(--accent) !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  min-height: var(--touch) !important;
+  min-width: var(--touch) !important;
+}
+.identity-card .providers button:hover,
+.moon-gate .preferences button:hover {
+  background: var(--hover) !important;
+}
+.moon-gate .preferences {
+  display: flex !important;
+  justify-content: center !important;
+  margin: 0 !important;
+  gap: 8px;
+}
+.moon-gate .preferences svg,
+.identity-card button svg {
+  color: inherit !important;
+}
+.moon-gate .identity-card button .children {
+  color: inherit !important;
+  font: inherit !important;
+}
+.moon-gate .identity-card .providers .flex {
+  color: var(--accent);
+}
+.moon-gate
+  .identity-card
+  :is(.admin-input-field, .admin-password-field)
+  input[aria-invalid="true"] {
+  border-color: var(--danger) !important;
+}
+
+.identity-card > .name {
+  display: none !important;
+}
+html:has(.moon-gate) {
+  scrollbar-gutter: auto !important;
+}
+
+body:has(.moon-gate) {
+  scrollbar-gutter: auto !important;
+}
+.moon-gate .page-column .preferences {
+  margin-top: 8px !important;
+}
+.moon-gate .page-column:has(.standard-step .providers) .preferences {
+  justify-content: flex-end !important;
+  margin-top: calc(-1 * var(--touch)) !important;
+}
+.moon-gate .identity-card.standard-step .providers {
+  align-items: flex-start !important;
+}
+.moon-gate .identity-card.standard-step .providers .btn {
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.moon-gate .identity-card.standard-step .providers button {
+  margin: 0 !important;
+  max-width: 100% !important;
+  padding: 0 12px !important;
+}
+.identity-card.standard-step .providers .btn button .children {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.moon-gate .gate-fields .fui-Field label {
+  display: block;
+  min-height: 22px !important;
+  height: auto !important;
+}
+
+.moon-gate .moon-tabs [role="tab"] span {
+  color: inherit !important;
+}
+.moon-gate .moon-tabs [role="tab"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.moon-gate .moon-form:has(.moon-new) .gate-fields {
+  min-height: calc(26px + var(--control) + var(--hint));
+  margin-bottom: 0;
+  align-content: start;
+}
+.moon-gate .gate-fields .fui-Field__validationMessage {
+  font: 500 13px / 18px var(--face);
+  margin: 0;
+}
+.moon-gate .gate-fields .fui-Field__validationMessageIcon {
+  color: var(--danger);
+}
+.moon-gate .gate-fields .fui-Field__validationMessageIcon svg {
+  vertical-align: middle;
+}
+.moon-gate .identity-card.standard-step.password-step {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(42px, auto) minmax(calc(var(--hint) - 42px), auto) auto;
+  gap: 0 !important;
+}
+.identity-card.standard-step.password-step form {
+  display: contents !important;
+}
+.identity-card.standard-step.password-step form .admin-password-field {
+  grid-area: 1 / 1;
+  min-height: calc(var(--control) + 26px) !important;
+}
+.identity-card.standard-step.password-step .errMsg {
+  grid-area: 2 / 1;
+  align-self: center;
+  color: var(--danger) !important;
+  font: 500 14px / 20px var(--face);
+  margin: 0 !important;
+}
+.identity-card.standard-step.password-step .forgotten {
+  grid-area: 3 / 1;
+  align-self: start;
+  margin: 0 !important;
+}
+.identity-card.standard-step.password-step .forgotten button {
+  color: var(--accent) !important;
+  min-height: var(--touch);
+}
+.identity-card.standard-step.password-step form > .btn:has(button[type="submit"]) {
+  grid-area: 4 / 1;
+}
+.identity-card.standard-step.password-step .providers {
+  grid-area: 5 / 1;
+}
+.moon-gate .identity-card.standard-step .providers {
+  width: fit-content !important;
+  max-width: 100% !important;
+}
+.moon-gate .page-column:has(.standard-step .providers) .preferences {
+  width: fit-content !important;
+  margin-left: auto !important;
+}
+@media (max-width: 370px) {
+  .moon-gate .page-column:has(.standard-step .providers) .preferences {
+    margin-top: 4px !important;
+    margin-inline: auto !important;
+  }
+  .moon-gate .identity-card.standard-step .providers {
+    margin-inline: auto !important;
+  }
+}
+.moon-gate .gate-fields .fui-Input__contentAfter {
+  margin-left: auto;
+}
+.moon-gate .gate-fields .fui-Input input {
+  flex: 1;
+}
+.gate-mobile .moon-form,
+.gate-mobile .identity-card,
+.gate-mobile .preferences,
+.gate-mobile .gate-brand,
+.gate-mobile .identity-steps {
+  z-index: auto;
+}
+.gate-mobile .moon-view {
+  z-index: -1;
+}
+.gate-mobile .phone-back {
+  position: relative;
+  z-index: 3;
+}
+.gate-mobile .moon-gate .gate-motion {
+  z-index: 4;
+}
+.moon-gate .gate-fields .fui-Input input {
+  scroll-margin-block: 80px;
+}
+
+.moon-gate .moon-tabs [role="tab"] * {
+  color: inherit !important;
+}
+.moon-gate .gate-fields .fui-Field__validationMessage {
+  padding: 0 2px;
+}
+.moon-gate .moon-form .gate-fields .fui-Field .fui-Input:has([aria-invalid="true"]) {
+  border-color: var(--danger) !important;
+}
+.moon-gate .moon-form .gate-fields .fui-Field .fui-Input__contentBefore {
+  margin-inline-end: 6px;
+}
+.moon-gate .gate-hint .fui-MessageBar__body,
+.moon-gate .gate-hint .fui-MessageBar__icon {
+  color: inherit;
+}
+.moon-gate .gate-fields .fui-Input__contentAfter {
+  flex: none;
+}
+.gate-mobile.moon-gate {
+  --hint: 108px;
+}
+.gate-desktop.moon-gate {
+  --hint: 104px;
+}
+
+.moon-gate .preferences button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .forgotten button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .providers button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .error,
+.moon-gate .identity-card .errMsg * {
+  color: var(--danger) !important;
+}
+.moon-gate .identity-card .forgotten button {
+  min-height: var(--touch) !important;
+}
+@media (min-width: 540px) and (orientation: landscape) and (max-height: 549px) {
+  .gate-mobile .identity-card.standard-step .providers {
+    position: fixed;
+    left: calc(23vw - 60px);
+    bottom: max(10px, env(safe-area-inset-bottom));
+    background: #10143ebd;
+    border-radius: 24px;
+  }
+  .gate-mobile .page-column:has(.standard-step) .preferences {
+    position: fixed;
+    left: calc(43vw - 120px);
+    top: max(14px, env(safe-area-inset-top));
+    margin: 0 !important;
+    background: #10143ebd;
+    border-radius: 24px;
   }
 }

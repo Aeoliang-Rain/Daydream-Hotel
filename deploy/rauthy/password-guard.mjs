@@ -24,10 +24,24 @@ const upstream = process.env.RAUTHY_HTTP_ADDRESS ?? "http://rauthy:8080";
 const writes = new Set(["POST", "PUT", "PATCH"]);
 const themePath = "/auth/v1/assets/miantsuki/";
 const files = new Map(
-  ["entry.css", "hotel.svg", "sky.svg", "icon.svg"].map((name) => [
+  [
+    "entry.css",
+    "hotel.svg",
+    "sky.svg",
+    "icon.svg",
+    "gate/desktop.css",
+    "gate/mobile.css",
+    "gate/mobile.mjs",
+    "gate/desktop.mjs",
+    "gate/identity.mjs",
+  ].map((name) => [
     themePath + name,
     {
-      type: name.endsWith("css") ? "text/css" : "image/svg+xml",
+      type: name.endsWith(".mjs")
+        ? "text/javascript"
+        : name.endsWith("css")
+          ? "text/css"
+          : "image/svg+xml",
       name,
     },
   ]),
@@ -55,7 +69,7 @@ export function guard() {
         res.writeHead(200, {
           "content-type": asset.type,
           "x-content-type-options": "nosniff",
-          "cache-control": "public,max-age=300",
+          "cache-control": "no-cache",
         });
         return res.end(data);
       }
@@ -127,9 +141,18 @@ export function guard() {
               parts.push(chunk);
             });
             reply.on("end", () => {
+              const login = path === "/auth/v1/oidc/authorize";
+              const platform = process.env.PLATFORM_ORIGIN || process.env.APP_ORIGIN;
+              const origin = platform ? new URL(platform).origin : "";
+              const entry = login
+                ? `<meta name="hotel-platform" content="${origin}"><script type="module" src="${themePath}gate/identity.mjs"></script>`
+                : "";
               const html = Buffer.concat(parts)
                 .toString("utf8")
-                .replace("</head>", `<link rel="stylesheet" href="${themePath}entry.css"></head>`);
+                .replace(
+                  "</head>",
+                  `<link rel="stylesheet" href="${themePath}entry.css">${entry}</head>`,
+                );
               const out = {
                 ...reply.headers,
                 "cache-control": "no-store",

@@ -442,13 +442,21 @@ async function saveAndLogin(
     // bindNativeHost reconciles the new generation with the root observer.
     if (loginStates.get(host) === attempt) publishLogin(host);
   } catch (error) {
-    if (loginStates.get(host) === attempt)
-      publishLogin(host, {
-        generation: current,
-        pending: false,
-        registering: !!registration,
-        error: loginErrorMessage(error),
+    if (loginStates.get(host) !== attempt) return;
+    if (errorCodeOf(error) === "LOGIN_CANCELLED") {
+      publishLogin(host);
+      requestAnimationFrame(() => {
+        if (!loginStates.get(host))
+          document.getElementById("platform")?.focus({ preventScroll: true });
       });
+      return;
+    }
+    publishLogin(host, {
+      generation: current,
+      pending: false,
+      registering: !!registration,
+      error: loginErrorMessage(error),
+    });
   }
 }
 
@@ -1413,11 +1421,12 @@ function ConnectionSettings({
             canSubmit={!oldHttpUnconfirmed && !!form.platform.trim()}
             address={address}
             primary={probeResult?.registrationPolicy === "open" ? "登录或注册" : "登录"}
+            feedback={!showAdvanced && feedback}
             advanced={advancedButton}
             submit={(element) => void handlePrimary(element)}
           />
         )}
-        {!showAdvanced && feedback}
+        {signedIn && !showAdvanced && feedback}
       </div>
       {draft && (
         <AdvancedConnection

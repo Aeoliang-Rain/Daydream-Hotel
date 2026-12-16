@@ -1,0 +1,154 @@
+#land {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  z-index: 0;
+  background: linear-gradient(#111744, #464b97 34%, #de9baa 64%, #293873 86%, #171639);
+  pointer-events: none;
+}
+#land #frame {
+  position: absolute;
+  transform-origin: 0 0;
+  overflow: visible;
+  width: 1600px;
+  height: 1000px;
+  perspective: 1500px;
+  perspective-origin: 420px 490px;
+}
+#land #frame canvas,
+#land #frame img,
+#land .skyfx {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+#land #frame > .near {
+  transition: transform .85s ease-out;
+  transform: translate3d(var(--nx, 0px), var(--ny, 0px), 18px);
+}
+#land #frame > .inn {
+  transition: transform .72s ease-out;
+  transform: translate3d(var(--x, 0px), var(--y, 0px), 4px);
+}
+#land:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 48%, #13173d30 73%, #151c4140);
+}
+#land .spark {
+  position: absolute;
+  opacity: 0.4;
+  background: #ffe89a;
+  border-radius: 50%;
+  height: 3.2px;
+  width: 3.2px;
+  box-shadow: 0 0 4px 1px #ffde7d, 0 0 13px 4px #ffbb545e;
+  animation: glimmer 5s ease-in-out infinite alternate;
+}
+#land .ripple {
+  position: absolute;
+  height: 1.8px;
+  border-radius: 100%;
+  background: #ffdda0;
+  animation: glimmer 2.6s ease-in-out infinite alternate;
+}
+@keyframes glimmer {
+  from {
+    opacity: 0.04;
+    transform: translate3d(-3px, 2px, 0);
+  }
+  to {
+    opacity: 0.94;
+    transform: translate3d(5px, -2px, 0);
+  }
+}
+
+.gate-desktop.moon-gate {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  padding: max(32px, (100svh - 532px) / 2) max(6vw, (100vw - 1410px) / 2) 32px 24px;
+  --hint: 100px;
+}
+.gate-desktop :is(.moon-panel, .page-column) {
+  width: min(100%, clamp(408px, 36vw, 474px));
+  padding: 32px 32px 18px;
+  background: linear-gradient(156deg, #fffefd 55%, #f2f1ff);
+  border-radius: 28px;
+  box-shadow: 0 24px 76px #12163766;
+  outline: 1px solid #ffebcfaa;
+  outline-offset: 5px;
+}
+.gate-desktop .gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+}
+.gate-desktop .gate-brand img {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+}
+.gate-desktop .gate-brand h1 {
+  font: 700 clamp(22px, 2vw, 28px) / 1.2 Georgia, serif;
+  color: var(--label);
+  letter-spacing: -.035em;
+}
+.gate-desktop .gate-brand p {
+  font: 600 13px / 20px var(--face);
+  letter-spacing: .16em;
+  color: var(--accent);
+  margin-top: 4px;
+}
+.gate-desktop .gate-motion {
+  margin-left: auto;
+}
+.desk-path {
+  margin: 20px 0 13px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+.desk-caption {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.desk-caption h2 {
+  font: 600 22px / 1.4 var(--face);
+  color: var(--label);
+}
+@media (max-width: 850px) {
+  .gate-desktop.moon-gate {
+    justify-content: center;
+    padding-inline: 16px;
+  }
+  .gate-desktop :is(.moon-panel, .page-column) {
+    padding-inline: 20px;
+  }
+}
+@media (max-width: 410px) {
+  .gate-desktop .gate-brand img {
+    display: none;
+  }
+}
+@media (prefers-color-scheme: dark) {
+  .gate-desktop.moon-gate {
+    --surface: #222741;
+    --label: #f0eeff;
+    --line: #717a9b;
+    --muted: #c6cbe8;
+    --accent: #ccc6ff;
+    --hover: #a6a2ff27;
+    --danger: #ffb5bf;
+  }
+  .gate-desktop :is(.moon-panel, .page-column) {
+    background: linear-gradient(156deg, #171a33, #212345);
+  }
+}

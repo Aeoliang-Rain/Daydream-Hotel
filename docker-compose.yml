@@ -128,6 +128,8 @@ services:
     image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
     pull_policy: never
     entrypoint: ["node", "/app/apps/api/password-guard.mjs"]
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?required}
     healthcheck: { disable: true }
     user: node
     read_only: true
@@ -139,6 +141,7 @@ services:
       - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
     volumes:
       - ./deploy/rauthy/password-guard.mjs:/app/apps/api/password-guard.mjs:ro
+      - ./deploy/rauthy/gate:/app/apps/api/gate:ro
       - ./deploy/rauthy/entry.css:/app/apps/api/entry.css:ro
       - ./deploy/rauthy/hotel.svg:/app/apps/api/hotel.svg:ro
       - ./deploy/rauthy/icon.svg:/app/apps/api/icon.svg:ro

@@ -197,6 +197,7 @@ export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
         sql`DELETE FROM oidc_transactions WHERE state_digest=${digest(state)}
  AND binding_digest=${digest(binding)} AND instance_id=${config.instanceId} AND oidc_issuer=${config.oidcIssuerUrl} AND expires_at>clock_timestamp() RETURNING *`,
       );
+      if (tx && !code && c.req.query("error") === "access_denied") return c.redirect("/", 303);
       if (!tx || !code || (iss !== undefined && iss !== config.oidcIssuerUrl)) throw rejected();
       const meta = await discover(config);
       const pair = await request(authEndpoint(config, meta.token_endpoint), {

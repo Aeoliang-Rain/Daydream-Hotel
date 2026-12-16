@@ -749,7 +749,7 @@ fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
 }
 
 fn completion_page() -> ResponseMsg {
-    page(200, "正在登录", "已收到验证结果，请返回应用查看登录状态。")
+    page(200, "正在登录", "正在建立会话，请稍候。")
 }
 
 fn error_page(status: u16) -> ResponseMsg {
@@ -891,7 +891,8 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
                     .any(|(key, value)| key == "error" && value == "access_denied")
             });
             let sender = inner.reply.lock().ok().and_then(|mut r| r.take());
-            let _ = write_response(&mut stream, error_page(400)).await;
+            let response = if denied { page(200, "正在返回", "白日梦酒店") } else { error_page(400) };
+            let _ = write_response(&mut stream, response).await;
             if let Some(sender) = sender {
                 let _ = sender.send(Err(if denied {
                     "LOGIN_CANCELLED"

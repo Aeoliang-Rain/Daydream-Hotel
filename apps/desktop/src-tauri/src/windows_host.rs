@@ -58,11 +58,10 @@ impl ParentSurface {
   self.bounds()?;
   let window=tao::window::WindowBuilder::new()
    .with_title(title).with_parent_window(self.hwnd).with_skip_taskbar(true)
-   .with_visible(false).with_resizable(false).with_minimizable(false).with_maximizable(false)
+   .with_decorations(title != channel::AUTH_WINDOW_TITLE).with_visible(false).with_resizable(false).with_minimizable(false).with_maximizable(false)
    .build(event_loop).map_err(|_|DENY)?;
   self.fit(&window,true)?;
-  window.set_visible(true);
-  window.set_focus();
+  if title != channel::AUTH_WINDOW_TITLE { window.set_visible(true); window.set_focus(); }
   Ok(window)
  }
  fn fit(&self,window:&tao::window::Window,first:bool)->Res<()>{
@@ -944,6 +943,8 @@ fn auth_window() -> Res<()> {
     let mut context = wry::WebContext::new(Some(profile));
     let loop_ = tao::event_loop::EventLoop::new();
     let window=parent.open(&loop_,channel::AUTH_WINDOW_TITLE)?;
+    let painted = Arc::new(AtomicBool::new(false));
+    let ready = painted.clone();
     let view = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(false)
         .with_navigation_handler(move |target| navigation(&target))
@@ -979,6 +980,7 @@ fn auth_window() -> Res<()> {
                 let loaded = sender.as_ref().is_some_and(|sender| {
                     source(sender).is_ok_and(|uri| is_callback(&uri, &callback_check))
                 });
+                ready.store(true, Ordering::SeqCst);
                 if loaded
                     || (!cancel_check.load(Ordering::SeqCst)
                         && callback_done.load(Ordering::SeqCst))
@@ -992,7 +994,8 @@ fn auth_window() -> Res<()> {
         .map_err(|_| DENY)?;
     }
     view.load_url(url).map_err(|_| DENY)?;
-    let _ = window.set_focus();
+    let opened = std::time::Instant::now();
+    let mut visible = false;
     let mut cancel_started: Option<std::time::Instant> = None;
     let mut cancel_sent = false;
     let mut drain_started: Option<std::time::Instant> = None;
@@ -1020,6 +1023,12 @@ fn auth_window() -> Res<()> {
                     cancel_started = Some(now);
                 }
             }
+        }
+        if !visible && !callback_watch.load(Ordering::SeqCst)
+            && (painted.load(Ordering::SeqCst) || opened.elapsed() >= Duration::from_secs(5)) {
+            window.set_visible(true);
+            window.set_focus();
+            visible = true;
         }
         if cancel_started.is_some() && !cancel_sent && entry_ready.load(Ordering::SeqCst) {
             cancel_sent = true;

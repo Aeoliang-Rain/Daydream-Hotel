@@ -308,6 +308,71 @@ describe("UI 轨回归", () => {
     expect(startOidcLogin).toHaveBeenCalledTimes(1);
   });
 
+  it("身份验证主动返回时恢复服务器焦点，不显示失败提示", async () => {
+    const saved = { ...snapshot(), connectionGeneration: 2 };
+    let active = snapshot();
+    const startOidcLogin = vi.fn(async () => {
+      throw { code: "LOGIN_CANCELLED" };
+    });
+    hostState.current = {
+      getConnectionSnapshot: async () => active,
+      probeInstance: async () => ({
+        ok: true,
+        instanceId: saved.instanceId,
+        discoveredServices: saved.profile.services,
+        oidcIssuerUrl: saved.profile.oidcIssuerUrl,
+        checks: { platform: { status: "ok" }, auth: { status: "ok" }, git: { status: "ok" } },
+      }),
+      saveInstanceProfile: async () => {
+        active = saved;
+        return saved;
+      },
+      startOidcLogin,
+    };
+    render(<Connection signedIn={false} />);
+    const address = await screen.findByDisplayValue("https://app.example.com");
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    await waitFor(() => expect(startOidcLogin).toHaveBeenCalledOnce());
+    await waitFor(() => expect(document.activeElement).toBe(address));
+    expect(screen.queryByText("已取消登录")).toBeNull();
+    expect(screen.queryByText(/正在等待身份验证/)).toBeNull();
+  });
+  it("移动端横竖屏保持独立入口，验证就地提示，返回清除密码", async () => {
+    const agent = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Android");
+    try {
+      const save = vi.fn();
+      hostState.current = {
+        getConnectionSnapshot: async () => snapshot(),
+        saveInstanceProfile: save,
+      };
+      const ui = render(<Connection signedIn={false} />);
+      await screen.findByDisplayValue("https://app.example.com");
+      expect(ui.container.querySelector(".gate-mobile")).toBeTruthy();
+      expect(ui.container.querySelector(".gate-desktop")).toBeNull();
+      expect(screen.getByRole("heading", { name: "白日梦酒店" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("tab", { name: "受邀注册" }));
+      const next = () => fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+      const change = (placeholder: string, value: string) =>
+        fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
+      next();
+      expect(screen.getByText("请输入完整的 43 位邀请码。")).toBeTruthy();
+      change("43 位一次性邀请码", "a".repeat(43));
+      next();
+      change("2–32 位字母、数字、_ 或 -", "demo");
+      change("name@example.com", "guest@example.com");
+      window.dispatchEvent(new Event("resize"));
+      next();
+      change("15–128 个字符", "examplePassword!1");
+      fireEvent(window, new Event("daydream-back", { cancelable: true }));
+      expect(screen.getByDisplayValue("guest@example.com").closest("[hidden]")).toBeNull();
+      expect((screen.getByPlaceholderText("15–128 个字符") as HTMLInputElement).value).toBe("");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByDisplayValue("a".repeat(43)).closest("[hidden]")).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      agent.mockRestore();
+    }
+  });
   it("导航抽屉提供四个入口且不含主题切换，点击可导航", async () => {
     function LocationProbe() {
       return <output data-testid="path">{useLocation().pathname}</output>;
