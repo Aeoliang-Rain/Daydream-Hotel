@@ -502,11 +502,30 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   const themeState = `(()=>{const e=document.querySelector(".dh-surface");const s=getComputedStyle(e);
     return [e.dataset.theme,...["colorBrandBackground","colorNeutralBackground1","colorNeutralForeground1","fontFamilyBase","borderRadiusMedium","shadow4"].map(k=>s.getPropertyValue("--"+k).trim())]})()`;
   async function settings(section) {
-    const selector = `#tab-settings-${section}`;
-    await poll(() => evaluate(`!!document.querySelector("${selector}")`));
-    await evaluate(`document.querySelector("${selector}").click()`);
+    const value = JSON.stringify(`settings-${section}`);
     await poll(() =>
-      evaluate(`document.querySelector("${selector}").getAttribute("aria-selected")==="true"`),
+      evaluate(`(() => {
+        const id = ${value};
+        const tab = document.getElementById("tab-" + id);
+        if (tab) {
+          tab.click();
+          return true;
+        }
+        const select = document.querySelector('select[aria-label="设置分区"]');
+        if (!select || !Array.from(select.options).some(option => option.value === id)) return false;
+        select.value = id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      })()`),
+    );
+    await poll(() =>
+      evaluate(`(() => {
+        const id = ${value};
+        const tab = document.getElementById("tab-" + id);
+        const select = document.querySelector('select[aria-label="设置分区"]');
+        return (tab ? tab.getAttribute("aria-selected") === "true" : select?.value === id)
+          && !!document.getElementById("panel-" + id)?.getClientRects().length;
+      })()`),
     );
   }
   async function chooseTheme(mode) {

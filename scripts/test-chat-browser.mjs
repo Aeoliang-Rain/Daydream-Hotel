@@ -1047,7 +1047,8 @@ try {
     B,
     `(()=>{const d=document.querySelector('details');if(!d)return false;d.open=true;const btn=[...d.querySelectorAll('button')].find(b=>b.textContent.includes('核对 ')&&!b.disabled);if(!btn)return false;btn.click();return true})()`,
   );
-  const digits = 'document.querySelector("output")?.textContent.replace(/ /g,"")';
+  // The connection status is also an output. Only read the peer verification code.
+  const digits = `document.querySelector('output[aria-label="60 位安全码"]')?.textContent.replace(/ /g,"")`;
   await waitFor(B, `(${digits})?.length===60`);
   const previousCode = await B.evaluate(digits);
   await clickButton(B, "确认已核对");
