@@ -12,7 +12,7 @@ import {
   describePlugin,
   registryDigest,
 } from "../packages/contracts/dist/index.js";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe, testPort } from "./test-ports.mjs";
 
 import { sessions } from "./test-sessions.mjs";
 const user = {
@@ -216,8 +216,7 @@ const site = createServer(async (req, res) => {
   res.end(readFileSync(join(useNative ? process.env.TEST_NATIVE_DIR : process.env.TEST_WEB, path)));
 });
 for (const server of [site, trap]) {
-  server.listen(testPort(server === site ? 50 : 52), "127.0.0.1");
-  await once(server, "listening");
+  await listenProbe(server, server === site ? 50 : 52);
 }
 const base = `http://127.0.0.1:${site.address().port}`;
 const browser =

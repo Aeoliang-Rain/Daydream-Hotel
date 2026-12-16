@@ -72,7 +72,13 @@ export async function sessions({ send, evaluate, poll }) {
     ]) {
       if (env.TEST_LOCAL_IDENTITY === "true") {
         await dom(
-          `getComputedStyle(document.body).getPropertyValue("--night").trim().length>0 && document.querySelector(".public-card")?.offsetWidth>0`,
+          `(() => {
+            const root = document.querySelector("main.moon-gate");
+            const card = root?.querySelector(".public-card.identity-card");
+            return !!card?.offsetWidth && !!root.querySelector(".gate-brand")?.offsetWidth &&
+              root.querySelector('.identity-steps [aria-current="step"]')?.textContent === "${type === "email" ? "邮箱" : "密码"}" &&
+              getComputedStyle(root).getPropertyValue("--control").trim().length > 0;
+          })()`,
         );
       }
       const selector = `input[type=${type}][name=${type}]`;

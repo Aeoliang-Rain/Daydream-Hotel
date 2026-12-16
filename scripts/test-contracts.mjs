@@ -1764,7 +1764,7 @@ try {
   assert.equal(testPort(100), 0);
   process.env.DAYDREAM_TEST_PORT_BASE = "41000";
   assert.equal(testPort(999), 41999);
-  for (const offset of [20, 21, 30, 31]) {
+  for (const offset of [20, 21, 30, 31, 50, 52]) {
     const { EventEmitter } = await import("node:events");
     const probe = new EventEmitter();
     const attempts = [];
