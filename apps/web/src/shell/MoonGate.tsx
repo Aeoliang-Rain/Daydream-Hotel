@@ -1,30 +1,76 @@
 import type { InviteRegistration } from "@daydream/contracts";
 import { Input } from "@daydream/ui";
 import { Button, Field, Tab, TabList } from "@fluentui/react-components";
-import { ArrowLeftRegular, ArrowRightRegular, KeyRegular } from "@fluentui/react-icons";
-import { type ReactNode, createContext, useContext, useEffect, useRef, useState } from "react";
-import { DesktopForm, DesktopGate } from "./DesktopGate.js";
-import { MobileForm, MobileGate } from "./MobileGate.js";
+import {
+  ArrowLeftRegular,
+  ArrowRightRegular,
+  KeyRegular,
+  PauseRegular,
+  PlayRegular,
+} from "@fluentui/react-icons";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { mount } from "../../../../deploy/rauthy/gate/scene.mjs";
 import "../../../../deploy/rauthy/entry.css";
 import "./advanced-connection.css";
 
-const Phone = createContext(false);
 export function MoonGate({ children }: { children: ReactNode }) {
-  // A resize or keyboard must never remount an active transaction.
-  const [mobile] = useState(
-    () =>
-      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-      (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)),
-  );
-  const Gate = mobile ? MobileGate : DesktopGate;
+  const root = useRef<HTMLElement>(null);
+  const [still, pause] = useState(false);
+  useLayoutEffect(() => {
+    if (root.current && typeof ResizeObserver === "function") return mount(root.current);
+  }, []);
   return (
-    <Phone.Provider value={mobile}>
-      <Gate>{children}</Gate>
-    </Phone.Provider>
+    <main ref={root} className="moon-gate gate-entry" data-still={still}>
+      <section className="moon-panel" aria-label="白日梦酒店">
+        <header className="gate-brand">
+          <img src="./icons/icon.svg" width={48} height={48} alt="" />
+          <div>
+            <h1>
+              <i />
+              白日梦酒店
+              <i />
+            </h1>
+            <p lang="en">Daydream Hotel</p>
+          </div>
+          <Button
+            type="button"
+            appearance="subtle"
+            className="gate-motion"
+            icon={still ? <PlayRegular /> : <PauseRegular />}
+            aria-label={still ? "继续动效" : "暂停动效"}
+            onClick={() => pause(!still)}
+          />
+        </header>
+        {children}
+      </section>
+    </main>
+  );
+}
+function EntryLayout({ register, step, tabs, fields, back, action, advanced, hint }: Slots) {
+  return (
+    <>
+      <div className="gate-path">{tabs || <span>登录</span>}</div>
+      <div className="gate-title">
+        <h2>{register ? ["使用邀请", "填写账号", "设置密码"][step] : "欢迎回来"}</h2>
+        {back}
+      </div>
+      {fields}
+      {!register && (
+        <div className="gate-hint" aria-live="polite">
+          {hint || "确认服务器地址后，继续验证身份。"}
+        </div>
+      )}
+      {action}
+      <div className="moon-foot">
+        {register && <span>第 {step + 1} 步，共 3 步</span>}
+        {advanced}
+      </div>
+      {register && hint}
+    </>
   );
 }
 
-export type Slots = {
+type Slots = {
   tabs: ReactNode;
   fields: ReactNode;
   back: ReactNode;
@@ -60,7 +106,6 @@ export function EntryForm({
   advanced,
   primary,
 }: EntryProps) {
-  const mobile = useContext(Phone);
   const [invalid, setInvalid] = useState<{ key: string; message: string } | null>(null);
   const [step, setStep] = useState(0);
   const form = useRef<HTMLFormElement>(null);
@@ -98,7 +143,6 @@ export function EntryForm({
       window.removeEventListener("keydown", back);
     };
   });
-  const Layout = mobile ? MobileForm : DesktopForm;
   const tabs = inviteAvailable && (
     <TabList
       aria-label="账号"
@@ -189,7 +233,7 @@ export function EntryForm({
         submit(e.currentTarget);
       }}
     >
-      <Layout
+      <EntryLayout
         register={register}
         step={stage}
         tabs={tabs}

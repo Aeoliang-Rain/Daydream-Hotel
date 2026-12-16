@@ -35,6 +35,7 @@ import {
   MessageBarTitle,
   Radio,
   RadioGroup,
+  Select,
   Spinner,
   Tab,
   TabList,
@@ -320,7 +321,37 @@ export function AccountView({
     if (tabParam === "permissions") setActiveSection("settings-permissions");
   }, [tabParam]);
 
-  const [activeSection, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id);
+  const [section, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id);
+  const activeSection =
+    section === "settings-admin" && me.role !== "admin" ? SETTINGS_SECTIONS[0].id : section;
+  const [vertical, setVertical] = useState(
+    () => window.matchMedia?.("(min-width: 64rem)")?.matches ?? false,
+  );
+  useEffect(() => {
+    const media = window.matchMedia?.("(min-width: 64rem)");
+    if (!media) return;
+    const update = () => setVertical(media.matches);
+    update();
+    media.addEventListener?.("change", update);
+    return () => media.removeEventListener?.("change", update);
+  }, []);
+  const sections = SETTINGS_SECTIONS.filter(
+    (item) => item.id !== "settings-admin" || me.role === "admin",
+  );
+  const panelProps = vertical
+    ? { role: "tabpanel", "aria-labelledby": `tab-${activeSection}` }
+    : { role: "region", "aria-label": sections.find((item) => item.id === activeSection)?.label };
+  const navigationRef = useRef<HTMLDivElement>(null);
+  const navFocused = useRef(false);
+  React.useLayoutEffect(() => {
+    const nav = navigationRef.current;
+    if (!nav) return;
+    const target = vertical
+      ? nav.querySelector<HTMLElement>('[aria-selected="true"]')
+      : nav.querySelector("select");
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (navFocused.current && document.activeElement === document.body) target?.focus();
+  }, [vertical]);
   const [displayName, setDisplayName] = useState(me.displayName);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [hours, setHours] = useState("72");
@@ -510,53 +541,72 @@ export function AccountView({
   }
 
   return (
-    <div className="mx-auto flex h-full min-h-0 w-full max-w-6xl flex-col gap-3">
-      <div className="shrink-0 space-y-1">
+    <div className="dh-settings mx-auto flex h-full min-h-0 w-full max-w-6xl flex-col gap-3">
+      <div className="dh-page-heading shrink-0 space-y-1">
         <h1 className="text-xl font-semibold tracking-[-0.02em]">设置</h1>
-        <p className="text-xs text-muted-foreground">
-          管理个人资料、连接实例、外观、成员、应用权限与开发者工具
-        </p>
       </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row md:items-stretch md:gap-6">
-        <TabList
-          vertical
-          aria-label="设置分区"
-          selectedValue={activeSection}
-          onTabSelect={(_, data) => setActiveSection(String(data.value))}
-          className="-mx-4 flex shrink-0 !flex-row gap-1 overflow-x-auto border-b border-border bg-background px-4 py-2 md:mx-0 md:w-[200px] md:!flex-col md:overflow-visible md:rounded-lg md:border md:bg-card md:p-2"
+      <div className="contents lg:flex lg:min-h-0 lg:flex-1 lg:items-stretch lg:gap-6">
+        <div
+          className="dh-settings-nav shrink-0"
+          ref={navigationRef}
+          onFocus={() => {
+            navFocused.current = true;
+          }}
+          onBlur={() => {
+            navFocused.current = false;
+          }}
         >
-          {SETTINGS_SECTIONS.filter(
-            (item) => item.id !== "settings-admin" || me.role === "admin",
-          ).map((section) => {
-            const Icon = section.icon;
-            return (
-              <Tab
-                key={section.id}
-                value={section.id}
-                id={`tab-${section.id}`}
-                aria-controls={`panel-${section.id}`}
-                icon={<Icon />}
-                className="shrink-0 justify-start text-xs"
-              >
-                {section.label}
-              </Tab>
-            );
-          })}
-        </TabList>
-
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto md:pr-1">
-          {activeSection === "settings-profile" && (
-            <section
-              id="panel-settings-profile"
-              role="tabpanel"
-              aria-labelledby="tab-settings-profile"
-              className="space-y-3"
+          {vertical ? (
+            <TabList
+              vertical
+              aria-label="设置分区"
+              selectedValue={activeSection}
+              onTabSelect={(_, data) => setActiveSection(String(data.value))}
+              className="dh-settings-tabs shrink-0"
             >
+              {sections.map((section) => {
+                const Icon = section.icon;
+                return (
+                  <Tab
+                    key={section.id}
+                    value={section.id}
+                    id={`tab-${section.id}`}
+                    aria-controls={section.id === activeSection ? `panel-${section.id}` : undefined}
+                    icon={<Icon />}
+                    className="shrink-0 justify-start"
+                  >
+                    {section.label}
+                  </Tab>
+                );
+              })}
+            </TabList>
+          ) : (
+            <Select
+              className="dh-settings-select"
+              aria-label="设置分区"
+              value={activeSection}
+              onChange={(_, data) => setActiveSection(data.value)}
+            >
+              {sections.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </Select>
+          )}
+        </div>
+
+        <div
+          key={activeSection}
+          className="dh-settings-panel min-h-0 min-w-0 flex-1 overflow-y-auto md:pr-1"
+        >
+          {activeSection === "settings-profile" && (
+            <section id="panel-settings-profile" {...panelProps} className="space-y-3">
               <SectionHeading title="个人资料" description="管理头像、显示昵称与账号身份信息。" />
               <Card className="p-4">
                 <CardContent className="space-y-4 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3.5">
+                    <div className="flex min-w-0 items-center gap-3.5">
                       <MemberAvatar
                         displayName={me.displayName}
                         avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
@@ -570,15 +620,8 @@ export function AccountView({
                             {me.role === "admin" ? "平台管理员" : "成员"}
                           </Badge>
                         </div>
-                        <p className="text-xs text-muted-foreground">
-                          角色：{me.role === "admin" ? "平台管理员 (admin)" : "受邀成员 (member)"}
-                        </p>
                       </div>
                     </div>
-                    <Badge variant="secondary">
-                      <ShieldCheck width={13} height={13} />
-                      <span>账号与安全</span>
-                    </Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -616,15 +659,16 @@ export function AccountView({
                   )}
                   <form
                     onSubmit={(event) => void handleSaveDisplayName(event)}
-                    className="flex flex-wrap items-end gap-2 sm:flex-nowrap"
+                    className="flex max-w-xl flex-wrap items-end gap-2"
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
+                    <div className="min-w-0 flex-1 basis-44 space-y-1">
                       <label htmlFor="profile-display-name" className="block text-xs font-medium">
                         显示昵称
                       </label>
                       <Input
                         id="profile-display-name"
                         aria-label="显示昵称"
+                        autoComplete="nickname"
                         value={displayName}
                         onChange={(event) => setDisplayName(event.target.value)}
                         maxLength={48}
@@ -649,12 +693,7 @@ export function AccountView({
           )}
 
           {activeSection === "settings-connection" && (
-            <section
-              id="panel-settings-connection"
-              role="tabpanel"
-              aria-labelledby="tab-settings-connection"
-              className="space-y-3"
-            >
+            <section id="panel-settings-connection" {...panelProps} className="space-y-3">
               <SectionHeading
                 title="连接与实例"
                 description="查看实例服务地址、自定义请求头与目录信任锚点。"
@@ -693,21 +732,13 @@ export function AccountView({
           )}
 
           {activeSection === "settings-appearance" && (
-            <section
-              id="panel-settings-appearance"
-              role="tabpanel"
-              aria-labelledby="tab-settings-appearance"
-              className="space-y-3"
-            >
-              <SectionHeading
-                title="外观"
-                description="选择界面主题，切换后立即生效并应用到整个客户端。"
-              />
+            <section id="panel-settings-appearance" {...panelProps} className="space-y-3">
+              <SectionHeading title="外观" description="眠月主题配色会立即应用到整个客户端。" />
               <Card className="p-4">
                 <CardContent className="space-y-3">
                   <RadioGroup
                     aria-label="外观主题"
-                    layout="horizontal"
+                    className="dh-themes"
                     value={theme}
                     onChange={(_, data) => {
                       if (
@@ -734,11 +765,7 @@ export function AccountView({
 
           {(activeSection === "settings-chat" ||
             (activeSection === "settings-admin" && me.role === "admin")) && (
-            <section
-              role="tabpanel"
-              id={`panel-${activeSection}`}
-              aria-labelledby={`tab-${activeSection}`}
-            >
+            <section id={`panel-${activeSection}`} className="space-y-3" {...panelProps}>
               <React.Suspense fallback={<p>验证本机身份…</p>}>
                 {activeSection === "settings-admin" &&
                   registration.data &&
@@ -881,12 +908,7 @@ export function AccountView({
             </section>
           )}
           {activeSection === "settings-members" && (
-            <section
-              id="panel-settings-members"
-              role="tabpanel"
-              aria-labelledby="tab-settings-members"
-              className="space-y-3"
-            >
+            <section id="panel-settings-members" {...panelProps} className="space-y-3">
               <SectionHeading title="成员管理" description="查看活跃成员名录。" />
               <Card className="p-4">
                 <CardContent className="space-y-3">
@@ -935,12 +957,7 @@ export function AccountView({
           )}
 
           {activeSection === "settings-permissions" && (
-            <section
-              id="panel-settings-permissions"
-              role="tabpanel"
-              aria-labelledby="tab-settings-permissions"
-              className="space-y-3"
-            >
+            <section id="panel-settings-permissions" {...panelProps} className="space-y-3">
               <SectionHeading
                 title="应用权限"
                 description="管理本设备上的小程序运行时授权、定位精度、本地加密储存仓与最近 200 条本机隐私审计记录。"
@@ -957,12 +974,7 @@ export function AccountView({
             </section>
           )}
           {activeSection === "settings-developer" && (
-            <section
-              id="panel-settings-developer"
-              role="tabpanel"
-              aria-labelledby="tab-settings-developer"
-              className="space-y-3"
-            >
+            <section id="panel-settings-developer" {...panelProps} className="space-y-3">
               <SectionHeading
                 title="开发者工具"
                 description="桌面端仓库与代码托管工具，以及当前会话内的本地开发沙盒调试包管理。"
@@ -973,12 +985,7 @@ export function AccountView({
           )}
 
           {activeSection === "settings-about" && (
-            <section
-              id="panel-settings-about"
-              role="tabpanel"
-              aria-labelledby="tab-settings-about"
-              className="space-y-3"
-            >
+            <section id="panel-settings-about" {...panelProps} className="space-y-3">
               <SectionHeading title="关于" description="应用版本、开源许可与源码元信息。" />
               <Card className="p-4">
                 <CardContent className="space-y-4 text-sm">

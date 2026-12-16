@@ -1,0 +1,414 @@
+#land {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  z-index: 0;
+  background: linear-gradient(#111744, #464b97 34%, #de9baa 64%, #293873 86%, #171639);
+  pointer-events: none;
+}
+#land #frame {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  overflow: visible;
+  width: 1600px;
+  height: 1000px;
+  perspective: 1500px;
+  perspective-origin: 420px 490px;
+}
+#land #frame canvas,
+#land #frame img,
+#land .skyfx {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+#land #frame > .near {
+  transition: transform .85s ease-out;
+  transform: translate3d(var(--nx, 0px), var(--ny, 0px), 18px);
+}
+#land #frame > .inn {
+  transition: transform .72s ease-out;
+  transform: translate3d(var(--x, 0px), var(--y, 0px), 4px);
+}
+#land:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 48%, #13173d30 73%, #151c4140);
+}
+#land .spark {
+  position: absolute;
+  opacity: 0.4;
+  background: #ffe89a;
+  border-radius: 50%;
+  height: 3.2px;
+  width: 3.2px;
+  box-shadow: 0 0 4px 1px #ffde7d, 0 0 13px 4px #ffbb545e;
+  animation: glimmer 5s ease-in-out infinite alternate;
+}
+#land .ripple {
+  position: absolute;
+  height: 1.8px;
+  border-radius: 100%;
+  background: #ffdda0;
+  animation: glimmer 2.6s ease-in-out infinite alternate;
+}
+@keyframes glimmer {
+  from {
+    opacity: 0.04;
+    transform: translate3d(-3px, 2px, 0);
+  }
+  to {
+    opacity: 0.94;
+    transform: translate3d(5px, -2px, 0);
+  }
+}
+
+#land .motes {
+  position: absolute;
+  inset: 0;
+}
+#land #pool {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#land .motes i {
+  position: absolute;
+  animation: firefly 4.7s ease-in-out infinite alternate;
+  border-radius: 100%;
+  box-shadow: 0 0 5px 1px #ffb94bab;
+  background: #fff2b7;
+}
+@keyframes firefly {
+  from {
+    opacity: 0.12;
+    transform: translate3d(-2px, 1px, 0);
+  }
+  to {
+    opacity: 0.9;
+    transform: translate3d(1px, -5px, 0);
+  }
+}
+
+@media (min-width: 900px) and (min-height: 550px) and (orientation: landscape) {
+  .moon-gate.gate-entry {
+    display: flex;
+    justify-content: flex-end;
+    align-items: flex-start;
+    padding: max(env(safe-area-inset-top), 24px, (100svh - 532px) / 2)
+      max(6vw, (100vw - 1410px) / 2) 32px 24px;
+    --composition: wide;
+  }
+  .moon-gate :is(.moon-panel, .page-column) {
+    width: min(100%, clamp(408px, 36vw, 474px));
+    padding: 32px 32px 18px;
+    position: relative;
+    background: linear-gradient(156deg, #fffefd 55%, #f2f1ff);
+    border-radius: 20px;
+    box-shadow: 0 24px 76px #12163766;
+    outline: 1px solid #ffebcfaa;
+    outline-offset: 5px;
+  }
+  .moon-gate .gate-brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 56px;
+  }
+  .moon-gate .gate-brand img {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+  }
+  .moon-gate .gate-brand h1 {
+    font: 650 23px / 1.25 var(--face);
+    color: var(--label);
+    letter-spacing: .055em;
+  }
+  .moon-gate .gate-brand p {
+    font: 600 13px / 20px var(--face);
+    letter-spacing: .08em;
+    color: var(--accent);
+    margin-top: 4px;
+  }
+  .moon-gate .gate-motion {
+    margin-left: auto;
+  }
+  .gate-path {
+    margin: 20px 0 13px;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+  .gate-title {
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .gate-title h2 {
+    font: 600 22px / 1.4 var(--face);
+    color: var(--label);
+  }
+  @media (prefers-color-scheme: dark) {
+    .moon-gate.gate-entry {
+      --surface: #222741;
+      --label: #f0eeff;
+      --line: #717a9b;
+      --muted: #c6cbe8;
+      --accent: #ccc6ff;
+      --hover: #a6a2ff27;
+      --danger: #ffb5bf;
+    }
+    .moon-gate :is(.moon-panel, .page-column) {
+      background: linear-gradient(156deg, #171a33, #212345);
+    }
+  }
+  .moon-gate.gate-entry .page-column {
+    margin: 0 !important;
+  }
+  #land .motes,
+  #land #pool {
+    display: none;
+  }
+}
+@media not all and (min-width: 900px) and (min-height: 550px) and (orientation: landscape) {
+  .moon-gate.gate-entry {
+    --tower: clamp(188px, min(45.5svh, 103vw, 100svh - 406px), 536px);
+    --safe: max(14px, env(safe-area-inset-bottom));
+    --touch: 48px;
+    --control: 52px;
+    --hint: 108px;
+    --composition: stacked;
+    --button: linear-gradient(113deg, #e3d4ff, #c2befb 68%, #b5c8ff);
+    --on: #211b4c;
+    --label: #fff;
+    --muted: #d2d8f1;
+    --accent: #ede7ff;
+    --line: #abafde;
+    --surface: linear-gradient(108deg, #323864ed, #1c2449ed);
+    --hover: #b0abff2e;
+    --danger: #ffbdca;
+
+    display: block;
+    background: #101735;
+    padding: max(var(--tower), calc(env(safe-area-inset-top) + 62px))
+      max(25px, env(safe-area-inset-right)) var(--safe) max(25px, env(safe-area-inset-left));
+  }
+  .moon-gate.gate-entry :is(.moon-panel, .page-column) {
+    position: static;
+    width: min(100%, 380px);
+    margin-inline: auto;
+  }
+  .moon-gate.gate-entry
+    :is(
+      .gate-brand,
+      .moon-form,
+      .identity-card,
+      .preferences,
+      .moon-panel > .lake-primary > .lake-feedback
+    ) {
+    position: relative;
+    z-index: 1;
+  }
+  .moon-gate.gate-entry .gate-brand {
+    text-align: center;
+    margin-bottom: clamp(12px, 2svh, 24px);
+    color: #fff2db;
+  }
+  .moon-gate.gate-entry .gate-brand h1 {
+    font: 600 clamp(26px, 8.1vw, 36px) / 1.35 "Songti SC", "Noto Serif CJK SC", "STSong", "SimSun",
+      serif;
+    letter-spacing: .135em;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 14px;
+    text-shadow: 0 2px 14px #0a0b2aaa, 0 0 26px #fbc88043;
+    padding-inline-start: .135em;
+    color: #fff2db;
+  }
+  .moon-gate.gate-entry .gate-brand i {
+    width: 36px;
+    height: 1px;
+    position: relative;
+    background: linear-gradient(90deg, transparent, #f5d99c);
+  }
+  .moon-gate.gate-entry .gate-brand i:after {
+    content: "";
+    position: absolute;
+    inset: -5px -2px auto auto;
+    width: 8px;
+    height: 11px;
+    background: #ffe5a7;
+    clip-path: polygon(50% 0, 66% 36%, 100% 50%, 66% 64%, 50% 100%, 34% 64%, 0 50%, 34% 36%);
+  }
+  .moon-gate.gate-entry .gate-brand i:last-child {
+    transform: rotate(180deg);
+  }
+  .moon-gate.gate-entry .gate-brand p {
+    text-transform: uppercase;
+    font: 500 12px / 1.65 Georgia, serif;
+    letter-spacing: .29em;
+    margin: 5px 0 0;
+    color: #f0d9bd;
+  }
+  .moon-gate.gate-entry .gate-motion,
+  .moon-gate.gate-entry .gate-title button,
+  .moon-gate.gate-entry .identity-back {
+    position: fixed;
+    z-index: 4;
+    top: max(14px, calc(env(safe-area-inset-top) + 6px));
+    left: max(16px, env(safe-area-inset-left));
+    background: #10143e85;
+    border: 1px solid #e2d9ff47;
+    border-radius: 28px;
+    backdrop-filter: blur(12px);
+    color: white;
+  }
+  .moon-gate.gate-entry button.gate-motion {
+    right: max(16px, env(safe-area-inset-right));
+    left: auto;
+  }
+  .gate-path {
+    min-height: var(--touch);
+    margin-bottom: 12px;
+  }
+  .moon-gate.gate-entry .gate-hint {
+    font-size: 13px;
+  }
+  .moon-gate.gate-entry .gate-fields .fui-Input {
+    box-shadow: inset 0 1px #fff2, 0 10px 24px #0707201f !important;
+  }
+  .moon-gate.gate-entry .moon-tabs [role="tab"] {
+    color: var(--muted);
+  }
+  .moon-gate.gate-entry .moon-tabs [aria-selected="true"] {
+    color: #fff5e4;
+    border: 1px solid #efe3ff38;
+  }
+  @media (max-width: 355px) {
+    .moon-gate.gate-entry {
+      padding-inline: 18px;
+    }
+    .moon-gate.gate-entry .gate-brand h1 {
+      gap: 9px;
+    }
+  }
+  @media (max-height: 740px) and (orientation: portrait) {
+    .moon-gate.gate-entry {
+      --tower: clamp(146px, min(43svh, 100vw, 100svh - 412px), 345px);
+      --hint: 106px;
+      --control: 48px;
+      --touch: 44px;
+    }
+  }
+  @media (min-width: 540px) and (orientation: landscape) and (max-height: 549px) {
+    .moon-gate.gate-entry #land {
+      mask-image: linear-gradient(90deg, black 32%, #0009 45%, #0003 55%, #0000 88%);
+    }
+    .moon-gate.gate-entry {
+      --composition: side;
+      --control: 48px;
+      --touch: 44px;
+      --hint: 106px;
+      padding: max(8px, env(safe-area-inset-top), calc((100svh - 342px) / 2))
+        max(20px, env(safe-area-inset-right)) var(--safe) 49vw;
+    }
+    .moon-gate.gate-entry .gate-brand {
+      margin-bottom: 6px;
+    }
+    .moon-gate.gate-entry .gate-brand h1 {
+      font-size: 24px;
+    }
+    .moon-gate.gate-entry .gate-brand p {
+      display: none;
+    }
+    .moon-gate.gate-entry button.gate-motion {
+      top: auto;
+      right: auto;
+      left: max(18px, env(safe-area-inset-left));
+      bottom: max(10px, env(safe-area-inset-bottom));
+    }
+    .moon-gate.gate-entry .moon-foot {
+      position: fixed;
+      left: calc(24vw - 50px);
+      bottom: max(10px, env(safe-area-inset-bottom));
+      gap: 4px;
+    }
+    .moon-gate.gate-entry .moon-foot button {
+      background: #10143ea6;
+      border-radius: 24px;
+    }
+    .gate-path {
+      margin-bottom: 6px;
+    }
+  }
+
+  .moon-gate.gate-entry .gate-brand img,
+  .moon-gate.gate-entry #land .skyfx {
+    display: none;
+  }
+  .moon-gate.gate-entry .gate-title h2 {
+    position: absolute;
+    clip-path: inset(50%);
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+  }
+  .moon-gate.gate-entry .gate-title button {
+    z-index: 5;
+  }
+  .moon-gate.gate-entry .gate-path {
+    position: relative;
+    z-index: 1;
+  }
+  .moon-gate.gate-entry #land {
+    background: linear-gradient(165deg, #111942, #202753 65%, #111630);
+  }
+  .moon-gate.gate-entry #land::after {
+    display: none;
+  }
+  .moon-gate.gate-entry #land #frame {
+    overflow: hidden;
+    mask-image: linear-gradient(black 71%, #000e 75%, #0005 86%, transparent 99%);
+  }
+  .moon-gate.gate-entry #land #frame > :is(.near, .inn) {
+    transform: none;
+  }
+  .moon-gate.gate-entry .moon-view {
+    z-index: -1;
+  }
+  .moon-gate.gate-entry .gate-brand {
+    z-index: auto;
+  }
+  .moon-gate.gate-entry .gate-title {
+    position: relative;
+    z-index: 4;
+  }
+
+  @media (min-width: 540px) and (orientation: landscape) and (max-height: 549px) {
+    .moon-gate.gate-entry .identity-card.standard-step .providers {
+      position: fixed;
+      left: calc(23vw - 60px);
+      bottom: max(10px, env(safe-area-inset-bottom));
+      background: #10143ebd;
+      border-radius: 24px;
+    }
+    body main.moon-gate.gate-entry .page-column:has(.standard-step) .preferences {
+      z-index: 3;
+      position: fixed;
+      left: max(92px, calc(43vw - 130px));
+      top: max(14px, env(safe-area-inset-top));
+      margin: 0 !important;
+      background: #10143ebd;
+      border-radius: 24px;
+    }
+  }
+}

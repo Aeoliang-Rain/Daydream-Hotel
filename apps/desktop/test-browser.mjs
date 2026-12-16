@@ -267,13 +267,24 @@ function windowsExercise() {
     if (
       !button ||
       !panel ||
-      document.querySelectorAll(".gate-desktop .moon-view canvas").length !== 3 ||
+      document.querySelectorAll(".moon-gate .moon-view #frame canvas").length !== 3 ||
       !text.includes("白日梦酒店")
     )
       return;
+    const anchors = [".moon-panel", ".gate-brand", ".moon-address .fui-Input", ".moon-action"];
+    function positions() {
+      return anchors.flatMap((selector) => {
+        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return [x, y, width, height];
+      });
+    }
+    const before = positions();
     button.click();
     setTimeout(() => {
       if (
+        document.querySelector("form") !== form ||
+        document.documentElement.scrollWidth > innerWidth ||
+        positions().some((value, index) => Math.abs(value - before[index]) > 1) ||
         !document.querySelector("input[name=invite]") ||
         !document.querySelector("input[name=confirm]")?.closest("[hidden]")
       )
@@ -337,10 +348,19 @@ try {
       path: "/native.html?windows",
       verified: "windows-empty-profile",
       label: "Windows bridge empty profile form passed",
+      size: "1280,800",
+    },
+    {
+      path: "/native.html?windows",
+      verified: "windows-empty-profile",
+      label: "Windows bridge compact layout and registration anchors passed",
+      size: "540,900",
     },
   ];
   for (const bin of browsers) {
-    const version = (await run(bin, ["--version"])).stdout.trim();
+    // Chrome and Edge on Windows launch an interactive window for --version.
+    const version =
+      process.platform === "win32" ? bin : (await run(bin, ["--version"])).stdout.trim();
     for (const scenario of scenarios) {
       const dir = mkdtempSync(join(tmpdir(), "native-port-"));
       try {
@@ -348,6 +368,7 @@ try {
           bin,
           [
             "--headless",
+            `--window-size=${scenario.size ?? "1280,800"}`,
             "--no-first-run",
             "--disable-background-networking",
             `--user-data-dir=${dir}`,

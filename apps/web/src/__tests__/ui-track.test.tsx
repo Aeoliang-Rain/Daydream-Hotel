@@ -52,7 +52,7 @@ function stubBrowserGlobals() {
     "matchMedia",
     (query: string) =>
       ({
-        matches: false,
+        matches: query === "(min-width: 64rem)",
         media: query,
         onchange: null,
         addListener() {},
@@ -99,6 +99,23 @@ function snapshot() {
 }
 
 describe("UI 轨回归", () => {
+  it("窄屏从同一份设置目录选择分区，成员无管理权限", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <AccountView onUserUpdated={() => {}} onLoggedOut={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const choose = screen.getByRole("combobox", { name: "设置分区" });
+    expect(screen.queryByRole("option", { name: "管理员面板" })).toBeNull();
+    fireEvent.change(choose, { target: { value: "settings-appearance" } });
+    expect(await screen.findByRole("radiogroup", { name: "外观主题" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "外观" })).toBeTruthy();
+    client.clear();
+  });
   it("设置分类只渲染当前面板，关于页读取裸 JSON 且无诊断按钮", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -337,7 +354,7 @@ describe("UI 轨回归", () => {
     expect(screen.queryByText("已取消登录")).toBeNull();
     expect(screen.queryByText(/正在等待身份验证/)).toBeNull();
   });
-  it("移动端横竖屏保持独立入口，验证就地提示，返回清除密码", async () => {
+  it("不同设备共用入口，缩放不重建表单，提示就地显示，返回清除密码", async () => {
     const agent = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Android");
     try {
       const save = vi.fn();
@@ -347,8 +364,8 @@ describe("UI 轨回归", () => {
       };
       const ui = render(<Connection signedIn={false} />);
       await screen.findByDisplayValue("https://app.example.com");
-      expect(ui.container.querySelector(".gate-mobile")).toBeTruthy();
-      expect(ui.container.querySelector(".gate-desktop")).toBeNull();
+      const original = ui.container.querySelector(".moon-gate .moon-form");
+      expect(original).toBeTruthy();
       expect(screen.getByRole("heading", { name: "白日梦酒店" })).toBeTruthy();
       fireEvent.click(screen.getByRole("tab", { name: "受邀注册" }));
       const next = () => fireEvent.click(screen.getByRole("button", { name: "下一步" }));
@@ -360,7 +377,12 @@ describe("UI 轨回归", () => {
       next();
       change("2–32 位字母、数字、_ 或 -", "demo");
       change("name@example.com", "guest@example.com");
+      const email = screen.getByDisplayValue("guest@example.com");
+      email.focus();
+      agent.mockReturnValue("Windows");
       window.dispatchEvent(new Event("resize"));
+      expect(ui.container.querySelector(".moon-form")).toBe(original);
+      expect(document.activeElement).toBe(email);
       next();
       change("15–128 个字符", "examplePassword!1");
       fireEvent(window, new Event("daydream-back", { cancelable: true }));
@@ -391,7 +413,9 @@ describe("UI 轨回归", () => {
         <Harness />
       </MemoryRouter>,
     );
-    expect(await screen.findByRole("button", { name: "加密公屏" })).toBeTruthy();
+    expect(
+      (await screen.findByRole("button", { name: "加密公屏" })).getAttribute("aria-current"),
+    ).toBe("page");
     for (const label of ["灵感大堂", "加密公屏", "共创动态", "成员与设置"]) {
       expect(screen.getByRole("button", { name: label })).toBeTruthy();
     }

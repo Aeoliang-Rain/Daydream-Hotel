@@ -532,32 +532,32 @@ export function LobbyView() {
       : filteredApps;
 
   return (
-    <div className="min-w-0 space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className="dh-lobby min-w-0 space-y-5">
+      <div className="dh-page-heading">
         <div className="min-w-0">
           <h1 className="text-lg font-semibold tracking-[-0.020em]">灵感大堂</h1>
           <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">{catalogStatusText}</p>
         </div>
+      </div>
+      <div className="dh-catalog-tools">
+        <Input
+          contentBefore={<Search aria-hidden="true" />}
+          value={searchQuery}
+          onChange={(_, data) => setSearchQuery(data.value)}
+          aria-label="搜索小程序、门牌或作者"
+          placeholder="搜索小程序、门牌或作者"
+          className="sm:w-64"
+        />
 
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <Input
-            contentBefore={<Search aria-hidden="true" />}
-            value={searchQuery}
-            onChange={(_, data) => setSearchQuery(data.value)}
-            placeholder="搜索小程序、门牌或作者..."
-            className="sm:w-64"
-          />
-
-          <TabList
-            size="small"
-            selectedValue={lobbyFilter}
-            onTabSelect={(_, data) => setLobbyFilter(data.value as "all" | "pinned")}
-            className="shrink-0"
-          >
-            <Tab value="all">全部</Tab>
-            <Tab value="pinned">常用 ({favorites.length})</Tab>
-          </TabList>
-        </div>
+        <TabList
+          aria-label="筛选小程序"
+          selectedValue={lobbyFilter}
+          onTabSelect={(_, data) => setLobbyFilter(data.value as "all" | "pinned")}
+          className="shrink-0"
+        >
+          <Tab value="all">全部</Tab>
+          <Tab value="pinned">常用 ({favorites.length})</Tab>
+        </TabList>
       </div>
 
       {local.enabled && local.boxes.length > 0 ? (
@@ -578,7 +578,7 @@ export function LobbyView() {
       ) : null}
 
       {registry.isLoading || registry.isPending ? (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="dh-catalog-grid" aria-busy="true" aria-label="正在加载小程序">
           <Skeleton className="h-44 w-full rounded-lg" />
           <Skeleton className="h-44 w-full rounded-lg" />
           <Skeleton className="h-44 w-full rounded-lg" />
@@ -627,7 +627,7 @@ export function LobbyView() {
           )}
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="dh-catalog-grid">
           {orderedApps.map((app) => {
             const IconComp = pluginIcon(app);
             const isPinned = favorites.includes(app.slug);
@@ -635,9 +635,7 @@ export function LobbyView() {
             return (
               <Card
                 key={app.slug}
-                aria-disabled={app.disabled}
-                onClick={() => !app.disabled && navigate(`/app/${app.slug}`)}
-                className={`group flex min-w-0 flex-col justify-between gap-4 p-4 transition-shadow hover:shadow-[var(--shadow-card-hover)] sm:p-5 ${
+                className={`dh-room group flex min-w-0 flex-col justify-between gap-4 p-4 transition-shadow hover:shadow-[var(--shadow-card-hover)] sm:p-5 ${
                   app.disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
                 }`}
               >
@@ -649,9 +647,7 @@ export function LobbyView() {
                       </AppIconContainer>
                       <div className="min-w-0">
                         <div className="flex min-w-0 items-center gap-2">
-                          <h2 className="truncate text-sm font-semibold tracking-[-0.012em]">
-                            {app.name}
-                          </h2>
+                          <h2 className="truncate text-base font-semibold">{app.name}</h2>
                           {app.displayMode === "immersive" && <Badge variant="outline">沉浸</Badge>}
                         </div>
                         <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -664,9 +660,10 @@ export function LobbyView() {
 
                     <div className="flex shrink-0 items-center gap-2">
                       <Badge mono>RM-{app.roomCode}</Badge>
-                      {/* 44x44px 独立收藏热区，阻止事件冒泡触发卡片跳转（DH-SPEC-01 section 6.2） */}
+                      {/* 收藏与启动操作拥有独立的键盘焦点和触控区域。 */}
                       <button
                         type="button"
+                        aria-pressed={isPinned}
                         aria-label={isPinned ? `取消收藏 ${app.name}` : `收藏 ${app.name}`}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -721,16 +718,22 @@ export function LobbyView() {
                         );
                       })}
                   </div>
-                  <p className="break-words text-xs leading-relaxed text-muted-foreground">
+                  <p className="break-words text-sm leading-relaxed text-muted-foreground">
                     {app.description}
                   </p>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 border-t border-border pt-3">
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
-                    <span>打开</span>
-                    <ArrowUpRight width={14} height={14} />
-                  </span>
+                  <button
+                    type="button"
+                    className="dh-open-room inline-flex items-center gap-1 text-sm font-medium text-accent"
+                    aria-label={`打开 ${app.name}`}
+                    disabled={app.disabled}
+                    onClick={() => navigate(`/app/${app.slug}`)}
+                  >
+                    <span>{app.disabled ? "暂不可用" : "打开"}</span>
+                    <ArrowUpRight width={16} height={16} />
+                  </button>
                 </div>
               </Card>
             );

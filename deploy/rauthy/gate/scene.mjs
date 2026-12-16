@@ -1,5 +1,5 @@
 // 眠月 · 湖畔。1600 × 1000 设计坐标，分层绘制。
-function paint(c, layer, scale) {
+function paint(c, layer, scale, stacked) {
   c.scale(scale, scale);
   c.lineJoin = "round";
   c.lineCap = "round";
@@ -134,23 +134,31 @@ function paint(c, layer, scale) {
       [356, 250, 3],
     ])
       star(x, y, s, "#fff8dc");
-    for (let [x, y, s] of [
-      [574, 204, 180],
-      [701, 245, 98],
-      [130, 103, 65],
-      [959, 160, 130],
-    ]) {
+    const trails = stacked
+      ? [
+          [546, 217, 236],
+          [590, 231, 104],
+          [739, 117, 109],
+          [866, 144, 80],
+        ]
+      : [
+          [574, 204, 180],
+          [701, 245, 98],
+          [130, 103, 65],
+          [959, 160, 130],
+        ];
+    for (const [x, y, s] of trails) {
       line(x, y, x + s, y - s * 0.54, grad(x, y, x + s, y - s * 0.54, "#fff8d9", "#ffe4cb00"), 1.4);
       glow(x, y, 16, 12, "#ffedbf77");
       oval(x, y, 1.6, 1.4, "#fff9e7");
     }
-    const X = 251,
-      Y = 216,
+    const X = stacked ? 1021 : 251,
+      Y = stacked ? 220 : 216,
       R = 110;
     glow(X, Y, 326, 326, "#f7abd84d");
     glow(X, Y, 186, 186, "#ffd89d60");
     glow(X - 29, Y + 23, 125, 123, "#ffcf96ab");
-    along(X, Y, 1, () => {
+    along(X, Y, stacked ? 0.906 : 1, () => {
       c.save();
       c.rotate(-0.35);
       let d = "M 76 -79 A110 110 0 1 0 93 59 C 6 90 -31 -39 76 -79Z";
@@ -170,9 +178,15 @@ function paint(c, layer, scale) {
       c.stroke();
       c.restore();
     });
-    star(310, 205, 11, "#ffedaa");
-    star(356, 167, 5, "#fff6d3");
-    star(97, 248, 5, "#ffe8b0");
+    if (stacked) {
+      star(1074, 212, 11, "#ffedaa");
+      star(1120, 178, 5, "#fff6d3");
+      star(890, 237, 5, "#ffe8b0");
+    } else {
+      star(310, 205, 11, "#ffedaa");
+      star(356, 167, 5, "#fff6d3");
+      star(97, 248, 5, "#ffe8b0");
+    }
     function cloud(x, y, w, h, light, top, base) {
       c.save();
       c.translate(x, y);
@@ -193,10 +207,17 @@ function paint(c, layer, scale) {
       );
       c.restore();
     }
-    cloud(-183, 257, 465, 245, "#fec2c8", "#a98ac6", "#7373ba");
-    cloud(655, 313, 455, 192, "#ffd1be", "#e692bb", "#c782ae");
-    cloud(1312, 193, 495, 300, "#ffd4c1", "#d78cbc", "#7475bc");
-    cloud(166, 406, 330, 114, "#ffe0c7", "#fcaec1", "#ce8fbb");
+    if (stacked) {
+      cloud(171, 268, 505, 243, "#fec2c8", "#a98ac6", "#7373ba");
+      cloud(913, 320, 455, 192, "#ffd1be", "#e692bb", "#c782ae");
+      cloud(1312, 193, 495, 300, "#ffd4c1", "#d78cbc", "#7475bc");
+      cloud(433, 409, 330, 114, "#ffe0c7", "#fcaec1", "#ce8fbb");
+    } else {
+      cloud(-183, 257, 465, 245, "#fec2c8", "#a98ac6", "#7373ba");
+      cloud(655, 313, 455, 192, "#ffd1be", "#e692bb", "#c782ae");
+      cloud(1312, 193, 495, 300, "#ffd4c1", "#d78cbc", "#7475bc");
+      cloud(166, 406, 330, 114, "#ffe0c7", "#fcaec1", "#ce8fbb");
+    }
     for (let i = 0; i < 200; i++) {
       let x = r(-80, 1650),
         y = r(292, 551),
@@ -305,6 +326,22 @@ function paint(c, layer, scale) {
   }
 
   if (layer === 1) {
+    if (stacked) {
+      for (let i = 0; i < 146; i++) {
+        let right = r() > 0.5,
+          x = right ? r(1029, 1650) : r(-5, 548),
+          dist = Math.abs(x - 800);
+        pine(
+          x,
+          724,
+          r(64, 151) + Math.max(0, dist - 220) * 0.57,
+          pick(["#343667", "#48437e", "#3b396c"]),
+          "#6765a3",
+        );
+      }
+      c.save();
+      c.translate(351, 0);
+    }
     for (let i = 0; i < 132; i++) {
       let x = r(-25, 675),
         y = 712 + 22 * sin(x / 163);
@@ -590,12 +627,68 @@ function paint(c, layer, scale) {
     line(550, 733, 798, 758, "#fbad74", 1.45);
     lamp(777, 757, 0.68);
     for (let x of [75, 110, 40, 2, 162]) pine(x, 795, r(310, 502), "#131940", "#2e2d5e");
-    for (let i = 0; i < 24; i++) {
-      let x = r(1280, 1700);
-      pine(x, 830 + r(50), r(164, 429), "#141e45", "#333769");
+    if (stacked) {
+      c.restore();
+      for (let side of [-1, 1]) {
+        for (let j = 0; j < 44; j++) {
+          let offset = r(338, 815);
+          let x = 800 + side * offset;
+          pine(
+            x,
+            r(771, 871),
+            r(70, 161) + Math.max(0, offset - 323) * 0.97,
+            pick(["#191945", "#121639", "#171e46"]),
+            "#333366",
+          );
+        }
+      }
+    } else {
+      for (let i = 0; i < 24; i++) {
+        let x = r(1280, 1700);
+        pine(x, 830 + r(50), r(164, 429), "#141e45", "#333769");
+      }
     }
   }
-  if (layer === 2) {
+  if (layer === 2 && stacked) {
+    for (let side of [-1, 1]) {
+      c.save();
+      c.translate(800, 0);
+      c.scale(side, 1);
+      path(
+        "M243 878 Q402 775 512 731 Q570 674 832 676 V1000 H110Q301 938 234 932L267 908L209 912Z",
+        "#171a43",
+      );
+      for (let j = 0; j < 72; j++) {
+        let x = r(285, 781),
+          y = 852 - (x - 285) * 0.42 + r(110);
+        for (let k = 0; k < 18; k++) {
+          let t = r(-37, 38);
+          oval(
+            x + t,
+            y - r(12, 46),
+            r(3, 9),
+            r(7, 25),
+            pick(["#121a44", "#302961", "#24346a", "#41447c", "#181841"]),
+            r(-1.3, 1.5),
+          );
+        }
+        if (r() < 0.46) {
+          for (let k = 0; k < 8; k++) {
+            let u = x + r(-16, 11),
+              b = y - r(32, 62);
+            let col = pick(["#efa1b7", "#758ade", "#7873d9", "#b586db", "#6e5ac5"]);
+            for (let j = 0; j < 5; j++) {
+              let t = j * 1.257;
+              oval(u + 4 * cos(t), b + 4 * sin(t), 4, 2.4, col, t);
+            }
+            oval(u, b, 1.2, 1.2, "#ffe291");
+          }
+        }
+      }
+      c.restore();
+    }
+    rect(0, 0, 1600, 1000, v(0, 1000, "#10113349", "#22236500", "#4e193900", "#1015321c"));
+  } else if (layer === 2) {
     path(
       "M-12 738Q212 821 300 1026H-12ZM554 1031Q769 849 955 886Q1473 960 1632 756V1039Z",
       "#111535",
@@ -687,6 +780,7 @@ export function mount(root) {
   if (
     typeof Path2D !== "function" ||
     typeof matchMedia !== "function" ||
+    typeof ResizeObserver !== "function" ||
     !document.createElement("canvas").getContext("2d")
   )
     return () => {};
@@ -694,19 +788,50 @@ export function mount(root) {
   const life = new AbortController();
   const holder = document.createElement("template");
   holder.innerHTML =
-    '<div id="land" class="moon-view" aria-hidden="true"><div id="frame"><canvas id="sky"></canvas><canvas class="inn"></canvas><canvas class="near"></canvas><div class="skyfx"></div></div></div>';
+    '<div id="land" class="moon-view" aria-hidden="true"><canvas id="pool"></canvas><div class="motes"></div><div id="frame"><canvas id="sky"></canvas><canvas class="inn"></canvas><canvas class="near"></canvas><div class="skyfx"></div></div></div>';
   const view = holder.content.firstElementChild;
   root.prepend(view);
   const $ = (s) => root.querySelector(s),
     box = $(".moon-panel, .page-column"),
     land = $("#land"),
     frame = $("#frame");
-  const reduce = matchMedia("(prefers-reduced-motion:reduce)"),
-    small = matchMedia("(max-width:850px),(max-aspect-ratio:1/1)");
+
+  const pool = $("#pool"),
+    motes = $(".motes");
+  const layers = [...frame.querySelectorAll("canvas")];
+  const reduce = matchMedia("(prefers-reduced-motion:reduce)");
+  let lastMode,
+    stacked = false;
+  // CSS owns composition. Only redraw the three static layers on a layout change.
   function fit() {
     const w = land.clientWidth,
       h = land.clientHeight;
-
+    if (!w || !h) return;
+    const style = getComputedStyle(root);
+    const mode = style.getPropertyValue("--composition").trim();
+    stacked = mode !== "wide";
+    if ((mode === "wide") !== (lastMode === "wide") || lastMode === undefined) {
+      const factor = stacked ? 1 : 1.5;
+      for (const [i, canvas] of layers.entries()) {
+        canvas.width = 1600 * factor;
+        canvas.height = 1000 * factor;
+        paint(canvas.getContext("2d"), i, factor, stacked);
+      }
+      if (!stacked) {
+        pool.width = pool.height = 0;
+        motes.replaceChildren();
+      }
+    }
+    lastMode = mode;
+    if (stacked) {
+      const side = mode === "side";
+      const top = side ? h : parseFloat(style.paddingTop);
+      const cx = side ? w * 0.221 : w * 0.5;
+      const scale = Math.max((w + 3) / (side ? 2020 : 1590), top / 920);
+      frame.style.transform = `translate3d(${Math.round(cx - 800 * scale)}px,${Math.round(top - 922 * scale)}px,0) scale(${scale})`;
+      water(w, h, top, cx);
+      return;
+    }
     const scale = Math.max((w + 12) / 1580, (h + 12) / 982);
     const center = box.offsetLeft * 0.49;
     const x = Math.min(-6, Math.max(w - 1600 * scale + 6, center - 430 * scale));
@@ -714,12 +839,114 @@ export function mount(root) {
     frame.style.transform =
       "translate3d(" + Math.round(x) + "px," + Math.round(y) + "px,0) scale(" + scale + ")";
   }
-  fit();
-  for (const [i, canvas] of [...frame.querySelectorAll("canvas")].entries()) {
-    let s = small.matches ? 1 : 1.5;
-    canvas.width = 1600 * s;
-    canvas.height = 1000 * s;
-    paint(canvas.getContext("2d"), i, s);
+  function water(w, h, top, cx) {
+    const ratio = Math.min(2, devicePixelRatio || 1);
+    pool.width = w * ratio;
+    pool.height = h * ratio;
+    const c = pool.getContext("2d");
+    c.scale(ratio, ratio);
+    let seed = 7109;
+    const r = () => (seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296;
+    const gl = (x, y, rx, ry, col) => {
+      c.save();
+      c.translate(x, y);
+      c.scale(rx, ry);
+      let g = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+      g.addColorStop(0, col);
+      g.addColorStop(1, "#00000000");
+      c.fillStyle = g;
+      c.fillRect(-1, -1, 2, 2);
+      c.restore();
+    };
+    const base = c.createLinearGradient(0, top * 0.68, 0, h);
+    ["#393665", "#2c2e67", "#1f2856", "#172049", "#101933"].forEach((col, i) =>
+      base.addColorStop(i * 0.25, col),
+    );
+    c.fillStyle = base;
+    c.fillRect(0, 0, w, h);
+    gl(cx, top - 31, w * 0.7, 121, "#fd969047");
+    gl(w, top + 102, w * 0.86, 313, "#b570be33");
+    gl(0, h - 55, w * 0.83, 234, "#5b6cdd47");
+    gl(cx, h - 25, w * 0.77, 149, "#5651ae34");
+    for (let j = 0; j < 1420; j++) {
+      const x = r() * w,
+        y = top * 0.72 + r() * (h - top * 0.72),
+        dist = Math.abs(cx - x) / w;
+      c.globalAlpha = (0.2 + r() * 0.8) * (0.35 + dist) * Math.max(0.14, 1 - (y - top) / 140);
+      c.fillStyle = ["#ffc2ad73", "#7b82d24b", "#677bb071", "#bca6e344"][j % 4];
+      c.fillRect(x, y, 3 + r() * 22, 0.35 + r() * 0.76);
+    }
+    c.globalAlpha = 1;
+    for (let side of [-1, 1]) {
+      c.save();
+      c.translate(side < 0 ? 0 : w, h);
+      c.scale(-side, 1);
+      for (let i = 0; i < 96; i++) {
+        let x = r() * w * 0.4,
+          y = -Math.pow(1 - x / (w * 0.4), 2) * (50 + r() * 47) + r() * 34;
+        c.strokeStyle = "#101733";
+        c.lineWidth = 1.3;
+        c.beginPath();
+        c.moveTo(x + 12, 0);
+        c.quadraticCurveTo(x + 9, y * 0.4, x, y);
+        c.stroke();
+        for (let j = 0; j < 8; j++) {
+          let t = r();
+          c.fillStyle = ["#12183a", "#242761", "#293362", "#161d49", "#1d284f"][j % 5];
+          c.beginPath();
+          c.ellipse(
+            x + 17 * (1 - t),
+            y * t,
+            1 + r() * 3,
+            6 + r() * 7,
+            r() * 1.6 - 0.65,
+            0,
+            Math.PI * 2,
+          );
+          c.fill();
+        }
+        if (r() > 0.84 && x < w * 0.28) {
+          for (let k = 0; k < 4; k++) {
+            let xx = x + r() * 16 - 9,
+              yy = y + r() * 14 - 5;
+            c.fillStyle = ["#b280b9", "#6763c5", "#7a81d9", "#5354ac"][k];
+            for (let j = 0; j < 5; j++) {
+              let a = j * 1.256;
+              c.beginPath();
+              c.ellipse(xx + 2 * Math.cos(a), yy + 2 * Math.sin(a), 2, 1.5, a, 0, Math.PI * 2);
+              c.fill();
+            }
+            c.fillStyle = "#fbd6a4";
+            c.fillRect(xx, yy, 1.3, 1.3);
+          }
+        }
+      }
+      c.restore();
+    }
+    const dots = document.createDocumentFragment();
+    for (let i = 0; i < 33; i++) {
+      let p = document.createElement("i"),
+        d = 0.8 + r() * 1.8;
+      let x = (i % 2 === 0 ? 0.5 : 0) + r() * 0.5;
+      if (i < 22) x = i % 2 === 0 ? r() * 0.12 : 1 - r() * 0.12;
+      let y = i < 22 ? top * 0.89 + r() * (h - top * 0.89) : top * 0.64 + r() * top * 0.21;
+      p.style.cssText =
+        "top:" +
+        y +
+        "px;left:" +
+        x * 100 +
+        "%;width:" +
+        d +
+        "px;height:" +
+        d +
+        "px;animation-delay:" +
+        -r() * 6 +
+        "s;animation-duration:" +
+        (3 + r() * 3) +
+        "s";
+      dots.append(p);
+    }
+    motes.replaceChildren(dots);
   }
   for (let i = 0; i < 40; i++) {
     const dot = document.createElement("i"),
@@ -736,7 +963,7 @@ export function mount(root) {
     if (
       root.dataset.still === "true" ||
       reduce.matches ||
-      small.matches ||
+      stacked ||
       e.pointerType !== "mouse" ||
       pending
     )
@@ -754,7 +981,7 @@ export function mount(root) {
   fit();
   const observer = new ResizeObserver(fit);
   observer.observe(land);
-  window.addEventListener("resize", fit, { signal: life.signal });
+
   return () => {
     observer.disconnect();
     life.abort();

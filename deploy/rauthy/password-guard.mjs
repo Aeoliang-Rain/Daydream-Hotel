@@ -29,10 +29,8 @@ const files = new Map(
     "hotel.svg",
     "sky.svg",
     "icon.svg",
-    "gate/desktop.css",
-    "gate/mobile.css",
-    "gate/mobile.mjs",
-    "gate/desktop.mjs",
+    "gate/layout.css",
+    "gate/scene.mjs",
     "gate/identity.mjs",
   ].map((name) => [
     themePath + name,
@@ -145,7 +143,7 @@ export function guard() {
               const platform = process.env.PLATFORM_ORIGIN || process.env.APP_ORIGIN;
               const origin = platform ? new URL(platform).origin : "";
               const entry = login
-                ? `<meta name="hotel-platform" content="${origin}"><script type="module" src="${themePath}gate/identity.mjs"></script>`
+                ? `<meta name="hotel-platform" content="${origin}"><link rel="modulepreload" href="${themePath}gate/scene.mjs"><script type="module" src="${themePath}gate/identity.mjs"></script>`
                 : "";
               const html = Buffer.concat(parts)
                 .toString("utf8")

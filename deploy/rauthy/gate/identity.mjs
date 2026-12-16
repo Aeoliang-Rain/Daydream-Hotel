@@ -1,13 +1,9 @@
 // Runs only on the identity origin. Rauthy owns the fields and all challenges.
 // No client bridge, credentials, persistent drafts or arbitrary return URLs.
-import { mount as phoneScene } from "./mobile.mjs";
-import { mount as desktopScene } from "./desktop.mjs";
+import { mount } from "./scene.mjs";
 
 const params = new URLSearchParams(location.search);
 const client = params.get("client_id");
-const mobile =
-  /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-  (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 function cancelTarget() {
   if (
     client === "daydream-native" &&
@@ -76,40 +72,31 @@ function tools(root) {
   update();
   return btn;
 }
-function desktop(root, column, previous, steps, caption) {
-  root.classList.add("gate-desktop");
+function layout(root, column, previous, steps, caption) {
   const brand = node("header", "gate-brand");
   const logo = node("img", "");
   logo.alt = "";
   logo.src = new URL("../icon.svg", import.meta.url).href;
   const name = node("div", "");
-  name.append(node("h1", "", "Daydream Hotel"), node("p", "", "白日梦酒店"));
-  brand.append(logo, name, tools(root));
-  const title = node("div", "desk-caption");
-  title.append(caption, previous);
-  const path = node("div", "desk-path");
-  path.append(steps);
-  column.prepend(brand, path, title);
-  return desktopScene(root);
-}
-function phone(root, column, previous, steps, caption) {
-  root.classList.add("gate-mobile");
-  const brand = node("header", "gate-brand");
   const heading = node("h1", "");
   heading.append(node("i", ""), "白日梦酒店", node("i", ""));
-  brand.append(heading, node("p", "", "Daydream Hotel"));
-  const path = node("div", "phone-switch");
-  path.append(steps, caption);
-  column.prepend(brand, path);
-  root.append(previous, tools(root));
-  return phoneScene(root);
+  const english = node("p", "", "Daydream Hotel");
+  english.lang = "en";
+  name.append(heading, english);
+  brand.append(logo, name, tools(root));
+  const title = node("div", "gate-title");
+  title.append(caption, previous);
+  const path = node("div", "gate-path");
+  path.append(steps);
+  column.prepend(brand, path, title);
+  return mount(root);
 }
 let active;
 function enhance(card) {
   const root = card.closest("main.public-page");
   const column = card.closest(".page-column");
   if (!root || !column) return;
-  root.classList.add("moon-gate");
+  root.classList.add("moon-gate", "gate-entry");
   card.classList.add("identity-card");
   const previous = node("button", "identity-back", "上一步");
   previous.type = "button";
@@ -118,7 +105,7 @@ function enhance(card) {
   const caption = node("h2", "gate-caption");
   for (const t of ["服务器", "邮箱", "密码"]) steps.append(node("li", "", t));
   steps.setAttribute("aria-label", "登录步骤");
-  const cleanup = (mobile ? phone : desktop)(root, column, previous, steps, caption);
+  const cleanup = layout(root, column, previous, steps, caption);
   function sync() {
     const password = card.querySelector("input[name=password]");
     const email = card.querySelector("input[type=email]");
@@ -134,13 +121,19 @@ function enhance(card) {
     if (caption.textContent !== label) caption.textContent = label;
     card.classList.toggle("password-step", !!password && standard);
     card.classList.toggle("standard-step", standard);
-    const message = card.querySelector(".errMsg");
-    if (message) {
+    const messages = [...card.querySelectorAll(".admin-password-field .error, .errMsg")];
+    for (const [index, message] of messages.entries()) {
       message.setAttribute("role", "alert");
-      message.id = "hotel-auth-error";
-      password?.setAttribute("aria-describedby", message.id);
-    } else if (password?.getAttribute("aria-describedby") === "hotel-auth-error")
-      password.removeAttribute("aria-describedby");
+      message.id ||= `hotel-auth-error-${index}`;
+    }
+    if (password) {
+      const prior = (password.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter((id) => id && document.getElementById(id));
+      const ids = [...new Set([...prior, ...messages.map((el) => el.id)])];
+      if (ids.length) password.setAttribute("aria-describedby", ids.join(" "));
+      else password.removeAttribute("aria-describedby");
+    }
     const field = email?.closest(".admin-input-field");
     const error = field?.querySelector(".error");
     if (error) {
@@ -163,12 +156,10 @@ function enhance(card) {
     sync,
     close() {
       cleanup();
-      root.classList.remove("moon-gate", "gate-mobile", "gate-desktop");
+      root.classList.remove("moon-gate", "gate-entry");
       previous.remove();
       column
-        .querySelectorAll(
-          ":scope>.gate-brand,:scope>.desk-caption,:scope>.desk-path,:scope>.phone-switch",
-        )
+        .querySelectorAll(":scope>.gate-brand,:scope>.gate-title,:scope>.gate-path")
         .forEach((el) => el.remove());
       root.querySelector(":scope>.gate-motion")?.remove();
     },

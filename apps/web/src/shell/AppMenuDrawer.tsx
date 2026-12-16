@@ -1,4 +1,5 @@
 import { resolveApiUrl, useCurrentUser, useMembers } from "@daydream/sdk/host";
+import { Badge, DaydreamBrandIcon } from "@daydream/ui";
 import {
   Button,
   DrawerBody,
@@ -93,14 +94,6 @@ export function AppMenuDrawer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const me = useCurrentUser();
-  const { members } = useMembers();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const go = (path: string) => {
-    onOpenChange(false);
-    navigate(path);
-  };
   return (
     <OverlayDrawer
       className="dh-navigation"
@@ -123,52 +116,82 @@ export function AppMenuDrawer({
             />
           }
         >
-          <span className="flex items-center gap-2">
-            <img src="./icons/icon.svg" width={36} height={36} alt="" />
-            Daydream Hotel
-          </span>
+          <HotelBrand />
         </DrawerHeaderTitle>
       </DrawerHeader>
       <DrawerBody className="dh-inset-body flex min-h-0 flex-1 flex-col justify-between gap-4">
-        <nav aria-label="主导航" className="flex flex-col gap-1">
-          {APP_NAV_ITEMS.map((item) => {
-            const IconComp = item.icon;
-            const active = location.pathname === item.path;
-            return (
-              <Button
-                key={item.path}
-                appearance={active ? "secondary" : "subtle"}
-                icon={<IconComp />}
-                aria-current={active ? "page" : undefined}
-                aria-selected={active}
-                className="!h-11 !justify-start !px-3"
-                onClick={() => go(item.path)}
-              >
-                {item.label}
-              </Button>
-            );
-          })}
-        </nav>
-        <button
-          type="button"
-          onClick={() => go("/account")}
-          className="flex min-h-11 w-full items-center gap-3 rounded-md border border-border bg-card px-3 py-2 text-left transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-        >
-          <MemberAvatar
-            displayName={me.displayName}
-            avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
-            size="sm"
-          />
-          <span className="min-w-0">
-            <span className="block truncate text-xs font-medium text-foreground">
-              {me.displayName}
-            </span>
-            <span className="block truncate text-xs text-muted-foreground">
-              {members.length || 1} 位成员 · 成员与设置
-            </span>
-          </span>
-        </button>
+        <Navigation onNavigate={() => onOpenChange(false)} />
       </DrawerBody>
     </OverlayDrawer>
+  );
+}
+
+export function HotelBrand() {
+  return (
+    <span className="dh-wordmark">
+      <DaydreamBrandIcon size={36} />
+      <span>
+        <span className="flex items-center gap-1.5">
+          白日梦酒店
+          {import.meta.env.VITE_APP_CHANNEL === "preview" && (
+            <Badge variant="accent">Preview</Badge>
+          )}
+        </span>
+        <span lang="en">Daydream Hotel</span>
+      </span>
+    </span>
+  );
+}
+
+// Changing between the rail and drawer must never change the available destinations.
+export function Navigation({ onNavigate }: { onNavigate?: () => void }) {
+  const me = useCurrentUser();
+  const { members } = useMembers();
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  function go(path: string) {
+    onNavigate?.();
+    if (path !== pathname) navigate(path);
+  }
+  return (
+    <>
+      <nav aria-label="主导航" className="dh-destinations">
+        {APP_NAV_ITEMS.map((item) => {
+          const IconComp = item.icon;
+          const active = pathname === item.path;
+          return (
+            <Button
+              key={item.path}
+              appearance="subtle"
+              icon={<IconComp />}
+              aria-current={active ? "page" : undefined}
+              className="dh-destination"
+              onClick={() => go(item.path)}
+            >
+              {item.label}
+            </Button>
+          );
+        })}
+      </nav>
+      <button
+        type="button"
+        onClick={() => go("/account")}
+        className="flex min-h-11 w-full items-center gap-3 rounded-md border border-border bg-card px-3 py-2 text-left transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <MemberAvatar
+          displayName={me.displayName}
+          avatarUrl={me.avatarUrl ? resolveApiUrl(me.avatarUrl) : null}
+          size="sm"
+        />
+        <span className="min-w-0">
+          <span className="block truncate text-sm font-medium text-foreground">
+            {me.displayName}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">
+            {members.length ? `${members.length} 位成员` : "成员与设置"}
+          </span>
+        </span>
+      </button>
+    </>
   );
 }

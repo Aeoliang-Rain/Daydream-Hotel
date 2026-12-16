@@ -336,7 +336,12 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
   const canWrite =
     inspectable && (client?.status === "online" || client?.status === "reconnecting");
   const connection = connectionInfo(client);
-  const shownError = error || (connection.error ? (client?.statusError ?? "") : "");
+  const statusError = connection.error ? client?.statusError : undefined;
+  const displayError = (value: string) =>
+    value === "Invalid encrypted record"
+      ? "加密数据格式异常，请重新连接。若仍失败，请联系管理员。"
+      : value;
+  const shownError = displayError(statusError || error);
   const reply = replyId
     ? client?.views.find(
         (view) => view.message.messageId === replyId && view.message.lifecycleState === "active",
@@ -830,15 +835,18 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
             type="button"
             className="dh-brand flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left md:hidden"
             aria-label="打开导航菜单"
+            aria-haspopup="dialog"
             onClick={() => appMenu?.openMenu()}
           >
             <img src="./icons/icon.svg" width="36" height="36" alt="" />
             <span className="min-w-0 truncate text-sm font-semibold">
-              Daydream Hotel
-              <span className="block text-xs font-normal text-muted-foreground">加密公屏</span>
+              白日梦酒店
+              <span className="block text-xs font-normal text-muted-foreground" aria-hidden="true">
+                加密公屏
+              </span>
             </span>
           </button>
-          <h1 className="hidden min-w-0 flex-1 truncate text-base font-semibold md:block">
+          <h1 className="sr-only md:not-sr-only md:min-w-0 md:flex-1 md:truncate md:text-base md:font-semibold">
             加密公屏
           </h1>
 
@@ -854,9 +862,9 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
               ) : (
                 <CheckmarkCircle20Regular />
               )}
-              <span className="max-w-20 truncate" title={connection.label}>
+              <output className="max-w-20 truncate" title={connection.label}>
                 {connection.label}
-              </span>
+              </output>
             </FluentBadge>
             {connection.error && (
               <Button
@@ -953,7 +961,7 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
             )}
             {connection.error && client?.statusError && views.length > 0 && (
               <MessageBar intent="error">
-                <MessageBarBody>{client.statusError}</MessageBarBody>
+                <MessageBarBody>{displayError(client.statusError)}</MessageBarBody>
               </MessageBar>
             )}
             {(views.length === 100 || earlier) && (
@@ -1317,11 +1325,15 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
         </div>
 
         <footer className="flex shrink-0 flex-col gap-2 border-t border-border bg-card px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4">
-          {error && (
-            <MessageBar intent="error">
-              <MessageBarBody>{error}</MessageBarBody>
-            </MessageBar>
-          )}
+          {error &&
+            !(
+              connection.error &&
+              (error === statusError || (!views.length && !earlier && !statusError))
+            ) && (
+              <MessageBar intent="error">
+                <MessageBarBody>{displayError(error)}</MessageBarBody>
+              </MessageBar>
+            )}
           {reply && (
             <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2">
               <div className="flex min-w-0 items-center gap-2 text-xs">
@@ -1384,7 +1396,8 @@ export default function ChatView({ mode = "chat" }: { mode?: "chat" | "backup" |
               aria-label="加密消息"
               className="dh-composer min-w-0 flex-1"
               resize="none"
-              placeholder="输入消息，或粘贴、拖入文件"
+              placeholder="输入消息"
+              title="可粘贴或拖入文件"
               value={text}
               onChange={(_, data) => setText(data.value)}
               onKeyDown={(event) => {

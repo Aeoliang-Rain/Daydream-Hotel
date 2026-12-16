@@ -1162,7 +1162,7 @@ export function MiniAppHostContainer() {
 
   return (
     <>
-      <div className="flex min-h-dvh flex-col bg-background text-foreground">
+      <div className="flex h-dvh flex-col bg-background text-foreground">
         <header className="sticky top-0 z-30 border-b border-border bg-card/86 pt-[env(safe-area-inset-top,0px)] backdrop-blur-md">
           <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-3 px-4">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -1196,7 +1196,7 @@ export function MiniAppHostContainer() {
           </div>
         </header>
 
-        <main className="mx-auto h-[calc(100dvh-56px)] w-full max-w-5xl p-4 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] sm:p-6">
+        <main className="dh-guest mx-auto min-h-0 w-full max-w-5xl flex-1 p-4 sm:p-6">
           {sandbox && <Badge className="fixed left-3 bottom-3 z-40">开发沙盒</Badge>}
           {frame}
         </main>
