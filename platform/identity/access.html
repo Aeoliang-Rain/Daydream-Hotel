@@ -67,6 +67,24 @@
 <div id="credentials"></div>
 <button type="button" id="keyTask" class="more">添加通行密钥</button>
 <button type="button" id="openGrants" class="more">应用授权与登录设备</button>
+<div id="identityAdmin" hidden>
+<h2>白日梦酒店后台</h2>
+<button type="button" class="more" id="openAdmin">身份管理</button>
+<p id="needFactor" hidden>身份管理需要在本次登录中完成二次验证。请先添加验证方式，再重新登录。</p>
+</div>
+</div>
+<div id="directory" hidden>
+<nav id="adminNav" aria-label="身份管理"></nav>
+<div class="row"><h2 id="directoryTitle" tabindex="-1"></h2><span id="directoryCount" role="status"></span></div>
+<div id="pageControls" class="row"></div>
+<input id="directorySearch" type="search" aria-label="搜索当前列表" placeholder="搜索当前列表" autocomplete="off">
+<div id="directoryOptions"></div>
+<div id="directoryList"></div>
+</div>
+<div id="adminReview" hidden>
+<div id="adminSummary"></div>
+<button type="button" id="adminCommit" class="primary">确认</button>
+<button type="button" id="adminCancel" class="more">取消</button>
 </div>
 <div id="grants" hidden>
 <h2>应用授权与登录设备</h2>

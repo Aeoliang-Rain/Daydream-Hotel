@@ -137,6 +137,7 @@ pub(super) fn complete(
     g: &Gateway,
     ui: &mut Screen,
     dest: &str,
+    second_factor: bool,
 ) -> Res<Option<Response>> {
     if l.expires <= now() {
         return Err(deny());
@@ -145,7 +146,7 @@ pub(super) fn complete(
     ui.factor = Stage::default();
     ui.csrf = None;
     if ui.manage {
-        ui.account = Some(security::Account::default());
+        ui.account = Some(security::Account::new(second_factor));
         return Ok(result(json!({"result":"account"})));
     }
     Ok(Some(
@@ -243,7 +244,7 @@ pub(super) async fn run(
         if status != StatusCode::ACCEPTED {
             return Err(deny());
         }
-        return complete(l, g, ui, data["loc"].as_str().ok_or_else(deny)?);
+        return complete(l, g, ui, data["loc"].as_str().ok_or_else(deny)?, true);
     }
     let id = short();
     let otp = endpoint == "otp_start";

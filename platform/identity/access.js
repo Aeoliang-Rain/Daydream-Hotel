@@ -464,7 +464,20 @@ const accountMessage = (text, good = false) => {
   status.className = good ? "done" : "";
 };
 const accountView = (name) => {
-  for (const section of ["overview", "changeAction", "challenge", "grants", "review"]) {
+  if (name === "directory" || name === "adminReview" || name === "overview") {
+    byId("welcome").textContent = name === "overview" ? "账号与验证方式" : "身份管理";
+    byId("hint").hidden = name !== "overview";
+  }
+  if (name !== "directory") resetDirectory();
+  for (const section of [
+    "directory",
+    "adminReview",
+    "overview",
+    "changeAction",
+    "challenge",
+    "grants",
+    "review",
+  ]) {
     byId(section).hidden = section !== name;
   }
   for (const input of byId("account").querySelectorAll("input")) input.value = "";
@@ -482,6 +495,7 @@ const finishAccount = () => {
     "grantTarget",
     "changeTitle",
     "accountStatus",
+    "adminSummary",
   ]) {
     byId(field).replaceChildren();
   }
@@ -501,6 +515,9 @@ async function refreshAccount(notice = "") {
   const data = await accountRequest({ action: "view" });
   if (data.result !== "profile") throw Error();
   reader = data;
+  byId("identityAdmin").hidden = !data.operator;
+  byId("openAdmin").hidden = !data.verifiedFactor;
+  byId("needFactor").hidden = data.verifiedFactor;
   edit = undefined;
   const who = [data.family, data.given].filter(Boolean).join("");
   byId("holder").textContent = who || "旅者";
@@ -724,6 +741,181 @@ byId("revoke").onclick = () =>
     finishAccount();
     byId("hint").textContent = "撤销成功。本次账号管理已结束，请关闭此窗口。";
   });
+const directoryLabels = {
+  users: "用户",
+  groups: "用户组",
+  roles: "角色",
+  sessions: "会话",
+  clients: "客户端",
+  scopes: "授权范围",
+};
+const child = (root, tag, value, style) => {
+  const x = document.createElement(tag);
+  if (style) x.className = style;
+  x.textContent = value;
+  root.append(x);
+  return x;
+};
+const adminButton = (root, label, onClick) => {
+  const button = child(root, "button", label, "link");
+  button.type = "button";
+  button.onclick = () => void inAccount(onClick);
+  return button;
+};
+const stamp = (seconds) =>
+  seconds
+    ? new Date(seconds * 1000).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })
+    : "无记录";
+let directoryRows = [];
+function resetDirectory() {
+  directoryRows = [];
+  byId("adminCancel").onclick = null;
+  for (const name of [
+    "directoryList",
+    "directoryOptions",
+    "pageControls",
+    "adminSummary",
+    "directoryTitle",
+    "adminNav",
+    "directoryCount",
+  ])
+    byId(name).replaceChildren();
+  byId("directorySearch").value = "";
+}
+function directoryList() {
+  const q = byId("directorySearch").value.trim().toLocaleLowerCase();
+  const box = byId("directoryList");
+  box.replaceChildren();
+  const items = directoryRows.filter((item) => item.search.includes(q));
+  byId("directoryCount").textContent = `${items.length} 条`;
+  if (!items.length) child(box, "p", q ? "本页没有匹配项。" : "这里还没有记录。");
+  for (const row of items) box.append(row.node);
+}
+function buildRow(section, item) {
+  const node = document.createElement("div");
+  node.className = "directoryEntry";
+  const body = document.createElement("div");
+  node.append(body);
+  child(body, "bdi", item.label);
+  const note = (value) => child(body, "div", value, "directoryNote");
+  if (section === "users") {
+    note([item.family, item.given].filter(Boolean).join("") || "未设置姓名");
+    note(`最近登录  ${stamp(item.lastLogin)}`);
+  }
+  if (section === "clients") {
+    if (item.client !== item.label) note(item.client);
+    note(`${item.confidential ? "机密客户端" : "公共客户端"} · ${item.enabled ? "启用" : "停用"}`);
+  }
+  if (section === "sessions") {
+    note(`${item.own ? "本人 · " : ""}${item.mfa ? "已完成多因素验证" : "未完成多因素验证"}`);
+    note(`最近使用  ${stamp(item.seen)} · 到期  ${stamp(item.end)}`);
+    if (item.id) adminButton(node, "结束会话", () => previewAdmin({ section, id: item.id }));
+  }
+  if (section === "groups" || section === "roles") {
+    adminButton(node, "查看成员", () => openDirectory(section, item));
+  }
+  return { node, search: body.textContent.toLocaleLowerCase() };
+}
+async function openDirectory(section, member, notice = "", cursor = undefined) {
+  const data = await accountRequest(
+    cursor
+      ? { action: "page", id: cursor }
+      : member
+        ? { action: "members", id: member.id }
+        : { action: "directory", section },
+  );
+  if (data.result !== "directory") throw Error();
+  accountView("directory");
+  resetDirectory();
+  edit = undefined;
+  const nav = byId("adminNav");
+  for (const [value, title] of Object.entries(directoryLabels)) {
+    const button = adminButton(nav, title, () => openDirectory(value));
+    if (value === section) button.setAttribute("aria-current", "page");
+  }
+  const header = byId("directoryTitle");
+  header.textContent = member ? `${member.label} 的成员` : directoryLabels[section];
+  const pages = byId("pageControls");
+  pages.hidden = !(data.previous || data.next);
+  if (data.previous)
+    adminButton(pages, "上一页", () => openDirectory(section, undefined, "", data.previous));
+  child(pages, "span", `第 ${data.number} 页`);
+  if (data.next)
+    adminButton(pages, "下一页", () => openDirectory(section, undefined, "", data.next));
+  const tools = byId("directoryOptions");
+  if (member) {
+    adminButton(tools, `返回${directoryLabels[section]}`, () => openDirectory(section));
+  } else if (["groups", "roles"].includes(section)) {
+    const label = child(tools, "label", `新${directoryLabels[section]}名称`);
+    label.htmlFor = "directoryName";
+    const line = child(tools, "div", "", "row");
+    const input = child(line, "input", "");
+    input.id = "directoryName";
+    input.autocomplete = "off";
+    input.maxLength = 64;
+    input.placeholder = "例如 hotel-team";
+    const note = child(
+      tools,
+      "div",
+      "2 至 64 位，可用英文字母、数字、下划线和短横线。",
+      "directoryNote",
+    );
+    note.id = "directoryRules";
+    input.setAttribute("aria-describedby", note.id);
+    adminButton(line, "预览创建", async () => {
+      const name = input.value.trim();
+      if (!/^[a-zA-Z0-9_-]{2,64}$/.test(name) || /^rauthy/i.test(name)) {
+        accountMessage("请检查名称格式，不能使用 Rauthy 保留的前缀。");
+        return;
+      }
+      await previewAdmin({ section, name });
+    });
+  }
+  directoryRows = data.items.map((row) => buildRow(data.section, row));
+  directoryList();
+  accountMessage(notice, true);
+  header.focus();
+}
+async function previewAdmin(input) {
+  const answer = await accountRequest({ action: "plan", ...input });
+  if (answer.result !== "review") throw Error();
+  resetDirectory();
+  accountView("adminReview");
+  edit = { id: answer.id };
+  const end = answer.section === "sessions";
+  const label = end ? "结束身份会话" : `创建${directoryLabels[answer.section]}`;
+  const summary = byId("adminSummary");
+  child(summary, "h2", label);
+  child(summary, "bdi", answer.label);
+  if (end) child(summary, "p", `最近使用  ${stamp(answer.seen)}`);
+  child(
+    summary,
+    "p",
+    end
+      ? "仅结束此身份会话。相关设备可能需要重新登录，其他会话和已签发的访问令牌可能仍有效。"
+      : "名称将出现在身份目录。创建后没有成员。请确认与客户端或外部目录已有的权限规则不会冲突。",
+  );
+  byId("adminCommit").textContent = `确认${label}`;
+  byId("adminCancel").onclick = () => inAccount(() => openDirectory(answer.section));
+  byId("adminCancel").focus();
+  accountMessage("请在一分钟内确认。", true);
+}
+byId("adminCommit").onclick = () =>
+  inAccount(async () => {
+    const r = await accountRequest({ action: "apply", id: edit.id });
+    if (r.result !== "applied") throw Error();
+    edit = undefined;
+    try {
+      await openDirectory(r.section, undefined, "操作已完成。");
+    } catch {
+      resetDirectory();
+      accountView("overview");
+      accountMessage("身份服务已确认操作。列表暂时无法刷新，请稍后重新进入核对。", true);
+    }
+  });
+byId("directorySearch").oninput = directoryList;
+byId("openAdmin").onclick = () => inAccount(() => openDirectory("users"));
+
 byId("refreshAccount").onclick = () => inAccount(() => refreshAccount());
 byId("endAccount").onclick = () =>
   inAccount(async () => {

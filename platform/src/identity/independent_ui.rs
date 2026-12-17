@@ -557,7 +557,7 @@ pub(super) async fn handle(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(deny)?;
-            factor::complete(l, g, &mut ui, dest)
+            factor::complete(l, g, &mut ui, dest, false)
         }
         StatusCode::OK => {
             let data = limited(r, 65536).await?;

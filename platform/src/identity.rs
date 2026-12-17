@@ -23,6 +23,7 @@ const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
 mod independent_ui;
 struct Login {
+    admin_client: bool,
     screen: tokio::sync::Mutex<independent_ui::Screen>,
     tunnel: Option<tls_channel::Window>,
     account_key: String,
@@ -33,6 +34,7 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    admin_key: Option<String>,
     hotel_ui: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
     origin: String,
@@ -122,6 +124,10 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            admin_client: g
+                .admin_key
+                .as_ref()
+                .is_some_and(|k| check(&h, "x-identity-key", k).is_ok()),
             screen: Default::default(),
             tunnel: p.tunnel.then(tls_channel::Window::new),
             account_key,
@@ -203,6 +209,21 @@ fn target(path: &str) -> bool {
     if group == "hotel" {
         return independent_ui::asset_path(path) || independent_ui::action(path);
     }
+    if group == "users" {
+        // The provider's login page may complete a challenge. Its session
+        // must never become a generic identity administration proxy.
+        return matches!(
+            name,
+            "users/register"
+                | "users/request_reset"
+                | "users/otp_start"
+                | "users/otp_finish"
+                | "users/otp_resend"
+                | "users/webauthn_start"
+                | "users/webauthn_finish"
+                | "users/values_config"
+        );
+    }
     if group == "oidc" {
         return matches!(
             name,
@@ -220,9 +241,7 @@ fn target(path: &str) -> bool {
             | "static"
             | "auth"
             | "session"
-            | "sessions"
             | "webauthn"
-            | "users"
             | "pow"
             | "login"
             | "register"
@@ -493,6 +512,9 @@ pub async fn start() {
     .filter_map(|k| env::var(k).ok())
     .collect();
     assert!(!keys.is_empty() && keys.iter().all(|v| v.len() >= 32));
+    for (i, key) in keys.iter().enumerate() {
+        assert!(!keys[..i].contains(key), "identity client keys must differ");
+    }
     let mut routing = HeaderMap::new();
     if let Ok(name) = env::var("IDENTITY_ROUTE_HEADER") {
         let name = name.to_ascii_lowercase();
@@ -519,6 +541,7 @@ pub async fn start() {
         .build()
         .unwrap();
     let g = Arc::new(Gateway {
+        admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
         hotel_ui: match env::var("IDENTITY_UI").as_deref() {
             Err(env::VarError::NotPresent) | Ok("hotel") => true,
             Ok("provider") => false,
@@ -565,6 +588,14 @@ mod tests {
             "/auth/v1/oidc/token",
             "/auth/v1/oidc/certs",
             "/auth/v1/admin",
+            "/auth/v1/sessions",
+            "/auth/v1/sessions/id/other",
+            "/auth/v1/users",
+            "/auth/v1/users/other",
+            "/auth/v1/users/other/mfa_token",
+            "/auth/v1/users/other/consents",
+            "/auth/v1/groups",
+            "/auth/v1/roles",
             "/auth/v1/users/../admin",
             "/auth/v1/assets/%2e%2e/admin",
             "//auth/v1/login",
@@ -574,6 +605,7 @@ mod tests {
             assert!(!target(p), "{p}");
         }
         assert!(target(AUTH));
+        assert!(target("/auth/v1/users/otp_start"));
         assert!(target("/auth/v1/clients/traveler/logo"));
     }
 }

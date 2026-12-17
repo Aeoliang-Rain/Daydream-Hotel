@@ -11,6 +11,13 @@ const id = () => randomBytes(32).toString("base64url");
 const origin = "https://auth.example.test:16090";
 const redirect = "https://traveler.example.test/client/callback";
 const key = id();
+const operatorKey = id();
+const firstPageToken = "1234567890continuation";
+const sid = id();
+let identityRole = false;
+let ended = 0;
+let lastSeen = 42;
+const groups = [];
 const antiForgery = id();
 const formPassword = id();
 const resetToken = id();
@@ -136,7 +143,7 @@ const fixture = createServer(async (req, res) => {
           enabled: true,
           email: "test@example.test",
           email_verified: true,
-          roles: ["private-role"],
+          roles: identityRole ? ["private-role", "rauthy_admin"] : ["private-role"],
         }),
       );
     }
@@ -160,6 +167,34 @@ const fixture = createServer(async (req, res) => {
     enrolled = true;
     return res.end();
   }
+  if (["roles", "sessions", "groups", "users", `sessions/id/${sid}`].includes(path)) {
+    assert.equal(req.headers["x-csrf-token"], fresh);
+    assert(identityRole);
+    if (path === "sessions")
+      return res.end(
+        JSON.stringify([
+          { id: sid, user_id: "remote", is_mfa: true, last_seen: lastSeen, remote_ip: "10.1.2.3" },
+          { id: id(), user_id: user, is_mfa: true, last_seen: 15 },
+        ]),
+      );
+    if (path === `sessions/id/${sid}`) {
+      assert.equal(req.method, "DELETE");
+      ended++;
+      return res.end();
+    }
+    if (path === "users") {
+      res.statusCode = 206;
+      const cursor = new URL(origin + req.url).searchParams.get("continuation_token");
+      if (cursor) assert.equal(cursor, firstPageToken);
+      else res.setHeader("x-continuation-token", firstPageToken);
+      return res.end(JSON.stringify([{ email: cursor ? "b@example.test" : "a@example.test" }]));
+    }
+    if (req.method === "GET") return res.end(JSON.stringify(groups));
+    assert.equal(req.method, "POST");
+    assert.deepEqual(data, { group: "Library" });
+    groups.push({ id: id(), name: data.group });
+    return res.end(JSON.stringify(groups[0]));
+  }
   assert.equal(req.headers["x-csrf-token"], antiForgery);
   if (path === "pow") return res.end("test-proof");
   if (path === "users/request_reset" || path === "users/register") {
@@ -179,7 +214,11 @@ const fixture = createServer(async (req, res) => {
   if (path === "users/otp_finish") {
     assert.deepEqual(data, { code: transaction, otp_code: "123456" });
     res.statusCode = 202;
-    return res.end(JSON.stringify({ loc: `${redirect}?code=ok&state=wrong` }));
+    return res.end(
+      JSON.stringify({
+        loc: `${redirect}?code=ok&state=${scenario === "validMfa" ? state : "wrong"}`,
+      }),
+    );
   }
   if (path === "users/webauthn_start") {
     assert.deepEqual(data, { purpose: { Login: mfa } });
@@ -246,6 +285,7 @@ const child = spawn(
       HOTEL_BIND: "127.0.0.1:0",
       IDENTITY_ORIGIN: origin,
       IDENTITY_KEY_TRAVELER: key,
+      IDENTITY_KEY_ADMIN: operatorKey,
       IDENTITY_UPSTREAM: `http://127.0.0.1:${fixture.address().port}`,
     },
   },
@@ -407,13 +447,13 @@ try {
   assert.equal((await post(auth, form)).status, 403);
   assert.equal((await call("/private/finish", "POST", { handle }, privateHeaders)).status, 204);
   assert.equal((await get(`${ui}access.css`)).status, 403);
-  const openAccount = async () => {
+  const openAccount = async (admin = false, mfa = false) => {
     const accountTicket = (
       await call(
         "/private/grant",
         "POST",
         { handle: id(), authorize: `${origin + auth}?${q}` },
-        privateHeaders,
+        admin ? { "x-identity-key": operatorKey } : privateHeaders,
       )
     ).json().ticket;
     const portal = await call(`/_ddh/start/${accountTicket}`);
@@ -421,7 +461,23 @@ try {
     const manage = (v) => call(`${ui}account`, "POST", v, headers);
     assert.equal((await call(`${auth}?${q}`, "GET", undefined, headers)).status, 200);
     assert.equal((await manage({ action: "view" })).status, 403);
-    const login = await call(auth, "POST", { ...form, manage: true }, headers);
+    if (mfa) scenario = "validMfa";
+    let login = await call(auth, "POST", { ...form, manage: true }, headers);
+    if (mfa) {
+      const begin = await call(
+        `${ui}factor`,
+        "POST",
+        { action: "start", id: login.json().options[0].id },
+        headers,
+      );
+      login = await call(
+        `${ui}factor`,
+        "POST",
+        { action: "finish", id: begin.json().id, otp: "123456" },
+        headers,
+      );
+      scenario = "";
+    }
     assert.deepEqual(login.json(), { result: "account" });
     assert.equal(login.headers.location, undefined);
     return { headers, manage };
@@ -487,6 +543,49 @@ try {
   const other = await openAccount();
   assert.equal((await other.manage({ action: "end" })).json().result, "closed");
   assert.equal((await other.manage({ action: "view" })).status, 403);
+  const users = { action: "directory", section: "users" };
+  const admin = await openAccount(true, true);
+  assert.equal((await admin.manage(users)).status, 403);
+  identityRole = true;
+  assert.equal((await (await openAccount(true)).manage(users)).status, 403);
+  assert.equal((await (await openAccount(false, true)).manage(users)).status, 403);
+  const list = await admin.manage(users);
+  assert(!list.text.includes(firstPageToken));
+  const page = await admin.manage({ action: "page", id: list.json().next });
+  assert.equal(page.json().items[0].label, "b@example.test");
+  assert.equal((await admin.manage({ action: "page", id: list.json().next })).status, 409);
+  const plan = { action: "plan", section: "groups", name: "Library" };
+  const commit = (id) => admin.manage({ action: "apply", id });
+  const pending = (await admin.manage(plan)).json();
+  assert.equal((await admin.manage(users)).status, 200);
+  assert.equal((await commit(pending.id)).status, 409);
+  const stale = (await admin.manage(plan)).json();
+  identityRole = false;
+  assert.equal((await commit(stale.id)).status, 403);
+  identityRole = true;
+  assert.equal((await commit(stale.id)).status, 409);
+  assert.equal(groups.length, 0);
+  const create = (await admin.manage(plan)).json();
+  assert.equal((await commit(create.id)).json().result, "applied");
+  assert.equal((await commit(create.id)).status, 409);
+  assert.equal(groups.length, 1);
+  const review = async () => {
+    const d = await admin.manage({ action: "directory", section: "sessions" });
+    assert(!d.text.includes(sid) && !d.text.includes("10.1.2.3"));
+    const [remote, self] = d.json().items;
+    assert.equal(self.id, undefined);
+    return (await admin.manage({ action: "plan", section: "sessions", id: remote.id })).json().id;
+  };
+  const old = await review();
+  lastSeen++;
+  assert.equal((await commit(old)).status, 409);
+  assert.equal(ended, 0);
+  const chosen = await review();
+  assert.equal((await commit(chosen)).json().result, "applied");
+  assert.equal((await commit(chosen)).status, 409);
+  assert.equal(ended, 1);
+  assert.equal((await admin.manage({ action: "end" })).json().result, "closed");
+  console.log("Operator UI: client, factor, role, private cursor, recheck, session and receipt OK");
   console.log("Account UI: callback suppression, subject binding, proof and closure OK");
   console.log(
     "Identity UI: binding, consent, OTP, passkeys, replay, private session, mail and reset, cancellation OK",

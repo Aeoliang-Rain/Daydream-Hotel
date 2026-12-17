@@ -4,11 +4,21 @@ use super::*;
 use serde_json::Value;
 #[path = "account_access.rs"]
 mod account_access;
+#[path = "directory.rs"]
+mod directory;
+impl Account {
+    pub(super) fn new(second_factor: bool) -> Self {
+        let mut state = Self::default();
+        state.admin.verified = second_factor;
+        state
+    }
+}
 pub(super) const PATH: &str = "/auth/v1/hotel/account";
 #[derive(Default)]
 pub(super) struct Account {
     subject: Option<String>,
     access: account_access::Review,
+    admin: directory::Admin,
     pending: Option<Pending>,
 }
 struct Pending {
@@ -31,6 +41,23 @@ enum Task {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
     View {},
+    Directory {
+        section: directory::Section,
+    },
+    Page {
+        id: String,
+    },
+    Members {
+        id: String,
+    },
+    Plan {
+        section: directory::Section,
+        name: Option<String>,
+        id: Option<String>,
+    },
+    Apply {
+        id: String,
+    },
     Access {},
     Revoke {
         id: String,
@@ -325,6 +352,17 @@ pub(super) async fn run(
     let caller = Caller::identity(g, l, h, account).await?;
     let pending_action = account.pending.take();
     let access = std::mem::take(&mut account.access);
+    if matches!(
+        action,
+        Action::Directory { .. }
+            | Action::Members { .. }
+            | Action::Page { .. }
+            | Action::Plan { .. }
+            | Action::Apply { .. }
+    ) {
+        return account.admin.run(&caller, action).await;
+    }
+    account.admin.clear();
     match action {
         Action::Access {} => return account.access.list(&caller).await,
         Action::Revoke { id } => {
@@ -417,7 +455,7 @@ pub(super) async fn run(
     }
     let names: Vec<_> = keys.iter().filter_map(|v| v["name"].as_str()).collect();
     Ok(out(
-        json!({"result":"profile","email":text(&me,"email")?,"verified":me["email_verified"]==true,
+        json!({"result":"profile","operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
        "given":me["given_name"].as_str(),"family":me["family_name"].as_str(),"created":me["created_at"].as_i64(),
        "otpAvailable":available,"otp":email.is_some(),"keys":names,"remaining":l.expires.saturating_sub(now())}),
     ))
