@@ -212,7 +212,6 @@ body,
   padding: 0 clamp(16px, 4vw, 62px) 70px;
   background: var(--colorNeutralBackground1);
   scrollbar-gutter: stable;
-  container-type: inline-size;
 }
 .content header {
   display: flex;
@@ -349,7 +348,8 @@ body,
   width: 24px;
   height: 24px;
 }
-@container (width < 585px) {
+/* The outer hotel pane owns sizing, including during grid/flex transitions. */
+@container (width <= 720px) {
   .preferences {
     grid-template-columns: 1fr;
     gap: 18px;

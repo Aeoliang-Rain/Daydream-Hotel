@@ -90,10 +90,7 @@
     visibility: hidden;
   }
   .desk .content {
-    padding: 16px;
-  }
-  .desk .preferences {
-    grid-template-columns: 1fr;
+    padding-inline: 16px;
   }
 }
 
