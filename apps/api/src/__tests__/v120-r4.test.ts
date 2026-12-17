@@ -214,10 +214,13 @@ afterAll(async () => {
   await handle.close();
   if (dir) await rm(dir, { recursive: true, force: true });
   if (root) {
-    await root.db.execute(
-      sql`DROP DATABASE IF EXISTS ${sql.identifier(databaseName!)} WITH (FORCE)`,
-    );
-    await root.close();
+    try {
+      // PostgreSQL can still be processing the last Terminate after pool.end().
+      // A normal DROP waits for disconnects and reports any leaked client.
+      await root.db.execute(sql`DROP DATABASE IF EXISTS ${sql.identifier(databaseName!)}`);
+    } finally {
+      await root.close();
+    }
   }
 });
 
