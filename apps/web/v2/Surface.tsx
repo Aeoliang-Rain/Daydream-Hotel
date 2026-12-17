@@ -45,7 +45,11 @@ export function detach(title: string, merge: () => void): Detached | null {
   const sync = () => {
     if (closed || win.closed) return;
     try {
-      for (const attr of provider.attributes) mount.setAttribute(attr.name, attr.value);
+      mount.className = provider.className;
+      mount.dir = provider.dir;
+      mount.dataset.type = provider.dataset.type;
+      mount.dataset.tone = provider.dataset.tone;
+      mount.dataset.layout = provider.dataset.layout;
       copyStyles(win.document);
     } catch {
       merge();

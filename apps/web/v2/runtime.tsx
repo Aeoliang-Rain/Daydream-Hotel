@@ -537,7 +537,7 @@ export function Workspace({
     <div className="desk" data-full={full}>
       <div
         className="hotelPane"
-        style={{ width: active ? Math.round((percent * width) / 100) : "100%" }}
+        data-width={active ? Math.round((percent * width) / 100) : "auto"}
         hidden={full}
       >
         {requestNotice && (

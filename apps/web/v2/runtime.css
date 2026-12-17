@@ -184,7 +184,7 @@
   transform: translateX(-50%);
   pointer-events: none;
   background: var(--colorNeutralForeground1);
-  border-radius: 24px;
+  border-radius: var(--borderRadiusCircular);
   z-index: 2;
 }
 .dreamSlot[data-notch]:before {
@@ -227,4 +227,12 @@
 .hostBar {
   padding: 6px 10px;
   min-height: 52px;
+}
+
+.hotelPane {
+  width: 49%;
+  width: clamp(35%, attr(data-width px, 49%), 68%);
+}
+.hotelPane[data-width="auto"] {
+  width: 100%;
 }
