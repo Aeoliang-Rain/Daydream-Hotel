@@ -332,6 +332,23 @@ try {
         body: JSON.stringify({ command: "me", subject: "bob" }),
       });
     assert.equal((await post("login", "", "https://other.invalid")).status, 403);
+    assert.equal((await post("login?mode=internal")).status, 403);
+    await rpc("loginPolicy", {}, "traveler", 403);
+    const policy = await rpc("loginPolicy", {}, "admin");
+    assert.deepEqual(policy.modes, ["external", "internal"]);
+    await rpc("setLoginPolicy", { ...policy, modes: [] }, "admin", 400);
+    const beforeChange = await post("login");
+    const oldState = new URL((await beforeChange.json()).authorize).searchParams.get("state");
+    const oldPending = beforeChange.headers.get("set-cookie").split(";")[0];
+    const restricted = await rpc("setLoginPolicy", { ...policy, modes: ["internal"] }, "admin");
+    await rpc("setLoginPolicy", policy, "admin", 409);
+    assert.equal((await post("login")).status, 403);
+    const invalidated = await fetch(`${app}/client/callback?state=${oldState}&code=unused`, {
+      headers: { cookie: oldPending },
+      redirect: "manual",
+    });
+    assert.equal(invalidated.status, 403);
+    await rpc("setLoginPolicy", { ...restricted, modes: policy.modes }, "admin");
     const native = async (port) =>
       fetch(`${app}/client/login`, {
         method: "POST",

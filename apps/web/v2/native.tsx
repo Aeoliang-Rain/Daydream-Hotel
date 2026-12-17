@@ -1,53 +1,19 @@
 import { Button, Field, Input, Textarea } from "@fluentui/react-components";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
-import { post, rpc } from "./connection";
+import { post } from "./connection";
+import { LoginMethods, methods } from "./modes";
 export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
   const [entry, edit] = useState("");
-  const [url, set] = useState("");
+  const [available, set] = useState<ReturnType<typeof methods>>();
   const [error, fail] = useState("");
   const [busy, wait] = useState(false);
-  useEffect(() => {
-    if (!url) return;
-    const controller = new AbortController();
-    const deadline = Date.now() + 300000;
-    let timer: number;
-    async function check() {
-      try {
-        const a = await rpc<Account>("me", {}, controller.signal);
-        if (!controller.signal.aborted) onChange(a);
-      } catch {
-        if (controller.signal.aborted) return;
-        if (Date.now() >= deadline) {
-          set("");
-          fail("认证已超时，请重新连接。");
-          return;
-        }
-        timer = window.setTimeout(check, 1800);
-      }
-    }
-    void check();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [url, onChange]);
-  if (url)
+  if (available)
     return (
       <>
         <h1>登录酒店</h1>
-        <p>在系统浏览器完成认证后，回到这里继续。请核对认证页面的地址。</p>
-        <a href={url} target="_blank" rel="noreferrer">
-          在浏览器登录或注册
-        </a>
-        <Button
-          onClick={async () => {
-            set("");
-            await post("logout").catch(() => {});
-          }}
-        >
-          取消
-        </Button>
+        <p>{entry}</p>
+        <LoginMethods available={available} onChange={onChange} reset={() => set(undefined)} />
       </>
     );
   return (
@@ -62,9 +28,8 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           const headers = JSON.parse(String(values.get("headers") || "{}"));
           if (typeof headers !== "object" || headers === null || Array.isArray(headers))
             throw Error("HEADERS");
-          await post("connect", { entry, proxy: values.get("proxy"), headers });
-          const result = await post("login");
-          set(result.authorize);
+          const info = await post("connect", { entry, proxy: values.get("proxy"), headers });
+          set(methods(info.modes));
         } catch (e) {
           fail(
             e instanceof SyntaxError

@@ -15,6 +15,7 @@ pub mod builder;
 pub mod client;
 pub mod history;
 pub mod hotel;
+pub mod identity;
 pub mod policy;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD: &str = match option_env!("HOTEL_REVISION") {

@@ -28,9 +28,15 @@ struct Pending {
     state: String,
     nonce: String,
     verifier: String,
+    gated: bool,
+    method: String,
+    policy_revision: i64,
 }
 struct Site {
     product: &'static str,
+    modes: Vec<String>,
+    identity: Option<String>,
+    identity_key: String,
     origin: String,
     upstream: String,
     instance: Uuid,
@@ -67,6 +73,17 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
     Ok(value)
 }
 impl Site {
+    async fn retire(&self, handle: &str) {
+        if let Some(base) = &self.identity {
+            let _ = self
+                .http
+                .post(format!("{base}/private/finish"))
+                .header("x-identity-key", &self.identity_key)
+                .json(&json!({"handle":handle}))
+                .send()
+                .await;
+        }
+    }
     fn name(&self, kind: &str) -> String {
         format!(
             "{}ddh-{}-{kind}",
@@ -131,11 +148,44 @@ pub async fn start(product: &'static str) {
     assert!(key.len() >= 32);
     let issuer = url("OIDC_ISSUER");
     let authorize = url("OIDC_AUTHORIZE");
-    assert_ne!(
-        web_url(&authorize).unwrap().origin().ascii_serialization(),
-        origin,
-        "isolate authentication origin"
+    let auth_origin = web_url(&authorize).unwrap().origin().ascii_serialization();
+    let modes: Vec<String> = env::var("AUTH_METHODS")
+        .unwrap_or_else(|_| "external".into())
+        .split(',')
+        .map(|v| v.trim().to_owned())
+        .collect();
+    assert!(
+        modes.len() <= 2
+            && modes
+                .iter()
+                .all(|v| matches!(v.as_str(), "external" | "internal"))
+            && (modes.len() == 1 || modes[0] != modes[1]),
+        "invalid AUTH_METHODS"
     );
+    let identity = env::var("IDENTITY_GATEWAY").ok();
+    let identity_key = if identity.is_some() {
+        let secret = required("IDENTITY_KEY");
+        assert!(
+            secret.len() >= 32 && secret != key,
+            "set a separate IDENTITY_KEY"
+        );
+        secret
+    } else {
+        String::new()
+    };
+    assert!(
+        !modes.iter().any(|s| s == "internal") || identity.is_some(),
+        "internal login requires an identity gateway"
+    );
+    if let Some(ref base) = identity {
+        assert_eq!(web_url(base).unwrap().origin().ascii_serialization(), *base);
+        assert_eq!(authorize, format!("{auth_origin}/auth/v1/oidc/authorize"));
+        assert_eq!(issuer, format!("{auth_origin}/auth/v1/"));
+        assert!(auth_origin.starts_with("https://"));
+    }
+    if web {
+        assert_ne!(auth_origin, origin, "isolate authentication origin");
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -144,6 +194,9 @@ pub async fn start(product: &'static str) {
         .unwrap();
     let state = Arc::new(Site {
         product,
+        modes,
+        identity,
+        identity_key,
         origin,
         upstream,
         instance: required("HOTEL_ID").parse().unwrap(),
@@ -194,7 +247,7 @@ pub async fn start(product: &'static str) {
     )
     .await
 }
-async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
+async fn active_methods(s: &Site) -> Res<(Vec<String>, i64)> {
     let value: Value = s
         .http
         .get(format!("{}/ready", s.upstream))
@@ -206,15 +259,41 @@ async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
     if id_check(&value) != Some(s.instance) {
         return Err(Fault(409, "INSTANCE_CHANGED"));
     }
+    let policy = value["modes"]
+        .as_array()
+        .ok_or(Fault(503, "POLICY_UNAVAILABLE"))?;
+    let rev = value["loginRevision"]
+        .as_i64()
+        .ok_or(Fault(503, "POLICY_UNAVAILABLE"))?;
+    Ok((
+        s.modes
+            .iter()
+            .filter(|v| policy.iter().any(|m| m == v.as_str()))
+            .cloned()
+            .collect(),
+        rev,
+    ))
+}
+async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
+    let (modes, rev) = active_methods(&s).await?;
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"modes":["external"],"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"modes":modes,"loginRevision":rev,"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
     v["id"].as_str()?.parse().ok()
 }
-async fn login(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
+#[derive(Deserialize)]
+struct Mode {
+    mode: Option<String>,
+}
+async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> Res<Response> {
     s.source(&h)?;
+    let mode = q.mode.as_deref().unwrap_or("external");
+    let (available, policy_revision) = active_methods(&s).await?;
+    if !available.iter().any(|m| m == mode) {
+        return Err(Fault(403, "AUTH_METHOD_DISABLED"));
+    }
     let (client, redirect) = if let Some(v) = h.get("x-loopback-port") {
         let port = v
             .to_str()
@@ -238,6 +317,9 @@ async fn login(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
         state: secret(),
         nonce: secret(),
         verifier: secret(),
+        gated: s.identity.is_some(),
+        method: mode.to_string(),
+        policy_revision,
         expires: now() + 300,
     };
     let mut u = web_url(&s.authorize)?;
@@ -253,13 +335,43 @@ async fn login(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
             "code_challenge",
             &URL_SAFE_NO_PAD.encode(Sha256::digest(p.verifier.as_bytes())),
         );
+    let gate = if let Some(base) = &s.identity {
+        let v: Value = s
+            .http
+            .post(format!("{base}/private/grant"))
+            .header("x-identity-key", &s.identity_key)
+            .json(&json!({"handle":handle,"authorize":u.as_str()}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let id = v["ticket"]
+            .as_str()
+            .filter(|v| {
+                v.len() == 43
+                    && v.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            })
+            .ok_or(Fault(502, "GATEWAY_RESPONSE"))?;
+        Some(format!(
+            "{}/_ddh/start/{id}",
+            u.origin().ascii_serialization()
+        ))
+    } else {
+        None
+    };
+    let mut value = json!({"authorize":gate.as_deref().unwrap_or(u.as_str()),"mode":mode});
+    if gate.is_some() && h.contains_key("x-loopback-port") {
+        value["nativeState"] = json!(p.state);
+    }
     let mut pending = s.pending.lock().unwrap();
     pending.retain(|_, p| p.expires > now());
     if pending.len() >= 1024 {
         return Err(Fault(429, "BUSY"));
     }
     pending.insert(digest(handle.as_bytes()), p);
-    let mut r = Json(json!({"authorize":u.as_str()})).into_response();
+    let mut r = Json(value).into_response();
     s.set(&mut r, "pending", &handle, 300);
     Ok(r)
 }
@@ -281,6 +393,13 @@ async fn callback(
         .unwrap()
         .remove(&digest(handle.as_bytes()))
         .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
+    if pending.gated {
+        s.retire(&handle).await;
+    }
+    let (modes, rev) = active_methods(&s).await?;
+    if rev != pending.policy_revision || !modes.contains(&pending.method) {
+        return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
+    }
     if q.state != pending.state || pending.expires <= now() || q.iss.is_some_and(|i| i != s.issuer)
     {
         return Err(Fault(401, "INVALID_LOGIN"));
@@ -330,9 +449,21 @@ async fn callback(
     validation.leeway = 0;
     validation.validate_nbf = true;
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    let claims = decode::<Value>(token, &key, &validation)
-        .map_err(|_| bad())?
-        .claims;
+    // An issuer on another machine may already be a few seconds ahead.
+    // Wait for nbf and re-verify locally, never redeem a code twice or accept an early token.
+    let until = tokio::time::Instant::now() + Duration::from_secs(6);
+    let claims = loop {
+        match decode::<Value>(token, &key, &validation) {
+            Ok(t) => break t.claims,
+            Err(e)
+                if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::ImmatureSignature)
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(_) => return Err(bad()),
+        }
+    };
     let subject = claims["sub"]
         .as_str()
         .filter(|v| !v.is_empty() && v.len() <= 512)
@@ -385,6 +516,7 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     }
     if let Ok(id) = cookie(&h, &s.name("pending")) {
         s.pending.lock().unwrap().remove(&digest(id.as_bytes()));
+        s.retire(&id).await;
     }
     let mut r = Json(json!({"signedOut":true})).into_response();
     s.set(&mut r, "session", "", 0);
@@ -407,5 +539,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         }
     };
     let cmd = v["command"].as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
+    if cmd == "setLoginPolicy"
+        && s.product == "admin"
+        && !v["data"]["modes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| s.modes.iter().any(|m| x == m.as_str())))
+    {
+        return Err(Fault(409, "ADMIN_LOCKOUT"));
+    }
     s.rpc(&actor, cmd, v["data"].clone()).await
 }

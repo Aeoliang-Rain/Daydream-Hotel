@@ -1,4 +1,6 @@
 import type { Transport } from "./host.js";
+export type LoginMethod = "internal" | "external";
+export type LoginPolicy = { modes: LoginMethod[]; revision: number };
 export interface Account {
   id: string;
   name: string;
@@ -43,6 +45,8 @@ export async function rpc<T>(
 }
 export function client(call: Transport = rpc) {
   return {
+    loginPolicy: () => call<LoginPolicy>("loginPolicy"),
+    setLoginPolicy: (policy: LoginPolicy) => call<LoginPolicy>("setLoginPolicy", policy),
     account: () => call<Account>("me"),
     catalog: () => call<Listing[]>("catalog"),
     favorites: (ids: string[], revision: number) =>

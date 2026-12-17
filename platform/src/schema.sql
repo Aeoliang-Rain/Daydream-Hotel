@@ -4,6 +4,8 @@ CREATE TABLE IF NOT EXISTS hotel_instance(
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  id uuid NOT NULL UNIQUE, epoch bigint NOT NULL DEFAULT 1, schema_version int NOT NULL DEFAULT 1
 );
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external','internal']::text[];
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS traveler(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), subject text UNIQUE NOT NULL, name text NOT NULL,
  enabled boolean NOT NULL DEFAULT true, operator boolean NOT NULL DEFAULT false,

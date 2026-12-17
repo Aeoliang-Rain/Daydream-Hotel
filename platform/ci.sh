@@ -17,7 +17,7 @@ node --test platform/sdk/test.mjs
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
 for product in traveler studio admin; do
-  for version in 2.0.0 2.0.0-preview; do
+  for version in 2.1.0 2.1.0-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
@@ -38,16 +38,16 @@ for channel in development stable; do
   cargo build --release --locked --offline --bins
   dir="$RUNNER_TEMP/daydream-$channel"
   mkdir "$dir"
-  for bin in hotel traveler studio admin; do
+  for bin in hotel traveler studio admin identity; do
     install -m755 "$CARGO_TARGET_DIR/release/$bin" "$dir/$bin"
     if grep -aFq "$GITHUB_WORKSPACE/" "$dir/$bin"; then exit 1; fi
     ldd "$dir/$bin" | grep -v 'linux-vdso' > "$out/$channel-$bin.ldd"
     if grep -q "not found" "$out/$channel-$bin.ldd"; then exit 1; fi
   done
   node verify.mjs "$dir"
-  cp ../LICENSE README.md "$dir/"
-  printf 'commit=%s\nchannel=%s\nversion=2.0.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
-  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.0.0-candidate.tar.gz" .
+  cp ../LICENSE README.md identity.md "$dir/"
+  printf 'commit=%s\nchannel=%s\nversion=2.1.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.1.0-candidate.tar.gz" .
 done
 cd "$out"
 sha256sum ./* > SHA256SUMS

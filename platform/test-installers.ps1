@@ -71,9 +71,9 @@ foreach ($format in 'msi', 'exe') {
                 throw "Expected a clean runner for $name"
             }
             [pscustomobject]@{
-                product = $entry[0]; name = $name; version = "2.0.0$suffix"
+                product = $entry[0]; name = $name; version = "2.1.0$suffix"
                 home = $homeDir; exe = $entry[2] + $suffix + '.exe'
-                file = Join-Path $dist "$($entry[0])-win-x64-2.0.0$suffix.$format"
+                file = Join-Path $dist "$($entry[0])-win-x64-2.1.0$suffix.$format"
                 upgrade = $entry[0] -eq 'traveler' -and $preview -eq $oldPreview
             }
         }

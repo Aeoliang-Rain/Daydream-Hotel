@@ -49,8 +49,8 @@ const actions = new Set([
 const stepDigests = {
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
   full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
-  windows: "35542c124d62318bd5b2871acb0561adbe0186e47b97cb970889a5f260e3a2b4",
-  android: "18dbd534dc959b39e8f9664dafcf2c5c6091a1bb5fd12989a9cf803becb9f5a8",
+  windows: "9134e60895f8cc2d01cbe61be291a85c6cf30dd0ec607182bbf2e4731c449ce3",
+  android: "95627721ab705183396f97b6d3993315713f60569fff9ba12db02186a36315ef",
   sign: "c4c73c41b07f78e6f4744fe273bab63ecb40b3909ffad5654e481e58a4e33359",
 };
 export function checkWorkflow(data, file = "ci.yml") {

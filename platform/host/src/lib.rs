@@ -21,6 +21,7 @@ struct Connection {
     http: reqwest::Client,
     pending: Option<(String, String)>,
     session: Option<String>,
+    modes: Vec<String>,
 }
 struct Local {
     ticket: String,
@@ -191,8 +192,22 @@ async fn connect(
         .ok_or_else(upstream)?
         .to_string();
     let mut lock = s.connection.lock().await;
-    if lock.as_ref().is_some_and(|v| v.session.is_some()) {
+    if lock
+        .as_ref()
+        .is_some_and(|v| v.session.is_some() || v.pending.is_some())
+    {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+    }
+    let modes = info["modes"]
+        .as_array()
+        .ok_or_else(upstream)?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| matches!(*m, "external" | "internal"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if modes.is_empty() {
+        return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
     }
     *lock = Some(Connection {
         entry,
@@ -201,16 +216,31 @@ async fn connect(
         http,
         pending: None,
         session: None,
+        modes: modes.clone(),
     });
-    Ok(Json(json!({"instance":instance,"product":s.product})))
+    Ok(Json(
+        json!({"instance":instance,"product":s.product,"modes":modes}),
+    ))
 }
-async fn login(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+async fn login(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(bad)?;
+    let mode = v["mode"].as_str().unwrap_or("external");
+    if !c.modes.iter().any(|m| m == mode) {
+        return Err(fail(StatusCode::FORBIDDEN, "AUTH_METHOD_DISABLED"));
+    }
+    if c.pending.is_some() || c.session.is_some() {
+        return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+    }
     let reply = c
         .http
         .post(format!("{}/client/login", c.entry))
+        .query(&[("mode", mode)])
         .header("origin", &c.entry)
         .header("x-daydream", "4")
         .header("x-loopback-port", s.port)
@@ -230,18 +260,62 @@ async fn login(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
             .map(|(_, v)| v.to_string())
             .unwrap_or_default()
     };
-    let state = get("state");
+    let gated = value["nativeState"].as_str();
+    let state = gated.map(str::to_owned).unwrap_or_else(|| get("state"));
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || state.len() != 43
-        || get("code_challenge_method") != "S256"
-        || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)
+        || url.fragment().is_some()
+        || value["mode"] != mode
+        || (mode == "internal" && gated.is_none())
+        || (gated.is_some()
+            && (url.query().is_some()
+                || !url.path().strip_prefix("/_ddh/start/").is_some_and(|id| {
+                    id.len() == 43
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                })))
+        || (gated.is_none()
+            && (get("code_challenge_method") != "S256"
+                || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)))
     {
         return Err(upstream());
     }
     c.pending = Some((state, pending));
-    Ok(Json(json!({"authorize":url.as_str()})))
+    #[cfg(windows)]
+    if mode == "internal" {
+        let profile = std::env::temp_dir().join(format!("ddh-auth-{}", uuid::Uuid::new_v4()));
+        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|v| PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
+            .find(|v| v.is_file())
+            .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+        let mut agent = std::process::Command::new(edge)
+            .arg("--inprivate")
+            .arg("--new-window")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-extensions")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(url.as_str())
+            .spawn()
+            .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+        std::thread::spawn(move || {
+            let _ = agent.wait();
+            if profile.parent() == Some(std::env::temp_dir().as_path())
+                && profile
+                    .file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
+            {
+                let _ = std::fs::remove_dir_all(profile);
+            }
+        });
+        return Ok(Json(json!({"opened":true,"mode":mode})));
+    }
+    Ok(Json(json!({"authorize":url.as_str(),"mode":mode})))
 }
 async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&'static str> {
     let query = raw.filter(|v| v.len() < 8192).ok_or_else(bad)?;
@@ -314,7 +388,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     if let Some(c) = s.connection.lock().await.take()
-        && let Some(cookie) = c.session
+        && let Some(cookie) = c.session.or_else(|| c.pending.map(|v| v.1))
     {
         let _ = c
             .http

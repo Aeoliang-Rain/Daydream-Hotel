@@ -1,10 +1,10 @@
-# Daydream Hotel 2.0 · integration candidates
+# Daydream Hotel 2.1 · integration candidates
 
 These binaries are for isolated testing. Both channels are built and tested from one revision. Neither channel is approved for a production installation. No automatic deployment or migration of an existing hotel is performed.
 
 ## Scope
 
-The hotel process owns the PostgreSQL schema, memberships, application catalog, publication checks, reviews, revisioned records and recovery points. Each web process serves one product and handles a separate external authorization code flow. The external login test uses a synthetic signing issuer. Use an isolated origin per product. All services bind to loopback. Only a trusted TLS proxy may reach a web process. Keep the hotel RPC and identity services private. Do not distribute CLIENT_KEY to a browser, native client or user. Its holder is a trusted authentication service for that product.
+The hotel process owns the PostgreSQL schema, memberships, application catalog, publication checks, reviews, revisioned records and recovery points. Each client backend serves one product. See [identity gateway and login methods](identity.md) for the isolated authorization window, single-domain routing and deployment checks. The automated compatibility test uses a synthetic signing issuer. Use an isolated origin per product. All services bind to loopback. Only a trusted TLS proxy may reach a web process. Keep the hotel RPC and identity services private. Do not distribute CLIENT_KEY to a browser, native client or user. Its holder is a trusted authentication service for that product.
 
 ## Test configuration
 
@@ -22,7 +22,7 @@ Preview builds display the public version in the application. NSIS uses a numeri
 
 Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Windows and Android outputs are unsigned integration candidates.
 
-Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. The browser uses the authorization gateway directly for external login. Custom route headers and cookies on the native connection stay on that entry origin, so installations that require them inside the browser need the pending embedded authentication flow. No saved passwords. The current Windows shell has an ephemeral profile, so first-use acknowledgement may recur on restart. Sessions are single-account and in memory.
+Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. Native route headers and cookies stay on the configured entry. The isolated identity gateway uses a separate short-lived authorization transaction. Its two browser-facing routes must be reachable without the business routing headers. No saved passwords. The current Windows shell has an ephemeral profile, so first-use acknowledgement may recur on restart. Sessions are single-account and in memory.
 
 ## Preview with test identities
 

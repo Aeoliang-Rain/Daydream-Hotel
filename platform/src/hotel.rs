@@ -104,8 +104,17 @@ async fn tick(s: &Hotel) -> Res<()> {
     Ok(())
 }
 async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
-    s.db().await?.simple_query("SELECT 1").await?;
-    Ok(Json(json!({"id":s.instance,"sdk":[3,4]})))
+    let row = s
+        .db()
+        .await?
+        .query_one(
+            "SELECT login_modes, login_revision FROM hotel_instance WHERE id=$1",
+            &[&s.instance],
+        )
+        .await?;
+    Ok(Json(
+        json!({"id":s.instance,"sdk":[4],"modes":row.get::<_,Vec<String>>(0),"loginRevision":row.get::<_,i64>(1)}),
+    ))
 }
 pub fn id(v: &Value, k: &str) -> Res<Uuid> {
     v[k].as_str()
@@ -153,6 +162,19 @@ async fn api(
     let operator = admin && product == "admin";
     let studio = creator && product == "studio";
     let result=match cmd{
+ "loginPolicy" if operator=>{
+ let row=t.query_one("SELECT login_modes,login_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
+ json!({"modes":row.get::<_,Vec<String>>(0),"revision":row.get::<_,i64>(1)})},
+ "setLoginPolicy" if operator=>{
+ let at=v["authenticated"].as_u64().ok_or(Fault(403,"REAUTH_REQUIRED"))?;
+ if at>now()+5||at+120<now(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ let modes:Vec<String>=serde_json::from_value(data["modes"].clone()).map_err(|_|Fault(400,"LOGIN_POLICY"))?;
+ if modes.is_empty()||modes.len()>2||modes.iter().any(|v|!matches!(v.as_str(),"internal"|"external"))||(modes.len()==2&&modes[0]==modes[1]){return Err(Fault(400,"LOGIN_POLICY"))}
+ let rev=data["revision"].as_i64().ok_or(Fault(400,"REVISION_REQUIRED"))?;
+ let row=t.query_opt("UPDATE hotel_instance SET login_modes=$2,login_revision=login_revision+1 WHERE id=$1 AND login_revision=$3 RETURNING login_revision",&[&s.instance,&modes,&rev]).await?.ok_or(Fault(409,"STALE_LOGIN_POLICY"))?;
+ let result=json!({"modes":modes,"revision":row.get::<_,i64>(0)});
+ t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'setLoginPolicy',$2)",&[&uid,&result]).await?;
+ result},
  "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
  let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'manifest',jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[]).await?;

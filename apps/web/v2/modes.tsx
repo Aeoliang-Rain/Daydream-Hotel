@@ -1,0 +1,131 @@
+import { Button, Spinner } from "@fluentui/react-components";
+import { useEffect, useState } from "react";
+import type { Account } from "../../../platform/sdk/src/client";
+import { native, post, rpc } from "./connection";
+
+type Method = "internal" | "external";
+export function methods(v: unknown): Method[] {
+  if (!Array.isArray(v)) return [];
+  return Array.from(new Set(v.filter((s): s is Method => s === "internal" || s === "external")));
+}
+export function LoginMethods({
+  available,
+  onChange,
+  reset,
+}: {
+  available: Method[];
+  onChange: (a: Account) => void;
+  reset: () => void;
+}) {
+  const [progress, set] = useState<{ mode: Method; link?: string }>();
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState("");
+  async function cancel() {
+    set(undefined);
+    wait(true);
+    try {
+      await post("logout");
+    } catch {
+      fail("暂时无法撤销本次请求，请关闭认证窗口并等待登录请求过期。");
+      return;
+    } finally {
+      wait(false);
+    }
+    reset();
+  }
+  useEffect(() => {
+    if (!progress) return;
+    const active = new AbortController();
+    const deadline = Date.now() + 300000;
+    let timer: number;
+    async function check() {
+      try {
+        const a = await rpc<Account>("me", {}, active.signal);
+        if (!active.signal.aborted) onChange(a);
+      } catch {
+        if (active.signal.aborted) return;
+        if (Date.now() >= deadline) {
+          set(undefined);
+          await post("logout").catch(() => {});
+          fail("本次认证已超时，请重新连接。");
+          return;
+        }
+        timer = window.setTimeout(check, 1800);
+      }
+    }
+    void check();
+    return () => {
+      active.abort();
+      clearTimeout(timer);
+    };
+  }, [progress, onChange]);
+  async function begin(mode: Method) {
+    if (busy) return;
+    fail("");
+    wait(true);
+    try {
+      const response = await post(native ? "login" : `login?mode=${mode}`, { mode });
+      if (response.mode !== mode) throw Error("METHOD");
+      if (response.opened && native) {
+        set({ mode });
+        return;
+      }
+      const url = new URL(response.authorize);
+      if (url.protocol !== "https:" && !(import.meta.env.DEV && url.hostname === "127.0.0.1"))
+        throw Error("ORIGIN");
+      if (!native && mode === "external") {
+        location.assign(url.href);
+        return;
+      }
+      if (mode === "internal" && !/^\/_ddh\/start\/[a-zA-Z0-9_-]{43}$/.test(url.pathname))
+        throw Error("AUTH");
+      if (native && mode === "internal") url.hash = "ddh-internal";
+      set({ mode, link: url.href });
+    } catch {
+      await post("logout").catch(() => {});
+      fail("认证未能启动，请检查酒店连接和允许的认证方式。");
+    } finally {
+      wait(false);
+    }
+  }
+  if (progress)
+    return (
+      <div className="stack">
+        <output>
+          {progress.mode === "internal"
+            ? "请在隔离的认证窗口内完成登录。"
+            : "请在系统浏览器内完成登录。"}
+        </output>
+        {progress.link && (
+          <a href={progress.link} target="_blank" rel="noreferrer noopener">
+            打开认证窗口
+          </a>
+        )}
+        <p>核对窗口中的酒店地址。登录完成后即可回到这里。</p>
+        <Button onClick={cancel}>取消登录</Button>
+      </div>
+    );
+  return (
+    <div className="stack">
+      {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}
+      {available.map((m, i) => (
+        <Button
+          key={m}
+          disabled={busy || !!error}
+          size="large"
+          appearance={i === 0 ? "primary" : "secondary"}
+          onClick={() => begin(m)}
+        >
+          {m === "internal" ? "内置认证" : "外部认证"}
+        </Button>
+      ))}
+      {busy && <Spinner label="正在请求登录" />}
+      {error && <p role="alert">{error}</p>}
+      {(native || error || !available.length) && (
+        <Button disabled={busy} onClick={cancel}>
+          重新连接
+        </Button>
+      )}
+    </div>
+  );
+}

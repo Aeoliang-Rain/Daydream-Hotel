@@ -35,8 +35,8 @@ case "$target" in
 esac
 for product in "${products[@]}"; do
   for channel in stable preview; do
-    version=2.0.0
-    if [[ "$channel" == preview ]]; then version=2.0.0-preview; fi
+    version=2.1.0
+    if [[ "$channel" == preview ]]; then version=2.1.0-preview; fi
     VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
     web="apps/web/v2/dist/$product"
     for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done

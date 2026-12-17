@@ -29,12 +29,19 @@ import {
 } from "@fluentui/react-icons";
 import { type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
+import {
+  type Account,
+  type Listing,
+  type LoginMethod,
+  type LoginPolicy as Policy,
+  client,
+} from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { native, post, rpc } from "./connection";
 import statement from "./legal/notice.md?raw";
+import { LoginMethods, methods } from "./modes";
 import { NativeEntry } from "./native";
 import "./art/daydream.css";
 import "./hotel.css";
@@ -50,10 +57,10 @@ const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "�
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
 const title = labels[product];
-const version = import.meta.env.VITE_BUILD_VERSION === "2.0.0-preview" ? "2.0.0-preview" : "2.0.0";
+const version = import.meta.env.VITE_BUILD_VERSION === "2.1.0-preview" ? "2.1.0-preview" : "2.1.0";
 if (!title) throw Error("Unknown product");
 document.title = version.endsWith("preview") ? `${title} Preview` : title;
-const key = `ddh.${product}.notice.2.0.0`;
+const key = `ddh.${product}.notice.2.1.0`;
 const api = client(rpc);
 const dev = developer(rpc);
 const read = (name: string) => {
@@ -425,6 +432,74 @@ function History({ dream, run }: { dream?: string; run: Run }) {
     </div>
   );
 }
+function LoginPolicy({ run }: { run: Run }) {
+  const [current, update] = useState<Policy>();
+  const [selected, setSelected] = useState<LoginMethod[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const receive = useCallback((v: Policy) => {
+    update(v);
+    setSelected(v.modes);
+  }, []);
+  const load = useCallback(async () => {
+    receive(await api.loginPolicy());
+    setSaved(false);
+  }, [receive]);
+  useEffect(() => run(load), [run, load]);
+  return (
+    <section className="panel stack" aria-labelledby="policy-title">
+      <h2 id="policy-title">酒店认证方式</h2>
+      <p>每款软件只会提供已部署且在此允许的方式。保存会使尚未完成的登录请求失效。</p>
+      {current &&
+        (["external", "internal"] as const).map((m) => (
+          <Switch
+            key={m}
+            disabled={saving}
+            checked={selected.includes(m)}
+            label={m === "internal" ? "内置认证" : "外部认证"}
+            onChange={(_, data) => {
+              setSaved(false);
+              setSelected((v) => (data.checked ? [...v, m] : v.filter((k) => k !== m)));
+            }}
+          />
+        ))}
+      {current && !selected.length && <p role="alert">请至少保留一种认证方式。</p>}
+      <div className="row">
+        <Button
+          disabled={
+            !current ||
+            !selected.length ||
+            saving ||
+            (selected.length === current.modes.length &&
+              selected.every((m) => current.modes.includes(m)))
+          }
+          onClick={() =>
+            run(async () => {
+              setSaving(true);
+              try {
+                receive(
+                  await api.setLoginPolicy({
+                    revision: current?.revision ?? -1,
+                    modes: selected,
+                  }),
+                );
+                setSaved(true);
+              } finally {
+                setSaving(false);
+              }
+            })
+          }
+        >
+          保存认证设置
+        </Button>
+        <Button disabled={saving} onClick={() => run(load)}>
+          重新读取
+        </Button>
+      </div>
+      {saved && <output>认证设置已保存。</output>}
+    </section>
+  );
+}
 function Admin({ run }: { run: Run }) {
   const [apps, list] = useState<Listing[]>([]);
   const [usage, report] = useState<{ traveler: string; dream: string; bytes: number }[]>([]);
@@ -435,6 +510,7 @@ function Admin({ run }: { run: Run }) {
   useEffect(() => run(refresh), [refresh, run]);
   return (
     <div className="stack">
+      <LoginPolicy run={run} />
       <h2>精选梦境</h2>
       {!apps.length && <p>暂无已上架的梦境。</p>}
       {apps.map((x) => (
@@ -467,6 +543,7 @@ function Admin({ run }: { run: Run }) {
   );
 }
 function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
+  const [available, setMethods] = useState<ReturnType<typeof methods>>([]);
   const [busy, wait] = useState(true);
   const [error, fail] = useState("");
   const attempt = useCallback(async () => {
@@ -474,7 +551,9 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     fail("");
     try {
       const res = await fetch("/client/info", { redirect: "error" });
-      if (!res.ok || (await res.json()).product !== product) throw Error("CONNECTION");
+      const info = await res.json();
+      if (!res.ok || info.product !== product) throw Error("CONNECTION");
+      setMethods(methods(info.modes));
       onChange(await api.account());
     } catch (e) {
       if (!(e instanceof Error && e.message === "SIGNED_OUT"))
@@ -498,25 +577,7 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
           <Button onClick={attempt}>重新连接</Button>
         </>
       ) : (
-        <>
-          <Button
-            size="large"
-            appearance="primary"
-            onClick={async () => {
-              wait(true);
-              try {
-                const r = await post("login");
-                location.assign(r.authorize);
-              } catch {
-                wait(false);
-                fail("认证暂时不可用，请重试。");
-              }
-            }}
-          >
-            前往认证
-          </Button>
-          <p>在酒店的独立认证页面登录或注册。</p>
-        </>
+        <LoginMethods available={available} onChange={onChange} reset={attempt} />
       )}
     </>
   );
@@ -560,7 +621,9 @@ function Hotel() {
         (
           {
             WRITE_CONFLICT: "数据已变化，请刷新后重试。",
-            REAUTH_REQUIRED: "请重新认证后再进行回档。",
+            REAUTH_REQUIRED: "请重新登录后再执行此操作。",
+            STALE_LOGIN_POLICY: "其他管理员已修改认证方式，请重新读取。",
+            ADMIN_LOCKOUT: "请保留至少一种后台已部署的认证方式。",
             REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
             DENIED: "无权执行这项操作。",
             INVALID_SOURCE: "请填写有效的公开代码仓库。",

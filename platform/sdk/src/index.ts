@@ -1,4 +1,4 @@
-export const sdkVersion = "4.0.0";
+export const sdkVersion = "4.1.0";
 export type Layout = "phone" | "tablet" | "desktop";
 export type Mode = "fullscreen" | "split" | "window";
 export type Input = "touch" | "pointer" | "pen";

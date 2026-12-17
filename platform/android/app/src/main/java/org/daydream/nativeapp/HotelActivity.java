@@ -69,7 +69,28 @@ public final class HotelActivity extends Activity {
                 Uri u=req.getUrl();
                 if(entry.getScheme().equals(u.getScheme()) && entry.getAuthority().equals(u.getAuthority())) return false;
                 if(req.isForMainFrame() && req.hasGesture() && "https".equals(u.getScheme())){
-                    try { startActivity(new Intent(Intent.ACTION_VIEW,u).addCategory(Intent.CATEGORY_BROWSABLE)); }
+                    try {
+                        Intent auth = new Intent(Intent.ACTION_VIEW,u).addCategory(Intent.CATEGORY_BROWSABLE);
+                        if ("ddh-internal".equals(u.getFragment())) {
+                            if (!u.getPath().matches("/_ddh/start/[A-Za-z0-9_-]{43}") ||
+                                u.getUserInfo()!=null || u.getQuery()!=null) return true;
+                            Intent probe = new Intent(Intent.ACTION_VIEW,Uri.parse("https://example.invalid"))
+                                .addCategory(Intent.CATEGORY_BROWSABLE);
+                            android.content.ComponentName handler=probe.resolveActivity(getPackageManager());
+                            if (handler==null) throw new ActivityNotFoundException();
+                            String pkg=handler.getPackageName();
+                            Intent tabs=new Intent("android.support.customtabs.action.CustomTabsService").setPackage(pkg);
+                            if (getPackageManager().resolveService(tabs,0)==null) {
+                                Toast.makeText(HotelActivity.this,"默认浏览器不支持隔离认证标签页。",Toast.LENGTH_LONG).show();
+                                return true;
+                            }
+                            Bundle options = new Bundle();
+                            options.putBinder("android.support.customtabs.extra.SESSION",null);
+                            auth.setData(u.buildUpon().fragment(null).build()).setPackage(pkg).putExtras(options)
+                                .putExtra("android.support.customtabs.extra.TITLE_VISIBILITY",1);
+                        }
+                        startActivity(auth);
+                    }
                     catch(ActivityNotFoundException e){Toast.makeText(HotelActivity.this,"找不到系统浏览器",Toast.LENGTH_LONG).show();}
                 }
                 return true;
