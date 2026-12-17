@@ -16,7 +16,11 @@ The hotel process owns the PostgreSQL schema, memberships, application catalog, 
 
 ## Native candidates
 
-The Windows archive is portable. Keep the executable, product.txt and web directory together. Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Android build output is unsigned. The user-facing build numbers are targets. These are integration candidates.
+Windows x64 candidates ship as per-user NSIS setup (.exe) and Windows Installer (.msi). Choose one format. Close the application and run the newer installer of the same product, channel and format for updates. The traveler application retains the 1.x Daydream Hotel and Daydream Hotel Preview installer identities. Studio and Admin each have independent stable and preview identities. An extracted ZIP has no installation record. Install once and retire the old shortcut manually. Setup does not migrate credentials or supply an in-app updater.
+
+Preview builds display the public version in the application. NSIS uses a numeric prerelease counter and MSI uses the workflow run number as the third version field for upgrade ordering. Keep the Desktop workflow counter increasing within a preview major/minor series. The six installations are exercised together for each format on the disposable Windows CI runner. The legacy traveler installer built by the same job supplies the starting version for the channel under test.
+
+Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Windows and Android outputs are unsigned integration candidates.
 
 Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. The browser uses the authorization gateway directly for external login. Custom route headers and cookies on the native connection stay on that entry origin, so installations that require them inside the browser need the pending embedded authentication flow. No saved passwords. The current Windows shell has an ephemeral profile, so first-use acknowledgement may recur on restart. Sessions are single-account and in memory.
 

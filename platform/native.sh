@@ -43,20 +43,16 @@ for product in "${products[@]}"; do
     cp apps/web/v2/art/fonts/*txt LICENSE THIRD-PARTY-NOTICES.txt "$web/"
     cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"
     if [[ "$target" == windows ]]; then
-      name="$product-win-x64-$version"
-      folder="$out/$name"
-      mkdir "$folder"
-      cp -r "$web" "$folder/web"
-      cp "$CARGO_TARGET_DIR/release/daydream.exe" "$folder/$product.exe"
-      printf '%s\n' "$product" > "$folder/product.txt"
-      printf '%s\n%s\n' "$GITHUB_SHA" "$version" > "$folder/BUILD"
-      "$folder/$product.exe" --smoke
-      (cd "$folder" && 7z a -tzip -mx=5 "../$name.zip" .)
+      python platform/package-windows.py "$product" "$version" "$web" "$out"
     else
       python3 platform/package-android.py "$product" "$version" "$web" "$out/$product-arm64-$version-unsigned.apk" "$shared"
     fi
   done
 done
 cd "$out"
-if [[ "$target" == windows ]]; then sha256sum *.zip > SHA256SUMS; else sha256sum *.apk > SHA256SUMS; fi
+if [[ "$target" == windows ]]; then
+  sha256sum *.exe *.msi > SHA256SUMS
+else
+  sha256sum *.apk > SHA256SUMS
+fi
 sha256sum --check SHA256SUMS

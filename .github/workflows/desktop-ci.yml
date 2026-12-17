@@ -85,12 +85,15 @@ jobs:
           if-no-files-found: error
       - name: Package isolated 2.0 candidates
         run: bash platform/native.sh windows
+      - name: Test upgrades, coexistence, launch and removal on the hosted Windows runner
+        env: { INSTALLER_RUNNER: "${{ runner.environment }}" }
+        run: pwsh -NoProfile -File platform/test-installers.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: platform-windows-${{ github.run_attempt }}
           path: |
-            platform/host/dist/*.zip
-            platform/host/dist/*.apk
+            platform/host/dist/*.exe
+            platform/host/dist/*.msi
             platform/host/dist/SHA256SUMS
           if-no-files-found: error
       - name: Record verification receipt
@@ -157,7 +160,6 @@ jobs:
         with:
           name: platform-android-${{ github.run_attempt }}
           path: |
-            platform/host/dist/*.zip
             platform/host/dist/*.apk
             platform/host/dist/SHA256SUMS
           if-no-files-found: error
