@@ -110,6 +110,30 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   }
   put("manifest.json", { ...m, requirements: { ...m.requirements, windowRules: [rule] } });
   assert.deepEqual((await build()).pkg.requirements.windowRules, [rule]);
+  const migration = {
+    from: 1,
+    to: 2,
+    steps: [{ op: "booleanState", field: "read", target: "state" }],
+  };
+  for (const dataMigrations of [
+    [migration, migration],
+    [{ ...migration, to: 3 }],
+    [{ ...migration, package: "a".repeat(64) }],
+    [{ ...migration, steps: [{ op: "rename", field: "token", target: "title" }] }],
+    [{ ...migration, steps: [{ op: "default", field: "value", value: {} }] }],
+    [{ ...migration, steps: [{ op: "exec", field: "value", target: "title" }] }],
+  ]) {
+    put("manifest.json", { ...m, dataMigrations });
+    await assert.rejects(build(), /INVALID_MIGRATION/);
+  }
+  put("manifest.json", { ...m, dataMigrations: [migration] });
+  const signed = await build();
+  await verifyProgram(signed.pkg, signed.report.packageManifestDigest);
+  signed.pkg.dataMigrations[0].steps[0].target = "reviewState";
+  await assert.rejects(
+    verifyProgram(signed.pkg, signed.report.packageManifestDigest),
+    /PACKAGE_DIGEST_MISMATCH/,
+  );
   m.resources.push({
     id: "private",
     classification: "private",
@@ -125,4 +149,23 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   pkg.version = "1.0.1";
   put("dream.json", pkg);
   assert.throws(() => verifyProject(root), /PACKAGE_DIGEST_MISMATCH/);
+});
+
+test("frontend-only private databases and folders reproduce without a guest backend", async () => {
+  const dir = fileURLToPath(new URL("../examples/keepsake/", import.meta.url));
+  const { pkg, report } = await compileProject(dir, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${dir}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
+  assert.equal(report.packageManifestDigest, verifyProject(dir).packageManifestDigest);
+  assert.deepEqual(
+    Object.values(pkg.layers).map((x) => x.role),
+    ["frontend", "frontend"],
+  );
+  assert.deepEqual(
+    pkg.resources.map((r) => r.kind),
+    ["database", "database", "folder", "folder"],
+  );
+  assert(
+    pkg.resources.every((r) => r.classification === "private" && r.privacy.contents.length > 0),
+  );
 });

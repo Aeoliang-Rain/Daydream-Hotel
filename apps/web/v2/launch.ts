@@ -65,6 +65,8 @@ const hint = async (me: Account) => {
 };
 const shortcut = /^#open=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.([0-9a-f]{64})$/;
 const storageKey = "ddh.open.pending";
+const mobile = native && !windowsClient;
+let requestId = "";
 let current = desktopTarget ? `#open=${desktopTarget}` : "";
 function remember() {
   if (native || !shortcut.test(location.hash)) return false;
@@ -86,21 +88,32 @@ export function watch(fn: () => void) {
   };
   onHash();
   window.addEventListener("hashchange", onHash);
-  return () => window.removeEventListener("hashchange", onHash);
+  if (mobile) window.addEventListener("hotel-shortcut", fn);
+  return () => {
+    window.removeEventListener("hashchange", onHash);
+    window.removeEventListener("hotel-shortcut", fn);
+  };
 }
 export async function requested(me: Account) {
   let target = current;
-  try {
-    const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-    if (stored?.until <= Date.now()) {
-      forgetTarget();
-      return;
-    }
-    if (!target && stored?.until > Date.now() && typeof stored.target === "string")
-      target = stored.target;
-  } catch {
-    /* No stored request. */
+  if (mobile) {
+    const queue: { request?: string; target?: string } = await post("shortcut-request");
+    if (!queue.request || !queue.target) return;
+    requestId = queue.request;
+    target = `#open=${queue.target}`;
   }
+  if (!native)
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
+      if (stored?.until <= Date.now()) {
+        forgetTarget();
+        return;
+      }
+      if (!target && stored?.until > Date.now() && typeof stored.target === "string")
+        target = stored.target;
+    } catch {
+      /* No stored request. */
+    }
   const match = shortcut.exec(target);
   if (!match) return;
   if (match[2] !== (await hint(me))) return { mismatch: true } as const;
@@ -108,6 +121,11 @@ export async function requested(me: Account) {
 }
 export function forgetTarget() {
   current = "";
+  if (requestId) {
+    const ack = requestId;
+    requestId = "";
+    void post("shortcut-request", { ack }).catch(() => {});
+  }
   try {
     sessionStorage.removeItem(storageKey);
   } catch {
@@ -116,7 +134,7 @@ export function forgetTarget() {
 }
 export function canSave() {
   return (
-    windowsClient ||
+    native ||
     (!native &&
       (location.protocol === "https:" ||
         location.hostname === "127.0.0.1" ||
@@ -126,8 +144,12 @@ export function canSave() {
 }
 export async function saveShortcut(entry: Listing, me: Account) {
   if (!canSave()) throw Error("SHORTCUT_UNAVAILABLE");
-  if (windowsClient) {
+  if (native) {
     const result: { created: boolean } = await post("shortcut", { dream: entry.id });
+    if (mobile)
+      return result.created
+        ? "已向系统桌面发出添加请求，请在系统中确认。"
+        : "当前系统桌面不支持添加快捷方式。";
     return result.created ? "已在桌面创建快捷方式。" : "已取消创建快捷方式。";
   }
   const url = new URL("/", location.origin);

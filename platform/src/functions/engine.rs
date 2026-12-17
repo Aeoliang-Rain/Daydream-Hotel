@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-pub(super) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value, u64)> {
+pub(crate) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value, u64)> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let slot = SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(4)))
@@ -36,6 +36,20 @@ pub(super) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value
         .map_err(|_| Fault(408, "FUNCTION_TIMEOUT"))?
         .map_err(|_| Fault(503, "FUNCTION_FAILED"))?
         .map_err(|code| Fault(422, code))?;
+    // Merge guests return only a proposed patch. The public action receipt
+    // is created by the records module after validation and a successful CAS.
+    if a["cloud"]["operation"] == "merge" {
+        if output == json!({"error":"WRITE_CONFLICT"}) {
+            return Err(Fault(409, "WRITE_CONFLICT"));
+        }
+        if output.as_object().is_none_or(|o| o.len() != 1)
+            || !output["patch"].is_object()
+            || output.to_string().len() > 8192
+        {
+            return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+        }
+        return Ok((output["patch"].clone(), used));
+    }
     if output.as_object().is_none_or(|o| o.len() != 1)
         || !device_runtime::matches(&a["output"], &output["value"])
         || output.to_string().len() > 8192

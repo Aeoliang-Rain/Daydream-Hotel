@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 // Exercise the real authenticated hotel route with a short-lived test signer.
 import { cloudRecords } from "./sdk/dist/records.js";
+import { verifyTandem } from "./verify-tandem.mjs";
 
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);
@@ -341,4 +342,5 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   console.log(
     "Records: schema modes, private denial, KV, named projections and joins, row ACL, CAS, snapshot deltas, policy, restore and generation OK",
   );
+  await verifyTandem({ rpc, db, builder, instance });
 }

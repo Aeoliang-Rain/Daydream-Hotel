@@ -154,6 +154,26 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
                 .map(Value::String)
                 .map_err(|_| ());
         }
+        "storageSeal" => {
+            return parse(vault.storage_seal(
+                &ctx(),
+                &args["targets"].to_string(),
+                text("text")?.to_owned(),
+            ));
+        }
+        "storageOpen" => {
+            return vault
+                .storage_open(&ctx(), &args["delivery"].to_string())
+                .map(Value::String)
+                .map_err(|_| ());
+        }
+        "storageShare" => {
+            return parse(vault.storage_share(
+                &ctx(),
+                &args["delivery"].to_string(),
+                &args["targets"].to_string(),
+            ));
+        }
         "issue" => parse(vault.issue(now))?,
         "prepare" => parse(vault.prepare(
             &ctx(),
@@ -233,6 +253,9 @@ pub(super) async fn handle(
                     | "delivery"
                     | "settle"
                     | "reopen"
+                    | "storageSeal"
+                    | "storageOpen"
+                    | "storageShare"
             )
         )
     {
@@ -244,7 +267,19 @@ pub(super) async fn handle(
     if !c.binding.policy.keys {
         return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
     }
-    let me = read_account(c, "me").await?;
+    let local_only = (v["op"] == "status" && v["args"]["location"] == "local")
+        || (matches!(v["op"].as_str(), Some("storageSeal" | "storageOpen"))
+            && v["args"]["context"]["location"] == "local");
+    let me = if local_only {
+        // The account was verified above against the active host binding.
+        // Offline use never unlocks cloud envelopes or permits enrollment.
+        if c.disconnected && !c.binding.can_disconnect() {
+            return Err(signed_out());
+        }
+        json!({"instance":c.instance,"id":c.binding.owner,"product":s.product})
+    } else {
+        read_account(c, "me").await?
+    };
     let user = me["id"]
         .as_str()
         .and_then(|x| Uuid::parse_str(x).ok())

@@ -19,6 +19,8 @@ const titles = {
   recovery: "找回加密历史",
   show: "受保护的内容",
   compose: "写下加密内容",
+  invite: "邀请旅者加入会话",
+  remove: "移出会话",
   send: "确认发出内容",
   retry: "重新提交上次发送",
   retract: "撤回这条内容",
@@ -127,7 +129,11 @@ function ProtectedPanel({
           {target && <p>会话 {target}</p>}
           {p.kind === "authorize" && (
             <>
-              <p>{scopes[p.access]}</p>
+              <p>
+                {p.direct && p.access === "send"
+                  ? "允许梦境在这次会话授权有效时发送消息。不会逐条询问。添加附件仍由你选择。"
+                  : scopes[p.access]}
+              </p>
               <p>
                 梦境声明用途 <bdi>{p.purpose}</bdi>
               </p>
@@ -144,6 +150,15 @@ function ProtectedPanel({
                 </Select>
               </Field>
             </>
+          )}
+          {(p.kind === "invite" || p.kind === "remove") && (
+            <p>
+              {p.kind === "invite"
+                ? "邀请以下梦境成员，加入后可接收新消息。"
+                : "移出以下梦境成员，已收到的副本可能仍然保留。"}
+              <br />
+              <bdi>{p.member}</bdi>
+            </p>
           )}
           {p.kind === "verify" && <Devices account={account} />}
           {p.kind === "recovery" && (

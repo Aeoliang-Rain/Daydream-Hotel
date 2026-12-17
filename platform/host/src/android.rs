@@ -91,7 +91,72 @@ pub(super) fn crypt(label: &str, seal: bool, data: &[u8]) -> Result<Zeroizing<Ve
 pub(super) fn erase(label: &str) -> Result<(), ()> {
     operate(label, 3, &[]).map(drop)
 }
-pub(super) fn privacy(url: &str, activation: &str) -> Result<(), ()> {
+pub(super) fn pin(title: &str, target: &str) -> Result<bool, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<bool> = env.with_local_frame(6, |env| {
+        let title = env.new_string(title)?;
+        let target = env.new_string(target)?;
+        env.call_static_method(
+            class,
+            "pinDream",
+            "(Ljava/lang/String;Ljava/lang/String;)Z",
+            &[JValue::Object(&title), JValue::Object(&target)],
+        )?
+        .z()
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())
+}
+pub(super) fn pending(ack: &str) -> Result<String, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<String> = env.with_local_frame(6, |env| {
+        let ack = env.new_string(ack)?;
+        let item = JString::from(
+            env.call_static_method(
+                class,
+                "pendingDream",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&ack)],
+            )?
+            .l()?,
+        );
+        env.get_string(&item).map(String::from)
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())
+}
+pub(super) fn login(url: &str, callback: u16, tunnel: bool) -> Result<(), ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<bool> = env.with_local_frame(4, |env| {
+        let address = env.new_string(url)?;
+        env.call_static_method(
+            class,
+            "openLogin",
+            "(Ljava/lang/String;IZ)Z",
+            &[
+                JValue::Object(&address),
+                JValue::Int(callback.into()),
+                JValue::Bool(tunnel.into()),
+            ],
+        )?
+        .z()
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(false).then_some(()).ok_or(())
+}
+pub(super) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -101,8 +166,12 @@ pub(super) fn privacy(url: &str, activation: &str) -> Result<(), ()> {
         env.call_static_method(
             class,
             "openApproval",
-            "(Ljava/lang/String;Ljava/lang/String;)Z",
-            &[JValue::Object(&address), JValue::Object(&proof)],
+            "(Ljava/lang/String;Ljava/lang/String;I)Z",
+            &[
+                JValue::Object(&address),
+                JValue::Object(&proof),
+                JValue::Int(tunnel.into()),
+            ],
         )?
         .z()
     });

@@ -29,9 +29,12 @@ public final class ApprovalActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");
         String token=getIntent().getStringExtra("activation");
+        int tunnel=getIntent().getIntExtra("tunnel",-1);
         getIntent().removeExtra("activation");
+        getIntent().removeExtra("target");
         if(state!=null||raw==null||!valid(Uri.parse(raw))||token==null||
-                !token.matches("[A-Za-z0-9_-]{43}")) {
+                (tunnel==0?!token.matches("[A-Za-z0-9_-]{43}"):
+                (tunnel<1024||tunnel>65535||!token.isEmpty()))) {
             finish();return;
         }
         Uri target=Uri.parse(raw);
@@ -51,6 +54,11 @@ public final class ApprovalActivity extends Activity {
         view.setSaveEnabled(false);
         view.setDownloadListener((a,b,c,d,e)->{});
         view.setWebViewClient(new WebViewClient(){
+            @Override public void onReceivedSslError(WebView v,android.webkit.SslErrorHandler handler,android.net.http.SslError error) {
+                handler.cancel();
+                android.widget.Toast.makeText(ApprovalActivity.this,"无法验证酒店证书，请检查酒店地址。",android.widget.Toast.LENGTH_LONG).show();
+                finish();
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){
                 return !r.isForMainFrame() || !target.equals(r.getUrl());
             }
@@ -71,8 +79,12 @@ public final class ApprovalActivity extends Activity {
         CookieManager jar=CookieManager.getInstance();
         jar.setAcceptThirdPartyCookies(view,false);
         jar.removeAllCookies(ignored->{
-            if(!isFinishing() && approval==view)
-                view.loadUrl(raw,Collections.singletonMap("x-hotel-approval",token));
+            if(!isFinishing() && approval==view)LoginActivity.route(this,tunnel,0,()->{
+                if(!isFinishing() && approval==view) {
+                    if(tunnel!=0)view.loadUrl(raw);
+                    else view.loadUrl(raw,Collections.singletonMap("x-hotel-approval",token));
+                }
+            });
         });
     }
     @Override protected void onDestroy(){

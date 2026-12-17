@@ -159,12 +159,16 @@ pub(crate) trait Journal: Send + Sync {
     fn read(&self, key: &str) -> Result<(u64, Value)>;
     fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
 }
+#[path = "local_objects.rs"]
+mod local_objects;
 type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
 #[derive(Clone, Default)]
 pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>);
 struct Running {
     _capacity: OwnedSemaphorePermit,
-    machine: Machine,
+    machine: Option<Machine>,
+    choices: BTreeSet<String>,
+    objects: Option<Arc<dyn Journal>>,
     journal: Option<(String, Arc<dyn Journal>)>,
     completed: BTreeSet<Uuid>,
     session: String,
@@ -192,26 +196,38 @@ impl Running {
             .clone()
             .try_acquire_owned()
             .map_err(|_| "SESSION_LIMIT")?;
-        let (id, layer) = meta["layers"]
+        let objects = if local_objects::available(&meta) {
+            Some(storage.clone().ok_or("LOCAL_STORAGE_UNAVAILABLE")?)
+        } else {
+            None
+        };
+        let (machine, module) = if let Some((id, layer)) = meta["layers"]
             .as_object()
             .ok_or(INVALID)?
             .iter()
             .find(|(_, v)| v["role"] == "local")
-            .ok_or(INVALID)?;
-        if layer["kind"] != "wasm" {
-            return Err("UNSUPPORTED_MODULE");
-        }
-        let code = URL_SAFE_NO_PAD
-            .decode(text(layer, "body")?)
-            .map_err(|_| INVALID)?;
-        if layer["sha256"] != digest(&code) {
-            return Err("INVALID_PACKAGE");
-        }
-        let machine = Machine::compile(
-            &code,
-            meta["requirements"]["memoryMiB"].as_u64().ok_or(INVALID)?,
-        )?;
-        let module = id.clone();
+        {
+            if layer["kind"] != "wasm" {
+                return Err("UNSUPPORTED_MODULE");
+            }
+            let code = URL_SAFE_NO_PAD
+                .decode(text(layer, "body")?)
+                .map_err(|_| INVALID)?;
+            if layer["sha256"] != digest(&code) {
+                return Err("INVALID_PACKAGE");
+            }
+            (
+                Some(Machine::compile(
+                    &code,
+                    meta["requirements"]["memoryMiB"].as_u64().ok_or(INVALID)?,
+                )?),
+                id.clone(),
+            )
+        } else if objects.is_some() {
+            (None, String::new())
+        } else {
+            return Err(INVALID);
+        };
         let hash = text(body, "digest")?.to_owned();
         let epoch = body["epoch"].as_i64().ok_or(INVALID)?;
         let mut protected = None;
@@ -268,6 +284,8 @@ impl Running {
         Ok(Self {
             _capacity: capacity,
             machine,
+            objects,
+            choices: BTreeSet::new(),
             completed: BTreeSet::new(),
             session: key(),
             owner: key(),
@@ -290,7 +308,8 @@ impl Running {
     }
     fn permitted(&self, a: &Value) -> bool {
         let f = &self.package["layers"][&self.selected];
-        f["role"] == "frontend"
+        self.machine.is_some()
+            && f["role"] == "frontend"
             && a["layer"] == self.module
             && includes(&a["audience"], "ui")
             && f["requires"][&self.module] == self.package["layers"][&self.module]["interface"]
@@ -326,6 +345,9 @@ impl Running {
         Ok(())
     }
     fn request(&self, v: &Value) -> Result<Option<Value>> {
+        if v["method"] == "resource" {
+            return self.disclosure_for_object(v);
+        }
         let Some(resource) = &self.protected else {
             return Ok(None);
         };
@@ -370,6 +392,7 @@ impl Running {
                 }
                 self.channel = key();
                 self.selected = id.into();
+                self.choices.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
@@ -380,11 +403,13 @@ impl Running {
             "detach" if v["channel"] == self.channel => {
                 self.channel = key();
                 self.selected.clear();
+                self.choices.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
                 Ok(json!({}))
             }
+            "resource" => self.access_object(v, permit),
             "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => {
                 if let Some(scope) = self.request(v)? {
                     let (approved, running) = permit.ok_or("LOCAL_PRIVACY_REQUIRED")?;
@@ -459,7 +484,7 @@ impl Running {
             self.revision = revision;
             self.state = state;
         }
-        let (result,used)=self.machine.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
+        let (result,used)=self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
         if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
             return Err("EXECUTION_TIMEOUT");
         }
@@ -547,9 +572,10 @@ impl Sessions {
             return Ok(());
         }
         let meta = &response["result"];
-        if !meta["layers"]
-            .as_object()
-            .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
+        if !local_objects::available(meta)
+            && !meta["layers"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
         {
             self.forget(&request["dream"]);
             return Ok(());
@@ -585,7 +611,8 @@ impl Sessions {
         run.identity(v)?;
         match v["method"].as_str() {
             Some("attach") if v["owner"] == run.owner => {}
-            Some("invoke") if v["channel"] == run.channel && !run.selected.is_empty() => {}
+            Some("invoke" | "resource")
+                if v["channel"] == run.channel && !run.selected.is_empty() => {}
             _ => return Err(DENIED),
         }
         Ok(Some(

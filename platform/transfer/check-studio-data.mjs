@@ -1,0 +1,434 @@
+// Imported by check-recovery.mjs on a disposable PG17 cluster only.
+import assert from "node:assert/strict";
+import { createDecipheriv, createHash, randomBytes, sign, randomUUID as uuid } from "node:crypto";
+import { readFileSync } from "node:fs";
+const hash = (b) => createHash("sha256").update(b).digest("hex");
+const json = (b) => Buffer.from(JSON.stringify(b));
+const sort = (v) =>
+  Array.isArray(v)
+    ? v.map(sort)
+    : v && typeof v === "object"
+      ? Object.fromEntries(
+          Object.keys(v)
+            .sort()
+            .map((k) => [k, sort(v[k])]),
+        )
+      : v;
+const source = "https://github.com/example/book";
+export async function verifyStudio({
+  db,
+  rpc,
+  studio,
+  instance,
+  alice,
+  bob,
+  carol,
+  builder,
+  start,
+  stop,
+}) {
+  const one = async (sql, p = []) => (await db.query(sql, p)).rows[0];
+  const create = async (slug) =>
+    (
+      await studio(
+        "create",
+        { slug, summary: "阅读", category: "书籍", title: "书单", source },
+        200,
+        "carol",
+      )
+    ).id;
+  const dream = await create("catalog");
+  const other = await create("second");
+  const call = (op, data, code, user, auth) =>
+    rpc("studioData", { dream, op, ...data }, "studio", code, user ?? "carol", auth);
+  const read = (data) => call("status", data);
+  const grant = async (permissions, hours = 1) =>
+    call("grant", { authority: (await read()).authority, maintainer: alice, permissions, hours });
+  const review = (task, p = {}) => call("preview", { task, ...p });
+  const commit = (task, plan, status = 200, p = {}) =>
+    call("activate", { task, confirm: plan.plan, confirmDream: dream, ...p }, status);
+  assert.equal((await call("projects")).length, 2);
+  assert.equal((await read()).enabled, true);
+  assert.deepEqual((await read()).permissions, ["read", "import", "export", "migrate", "publish"]);
+  await call("status", {}, 403, "alice");
+  await call(
+    "grant",
+    { authority: 0, maintainer: alice, permissions: ["read"], hours: 3 },
+    403,
+    "carol",
+    1,
+  );
+  await grant(["read"]);
+  await call("grant", { authority: 0, maintainer: alice, permissions: ["read"], hours: 3 }, 409);
+  await call("status", {}, 200, "alice");
+  const key = randomBytes(32);
+  const beginExport = () => ({ batch: uuid(), kind: "export", secret: key.toString("base64url") });
+  await call("begin", beginExport(), 403, "alice");
+  await db.query("UPDATE studio_delegate SET expires=clock_timestamp()-interval '1 second'");
+  await call("status", {}, 403, "alice");
+  await grant(["export"]);
+  const delegated = await call("begin", beginExport(), 200, "alice");
+  await grant([], 0);
+  await call("download", { task: delegated.id, offset: 0 }, 403, "alice");
+  console.log(
+    "Studio: owner/non-admin, read-only, revoked export, expiry, stale delegation and fresh auth OK",
+  );
+
+  const { member } = await one(
+    "INSERT INTO app_member(dream,account) VALUES($1,$2) RETURNING member",
+    [dream, bob],
+  );
+  const image = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const file = (id, b, kind) => ({
+    id,
+    name: id,
+    kind,
+    sha256: hash(b),
+    bytes: b.length,
+    content: b.toString("base64"),
+  });
+  const body = randomBytes(340000);
+  const row = { id: "book1", data: { title: "一本书", read: true }, files: ["cover", "appendix"] };
+  const doc = {
+    format: "daydream.source/1",
+    schema: 1,
+    records: [
+      row,
+      { id: "book2", data: { title: "另一本", read: false } },
+      { id: "personal", member, data: { note: "privateRecordMarker", progress: 37 } },
+      { id: "unmapped", member: uuid(), data: { note: "notMine" } },
+    ],
+    files: [file("cover", image, "image/png"), file("appendix", body, "application/octet-stream")],
+  };
+  async function upload(raw, opts = {}, exercise = false) {
+    const params = {
+      kind: "import",
+      source: "catalog-v1",
+      batch: uuid(),
+      bytes: raw.length,
+      sha256: hash(raw),
+      ...opts,
+    };
+    const task = (await call("begin", params)).id;
+    if (exercise) {
+      assert.equal((await call("begin", params)).id, task);
+      await call("begin", { ...params, source: "another" }, 409);
+      await call("preview", { task, dream: other }, 409);
+    }
+    for (let offset = 0; offset < raw.length; offset += 262144) {
+      const block = raw.subarray(offset, offset + 262144);
+      const slice = {
+        task,
+        dream: params.dream ?? dream,
+        offset,
+        chunk: block.toString("base64"),
+        sha256: hash(block),
+      };
+      if (exercise && offset === 0) await call("upload", { ...slice, sha256: "0".repeat(64) }, 400);
+      if (exercise && offset === 0) {
+        const tiny = block.subarray(0, 1);
+        await call("upload", { ...slice, chunk: tiny.toString("base64"), sha256: hash(tiny) }, 400);
+      }
+      const r = await call("upload", slice);
+      if (exercise && offset === 0) {
+        assert.deepEqual(await call("upload", slice), r);
+        await call("pause", { task });
+        await call("upload", slice, 409);
+        await stop();
+        await start();
+        assert.equal((await call("resume", { task })).progress, block.length);
+      }
+    }
+    return task;
+  }
+  const reserved = [];
+  for (let i = 0; i < 16; i++) {
+    const task = await call("begin", {
+      kind: "import",
+      source: "reserve",
+      batch: uuid(),
+      bytes: 32 * 1024 * 1024,
+      sha256: hash("reserve"),
+    });
+    reserved.push(task.id);
+  }
+  await call("begin", beginExport(), 429);
+  for (const task of reserved) await call("cancel", { task });
+  const part = await upload(json(doc), {}, true);
+  const plan = await review(part);
+  assert.equal(plan.unmapped, 1);
+  assert.equal(plan.added, 5);
+  assert.equal(plan.blocked, false);
+  assert.equal((await read()).records, 0);
+  await commit(part, plan, 409, { confirmDream: other });
+  await call("activate", { task: part, confirm: plan.plan, confirmDream: dream }, 403, "carol", 1);
+  const receipt = await commit(part, plan);
+  assert.ok(receipt.guard);
+  assert.deepEqual(await commit(part, plan), receipt);
+  assert.equal((await read()).files, 2);
+  const extra = await upload(json(doc));
+  const repeat = await commit(extra, await review(extra));
+  assert.equal(repeat.applied, 0);
+  assert.equal(repeat.revision, receipt.revision);
+  const corrupt = structuredClone(doc);
+  corrupt.files[0].sha256 = "a".repeat(64);
+  await call("preview", { task: await upload(json(corrupt)) }, 400);
+  for (const data of [{ password: "no" }, { token: "invalid" }, { nested: {} }]) {
+    const task = await upload(json({ ...doc, files: [], records: [{ id: "fake", data }] }));
+    await call("preview", { task }, 400);
+    await call("cancel", { task });
+    await call("resume", { task }, 409);
+  }
+  console.log(
+    "Studio: chunk digest, pause and resume through restart, isolated unknown member, bad attachment, batch replay and context checks OK",
+  );
+
+  const exported = await call("begin", beginExport());
+  const chunks = [];
+  for (let offset = 0; offset < exported.total; ) {
+    const part = await call("download", { task: exported.id, offset });
+    const block = Buffer.from(part.chunk, "base64");
+    assert.equal(hash(block), part.sha256);
+    offset += block.length;
+    chunks.push(block);
+  }
+  const cipher = Buffer.concat(chunks);
+  assert.equal(hash(cipher), exported.sha256);
+  assert.equal(cipher.subarray(0, 8).toString(), "DDHDATA1");
+  const decipher = createDecipheriv("aes-256-gcm", key, cipher.subarray(8, 20));
+  decipher.setAAD(cipher.subarray(0, 8));
+  decipher.setAuthTag(cipher.subarray(-16));
+  const plain = Buffer.concat([decipher.update(cipher.subarray(20, -16)), decipher.final()]);
+  assert(
+    !plain.includes("privateRecordMarker") && !plain.includes("notMine") && !plain.includes(bob),
+  );
+  const view = JSON.parse(plain);
+  assert.equal(view.manifest.count, 2);
+  assert.equal(view.manifest.files, 2);
+  assert.deepEqual(view.records[0], row);
+  assert.equal(view.files.find((f) => f.id === "appendix").sha256, hash(body));
+  assert(view.files.find((f) => f.id === "cover").thumbnail.length > 0);
+  const target = await upload(cipher, { dream: other, secret: key.toString("base64url") });
+  const again = await review(target, { dream: other });
+  await commit(target, again, 200, { dream: other, confirmDream: other });
+  const fingerprints = async (app) =>
+    (
+      await db.query(
+        "SELECT k,digest FROM journal WHERE dream_id=$1 AND k LIKE '@content/%' AND k<>'@content/root' ORDER BY k",
+        [app],
+      )
+    ).rows;
+  assert.deepEqual(await fingerprints(other), await fingerprints(dream));
+  const badkey = await upload(cipher, { secret: randomBytes(32).toString("base64url") });
+  await call("preview", { task: badkey }, 400);
+  console.log(
+    "Studio: authenticated encrypted export and import into empty app, exact record IDs, attachment and thumbnail hashes, member exclusions, wrong key rejected",
+  );
+
+  const delta = json({
+    ...doc,
+    files: [],
+    records: [{ ...row, data: { ...row.data, title: "新名字" } }],
+  });
+  const stage = await upload(delta);
+  const old = await review(stage);
+  const inserted = await upload(
+    json({ ...doc, files: [], records: [{ id: "book3", data: { title: "第三本", read: false } }] }),
+  );
+  await commit(inserted, await review(inserted));
+  await commit(stage, old, 409);
+  const changed = await commit(stage, await review(stage));
+  assert.equal(changed.applied, 1);
+  assert.equal((await read()).records, 3);
+  assert.equal(
+    (await one("SELECT count(*) FROM journal WHERE traveler_id=$1 AND k LIKE '@member/%'", [bob]))
+      .count,
+    "1",
+  );
+  console.log(
+    "Studio: intervening write invalidated review, new catalog revision preserved member progress and omitted records",
+  );
+
+  async function edition(version, rule, dreamId = dream) {
+    const dream = dreamId;
+    const manifest = JSON.parse(
+      readFileSync(new URL("../examples/keepsake/dream.json", import.meta.url), "utf8"),
+    );
+    Object.assign(manifest, { version, resources: [], dataMigrations: rule ? [rule] : [] });
+    manifest.requirements.required = ["content.read"];
+    manifest.requirements.localState = undefined;
+    const meta = structuredClone(manifest);
+    for (const layer of Object.values(meta.layers)) layer.body = undefined;
+    const digest = hash(json(sort(meta)));
+    const revision = randomBytes(20).toString("hex");
+    const signature = sign(
+      null,
+      Buffer.from(["ddh-program-v1", instance, dream, revision, source, digest].join("\n")),
+      builder.privateKey,
+    );
+    await db.query(
+      "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,$3,$4,5,$5,$6)",
+      [dream, digest, version, revision, manifest, signature],
+    );
+    await db.query(
+      "INSERT INTO build_job(dream_id,digest,revision,status) VALUES($1,$2,$3,'verified')",
+      [dream, digest, revision],
+    );
+    return {
+      dream,
+      digest,
+      version,
+      sdk: 5,
+      manifestVersion: 1,
+      protocolVersion: 5,
+      hostSdkVersion: "0.5.0",
+    };
+  }
+  const publish = (opts, code = 200) =>
+    studio("publish", { dream, policy: "compatible", ...opts }, code, "carol");
+  const approve = (pkg) =>
+    rpc("allowProgram", { dream, digest: pkg.digest, allow: ["read"] }, "traveler", 200, "bob");
+  const content = async (pkg, epoch, params = {}, code = 200) =>
+    (
+      await rpc(
+        "studioContent",
+        { ...pkg, epoch, type: "list", offset: 0, ...params },
+        "traveler",
+        code,
+        "bob",
+      )
+    ).result;
+  const first = await edition("1.0.0");
+  const original = await create("first");
+  const packaged = await edition("0.1.5", undefined, original);
+  const raw = json({ ...doc, records: [row] });
+  const param = {
+    kind: "import",
+    source: "catalog-v1",
+    batch: uuid(),
+    bytes: raw.length,
+    sha256: hash(raw),
+  };
+  await call("begin", { ...param, rules: { package: first.digest } }, 400);
+  await call("begin", { ...param, dream: original, package: packaged.digest }, 403, "alice");
+  const pending = await upload(raw, { dream: original, package: packaged.digest });
+  const viewFirst = await review(pending, { dream: original });
+  assert.equal(viewFirst.package, packaged.digest);
+  await commit(pending, viewFirst, 200, { dream: original, confirmDream: original });
+  const deployed = await read({ dream: original });
+  assert.equal(deployed.currentDigest, packaged.digest);
+  assert.equal(deployed.records, 1);
+  const epoch = Number((await one("SELECT epoch FROM hotel_instance")).epoch);
+  console.log("Studio: first signed release with data, deny disguised release in import task OK");
+  await publish(first);
+  await content(first, epoch, {}, 403);
+  await approve(first);
+  const visible = await content(first, epoch);
+  assert.equal(visible.records.length, 3);
+  assert(!JSON.stringify(visible).includes("privateRecordMarker"));
+  const fileBytes = [];
+  let offset = 0;
+  do {
+    const part = await content(first, epoch, { type: "part", asset: "appendix", offset });
+    const block = Buffer.from(part.content, "base64");
+    assert(block.length <= 16384);
+    assert.equal(hash(block), part.sha256);
+    assert.equal(part.fileSha256, hash(body));
+    fileBytes.push(block);
+    offset = part.next;
+  } while (offset !== null);
+  assert.deepEqual(Buffer.concat(fileBytes), body);
+  await content(first, epoch, { type: "part", asset: "../path" }, 400);
+  console.log(
+    "Studio: protocol 5 signed declaration, runtime consent, bounded public-only records and exact 16 KiB streaming OK",
+  );
+  const up = { from: 1, to: 2, steps: [{ op: "booleanState", field: "read", target: "state" }] };
+  const second = await edition("2.0.0", up);
+  await publish({ ...second, base: first.digest }, 409);
+  const migrate = (rules, user = "carol", code = 200) =>
+    call("begin", { batch: uuid(), kind: "migrate", rules }, code, user);
+  const rules = { ...up, package: second.digest };
+  await grant(["migrate"]);
+  await migrate(rules, "alice", 403);
+  await grant(["publish"]);
+  await migrate(rules, "alice", 403);
+  const mismatch = await migrate({
+    ...rules,
+    steps: [{ op: "rename", field: "read", target: "state" }],
+  });
+  await call("preview", { task: mismatch.id }, 400);
+  const move = await migrate(rules);
+  const plan2 = await review(move.id);
+  assert.equal(plan2.package, second.digest);
+  assert.equal(plan2.changed, 3);
+  assert.deepEqual(plan2.steps, up.steps);
+  // Raise a controlled error after publication starts. No package, data,
+  // epoch, history or guard change must survive the rolled-back transaction.
+  await db.query(
+    "CREATE FUNCTION interrupt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated failure';END;$$; CREATE TRIGGER hold BEFORE INSERT ON journal FOR EACH ROW EXECUTE FUNCTION interrupt()",
+  );
+  const points = async () => (await one("SELECT count(*) FROM recovery_guard")).count;
+  const oldPoints = await points();
+  await commit(move.id, plan2, 503);
+  await db.query("DROP TRIGGER hold ON journal; DROP FUNCTION interrupt()");
+  assert.equal(await points(), oldPoints);
+  assert.equal((await read()).currentDigest, first.digest);
+  assert.equal((await read()).schema, 1);
+  const next = await commit(move.id, plan2);
+  assert.equal(next.schema, 2);
+  assert.equal((await read()).currentDigest, second.digest);
+  await content(first, next.epoch, {}, 409);
+  await rpc(
+    "write",
+    { ...first, epoch: next.epoch, key: "progress", value: true },
+    "traveler",
+    409,
+    "bob",
+  );
+  await approve(second);
+  await content(second, changed.epoch, {}, 409);
+  const latest = await content(second, next.epoch);
+  assert.equal(latest.records[0].data.state, "read");
+  assert.equal(latest.records[1].data.state, "unread");
+  const fix = await migrate({
+    from: 2,
+    to: 2,
+    steps: [{ op: "default", field: "rating", value: 1 }],
+  });
+  const fixed = await commit(fix.id, await review(fix.id));
+  assert.equal((await content(second, fixed.epoch)).records[0].data.rating, 1);
+  const undo = { from: 2, to: 1, steps: [{ op: "stateBoolean", field: "state", target: "read" }] };
+  const reverse = await edition("2.0.1", undo);
+  const back = await migrate({ ...undo, package: reverse.digest });
+  const rev = await commit(back.id, await review(back.id));
+  await approve(reverse);
+  const restored = (await content(reverse, rev.epoch)).records[0].data;
+  assert.equal(restored.read, true);
+  assert.equal(restored.rating, 1);
+  console.log(
+    "Studio: signed joint activation, denied undeclared rules, rollback after injected abort, safe retry, forced old-client update, stale epoch, forward repair and reverse migration OK",
+  );
+  const targetPoint = { dream, point: changed.guard, scope: "dream" };
+  const plan3 = await studio("inspect", targetPoint, 200, "carol");
+  await studio(
+    "restore",
+    { ...targetPoint, confirm: plan3.plan, confirmScope: "dream" },
+    200,
+    "carol",
+  );
+  const live = await read();
+  assert.equal(live.schema, 1);
+  assert.equal(live.records, 3);
+  assert.equal((await read({ dream: other })).records, 2);
+  assert.equal(
+    (await one("SELECT count(*) FROM journal WHERE traveler_id=$1 AND k LIKE '@member/%'", [bob]))
+      .count,
+    "1",
+  );
+  console.log(
+    "Studio: app guard recovery by non-admin creator kept other app and member progress intact",
+  );
+}

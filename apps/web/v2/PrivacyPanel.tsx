@@ -1,0 +1,229 @@
+import { Button } from "@fluentui/react-components";
+import { useState } from "react";
+import {
+  type CloudPreference,
+  type CloudPrompt,
+  cloudPreferences,
+  startCloudSession,
+} from "../../../platform/sdk/src/privacy";
+import type { Program } from "../../../platform/sdk/src/program";
+import type { RecordContext } from "../../../platform/sdk/src/records";
+import { native, rpc } from "./connection";
+
+type Preference = CloudPreference & { label?: string; kind?: string };
+function Preferences({ local }: { local: boolean }) {
+  const [rows, list] = useState<Preference[]>();
+  const [note, report] = useState("");
+  const [working, wait] = useState(false);
+  const service = cloudPreferences(rpc);
+  async function refresh(object?: string) {
+    wait(true);
+    report("");
+    try {
+      if (object) {
+        if (local) await rpc("forgetLocalPrivacy", { object });
+        else await service.forget(object);
+        list((current) => current?.filter((x) => x.object !== object));
+        report("已清除。若本次登录或前端运行仍有授权，会在其结束后恢复提醒。");
+        return;
+      }
+      list(local ? await rpc<Preference[]>("localPrivacyPreferences") : await service.list());
+    } catch {
+      report(
+        local
+          ? "无法读取本机偏好，请核对当前账号的数据保留设置。"
+          : "无法核对云端偏好，请检查连接和登录状态。",
+      );
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <section className="stack" aria-label={local ? "本机读取提醒" : "云端读取提醒"}>
+      <h3>{local ? "本机读取提醒" : "云端读取提醒"}</h3>
+      <div className="row">
+        <Button onClick={() => void refresh()} disabled={working}>
+          {local ? "查看本机偏好" : "查看云端偏好"}
+        </Button>
+      </div>
+      {rows?.length === 0 && <p>没有记住的选择。</p>}
+      {rows?.map((item) => (
+        <div key={item.object} className="stack">
+          <strong dir="auto">
+            {item.title || item.dream} · {item.label || item.resource}
+          </strong>
+          <span>用途（造梦者声明）　{item.declaration.purpose}</span>
+          <span>包含内容（造梦者声明）　{item.declaration.contents.join("、")}</span>
+          <div className="row">
+            <Button disabled={working} onClick={() => void refresh(item.object)}>
+              清除“不再问”
+            </Button>
+          </div>
+        </div>
+      ))}
+      <output>{note}</output>
+    </section>
+  );
+}
+
+export function PrivacyPanel() {
+  return (
+    <section className="stack" aria-label="隐私数据读取">
+      <h2>隐私数据读取</h2>
+      <p>按数据库或文件夹分别管理。清除偏好会恢复提醒，已保存的资料会保留。</p>
+      {native && <Preferences local />}
+      <Preferences local={false} />
+    </section>
+  );
+}
+export type PendingApproval = { url?: string; cancel: () => void };
+export function Pending({ value }: { value: PendingApproval }) {
+  return (
+    <section aria-label="等待酒店授权" className="stack">
+      <output>请到酒店的独立授权页核对本次读取。</output>
+      <div className="row">
+        {value.url && (
+          <a
+            href={value.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
+          >
+            打开酒店授权页
+          </a>
+        )}
+        <Button onClick={value.cancel}>取消本次读取</Button>
+      </div>
+    </section>
+  );
+}
+
+type Store = ReturnType<typeof import("./private-storage").storageBridge>;
+function objectRequest(op: Record<string, unknown>) {
+  const { kind, object, revision, value, parent } = op;
+  const id = (s: unknown): s is string =>
+    typeof s === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
+  if (!id(object)) throw Error("INVALID_OBJECT");
+  if (kind === "get" && (revision === undefined || id(revision)))
+    return { kind, object, revision } as const;
+  if (kind === "put" && value !== undefined && (parent == null || id(parent)))
+    return { kind, object, parent: parent ?? null, value } as const;
+  throw Error("INVALID_OBJECT");
+}
+export function resourceAccess(
+  identity: RecordContext,
+  program: Program,
+  source: string,
+  storage: Store,
+  local: (resource: string, operation: unknown) => Promise<{ revision: string; value?: unknown }>,
+  publish: (task?: PendingApproval) => void,
+) {
+  let closed = false;
+  let abort = new AbortController();
+  let cloud: ReturnType<typeof startCloudSession> | undefined;
+  async function open(prompt: CloudPrompt) {
+    if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
+    if (!native) {
+      const r = await fetch("/client/info", {
+        redirect: "error",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: abort.signal,
+      });
+      if (!r.ok) throw Error("PRIVACY_LOGIN_REQUIRED");
+      const info = await r.json();
+      const target = new URL(prompt.url);
+      if (
+        prompt.mode !== "external" ||
+        prompt.transport !== "direct" ||
+        target.protocol !== "https:" ||
+        target.origin === location.origin ||
+        info.approvalOrigin !== target.origin ||
+        !/^[0-9a-f-]{36}$/.test(prompt.id) ||
+        target.href !== `${target.origin}/_ddh/privacy/${prompt.id}`
+      )
+        throw Error("PRIVACY_LOGIN_REQUIRED");
+    }
+    if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
+    publish({ url: native ? undefined : prompt.url, cancel: closeRequest });
+  }
+  function closeRequest() {
+    abort.abort();
+    if (cloud) void cloud.then((x) => x.close()).catch(() => {});
+    cloud = undefined;
+    publish();
+  }
+  return {
+    async read(input: Record<string, unknown>) {
+      if (
+        closed ||
+        program.layers[source]?.role !== "frontend" ||
+        typeof input.resource !== "string" ||
+        !input.operation ||
+        typeof input.operation !== "object" ||
+        Array.isArray(input.operation)
+      )
+        throw Error("OPERATION_DENIED");
+      const item = program.resources.find((r) => r.id === input.resource && r.access === "owner");
+      if (!item) throw Error("OPERATION_DENIED");
+      const operation = { ...(input.operation as Record<string, unknown>) };
+      if (item.location === "local") {
+        if (!native || program.requirements.localState === item.id) throw Error("OPERATION_DENIED");
+        const op = objectRequest(operation);
+        if (!item.encrypted) return local(item.id, op);
+        if (op.kind === "put") {
+          const value = await storage.seal(item, op.object, op.value);
+          return local(item.id, { ...op, value });
+        }
+        const packet = await local(item.id, op);
+        if (closed) throw Error("SESSION_CLOSED");
+        return {
+          revision: packet.revision,
+          value: await storage.open(item, op.object, packet.value),
+        };
+      }
+      // QuickJS has no ambient crypto object. Preserve a supplied receipt
+      // id for explicit reconciliation, even when it is malformed.
+      if (item.schema && operation.kind === "commit" && !Object.hasOwn(operation, "request"))
+        operation.request = crypto.randomUUID();
+      if (item.classification === "ordinary" && item.kind === "database" && item.schema)
+        return rpc("records", {
+          ...identity,
+          sdk: 5,
+          protocolVersion: 5,
+          manifestVersion: 1,
+          resource: item.id,
+          operation,
+        });
+      if (abort.signal.aborted) abort = new AbortController();
+      cloud ??= startCloudSession(rpc, identity, source, open, abort.signal);
+      try {
+        const session = await cloud;
+        if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
+        if (item.encrypted) {
+          if (item.kind !== "database") throw Error("OPERATION_DENIED");
+          const op = objectRequest(operation);
+          const api = storage.cloud(session);
+          return op.kind === "put"
+            ? await api.put(item, op.object, op.value, op.parent)
+            : await api.get(item, op.object, op.revision);
+        }
+        return await session.request(item.id, operation);
+      } catch (e) {
+        if (
+          e instanceof Error &&
+          ["PRIVACY_CONTEXT_CHANGED", "PRIVACY_LOGIN_REQUIRED"].includes(e.message)
+        )
+          closeRequest();
+        throw e;
+      } finally {
+        if (!closed) publish();
+      }
+    },
+    close() {
+      closed = true;
+      closeRequest();
+    },
+  };
+}

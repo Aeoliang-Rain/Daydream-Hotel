@@ -42,7 +42,7 @@ fn wire<T: DeserializeOwned + serde::Serialize>(v: &Value) -> Res<T> {
     }
     Ok(obj)
 }
-fn public(instance: Uuid, row: &Row) -> Device {
+pub(super) fn public(instance: Uuid, row: &Row) -> Device {
     Device {
         instance_id: instance.to_string(),
         user_id: row.get::<_, Uuid>("traveler_id").to_string(),
@@ -58,6 +58,7 @@ struct Actor<'a> {
     user: Uuid,
     generation: i64,
     package: &'a str,
+    source: &'a str,
     policy: i64,
     instance: Uuid,
     device: Uuid,
@@ -86,13 +87,39 @@ async fn authorize(
 pub async fn run(
     t: &Transaction<'_>,
     (instance, disk): (Uuid, &volume::Volume),
-    user: Uuid,
-    app: Uuid,
-    package: &str,
-    generation: i64,
+    (user, app, package, generation): (Uuid, Uuid, &str, i64),
     v: &Value,
+    program: Option<(&Value, &str)>,
 ) -> Res<Value> {
     let action = text(v, "action")?;
+    let (protocol, source) = if let Some((manifest, source)) = program {
+        let layer = &manifest["layers"][source];
+        let flags = layer["secure"].as_array().ok_or(DENIED)?;
+        if layer["role"] != "frontend" || flags.is_empty() {
+            return Err(DENIED);
+        }
+        let permits = |name: &str| flags.iter().any(|f| f == name);
+        let role = match action {
+            "create" | "member" => "send",
+            "close" => "",
+            "leave" => return Err(DENIED),
+            _ => match v["permission"].as_str() {
+                Some("e2eeRead") => "read",
+                Some("e2eeSend") => "send",
+                _ => return Err(DENIED),
+            },
+        };
+        if (!role.is_empty() && !permits(role))
+            || (matches!(action, "member" | "invite" | "remove") && !permits("members"))
+            || ((action.starts_with("file") || v["packet"]["envelopeKind"] == "media")
+                && !permits("media"))
+        {
+            return Err(DENIED);
+        }
+        (5_i32, source)
+    } else {
+        (4, "")
+    };
     if t.query_opt(
         "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
         &[&user, &app],
@@ -115,10 +142,23 @@ pub async fn run(
         user,
         generation,
         package,
+        source,
         policy,
         device,
         identity: public(instance, &row),
     };
+    if action == "member" && protocol == 5 {
+        control::allowed(t, user, Some(app), "e2eeSend").await?;
+        let member: Uuid = t
+            .query_opt(
+                "SELECT member FROM app_member WHERE dream=$1 AND account=$2",
+                &[&app, &user],
+            )
+            .await?
+            .ok_or(DENIED)?
+            .get(0);
+        return Ok(json!({"member":member}));
+    }
     if action == "create" {
         control::allowed(t, user, Some(app), "e2eeSend").await?;
         let n: i64 = t
@@ -133,8 +173,8 @@ pub async fn run(
         }
         let room: Uuid = t
             .query_one(
-                "INSERT INTO secure_room(owner,dream) VALUES ($1,$2) RETURNING id",
-                &[&user, &app],
+                "INSERT INTO secure_room(owner,dream,protocol) VALUES ($1,$2,$3) RETURNING id",
+                &[&user, &app, &protocol],
             )
             .await?
             .get(0);
@@ -154,18 +194,18 @@ pub async fn run(
             _ => return Err(BAD),
         };
         authorize(t, user, app, package, permission).await?;
-        let rooms=t.query("SELECT jsonb_build_object('session',r.id,'joined',m.admitted,'owner',r.owner=$1) FROM secure_room r JOIN secure_member m ON m.room=r.id WHERE m.account=$1 AND r.dream=$2 ORDER BY r.created DESC LIMIT 512",&[&user,&app]).await?;
+        let rooms=t.query("SELECT jsonb_build_object('session',r.id,'joined',m.admitted,'owner',r.owner=$1) FROM secure_room r JOIN secure_member m ON m.room=r.id WHERE m.account=$1 AND r.dream=$2 AND r.protocol=$3 ORDER BY r.created DESC LIMIT 512",&[&user,&app,&protocol]).await?;
         return Ok(Value::Array(rooms.iter().map(|r| r.get(0)).collect()));
     }
     let room = id(v, "session")?;
     let row=t.query_opt("SELECT r.owner,m.admitted,r.revision,m.since,r.edits FROM secure_room r JOIN secure_member m ON m.room=r.id
-        WHERE r.id=$1 AND r.dream=$2 AND m.account=$3 FOR UPDATE OF r,m",&[&room,&app,&user]).await?.ok_or(DENIED)?;
+        WHERE r.id=$1 AND r.dream=$2 AND m.account=$3 AND r.protocol=$4 FOR UPDATE OF r,m",&[&room,&app,&user,&protocol]).await?.ok_or(DENIED)?;
     let owner = row.get::<_, Uuid>(0) == user;
     let admitted: bool = row.get(1);
     if action == "close" {
         t.execute(
-            "DELETE FROM secure_consent WHERE room=$1 AND device=$2",
-            &[&room, &device],
+            "DELETE FROM secure_consent WHERE room=$1 AND device=$2 AND source=$3 AND package=$4",
+            &[&room, &device, &source, &package],
         )
         .await?;
         return Ok(json!({"closed":true}));
@@ -186,8 +226,8 @@ pub async fn run(
     }
     let token = digest(text(v, "ticket")?.as_bytes());
     let lease=t.query_opt("SELECT 1 FROM secure_consent WHERE room=$1 AND device=$2 AND permission=$3
-        AND ticket_hash=$4 AND package=$5 AND policy=$6 AND generation=$7 AND expires>clock_timestamp() FOR SHARE",
-        &[&room,&device,&cap,&token,&package,&policy,&generation]).await?;
+        AND ticket_hash=$4 AND package=$5 AND policy=$6 AND generation=$7 AND source=$8 AND expires>clock_timestamp() FOR SHARE",
+        &[&room,&device,&cap,&token,&package,&policy,&generation,&source]).await?;
     if lease.is_none() {
         return Err(STALE);
     }
@@ -323,16 +363,16 @@ impl Actor<'_> {
                 "device":actor,"user":uid,"permission":cap,"purpose":text(v,"purpose")?,
                 "policy":self.policy.to_string(),"generation":self.generation.to_string()});
             let proof = json!({"scope":scope,"nonce":Uuid::new_v4(),"expires":now()+90});
-            t.execute("INSERT INTO secure_consent(room,device,permission,challenge,expires,package,generation,policy)
-                VALUES ($1,$2,$3,$4,now()+interval '90 seconds',$5,$6,$7)
+            t.execute("INSERT INTO secure_consent(room,device,permission,challenge,expires,package,generation,policy,source)
+                VALUES ($1,$2,$3,$4,now()+interval '90 seconds',$5,$6,$7,$8)
                 ON CONFLICT(room,device,permission) DO UPDATE SET challenge=excluded.challenge,ticket_hash=NULL,
-                    expires=excluded.expires,package=excluded.package,generation=excluded.generation,policy=excluded.policy",
-                &[&room,&actor,&cap,&proof,&self.package,&self.generation,&self.policy]).await?;
+                    expires=excluded.expires,package=excluded.package,generation=excluded.generation,policy=excluded.policy,source=excluded.source",
+                &[&room,&actor,&cap,&proof,&self.package,&self.generation,&self.policy,&self.source]).await?;
             return Ok(proof);
         }
         let row=t.query_opt("SELECT challenge FROM secure_consent WHERE room=$1 AND device=$2 AND permission=$3 AND package=$4
-            AND generation=$5 AND policy=$6 AND challenge IS NOT NULL AND expires>clock_timestamp() FOR UPDATE",
-            &[&room,&actor,&cap,&self.package,&self.generation,&self.policy]).await?.ok_or(STALE)?;
+            AND generation=$5 AND policy=$6 AND source=$7 AND challenge IS NOT NULL AND expires>clock_timestamp() FOR UPDATE",
+            &[&room,&actor,&cap,&self.package,&self.generation,&self.policy,&self.source]).await?.ok_or(STALE)?;
         let challenge: Value = row.get(0);
         let proof: Consent = wire(&challenge)?;
         proof

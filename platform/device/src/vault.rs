@@ -81,7 +81,7 @@ struct Challenge {
 }
 #[wasm_bindgen]
 pub struct DeviceVault {
-    identity: Identity,
+    pub(super) identity: Identity,
     mail: mail::Mail,
     keys: OneTimeKeys,
     last_prekey: u32,

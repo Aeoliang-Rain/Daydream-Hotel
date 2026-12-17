@@ -28,6 +28,7 @@ for product in traveler studio admin; do
   grep -q "data-product=\"$product\"" "$web/index.html"
   for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
   test -s "$web/device/program.worker.js"
+  if [[ "$product" == studio ]]; then test -s "$web/device/StudioWorker.js"; fi
   for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
   cp apps/web/v2/art/fonts/*txt "$web/"
   cp LICENSE THIRD-PARTY-NOTICES.txt "$web/"
@@ -55,6 +56,17 @@ for channel in development stable; do
   node check-tunnel.mjs "$dir"
   node check-identity.mjs "$dir"
   node check-forge.mjs "$dir"
+  if [[ "$channel" == development ]]; then
+    # Each suite creates a fresh database on the disposable CI service.
+    [[ "$TEST_DATABASE_URL" =~ ^postgres(ql)?://[^/]+@127\.0\.0\.1:[0-9]+/daydream_test$ ]]
+    (
+      export TRANSFER_TEST_URL="${TEST_DATABASE_URL%/daydream_test}/postgres"
+      export TRANSFER_TEST_DISPOSABLE=isolated
+      TRANSFER_STUDIO_DATA=1 node transfer/check-recovery.mjs "$dir/hotel"
+      TRANSFER_STUDIO_DATA=0 node transfer/check-recovery.mjs "$dir/hotel"
+      TRANSFER_STUDIO_DATA=0 TRANSFER_STORAGE=source-s3 node transfer/check-recovery.mjs "$dir/hotel"
+    )
+  fi
   cp ../LICENSE release.json README.md identity.md forgejo.md versions.md storage.md native-tunnel.conf "$dir/"
   cp transfer/README.md "$dir/transfer.md"
   cp functions.md records.md "$dir/"

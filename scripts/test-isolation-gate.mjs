@@ -26,6 +26,19 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: "p
 const repo = "example-org/daydream-hotel";
 try {
   testDesktopSteps(checkWorkflow);
+  const mobile = parse(readFileSync(".github/workflows/desktop-ci.yml", "utf8")).jobs.android;
+  const emulator = mobile.steps.find((s) => s.with?.name?.startsWith("platform-emulator-"));
+  assert.equal(
+    emulator?.if,
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'",
+  );
+  const nativePack = readFileSync("platform/native.sh", "utf8");
+  assert.ok(
+    nativePack.includes(
+      'if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then',
+    ),
+    "Emulator packages must be produced on the same dev dispatch that uploads them",
+  );
   await workflows();
   let mutations = 0;
   for (const file of ["ci.yml", "desktop-ci.yml", "desktop-release.yml", "dev.yml"]) {

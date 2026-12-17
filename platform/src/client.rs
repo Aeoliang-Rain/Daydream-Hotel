@@ -508,7 +508,7 @@ async fn identity_tunnel(
 async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
     let (modes, rev) = active_methods(&s).await?;
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {

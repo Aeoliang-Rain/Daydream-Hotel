@@ -17,13 +17,13 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
 import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
+import { testPort } from "./test-port.mjs";
 
 const { TRANSFER_TEST_URL: base, TRANSFER_TEST_DISPOSABLE } = process.env;
 assert.equal(TRANSFER_TEST_DISPOSABLE, "isolated");
@@ -38,6 +38,7 @@ const save = (p, v) =>
   });
 const hash = (v) => createHash("sha256").update(v).digest("hex");
 const instance = uuid();
+const studioKey = randomBytes(32);
 const actor = uuid();
 const dream = uuid();
 const target = uuid();
@@ -115,7 +116,7 @@ function run(scope, env, expected = "", path = config) {
   return JSON.parse(result.stdout);
 }
 function object(root, content) {
-  const key = hash(randomBytes(12));
+  const key = hash([actor, dream, hash(content)].join("/"));
   mkdirSync(join(root, key.slice(0, 2)), { recursive: true });
   const path = join(root, key.slice(0, 2), key);
   save(path, content);
@@ -144,10 +145,23 @@ const using = async (baseUrl, name, empty) => {
     clients[scope] = db;
     if (empty) await db.query(`CREATE SCHEMA ${schema}; SET search_path=${schema}`);
     if (scope === "hotel") {
-      for (const file of ["schema.sql", "records/schema.sql"]) {
+      for (const file of [
+        "schema.sql",
+        "listing.sql",
+        "records/schema.sql",
+        "control/schema.sql",
+        "functions/schema.sql",
+        "privacy/schema.sql",
+        "vault/schema.sql",
+        "recovery/schema.sql",
+        "studio_data/schema.sql",
+      ]) {
         await db.query(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"));
       }
-      if (empty) await db.query("DELETE FROM sdk_policy; DELETE FROM managed_policy");
+      if (empty)
+        await db.query(
+          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy",
+        );
     } else if (services) {
       await tables(db, scope, empty);
     } else {
@@ -173,6 +187,7 @@ function fixtures() {
   save(join(assets, "legal/versions.json"), { terms: "0.2.1" });
   save(join(assets, "templates/deployment.json"), { channel });
   save(join(assets, "keys/rauthy.key"), randomBytes(32));
+  save(join(assets, "keys/studio.key"), studioKey);
   if (services) assetsForProfiles(work, assets, save);
   const builder = generateKeyPairSync("ed25519").privateKey;
   save(
@@ -183,6 +198,7 @@ function fixtures() {
 }
 async function seed(db, store, builder) {
   await db.query("INSERT INTO hotel_instance(id) VALUES($1)", [instance]);
+  await db.query("INSERT INTO studio_key(fingerprint) VALUES($1)", [hash(studioKey)]);
   await db.query(
     "INSERT INTO traveler(id,subject,name,operator) VALUES($1,'subject','Test',true)",
     [actor],
@@ -238,7 +254,15 @@ async function seed(db, store, builder) {
   const parity = readFileSync(original.path);
   const tiny = readFileSync(thumb.path);
   for (let i = 0; i < tiny.length; i++) parity[i] ^= tiny[i];
-  const scope = hash([actor, dream, file].join("/"));
+  const stripe = createHash("sha256")
+    .update("daydream/repair/1")
+    .update(Buffer.from((actor + dream).replaceAll("-", ""), "hex"));
+  for (const part of [original, thumb].sort((a, b) => (a.hash < b.hash ? -1 : 1))) {
+    const len = Buffer.alloc(4);
+    len.writeInt32BE(part.bytes);
+    stripe.update(part.hash).update(len);
+  }
+  const scope = stripe.digest("hex");
   await db.query("INSERT INTO repair_stripe VALUES ($1,$2,$3)", [scope, hash(parity), parity]);
   await db.query("INSERT INTO repair_link VALUES ($1,$2)", [file, scope]);
   const payload = Buffer.from(
@@ -320,6 +344,13 @@ async function pressure(src, backup, blob) {
   } finally {
     renameSync(`${signing}.off`, signing);
   }
+  const staging = join(assets, "keys/studio.key");
+  save(staging, randomBytes(32));
+  try {
+    await denied("studio-key", "STUDIO_KEY_MISMATCH");
+  } finally {
+    save(staging, studioKey);
+  }
   const payload = readFileSync(blob.path);
   const changed = Buffer.from(payload);
   changed[0] ^= 1;
@@ -382,10 +413,7 @@ async function gateway(env, id, disable = false, operation = null) {
     ...(operation?.target ? { target, restrictionsHash: hash(readFileSync(witness)) } : {}),
   });
   if (operation) save(transport, operation);
-  const tmp = createServer();
-  await new Promise((ok) => tmp.listen(0, "127.0.0.1", ok));
-  const port = tmp.address().port;
-  await new Promise((ok) => tmp.close(ok));
+  const port = await testPort();
   save(config, {
     permit,
     instance,
@@ -571,6 +599,106 @@ async function gateway(env, id, disable = false, operation = null) {
   }
 }
 const backends = [];
+// Start the real hotel process against the recovered database only after the
+// source was fenced. No inherited backend credentials, no shared HTTP port.
+async function takeover(dest, builder, oldPoints) {
+  const url = new URL(dest.env.MIGRATE_HOTEL_DATABASE_URL);
+  url.searchParams.set("options", `-csearch_path=${schema}`);
+  const bind = `127.0.0.1:${await testPort()}`;
+  const adminKey = randomBytes(32).toString("hex");
+  const env = Object.fromEntries(
+    Object.entries(dest.env).filter(
+      ([k]) => k.startsWith("FILE_") || ["SystemRoot", "PATH", "TEMP", "TMP"].includes(k),
+    ),
+  );
+  const hotel = spawn(resolve(process.env.TRANSFER_TEST_HOTEL), [], {
+    windowsHide: true,
+    cwd: work,
+    stdio: "inherit",
+    env: {
+      ...env,
+      HOTEL_ID: instance,
+      HOTEL_BIND: bind,
+      KEY_ADMIN: adminKey,
+      HOTEL_DATA_KEY: studioKey.toString("base64url"),
+      DATABASE_URL: url.href,
+      HOTEL_VISIT_KEY: randomBytes(32).toString("base64url"),
+      BUILDER_PUBLIC_KEY: builder.export({ format: "jwk" }).x,
+    },
+  });
+  const call = async (command, data = {}) => {
+    const r = await fetch(`http://${bind}/v2`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-hotel-key": adminKey },
+      body: JSON.stringify({
+        instance,
+        product: "admin",
+        subject: "subject",
+        command,
+        authenticated: now(),
+        data,
+      }),
+    });
+    const v = await r.json();
+    assert.equal(r.status, 200, `${command} ${String(v.error)}`);
+    return v;
+  };
+  try {
+    for (let i = 0; i < 160; i++) {
+      assert.equal(hotel.exitCode, null);
+      if ((await fetch(`http://${bind}/ready`).catch(() => null))?.ok) break;
+      await pause(100);
+    }
+    assert.equal((await call("me")).id, actor);
+    for (const point of oldPoints) {
+      const result = await call("verifyPoint", { point });
+      assert.equal(result.valid, true);
+      assert.equal(result.repairs, 0);
+    }
+    const fresh = (await call("checkpoint")).point;
+    await dest.hotel.query("UPDATE traveler SET favorites=ARRAY[$1::uuid] WHERE id=$2", [
+      dream,
+      actor,
+    ]);
+    for (const [scope, point, target] of [
+      ["traveler", fresh, { traveler: actor }],
+      ["dream", oldPoints[0], { dream }],
+      ["hotel", oldPoints[1], {}],
+    ]) {
+      if (scope !== "traveler") {
+        const body = Buffer.from(JSON.stringify({ proof: scope }));
+        await dest.hotel.query("INSERT INTO record_blob VALUES ($1,$2,$2)", [hash(body), body]);
+        await dest.hotel.query(
+          "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES ($1,$2,'proof',$3,gen_random_uuid())",
+          [actor, dream, hash(body)],
+        );
+      }
+      const request = { scope, point, ...target };
+      const before = await call("inspect", request);
+      assert.equal(before.changes, 1);
+      const restored = await call("restore", {
+        ...request,
+        confirmScope: scope,
+        confirm: before.plan,
+      });
+      assert.equal(restored.count, 1);
+      assert.equal((await call("verifyPoint", { point: restored.guard })).valid, true);
+      assert.equal((await call("inspect", request)).changes, 0);
+    }
+    const after = await call("points");
+    assert(after.some((x) => x.id === fresh));
+    assert(after.some((x) => x.automatic && !oldPoints.includes(x.id)));
+    console.log(
+      "Real hotel on isolated standby: five old seals, automatic and manual capture, traveler, dream, hotel recovery and guard OK",
+    );
+  } finally {
+    if (hotel.exitCode === null) {
+      const done = new Promise((ok) => hotel.once("exit", ok));
+      hotel.kill();
+      await done;
+    }
+  }
+}
 async function storageSide(db, direction) {
   if (process.env.TRANSFER_STORAGE !== direction) return;
   const access = randomBytes(10).toString("hex");
@@ -782,6 +910,12 @@ try {
   if (services) await verifyProfiles(work, dest, quarantine);
   else assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);
   assert(existsSync(join(quarantine, "RESTORED-QUARANTINED.json")));
+  if (process.env.TRANSFER_TEST_HOTEL)
+    await takeover(
+      dest,
+      builder,
+      (await dest.hotel.query("SELECT id FROM checkpoint ORDER BY captured")).rows.map((r) => r.id),
+    );
   approve("restore", approval);
   save(config, { ...restore, assets: join(work, "retry") });
   run("restore", dest.env, "TARGET_DATABASE_NOT_EMPTY");

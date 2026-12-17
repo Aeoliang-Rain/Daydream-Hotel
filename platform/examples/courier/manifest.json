@@ -1,0 +1,55 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "interface": 1,
+      "version": "0.1.0",
+      "requires": {},
+      "entry": "frontend/main.ts",
+      "secure": [
+        "send",
+        "read",
+        "members",
+        "media"
+      ]
+    }
+  },
+  "actions": [],
+  "resources": [],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "minWidth": 260,
+    "minHeight": 320,
+    "preferredWidth": 720,
+    "preferredHeight": 640,
+    "memoryMiB": 16,
+    "required": [],
+    "optional": [],
+    "offline": "online"
+  }
+}

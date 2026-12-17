@@ -23,6 +23,7 @@ export function cloudActions(program: Program, source?: string) {
       target?.role === "cloud" &&
       (a.cloud?.operation === "daily" ||
         a.cloud?.operation === "compute" ||
+        a.cloud?.operation === "merge" ||
         (a.cloud?.operation === "connector" && a.sideEffect === "payment")) &&
       ui.requires[a.layer] === target.interface &&
       ui.allow?.includes(a.name) &&
@@ -104,7 +105,9 @@ export function FunctionConsent({
       <small>
         {spec.cloud?.operation === "daily"
           ? `每天按世界协调时结算，可向当前旅者账户发放 ${spec.cloud.amount} 积分。`
-          : "在酒店运行已发布的计算。"}{" "}
+          : spec.cloud?.operation === "merge"
+            ? `可在酒店读取并合并写入 ${spec.cloud.resource} 的 ${spec.cloud.table} 表。范围限你有权编辑的记录，字段为 ${spec.cloud.fields.join("、")}。`
+            : "在酒店运行已发布的计算。"}{" "}
         授权仅对当前版本的此界面生效。
       </small>
       {status && !status.enabled && <output>酒店尚未开放这项能力。</output>}

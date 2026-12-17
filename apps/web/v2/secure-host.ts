@@ -3,6 +3,8 @@ import type { Access, SealedCommand, Session, Summary } from "../../../platform/
 import { attachments } from "../../../platform/sdk/src/files";
 import type { PackageIdentity } from "../../../platform/sdk/src/host";
 import { manifestVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import type { Invocation, Program } from "../../../platform/sdk/src/program";
+import type { RecordContext } from "../../../platform/sdk/src/records";
 import { native, rpc } from "./connection";
 import { type Current, type Identity, assertAccount, operation, status } from "./device-host";
 import { type PrivateFile, previewFile, sealFile } from "./secure-media";
@@ -21,7 +23,8 @@ type Item = Summary & {
 };
 type Delivery = { grants: unknown[]; context: Context; packet: { clientMsgId: string } };
 export type Prompt =
-  | { kind: "authorize"; purpose: string; rooms: Room[]; access: Access }
+  | { kind: "authorize"; purpose: string; rooms: Room[]; access: Access; direct: boolean }
+  | { kind: "invite" | "remove"; member: string; session: string }
   | { kind: "show"; lines: { id: string; body: string }[]; session: string }
   | { kind: "compose"; session: string; recipients: number }
   | { kind: "send"; body: string; session: string; recipients: number }
@@ -42,7 +45,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 export function sealedHost(
   account: Account,
-  identity: PackageIdentity,
+  identity: PackageIdentity | (RecordContext & { sdk: 5; source: string }),
   generation: number,
   ui: Dialogs,
 ) {
@@ -149,7 +152,13 @@ export function sealedHost(
     if (state !== "trusted" || !current) throw Error("DEVICE_NOT_AUTHORIZED");
     const permission = permissions[access];
     const rooms = await hotel<Room[]>("rooms", { permission });
-    let session = await ui.prompt({ kind: "authorize", purpose, rooms, access });
+    let session = await ui.prompt({
+      kind: "authorize",
+      purpose,
+      rooms,
+      access,
+      direct: identity.sdk === 5,
+    });
     if (!session) throw cancelled();
     if (session === "create") session = (await hotel<{ session: string }>("create")).session;
     else if (!rooms.some((r) => r.session === session)) throw denied();
@@ -333,6 +342,10 @@ export function sealedHost(
     if (!data || typeof data !== "object") throw bad();
     const p = data as Record<string, string>;
     if (command === "devices.status") return deviceState();
+    if (command === "members.self" && identity.sdk === 5) {
+      if ((await deviceState()).state !== "trusted") throw denied();
+      return hotel("member");
+    }
     if (command === "devices.requestVerification" || command === "history.requestRecovery") {
       const result = await ui.prompt({
         kind: command === "devices.requestVerification" ? "verify" : "recovery",
@@ -432,6 +445,13 @@ export function sealedHost(
       return { text };
     }
     if (mode !== "send") throw denied();
+    if (identity.sdk === 5 && (command === "members.invite" || command === "members.remove")) {
+      if (typeof p.member !== "string" || !uuid.test(p.member)) throw bad();
+      const kind = command === "members.invite" ? "invite" : "remove";
+      if (!(await ui.prompt({ kind, session, member: p.member }))) return { completed: false };
+      await live(h, kind, { member: p.member });
+      return { completed: true };
+    }
     if (command === "attachments.prepare") {
       const reviewed = await describe(h);
       let selected: File | undefined;
@@ -467,6 +487,7 @@ export function sealedHost(
       if (typeof p.text !== "string" || !p.text.trim() || p.text.length > 8000) throw bad();
       const reviewed = await describe(h);
       if (
+        identity.sdk !== 5 &&
         !(await display(h, {
           kind: "send",
           body: p.text,
@@ -478,7 +499,8 @@ export function sealedHost(
       return send(h, id, p.text, reviewed);
     }
     if (command === "messages.retry") {
-      if (!(await ui.prompt({ kind: "retry", session, id }))) throw cancelled();
+      if (identity.sdk !== 5 && !(await ui.prompt({ kind: "retry", session, id })))
+        throw cancelled();
       return send(h, id);
     }
     if (command === "messages.retract") {
@@ -500,4 +522,105 @@ export function sealedHost(
       ui.dismiss();
     },
   };
+}
+
+// Only the host derives this identity. Worker inputs cannot supply the source,
+// ticket, account, device, roster or any encrypted transport field.
+export function programSessions(
+  account: Account,
+  identity: RecordContext,
+  program: Program,
+  source: string,
+  ui: Dialogs,
+) {
+  const layer = program.layers[source];
+  const flags = new Set(layer?.role === "frontend" ? layer.secure : []);
+  const host = sealedHost(
+    account,
+    {
+      sdk: 5,
+      source,
+      dream: identity.dream,
+      digest: identity.digest,
+      version: identity.version,
+      hostSdkVersion: sdkVersion,
+      epoch: identity.epoch,
+    },
+    identity.epoch,
+    ui,
+  );
+  async function invoke({ name, version, input }: Invocation) {
+    try {
+      if (
+        version !== 1 ||
+        !name.startsWith("secure.") ||
+        !flags.size ||
+        !input ||
+        Array.isArray(input) ||
+        typeof input !== "object"
+      )
+        throw denied();
+      const command = name.slice(7) as SealedCommand;
+      switch (command) {
+        case "devices.status":
+        case "devices.requestVerification":
+        case "sessions.close":
+        case "sessions.watch":
+          break;
+        case "sessions.open":
+          if ((input.access !== "read" && input.access !== "send") || !flags.has(input.access))
+            throw denied();
+          break;
+        case "members.self":
+        case "members.invite":
+        case "members.remove":
+          if (!flags.has("members")) throw denied();
+          break;
+        case "history.status":
+        case "messages.read":
+        case "messages.list":
+          if (!flags.has("read")) throw denied();
+          break;
+        case "messages.send":
+        case "messages.retry":
+        case "messages.retract":
+          if (!flags.has("send")) throw denied();
+          break;
+        case "attachments.open":
+        case "attachments.prepare":
+          if (!flags.has("media")) throw denied();
+          break;
+        default:
+          throw denied();
+      }
+      const args = { ...input };
+      if (command === "messages.send" && args.id === undefined) args.id = crypto.randomUUID();
+      if (command === "attachments.open" && args.action === undefined) args.action = "preview";
+      return (await host.request(command, args)) ?? { completed: true };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "";
+      const publicErrors = [
+        "CANCELLED",
+        "ROOM_ACCESS_DENIED",
+        "CONSENT_EXPIRED",
+        "RECIPIENT_NOT_READY",
+        "MISSING_KEY",
+        "ROSTER_CHANGED",
+        "DEVICE_NOT_AUTHORIZED",
+        "READER_NOT_APPROVED",
+        "POLICY_DENIED",
+        "CAPABILITY_DISABLED",
+        "QUOTA_EXCEEDED",
+        "DATA_GENERATION_CHANGED",
+        "UPDATE_REQUIRED",
+        "VERSION_REVOKED",
+        "ACCOUNT_CHANGED",
+        "INTEGRITY",
+        "DIALOG_IN_USE",
+        "INVALID_PRIVATE_MEDIA",
+      ];
+      return { error: publicErrors.includes(message) ? message : "SECURE_UNAVAILABLE" };
+    }
+  }
+  return { invoke, dispose: host.dispose };
 }

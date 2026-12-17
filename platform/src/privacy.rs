@@ -328,7 +328,10 @@ pub(crate) async fn run(
         .ok_or(DENIED)?;
     let is_folder = db["kind"] == "folder";
     let op = &data["operation"];
-    let (read, cap) = if is_folder {
+    let encrypted = db["encrypted"] == true;
+    let (read, cap) = if encrypted {
+        crate::vault::access(is_folder, text(op, "command")?)?
+    } else if is_folder {
         match op["command"].as_str() {
             Some("fileList" | "fileRead") => (true, "fileRead"),
             Some("fileBegin" | "filePart" | "fileCommit" | "fileAbort") => (false, "fileUpload"),
@@ -342,7 +345,9 @@ pub(crate) async fn run(
         if op["kind"] == "commit" {
             (false, "write")
         } else {
-            (true, "read")
+            // Closing an owned cursor returns only a fixed acknowledgement.
+            // It still requires current grants and the original run binding.
+            (op["kind"] != "unsubscribe", "read")
         }
     };
     control::allowed(t, uid, Some(app), cap).await?;
@@ -369,13 +374,19 @@ pub(crate) async fn run(
             .is_some();
         if !remembered {
             let chunks = is_folder
-                && op["command"] == "fileRead"
+                && (op["command"] == "fileRead" || (encrypted && op["command"] == "vaultGet"))
                 && op["variant"].as_str().unwrap_or("original") == "original";
             let mut canonical = op.clone();
             if chunks {
                 canonical.as_object_mut().ok_or(BAD)?.remove("part");
             }
-            let fingerprint = fingerprint(&json!([run, object, revision, trust, canonical]));
+            let target = if chunks && encrypted && op["revision"].is_null() {
+                crate::vault::read_head(t, uid, app, object, op).await?
+            } else {
+                None
+            };
+            let fingerprint =
+                fingerprint(&json!([run, object, revision, trust, canonical, target]));
             let existing=t.query_opt("SELECT id,fingerprint,choice,used,expires>clock_timestamp(),extract(epoch from expires)::bigint,login_revision
                 FROM cloud_prompt WHERE run=$1 AND request=$2 FOR UPDATE",&[&run,&request]).await?;
             let (prompt, expires, choice) = if let Some(row) = existing {
@@ -443,7 +454,9 @@ pub(crate) async fn run(
                 .await?;
         }
     }
-    let result = if is_folder {
+    let result = if encrypted {
+        crate::vault::run(t, disk, scope, object, db, op).await?
+    } else if is_folder {
         files::folder(
             t,
             disk,

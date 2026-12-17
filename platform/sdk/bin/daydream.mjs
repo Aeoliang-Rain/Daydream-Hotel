@@ -14,6 +14,8 @@ import {
 } from "node:fs";
 import { join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validDataMigrations } from "../dist/data-rules.js";
+
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const version = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
@@ -87,6 +89,8 @@ function describe(pkg) {
       );
     }
   }
+  demand(validDataMigrations(pkg.dataMigrations), "INVALID_MIGRATION");
+  demand(!pkg.actions.some((a) => a.name === "content.request"), "INVALID_ACTION");
   const ids = new Set();
   const { offline, localState, windowRules = [], platforms, devices, windows } = pkg.requirements;
   const shapes = new Set();

@@ -172,6 +172,7 @@ async fn begin(
  let received=parts(t,file).await?.into_iter().map(|p|p.get::<_,i32>(0)).collect::<Vec<_>>();
  return Ok(json!({"id":file,"received":received,"committed":done}))
  }
+    control::check_upload(t, user, app, bytes).await?;
     if disk.kind() == "local" {
         t.execute("SELECT pg_advisory_xact_lock(208004)", &[])
             .await?;
@@ -237,14 +238,33 @@ async fn render(disk: &Volume, chunks: &[Row], kind: &str, edge: u32) -> Res<Vec
     .map_err(|_| BAD)?
 }
 
+// Only high-resolution renderings use this RAM-only cache. Each slot is
+// independent, so administrative sampling never acquires two locks at once.
+type PreviewSlot = tokio::sync::Mutex<Option<(Uuid, Vec<u8>)>>;
+static PREVIEWS: std::sync::LazyLock<[PreviewSlot; 16]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(None)));
+
+pub async fn cache_status() -> Value {
+    purge_preview(true).await
+}
+pub async fn purge_preview(dry_run: bool) -> Value {
+    let mut bytes = 0_u64;
+    let mut entries = 0;
+    for slot in PREVIEWS.iter() {
+        let mut item = slot.lock().await;
+        if let Some((_, data)) = item.as_ref() {
+            bytes += data.len() as u64;
+            entries += 1;
+            if !dry_run {
+                *item = None;
+            }
+        }
+    }
+    json!({"kind":"memory","bytes":bytes,"entries":entries,
+        "maxBytes":PREVIEWS.len()*CHUNK,"released":if dry_run {0} else {bytes}})
+}
 async fn preview(disk: &Volume, file: Uuid, chunks: &[Row], kind: &str) -> Res<Vec<u8>> {
-    use std::sync::LazyLock;
-    use tokio::sync::Mutex;
-    // Hash slots coalesce requests and bound the disposable high-resolution cache to 8 MiB.
-    type Slot = Mutex<Option<(Uuid, Vec<u8>)>>;
-    static CACHE: LazyLock<[Slot; 16]> =
-        LazyLock::new(|| std::array::from_fn(|_| Mutex::new(None)));
-    let mut slot = CACHE[file.as_bytes()[0] as usize % 16].lock().await;
+    let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()].lock().await;
     if let Some((id, data)) = slot.as_ref()
         && *id == file
     {
@@ -260,7 +280,13 @@ async fn preview(disk: &Volume, file: Uuid, chunks: &[Row], kind: &str) -> Res<V
     }
     Ok(bytes)
 }
-async fn fetch(t: &Transaction<'_>, disk: &Volume, user: Uuid, app: Uuid, v: &Value) -> Res<Value> {
+pub(super) async fn fetch(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    user: Uuid,
+    app: Uuid,
+    v: &Value,
+) -> Res<Value> {
     let file = id(v, "id")?;
     let row=t.query_opt("SELECT kind,bytes,record_key,expected FROM visible_attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3",&[&file,&user,&app]).await?.ok_or(MISSING)?;
     if let Some(k) = row.get::<_, Option<&str>>(2)
@@ -272,7 +298,9 @@ async fn fetch(t: &Transaction<'_>, disk: &Volume, user: Uuid, app: Uuid, v: &Va
     let part = match v["variant"].as_str().unwrap_or("original") {
         "original" => index(v)?,
         "thumbnail" => -1,
-        "preview" if kind.starts_with("image/") => -2,
+        "preview" if kind.starts_with("image/") => {
+            if disk.status().await?.is_some_and(|(available,reserve)| available<=reserve) { -1 } else { -2 }
+        },
         _ => return Err(BAD),
     };
     let bytes = if part == -2 {
@@ -304,6 +332,7 @@ async fn publish(
 ) -> Res<Value> {
     let file: Uuid = row.get(0);
     let n: i32 = row.get(1);
+    control::check_upload(t, user, app, n).await?;
     let kind: &str = row.get(2);
     let expected: &str = row.get(3);
     let chunks = parts(t, file).await?;
@@ -376,6 +405,13 @@ pub(crate) async fn folder(
     {
         return Err(DENY);
     }
+    // A cloud vault owns its ciphertext. The upload is a reservation until
+    // the signed, versioned packet and its wrappers commit atomically.
+    let cmd = if encrypted && cmd == "fileCommit" {
+        "stageCiphertext"
+    } else {
+        cmd
+    };
     scoped(t, disk, (user, app, epoch), cmd, op, Some(object)).await
 }
 async fn scoped(
@@ -504,6 +540,9 @@ async fn upload(
     if row.get::<_, bool>(6) {
         return Err(EXPIRED);
     }
+    if cmd == "stageCiphertext" {
+        return Ok(json!({"id":file,"staged":true}));
+    }
     if cmd == "fileCommit" {
         return publish(t, disk, user, app, &row).await;
     }
@@ -525,6 +564,38 @@ async fn upload(
     let h = hash(&v["sha256"])?;
     put(t, disk, file, part, &key(user, app, h), h, b).await?;
     Ok(json!({"received":part}))
+}
+
+pub(super) async fn publish_vault_file(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    (user, app, epoch): (Uuid, Uuid, i64),
+    object: Uuid,
+    file: Uuid,
+    checksum: &str,
+) -> Res<()> {
+    control::allowed(t, user, Some(app), "fileUpload").await?;
+    let row = t.query_opt(
+        "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key,a.request_id
+           FROM attachment a JOIN cloud_folder f ON f.file_id=a.id
+          WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND f.object_id=$4
+            AND a.expected=$5 AND a.epoch=$6 AND a.kind='application/ciphertext'
+            AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp()
+            AND NOT EXISTS(SELECT 1 FROM encrypted_edition e WHERE e.file_id=a.id)
+          FOR UPDATE OF a", &[&file,&user,&app,&object,&checksum,&epoch]
+    ).await?.ok_or(MISSING)?;
+    let request: Uuid = row.get(8);
+    if !grant(t, user, app, "open").await?
+        || (!grant(t, user, app, "fileUpload").await?
+            && t.query_opt(
+                "SELECT 1 FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3 AND expires>clock_timestamp() FOR SHARE",
+                &[&user,&app,&request],
+            ).await?.is_none())
+    {
+        return Err(DENY);
+    }
+    publish(t, disk, user, app, &row).await?;
+    Ok(())
 }
 
 pub struct PrivateFile<'a> {
@@ -655,6 +726,6 @@ pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value>
     let available = status.is_ok();
     let free = status.ok().flatten();
     Ok(
-        json!({"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
+        json!({"previewCache":cache_status().await,"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
     )
 }

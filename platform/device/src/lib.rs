@@ -12,6 +12,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 mod consent;
 pub use consent::Consent;
 mod vault;
+mod storage;
+pub use storage::{StorageBody, StorageGrant, StoragePacket, StorageScope};
 pub use vault::DeviceVault;
 pub use vault::channel_identifier;
 mod envelope;

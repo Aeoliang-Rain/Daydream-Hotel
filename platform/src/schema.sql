@@ -343,4 +343,7 @@ CREATE TABLE IF NOT EXISTS secure_media(
  sender uuid NOT NULL REFERENCES device_identity, message bigint UNIQUE REFERENCES secure_message
 );
 CREATE INDEX IF NOT EXISTS secure_timeline ON secure_message(room,n);
+-- New signed programs cannot inherit the sessions of a legacy library.
+ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS protocol integer NOT NULL DEFAULT 4;
+ALTER TABLE secure_consent ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '';
 COMMIT;

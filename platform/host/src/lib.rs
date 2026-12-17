@@ -71,6 +71,11 @@ fn upstream() -> (StatusCode, Json<Value>) {
 fn signed_out() -> (StatusCode, Json<Value>) {
     fail(StatusCode::UNAUTHORIZED, "SIGNED_OUT")
 }
+fn product_route(k: &str, value: &Value, expected: &str) -> bool {
+    k == "x-hotel-product"
+        && matches!(expected, "traveler" | "studio" | "admin")
+        && value.as_str() == Some(expected)
+}
 fn address(v: &str) -> Outcome<String> {
     let u = Url::parse(v).map_err(|_| bad())?;
     if u.scheme() != "https"
@@ -215,7 +220,7 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
             if !(k.starts_with("x-") || k == "cookie")
                 || k.starts_with("x-forwarded")
                 || k.starts_with("x-identity-")
-                || k.starts_with("x-hotel-")
+                || (k.starts_with("x-hotel-") && !product_route(&k, value, &s.product))
                 || k.starts_with("x-daydream-")
                 || headers.contains_key(&k)
                 || matches!(
@@ -281,10 +286,13 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         .ok_or_else(upstream)?
         .iter()
         .filter_map(Value::as_str)
-        .filter(|m| *m == "external" || (*m == "internal" && (!tunnel || cfg!(windows))))
+        .filter(|m| {
+            *m == "external"
+                || (*m == "internal" && (!tunnel || cfg!(any(windows, target_os = "android"))))
+        })
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if modes.is_empty() && tunnel && !cfg!(windows) {
+    if modes.is_empty() && tunnel && !cfg!(any(windows, target_os = "android")) {
         return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
     }
     if modes.is_empty() && !disconnected {
@@ -532,6 +540,7 @@ async fn login(
     c.pending = Some(Pending {
         login: approval::Login {
             internal: mode == "internal",
+            tunnel: mode == "internal" && (tunnel || cfg!(windows)),
             origin: url.origin().ascii_serialization(),
         },
         state,
@@ -541,7 +550,21 @@ async fn login(
     });
     #[cfg(windows)]
     if mode == "internal" {
-        open_isolated(&url, tunnel, s.port)?;
+        if let Err(error) = open_isolated(&url, tunnel, s.port) {
+            c.pending = None;
+            return Err(error);
+        }
+        return Ok(Json(json!({"opened":true,"mode":mode})));
+    }
+    #[cfg(target_os = "android")]
+    if mode == "internal" {
+        if android::login(url.as_str(), s.port, tunnel).is_err() {
+            c.pending = None;
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ISOLATED_LOGIN_REQUIRED",
+            ));
+        }
         return Ok(Json(json!({"opened":true,"mode":mode})));
     }
     Ok(Json(json!({"authorize":url.as_str(),"mode":mode})))
@@ -569,8 +592,11 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         .get(format!("{}/client/callback", c.entry))
         .query(&params)
         .header(header::COOKIE, combine(&c.routing, &pending.credential)?);
-    #[cfg(windows)]
-    let res = res.header("x-hotel-privacy-transport", "tunnel");
+    let res = if pending.login.tunnel {
+        res.header("x-hotel-privacy-transport", "tunnel")
+    } else {
+        res
+    };
     let res = res.send().await.map_err(|_| upstream())?;
     if res.status() != StatusCode::SEE_OTHER {
         return Err(signed_out());
@@ -606,7 +632,32 @@ async fn focus(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
         json!({"focus":desk.poll().into_iter().map(|x|x.to_string()).collect::<Vec<_>>()}),
     ))
 }
-#[cfg(windows)]
+#[cfg(target_os = "android")]
+async fn shortcut_request(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let lock = s.connection.lock().await;
+    let c = lock
+        .as_ref()
+        .filter(|c| c.session.is_some() && s.product == "traveler")
+        .ok_or_else(signed_out)?;
+    c.binding.verify(&h)?;
+    let ack = v["ack"].as_str().unwrap_or("");
+    if !ack.is_empty() && ack.parse::<uuid::Uuid>().is_err() {
+        return Err(bad());
+    }
+    let queued = android::pending(ack).map_err(|_| upstream())?;
+    match queued.split_once(':') {
+        Some((request, target)) if request.parse::<uuid::Uuid>().is_ok() => {
+            Ok(Json(json!({"request":request,"target":target})))
+        }
+        _ => Ok(Json(json!({}))),
+    }
+}
+#[cfg(any(windows, target_os = "android"))]
 async fn shortcut_file(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -624,7 +675,10 @@ async fn shortcut_file(
             .filter(|_| s.product == "traveler")
             .ok_or_else(signed_out)?;
         c.binding.verify(&h)?;
+        #[cfg(windows)]
         let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
+        #[cfg(target_os = "android")]
+        let traveler = c.binding.owner.as_ref().ok_or_else(signed_out)?;
         let cookie = c.session.as_ref().ok_or_else(signed_out)?;
         let reply = c
             .http
@@ -648,8 +702,27 @@ async fn shortcut_file(
             .and_then(|x| x["title"].as_str())
             .ok_or_else(bad)?
             .to_owned();
-        (title, desk.target(id))
+        #[cfg(windows)]
+        let target = desk.target(id);
+        #[cfg(target_os = "android")]
+        let target = {
+            use ring::digest::{SHA256, digest};
+            let key = json!([c.instance, traveler]).to_string();
+            let hash: String = digest(&SHA256, key.as_bytes())
+                .as_ref()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect();
+            format!("{id}.{hash}")
+        };
+        (title, target)
     };
+    #[cfg(target_os = "android")]
+    let created = tokio::task::spawn_blocking(move || android::pin(&title, &target))
+        .await
+        .map_err(|_| upstream())?
+        .map_err(|_| fail(StatusCode::CONFLICT, "SHORTCUT_UNAVAILABLE"))?;
+    #[cfg(windows)]
     let created = tokio::task::spawn_blocking(move || shortcut::create(title, target))
         .await
         .map_err(|_| upstream())?
@@ -710,7 +783,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     #[cfg(any(windows, target_os = "android"))]
     let permission = if s.product == "traveler"
         && body["command"] == "local"
-        && body["data"]["method"] == "invoke"
+        && matches!(body["data"]["method"].as_str(), Some("invoke" | "resource"))
         && let Some(scope) = c
             .runs
             .disclosure(&body["data"])
@@ -1110,10 +1183,12 @@ pub async fn launch(
     #[cfg(windows)]
     let router = router
         .route("/client/transfer", post(transfer::handle))
-        .route("/client/shortcut", post(shortcut_file))
         .route("/client/focus", post(focus));
+    #[cfg(target_os = "android")]
+    let router = router.route("/client/shortcut-request", post(shortcut_request));
     #[cfg(any(windows, target_os = "android"))]
     let router = router
+        .route("/client/shortcut", post(shortcut_file))
         .route("/client/accounts", post(profiles::handle))
         .route("/client/device", post(custody::handle))
         .route("/client/preferences", post(preferences::handle));
@@ -1186,6 +1261,25 @@ mod tests {
         let h = combine(&routing_cookie(&h).unwrap(), "__Host-ddh-admin-session=abc").unwrap();
         assert_eq!(h, "route=1; __Host-ddh-admin-session=abc");
         assert!(h.is_sensitive());
+    }
+    #[test]
+    fn product_route_never_overrides_the_authorized_application() {
+        assert!(product_route(
+            "x-hotel-product",
+            &json!("traveler"),
+            "traveler"
+        ));
+        assert!(!product_route(
+            "x-hotel-product",
+            &json!("admin"),
+            "traveler"
+        ));
+        assert!(!product_route(
+            "x-hotel-key",
+            &json!("traveler"),
+            "traveler"
+        ));
+        assert!(!product_route("x-hotel-privacy", &json!("admin"), "admin"));
     }
     #[test]
     fn exact_browser_destination() {

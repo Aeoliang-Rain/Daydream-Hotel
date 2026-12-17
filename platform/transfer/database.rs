@@ -16,10 +16,19 @@ use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 const SKIP: &[&str] = &[
     "activity",
+    "cloud_login",
+    "cloud_run",
+    "cloud_prompt",
+    "cloud_run_preference",
+    "connector_consent",
+    "recovery_meter",
+    "recovery_pressure",
     "upload_consent",
     "device_challenge",
     "device_recovery",
     "managed_subscription",
+    "studio_task",
+    "studio_part",
     "secure_consent",
     "restore_review",
     "removal_review",
@@ -32,12 +41,27 @@ const GUARDED: &[&str] = &[
     "sdk_policy",
     "sdk_access",
     "sdk_membership",
+    "sdk_subject",
+    "sdk_budget",
+    "sdk_group_role",
+    "sdk_dream_rule",
     "program_grant",
     "grants_v2",
     "erase_barrier",
     "secure_reader",
     "secure_member",
     "managed_item",
+    "studio_key",
+    "studio_authority",
+    "studio_delegate",
+    "recovery_delegate",
+    "connector_key",
+    "connector_charge",
+    "recovery_guard",
+    "encrypted_recipient",
+    "encrypted_edition",
+    "cloud_preference",
+    "encrypted_release",
     "managed_contract",
     "managed_policy",
     "forge_permission",
@@ -525,6 +549,14 @@ pub async fn authorize(tx: &Transaction<'_>, id: Uuid, operator: Uuid) -> Result
     require(state.is_some(), "OPERATOR_REQUIRED")
 }
 
+pub async fn studio_key(tx: &Transaction<'_>, supplied: Option<&str>) -> Result<()> {
+    let row = pg(tx
+        .query_opt("SELECT fingerprint FROM studio_key", &[])
+        .await)?;
+    let expected = row.as_ref().map(|r| r.get::<_, &str>(0));
+    require(expected == supplied, "STUDIO_KEY_MISMATCH")
+}
+
 // The export connection is read only. Refuse corruption instead of invoking
 // repair routines which would replace data in the source environment.
 pub async fn inspect(
@@ -565,7 +597,7 @@ pub async fn inspect(
   ("SOURCE_CORRUPT","SELECT 1 FROM build_source WHERE sha256(content)<>decode(hash,'hex') LIMIT 1"),
   ("SOURCE_MISSING","SELECT 1 FROM build_job b LEFT JOIN build_source s ON s.job=b.id WHERE b.status='verified' AND s.job IS NULL LIMIT 1"),
   ("PACKAGE_MISSING","SELECT 1 FROM dream d LEFT JOIN edition e ON d.id=e.dream_id AND d.current_digest=e.digest WHERE d.current_digest IS NOT NULL AND e.digest IS NULL LIMIT 1"),
-  ("ATTACHMENT_CORRUPT","SELECT a.id FROM attachment a LEFT JOIN attachment_chunk c ON c.file_id=a.id WHERE a.committed IS NOT NULL GROUP BY a.id
+  ("ATTACHMENT_CORRUPT","SELECT a.id FROM attachment a JOIN attachment_protection p ON p.id=a.id LEFT JOIN attachment_chunk c ON c.file_id=a.id WHERE a.committed IS NOT NULL AND p.reason<>'unreferenced' GROUP BY a.id
      HAVING sum(c.bytes) FILTER(WHERE part>=0) IS DISTINCT FROM a.bytes::bigint OR min(c.part) FILTER(WHERE part>=0)<>0 OR max(c.part)+1<>count(*) FILTER(WHERE part>=0)
      OR (a.kind LIKE 'image/%' AND count(*) FILTER(WHERE part=-1)<>1)
      OR encode(sha256(convert_to(string_agg(c.hash,chr(10) ORDER BY c.part) FILTER(WHERE part>=0),'UTF8')),'hex') IS DISTINCT FROM a.expected
@@ -722,7 +754,7 @@ pub async fn restore(
     pg(tx.batch_execute("SET CONSTRAINTS ALL DEFERRED").await)?;
     if v.name == "hotel" {
         pg(tx
-            .batch_execute("ALTER TABLE journal DISABLE TRIGGER journal_sizes")
+            .batch_execute("ALTER TABLE journal DISABLE TRIGGER journal_sizes;ALTER TABLE traveler DISABLE TRIGGER recovery_profiles")
             .await)?;
     }
     let mut done = BTreeSet::new();
@@ -763,7 +795,7 @@ pub async fn restore(
             .await)?;
     }
     if v.name == "hotel" {
-        pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
+        pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; ALTER TABLE traveler ENABLE TRIGGER recovery_profiles; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
       UPDATE attachment SET cancelled=true WHERE committed IS NULL;
       UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
     }

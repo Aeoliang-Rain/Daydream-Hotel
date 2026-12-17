@@ -53,7 +53,7 @@ for product in "${products[@]}"; do
   done
 done
 # The emulator build has a separate package identity and never enters the release directory.
-if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
+if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
   rustup target add x86_64-linux-android
   export CC_x86_64_linux_android=x86_64-linux-android29-clang AR_x86_64_linux_android=llvm-ar
   export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=x86_64-linux-android29-clang

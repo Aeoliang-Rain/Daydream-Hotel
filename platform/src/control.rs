@@ -1,6 +1,10 @@
 use super::*;
+mod access;
+mod budget;
+mod directory;
 use crate::hotel::id;
 use crate::policy::{Principal, Rule, Subject};
+pub(crate) use budget::{Unit, check_upload, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
@@ -125,6 +129,14 @@ pub async fn manage(
             .query_one("SELECT policy_revision FROM hotel_instance", &[])
             .await?
             .get(0);
+        if let Some(selection) = d.get("preview") {
+            if !admin && scope.is_none() {
+                return Err(DENY);
+            }
+            let mut view = access::preview(t, scope, selection).await?;
+            view["revision"] = json!(rev);
+            return Ok(view);
+        }
         let entries=list(t.query("SELECT jsonb_build_object('cap',cap,'mode',mode) FROM sdk_policy WHERE dream IS NULL ORDER BY cap",&[]).await?);
         let access=list(t.query("SELECT to_jsonb(a)-'actor' FROM sdk_access a WHERE $1 OR (target=$2 AND cap=ANY($3)) OR (target=$4 AND NOT cap=ANY($3)) ORDER BY changed DESC LIMIT 500",&[&admin,&scope,&&DREAM[..],&uid]).await?);
         let mut result =
@@ -132,6 +144,8 @@ pub async fn manage(
         if !admin && scope.is_none() {
             return Ok(result);
         }
+        directory::read(t, scope, &mut result).await?;
+        budget::read(t, scope, &mut result).await?;
         result["policies"]=list(t.query("SELECT to_jsonb(p)-'dream' FROM sdk_policy p WHERE dream IS NOT DISTINCT FROM $1 ORDER BY cap",&[&scope]).await?);
         result["memberships"]=list(t.query("SELECT to_jsonb(m)-'dream' FROM sdk_membership m WHERE dream IS NOT DISTINCT FROM $1 ORDER BY person LIMIT 500",&[&scope]).await?);
         result["quotas"]=list(t.query("SELECT to_jsonb(l) FROM record_limits l WHERE ($1 AND scope<>'member') OR (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND member=l.target)) ORDER BY scope,target LIMIT 500",&[&admin,&scope]).await?);
@@ -175,54 +189,8 @@ pub async fn manage(
             }
             json!({"dream":app,"package":package,"trusted":trusted})
         }
-        "setSdkPolicy" if admin || (studio && for_app) => {
-            let mode = if admin { text(d, "mode")? } else { "open" };
-            if !matches!(mode, "open" | "specified" | "disabled" | "approval") {
-                return Err(BAD);
-            }
-            let rules: Vec<Rule> = serde_json::from_value(d["rules"].clone()).map_err(|_| BAD)?;
-            if rules.len() > 128 {
-                return Err(BAD);
-            }
-            for rule in &rules {
-                if let Subject::Person(who) = rule.who {
-                    person(t, scope, who).await?
-                }
-            }
-            let rules = serde_json::to_value(rules).map_err(|_| BAD)?;
-            if admin {
-                let old = t
-                    .query_opt(
-                        "SELECT mode FROM sdk_policy WHERE dream IS NULL AND cap=$1",
-                        &[&op],
-                    )
-                    .await?
-                    .map(|row| row.get::<_, String>(0));
-                if old.as_deref() != Some(mode) {
-                    if op == "e2eeRead" {
-                        t.execute("DELETE FROM secure_reader", &[]).await?;
-                    }
-                    t.execute("UPDATE sdk_access SET status='revoked',changed=now(),actor=$2 WHERE cap=$1 AND status IN ('approved','pending','specified')",&[&op,&uid]).await?;
-                }
-            }
-            t.execute("INSERT INTO sdk_policy VALUES($1,$2,$3,$4) ON CONFLICT(dream,cap) DO UPDATE SET mode=excluded.mode,rules=excluded.rules",&[&scope,&op,&mode,&rules]).await?;
-            json!({"mode":mode,"rules":rules})
-        }
-        "setMembership" if admin || studio => {
-            let who = id(d, "person")?;
-            person(t, scope, who).await?;
-            let parse = |key: &str| -> Res<Vec<Uuid>> {
-                let v: Vec<Uuid> = serde_json::from_value(d[key].clone()).map_err(|_| BAD)?;
-                if v.len() > 128 {
-                    return Err(BAD);
-                }
-                Ok(v)
-            };
-            let roles = parse("roles")?;
-            let groups = parse("groups")?;
-            t.execute("INSERT INTO sdk_membership VALUES($1,$2,$3,$4) ON CONFLICT(dream,person) DO UPDATE SET roles=excluded.roles,groups=excluded.groups",&[&scope,&who,&roles,&groups]).await?;
-            json!({"person":who,"roles":roles,"groups":groups})
-        }
+        "setSdkPolicy" if admin || (studio && for_app) => access::update(t, uid, scope, d).await?,
+        "setMembership" if admin || studio => directory::set(t, scope, d).await?,
         "requestAccess" | "decideAccess" => {
             let mode = t
                 .query_opt(
@@ -314,7 +282,9 @@ pub async fn manage(
                 "member" if studio => person(t, scope, who.ok_or(BAD)?).await?,
                 _ => return Err(DENY),
             }
-            if d["inherit"] == true {
+            if let Some(runtime) = d.get("runtime") {
+                budget::set(t, level, who, runtime).await?
+            } else if d["inherit"] == true {
                 t.execute(
                     "DELETE FROM record_limits WHERE scope=$1 AND target IS NOT DISTINCT FROM $2",
                     &[&level, &who],
@@ -336,57 +306,19 @@ pub async fn manage(
         }
         _ => return Err(DENY),
     };
-    let detail = json!({"revision":revision,"dream":scope,"cap":op,"change":audit});
+    let stopped = budget::revoke(t, scope, cmd, d, &audit).await?;
+    let detail =
+        json!({"revision":revision,"dream":scope,"cap":op,"change":audit,"stopped":stopped});
     t.execute(
         "INSERT INTO event_log(actor,action,detail) VALUES($1,$2,$3)",
         &[&uid, &cmd, &detail],
     )
     .await?;
-    Ok(json!({"revision":revision}))
+    Ok(json!({"revision":revision,"stopped":stopped}))
 }
 
 pub async fn allowed(t: &Transaction<'_>, uid: Uuid, app: Option<Uuid>, op: &str) -> Res<()> {
-    if !OPS.contains(&op) || app.is_some() != DREAM.contains(&op) {
-        return Err(DENY);
-    }
-    let who = app.unwrap_or(uid);
-    let rows=t.query("SELECT p.dream,p.mode,p.rules,m.roles,m.groups,a.status,am.member FROM sdk_policy p
- LEFT JOIN app_member am ON am.dream=p.dream AND am.account=$1
- LEFT JOIN sdk_membership m ON m.dream IS NOT DISTINCT FROM p.dream AND m.person=coalesce(am.member,$1)
- LEFT JOIN sdk_access a ON a.target=$2 AND p.cap=a.cap
- WHERE p.cap=$3 AND (p.dream IS NULL OR p.dream=$4) ORDER BY p.dream NULLS FIRST",&[&uid,&who,&op,&app]).await?;
-    for r in rows {
-        let personal = r.get::<_, Option<Uuid>>(0).is_some();
-        if !personal {
-            match (
-                r.get::<_, String>(1).as_str(),
-                r.get::<_, Option<String>>(5).as_deref(),
-            ) {
-                ("open", _) | ("approval", Some("approved")) | ("specified", Some("specified")) => {
-                }
-                ("approval", _) => return Err(Fault(403, "APPROVAL_REQUIRED")),
-                _ => return Err(Fault(403, "CAPABILITY_DISABLED")),
-            }
-        }
-        let id = if personal {
-            r.get::<_, Option<Uuid>>(6).unwrap_or(Uuid::nil())
-        } else {
-            uid
-        };
-        let rules: Vec<Rule> = serde_json::from_value(r.get::<_, Value>(2)).map_err(|_| DENY)?;
-        let roles = r.get::<_, Option<Vec<Uuid>>>(3).unwrap_or_default();
-        let groups = r.get::<_, Option<Vec<Uuid>>>(4).unwrap_or_default();
-        if !(Principal {
-            id,
-            roles: &roles,
-            groups: &groups,
-        })
-        .allows(&rules, true)
-        {
-            return Err(Fault(403, "POLICY_DENIED"));
-        }
-    }
-    Ok(())
+    access::check(t, uid, app, op).await
 }
 pub struct Limit {
     pub exceeded: bool,
@@ -450,7 +382,8 @@ pub async fn capabilities(
                 if let Some((instance, trusted)) = cloud
                     && available.contains(&"open")
                 {
-                    functions = crate::functions::authorized(t, instance, trusted, uid, app).await?;
+                    functions =
+                        crate::functions::authorized(t, instance, trusted, uid, app).await?;
                 }
                 if functions.is_empty() {
                     denied[cap] = json!("FUNCTION_CONSENT_REQUIRED");
@@ -477,5 +410,26 @@ pub async fn capabilities(
         .query_one("SELECT policy_revision FROM hotel_instance", &[])
         .await?
         .get(0);
-    Ok(json!({"revision":rev,"available":available,"denied":denied,"limits":limits,"functions":functions}))
+    let mut b = runtime(t, uid, app).await?;
+    let applied=t.query_one("SELECT r.subscriptions,r.interval_ms,r.per_minute,CASE WHEN f.enabled THEN f.per_minute ELSE 0 END FROM managed_policy r CROSS JOIN function_policy f",&[]).await?;
+    b.subscriptions = Some(
+        applied
+            .get::<_, i32>(0)
+            .min(b.subscriptions.unwrap_or(i32::MAX)),
+    );
+    b.interval_ms = Some(applied.get::<_, i32>(1).max(b.interval_ms.unwrap_or(0)));
+    b.records_per_minute = Some(
+        applied
+            .get::<_, i32>(2)
+            .min(b.records_per_minute.unwrap_or(i32::MAX)),
+    );
+    b.functions_per_minute = Some(
+        applied
+            .get::<_, i32>(3)
+            .min(b.functions_per_minute.unwrap_or(i32::MAX)),
+    );
+    b.upload_bytes.get_or_insert(1_073_741_824);
+    Ok(
+        json!({"revision":rev,"available":available,"denied":denied,"limits":limits,"runtime":b,"functions":functions}),
+    )
 }

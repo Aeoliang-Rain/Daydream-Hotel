@@ -27,6 +27,8 @@ WITH candidates AS (
  SELECT p.id,c.part,c.object_key,c.hash,c.bytes,p.reason,a.traveler_id,a.dream_id
  FROM attachment_protection p JOIN attachment a USING(id) JOIN attachment_chunk c ON c.file_id=a.id
  WHERE p.reason IN ('expired','unreferenced')
+ AND ($1::text IS NULL OR p.reason=$1)
+ AND NOT EXISTS(SELECT FROM encrypted_edition x WHERE x.file_id=a.id)
  ORDER BY p.reason,p.id,c.part LIMIT 128
 )
 SELECT *, (SELECT count(*) FROM attachment_chunk WHERE object_key=b.object_key)
@@ -39,6 +41,21 @@ pub async fn plan(
     cmd: &str,
     data: &Value,
 ) -> Res<Value> {
+    batch(t, disk, Some(actor), cmd, data, None).await
+}
+
+pub(super) async fn pressure(t: &Transaction<'_>, disk: &Volume, reason: &str) -> Res<Value> {
+    batch(t, disk, None, "pressure", &Value::Null, Some(reason)).await
+}
+
+async fn batch(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    actor: Option<Uuid>,
+    cmd: &str,
+    data: &Value,
+    reason: Option<&str>,
+) -> Res<Value> {
     let target = disk.target()?;
     disk.status().await?;
     t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
@@ -46,11 +63,11 @@ pub async fn plan(
     if !seals::healthy(t).await? {
         return Err(Fault(409, "CHECKPOINT_REPAIR_REQUIRED"));
     }
-    let rows = t.query(BATCH, &[]).await?;
+    let rows = t.query(BATCH, &[&reason]).await?;
     let mut keys = BTreeMap::<String, (String, String, i32, i64)>::new();
     let mut h = Sha256::new();
     h.update(target.as_bytes());
-    h.update(actor.as_bytes());
+    h.update(actor.unwrap_or_default().as_bytes());
     let mut expired = 0;
     for r in &rows {
         let file: Uuid = r.get(0);
@@ -99,11 +116,16 @@ pub async fn plan(
          FROM attachment_protection p WHERE p.reason='protected' ORDER BY p.bytes DESC,p.id LIMIT 20",&[]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>());
         return Ok(info);
     }
-    let token = data["confirm"]
-        .as_str()
-        .filter(|s| s.len() == 43)
-        .ok_or(STALE)?;
-    if rows.is_empty() || t.execute("DELETE FROM removal_review WHERE actor=$1 AND token_hash=$2 AND plan_hash=$3 AND expires>clock_timestamp()",&[&actor,&digest(token.as_bytes()),&plan]).await?!=1{return Err(STALE)}
+    if actor.is_some() {
+        let token = data["confirm"]
+            .as_str()
+            .filter(|s| s.len() == 43)
+            .ok_or(STALE)?;
+        if rows.is_empty() || t.execute("DELETE FROM removal_review WHERE actor=$1 AND token_hash=$2 AND plan_hash=$3 AND expires>clock_timestamp()",&[&actor,&digest(token.as_bytes()),&plan]).await?!=1{return Err(STALE)}
+    } else if rows.is_empty() {
+        return Ok(info);
+    }
+    info["automatic"] = json!(actor.is_none());
     let batch = Uuid::new_v4();
     info["batch"] = json!(batch);
     for r in &rows {
@@ -167,6 +189,9 @@ pub async fn drain(db: &mut deadpool_postgres::Object, disk: &Volume, limit: usi
         }
         let Some(r)=t.query_opt("SELECT object_key,hash,bytes,batch,actor,failures FROM chunk_retirement
             WHERE target=$1 AND retry<=clock_timestamp() ORDER BY retry,object_key LIMIT 1 FOR UPDATE SKIP LOCKED",&[&target]).await? else{break};
+        if !seals::healthy(&t).await? {
+            break;
+        }
         let key: &str = r.get(0);
         let bytes: i32 = r.get(2);
         let batch: Uuid = r.get(3);

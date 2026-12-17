@@ -8,6 +8,7 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 mod mutation;
+pub(crate) use mutation::Merge;
 mod read;
 mod schema;
 use schema::{Schema, Sharing};
@@ -228,6 +229,7 @@ struct Context<'a> {
     cfg: Policy,
     policy_revision: i64,
     session: String,
+    subscription: String,
 }
 impl Context<'_> {
     fn table(&self, name: &str) -> Res<&schema::Table> {
@@ -244,7 +246,7 @@ impl Context<'_> {
         if row.get::<_, i32>(0) > self.cfg.per_minute {
             return Err(LIMIT);
         }
-        Ok(())
+        crate::control::enforce(t, self.actor, self.app, crate::control::Unit::Record).await
     }
 }
 fn revision(row: Uuid, change: i64, acl: i64) -> String {
@@ -289,6 +291,30 @@ pub(crate) async fn authorized(
     m: &Value,
     data: &Value,
 ) -> Res<Value> {
+    let ctx = context(t, uid, app, epoch, m, data).await?;
+    let op = &data["operation"];
+    if op.to_string().len() > 128 * 1024 {
+        return Err(SIZE);
+    }
+    let writing = op["kind"] == "commit";
+    // Serialize mutations with snapshots in the same database. A restore
+    // already holds the exclusive generation lock before any row is copied.
+    ctx.lock(t, writing).await?;
+    if writing {
+        mutation::commit(t, &ctx, op).await
+    } else {
+        read::dispatch(t, &ctx, op).await
+    }
+}
+
+async fn context<'a>(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    epoch: i64,
+    m: &Value,
+    data: &'a Value,
+) -> Res<Context<'a>> {
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
@@ -314,10 +340,19 @@ pub(crate) async fn authorized(
         .ok_or(DENY)?
         .get(0);
     let policy_revision: i64 = t
-        .query_one("SELECT policy_revision FROM hotel_instance", &[])
+        .query_one("SELECT policy_revision FROM hotel_instance FOR SHARE", &[])
         .await?
         .get(0);
-    let ctx = Context {
+    let mut cfg = settings(t).await?;
+    let runtime = crate::control::runtime(t, uid, app).await?;
+    cfg.subscriptions = cfg
+        .subscriptions
+        .min(runtime.subscriptions.unwrap_or(i32::MAX));
+    cfg.per_minute = cfg
+        .per_minute
+        .min(runtime.records_per_minute.unwrap_or(i32::MAX));
+    cfg.interval_ms = cfg.interval_ms.max(runtime.interval_ms.unwrap_or(0));
+    Ok(Context {
         app,
         actor: uid,
         member,
@@ -325,28 +360,29 @@ pub(crate) async fn authorized(
         epoch,
         schema,
         policy_revision,
-        cfg: settings(t).await?,
+        cfg,
         session: fingerprint(&json!([app, db, member, data["digest"], epoch])),
-    };
-    let op = &data["operation"];
-    if op.to_string().len() > 128 * 1024 {
-        return Err(SIZE);
-    }
-    let writing = op["kind"] == "commit";
-    // Serialize mutations with snapshots in the same database. A restore
-    // already holds the exclusive generation lock before any row is copied.
-    t.execute(
-        if writing {
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1105))"
-        } else {
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 1105))"
-        },
-        &[&format!("{app}/{db}")],
-    )
-    .await?;
-    if writing {
-        mutation::commit(t, &ctx, op).await
-    } else {
-        read::dispatch(t, &ctx, op).await
+        subscription: fingerprint(&json!([
+            app,
+            db,
+            member,
+            data["digest"],
+            epoch,
+            data["run"]
+        ])),
+    })
+}
+impl Context<'_> {
+    async fn lock(&self, t: &Transaction<'_>, writing: bool) -> Res<()> {
+        t.execute(
+            if writing {
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 1105))"
+            } else {
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 1105))"
+            },
+            &[&format!("{}/{}", self.app, self.db)],
+        )
+        .await?;
+        Ok(())
     }
 }

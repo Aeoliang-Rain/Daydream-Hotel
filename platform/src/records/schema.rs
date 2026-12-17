@@ -178,7 +178,7 @@ impl Table {
         }
         Ok(())
     }
-    fn public(&self, key: &str) -> Res<()> {
+    pub(super) fn public(&self, key: &str) -> Res<()> {
         require(
             self.columns
                 .get(key)

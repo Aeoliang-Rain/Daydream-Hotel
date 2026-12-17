@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS managed_subscription (
     known jsonb NOT NULL,
     touched timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE managed_subscription ADD COLUMN IF NOT EXISTS binding text NOT NULL DEFAULT '';
+ALTER TABLE managed_subscription ADD COLUMN IF NOT EXISTS stream_id uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS managed_stream_id ON managed_subscription(actor,dream,binding,stream_id)
+    WHERE stream_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS managed_streams ON managed_subscription (actor,dream,touched);
 -- Protocol 4 read/write consents may coexist for a compatible library
 -- edition, but they cannot authorize a protocol 5 package or its UI.

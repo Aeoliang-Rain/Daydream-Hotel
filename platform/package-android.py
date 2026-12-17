@@ -1,9 +1,11 @@
-"""Build the dependency-free native client with the pinned Android SDK."""
+"""Build the native client with the pinned Android SDK and WebKit adapter."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 from subprocess import run
+from hashlib import sha256
+from urllib.request import urlopen
 import os
 import sys
 
@@ -27,8 +29,15 @@ sdk = android / "platforms/android-35/android.jar"
 tools = android / "build-tools/35.0.0"
 source = Path(__file__).resolve().parent / "android/app/src/main"
 java = Path(os.environ["JAVA_HOME"]) / "bin"
-aapt = tools / "aapt2"
-align = tools / "zipalign"
+def executable(root, name):
+    return root / (name + (".exe" if os.name == "nt" else ""))
+
+aapt = executable(tools, "aapt2")
+inspect = executable(tools, "aapt")
+align = executable(tools, "zipalign")
+app_sources = source / "java/org/daydream/nativeapp"
+activities = {"HotelActivity": "true", "ApprovalActivity": "false", "LoginActivity": "false"}
+namespace = "org.daydream.nativeapp."
 ns = "{http://schemas.android.com/apk/res/android}"
 ET.register_namespace("android", ns[1:-1])
 assert f'data-product="{product}"' in (Path(web) / "index.html").read_text("utf-8")
@@ -36,12 +45,46 @@ assert f'data-product="{product}"' in (Path(web) / "index.html").read_text("utf-
 def execute(*args):
     run(args, check=True)
 
+def webkit(directory):
+    # Only the system WebView engine is used. AndroidX exposes its supported
+    # per-process proxy API without reflection into hidden Android internals.
+    checksum = "265604786ea1c9679e3f860f7f13072375c141f46db9092ed8ef5ecd599a516d"
+    aar = Path(os.environ["RUNNER_TEMP"]) / f"webkit-{checksum}.aar"
+    if not aar.exists():
+        with urlopen("https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar", timeout=60) as response:
+            data = response.read(2_000_001)
+        if sha256(data).hexdigest() != checksum:
+            raise ValueError("Unexpected AndroidX WebKit download")
+        aar.write_bytes(data)
+    data = aar.read_bytes()
+    if sha256(data).hexdigest() != checksum:
+        raise ValueError("Invalid AndroidX WebKit cache")
+    from io import BytesIO
+    with ZipFile(BytesIO(data)) as artifact:
+        jar = directory / "webkit.jar"
+        jar.write_bytes(artifact.read("classes.jar"))
+        return jar, artifact.read("META-INF/androidx/webkit/webkit/LICENSE.txt")
+
 with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     tmp = Path(directory)
+    adapter, license_text = webkit(tmp)
     manifest = ET.parse(source / "AndroidManifest.xml")
     manifest.getroot().set("package", package)
     manifest.find("application").set(ns + "label", label)
-    manifest.find("application/activity").set(ns + "name", "org.daydream.nativeapp.HotelActivity")
+    # Channel-specific application IDs never change Java package names.
+    # Match classes by name so a new activity cannot overwrite the launcher.
+    found = set()
+    for activity in manifest.findall("application/activity"):
+        short = activity.get(ns + "name", "").removeprefix(".")
+        if short not in activities or short in found or activity.get(ns + "exported") != activities[short]:
+            raise ValueError("Unexpected or duplicate activity declaration")
+        if short != "HotelActivity" and (activity.get(ns + "process") != ":" + short.removesuffix("Activity").lower()
+                or activity.find("intent-filter") is not None):
+            raise ValueError("Approval requires a private isolated activity")
+        found.add(short)
+        activity.set(ns + "name", namespace + short)
+    if found != set(activities):
+        raise ValueError("Incomplete Android activities")
     manifest.write(tmp / "AndroidManifest.xml", encoding="utf-8")
     (tmp / "BuildConfig.java").write_text(
         'package org.daydream.nativeapp; final class BuildConfig {'
@@ -49,10 +92,13 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         '}', encoding="utf-8")
     classes = tmp / "classes"
     classes.mkdir()
-    execute(java / "javac", "-encoding", "UTF-8", "--release", "17", "-classpath", sdk, "-d", classes,
-            tmp / "BuildConfig.java", source / "java/org/daydream/nativeapp/HotelActivity.java")
-    execute(java / "java", "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
-            "--release", "--lib", sdk, "--min-api", "29", "--output", tmp, *sorted(classes.rglob("*.class")))
+    execute(executable(java, "javac"), "-encoding", "UTF-8", "--release", "17", "-classpath", os.pathsep.join(map(str,(sdk,adapter))), "-d", classes,
+            tmp / "BuildConfig.java", *sorted(app_sources.glob("*.java")))
+    for short in activities:
+        if not (classes / "org/daydream/nativeapp" / (short + ".class")).is_file():
+            raise ValueError("Activity was not compiled")
+    execute(executable(java, "java"), "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
+            "--release", "--lib", sdk, "--min-api", "29", "--output", tmp, adapter, *sorted(classes.rglob("*.class")))
     execute(aapt, "compile", "--dir", source / "res", "-o", tmp / "res.zip")
     apk = tmp / "app.apk"
     execute(aapt, "link", "-I", sdk, "--manifest", tmp / "AndroidManifest.xml",
@@ -63,13 +109,19 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         for info in source_zip.infolist():
             archive.writestr(info.filename, source_zip.read(info), compress_type=info.compress_type)
         archive.write(tmp / "classes.dex", "classes.dex")
+        archive.writestr("META-INF/androidx.webkit-1.14.0-LICENSE.txt",license_text)
         archive.write(lib, f"lib/{abi}/libdaydream_native.so")
     execute(align, "-P", "16", "4", packed, output)
     execute(align, "-c", "-P", "16", "4", output)
-    info = run([tools / "aapt", "dump", "badging", output], check=True, capture_output=True).stdout
+    info = run([inspect, "dump", "badging", output], check=True, capture_output=True).stdout
     assert f"package: name='{package}' versionCode='{number}' versionName='{version}'".encode() in info
     assert b"launchable-activity: name='org.daydream.nativeapp.HotelActivity'" in info
+    tree = run([inspect, "dump", "xmltree", output, "AndroidManifest.xml"], check=True, capture_output=True).stdout
     with ZipFile(output) as archive:
+        dex = archive.read("classes.dex")
+        for short in activities:
+            name = (namespace + short).encode()
+            assert name in tree and b"L" + name.replace(b".", b"/") + b";" in dex
         assert archive.testzip() is None
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()
         for asset in ("device/worker.js", "device/device.js", "device/device_bg.wasm"):

@@ -1,6 +1,6 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
-import type { Listing } from "../../../platform/sdk/src/client";
+import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
 import {
   type Action,
@@ -15,9 +15,14 @@ import {
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
+import { readPublished } from "./MigrationReader";
+import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
+import { useSecureDialog } from "./SecurePanel";
 import { labels } from "./ShelfCompatibility";
 import { rpc } from "./connection";
 import { environment } from "./environment";
+import { storageBridge } from "./private-storage";
+import { programSessions } from "./secure-host";
 
 export class ModuleChannel {
   private worker = new Worker(new URL("./program.worker.ts", import.meta.url), { type: "module" });
@@ -81,7 +86,7 @@ export class ModuleChannel {
     }
   }
 }
-function view(v: unknown): ViewModel {
+export function view(v: unknown): ViewModel {
   const m = v as ViewModel;
   if (
     !m ||
@@ -115,6 +120,7 @@ function view(v: unknown): ViewModel {
   return m;
 }
 type Props = {
+  account: Account;
   entry: Listing;
   program: Program;
   local?: LocalBinding;
@@ -122,7 +128,7 @@ type Props = {
   quit: () => void;
   renew: () => Promise<void>;
 };
-export function ProgramView({ entry, program, identity, quit, renew, local }: Props) {
+export function ProgramView({ account, entry, program, identity, quit, renew, local }: Props) {
   const audio = useRef<HTMLAudioElement | undefined>(undefined);
   const [source, choose] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -149,6 +155,8 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const [pendingApproval, prompt] = useState<PendingApproval>();
+  const { ui: secureUi, dialog: secureDialog } = useSecureDialog(account, entry, surface);
   const [cloudNote, say] = useState("");
   const [checked, stamp] = useState(0);
   const [screen, show] = useState<ViewModel>();
@@ -157,8 +165,8 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
   const [busy, wait] = useState(true);
   const [update, offer] = useState("");
   const [retry, reset] = useState(0);
-  const actions = useRef({ identity, quit, renew });
-  actions.current = { identity, quit, renew };
+  const actions = useRef({ account, identity, quit, renew });
+  actions.current = { account, identity, quit, renew };
   const active = useRef<((id: string) => Promise<void>) | undefined>(undefined);
   const choices = Object.entries(program.layers).filter(([, layer]) => layer.role === "frontend");
   useEffect(() => {
@@ -201,6 +209,39 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
     }
     const frontend = new ModuleChannel();
     const context = actions.current.identity;
+    prompt(undefined);
+    const storage = storageBridge(actions.current.account, context, selected, secureUi);
+    const data = resourceAccess(
+      context,
+      program,
+      selected,
+      storage,
+      async (resource, operation) => {
+        if (!live || !link || !local || blocked || !fits()) throw Error("SESSION_CLOSED");
+        const result = await rpc<{ revision: string; value?: unknown }>("local", {
+          ...context,
+          session: local.session,
+          channel: link.channel,
+          method: "resource",
+          resource,
+          operation,
+          request: crypto.randomUUID(),
+        });
+        if (!live || blocked) throw Error("SESSION_CLOSED");
+        return result;
+      },
+      (v) => {
+        if (live) prompt(v);
+      },
+    );
+    const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    function dispose() {
+      data.close();
+      storage.dispose();
+      sessions.dispose();
+      detach();
+      frontend.close();
+    }
     let link: { channel: string; actions: Action[] } | undefined;
     function detach() {
       if (!local || !link) return;
@@ -217,12 +258,13 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
     let forced: number | undefined;
     function fail(e: unknown) {
       if (!live) return;
-      detach();
-      frontend.close();
+      dispose();
       report(
         e instanceof Error && e.message === "EXECUTION_TIMEOUT"
           ? "梦境响应超时，已停止当前界面。"
-          : "无法运行这个界面，请检查版本或联系造梦者。",
+          : e instanceof Error && e.message === "LOCAL_PRIVACY_CANCELLED"
+            ? "已取消本次读取，没有返回内容。"
+            : "无法运行这个界面，请检查版本或联系造梦者。",
       );
       wait(false);
     }
@@ -254,6 +296,7 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
             "INVALID_PACKAGE",
             "UNVERIFIED_BUILD",
             "VERSION_REVOKED",
+            "UNKNOWN_PACKAGE",
             "OFFLINE_INTEGRITY",
             "NOT_INSTALLED",
             "OFFLINE_EXPIRED",
@@ -268,6 +311,94 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       const { call, state: next } = reply as Transition;
       if (next !== undefined) state = next;
       if (!call || (!opening && !fits())) return;
+      if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
+      if (call.name === "content.request") {
+        if (opening || !selected) throw Error("OPERATION_DENIED");
+        let value: unknown;
+        try {
+          const result = await readPublished(rpc, context, program, selected, call);
+          if (!live || blocked) return;
+          if (result.available) offer("有新版本");
+          value = result.value;
+        } catch (e) {
+          if (!live || blocked) return;
+          const code = e instanceof Error ? e.message : "";
+          if (code === "DATA_GENERATION_CHANGED")
+            say("酒店数据已更新，请先保留当前工作，再重新打开梦境。");
+          if (
+            [
+              "UPDATE_REQUIRED",
+              "VERSION_REVOKED",
+              "DENIED",
+              "POLICY_DENIED",
+              "SIGNED_OUT",
+              "CAPABILITY_DISABLED",
+            ].includes(code)
+          )
+            await check();
+          value = {
+            error: [
+              "UPDATE_REQUIRED",
+              "VERSION_REVOKED",
+              "DATA_GENERATION_CHANGED",
+              "CONSENT_REQUIRED",
+              "OFFLINE",
+              "INVALID_CONTENT",
+              "DATA_CONTENT_DAMAGED",
+            ].includes(code)
+              ? code
+              : "OPERATION_DENIED",
+          };
+        }
+        if (!live || blocked || !fits()) return;
+        const item = { name: call.name, value };
+        const args = [item, state, info.current()];
+        if (JSON.stringify(args).length > 65536) item.value = { error: "RESULT_LIMIT" };
+        if (JSON.stringify(args).length > 65536) {
+          say("当前界面状态过大，请先精简内容。");
+          return;
+        }
+        const received = (await frontend.run("receive", args)) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
+      if (call.name === "records.request" || call.name.startsWith("secure.")) {
+        if (
+          opening ||
+          call.version !== 1 ||
+          !call.input ||
+          Array.isArray(call.input) ||
+          typeof call.input !== "object"
+        )
+          throw Error("OPERATION_DENIED");
+        let value: unknown;
+        try {
+          value =
+            call.name === "records.request"
+              ? await data.read(call.input)
+              : await sessions.invoke(call);
+        } catch (e) {
+          const code = e instanceof Error ? e.message : "";
+          value = {
+            error:
+              e instanceof Error && e.name === "AbortError"
+                ? "PRIVACY_CANCELLED"
+                : /^[A-Z][A-Z0-9_]{1,63}$/.test(code)
+                  ? code
+                  : "OPERATION_DENIED",
+          };
+        }
+        if (!live || blocked) return;
+        const received = (await frontend.run("receive", [
+          { name: call.name, value },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
       const action = eligible.find((a) => a.name === call.name && a.version === call.version);
       if (action) {
         if (opening || !checkFields(action.input, call.input)) throw Error("OPERATION_DENIED");
@@ -453,13 +584,12 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       live = false;
       active.current = undefined;
       stop?.();
-      detach();
-      frontend.close();
+      dispose();
       window.clearInterval(timer);
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
     };
-  }, [program, selected, retry, local, chargeOnce]);
+  }, [program, selected, retry, local, chargeOnce, secureUi]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
       <small>
@@ -493,6 +623,8 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
           />
         ))}
       {connectorDialog}
+      {secureDialog}
+      {pendingApproval && <Pending value={pendingApproval} />}
       {cloudNote && <output>{cloudNote}</output>}
       {media && (
         <div className="stack">

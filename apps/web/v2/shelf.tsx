@@ -31,7 +31,7 @@ import type { Environment } from "../../../platform/sdk/src/index";
 import { type Dream, Icon, Landscape, motif } from "./ShelfArtwork";
 import { assess } from "./ShelfCompatibility";
 import { Details, dayText } from "./ShelfDetails";
-import { rpc, windowsClient } from "./connection";
+import { native, rpc } from "./connection";
 import { environment } from "./environment";
 import { type Launcher, canSave, saveShortcut } from "./launch";
 import "./shelf.css";
@@ -306,7 +306,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         icon={<ArrowDownloadRegular />}
         appearance={compact ? "subtle" : "secondary"}
         aria-label={`创建快捷方式 ${x.title}`}
-        title={windowsClient ? "在桌面创建快捷方式" : "下载 Windows 网址快捷方式"}
+        title={native ? "在桌面创建快捷方式" : "下载 Windows 网址快捷方式"}
         onClick={() =>
           run(async () => {
             const msg = await saveShortcut(x, account);

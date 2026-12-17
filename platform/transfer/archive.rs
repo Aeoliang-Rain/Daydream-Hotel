@@ -427,6 +427,9 @@ impl<'a> Writer<'a> {
         self.lookup.insert(hash, id.clone());
         Ok(id)
     }
+    pub fn file_digest(&self, name: &str) -> Option<&str> {
+        self.files.get(name).map(|f| f.sha256.as_str())
+    }
     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<String> {
         let mut stream = Stream::new();
         stream.push(self, data)?;

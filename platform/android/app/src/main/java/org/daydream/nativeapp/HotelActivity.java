@@ -2,6 +2,11 @@ package org.daydream.nativeapp;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
+import java.util.UUID;
+import java.nio.charset.StandardCharsets;
 import android.content.ActivityNotFoundException;
 import android.content.pm.ActivityInfo;
 import android.os.Bundle;
@@ -23,6 +28,10 @@ public final class HotelActivity extends Activity {
     private static native String start(String root, String product);
     private static native void stop();
     private WebView browser;
+    // Keep asset replacement, Keystore access and native runtime startup off
+    // the UI thread. Serialize teardown with startup across Activity recreation.
+    private static final java.util.concurrent.Executor kernel =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
 
     // Only called by the Rust host via JNI. Never exposed to JavaScript.
     private static byte[] deviceSeal(String label, int action, byte[] data) {
@@ -89,21 +98,95 @@ public final class HotelActivity extends Activity {
     }
 
 
+    // Only authenticated app-created launch requests enter the existing
+    // account, catalog and grant checks. An Intent alone conveys no authority.
+    private static final String OPEN="org.daydream.nativeapp.OPEN_DREAM";
+    private static final String PIN_KEY="6fbe6d68012c377c20cfee41ae8ac264083ec352f5d754574af47172636c18e9";
+    private static final String TARGET="[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.[0-9a-f]{64}";
+    private static String queued="";
+    private static long deadline;
+    private static synchronized String pendingDream(String ack) {
+        if (android.os.SystemClock.elapsedRealtime() >= deadline ||
+              (!ack.isEmpty() && queued.startsWith(ack+":"))) queued="";
+        return queued;
+    }
+    private static synchronized boolean pinDream(String title, String target) {
+        HotelActivity activity=owner;
+        if (activity==null || !activity.foreground || !"traveler".equals(BuildConfig.PRODUCT)
+              || target==null || !target.matches(TARGET)) return false;
+        ShortcutManager manager=activity.getSystemService(ShortcutManager.class);
+        if (manager==null || !manager.isRequestPinShortcutSupported()) return false;
+        String name=title.replaceAll("[\\p{Cc}\\p{Cf}]"," ").trim();
+        if (name.isEmpty()) return false;
+        String id=UUID.nameUUIDFromBytes(target.getBytes(StandardCharsets.US_ASCII)).toString();
+        byte[] sealed=deviceSeal(PIN_KEY,1,target.getBytes(StandardCharsets.US_ASCII));
+        if(sealed==null || activity!=owner || !activity.foreground)return false;
+        Intent open=new Intent(activity,HotelActivity.class).setAction(OPEN).putExtra("route",java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(sealed));
+        ShortcutInfo link=new ShortcutInfo.Builder(activity,id)
+            .setShortLabel(name).setLongLabel(name)
+            .setIcon(Icon.createWithResource(activity,activity.getApplicationInfo().icon))
+            .setIntent(open).build();
+        return manager.requestPinShortcut(link,null);
+    }
+    private void acceptShortcut(Intent incoming) {
+        if (!"traveler".equals(BuildConfig.PRODUCT) || incoming==null || !OPEN.equals(incoming.getAction())) return;
+        final String encoded;
+        try {
+            encoded=incoming.getStringExtra("route");
+            incoming.removeExtra("route");
+        } catch (RuntimeException invalid) {return;}
+        if (encoded==null || encoded.length()!=172)return;
+        kernel.execute(()->{
+            byte[] envelope;
+            try {envelope=java.util.Base64.getUrlDecoder().decode(encoded);}
+            catch (IllegalArgumentException invalid) {return;}
+            if(envelope.length!=129 || owner!=this)return;
+            byte[] plain=deviceSeal(PIN_KEY,2,envelope);
+            if(plain==null)return;
+            String target=new String(plain,StandardCharsets.US_ASCII);
+            if(!target.matches(TARGET))return;
+            synchronized(HotelActivity.class) {
+                if(owner!=this)return;
+                queued=UUID.randomUUID().toString()+":"+target;
+                deadline=android.os.SystemClock.elapsedRealtime()+600000;
+            }
+            runOnUiThread(()->{
+                if(owner==this && browser!=null)
+                    browser.evaluateJavascript("window.dispatchEvent(new Event('hotel-shortcut'))",null);
+            });
+        });
+    }
+    @Override protected void onNewIntent(Intent incoming){
+        super.onNewIntent(incoming);
+        acceptShortcut(incoming);
+    }
     private static volatile HotelActivity owner;
     private volatile boolean foreground;
     // JNI only. The activation is never passed through the business WebView.
-    private static boolean openApproval(String url,String token) {
+    private static boolean openLogin(String url,int callback,boolean tunnel) {
+        HotelActivity activity=owner;
+        if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
+            url==null||!LoginActivity.valid(Uri.parse(url))||callback<1024||callback>65535)return false;
+        try{
+            activity.startActivity(new Intent(activity, LoginActivity.class)
+                .putExtra("target",url).putExtra("callback",callback)
+                .putExtra("tunnel",tunnel?callback:0));
+            return true;
+        }catch(RuntimeException e){return false;}
+    }
+    private static boolean openApproval(String url,String token,int tunnel) {
         HotelActivity activity=owner;
         if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
             url==null||token==null||!ApprovalActivity.valid(Uri.parse(url)))return false;
         try {
             Intent target;
-            if(token.isEmpty()){
+            if(token.isEmpty() && tunnel==0){
                 target=new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE);
             } else {
-                if(!token.matches("[A-Za-z0-9_-]{43}"))return false;
+                if(tunnel==0?!token.matches("[A-Za-z0-9_-]{43}"):
+                    (tunnel<1024||tunnel>65535||!token.isEmpty()))return false;
                 target=new Intent(activity,ApprovalActivity.class)
-                    .putExtra("target",url).putExtra("activation",token);
+                    .putExtra("target",url).putExtra("activation",token).putExtra("tunnel",tunnel);
             }
             activity.startActivity(target);
             return true;
@@ -230,21 +313,23 @@ public final class HotelActivity extends Activity {
         TextView status=new TextView(this);
         status.setText("正在打开白日梦酒店…");
         setContentView(status);
-        new Thread(()->{
+        acceptShortcut(getIntent());
+        kernel.execute(()->{
             try {
                 File root=new File(getNoBackupFilesDir(),"ui-"+BuildConfig.VERSION_CODE);
                 if (!root.isDirectory() && !root.mkdirs()) throw new IOException();
                 extract("index.html",root);
                 extract("assets",root);
                 extract("device",root);
+                if (owner!=this) return;
+                String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT);
                 runOnUiThread(()->{
-                    if (isDestroyed()||isFinishing()) return;
-                    String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT);
+                    if (owner!=this||isDestroyed()||isFinishing()) return;
                     if (url == null) { status.setText("客户端内核无法启动，请重新打开。"); return; }
                     show(url);
                 });
             } catch(IOException e){runOnUiThread(()->status.setText("无法加载界面，请检查存储空间。"));}
-        }).start();
+        });
     }
     @SuppressWarnings("deprecation")
     private static void applyLegacyInsets(android.view.View v, android.view.WindowInsets insets) {
@@ -267,24 +352,7 @@ public final class HotelActivity extends Activity {
                 if(req.isForMainFrame() && req.hasGesture() && "https".equals(u.getScheme())){
                     try {
                         Intent auth = new Intent(Intent.ACTION_VIEW,u).addCategory(Intent.CATEGORY_BROWSABLE);
-                        if ("ddh-internal".equals(u.getFragment())) {
-                            if (!u.getPath().matches("/_ddh/start/[A-Za-z0-9_-]{43}") ||
-                                u.getUserInfo()!=null || u.getQuery()!=null) return true;
-                            Intent probe = new Intent(Intent.ACTION_VIEW,Uri.parse("https://example.invalid"))
-                                .addCategory(Intent.CATEGORY_BROWSABLE);
-                            android.content.ComponentName handler=probe.resolveActivity(getPackageManager());
-                            if (handler==null) throw new ActivityNotFoundException();
-                            String pkg=handler.getPackageName();
-                            Intent tabs=new Intent("android.support.customtabs.action.CustomTabsService").setPackage(pkg);
-                            if (getPackageManager().resolveService(tabs,0)==null) {
-                                Toast.makeText(HotelActivity.this,"默认浏览器不支持隔离认证标签页。",Toast.LENGTH_LONG).show();
-                                return true;
-                            }
-                            Bundle options = new Bundle();
-                            options.putBinder("android.support.customtabs.extra.SESSION",null);
-                            auth.setData(u.buildUpon().fragment(null).build()).setPackage(pkg).putExtras(options)
-                                .putExtra("android.support.customtabs.extra.TITLE_VISIBILITY",1);
-                        }
+                        if ("ddh-internal".equals(u.getFragment())) return true;
                         startActivity(auth);
                     }
                     catch(ActivityNotFoundException e){Toast.makeText(HotelActivity.this,"找不到系统浏览器",Toast.LENGTH_LONG).show();}
@@ -306,8 +374,11 @@ public final class HotelActivity extends Activity {
         browser.loadUrl(url);
     }
     @Override protected void onDestroy(){
-        if(owner==this) owner=null;
-        if(browser!=null){browser.stopLoading();browser.destroy();stop();}
+        if(owner==this) {
+            owner=null;
+            kernel.execute(HotelActivity::stop);
+        }
+        if(browser!=null){browser.stopLoading();browser.destroy();}
         super.onDestroy();
     }
 }

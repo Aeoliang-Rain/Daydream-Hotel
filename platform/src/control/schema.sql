@@ -1,0 +1,43 @@
+BEGIN;
+SELECT pg_advisory_xact_lock(208000);
+-- Identifiers are local to one policy layer. An instance group with the
+-- same id as a dream group cannot contribute any membership to it.
+CREATE TABLE IF NOT EXISTS sdk_subject (
+    dream uuid REFERENCES dream,
+    kind text NOT NULL CHECK (kind IN ('role','group')),
+    id uuid NOT NULL,
+    label text NOT NULL CHECK (char_length(label) BETWEEN 1 AND 96),
+    UNIQUE NULLS NOT DISTINCT(dream,kind,id)
+);
+CREATE TABLE IF NOT EXISTS sdk_group_role (
+    dream uuid REFERENCES dream,
+    group_id uuid NOT NULL,
+    role_id uuid NOT NULL,
+    UNIQUE NULLS NOT DISTINCT(dream,group_id,role_id)
+);
+-- An instance can narrow a specific dream without editing the dream's own rules.
+CREATE TABLE IF NOT EXISTS sdk_dream_rule (
+    dream uuid NOT NULL REFERENCES dream,
+    cap text NOT NULL,
+    rules jsonb NOT NULL,
+    PRIMARY KEY(dream,cap)
+);
+-- Runtime ceilings are independent of storage quotas and never reservations.
+CREATE TABLE IF NOT EXISTS sdk_budget (
+    scope text NOT NULL CHECK(scope IN ('person','dream','member')),
+    target uuid,
+    subscriptions int CHECK(subscriptions BETWEEN 0 AND 1000000),
+    interval_ms int CHECK(interval_ms BETWEEN 250 AND 60000),
+    records_per_minute int CHECK(records_per_minute BETWEEN 0 AND 10000000),
+    functions_per_minute int CHECK(functions_per_minute BETWEEN 0 AND 10000000),
+    upload_bytes int CHECK(upload_bytes BETWEEN 0 AND 1073741824),
+    CHECK(scope<>'member' OR target IS NOT NULL),
+    UNIQUE NULLS NOT DISTINCT(scope,target)
+);
+INSERT INTO sdk_subject(dream,kind,id,label)
+SELECT dream,'role',r,r::text FROM sdk_membership CROSS JOIN LATERAL unnest(roles) r
+UNION SELECT dream,'group',g,g::text FROM sdk_membership CROSS JOIN LATERAL unnest(groups) g
+ON CONFLICT DO NOTHING;
+CREATE INDEX IF NOT EXISTS sdk_policy_audit ON event_log ((detail->>'dream'),n DESC)
+    WHERE action IN ('setSdkPolicy','setMembership','setQuota','trustReader','decideAccess','requestAccess');
+COMMIT;

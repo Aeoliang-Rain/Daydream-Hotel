@@ -256,6 +256,63 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   const first = await creator.grant("creator", 10, credentials.creator);
   const member = await traveler.grant("traveler", 30, credentials.traveler);
   const shared = await hotel.grant("instance", 30, credentials.instance);
+  // Pause an isolated PostgreSQL fixture after reservation, then queue the
+  // real administrator revocation before the first dispatch can acquire its
+  // shared lock. This also verifies that timeout reconciliation is distinct.
+  const held = select("instance");
+  await rpc("allowFunction", { ...actor, ...held, allow: true }, "traveler", 200, "bob");
+  const policyBefore = await rpc("sdkPolicy", {}, "admin");
+  const gate = async (key) => {
+    const until = Date.now() + 10000;
+    while (Date.now() < until) {
+      if (
+        (
+          await db.query(
+            "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid=$1 AND NOT granted",
+            [key],
+          )
+        ).rowCount
+      )
+        return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw Error("MISSING_POLICY_INTERLEAVE");
+  };
+  await db.query(`CREATE FUNCTION qa_reservation_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN PERFORM pg_advisory_xact_lock(208095);RETURN NEW; END;$$;
+    CREATE TRIGGER qa_reservation_pause AFTER INSERT ON connector_charge FOR EACH ROW EXECUTE FUNCTION qa_reservation_pause();`);
+  await db.query("SELECT pg_advisory_lock(208095)");
+  const pendingRequest = invoke(held, [200, 403, 409], "bob").catch((error) => ({
+    error: error.message,
+  }));
+  let change;
+  try {
+    await gate(208095);
+    change = rpc(
+      "setSdkPolicy",
+      { revision: policyBefore.revision, cap: "cloudCompute", mode: "disabled", rules: [] },
+      "admin",
+    );
+    await gate(208002);
+  } finally {
+    await db.query("SELECT pg_advisory_unlock(208095)");
+    await db.query(
+      "DROP TRIGGER qa_reservation_pause ON connector_charge;DROP FUNCTION qa_reservation_pause()",
+    );
+  }
+  const edited = await change;
+  assert.equal((await pendingRequest).error, "POLICY_CHANGED");
+  assert.equal(attempts.length, 0);
+  const returned = await hotel.charges("instance");
+  assert.equal(returned.accounts[0].held, 0);
+  assert.equal(returned.accounts[0].spent, 0);
+  assert.equal(returned.charges[0].state, "declined");
+  await rpc(
+    "setSdkPolicy",
+    { revision: edited.revision, cap: "cloudCompute", mode: "open", rules: [] },
+    "admin",
+  );
+  console.log("Connector policy: revoked after reserve, no HTTP dispatch, held funds released OK");
   const once = select("creator");
   assert.equal((await invoke(once, 403)).error, "PAYMENT_CONFIRMATION_REQUIRED");
   await allow(once);
@@ -409,6 +466,37 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
       "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
       [h, dream, revision],
     );
+    const draft = (await rpc("jobs", { dream }, "studio")).find((job) => job.digest === h);
+    assert.equal(draft.version, pkg.version);
+    assert.equal(draft.protocolVersion, 5);
+    assert.equal(draft.manifestVersion, 1);
+    assert.equal(draft.sdkVersion, pkg.sdkVersion);
+    assert.equal(draft.published, false);
+    assert(!("source_guard" in draft));
+    const details = await rpc("releaseDetails", { dream, digest: h }, "studio");
+    assert.equal(details.revision, revision);
+    assert.equal(details.digest, h);
+    for (const [name, layer] of Object.entries(details.manifest.layers)) {
+      assert.equal(layer.sha256, pkg.layers[name].sha256);
+      assert(!("body" in layer));
+    }
+    if (base) {
+      const denied = await rpc(
+        "open",
+        {
+          dream,
+          digest: h,
+          version: pkg.version,
+          sdk: 5,
+          protocolVersion: 5,
+          manifestVersion: 1,
+          hostSdkVersion: pkg.sdkVersion,
+        },
+        "traveler",
+        410,
+      );
+      assert.equal(denied.error, "VERSION_REVOKED");
+    }
     await rpc("publish", { dream, digest: h, policy: "compatible", base }, "studio");
     const ctx = {
       dream,
@@ -541,6 +629,31 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   const next = await publish(replacement, "4e".repeat(32), ctx.digest);
   const changed = { ...next, actionVersion: 2 };
   await operate(changed, 403);
+  const studio = (cmd, data, status = 200) => rpc(cmd, data, "studio", status);
+  await rpc("check", ctx);
+  await studio("withdraw", { dream, base: ctx.digest }, 409);
+  await db.query("update traveler set creator=true where subject='bob'");
+  try {
+    assert.deepEqual(await rpc("jobs", { dream }, "studio", 200, "bob"), []);
+    await rpc("releaseDetails", { dream, digest: next.digest }, "studio", 403, "bob");
+    await rpc("withdraw", { dream, base: next.digest }, "studio", 403, "bob");
+  } finally {
+    await db.query("update traveler set creator=false where subject='bob'");
+  }
+  assert((await studio("jobs", { dream })).every((j) => j.published && j.dream_id === dream));
+  const count = await Promise.all(
+    [1, 2].map(() => rpc("withdraw", { dream, base: next.digest }, "studio", [200, 409])),
+  );
+  assert.equal(count.filter((r) => r.withdrawn).length, 1);
+  assert.equal(count.filter((r) => r.error === "WRITE_CONFLICT").length, 1);
+  assert(!(await rpc("catalog")).some((e) => e.id === dream));
+  for (const r of [ctx, next]) await rpc("check", r, "traveler", 403);
+  await studio("publish", { dream, digest: next.digest, policy: "compatible", base: null });
+  assert.equal((await rpc("check", ctx, "traveler", 409)).error, "UPDATE_REQUIRED");
+  await rpc("check", next);
+  console.log(
+    "Studio: scoped jobs, signed metadata only, unpublished denial, concurrent withdrawal and explicit republish without previous versions OK",
+  );
   assert(!(await caps()).available.includes("cloudCompute"));
   await rpc(
     "allowFunction",

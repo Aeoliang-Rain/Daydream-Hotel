@@ -93,8 +93,10 @@ function features(entry: Listing) {
   const caps: string[] = [];
   if (entry.manifest.localModule === true) caps.push("localCompute");
   if (entry.manifest.playsAudio === true) caps.push("mediaPlayback");
-  if (requirements(entry)?.localState) caps.push("localState");
+  if (requirements(entry)?.localState || entry.manifest.localObjects === true)
+    caps.push("localState");
   if (entry.manifest.managedRecords === true) caps.push("read", "write");
+  else if (requirements(entry)?.required?.includes("content.read")) caps.push("read");
   return caps;
 }
 function authorized(entry: Listing, grants: string[]) {
@@ -131,7 +133,7 @@ export function Permission({
   }, [id, entry, run]);
   if (!supported(entry))
     return <output>此梦境需要当前客户端尚未提供的运行环境。仍可收藏或评价。</output>;
-  const storage = requirements(entry)?.localState;
+  const storage = requirements(entry)?.localState || entry.manifest.localObjects === true;
   const offline = requirements(entry)?.offline;
   function update(open: boolean) {
     wait(true);
@@ -161,6 +163,9 @@ export function Permission({
     <section className="stack panel">
       <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
+      {requirements(entry)?.required?.includes("content.read") && (
+        <p>允许此版本读取造梦者发布的公开内容及附件。此项授权不包含成员记录或写入权限。</p>
+      )}
       {entry.manifest.managedRecords === true && (
         <p>允许此版本在酒店读取和保存梦境记录。共享范围由记录所有者和梦境规则共同限定。</p>
       )}
@@ -918,6 +923,7 @@ export function Workspace({
                 </section>
                 {t.data.format === "daydream.dream/1" ? (
                   <ProgramView
+                    account={me}
                     key={t.entry.digest}
                     entry={t.entry}
                     program={t.data}

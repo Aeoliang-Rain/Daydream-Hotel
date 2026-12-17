@@ -36,5 +36,16 @@ pub(crate) fn assets<S: Clone + Send + Sync + 'static>(
                 ),
             ),
         )
+        .route(
+            "/device/StudioWorker.js",
+            get_service(ServeFile::new(root.join("device/StudioWorker.js"))).layer(
+                SetResponseHeaderLayer::overriding(
+                    header::CONTENT_SECURITY_POLICY,
+                    // A single bundled worker validates and executes guest Wasm.
+                    // It has no imports, network access or HTML document privileges.
+                    HeaderValue::from_static("default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'none'; worker-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
+                ),
+            ),
+        )
         .fallback_service(ServeDir::new(root))
 }

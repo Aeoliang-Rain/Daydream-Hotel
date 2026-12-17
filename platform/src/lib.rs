@@ -12,9 +12,11 @@ mod privacy;
 mod program;
 mod protection;
 mod reclamation;
+mod recovery;
 mod records;
 pub mod seals;
 mod secure;
+mod vault;
 #[path = "../tls_channel.rs"]
 mod tls_channel;
 mod visit;

@@ -95,7 +95,7 @@ export function LoginMethods({
       }
       if (mode === "internal" && !/^\/_ddh\/start\/[a-zA-Z0-9_-]{43}$/.test(url.pathname))
         throw Error("AUTH");
-      if (native && mode === "internal") url.hash = "ddh-internal";
+      if (native && mode === "internal") throw Error("NATIVE_AUTH_REQUIRED");
       set({ mode, link: url.href });
     } catch {
       await post("logout").catch(() => {});

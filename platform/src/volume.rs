@@ -26,9 +26,25 @@ pub enum Volume {
 pub struct Disk {
     root: PathBuf,
     instance: Uuid,
-    reserve: u64,
-    warning: u64,
+    thresholds: std::sync::RwLock<Thresholds>,
     total: u64,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Thresholds {
+    pub warning: i32,
+    pub reserve: i32,
+    pub minimum: u64,
+    pub revision: i64,
+}
+impl Disk {
+    fn settings(&self) -> Thresholds {
+        *self.thresholds.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn limits(&self) -> (u64, u64) {
+        let config = self.settings();
+        let floor = (self.total / 100 * config.reserve as u64).max(config.minimum);
+        (floor, (self.total / 100 * config.warning as u64).max(floor))
+    }
 }
 fn io(e: std::io::Error) -> Fault {
     match e.kind() {
@@ -97,7 +113,7 @@ impl Disk {
     }
     fn location(&self, key: &str, create: bool) -> Res<PathBuf> {
         let free = self.ready()?;
-        if create && free < self.reserve.saturating_add(CHUNK as u64) {
+        if create && free < self.limits().0.saturating_add(CHUNK as u64) {
             return Err(FULL);
         }
         let dir = self.root.join(&key[..2]);
@@ -189,7 +205,7 @@ impl Volume {
                 }
                 let root = p.canonicalize().map_err(io)?;
                 let total = fs2::total_space(&root).map_err(io)?;
-                let percent = |name: &str, fallback: u64| -> Res<u64> {
+                let percent = |name: &str, fallback: u64| -> Res<i32> {
                     let pct = env::var(name)
                         .unwrap_or_else(|_| fallback.to_string())
                         .parse::<u64>()
@@ -197,7 +213,7 @@ impl Volume {
                     if pct >= 100 {
                         return Err(OFF);
                     }
-                    Ok(total / 100 * pct)
+                    Ok(pct as i32)
                 };
                 let reserve = percent("FILE_RESERVE_PERCENT", 15)?;
                 let warning = percent("FILE_WARNING_PERCENT", 20)?;
@@ -208,13 +224,15 @@ impl Volume {
                     root,
                     instance,
                     total,
-                    warning,
-                    reserve: reserve.max(
-                        env::var("FILE_RESERVE_BYTES")
+                    thresholds: std::sync::RwLock::new(Thresholds {
+                        warning,
+                        reserve,
+                        revision: 0,
+                        minimum: env::var("FILE_RESERVE_BYTES")
                             .unwrap_or_else(|_| "1073741824".to_owned())
                             .parse()
                             .map_err(|_| OFF)?,
-                    ),
+                    }),
                 };
                 d.ready()?;
                 Ok(Self::Local(Arc::new(d)))
@@ -324,9 +342,23 @@ impl Volume {
             }
         }
     }
+    pub(crate) fn thresholds(&self) -> Option<Thresholds> {
+        match self {
+            Self::Local(d) => Some(d.settings()),
+            _ => None,
+        }
+    }
+    pub(crate) fn apply_thresholds(&self, v: Thresholds) {
+        if let Self::Local(d) = self {
+            let mut current = d.thresholds.write().unwrap_or_else(|e| e.into_inner());
+            if v.revision > current.revision {
+                *current = v;
+            }
+        }
+    }
     pub fn capacity(&self) -> (Option<u64>, Option<u64>) {
         match self {
-            Self::Local(d) => (Some(d.total), Some(d.warning.max(d.reserve))),
+            Self::Local(d) => (Some(d.total), Some(d.limits().1)),
             _ => (None, None),
         }
     }
@@ -342,7 +374,7 @@ impl Volume {
             Self::Offline => Err(OFF),
             Self::Local(d) => {
                 let d = d.clone();
-                disk(move || d.ready().map(|n| Some((n, d.reserve)))).await
+                disk(move || d.ready().map(|n| Some((n, d.limits().0)))).await
             }
             Self::S3(s, pre, _) => {
                 use futures_util::TryStreamExt;
@@ -428,8 +460,12 @@ mod tests {
                 root: dir.clone(),
                 instance,
                 total: 10000,
-                warning: 2000,
-                reserve,
+                thresholds: std::sync::RwLock::new(Thresholds {
+                    warning: 20,
+                    reserve: 0,
+                    minimum: reserve,
+                    revision: 0,
+                }),
             }))
         };
         let sample = b"one".to_vec();

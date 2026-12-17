@@ -34,16 +34,16 @@ Windows 与 Android 客户端在新的交互登录完成并核对旅者身份后
 
 接口和许可参考 [Rauthy 接口说明](https://sebadob.github.io/rauthy/swagger.html)、[对应版本接口清单](https://github.com/sebadob/rauthy/blob/v0.38.3/src/api/src/openapi.rs)及 [spow 浏览器模块](https://github.com/sebadob/spow/tree/f0dc9ede0e9013ae07e97fcbf21ffab16ce53282/prebuilt/browser/wasm)。实现依赖随包分发，生产不需要对外开放接口文档。
 
-## Windows 单域名和账号代理
+## Windows 和 Android 的单域名与账号代理
 
-酒店只提供内置认证、所有入口都校验自定义头或 Cookie、或者酒店只能通过该账号的代理访问时，可使用专用的 TLS 通道。保持登录方式为 `internal`。此选项只改变 Windows 原生客户端连接身份网关的路径。默认值 `direct` 保留直接访问受保护的身份页面。
+酒店只提供内置认证、所有入口都校验自定义头或 Cookie、或者酒店只能通过该账号的代理访问时，可使用专用的 TLS 通道。保持登录方式为 `internal`。此选项只改变 Windows 和 Android 原生客户端连接身份网关的路径。默认值 `direct` 保留直接访问受保护的身份页面。
 
 | 进程 | 设置 |
 | --- | --- |
-| 三款 Windows 对应的产品后端 | `NATIVE_IDENTITY_TRANSPORT=tunnel`、`AUTH_METHODS=internal`、`PUBLIC_ORIGIN=https://hotel.example.test:16090`，分别设置 `OIDC_NATIVE_CLIENT`，按上文配置实例、产品和身份密钥。仅供原生端时不设置 `ENABLE_WEB`。 |
+| 三款 Windows 和两款 Android 应用对应的产品后端 | `NATIVE_IDENTITY_TRANSPORT=tunnel`、`AUTH_METHODS=internal`、`PUBLIC_ORIGIN=https://hotel.example.test:16090`，分别设置 `OIDC_NATIVE_CLIENT`，按上文配置实例、产品和身份密钥。仅供原生端时不设置 `ENABLE_WEB`。 |
 | 身份网关 | `IDENTITY_ORIGIN=https://hotel.example.test:16090`。`IDENTITY_TLS_CHAIN` 指向 PEM 证书链，`IDENTITY_TLS_KEY` 指向与之匹配的 PEM 私钥。文件只允许网关服务账号读取。证书须覆盖认证域名，且由终端信任。更换证书时重启网关，未完成的认证要重新发起。 |
 | Rauthy 和产品 OIDC 配置 | 保持同一个签发地址 `https://hotel.example.test:16090/auth/v1/`，对应的授权地址为 `https://hotel.example.test:16090/auth/v1/oidc/authorize`。令牌、公钥、产品控制接口和 Rauthy 均保持私有。 |
-| HTTPS 入口 | 参考 [Nginx 示例](native-tunnel.conf)，向产品后端转发 `/client/identity-tunnel`。全链路对该路径支持 HTTP/1.1 Upgrade 协议 `ddh-identity-tls-v1` 并透传 Origin。登录超过 60 秒时要调整代理的空闲超时。该样例不需要在公开入口转发 `/_ddh/start/` 和 `/auth/v1/`。 |
+| HTTPS 入口 | 参考 [Nginx 示例](native-tunnel.conf)，向产品后端转发 `/client/identity-tunnel` 和 `/client/privacy-tunnel`，另保留 `/client/privacy-activate` 供直连授权使用。全链路对两个隧道路径支持 HTTP/1.1 Upgrade 协议 `ddh-identity-tls-v1` 并透传 Origin。登录超过 60 秒时要调整代理的空闲超时。该样例不需要在公开入口转发 `/_ddh/start/` 和 `/auth/v1/`。 |
 
 例中监听 `127.0.0.1:16090` 供隔离验证。替换域名和证书路径，外层入口保留配置的外部 Host 和端口。三款产品分别绑定 `127.0.0.1:4931`、`127.0.0.1:4932` 和 `127.0.0.1:4933`。示例在「高级连接设置」使用以下路由参数。分流值只负责选择产品，权限由后端核验。
 
@@ -53,11 +53,13 @@ Windows 与 Android 客户端在新的交互登录完成并核对旅者身份后
 | 造梦空间 | `{"X-Hotel-Product":"studio","Cookie":"ddh_route=hotel"}` |
 | 白日梦酒店后台 | `{"X-Hotel-Product":"admin","Cookie":"ddh_route=hotel"}` |
 
-Windows 认证窗口通过现有的回环监听端口向本机内核请求 [HTTP CONNECT](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6)。内核仅在本次内置登录有效时接受指定的认证域名和端口，不按浏览器传入的目标建立任意外连。外层 HTTP 请求由相应账号的连接发送给既定酒店产品。内层 TLS 由独立的 Edge 进程和 Rust 身份网关建立。业务界面不会得到启动票据或密码。网关为内层 TLS 单独挂载登录路由，登录票据及认证 Cookie 绑定同一个产品和本次登录。取消、完成或超时使通道失效。每次最多同时打开八条浏览器连接，有效期最多五分钟。
+原生认证窗口通过现有的回环监听端口向本机内核请求 [HTTP CONNECT](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6)。内核仅在本次内置登录有效时接受指定的认证域名和端口，不按浏览器传入的目标建立任意外连。外层 HTTP 请求由相应账号的连接发送给既定酒店产品。内层 TLS 由独立的 Edge 或 Android WebView 进程和 Rust 身份网关建立。业务界面不会得到启动票据或密码。网关为内层 TLS 单独挂载登录路由，登录票据及认证 Cookie 绑定同一个产品和本次登录。取消、完成或超时使通道失效。每次最多同时打开八条浏览器连接，有效期最多五分钟。
 
 测试时应同时验证无代理、错误分流、不同账号、错误证书、取消、重放与超时。禁止在认证窗口关闭证书校验。外层代理要限制请求速率和并发数，日志排除登录路径、URL 参数、凭据及正文。示例为避免记录敏感内容关闭了该服务的访问和错误日志，部署时另设脱敏指标和告警。
 
-Android Custom Tabs 和 Web 不支持此专用通道。需要同时服务这些设备时请提供可达的受控认证入口，并分别配置产品实例。原生设备不会在通道失败时自动切换到外部登录。如果同时启用外部认证，仍须按下节提供可达的外部认证路由。
+Android 的内置登录和云端授权分别使用不可导出的 `:login` 和 `:approval` 进程。每个进程使用[独立的 WebView 数据目录](https://developer.android.com/reference/android/webkit/WebView#setDataDirectorySuffix(java.lang.String))，关闭文件访问、第三方 Cookie、内容访问及截图，不向网页注入接口。登录只放行身份域和指定回环回调，授权页禁用脚本。进程仍属于同一应用 UID。内置认证要求旅者信任整个官方客户端。需要独立于客户端的认证环境时请启用系统浏览器。
+
+通道模式要求系统 WebView 支持 [AndroidX 代理覆盖](https://developer.android.com/reference/androidx/webkit/ProxyController)。客户端等代理设置生效后加载页面，证书不可信时终止。Web 和外部认证需要可达的受控认证入口。原生设备不会在通道失败时自动切换到外部登录。如果同时启用外部认证，仍须按下节提供可达的外部认证路由。
 
 ## 账号与验证方式
 
@@ -121,7 +123,7 @@ Android Custom Tabs 和 Web 不支持此专用通道。需要同时服务这些�
 
 ## 隔离与验收
 
-- 外部认证保留系统浏览器导航。内置认证在 Windows 使用独立的 Edge 进程和临时 InPrivate 配置，Android 要求默认浏览器提供系统 Custom Tabs，Web 通过禁止 opener 的独立窗口打开另一来源。不得退回业务 WebView 收集口令。参见 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html#section-8.12)。
+- 外部认证保留系统浏览器导航。内置认证在 Windows 使用独立的 Edge 进程和临时 InPrivate 配置，Android 使用仅处理认证的隔离 WebView 进程，Web 通过禁止 opener 的独立窗口打开另一来源。不得退回业务 WebView 收集口令。参见 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html#section-8.12)。
 - 网关为每次登录分配独立 Cookie 容器，认证请求随服务端授权码事务一起失效。客户端后端校验回调、签发人、受众、签名、随机数和有效期。转发服务终止上游连接时能看到认证内容，因此须信任该服务，不记录请求正文、Query、标头和凭据。任何登录页面都不得接入业务调试工具。
 - 在每次升级后逐端核对正常登录、错误密码、多因素、取消、超时、重复访问、跨账号并发、退出和策略变更。另测恶意来源、链接拦截、浏览器不可达与回调端口被占。公开上线前仍需完成原生实机、完整 Rauthy 功能与身份管理界面、绕过路径和独立复核。
 

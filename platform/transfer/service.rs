@@ -333,7 +333,7 @@ fn assets(out: &mut Writer<'_>, root: &Path, layout: &BTreeMap<String, Schema>) 
         require(
             matches!(
                 &*key,
-                "builder.seed" | "rauthy.key" | "forgejo.key" | "data-keys.json"
+                "builder.seed" | "rauthy.key" | "forgejo.key" | "data-keys.json" | "studio.key"
             ),
             "UNSAFE_KEY",
         )?;
@@ -426,6 +426,7 @@ async fn backup(cfg: &Config, gate: &Gate, witness: bool) -> Result<Value> {
         CONFIG,
     )?;
     let public = assets(&mut out, path, &cfg.databases)?;
+    database::studio_key(hotel, out.file_digest("assets/keys/studio.key")).await?;
     let (count, oldest, newest) = database::inspect(hotel, cfg.instance, &public).await?;
     out.index.checkpoints = count;
     out.index.oldest = oldest;
@@ -584,6 +585,14 @@ async fn restore(cfg: &Config, g: &Gate, p: &Package, meta: Meta) -> Result<Valu
             == public,
         INTEGRITY,
     )?;
+    database::studio_key(
+        hotel,
+        p.manifest
+            .files
+            .get("assets/keys/studio.key")
+            .map(|f| f.sha256.as_str()),
+    )
+    .await?;
     let inventory = database::inspect(hotel, cfg.instance, &public).await?;
     require(
         inventory

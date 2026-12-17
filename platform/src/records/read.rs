@@ -36,13 +36,16 @@ enum ReadOp {
     },
     Subscribe {
         selection: Selection,
+        stream: Option<Uuid>,
     },
     Poll {
         selection: Selection,
         cursor: Uuid,
+        stream: Option<Uuid>,
     },
     Unsubscribe {
-        cursor: Uuid,
+        cursor: Option<Uuid>,
+        stream: Option<Uuid>,
     },
 }
 struct View {
@@ -166,9 +169,13 @@ async fn subscriptions(
     ctx: &Context<'_>,
     sel: Selection,
     cursor: Option<Uuid>,
+    stream: Option<Uuid>,
 ) -> Res<Value> {
+    if stream.is_some_and(|id| id.is_nil()) {
+        return Err(BAD);
+    }
     let scope = fingerprint(&json!([
-        ctx.session,
+        ctx.subscription,
         sel.table,
         sel.id,
         sel.filter,
@@ -183,8 +190,9 @@ async fn subscriptions(
     .await?;
     let old: BTreeMap<Uuid, String> = if let Some(token) = cursor {
         let row=t.query_opt("SELECT known,clock_timestamp()>=touched+($6::int * interval '1 millisecond')
-          FROM managed_subscription WHERE actor=$1 AND dream=$2 AND scope=$3 AND generation=$4 AND cursor_id=$5 FOR UPDATE",
-            &[&ctx.actor,&ctx.app,&scope,&ctx.epoch,&token,&ctx.cfg.interval_ms]).await?.ok_or(INVALID_CURSOR)?;
+          FROM managed_subscription WHERE actor=$1 AND dream=$2 AND scope=$3 AND generation=$4 AND cursor_id=$5
+            AND stream_id IS NOT DISTINCT FROM $7::uuid AND binding=$8 FOR UPDATE",
+            &[&ctx.actor,&ctx.app,&scope,&ctx.epoch,&token,&ctx.cfg.interval_ms,&stream,&ctx.subscription]).await?.ok_or(INVALID_CURSOR)?;
         if !row.get::<_, bool>(1) {
             return Err(LIMIT);
         }
@@ -195,6 +203,15 @@ async fn subscriptions(
         .await?;
         serde_json::from_value(row.get(0)).map_err(|_| INVALID_CURSOR)?
     } else {
+        // A response can disappear after the previous cursor was consumed.
+        // Rebuild the same stream from current authorization without using
+        // another subscription slot or replaying the lost payload.
+        if let Some(stream) = stream {
+            t.execute(
+                "DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2 AND binding=$3 AND stream_id=$4",
+                &[&ctx.actor,&ctx.app,&ctx.subscription,&stream],
+            ).await?;
+        }
         BTreeMap::new()
     };
     let n: i64 = t
@@ -227,12 +244,21 @@ async fn subscriptions(
         .collect::<Vec<_>>();
     let new_cursor: Uuid = t
         .query_one(
-            "INSERT INTO managed_subscription(actor,dream,scope,generation,known)
-        VALUES ($1,$2,$3,$4,$5) RETURNING cursor_id",
-            &[&ctx.actor, &ctx.app, &scope, &ctx.epoch, &json!(next)],
+            "INSERT INTO managed_subscription(actor,dream,scope,generation,known,binding,stream_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING cursor_id",
+            &[
+                &ctx.actor,
+                &ctx.app,
+                &scope,
+                &ctx.epoch,
+                &json!(next),
+                &ctx.subscription,
+                &stream,
+            ],
         )
         .await?
         .get(0);
+    crate::control::enforce(t, ctx.actor, ctx.app, crate::control::Unit::Subscription).await?;
     Ok(
         json!({"cursor":new_cursor,"intervalMs":ctx.cfg.interval_ms,"reset":cursor.is_none(),"rows":changes,"removed":removed}),
     )
@@ -247,10 +273,14 @@ pub(super) async fn dispatch(t: &Transaction<'_>, ctx: &Context<'_>, op: &Value)
         "pageSize":PAGE,"recordBytes":l.record.min(16384)}),
         );
     }
-    if let ReadOp::Unsubscribe { cursor } = command {
+    if let ReadOp::Unsubscribe { cursor, stream } = command {
+        if cursor.is_none() && stream.is_none() {
+            return Err(BAD);
+        }
         t.execute(
-            "DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2 AND cursor_id=$3",
-            &[&ctx.actor, &ctx.app, &cursor],
+            "DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2 AND binding=$3
+             AND (cursor_id=$4 OR stream_id=$5)",
+            &[&ctx.actor, &ctx.app, &ctx.subscription, &cursor, &stream],
         )
         .await?;
         return Ok(json!({"closed":true}));
@@ -332,9 +362,15 @@ pub(super) async fn dispatch(t: &Transaction<'_>, ctx: &Context<'_>, op: &Value)
                 after,
             }
         }
-        ReadOp::Subscribe { selection } => return subscriptions(t, ctx, selection, None).await,
-        ReadOp::Poll { selection, cursor } => {
-            return subscriptions(t, ctx, selection, Some(cursor)).await;
+        ReadOp::Subscribe { selection, stream } => {
+            return subscriptions(t, ctx, selection, None, stream).await;
+        }
+        ReadOp::Poll {
+            selection,
+            cursor,
+            stream,
+        } => {
+            return subscriptions(t, ctx, selection, Some(cursor), stream).await;
         }
         _ => return Err(BAD),
     };

@@ -10,6 +10,7 @@ const TASK: &str = "x-hotel-prompt";
 
 pub(super) struct Login {
     pub(super) internal: bool,
+    pub(super) tunnel: bool,
     pub(super) origin: String,
 }
 pub(super) struct Session {
@@ -67,7 +68,7 @@ impl Session {
                     "external"
                 }
             || v["transport"]
-                != if self.login.internal && cfg!(windows) {
+                != if self.login.internal && self.login.tunnel {
                     "tunnel"
                 } else {
                     "direct"
@@ -155,7 +156,7 @@ pub(super) async fn present(
         return Err(invalid());
     }
     let internal = account.login.internal;
-    let channel = if internal && cfg!(windows) {
+    let channel = if internal && account.login.tunnel {
         Some(BrowserChannel::new(&url).ok_or_else(invalid)?)
     } else {
         None
@@ -185,8 +186,7 @@ pub(super) async fn present(
     }
     #[cfg(target_os = "android")]
     {
-        let _ = port;
-        let activation = if internal {
+        let activation = if internal && !account.login.tunnel {
             let proof = c
                 .http
                 .post(format!("{}/client/privacy-activate", c.entry))
@@ -214,6 +214,7 @@ pub(super) async fn present(
                 .as_ref()
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or_default(),
+            if channel.is_some() { port } else { 0 },
         )
         .map_err(|_| invalid())?;
     }
@@ -237,6 +238,7 @@ mod tests {
         let mut h = HeaderMap::new();
         let login = || Login {
             internal: false,
+            tunnel: false,
             origin: "https://approval.example".into(),
         };
         assert!(Session::receive(login(), &h).is_none());

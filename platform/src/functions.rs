@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod connector;
 mod engine;
 pub(crate) use connector::{directory, manage, settle};
+pub(crate) use engine::execute as execute_merge;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +22,7 @@ const LIMIT: Fault = Fault(429, "FUNCTION_RATE_LIMIT");
 enum Operation {
     Daily { resource: String, amount: i64 },
     Compute {},
+    Merge(records::Merge),
     Connector(Box<connector::Spec>),
 }
 
@@ -38,6 +40,7 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
     let op: Operation = serde_json::from_value(a["cloud"].clone()).map_err(|_| BAD)?;
     match &op {
         Operation::Compute {} if a["sideEffect"] == "none" => {}
+        Operation::Merge(spec) => spec.validate(find_db(m, &spec.resource)?, a)?,
         Operation::Connector(spec) => spec.validate(a)?,
         Operation::Daily { resource, amount }
             if (1..=1_000_000).contains(amount)
@@ -198,6 +201,9 @@ async fn meter(t: &Transaction<'_>, uid: Uuid, app: Uuid, operation: &str, limit
     if n > limit {
         return Err(LIMIT);
     }
+    if operation.is_empty() {
+        control::enforce(t, uid, app, control::Unit::Function).await?;
+    }
     Ok(())
 }
 
@@ -257,6 +263,17 @@ pub(crate) async fn run(
             &p,
         )
         .await;
+    }
+    if let Operation::Merge(_) = &op {
+        // Never inherit approval to call a function as a grant to read or
+        // modify the database. Both explicit program grants are required.
+        for cap in ["read", "write"] {
+            control::allowed(t, uid, Some(app), cap).await?;
+            t.query_opt(
+                "SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",
+                &[&uid,&app,&package,&cap],
+            ).await?.ok_or(DENIED)?;
+        }
     }
     if let Operation::Daily { ref resource, .. } = op {
         control::allowed(t, uid, Some(app), "read").await?;
@@ -330,7 +347,7 @@ pub(crate) async fn run(
     let identity = json!({"instance":instance,"dream":app,"member":member,"name":name,"version":version,"source":source,"request":request,"day":day,"digest":package,"epoch":epoch,"module":m["layers"][a["layer"].as_str().ok_or(BAD)?]["sha256"]});
     let mut envelope = json!({"identity":identity,"input":data["input"]});
     let mut pending = None;
-    if let Operation::Daily { resource, amount } = op {
+    if let Operation::Daily { resource, amount } = &op {
         let key = format!(
             "@record/function/{}",
             digest(json!([app, resource, name]).to_string().as_bytes())
@@ -349,11 +366,15 @@ pub(crate) async fn run(
         let fresh=t.execute("INSERT INTO function_award VALUES($1,$2,$3,$4,$5::text::date,$6,$7) ON CONFLICT DO NOTHING",&[&instance,&app,&uid,&name,&day,&amount,&request]).await?==1;
         envelope["state"] = json!({"claimed":!fresh,"balance":balance});
         envelope["configuration"] = json!({"amount":amount});
-        let delta = if fresh { amount } else { 0 };
+        let delta = if fresh { *amount } else { 0 };
         let expected = json!({"balance":balance.checked_add(delta).ok_or(BAD)?,"awarded":fresh,"amount":delta,"day":day});
         pending = Some((key, previous["revision"].clone(), expected));
     }
-    let (value, fuel) = engine::execute(m, a, envelope).await?;
+    let (value, fuel) = if let Operation::Merge(spec) = &op {
+        spec.apply(t, (uid, app, epoch), m, a, envelope).await?
+    } else {
+        engine::execute(m, a, envelope).await?
+    };
     if let Some((key, revision, expected)) = pending {
         if value != expected {
             return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
@@ -403,7 +424,7 @@ pub(crate) async fn authorized(
         let input = json!({"name":name,"source":source,"actionVersion":version});
         let a = declared(&m, "functionAccess", &input)?;
         match operation(&m, a)? {
-            Operation::Daily { .. } if !access => continue,
+            Operation::Daily { .. } | Operation::Merge(_) if !access => continue,
             Operation::Connector(_) => continue,
             _ => functions
                 .push(json!({"name":name,"version":version,"source":source,"package":package})),

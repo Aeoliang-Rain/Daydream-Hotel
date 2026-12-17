@@ -93,6 +93,14 @@ function perform(device, op, args) {
   const ctx = JSON.stringify(args.context);
   const sender = JSON.stringify(args.sender);
   switch (op) {
+    case "storageSeal":
+      return JSON.parse(device.storageSeal(ctx, JSON.stringify(args.targets), args.text));
+    case "storageOpen":
+      return device.storageOpen(ctx, JSON.stringify(args.delivery));
+    case "storageShare":
+      return JSON.parse(
+        device.storageShare(ctx, JSON.stringify(args.delivery), JSON.stringify(args.targets)),
+      );
     case "permit":
       return device.permit(JSON.stringify(args.challenge), JSON.stringify(args.approved), now);
     case "prepare":
@@ -176,6 +184,9 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
     vault = DeviceVault.resume(prior.identity, key, prior.protectedState);
     const owner = JSON.parse(vault.publicIdentity());
     if (owner.instanceId !== instance || owner.userId !== user) throw "DEVICE_CHANGED";
+    // Immutable object operations never advance the messaging ratchet.
+    if (["storageSeal", "storageOpen", "storageShare"].includes(op))
+      return perform(vault, op, args);
     const { request, context } = args;
     const pending = prior.pending;
     const slot = pending.findIndex((v) => v.request === request);

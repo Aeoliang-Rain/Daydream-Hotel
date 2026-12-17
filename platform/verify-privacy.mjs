@@ -232,6 +232,9 @@ export async function verifyPrivacy({
       object("photos", "日记照片", "回看日记照片", ["旅途照片原件"], "folder"),
       object("ids", "证件照片", "证件资料留存", ["身份资料图片"], "folder"),
     ];
+    pkg.resources[0].schema.tables = {
+      entries: { columns: { text: { type: "text", required: true } } },
+    };
     let current;
     const publish = async (suffix) => {
       const revision = suffix.repeat(32);
@@ -323,6 +326,10 @@ export async function verifyPrivacy({
           }),
         });
         const value = await reply.json();
+        if (status === null) {
+          if (!reply.ok) throw Error(value.error ?? "REQUEST_FAILED");
+          return value;
+        }
         assert.equal(
           reply.status,
           status,
@@ -547,6 +554,34 @@ export async function verifyPrivacy({
     assert.equal((await poll(innerRead, 200, tunneled)).value.value, "sample-secret");
     await tunneled.send("endCloudLogin");
     await open(tunneled, "main", 403);
+    let streamPrompts = 0;
+    const single = async () =>
+      startCloudSession(external.send, ctx, "main", async (p) => {
+        streamPrompts++;
+        await decide(p, "once");
+      });
+    const reader = await single();
+    const secondLogin = session();
+    await establish(secondLogin);
+    const otherRun = await startCloudSession(secondLogin.send, ctx, "main", async () => {
+      assert.fail("Cursor closure must never open a data prompt");
+    });
+    const currentStream = await reader.records("journal").subscribe({ table: "entries" });
+    const cursorPresent = async () =>
+      (
+        await db.query("SELECT 1 FROM managed_subscription WHERE cursor_id=$1", [
+          currentStream.cursor,
+        ])
+      ).rowCount;
+    assert.equal(streamPrompts, 1);
+    await otherRun.records("journal").unsubscribe(currentStream.cursor);
+    assert.equal(await cursorPresent(), 1);
+    await reader.records("journal").unsubscribe(currentStream.cursor);
+    assert.equal(await cursorPresent(), 0);
+    assert.equal(streamPrompts, 1);
+    await reader.close();
+    await otherRun.close();
+    await secondLogin.send("endCloudLogin");
     const sdk = await startCloudSession(external.send, ctx, "main", async (p) => {
       await decide(p, "remember");
     });
@@ -568,6 +603,8 @@ export async function verifyPrivacy({
     assert((await decide(expanded, "once")).includes("日记心情标签"));
     await rpc("revoke", { dream, cap: "read" });
     await poll(read(changedScope.run), 403);
+    const { verifyStorage } = await import("./verify-storage.mjs");
+    await verifyStorage({ rpc, db, builder, instance, session, decide });
     console.log(
       "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, cold client denial, identity TLS upgrade, account binding, two file parts, cross-run trust, signed client change, revision expansion",
     );

@@ -1,3 +1,5 @@
+import { type DataMigration, validDataMigrations } from "./data-rules.js";
+
 export interface Layer {
   role: "frontend" | "local" | "cloud";
   version: string;
@@ -5,6 +7,7 @@ export interface Layer {
   interface: number;
   requires: Record<string, number>;
   allow?: string[];
+  secure?: ("read" | "send" | "media" | "members")[];
   label?: string;
   sha256: string;
   body?: string;
@@ -49,6 +52,7 @@ export interface Program {
   layers: Record<string, Layer>;
   actions: Action[];
   resources: Resource[];
+  dataMigrations?: DataMigration[];
   requirements: {
     windowRules?: {
       platform: "windows" | "android" | "web";
@@ -114,6 +118,8 @@ export function bytes(layer: Layer) {
 export async function verifyProgram(program: Program, digest: string) {
   if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
     throw Error("INVALID_PACKAGE");
+  if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
+  if (program.actions.some((a) => a.name === "content.request")) throw Error("INVALID_PACKAGE");
   const descriptors = structuredClone(program);
   for (const layer of Object.values(descriptors.layers)) {
     if (layer.role === "cloud") {

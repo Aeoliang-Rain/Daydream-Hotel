@@ -85,6 +85,7 @@ export function connectorAdministration(call: Transport, target: ServiceAction) 
 export type FunctionDefinition =
   | ConnectorSpec
   | { operation: "daily"; resource: string; amount: number }
+  | { operation: "merge"; resource: string; table: string; fields: string[] }
   | { operation: "compute" };
 export interface FunctionPolicy {
   revision: number;
@@ -147,6 +148,20 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
         input,
       });
     },
+    /** Explicit, independently consented merge of a previously read row.
+     * Never triggered implicitly by a subscription, conflict or reconnect. */
+    merge: (
+      name: string,
+      version: number,
+      row: { id: string; revision: string },
+      input: Record<string, unknown>,
+      request = crypto.randomUUID() as string,
+    ) =>
+      call<FunctionReceipt<{ id: string; revision: string }>>("callFunction", {
+        ...target(name, version),
+        request,
+        input: { ...input, id: row.id, revision: row.revision },
+      }),
     invoke: <T = unknown>(
       name: string,
       version: number,

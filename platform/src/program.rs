@@ -47,6 +47,8 @@ struct Layer {
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
+    secure: Vec<String>,
+    #[serde(default)]
     label: Option<String>,
 }
 #[derive(Deserialize)]
@@ -255,6 +257,8 @@ struct Package {
     layers: BTreeMap<String, Layer>,
     actions: Vec<Action>,
     resources: Vec<Resource>,
+    #[serde(default)]
+    data_migrations: Vec<Value>,
     requirements: Requirements,
 }
 impl Package {
@@ -273,6 +277,7 @@ impl Package {
                 && self.resources.len() <= 32,
         )?;
         self.requirements.check()?;
+        crate::hotel::studio_data::validate_rules(&self.data_migrations)?;
         let count = |role: &str| self.layers.values().filter(|l| l.role == role).count();
         require(
             count("local") <= 1
@@ -298,6 +303,10 @@ impl Package {
             require(
                 name(key)
                     && matches!(layer.role.as_str(), "frontend" | "local" | "cloud")
+                    && (layer.secure.is_empty() || (layer.role == "frontend"
+                        && options(&layer.secure, &["read", "send", "media", "members"])
+                        && layer.secure.iter().any(|s| matches!(s.as_str(), "read" | "send"))
+                        && (!layer.secure.iter().any(|s| s=="members") || layer.secure.iter().any(|s| s=="send"))))
                     && layer.label.as_deref().is_none_or(|s| label(s, 96))
                     && layer.interface > 0
                     && layer.version.len() <= 48
@@ -334,6 +343,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
+                    && !a.name.starts_with("secure.") && !matches!(&*a.name, "records.request" | "content.request")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -394,17 +404,25 @@ pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
     {
         result.push("mediaPlayback")
     }
-    if manifest["requirements"]["localState"].is_string() {
+    if manifest["requirements"]["localState"].is_string() || manifest["resources"].as_array().is_some_and(|items|items.iter().any(|r|r["location"]=="local" && r["access"]=="owner")) {
         result.push("localState");
     }
     if manifest["resources"].as_array().is_some_and(|items| {
         items.iter().any(|r| {
-            r["schema"].is_object() && r["access"] == "owner"
+            r["access"] == "owner" && (r["schema"].is_object() || (r["encrypted"] == true && r["kind"] == "database" && r["location"] == "cloud"))
         })
     }) {
         result.extend(["read", "write"]);
     }
+    if uses_content(manifest) && !result.contains(&"read") {
+        result.push("read");
+    }
     result
+}
+pub(crate) fn uses_content(manifest: &Value) -> bool {
+    manifest["requirements"]["required"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c == "content.read"))
 }
 pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     require(bytes.len() <= MAX)?;
@@ -450,6 +468,11 @@ mod tests {
     }
     fn check(m: &Value) -> Res<Value> {
         compile(&serde_json::to_vec(m).unwrap())
+    }
+    #[test]
+    fn frontend_only_project_requires_owner_storage_without_compute() {
+        let package=compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
+        assert_eq!(features(&package), vec!["localState"]);
     }
     #[test]
     fn window_rules_are_restrictions_by_host_and_shape() {

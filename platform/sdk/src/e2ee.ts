@@ -14,6 +14,9 @@ export type SealedCommand =
   | "devices.status"
   | "devices.requestVerification"
   | "sessions.open"
+  | "members.self"
+  | "members.invite"
+  | "members.remove"
   | "sessions.watch"
   | "sessions.close"
   | "messages.send"
@@ -40,6 +43,11 @@ export function encryption(bridge: { secure?: SecureRequest }) {
     devices: {
       status: () => call<{ state: DeviceState }>("devices.status", {}),
       requestVerification: () => call<Completion>("devices.requestVerification", {}),
+    },
+    members: {
+      self: () => call<{ member: string }>("members.self", {}),
+      invite: (ref: string, member: string) => call<Completion>("members.invite", { ref, member }),
+      remove: (ref: string, member: string) => call<Completion>("members.remove", { ref, member }),
     },
     sessions: {
       open: (purpose: string, access: Access = "view") =>

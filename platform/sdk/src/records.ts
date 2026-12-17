@@ -67,6 +67,39 @@ export type RecordDelta = {
   rows: ManagedRow[];
   removed: string[];
 };
+export interface RecordWatchOptions {
+  /** Reconnect attempts after an interrupted notification or cursor gap. Default 4. */
+  retries?: number;
+  /** Invalidate the active view before retry or terminal failure. */
+  onInvalidate?: (event: { reason: "reset" | "offline" | "closed"; retry: boolean }) => void;
+}
+function lostConnection(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  return (
+    [
+      "OFFLINE",
+      "NETWORK",
+      "NETWORK_ERROR",
+      "GATEWAY_UNAVAILABLE",
+      "ECONNRESET",
+      "ETIMEDOUT",
+    ].includes(error.message) ||
+    (error instanceof TypeError &&
+      /failed to fetch|fetch failed|networkerror|load failed/i.test(error.message))
+  );
+}
+function pause(interval: number, signal: AbortSignal) {
+  if (signal.aborted) return;
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timeout = setTimeout(finish, interval);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
 export type RecordLimits = {
   subscriptions: number;
   intervalMs: number;
@@ -163,32 +196,60 @@ export function cloudRecords(
     subscribe,
     poll,
     unsubscribe,
-    /** Each request rechecks access. On a stale cursor or a generation
-     * conflict this generator stops. The caller decides whether to resync. */
-    async *watch(spec: RecordSelection, signal: AbortSignal): AsyncGenerator<RecordDelta> {
+    /** Retry only notification reads. A lost packet causes a fresh authorized
+     * snapshot under the same stream id, never a replay of queued data.
+     * Writes, changed generations and authorization failures are terminal. */
+    async *watch(
+      spec: RecordSelection,
+      signal: AbortSignal,
+      options: RecordWatchOptions = {},
+    ): AsyncGenerator<RecordDelta> {
       const selection = structuredClone(spec);
+      const stream = crypto.randomUUID();
+      const retries = options.retries ?? 4;
+      if (!Number.isInteger(retries) || retries < 0 || retries > 10)
+        throw Error("INVALID_WATCH_OPTIONS");
       let cursor: string | undefined;
+      let interval = 500;
+      let failures = 0;
+      let started = false;
       try {
         while (!signal.aborted) {
-          const event: RecordDelta = cursor
-            ? await poll(selection, cursor)
-            : await subscribe(selection);
+          let event: RecordDelta;
+          try {
+            started = true;
+            event = cursor
+              ? await invoke<RecordDelta>({ kind: "poll", selection, stream, cursor })
+              : await invoke<RecordDelta>({ kind: "subscribe", selection, stream });
+          } catch (error) {
+            if (signal.aborted) break;
+            const reason = error instanceof Error ? error.message : String(error);
+            const interrupted = reason === "SUBSCRIPTION_RESET" || lostConnection(error);
+            const retry = interrupted && failures < retries;
+            // A view can immediately clear its current rows, including when
+            // access is lost while the operating system is offline.
+            options.onInvalidate?.({
+              reason: interrupted
+                ? reason === "SUBSCRIPTION_RESET"
+                  ? "reset"
+                  : "offline"
+                : "closed",
+              retry,
+            });
+            if (!retry) throw error;
+            cursor = undefined;
+            await pause(Math.min(30000, interval * 2 ** failures++), signal);
+            continue;
+          }
+          if (signal.aborted) break;
           cursor = event.cursor;
-          if (signal.aborted) break;
+          interval = Math.max(250, event.intervalMs);
+          failures = 0;
           yield event;
-          if (signal.aborted) break;
-          await new Promise<void>((resolve) => {
-            const finish = () => {
-              clearTimeout(timeout);
-              signal.removeEventListener("abort", finish);
-              resolve();
-            };
-            const timeout = setTimeout(finish, event.intervalMs);
-            signal.addEventListener("abort", finish, { once: true });
-          });
+          await pause(interval, signal);
         }
       } finally {
-        if (cursor) await unsubscribe(cursor).catch(() => {});
+        if (started) await invoke({ kind: "unsubscribe", stream }).catch(() => undefined);
       }
     },
   };

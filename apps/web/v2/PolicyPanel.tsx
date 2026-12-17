@@ -10,6 +10,7 @@ import {
   type Settings,
   manage,
 } from "../../../platform/sdk/src/policy";
+import { Audit, Budget, Directory, Preview, subjectName } from "./PolicyScope";
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
   open: "打开梦境",
@@ -70,7 +71,6 @@ const groups: { name: string; actions: Action[] }[] = [
 ];
 const effects = { Deny: "禁止", Allow: "允许", Block: "强制禁止" };
 const levels = { person: "旅者总额", dream: "梦境总额", member: "本梦境内的个人额度" };
-const uuid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 type Run = (fn: () => Promise<unknown>) => void;
 type Execute = (fn: () => Promise<unknown>) => void;
 type Api = ReturnType<typeof manage>;
@@ -142,10 +142,11 @@ function ApprovedReaders({ api, execute, data }: { api: Api; execute: Execute; d
   );
 }
 function FieldRules({
+  data,
   items,
   list,
   edit,
-}: { items: Entity[]; list: Rule[]; edit: (a: Rule[]) => void }) {
+}: { data: Settings; items: Entity[]; list: Rule[]; edit: (a: Rule[]) => void }) {
   const [level, set] = useState("Everyone");
   const [who, pick] = useState("");
   const [effect, choose] = useState<Rule["effect"]>("Deny");
@@ -154,13 +155,9 @@ function FieldRules({
     <div className="stack">
       <p>同级禁止优先。强制禁止始终优先，允许仍受上层策略和旅者授权限制。</p>
       {list.map((r, i) => {
-        const [kind, key] =
-          r.who === "Everyone" ? ["Everyone", ""] : (Object.entries(r.who)[0] ?? ["Everyone", ""]);
-        const found = items.find((p) => p.id === key);
         return (
           <div key={JSON.stringify(r)} className="row">
-            <strong>{effects[r.effect]}</strong> {subjects[kind as keyof typeof subjects]}{" "}
-            {found ? label(found) : key}
+            <strong>{effects[r.effect]}</strong> {subjectName(data, r)}
             <Button onClick={() => edit(list.filter((_, j) => i !== j))}>移除</Button>
           </div>
         );
@@ -206,8 +203,17 @@ function FieldRules({
             </Select>
           </Field>
         ) : level !== "Everyone" ? (
-          <Field label="角色或用户组编号">
-            <Input required value={who} pattern={uuid} onChange={(e) => pick(e.target.value)} />
+          <Field label={level === "Role" ? "角色" : "用户组"}>
+            <Select required value={who} onChange={(e) => pick(e.target.value)}>
+              <option value="">从名录选择</option>
+              {data.directory
+                ?.filter((x) => x.kind === (level === "Role" ? "role" : "group"))
+                .map((x) => (
+                  <option key={x.id} value={x.id}>
+                    {x.label}
+                  </option>
+                ))}
+            </Select>
           </Field>
         ) : null}
         <Field label="规则效果">
@@ -240,6 +246,14 @@ function Operation({
   const choices = (scoped ? data.dreams : data.people) ?? [];
   const [target, select] = useState("");
   const { revision } = data;
+  const [scope, scopeTo] = useState("");
+  const [more, extra] = useState<Action[]>([]);
+  const batchOptions =
+    groups.find((g) => g.actions.includes(cap))?.actions.filter((v) => v !== cap) ?? [];
+  const changedMode =
+    admin &&
+    !scope &&
+    [cap, ...more].some((k) => (data.modes.find((x) => x.cap === k)?.mode ?? "open") !== mode);
   const entries = data.access.filter(
     (a) => a.cap === cap && (admin || a.target === (scoped ? dream : data.self)),
   );
@@ -248,7 +262,29 @@ function Operation({
   return (
     <div className="stack">
       <strong>实例当前策略 · {types[current]}</strong>
-      {admin && (
+      {admin && scoped && (
+        <Field label="实例规则适用范围">
+          <Select
+            value={scope}
+            onChange={(e) => {
+              const id = e.target.value;
+              scopeTo(id);
+              edit(
+                (id
+                  ? data.targets?.find((x) => x.cap === cap && x.dream === id)
+                  : data.policies?.find((x) => x.cap === cap)
+                )?.rules ?? [],
+              );
+              pick(current);
+              extra([]);
+            }}
+          >
+            <option value="">所有梦境</option>
+            <Choices items={data.dreams ?? []} />
+          </Select>
+        </Field>
+      )}
+      {admin && !scope && (
         <Field label="开放方式">
           <Select value={mode} onChange={(e) => pick(e.target.value as Mode)}>
             {Object.entries(types).map(([k, v]) => (
@@ -265,17 +301,51 @@ function Operation({
             <summary>
               {admin ? "实例规则" : "梦境内规则"} · {rules.length} 条
             </summary>
-            <FieldRules list={rules} items={data.people ?? []} edit={edit} />
+            <FieldRules data={data} list={rules} items={data.people ?? []} edit={edit} />
           </details>
-          {admin && mode !== current && (
-            <p role="alert">更改开放方式会撤销原有指定、批准和待审批申请。</p>
+          <Preview
+            key={scope}
+            api={api}
+            data={data}
+            cap={cap}
+            mode={mode}
+            rules={rules}
+            scope={scope}
+            needsTarget={Boolean(admin && scoped)}
+          />
+          <details>
+            <summary>同时应用到其他操作 · 已选 {more.length} 项</summary>
+            <p>保存时将覆盖所选操作在当前范围的规则。权限预览只针对主操作。</p>
+            <div className="row">
+              {batchOptions.map((x) => (
+                <label key={x}>
+                  <input
+                    type="checkbox"
+                    checked={more.includes(x)}
+                    onChange={(e) =>
+                      extra(e.target.checked ? [...more, x] : more.filter((v) => v !== x))
+                    }
+                  />{" "}
+                  {names[x]}
+                </label>
+              ))}
+            </div>
+          </details>
+          {changedMode && (
+            <p role="alert">
+              更改开放方式会撤销相应操作的指定、批准和待审批申请。若变更涉及授权读取加密正文，还会清除该操作已核准的版本。
+            </p>
           )}
           <div>
             <Button
               appearance="primary"
-              onClick={() => execute(() => api.set(revision, cap, mode, rules))}
+              onClick={() =>
+                execute(() =>
+                  api.batch(revision, cap, [cap, ...more], mode, rules, scope || undefined),
+                )
+              }
             >
-              保存{admin ? "实例" : "梦境"}规则
+              保存{admin ? "实例" : "梦境"}规则{more.length > 0 && ` · ${1 + more.length} 项操作`}
             </Button>
           </div>
         </>
@@ -331,45 +401,6 @@ function Operation({
     </div>
   );
 }
-function Members({ api, data, execute }: { api: Api; data: Settings; execute: Execute }) {
-  const [person, pick] = useState("");
-  const row = data.memberships?.find((m) => m.person === person);
-  return (
-    <details>
-      <summary>角色和用户组</summary>
-      <Field label="分配对象">
-        <Select value={person} onChange={(e) => pick(e.target.value)}>
-          <option value="">选择成员</option>
-          <Choices items={data.people ?? []} />
-        </Select>
-      </Field>
-      {person && (
-        <form
-          key={person + data.revision}
-          className="stack"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const f = new FormData(e.currentTarget);
-            const read = (name: string) =>
-              String(f.get(name))
-                .split(/[ ,，]+/)
-                .filter(Boolean);
-            execute(() => api.membership(data.revision, person, read("roles"), read("groups")));
-          }}
-        >
-          <p>使用一致的 UUID 关联成员和规则。多个编号用逗号分隔，留空即可移除。</p>
-          <Field label="角色编号">
-            <Input name="roles" defaultValue={row?.roles.join(",")} />
-          </Field>
-          <Field label="用户组编号">
-            <Input name="groups" defaultValue={row?.groups.join(",")} />
-          </Field>
-          <Button type="submit">保存成员关系</Button>
-        </form>
-      )}
-    </details>
-  );
-}
 function Limits({
   api,
   execute,
@@ -385,7 +416,7 @@ function Limits({
   const current = items.find((x) => x.id === target);
   return (
     <details>
-      <summary>记录存储额度</summary>
+      <summary>运行与存储额度</summary>
       <div className="stack">
         <div className="row">
           {admin && (
@@ -466,6 +497,16 @@ function Limits({
             </div>
           </form>
         )}
+        {(admin || key) && (
+          <Budget
+            key={scope + key + data.revision}
+            api={api}
+            data={data}
+            execute={execute}
+            scope={scope}
+            target={target}
+          />
+        )}
       </div>
     </details>
   );
@@ -544,8 +585,9 @@ export function PolicyPanel({
           />
           {(admin || dream) && (
             <>
-              <Members api={api} execute={execute} data={data} />
+              <Directory api={api} execute={execute} data={data} />
               <Limits api={api} execute={execute} data={data} admin={admin} />
+              <Audit data={data} names={names} />
             </>
           )}
         </fieldset>

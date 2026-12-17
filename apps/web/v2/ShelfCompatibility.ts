@@ -47,7 +47,8 @@ export function assess(entry: Listing, env: Environment, percent = 49, preferred
     )
   )
     return { blocked: "运行要求不完整" };
-  if (r.localState && env.platform === "web") return { blocked: "需要本机客户端存储" };
+  if ((r.localState || m.localObjects === true) && env.platform === "web")
+    return { blocked: "需要本机客户端存储" };
   if (!r.platforms.includes(env.platform)) return { blocked: `仅支持${labels(r.platforms)}` };
   if (!r.devices.includes(env.device)) return { blocked: `仅支持${labels(r.devices)}` };
   if (!env.input.some((input) => r.inputAny.includes(input)))

@@ -1,4 +1,6 @@
 use super::*;
+mod merge;
+pub(crate) use merge::Merge;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

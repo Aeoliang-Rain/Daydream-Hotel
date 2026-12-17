@@ -586,10 +586,14 @@ try {
   if (!preview) {
     const { verifyRecords } = await import("./verify-records.mjs");
     await verifyRecords({ rpc, db, builder, instance });
+    const { verifyPolicy } = await import("./verify-policy.mjs");
+    await verifyPolicy({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");
     await verifyPrivacy({ rpc, db, builder, instance, hotel, keys, visitKey, binaries });
+    const { verifySessions } = await import("./verify-sessions.mjs");
+    await verifySessions({ rpc, db, builder, instance });
     const radio = await installProgram(true);
     const local = {
       dream: radio.dream,

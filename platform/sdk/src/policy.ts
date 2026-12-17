@@ -26,7 +26,46 @@ export type Entity = { id: string; name?: string; used: number };
 export type Level = "person" | "dream" | "member";
 export type Quota = { scope: Level; target: string | null; bytes: number; item: number };
 export type Decision = "approved" | "specified" | "rejected" | "revoked";
+export type DirectoryEntry = { id: string; kind: "role" | "group"; label: string; roles: string[] };
+export type RuntimeBudget = {
+  subscriptions?: number | null;
+  intervalMs?: number | null;
+  recordsPerMinute?: number | null;
+  functionsPerMinute?: number | null;
+  uploadBytes?: number | null;
+};
+export interface PermissionDecision {
+  allowed: boolean;
+  mode: Mode;
+  admission: boolean;
+  reason: string | null;
+  otherAllowed: boolean | null;
+  layer: {
+    allowed: boolean;
+    level: "forced" | "person" | "membership" | "everyone" | "default";
+    conflict: boolean;
+    matched: {
+      rule: Rule;
+      status: "applied" | "forced" | "blocked" | "sameLevelDeny" | "broader";
+    }[];
+  };
+}
+export type PermissionView = {
+  revision: number;
+  current: PermissionDecision;
+  proposed?: PermissionDecision;
+};
 export type Settings = {
+  directory?: DirectoryEntry[];
+  budgets?: { scope: Level; target: string | null; runtime: RuntimeBudget }[];
+  targets?: { cap: Action; dream: string; rules: Rule[] }[];
+  audit?: {
+    at: string;
+    action: string;
+    cap: Action | "";
+    revision: number;
+    change: Record<string, unknown>;
+  }[];
   revision: number;
   readers?: {
     dream: string;
@@ -59,6 +98,30 @@ export function manage(call: Transport, dream?: string) {
     get: () => call<Settings>("sdkPolicy", { dream }),
     set: (revision: number, cap: Action, mode: Mode, rules: Rule[]) =>
       change("setSdkPolicy", revision, { cap, mode, rules }),
+    preview: (
+      person: string,
+      cap: Action,
+      target?: string,
+      draft?: { mode: Mode; rules: Rule[]; targeted: boolean },
+    ) => call<PermissionView>("sdkPolicy", { dream, preview: { person, cap, target, draft } }),
+    batch: (
+      revision: number,
+      cap: Action,
+      caps: Action[],
+      mode: Mode,
+      rules: Rule[],
+      forDream?: string,
+    ) => change("setSdkPolicy", revision, { cap, caps, mode, rules, forDream }),
+    directory: (revision: number, directory: DirectoryEntry) =>
+      change("setMembership", revision, { directory }),
+    memberships: (revision: number, people: string[], roles: string[], groups: string[]) =>
+      change("setMembership", revision, { people, roles, groups }),
+    runtime: (
+      revision: number,
+      scope: Level,
+      target: string | null,
+      runtime: RuntimeBudget | null,
+    ) => change("setQuota", revision, { scope, target, runtime }),
     trustReader: (revision: number, target: string, digest: string, trusted: boolean) =>
       change("trustReader", revision, { target, cap: "e2eeRead", digest, trusted }),
     request: (revision: number, cap: Action, reason: string) =>

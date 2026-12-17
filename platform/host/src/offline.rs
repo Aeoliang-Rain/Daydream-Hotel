@@ -429,7 +429,7 @@ impl Vault {
             json!({"id":dream,"title":proof["title"],"slug":proof["slug"],"summary":proof["summary"],"category":proof["category"],
             "uses":0,"online":0,"rating":null,"recommended":false,"published":null,"digest":value["digest"],"protocols":[5],
             "version":m["version"],"manifest":{"sdk":5,"format":m["format"],"requirements":m["requirements"],
-            "sdkVersion":m["sdkVersion"],"protocolVersion":5,"manifestVersion":1,"localModule":permissions.contains(&"localCompute"),
+            "sdkVersion":m["sdkVersion"],"protocolVersion":5,"manifestVersion":1,"localModule":permissions.contains(&"localCompute"),"localObjects":permissions.contains(&"localState"),
             "playsAudio":permissions.contains(&"mediaPlayback")}}),
         )
     }
@@ -483,7 +483,7 @@ fn permissions(v: &Value) -> Vec<&'static str> {
     {
         p.push("mediaPlayback")
     }
-    if v["requirements"]["localState"].is_string() {
+    if v["requirements"]["localState"].is_string() || v["resources"].as_array().is_some_and(|items|items.iter().any(|r|r["location"]=="local" && r["access"]=="owner")) {
         p.push("localState")
     }
     p

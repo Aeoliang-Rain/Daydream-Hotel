@@ -463,7 +463,11 @@ pub(super) async fn invoke(
     t.execute("INSERT INTO connector_charge(id,actor,dream,package,request,scope,operation,fingerprint,binding,dispatch,key_id,ceiling,result)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",&[&charge,&uid,&app,&package,&request,&hash,&name,&fingerprint,&binding,&digest(dispatch.as_bytes()),&key,&ceiling,&answer]).await?;
     audit(t,uid,"reserveConnector",json!({"dream":app,"package":package,"name":name,"scope":hash,"id":charge,"payer":payer,"ceiling":ceiling,"network":p.network,"fuel":fuel})).await?;
-    Ok(json!({"pendingCharge":charge,"dispatch":dispatch}))
+    let revision: i64 = t
+        .query_one("SELECT policy_revision FROM hotel_instance", &[])
+        .await?
+        .get(0);
+    Ok(json!({"pendingCharge":charge,"dispatch":dispatch,"policyRevision":revision}))
 }
 
 // No new POST can originate from a retry, a stored receipt or a restored DB.
@@ -474,9 +478,63 @@ pub(crate) async fn settle(
     data: &Value,
     result: Value,
 ) -> Res<Value> {
-    let Some(pending) = result.get("pendingCharge") else {
+    if result.get("pendingCharge").is_none() {
         return Ok(result);
-    };
+    }
+    let mut in_flight = false;
+    let answer = settle_inner(db, scope, data, &result, &mut in_flight).await;
+    // Only the fresh call has the in-memory dispatch proof. A retry or a
+    // timeout must reconcile against the provider, never release this hold.
+    if let Err(Fault(_, reason)) = &answer
+        && !in_flight
+        && let Some(dispatch) = result["dispatch"].as_str()
+    {
+        let uid = scope.1;
+        let id = id(&result, "pendingCharge")?;
+        let proof = digest(dispatch.as_bytes());
+        let t = db.transaction().await?;
+        if let Some(row) = t
+            .query_opt(
+                "SELECT key_id,ceiling,result FROM connector_charge
+            WHERE id=$1 AND actor=$2 AND state='pending' AND dispatch=$3 FOR UPDATE",
+                &[&id, &uid, &proof],
+            )
+            .await?
+        {
+            let key: Uuid = row.get(0);
+            let ceiling: i64 = row.get(1);
+            let mut receipt: Value = row.get(2);
+            receipt["value"]["accepted"] = json!(false);
+            receipt["billing"]["state"] = json!("declined");
+            receipt["billing"]["cost"] = json!(0);
+            t.query_opt(
+                "UPDATE connector_key SET held=held-$2 WHERE id=$1 AND held>=$2 RETURNING id",
+                &[&key, &ceiling],
+            )
+            .await?
+            .ok_or(DENIED)?;
+            t.execute("UPDATE connector_charge SET cost=0,state='declined',result=$2,settled=clock_timestamp() WHERE id=$1",
+                &[&id,&receipt]).await?;
+            audit(
+                &t,
+                uid,
+                "releaseConnector",
+                json!({"id":id,"reason":reason,"sent":false}),
+            )
+            .await?;
+        }
+        t.commit().await?;
+    }
+    answer
+}
+async fn settle_inner(
+    db: &mut tokio_postgres::Client,
+    scope: (Uuid, Uuid, Option<&[u8]>),
+    data: &Value,
+    result: &Value,
+    in_flight: &mut bool,
+) -> Res<Value> {
+    let pending = &result["pendingCharge"];
     let (instance, uid, trusted) = scope;
     let charge: Uuid = pending.as_str().ok_or(BAD)?.parse().map_err(|_| BAD)?;
     let t = db.transaction().await?;
@@ -491,6 +549,15 @@ pub(crate) async fn settle(
         .await?;
     let app = id(data, "dream")?;
     let package = text(data, "digest")?;
+    if result["dispatch"].is_string() {
+        let revision: i64 = t
+            .query_one("SELECT policy_revision FROM hotel_instance", &[])
+            .await?
+            .get(0);
+        if result["policyRevision"] != revision {
+            return Err(Fault(409, "POLICY_CHANGED"));
+        }
+    }
     let p = settings(&t).await?;
     if !p.enabled {
         return Err(BLOCKED);
@@ -545,6 +612,7 @@ pub(crate) async fn settle(
         .is_some_and(|d| digest(d.as_bytes()) == row.get::<_, String>(2));
     let payer = text(data, "payer")?;
     let context = spec.context(instance, app, payer, account);
+    *in_flight = true;
     let response = route
         .send(
             charge,

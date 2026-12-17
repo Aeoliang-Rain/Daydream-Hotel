@@ -17,7 +17,74 @@ struct Seal {
     captured: String,
     locked: bool,
     root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profiles: Option<ProfileSeal>,
 }
+async fn heal<'a>(
+    t: &Transaction<'_>,
+    h: &str,
+    a: Option<&'a [u8]>,
+    b: Option<&'a [u8]>,
+) -> Res<(&'a [u8], u64)> {
+    let a = a.ok_or(Fault(503, "BLOB_CORRUPT"))?;
+    let b = b.ok_or(Fault(503, "BLOB_CORRUPT"))?;
+    let mut repairs = 0;
+    let good = match (digest(a) == h, digest(b) == h) {
+        (true, true) => a,
+        (false, false) => return Err(Fault(503, "BLOB_CORRUPT")),
+        (primary, _) => {
+            let (ok, bad) = if primary { (a, b) } else { (b, a) };
+            t.execute(
+                "INSERT INTO damaged_material(source,label,content) VALUES('record',$1,$2)",
+                &[&h, &bad],
+            )
+            .await?;
+            t.execute(
+                "UPDATE record_blob SET payload=$2,replica=$2 WHERE digest=$1",
+                &[&h, &ok],
+            )
+            .await?;
+            repairs += 1;
+            ok
+        }
+    };
+
+    Ok((good, repairs))
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+struct ProfileSeal {
+    through: i64,
+    root: String,
+}
+
+async fn profiles(t: &Transaction<'_>, through: i64, verify: bool) -> Res<(ProfileSeal, u64)> {
+    let mut sha = Sha256::new();
+    sha.update(b"daydream/profiles/1");
+    let rows=t.query_raw("WITH latest AS (SELECT DISTINCT ON (traveler) traveler,n,digest FROM recovery_profile
+           WHERE n<=$1 ORDER BY traveler,n DESC)
+        SELECT l.traveler,l.n,l.digest,CASE WHEN $2 THEN b.payload END,CASE WHEN $2 THEN b.replica END
+        FROM latest l LEFT JOIN record_blob b USING(digest) ORDER BY traveler",[&through as &(dyn tokio_postgres::types::ToSql + Sync),&verify]).await?;
+    pin_mut!(rows);
+    let mut repairs = 0;
+    while let Some(r) = rows.try_next().await? {
+        let h: &str = r.get(2);
+        sha.update(r.get::<_, Uuid>(0).as_bytes());
+        sha.update(r.get::<_, i64>(1).to_be_bytes());
+        sha.update(h.as_bytes());
+        if verify {
+            repairs += heal(t, h, r.get(3), r.get(4)).await?.1;
+        }
+    }
+    Ok((
+        ProfileSeal {
+            through,
+            root: format!("{:x}", sha.finalize()),
+        },
+        repairs,
+    ))
+}
+
 fn hash(info: &Seal) -> String {
     digest(&serde_json::to_vec(info).unwrap())
 }
@@ -72,6 +139,11 @@ pub async fn create(t: &Transaction<'_>, id: Uuid) -> Res<()> {
         .query_one(&format!("{DIRECTORY} WHERE p.id=$1"), &[&id])
         .await?;
     let boundary = r.get(0);
+    let current = t
+        .query_one("SELECT coalesce(max(n),0) FROM recovery_profile", &[])
+        .await?
+        .get(0);
+    let p = profiles(t, current, false).await?.0;
     write(
         t,
         &Seal {
@@ -81,6 +153,7 @@ pub async fn create(t: &Transaction<'_>, id: Uuid) -> Res<()> {
             captured: r.get(2),
             locked: r.get(3),
             root: root(t, boundary).await?,
+            profiles: Some(p),
         },
     )
     .await
@@ -128,6 +201,13 @@ pub async fn validate(t: &Transaction<'_>, id: Uuid) -> Res<(i64, u64)> {
         return Err(CORRUPT);
     }
     let mut repairs = 0;
+    if let Some(p) = &info.profiles {
+        let (actual, fixed) = profiles(t, p.through, true).await?;
+        if p != &actual {
+            return Err(CORRUPT);
+        }
+        repairs += fixed;
+    }
     if a != b {
         let d = if a.is_none() { 4 } else { 6 };
         if let Some(v) = row.get::<_, Option<Value>>(d) {
@@ -177,31 +257,8 @@ pub async fn inspect(
             last_app = row.get(2);
             last_key = row.get(3);
             let h: &str = row.get(4);
-            let a = row
-                .get::<_, Option<&[u8]>>(5)
-                .ok_or(Fault(503, "BLOB_CORRUPT"))?;
-            let b = row
-                .get::<_, Option<&[u8]>>(6)
-                .ok_or(Fault(503, "BLOB_CORRUPT"))?;
-            let good = match (digest(a) == h, digest(b) == h) {
-                (true, true) => a,
-                (false, false) => return Err(Fault(503, "BLOB_CORRUPT")),
-                (primary, _) => {
-                    let (ok, bad) = if primary { (a, b) } else { (b, a) };
-                    t.execute(
-                        "INSERT INTO damaged_material(source,label,content) VALUES('record',$1,$2)",
-                        &[&h, &bad],
-                    )
-                    .await?;
-                    t.execute(
-                        "UPDATE record_blob SET payload=$2,replica=$2 WHERE digest=$1",
-                        &[&h, &ok],
-                    )
-                    .await?;
-                    repairs += 1;
-                    ok
-                }
-            };
+            let (good, n) = heal(t, h, row.get(5), row.get(6)).await?;
+            repairs += n;
             let key: &str = row.get(3);
             if key.starts_with("@file/") {
                 repairs += files::check_restore(t, disk, row.get(1), row.get(2), key, good).await?;
@@ -255,14 +312,19 @@ pub async fn lock_point(t: &Transaction<'_>, actor: Uuid, data: &Value) -> Res<V
     validate(t, point).await?;
     let n = t
         .execute(
-            "UPDATE checkpoint SET locked=$2 WHERE id=$1 AND locked<>$2 AND slot IS NOT NULL",
-            &[&point, &wanted],
+            "UPDATE checkpoint SET locked=$2 WHERE id=$1 AND locked<>$2 AND (slot IS NOT NULL OR $3 OR $2) AND NOT EXISTS(SELECT FROM recovery_guard WHERE point=$1)",
+            &[&point, &wanted,&(data["releaseManual"]==true)],
         )
         .await?;
     if n != 1 {
         return Err(Fault(409, "POINT_LOCK_CONFLICT"));
     }
-    create(t, point).await?;
+    let row = t
+        .query_one(&format!("{DIRECTORY} WHERE p.id=$1"), &[&point])
+        .await?;
+    let mut info = copies(&row).0.ok_or(CORRUPT)?;
+    info.locked = wanted;
+    write(t, &info).await?;
     let detail = json!({"point":point,"locked":wanted});
     t.execute(
         "INSERT INTO event_log(actor,action,detail) VALUES($1,'setPointLock',$2)",
@@ -294,7 +356,7 @@ pub async fn periodic(t: &Transaction<'_>, disk: &Volume) -> Res<()> {
     // Select at most one due point. Failed points get a chance to recover
     // without starving other points. Never prune an uninspected replacement.
     let row=t.query_opt("SELECT p.id FROM (SELECT id FROM checkpoint UNION SELECT point FROM checkpoint_seal UNION SELECT point FROM checkpoint_mirror) p
-       LEFT JOIN checkpoint_health h ON h.point=p.id WHERE h.checked IS NULL OR NOT EXISTS (SELECT FROM checkpoint WHERE id=p.id) OR h.checked < now()-interval '1 day'
+       LEFT JOIN checkpoint_health h ON h.point=p.id WHERE h.checked IS NULL OR ((h.problem IS NOT NULL OR NOT EXISTS (SELECT FROM checkpoint WHERE id=p.id)) AND h.checked<now()-interval '1 hour') OR h.checked < now()-interval '1 day'
        ORDER BY h.checked NULLS FIRST,p.id LIMIT 1",&[]).await?;
     if let Some(r) = row {
         verify(t, disk, None, r.get(0)).await?;

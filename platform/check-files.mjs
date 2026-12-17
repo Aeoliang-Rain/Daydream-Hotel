@@ -15,7 +15,7 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
     const out = await rpc(cmd, { ...running, ...params }, "traveler", status, actor);
     return out.error ?? out.result;
   };
-  const request = uuid();
+  let request = uuid();
   const chunks = [randomBytes(524288), Buffer.from("last bytes")];
   const sample = {
     name: "sample.bin",
@@ -26,7 +26,7 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   };
   await file("fileBegin", sample, 403);
   await rpc("consentUpload", { dream, request });
-  const { id } = await file("fileBegin", sample);
+  let { id } = await file("fileBegin", sample);
   await file("fileBegin", { ...sample, request: uuid() }, 403);
   await file("fileBegin", { ...sample, name: "different" }, 409);
   const part = (i) => ({
@@ -45,6 +45,14 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   await rpc("revoke", { dream, cap: "fileUpload" });
   await file("filePart", part(0), 403);
   await rpc("grant", { dream, cap: "fileUpload" });
+  assert.equal(await file("filePart", part(0), 409), "UPLOAD_EXPIRED");
+  assert.equal(await file("fileCommit", { id, request }, 409), "UPLOAD_EXPIRED");
+  request = uuid();
+  sample.request = request;
+  const replacement = await file("fileBegin", sample);
+  assert.notEqual(replacement.id, id);
+  id = replacement.id;
+  await file("filePart", part(1));
   if (backend === "local") {
     const marker = join(root, "daydream.volume");
     writeFileSync(marker, uuid());
@@ -138,19 +146,19 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   assert(first.protected.some((x) => x.file === pic && x.point === point && x.locked));
   assert.equal(first.estimated, 127);
   assert.equal(first.shared, 1);
-  assert.equal(first.expired, 1);
+  assert.equal(first.expired, 2); // cancelled by revocation, then by explicit abort
   await db.query("UPDATE attachment SET expires=now()-interval '1 minute' WHERE id=$1", [
     abandoned.id,
   ]);
   await rpc("cleanStorage", { confirm: first.plan }, "admin", 409);
   const second = await inspect();
   assert.equal(second.estimated, 228);
-  assert.equal(second.expired, 2);
+  assert.equal(second.expired, 3);
   const prior = (
     await db.query("SELECT object_key FROM attachment_chunk WHERE file_id=$1", [orphan.id])
   ).rows[0].object_key;
   const cleaned = await rpc("cleanStorage", { confirm: second.plan }, "admin");
-  assert.equal(cleaned.references, 3);
+  assert.equal(cleaned.references, 4);
   assert.equal(cleaned.worker.failed, 0);
   assert.equal(cleaned.worker.removedBytes, 228);
   await rpc("cleanStorage", { confirm: second.plan }, "admin", 409);
