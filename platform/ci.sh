@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Invoked only after the existing compatibility suite, against its disposable database.
+set -euo pipefail
+: "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}" "${TEST_DATABASE_URL:?}"
+[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+export HOTEL_REVISION="$GITHUB_SHA"
+export CARGO_TARGET_DIR="$RUNNER_TEMP/platform-target"
+export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/source --remap-path-prefix=$HOME=/home/build"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+out="$RUNNER_TEMP/platform-artifacts"
+mkdir "$out"
+pnpm exec tsc -p platform/sdk
+node --test platform/sdk/test.mjs
+pnpm exec tsc -p apps/web/v2
+npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
+for product in traveler studio admin; do
+  VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
+  web="apps/web/v2/dist/$product"
+  grep -q "data-product=\"$product\"" "$web/index.html"
+  cp apps/web/v2/art/fonts/*txt "$web/"
+  cp LICENSE THIRD-PARTY-NOTICES.txt "$web/"
+  cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"
+  tar -C "$web" -czf "$out/$product-web-2.0.0-candidate.tar.gz" .
+done
+cd platform
+cargo fetch --locked
+cargo test --locked --offline
+cargo tree --locked --offline --edges normal --prefix none | sort -u > "$out/runtime-dependencies.txt"
+for channel in development stable; do
+  export HOTEL_CHANNEL="$channel"
+  cargo build --release --locked --offline --bins
+  dir="$RUNNER_TEMP/daydream-$channel"
+  mkdir "$dir"
+  for bin in hotel traveler studio admin; do
+    install -m755 "$CARGO_TARGET_DIR/release/$bin" "$dir/$bin"
+    if grep -aFq "$GITHUB_WORKSPACE/" "$dir/$bin"; then exit 1; fi
+    ldd "$dir/$bin" | grep -v 'linux-vdso' > "$out/$channel-$bin.ldd"
+    if grep -q "not found" "$out/$channel-$bin.ldd"; then exit 1; fi
+  done
+  node verify.mjs "$dir"
+  cp ../LICENSE README.md "$dir/"
+  printf 'commit=%s\nchannel=%s\nversion=2.0.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.0.0-candidate.tar.gz" .
+done
+cd "$out"
+sha256sum ./* > SHA256SUMS
+sha256sum -c SHA256SUMS

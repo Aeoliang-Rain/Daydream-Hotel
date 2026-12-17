@@ -1,0 +1,24 @@
+.backdrop {
+  background: linear-gradient(#82bbfa, #ffe6cf 62%, #b1cdf5);
+}
+[data-tone="night"] .backdrop {
+  background: linear-gradient(#0a143e, #394590 51%, #c397a3 82%, #5b71a8);
+}
+.backdrop:before {
+  background: url("./art/day.svg") 34% center / cover no-repeat;
+}
+[data-tone="night"] .backdrop:before {
+  background-image: url("./art/night.svg");
+}
+.empty {
+  background: linear-gradient(90deg, #f0f7ff 16%, #f0f7ff88 48%, #f0f7ff00), url("./art/day.svg")
+    center / cover;
+}
+[data-tone="night"] .empty {
+  background: linear-gradient(90deg, #1b2145 15%, #1b214588 58%, transparent),
+    url("./art/night.svg") center / cover;
+}
+.entry .brand,
+.rail button.mark {
+  font-family: var(--ddh-family-display);
+}

@@ -1609,6 +1609,46 @@ function inspect(file, source, policy) {
       throw Error("Invalid theme tokens");
     return;
   }
+  // The two master illustrations, logo and locally licensed design tokens are immutable inputs.
+  const approvedArtwork = new Map([
+    ["apps/web/v2/art/day.svg", "57cbfcf9336215437df333af4818c0035eaa2befe42199c55c3025c7a01a0da1"],
+    [
+      "apps/web/v2/art/night.svg",
+      "82822e985909ac9d6d3dba5b27f899e1ba552db8c47e7b1b108dedac3ea04cbc",
+    ],
+    [
+      "apps/web/v2/art/icon.svg",
+      "26680a2260f68176d3d1bbe0ee196eee1866e4590df00287ff88afd7ced1491f",
+    ],
+    [
+      "apps/web/v2/art/fonts/fonts.css",
+      "d1857c20405927f8a9f915c6250ecb3b5a59ddac9bb409b0388ed982ea72bfe3",
+    ],
+    [
+      "apps/web/v2/art/daydream.css",
+      "e1815c56a7d2f14b502f07ecab151d8f56ab7547ad5c5de6e643c6d8d85a9099",
+    ],
+    [
+      "apps/web/v2/art/fluent-v9.json",
+      "29cf01b686b8081b63b902e8809001297f5380d970cf942738b5870403bfd027",
+    ],
+    [
+      "apps/web/v2/art/daydream.json",
+      "675f821aac1157182549ea250a3575bf54052066ad3fec91a65a0044033f482b",
+    ],
+    [
+      "apps/web/v2/art/stage.css",
+      "d1aa67caa014c17b150b61dcfa0da732426ddbcca653f6145fbe3e80c3734f87",
+    ],
+  ]);
+  if (approvedArtwork.has(name)) {
+    if (
+      createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex") !==
+      approvedArtwork.get(name)
+    )
+      throw Error("Unexpected brand artwork or theme tokens");
+    return;
+  }
   // Fixed artwork has its own palette. Any change to the vetted master requires review.
   if (name === "apps/web/public/icons/icon.svg") {
     if (

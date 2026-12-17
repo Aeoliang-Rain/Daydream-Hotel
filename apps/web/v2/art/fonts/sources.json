@@ -1,0 +1,59 @@
+[
+  {
+    "file": "NotoSansSC-OFL.txt",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/OFL.txt",
+    "bytes": 4388,
+    "gitBlob": "1c9f43281b8f216c5461fe9ac729afbade7724e4",
+    "sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"
+  },
+  {
+    "file": "NotoSansSC-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "bytes": 17772300,
+    "gitBlob": "fb0637bafbcd804fe32152370a1225990745b4bc",
+    "sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+    "name": "Noto Sans SC Thin",
+    "version": "Version 2.004-H2;hotconv 1.0.118;makeotfexe 2.5.65603",
+    "notice": "(c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.",
+    "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL",
+    "weight": [100.0, 900.0]
+  },
+  {
+    "file": "NotoSerifSC-OFL.txt",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notoserifsc/OFL.txt",
+    "bytes": 4350,
+    "gitBlob": "94d1bf7b52481343e2983fb7751e8b7abe1ea07b",
+    "sha256": "5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6"
+  },
+  {
+    "file": "NotoSerifSC-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notoserifsc/NotoSerifSC%5Bwght%5D.ttf",
+    "bytes": 25125512,
+    "gitBlob": "eab063faf229160a52d3760f5555150e4eb9e5bf",
+    "sha256": "050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9",
+    "name": "Noto Serif SC ExtraLight",
+    "version": "Version 2.003-H1;hotconv 1.1.1;makeotfexe 2.6.0",
+    "notice": "(c) 2017-2024 Adobe (http://www.adobe.com/).",
+    "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://openfontlicense.org",
+    "weight": [200.0, 900.0]
+  },
+  {
+    "file": "JetBrainsMono-OFL.txt",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/OFL.txt",
+    "bytes": 4399,
+    "gitBlob": "821a3dac22aff15a1f1c9689a1d79c45bb58ca39",
+    "sha256": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d"
+  },
+  {
+    "file": "JetBrainsMono-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
+    "bytes": 187208,
+    "gitBlob": "aa310be8b717fe3774f9444dd89d5f4101cc6d10",
+    "sha256": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda",
+    "name": "JetBrains Mono",
+    "version": "Version 2.211",
+    "notice": "Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)",
+    "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL",
+    "weight": [100.0, 800.0]
+  }
+]

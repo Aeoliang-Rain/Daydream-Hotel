@@ -1,0 +1,397 @@
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root,
+.sky {
+  height: 100%;
+  min-height: 100%;
+  margin: 0;
+}
+.sky {
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground2);
+  font: var(--fontSizeBase300) / var(--lineHeightBase400) var(--fontFamilyBase);
+  font-synthesis: none;
+}
+.sky button,
+.sky input,
+.sky select,
+.sky textarea {
+  font-family: inherit;
+}
+.sky button:focus-visible,
+.sky [tabindex]:focus-visible {
+  outline: 3px solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
+.sky h1,
+.sky h2,
+.sky p,
+.sky small {
+  margin: 0;
+}
+.sky h1 {
+  font: var(--fontWeightSemibold) var(--fontSizeBase600) / var(--lineHeightBase600)
+    var(--fontFamilyBase);
+}
+.sky h2 {
+  font: var(--fontWeightSemibold) var(--fontSizeBase400) / var(--lineHeightBase400)
+    var(--fontFamilyBase);
+}
+.sky p,
+.sky small {
+  color: var(--colorNeutralForeground2);
+  overflow-wrap: anywhere;
+}
+.sky [role="alert"] {
+  color: var(--colorStatusDangerForeground1);
+}
+.stack,
+.entry {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+.stack > .fui-Button {
+  align-self: flex-start;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.right {
+  justify-content: flex-end;
+}
+.arrival {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 100%;
+  padding: clamp(18px, 5vw, 86px);
+  background: var(--colorNeutralBackground2);
+}
+.backdrop,
+.backdrop canvas,
+.backdrop:before {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.backdrop {
+  z-index: -1;
+}
+
+.backdrop:before {
+  content: "";
+}
+
+.backdrop:has(canvas[style*="visible"]):before,
+.backdrop.off {
+  display: none;
+}
+.entry {
+  width: min(100%, 448px);
+  border-radius: var(--borderRadiusXLarge);
+  padding: clamp(22px, 3.2vw, 44px);
+  box-shadow: var(--shadow64);
+  background: var(--colorNeutralBackground1);
+  backdrop-filter: blur(24px);
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.entry .brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: var(--fontWeightSemibold) var(--fontSizeBase500) / var(--lineHeightBase500)
+    var(--fontFamilyBase);
+  letter-spacing: .04em;
+}
+.brand img {
+  width: 48px;
+  height: 48px;
+}
+.entry p + p {
+  margin-top: 14px;
+}
+.entry strong {
+  color: var(--colorNeutralForeground1);
+  font-weight: var(--fontWeightSemibold);
+}
+.legal {
+  white-space: pre-wrap;
+  line-height: var(--lineHeightBase500);
+  overflow-wrap: anywhere;
+}
+.entry .legal {
+  max-height: 44dvh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--colorNeutralBackground2);
+  border-radius: var(--borderRadiusLarge);
+}
+.shell {
+  display: grid;
+  grid-template-columns: 218px minmax(0, 1fr);
+  height: 100%;
+  transition: grid-template-columns .18s;
+}
+.shell.mini {
+  grid-template-columns: 72px minmax(0, 1fr);
+}
+.rail {
+  display: flex;
+  flex-direction: column;
+  padding: 18px 8px;
+  gap: 6px;
+  overflow: hidden;
+  background: var(--colorNeutralBackground2);
+  border-right: 1px solid var(--colorNeutralStroke2);
+}
+.rail button,
+.preferences nav button,
+.dream > button:first-child {
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  background: transparent;
+  color: var(--colorNeutralForeground1);
+  border-radius: var(--borderRadiusLarge);
+  font-size: var(--fontSizeBase300);
+}
+.rail button {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0 12px;
+  gap: 12px;
+  height: 56px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.rail button:last-child {
+  margin-top: auto;
+}
+.rail button.mark {
+  margin-bottom: 22px;
+  font: var(--fontWeightSemibold) var(--fontSizeBase400) / var(--lineHeightBase400)
+    var(--fontFamilyBase);
+}
+.rail button:hover,
+.preferences nav button:hover,
+.dream:hover {
+  background: var(--colorNeutralBackground2);
+}
+.rail button:hover,
+.rail button[aria-current="page"],
+.preferences nav button[aria-current="true"] {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandBackground);
+  font-weight: var(--fontWeightSemibold);
+}
+.rail img,
+.rail svg {
+  width: 32px;
+  height: 32px;
+  flex: none;
+}
+.mini .rail button span {
+  visibility: hidden;
+}
+.content {
+  overflow: auto;
+  min-width: 0;
+  padding: 0 clamp(16px, 4vw, 62px) 70px;
+  background: var(--colorNeutralBackground1);
+  scrollbar-gutter: stable;
+  container-type: inline-size;
+}
+.content header {
+  display: flex;
+  align-items: center;
+  min-height: 92px;
+}
+.content > .stack {
+  max-width: 1080px;
+}
+.content .search {
+  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 360px) auto;
+}
+.content .search .fui-Input {
+  min-width: 0;
+}
+.content .directory {
+  width: 110px;
+}
+.preferences {
+  display: grid;
+  grid-template-columns: 172px minmax(0, 680px);
+  gap: 36px;
+}
+.preferences nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.preferences nav h2 {
+  padding: 0 12px 12px;
+}
+.preferences nav button {
+  padding: 12px;
+  min-height: 44px;
+}
+.preferences nav button:last-child {
+  margin-top: 12px;
+}
+.preferences textarea {
+  line-height: var(--lineHeightBase400);
+}
+.cards {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
+}
+.dream,
+.panel,
+.empty {
+  border-radius: var(--borderRadiusXLarge);
+  border: 1px solid var(--colorNeutralStroke2);
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+.dream {
+  display: grid;
+  align-items: start;
+  grid-template-columns: 1fr auto;
+  transition: .18s;
+}
+.dream > button:first-child {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0;
+  min-height: 72px;
+  overflow-wrap: anywhere;
+}
+.dream small {
+  display: block;
+  margin-top: 3px;
+}
+.front .dream {
+  background: linear-gradient(115deg, var(--colorBrandBackground2), var(--colorNeutralBackground1));
+}
+.tile {
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--colorBrandBackground);
+  color: var(--colorNeutralForegroundOnBrand);
+  width: 52px;
+  height: 52px;
+  border-radius: var(--borderRadiusXLarge);
+  box-shadow: var(--shadow8);
+  font-size: var(--fontSizeHero700);
+}
+.empty {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 46px 32px;
+  border: 0;
+}
+
+.sky[data-type="touch"] button {
+  min-height: 44px;
+}
+[data-layout="phone"] .shell {
+  display: flex;
+  flex-direction: column-reverse;
+  max-width: 620px;
+  margin: auto;
+}
+[data-layout="phone"] .content {
+  flex: 1;
+  padding-bottom: 32px;
+  scrollbar-gutter: auto;
+}
+[data-layout="phone"] .rail {
+  flex-direction: row;
+  padding: 5px 8px max(5px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+[data-layout="phone"] .rail .mark {
+  display: none;
+}
+[data-layout="phone"] .rail button {
+  flex: 1;
+  justify-content: center;
+  flex-direction: column;
+  height: 64px;
+  font-size: var(--fontSizeBase200);
+  gap: 4px;
+  padding: 2px;
+}
+[data-layout="phone"] .rail button span {
+  visibility: visible;
+}
+[data-layout="phone"] .rail svg {
+  width: 24px;
+  height: 24px;
+}
+@container (width < 585px) {
+  .preferences {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+  .preferences nav {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .preferences nav h2 {
+    grid-column: 1 / -1;
+  }
+  .preferences nav button:last-child {
+    margin: 0;
+  }
+  .empty {
+    padding: 24px 16px;
+  }
+  .empty p,
+  .empty h2 {
+    max-width: 60%;
+  }
+}
+@media (max-width: 650px) {
+  .arrival {
+    align-items: flex-end;
+    padding-top: 22vh;
+  }
+  .entry {
+    margin: auto;
+    gap: 14px;
+    padding: 24px 20px;
+  }
+  .entry .row {
+    gap: 6px;
+  }
+  .entry .brand img {
+    width: 38px;
+    height: 38px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sky * {
+    transition: none !important;
+  }
+}

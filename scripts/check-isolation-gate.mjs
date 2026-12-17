@@ -48,7 +48,7 @@ const actions = new Set([
 // Recompute SHA-256(JSON.stringify(job.steps)) only after reviewing the diff.
 const stepDigests = {
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
-  full: "7f5f13903f1630cbad9492c99ea1d0a501b29f798aef72b1069484cedd8bf613",
+  full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
   windows: "ddf779a01e67509f795cff09449288fcf5fccf97e08606b8ab70892d3e3559a6",
   android: "5d6f3290f2c2a8cc003dd4221d727cf8cc4d36e9b1eca7bd66ccaa0cfeac34ca",
   sign: "c4c73c41b07f78e6f4744fe273bab63ecb40b3909ffad5654e481e58a4e33359",
@@ -75,7 +75,7 @@ export function checkWorkflow(data, file = "ci.yml") {
     assert(!("uses" in job || "permissions" in job || "strategy" in job || "container" in job));
     for (const [i, step] of job.steps.entries()) {
       assert(!Object.hasOwn(step, "continue-on-error"));
-      if (name === "full" && i === 5)
+      if (name === "full" && i === 7)
         assert.equal(step.if, "always() && env.LOCK_SHA_READY == '1'");
       else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
       if ("uses" in step) assert(actions.has(step.uses));

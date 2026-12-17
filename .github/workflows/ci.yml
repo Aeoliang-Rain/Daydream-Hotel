@@ -32,7 +32,7 @@ jobs:
   full:
     if: github.event_name != 'push' || github.event.deleted != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     services:
       postgres:
         image: postgres:17-alpine
@@ -132,6 +132,13 @@ jobs:
           pnpm test:heap
           pnpm test:gateway
           pnpm test:browser-sandbox
+      - name: Build isolated platform candidates
+        run: bash platform/ci.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-candidates-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-artifacts/*
+          if-no-files-found: error
       - name: Verify root lock and report cost
         if: always() && env.LOCK_SHA_READY == '1'
         run: |
