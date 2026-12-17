@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import init, { DeviceVault } from "./dist/device/device.js";
+
+await init({
+  module_or_path: await readFile(new URL("./dist/device/device_bg.wasm", import.meta.url)),
+});
+const one = new DeviceVault("hotel", "alice", "a");
+const two = new DeviceVault("hotel", "bob", "b");
+const a = one.publicIdentity();
+const b = two.publicIdentity();
+const ctx = JSON.stringify({ app: "dream", session: "s", epoch: "one", roster: "v1" });
+const time = 10000n;
+const grant = one.grant(ctx, b, two.issue(time), time);
+assert.throws(() => two.accept(ctx.replace("dream", "other"), a, grant), /UNTRUSTED_DEVICE/);
+two.accept(ctx, a, grant);
+assert.throws(() => two.accept(ctx, a, grant), /REPLAY/);
+const first = one.send(ctx, "1", "第一封");
+const next = one.send(ctx, "2", "第二封");
+assert(!first.includes("第一封"));
+const changed = JSON.parse(first);
+changed.chainStep++;
+assert.throws(() => two.receive(ctx, a, JSON.stringify(changed)), /INTEGRITY/);
+assert.equal(two.receive(ctx, a, next), "第二封");
+const key = crypto.getRandomValues(new Uint8Array(32));
+const saved = two.protect(key);
+two.free();
+assert.throws(() => DeviceVault.resume(a, key, saved), /INTEGRITY/);
+assert.throws(() => DeviceVault.resume(b, new Uint8Array(32), saved), /INTEGRITY/);
+assert.throws(() => DeviceVault.resume(b, key, saved.slice(1)), /INTEGRITY/);
+const restored = DeviceVault.resume(b, key, saved);
+key.fill(0);
+assert.throws(() => restored.receive(ctx, a, next), /REPLAY/);
+assert.equal(restored.receive(ctx, a, first), "第一封");
+one.accept(ctx, b, restored.grant(ctx, a, one.issue(time), time));
+assert.equal(one.receive(ctx, b, restored.send(ctx, "3", "收到")), "收到");
+one.retire(ctx, b);
+assert.throws(() => one.send(ctx, "4", "不可发送"), /MISSING_KEY/);
+restored.free();
+one.free();
+console.log("Device WASM exchange, grant scope, tamper, protected resume and revocation OK");

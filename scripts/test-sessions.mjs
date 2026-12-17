@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { createServer } from "node:http";
 import { request } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { listenProbe } from "./test-ports.mjs";
+
 const random = () => randomBytes(32).toString("base64url");
 const env = process.env;
 const app = env.APP_ORIGIN;
@@ -204,11 +205,10 @@ export async function sessions({ send, evaluate, poll }) {
     await fetch(`${issuer.slice(0, -1)}/.well-known/openid-configuration`)
   ).json();
   assert.equal(meta.issuer, issuer);
-  async function pair(port) {
+  async function pair(offset) {
     const verifier = random();
     const state = random();
     const nonce = random();
-    const redirect = `http://127.0.0.1:${port}/oauth/callback`;
     let accept;
     const callback = new Promise((res) => {
       accept = res;
@@ -226,8 +226,8 @@ export async function sessions({ send, evaluate, poll }) {
       res.end("Authorization received");
       accept(u.searchParams.get("code"));
     });
-    server.listen(port, "127.0.0.1");
-    await once(server, "listening");
+    const port = await listenProbe(server, offset);
+    const redirect = `http://127.0.0.1:${port}/oauth/callback`;
     const url = new URL(meta.authorization_endpoint);
     url.search = new URLSearchParams({
       response_type: "code",
@@ -266,9 +266,8 @@ export async function sessions({ send, evaluate, poll }) {
       server.closeAllConnections();
     }
   }
-  const start = Number(env.DAYDREAM_TEST_PORT_BASE ?? 42000);
-  const a = await pair(start + 100 + randomBytes(1)[0]);
-  const b = await pair(start + 400 + randomBytes(1)[0]);
+  const a = await pair(100);
+  const b = await pair(400);
   const exchange = (body) => nativeRequest("native/session", body);
   for (const h of ["Cookie", "Referer", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Test"]) {
     const r = await nativeRequest("native/session", a, null, { [h]: "test" });

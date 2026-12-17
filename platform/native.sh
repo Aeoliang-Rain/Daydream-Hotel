@@ -13,6 +13,7 @@ out="$PWD/platform/host/dist"
 mkdir "$out"
 cargo fetch --manifest-path platform/host/Cargo.toml --locked
 cargo test --manifest-path platform/host/Cargo.toml --locked --offline
+bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
 case "$target" in
   windows)
@@ -39,6 +40,7 @@ for product in "${products[@]}"; do
     if [[ "$channel" == preview ]]; then version=0.2.1-preview; fi
     VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
     web="apps/web/v2/dist/$product"
+    for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
     for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
     cp apps/web/v2/art/fonts/*txt LICENSE THIRD-PARTY-NOTICES.txt "$web/"
     cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"

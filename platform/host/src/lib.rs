@@ -1,4 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#[path = "../../device_worker.rs"]
+mod device_worker;
 #[cfg(windows)]
 pub mod shortcut;
 #[path = "../../tls_channel.rs"]
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Mutex};
-use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
 struct Connection {
     #[cfg(windows)]
@@ -689,11 +691,17 @@ pub async fn launch(
     let router = router
         .route("/client/shortcut", post(shortcut_file))
         .route("/client/focus", post(focus));
-    let router=router.route("/client/activate",post(activate)).route("/client/connect",post(connect)).route("/client/login",post(login)).route("/client/logout",post(logout)).route("/client/callback",get(callback)).route("/client/rpc",post(call))
- .fallback_service(ServeDir::new(root))
+    let router = router
+        .route("/client/activate", post(activate))
+        .route("/client/connect", post(connect))
+        .route("/client/login", post(login))
+        .route("/client/logout", post(logout))
+        .route("/client/callback", get(callback))
+        .route("/client/rpc", post(call));
+    let router=device_worker::assets(router,root)
  .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
+ .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
  .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state);
     Ok((url, async move { axum::serve(listener, router).await }))

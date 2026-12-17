@@ -46,6 +46,7 @@ function devOptions() {
 export default defineConfig(({ command }) => ({
   root: fileURLToPath(new URL(".", import.meta.url)),
   base: "./",
+  publicDir: fileURLToPath(new URL("../../../platform/device/dist", import.meta.url)),
   plugins: [react()],
   build: {
     outDir: `dist/${product}`,

@@ -14,7 +14,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 #[derive(Clone)]
 struct Session {
@@ -368,13 +367,13 @@ pub async fn start(product: &'static str) {
             index.contains(&format!("data-product=\"{product}\"")),
             "web product mismatch"
         );
-        app.fallback_service(ServeDir::new(root))
+        device_worker::assets(app, root)
     } else {
         app
     };
     let app=app
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
+ .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
  .with_state(state);
     serve(
         app,
