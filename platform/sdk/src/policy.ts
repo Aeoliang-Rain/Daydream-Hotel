@@ -1,6 +1,7 @@
 import type { Transport } from "./host.js";
 export type Action =
   | "open"
+  | "cloudCompute"
   | "localCompute"
   | "mediaPlayback"
   | "localState"

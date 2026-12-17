@@ -25,6 +25,7 @@ export interface Action {
   errors: string[];
   timeoutMs: number;
   maxCalls: number;
+  cloud?: import("./functions.js").FunctionDefinition;
 }
 export interface Resource {
   id: string;
@@ -34,6 +35,7 @@ export interface Resource {
   access: "owner" | "function";
   encrypted: boolean;
   classification: "ordinary" | "private";
+  schema?: import("./records.js").RecordSchema;
   privacy?: { purpose: string; contents: string[]; revision: number };
 }
 export interface Program {

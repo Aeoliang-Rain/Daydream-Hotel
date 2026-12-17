@@ -66,6 +66,7 @@ struct Action {
     errors: Vec<String>,
     timeout_ms: u32,
     max_calls: u32,
+    cloud: Option<Value>,
 }
 fn fields(schema: &BTreeMap<String, String>) -> bool {
     schema.len() <= 32
@@ -132,6 +133,7 @@ struct Resource {
     encrypted: bool,
     classification: String,
     privacy: Option<Privacy>,
+    schema: Option<Value>,
 }
 impl Resource {
     fn validate(&self, has_cloud: bool) -> Res<()> {
@@ -149,6 +151,10 @@ impl Resource {
             ("ordinary", None) | ("private", Some(_))
         ) {
             return Err(Fault(400, "PRIVACY_DESCRIPTION_REQUIRED"));
+        }
+        if let Some(v) = &self.schema {
+            require(self.kind == "database" && self.location == "cloud" && !self.encrypted)?;
+            records::validate(v, self.classification == "private")?;
         }
         if let Some(p) = &self.privacy
             && (p.revision == 0
@@ -304,6 +310,7 @@ impl Package {
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
+                    && a.cloud.as_ref().is_none_or(Value::is_object)
                     && self
                         .layers
                         .get(&a.layer)
@@ -363,6 +370,14 @@ pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
     if manifest["requirements"]["localState"].is_string() {
         result.push("localState");
     }
+    if manifest["resources"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|r| {
+            r["schema"].is_object() && r["access"] == "owner" && r["classification"] == "ordinary"
+        }))
+    {
+        result.extend(["read", "write"]);
+    }
     result
 }
 pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
@@ -371,6 +386,7 @@ pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     pkg.validate()?;
     let data: Value = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
+    functions::validate(&data)?;
     Ok(data)
 }
 // A signature binds the hashes of *all* executable bodies. Keep private

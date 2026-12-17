@@ -32,6 +32,7 @@ import {
 } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import { ListingPanel, Reports } from "./ListingPanel";
 import { OfflinePolicy } from "./Offline";
 import { StoragePanel, bytes } from "./StoragePanel";
 import { VisitPanel } from "./VisitPanel";
@@ -46,6 +47,7 @@ import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
+import { FunctionSettings } from "./CloudPanel";
 import { useDecision } from "./Decision";
 import { DeviceRecovery, Devices } from "./Devices";
 import { ForgePanel } from "./ForgePanel";
@@ -176,6 +178,7 @@ function Settings({
 }: { run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
   const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
   if (account.product === "traveler") cats.push("设备与加密");
+  if (account.product !== "admin") cats.push("举报与申诉");
   const [selected, select] = useState(0);
   return (
     <div className="preferences">
@@ -216,6 +219,12 @@ function Settings({
         <Prompt />
       ) : selected === 4 && account.product === "traveler" ? (
         <Devices key={account.id} account={account} />
+      ) : cats[selected] === "举报与申诉" ? (
+        account.disconnected ? (
+          <p>请连接酒店后再查看处理结果。</p>
+        ) : (
+          <Reports run={run} />
+        )
       ) : (
         <article className="legal">{notice}</article>
       )}
@@ -318,6 +327,9 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
       )}
       {project && (
         <>
+          {!debug && (
+            <ListingPanel dream={project.id} key={project.id} run={run} refresh={refresh} />
+          )}
           <p>
             {project.source.startsWith("forgejo:")
               ? `Forgejo · ${project.source.split(":").at(-1)}`
@@ -650,6 +662,8 @@ function Admin({ run, account }: { run: Run; account: Account }) {
     <div className="stack">
       <LoginPolicy run={run} />
       <OfflinePolicy run={run} />
+      <FunctionSettings run={run} />
+      <Reports admin run={run} />
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
@@ -781,6 +795,11 @@ function Hotel() {
       set(
         (
           {
+            INVALID_LISTING: "请核对展示资料、图片大小及格式。",
+            STALE_LISTING: "资料或审核状态已改变，请刷新后重新核对。",
+            STALE_REVIEW: "这条评价已经改变，请重新读取。",
+            ALREADY_REPORTED: "同一内容已有待处理的提交。",
+            REPORT_LIMIT: "本小时提交次数已达上限，请稍后再试。",
             OFFLINE: "当前只有本机功能可用，请先重新连接酒店。",
             OFFLINE_EXPIRED: "离线授权已过期，请联网复验。",
             OFFLINE_INTEGRITY: "离线包未通过校验，请联网重新下载。",

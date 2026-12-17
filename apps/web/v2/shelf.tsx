@@ -1,22 +1,41 @@
-import { Button, Field, Input, Select, Tab, TabList, Textarea } from "@fluentui/react-components";
+import { Button, Checkbox, SearchBox, Tab, TabList } from "@fluentui/react-components";
 import {
+  ArrowClockwiseRegular,
   ArrowDownRegular,
   ArrowDownloadRegular,
   ArrowLeftRegular,
   ArrowRightRegular,
+  ArrowSortRegular,
   ArrowUpRegular,
-  BookOpenRegular,
-  CopyRegular,
+  CheckmarkRegular,
+  ChevronLeftRegular,
+  ChevronRightRegular,
   GridRegular,
-  SearchRegular,
+  ReOrderDotsVerticalRegular,
   StarFilled,
   StarRegular,
+  WarningRegular,
 } from "@fluentui/react-icons";
-import { useEffect, useState } from "react";
-import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
+import {
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { type Account, client } from "../../../platform/sdk/src/client";
+import type { Environment } from "../../../platform/sdk/src/index";
+import { type Dream, Icon, Landscape, motif } from "./ShelfArtwork";
+import { assess } from "./ShelfCompatibility";
+import { Details, dayText } from "./ShelfDetails";
 import { rpc, windowsClient } from "./connection";
+import { environment } from "./environment";
 import { type Launcher, canSave, saveShortcut } from "./launch";
-import { Permission, supported } from "./runtime";
+import "./shelf.css";
+
 const api = client(rpc);
 type Props = {
   launcher: Launcher;
@@ -26,75 +45,262 @@ type Props = {
   lobby: boolean;
   visit: () => void;
 };
+const rankings = ["使用榜", "在线榜", "评分榜"];
+const pageSize = 24;
+type View = {
+  type: "main" | "directory" | "category" | "detail" | "chart";
+  query: string;
+  only: boolean;
+  rank: string;
+  index: number;
+  limit: number;
+  category?: string;
+  group?: string;
+  id?: string;
+};
+type Place = { view: View; top: number; focus: string };
+const first: View = {
+  type: "main",
+  query: "",
+  only: false,
+  rank: "使用榜",
+  index: 0,
+  limit: pageSize,
+};
+function score(x: Dream, key: string) {
+  return key === "使用榜" ? x.uses : key === "在线榜" ? x.online : (x.rating ?? 0);
+}
+function value(x: Dream, key: string) {
+  if (key === "使用榜") return `${x.uses.toLocaleString("zh-CN")} 人使用`;
+  if (key === "在线榜") return `${x.online.toLocaleString("zh-CN")} 人在线`;
+  return x.rating ? `${x.rating} 分` : "暂无评分";
+}
+function recent(a: Dream, b: Dream) {
+  return (
+    (Date.parse(b.published) || 0) - (Date.parse(a.published) || 0) || a.id.localeCompare(b.id)
+  );
+}
+const normalize = (v: string) => v.normalize("NFKC").trim().toLocaleLowerCase();
+const keyOf = (type: string, id: string) => `${type}/${id}`;
+function jump(container: HTMLElement, key: string, scroll = false) {
+  const controls = container.querySelectorAll<HTMLElement>("[data-shelf-key]");
+  const target = Array.from(controls).find(
+    (e) => e.dataset.shelfKey === key && !e.hasAttribute("disabled"),
+  );
+  const item = target ?? container.querySelector<HTMLElement>(".shelfAction, .shelfTop input");
+  item?.focus({ preventScroll: true });
+  if (scroll) item?.scrollIntoView({ block: "nearest" });
+}
+
 export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Props) {
-  const [items, set] = useState<Listing[]>([]);
-  const [filter, search] = useState("");
-  const [cat, choose] = useState("");
-  const [dir, toggle] = useState(false);
-  const [rank, sort] = useState("使用榜");
-  const [full, list] = useState<Listing | null>(null);
-  const [reviews, comments] = useState<{ score: number; text: string }[]>([]);
+  const [items, set] = useState<Dream[]>([]);
+  const [view, go] = useState<View>(first);
+  const [read, mark] = useState<"loading" | "ready" | "error">("loading");
   const [notice, tell] = useState("");
-  const [busy, load] = useState(true);
+  const [saving, wait] = useState(false);
+  const [organize, edit] = useState(false);
+  const [env, measure] = useState<Environment>();
+  const [target, highlight] = useState("");
+  const root = useRef<HTMLDivElement>(null);
+  const live = useRef(false);
+  const writing = useRef(false);
+  const request = useRef(0);
+  const drag = useRef<{ id: string; pointer: number; over: string } | undefined>(undefined);
+  const trail = useRef<Place[]>([]);
+  const nextFocus = useRef<{ top: number; focus: string } | undefined>(undefined);
+  const tabs = useId();
   const ids = account.favorites;
+  const offline = !!account.disconnected;
+  const detail = view.type === "detail";
+  const directory = view.type === "directory";
+  const chart = view.type === "chart";
+  const back = view.type !== "main";
+  const main = lobby && !back;
+  const query = normalize(view.query);
+  const favorites = useMemo(() => new Set(ids), [ids]);
+  const all = useMemo(() => new Map(items.map((x) => [x.id, x])), [items]);
+  const current = view.id ? all.get(view.id) : undefined;
+
+  const refresh = useCallback(async (initial = false) => {
+    const seq = ++request.current;
+    if (initial) mark("loading");
+    try {
+      const result = await api.catalog();
+      if (!live.current || seq !== request.current) return;
+      set(result.slice().sort(recent));
+      mark("ready");
+      if (initial) {
+        const path = new URLSearchParams(location.search).get("dream");
+        if (path) go({ ...first, type: "detail", id: path });
+      }
+    } catch (e) {
+      if (live.current && seq === request.current) {
+        if (initial) mark("error");
+        throw e;
+      }
+    }
+  }, []);
   useEffect(() => {
+    live.current = true;
+    run(() => refresh(true));
+    return () => {
+      live.current = false;
+      request.current++;
+    };
+  }, [run, refresh]);
+
+  useLayoutEffect(() => {
+    const pane = root.current?.closest<HTMLElement>(".desk");
+    if (!pane) return;
+    const host = environment(pane);
+    return host.listen(({ effectiveEnvironment }) => measure(effectiveEnvironment));
+  }, []);
+  // The surrounding portal owns scrolling. Save each level separately, including
+  // the exact source card (a dream can also occur on a chart and in the new list).
+  function forward(type: View["type"], focus: string, fields: Partial<View> = {}) {
+    const content = root.current?.closest("main");
+    trail.current.push({ view, top: content?.scrollTop ?? 0, focus });
+    nextFocus.current = { top: 0, focus: type === "detail" ? "nav" : "search" };
+    tell("");
+    go({ ...first, rank: view.rank, only: view.only, type, ...fields });
+  }
+  function returnToList() {
+    const last = trail.current.pop();
+    nextFocus.current = last ?? { top: 0, focus: "search" };
+    tell("");
+    go(last?.view ?? first);
+  }
+  useLayoutEffect(() => {
+    const node = root.current;
+    const position = nextFocus.current;
+    if (!node || !position) return;
+    nextFocus.current = undefined;
+    const main = node.closest("main");
+    if (main) main.scrollTop = position.top;
+    if (position.focus === "search") {
+      // Keep the directory/back command under the pointer on touchscreens.
+      jump(node, "nav");
+    } else jump(node, position.focus);
+  });
+  function patch(state: Partial<View>) {
+    go((v) => ({ ...v, ...state }));
+    tell("");
+  }
+  function updateQuery(q: string) {
+    patch({ query: q, index: 0, limit: pageSize });
+  }
+  const fits = useMemo(
+    () => new Map(items.map((item) => [item.id, env ? assess(item, env) : {}])),
+    [items, env],
+  );
+  const match = (v: string) => normalize(v).includes(query);
+  const eligible = items.filter((x) => !view.only || !fits.get(x.id)?.blocked);
+  const visible = eligible.filter(
+    (x) =>
+      (!view.category ||
+        (x.category === view.category && (x.group?.trim() || "") === view.group)) &&
+      match(`${x.title} ${x.summary} ${x.category}`),
+  );
+  const pinned = ids.flatMap((id) => {
+    const x = all.get(id);
+    return x && match(`${x.title} ${x.summary} ${x.category}`) ? [x] : [];
+  });
+  const ranked = visible
+    .filter((x) => score(x, view.rank) > 0)
+    .sort((a, b) => score(b, view.rank) - score(a, view.rank) || recent(a, b));
+  const curated = visible.filter((v) => v.recommended);
+  const groups = new Map<string, Map<string, { entry: Dream; count: number }>>();
+  if (directory) {
+    for (const item of eligible) {
+      const group = item.group?.trim() || "";
+      if (!match(item.category) && !match(group)) continue;
+      let types = groups.get(group);
+      if (!types) {
+        types = new Map();
+        groups.set(group, types);
+      }
+      const current = types.get(item.category);
+      if (current) current.count++;
+      else types.set(item.category, { entry: item, count: 1 });
+    }
+  }
+  const categories = Array.from(groups).sort(([a], [b]) => a.localeCompare(b, "zh-CN"));
+  const count = categories.reduce((n, [, types]) => n + types.size, 0);
+  async function syncOrder() {
+    const fresh = await api.account();
+    if (live.current && fresh.id === account.id && fresh.instance === account.instance) {
+      if (!fresh.favorites.length) edit(false);
+      onAccount(fresh);
+    }
+  }
+  function save(next: string[], text: string, focus?: string) {
+    if (offline || writing.current) return;
+    writing.current = true;
+    wait(true);
+    tell("正在保存收藏…");
     run(async () => {
       try {
-        const apps = await api.catalog();
-        set(apps);
-        const path = new URLSearchParams(location.search).get("dream");
-        if (path) list(apps.find((x) => x.id === path) ?? null);
+        const response = await api.favorites(next, account.revision);
+        if (!live.current) return;
+        if (!next.length) edit(false);
+        onAccount({ ...account, ...response, favorites: next });
+        tell(text);
+        if (focus)
+          requestAnimationFrame(() => {
+            if (root.current) jump(root.current, focus, true);
+          });
+      } catch (err) {
+        if (!live.current) return;
+        try {
+          await syncOrder();
+          if (live.current) tell("已重新读取收藏，请核对最新顺序。");
+        } catch (failure) {
+          if (live.current) tell("收藏保存结果尚未确认，请重新打开我的美梦。");
+          throw failure;
+        }
+        if (!(err instanceof Error) || err.message !== "WRITE_CONFLICT") throw err;
       } finally {
-        load(false);
+        writing.current = false;
+        if (live.current) wait(false);
       }
     });
-  }, [run]);
-  useEffect(() => {
-    if (!full) return;
-    let live = true;
-    comments([]);
-    run(async () => {
-      const v = await api.reviews(full.id);
-      if (live) comments(v);
-    });
-    return () => {
-      live = false;
-    };
-  }, [full, run]);
-  const match = (v: string) => v.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase());
-  const visible = items.filter(
-    (x) => match(`${x.title} ${x.summary}`) && (!cat || x.category === cat),
-  );
-  const pinned = ids
-    .map((id) => visible.find((x) => x.id === id))
-    .filter((x): x is Listing => Boolean(x));
-  const save = (next: string[]) =>
-    run(async () => {
-      const response = await api.favorites(next, account.revision);
-      onAccount({ ...account, ...response, favorites: next });
-    });
-  function move(id: string, offset: number) {
-    const next = ids.slice();
-    const i = ids.indexOf(id);
-    next.splice(i, 1);
-    next.splice(i + offset, 0, id);
-    save(next);
   }
-  function star(x: Listing) {
-    if (account.disconnected) return null;
-    const selected = ids.includes(x.id);
+  function move(id: string, over: string) {
+    if (!organize || query || saving || offline || id === over) return;
+    const after = ids.indexOf(over);
+    const from = ids.indexOf(id);
+    if (from < 0 || after < 0) return;
+    const next = ids.slice();
+    next.splice(from, 1);
+    next.splice(after, 0, id);
+    save(next, `已将「${all.get(id)?.title}」移到第 ${after + 1} 位。`, keyOf("move", id));
+  }
+  function star(x: Dream, button = false) {
+    if (offline) return null;
+    const selected = favorites.has(x.id);
+    const verb = selected ? "取消收藏" : "收藏";
     return (
       <Button
-        appearance="subtle"
-        aria-pressed={selected}
-        aria-label={(selected ? "取消收藏" : "收藏") + x.title}
+        className="shelfStar"
+        data-favorite={selected}
+        appearance={button ? "secondary" : "subtle"}
+        aria-label={verb + x.title}
+        title={verb}
         icon={selected ? <StarFilled /> : <StarRegular />}
-        onClick={() => save(selected ? ids.filter((y) => y !== x.id) : [...ids, x.id])}
-      />
+        disabled={saving}
+        onClick={() =>
+          save(
+            selected ? ids.filter((i) => i !== x.id) : [...ids, x.id],
+            selected ? `已取消收藏「${x.title}」。` : `已将「${x.title}」加入我的美梦。`,
+          )
+        }
+      >
+        {button ? verb : undefined}
+      </Button>
     );
   }
-  function shortcut(x: Listing, compact = false) {
-    if (!canSave()) return compact ? null : <p>当前环境暂不支持创建系统快捷方式。</p>;
+  function shortcut(x: Dream, compact = false) {
+    if (!canSave()) return compact ? null : <small>当前环境暂不支持创建系统快捷方式。</small>;
     return (
       <Button
         icon={<ArrowDownloadRegular />}
@@ -103,7 +309,8 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         title={windowsClient ? "在桌面创建快捷方式" : "下载 Windows 网址快捷方式"}
         onClick={() =>
           run(async () => {
-            tell(await saveShortcut(x, account));
+            const msg = await saveShortcut(x, account);
+            if (live.current) tell(msg);
           })
         }
       >
@@ -111,221 +318,513 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
       </Button>
     );
   }
-  function card(x: Listing) {
-    const i = ids.indexOf(x.id);
+  function condition(x: Dream) {
+    const state = fits.get(x.id);
+    if (state?.blocked)
+      return (
+        <span className="shelfWarning">
+          <WarningRegular aria-hidden="true" />
+          {state.blocked}
+        </span>
+      );
+    if (state?.hint) return <span className="shelfHint">{state.hint}</span>;
+    return null;
+  }
+  function openDetails(x: Dream, source: string) {
+    return {
+      "data-shelf-key": keyOf(source, x.id),
+      onClick: () => forward("detail", keyOf(source, x.id), { id: x.id }),
+    };
+  }
+  function card(x: Dream, index: number, source: "listing" | "rank" | "new") {
     return (
-      <div key={x.id} className="dream">
-        <button type="button" onClick={() => list(x)}>
-          <span className="tile">
-            <BookOpenRegular />
+      <div key={x.id} className="dream shelfCard">
+        <button type="button" {...openDetails(x, source)}>
+          <span className="shelfStamp">
+            <Icon item={x} />
+            {source === "rank" && (
+              <span className="shelfNumber" data-rank={index + 1}>
+                {index + 1}
+              </span>
+            )}
           </span>
-          <span>
-            <strong>{x.title}</strong>
-            <small>{x.summary}</small>
-            {!supported(x) && <small>当前设备暂不支持打开</small>}
-            {lobby && rank === "在线榜" && x.online > 0 && <small>{x.online} 人在线</small>}
-            <small>
-              {x.category} · {x.rating ? `${x.rating} 分` : "暂无评分"}
-            </small>
+          <span className="shelfText">
+            <strong dir="auto">{x.title}</strong>
+            <span className="shelfSummary" dir="auto">
+              {x.summary}
+            </span>
+            <span className="shelfMeta">
+              {source === "rank"
+                ? value(x, view.rank)
+                : source === "new" && dayText(x.published)
+                  ? `${dayText(x.published)} 上架`
+                  : `${x.category} · ${value(x, "评分榜")}`}
+            </span>
+            {condition(x)}
           </span>
         </button>
         {star(x)}
-        {!lobby && !account.disconnected && (
-          <div className="row">
-            {shortcut(x, true)}
+      </div>
+    );
+  }
+  function feature(x: Dream, coast = false) {
+    return (
+      <div className="dream shelfFeature" key={x.id} data-symbol={motif(x.title + x.category)}>
+        <button type="button" {...openDetails(x, "featured")}>
+          <Landscape coast={coast} />
+          <span className="shelfLead">
+            <span className="shelfHeroTitle">
+              <Icon item={x} />
+              <strong dir="auto">{x.title}</strong>
+            </span>
+            <span className="shelfSummary" dir="auto">
+              {x.summary}
+            </span>
+            {condition(x)}
+            <span className="shelfLink">
+              查看详情 <ArrowRightRegular aria-hidden="true" />
+            </span>
+          </span>
+        </button>
+        {star(x)}
+      </div>
+    );
+  }
+  function over(e: PointerEvent<HTMLButtonElement>) {
+    const picked = drag.current;
+    if (!picked || picked.pointer !== e.pointerId) return;
+    const node = document
+      .elementFromPoint(e.clientX, e.clientY)
+      ?.closest<HTMLElement>("[data-place]");
+    picked.over = node?.dataset.place ?? "";
+    highlight(picked.over);
+  }
+  function drop(e: PointerEvent<HTMLButtonElement>) {
+    const picked = drag.current;
+    if (!picked || picked.pointer !== e.pointerId) return;
+    over(e);
+    drag.current = undefined;
+    highlight("");
+    move(picked.id, picked.over);
+  }
+  function home(x: Dream) {
+    const i = pinned.indexOf(x);
+    const shift = (by: number) => move(x.id, pinned[i + by]?.id ?? "");
+    return (
+      <div key={x.id} data-place={x.id} data-target={x.id === target} className="dream shelfSaved">
+        <button type="button" {...openDetails(x, "saved")}>
+          <Icon item={x} />
+          <strong dir="auto">{x.title}</strong>
+          {condition(x)}
+        </button>
+        {organize && (
+          <div className="shelfMove">
             <Button
+              appearance="subtle"
               icon={<ArrowUpRegular />}
-              appearance="subtle"
               aria-label={`前移${x.title}`}
-              disabled={i === 0}
-              onClick={() => move(x.id, -1)}
+              disabled={saving || i === 0}
+              onClick={() => shift(-1)}
             />
             <Button
-              icon={<ArrowDownRegular />}
               appearance="subtle"
+              icon={<ArrowDownRegular />}
               aria-label={`后移${x.title}`}
-              disabled={i === ids.length - 1}
-              onClick={() => move(x.id, 1)}
+              disabled={saving || i === pinned.length - 1}
+              onClick={() => shift(1)}
             />
+            <Button
+              appearance="subtle"
+              className="shelfDrag"
+              icon={<ReOrderDotsVerticalRegular />}
+              data-shelf-key={keyOf("move", x.id)}
+              disabled={saving}
+              aria-label={`移动${x.title}`}
+              title="拖动排序，或按方向键移动"
+              onPointerDown={(e) => {
+                if (!e.isPrimary || e.button !== 0 || saving) return;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                drag.current = { id: x.id, over: x.id, pointer: e.pointerId };
+              }}
+              onPointerMove={over}
+              onPointerUp={drop}
+              onLostPointerCapture={() => {
+                drag.current = undefined;
+                highlight("");
+              }}
+              onKeyDown={(e) => {
+                if (!["ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight"].includes(e.key)) return;
+                e.preventDefault();
+                shift(e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1);
+              }}
+              onClick={(e) => {
+                if (!e.detail) tell("按方向键移动，或使用前移和后移按钮。");
+              }}
+            />
+            {shortcut(x, true)}
+            {star(x)}
           </div>
         )}
       </div>
     );
   }
-  const categories = Array.from(new Set(items.map((x) => x.category))).sort();
-  const ranked =
-    rank === "在线榜"
-      ? visible.filter((x) => x.online > 0).sort((a, b) => b.online - a.online)
-      : visible
-          .filter((x) => (rank === "使用榜" ? x.uses : x.rating))
-          .sort((a, b) =>
-            rank === "使用榜" ? b.uses - a.uses : Number(b.rating) - Number(a.rating),
-          );
-  if (full)
+
+  function grid(list: Dream[], source: "listing" | "rank" | "new") {
     return (
-      <div className="stack">
-        <div className="row">
-          <Button icon={<ArrowLeftRegular />} onClick={() => list(null)}>
-            返回
-          </Button>
-          <h2>{full.title}</h2>
-          {star(full)}
+      <>
+        <div className="shelfGrid">
+          {list.slice(0, view.limit).map((x, i) => card(x, i, source))}
         </div>
-        <p>{full.summary}</p>
-        <p>
-          {full.category} · {full.version}
-        </p>
-        <Button
-          icon={<CopyRegular />}
-          onClick={() =>
-            run(async () => {
-              const url = new URL(location.origin + location.pathname);
-              url.searchParams.set("dream", full.id);
-              await navigator.clipboard.writeText(url.href);
-              tell("已复制梦境详情链接");
-            })
-          }
-        >
-          复制梦境链接
-        </Button>
-        <output>{notice}</output>
-        {shortcut(full)}
-        <Permission entry={full} launcher={launcher} run={run} />
-        {!account.disconnected && (
-          <form
-            className="stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const data = new FormData(e.currentTarget);
-              run(async () => {
-                await api.review(full.id, String(data.get("text")), Number(data.get("score")));
-                comments(await api.reviews(full.id));
-              });
-            }}
-          >
-            <Field label="评分">
-              <Select name="score">
-                {[5, 4, 3, 2, 1].map((v) => (
-                  <option key={v} value={v}>
-                    {v} 分
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="我的评论">
-              <Textarea name="text" required maxLength={500} />
-            </Field>
-            <Button type="submit">提交评价</Button>
-          </form>
+        {list.length > view.limit && (
+          <Button appearance="subtle" onClick={() => patch({ limit: view.limit + pageSize })}>
+            显示更多（还有 {list.length - view.limit} 个）
+          </Button>
         )}
-        {reviews.map((v, i) => (
-          <article className="panel" key={String(i) + v.text}>
-            {v.score} 分　{v.text}
-          </article>
-        ))}
+      </>
+    );
+  }
+  function noResults() {
+    return (
+      <div className="shelfEmpty">
+        <div className="shelfHeading">
+          <h2>没有符合条件的梦境</h2>
+          {lobby && filterOnly}
+        </div>
+        {(query || view.only) && (
+          <Button onClick={() => patch({ only: false, query: "", limit: pageSize })}>
+            清除筛选
+          </Button>
+        )}
       </div>
     );
-  return (
-    <div className="stack">
-      <div className="row search">
-        <Input
-          value={filter}
-          onChange={(e) => search(e.target.value)}
-          contentBefore={<SearchRegular />}
-          placeholder={dir ? "搜索类型" : "搜索梦境"}
-          aria-label="搜索"
-        />
-        {lobby && (
-          <Button
-            className="directory"
-            icon={dir || cat ? <ArrowLeftRegular /> : <GridRegular />}
-            onClick={() => {
-              if (cat) {
-                choose("");
-                toggle(true);
-              } else toggle(!dir);
-              search("");
-            }}
-          >
-            {dir || cat ? "返回" : "类型目录"}
-          </Button>
-        )}
-      </div>
-      {busy ? (
-        <output>正在读取梦境…</output>
-      ) : dir ? (
-        <>
-          <h2>类型目录</h2>
-          <div className="cards">
-            {categories.filter(match).map((v) => (
-              <Button
-                key={v}
-                onClick={() => {
-                  choose(v);
-                  toggle(false);
-                  search("");
-                }}
-              >
-                {v}
-              </Button>
-            ))}
-          </div>
-          {!categories.length && <p>暂无可选类型。</p>}
-        </>
-      ) : !lobby ? (
-        <>
-          <output>{notice}</output>
-          {pinned.length ? (
-            <>
-              <div className="cards front">{pinned.slice(0, 3).map(card)}</div>
-              {pinned.length > 3 && (
-                <>
-                  <h2>其他收藏</h2>
-                  <div className="cards">{pinned.slice(3).map(card)}</div>
-                </>
-              )}
-            </>
-          ) : (
-            <section className="empty">
-              <h2>{filter ? "没有匹配的美梦" : "这里等着你的第一个美梦"}</h2>
-              <p>把喜欢的梦境收藏在这里，前三个会排在前排。</p>
-              <Button
-                appearance="primary"
-                iconPosition="after"
-                icon={<ArrowRightRegular />}
-                onClick={visit}
-              >
-                去梦境大厅
-              </Button>
-            </section>
+  }
+  function mine() {
+    if (!pinned.length) {
+      if (query) return noResults();
+      return (
+        <section className="shelfEmpty shelfWelcome">
+          <Landscape />
+          <h2>{offline ? "这里没有可离线使用的梦境" : "这里等着你的第一个美梦"}</h2>
+          <p>
+            {offline
+              ? "连接酒店，下载支持离线使用的梦境。"
+              : "在梦境大厅点亮星标，最先收藏的三个梦境会坐在前排。"}
+          </p>
+          {!offline && (
+            <Button
+              appearance="primary"
+              iconPosition="after"
+              icon={<ArrowRightRegular />}
+              onClick={visit}
+            >
+              去梦境大厅
+            </Button>
           )}
-        </>
-      ) : cat || filter ? (
-        <>
-          <h2>{cat || "搜索结果"}</h2>
-          <div className="cards">{visible.map(card)}</div>
-          {!visible.length && <p>没有符合条件的梦境。</p>}
-        </>
-      ) : (
-        <>
-          <h2>精选梦境</h2>
-          <div className="cards front">{visible.filter((x) => x.recommended).map(card)}</div>
-          {!visible.some((x) => x.recommended) && <p>酒店还没有推荐梦境。</p>}
-          <TabList selectedValue={rank} onTabSelect={(_, v) => sort(String(v.value))}>
-            {["使用榜", "在线榜", "评分榜"].map((v) => (
-              <Tab value={v} key={v}>
-                {v}
+        </section>
+      );
+    }
+    return (
+      <section className="shelfSection">
+        <div className="shelfHeading">
+          <h2>
+            {offline ? "已下载的梦境" : query ? "搜索结果" : "收藏的梦境"}{" "}
+            <span className="shelfCount">{pinned.length}</span>
+          </h2>
+          {organize && <small>拖动手柄，或使用方向键移动</small>}
+        </div>
+        <div className="shelfSavedGrid shelfFront" data-reorder={organize}>
+          {pinned.slice(0, 3).map(home)}
+        </div>
+        {pinned.length > 3 && (
+          <>
+            <h2 className="shelfMore">{offline || query ? "更多梦境" : "其他收藏"}</h2>
+            <div className="shelfSavedGrid" data-reorder={organize}>
+              {pinned.slice(3).map(home)}
+            </div>
+          </>
+        )}
+      </section>
+    );
+  }
+  function directoryPage() {
+    return (
+      <section className="shelfSection">
+        <div className="shelfHeading">
+          <h2>
+            类型目录 <span className="shelfCount">{count} 个类型</span>
+          </h2>
+          {filterOnly}
+        </div>
+        {categories.map(([group, types]) => (
+          <div className="shelfTypes" key={group}>
+            {(group || categories.length > 1) && <h3 dir="auto">{group || "其他类型"}</h3>}
+            <div className="shelfTypeGrid">
+              {Array.from(types)
+                .sort(([a], [b]) => a.localeCompare(b, "zh-CN"))
+                .map(([name, { entry, count }]) => {
+                  const key = keyOf(group, name);
+                  return (
+                    <button
+                      key={name}
+                      type="button"
+                      data-shelf-key={key}
+                      onClick={() => forward("category", key, { category: name, group })}
+                    >
+                      <Icon item={{ ...entry, title: name, icon: undefined }} />
+                      <span>
+                        <strong dir="auto">{name}</strong>
+                        <small>{count} 个梦境</small>
+                      </span>
+                      <ChevronRightRegular aria-hidden="true" />
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+        ))}
+        {!count && (
+          <div className="shelfEmpty">
+            <p>{query ? "没有匹配的类型。" : "暂无可选类型。"}</p>
+            {(query || view.only) && (
+              <Button onClick={() => patch({ query: "", only: false })}>清除筛选</Button>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
+  function charts() {
+    return (
+      <section className="shelfSection">
+        {chart && (
+          <div className="shelfHeading">
+            <h2>完整榜单</h2>
+            {filterOnly}
+          </div>
+        )}
+        <div className="shelfTabs">
+          <TabList
+            aria-label="梦境榜单"
+            selectedValue={view.rank}
+            selectTabOnFocus
+            onTabSelect={(_, v) => patch({ rank: String(v.value), limit: pageSize })}
+          >
+            {rankings.map((name, i) => (
+              <Tab
+                id={`${tabs}-tab-${i}`}
+                aria-controls={`${tabs}-panel-${i}`}
+                key={name}
+                value={name}
+              >
+                {name}
               </Tab>
             ))}
           </TabList>
-          <div className="cards">{ranked.slice(0, 3).map(card)}</div>
-          {!ranked.length && (
-            <small>{rank === "在线榜" ? "最近 90 秒暂无在线旅者。" : "暂无排名。"}</small>
+          {!chart && (
+            <Button
+              appearance="subtle"
+              data-shelf-key="chart"
+              icon={<ChevronRightRegular />}
+              iconPosition="after"
+              onClick={() => forward("chart", "chart")}
+            >
+              完整榜单
+            </Button>
           )}
-          <h2>新梦境</h2>
-          <div className="cards">{visible.map(card)}</div>
-          {!visible.length && <p>还没有上架的梦境。</p>}
-        </>
+        </div>
+        {rankings.map((name, i) => (
+          <div
+            key={name}
+            role="tabpanel"
+            id={`${tabs}-panel-${i}`}
+            aria-labelledby={`${tabs}-tab-${i}`}
+            hidden={view.rank !== name}
+          >
+            {name === view.rank &&
+              (ranked.length ? (
+                grid(chart ? ranked : ranked.slice(0, 3), "rank")
+              ) : (
+                <p>
+                  {name === "在线榜"
+                    ? "最近 90 秒暂无在线旅者。"
+                    : name === "使用榜"
+                      ? "还没有使用记录。"
+                      : "还没有旅者评分。"}
+                </p>
+              ))}
+          </div>
+        ))}
+        {chart && (
+          <details className="shelfInfo">
+            <summary>榜单说明</summary>
+            <p>
+              使用榜按历来使用过梦境的旅者数排序。在线榜统计最近 90
+              秒内活跃的旅者。两榜均按账号去重。评分榜使用每位旅者的最新评分计算平均分，保留一位小数。
+            </p>
+            <p>
+              相同数值按最近上架优先，再按梦境编号排序。上架日期使用协调世界时（UTC）。榜单依据本次读取的大厅数据生成。
+            </p>
+          </details>
+        )}
+      </section>
+    );
+  }
+  const filterOnly = !offline && (
+    <div className="shelfOnly">
+      <Checkbox
+        label="仅看可用"
+        checked={view.only}
+        onChange={(_, v) => patch({ only: v.checked === true, index: 0, limit: pageSize })}
+      />
+    </div>
+  );
+  function hall() {
+    if (!items.length)
+      return (
+        <div className="shelfEmpty">
+          <h2>还没有上架的梦境</h2>
+        </div>
+      );
+    if (!visible.length) return noResults();
+    if (chart) return charts();
+    if (offline || query || view.category) {
+      return (
+        <section className="shelfSection">
+          <div className="shelfHeading">
+            <h2>
+              {view.category ?? (query ? "搜索结果" : "已下载的梦境")}{" "}
+              <span className="shelfCount">{visible.length}</span>
+            </h2>
+            {filterOnly}
+          </div>
+          {grid(visible, "listing")}
+        </section>
+      );
+    }
+    const selected = view.index % (curated.length || 1);
+    const cycle = (n: number) => patch({ index: (selected + n + curated.length) % curated.length });
+    return (
+      <>
+        <section className="shelfSection">
+          <div className="shelfHeading">
+            <h2>精选梦境</h2>
+            {filterOnly}
+            {curated.length > 1 && (
+              <div className="shelfPages">
+                <Button
+                  icon={<ChevronLeftRegular />}
+                  aria-label="上一项精选"
+                  onClick={() => cycle(-1)}
+                />
+                <Button
+                  icon={<ChevronRightRegular />}
+                  aria-label="下一项精选"
+                  onClick={() => cycle(1)}
+                />
+              </div>
+            )}
+          </div>
+          {curated.length ? (
+            <div className="shelfFeatures" aria-live="polite">
+              {feature(curated[selected]!)}
+              {curated.length > 1 && feature(curated[(selected + 1) % curated.length]!, true)}
+            </div>
+          ) : (
+            <p>酒店还没有推荐梦境。</p>
+          )}
+        </section>
+        {charts()}
+        <section className="shelfSection">
+          <div className="shelfHeading">
+            <h2>新梦境</h2>
+            <small>最新上架优先</small>
+          </div>
+          {grid(visible, "new")}
+        </section>
+      </>
+    );
+  }
+  const placeholder = directory ? "搜索类型或分组" : lobby ? "搜索梦境" : "搜索收藏";
+  return (
+    <div className="dreamShelf" ref={root} data-page={view.type}>
+      <div className="shelfTop">
+        {!detail && (
+          <SearchBox
+            value={view.query}
+            appearance="filled-lighter"
+            onChange={(_, v) => updateQuery(v.value)}
+            placeholder={placeholder}
+            disabled={organize}
+            dismiss={{ title: "清除搜索" }}
+            aria-label="搜索"
+          />
+        )}
+        {back || main ? (
+          <Button
+            className="shelfAction"
+            data-shelf-key="nav"
+            icon={back ? <ArrowLeftRegular /> : <GridRegular />}
+            onClick={() => (back ? returnToList() : forward("directory", "nav"))}
+          >
+            {back ? "返回" : "类型目录"}
+          </Button>
+        ) : (
+          !offline &&
+          !!ids.length && (
+            <Button
+              className="shelfAction"
+              data-shelf-key="nav"
+              icon={organize ? <CheckmarkRegular /> : <ArrowSortRegular />}
+              onClick={() => {
+                edit(!organize);
+                updateQuery("");
+              }}
+            >
+              {organize ? "完成" : "整理"}
+            </Button>
+          )
+        )}
+      </div>
+      <output className="shelfNotice">{notice}</output>
+      {read === "loading" ? (
+        <output>正在读取梦境…</output>
+      ) : read === "error" ? (
+        <div className="shelfEmpty">
+          <h2>暂时无法读取梦境</h2>
+          <Button icon={<ArrowClockwiseRegular />} onClick={() => run(() => refresh(true))}>
+            重新读取
+          </Button>
+        </div>
+      ) : detail ? (
+        current ? (
+          <Details
+            item={current}
+            key={current.id}
+            offline={offline}
+            launcher={launcher}
+            run={run}
+            actions={
+              <>
+                {star(current, true)}
+                {shortcut(current)}
+              </>
+            }
+            blocked={fits.get(current.id)?.blocked}
+            hint={fits.get(current.id)?.hint}
+            refresh={refresh}
+          />
+        ) : (
+          <div className="shelfEmpty">
+            <h2>找不到这个梦境</h2>
+            <p>它可能已下架，或当前酒店未开放。</p>
+          </div>
+        )
+      ) : !lobby ? (
+        mine()
+      ) : directory ? (
+        directoryPage()
+      ) : (
+        hall()
       )}
     </div>
   );

@@ -90,6 +90,7 @@ function features(entry: Listing) {
   if (entry.manifest.localModule === true) caps.push("localCompute");
   if (entry.manifest.playsAudio === true) caps.push("mediaPlayback");
   if (requirements(entry)?.localState) caps.push("localState");
+  if (entry.manifest.managedRecords === true) caps.push("read", "write");
   return caps;
 }
 function authorized(entry: Listing, grants: string[]) {
@@ -98,10 +99,12 @@ function authorized(entry: Listing, grants: string[]) {
 export function Permission({
   entry,
   launcher,
+  disabledReason,
   run,
 }: {
   entry: Listing;
   launcher: Launcher;
+  disabledReason?: string;
   run: (fn: () => Promise<unknown>) => void;
 }) {
   const [grants, set] = useState<string[] | null>(null);
@@ -154,9 +157,13 @@ export function Permission({
     <section className="stack panel">
       <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
+      {entry.manifest.managedRecords === true && (
+        <p>允许此版本在酒店读取和保存梦境记录。共享范围由记录所有者和梦境规则共同限定。</p>
+      )}
       {entry.manifest.localModule === true && (
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
+      {disabledReason && <output>{disabledReason}</output>}
       {storage && (
         <p>
           {native
@@ -181,7 +188,7 @@ export function Permission({
       <div className="row">
         <Button
           appearance="primary"
-          disabled={!grants || busy || (!!storage && !native)}
+          disabled={!grants || busy || !!disabledReason || (!!storage && !native)}
           onClick={() => update(true)}
         >
           {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}

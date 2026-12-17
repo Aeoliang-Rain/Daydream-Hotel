@@ -22,6 +22,9 @@ export interface Account {
   channel: string;
 }
 export interface Listing {
+  detailsAvailable?: boolean;
+  group?: string | null;
+  icon?: string | null;
   id: string;
   title: string;
   summary: string;
@@ -77,7 +80,20 @@ export function client(call: Transport = rpc) {
     catalog: () => call<Listing[]>("catalog"),
     favorites: (ids: string[], revision: number) =>
       call<{ revision: number }>("favorites", { ids, revision }),
-    reviews: (dream: string) => call<{ text: string; score: number }[]>("reviews", { dream }),
-    review: (dream: string, text: string, score: number) => call("review", { dream, text, score }),
+    reviews: (dream: string) =>
+      call<
+        {
+          id: string;
+          text: string;
+          score: number;
+          revision: number;
+          updated: string;
+          mine: boolean;
+          hidden: boolean;
+        }[]
+      >("reviews", { dream }),
+    review: (dream: string, text: string, score: number, revision = 0) =>
+      call("review", { dream, text, score, revision }),
+    deleteReview: (dream: string, revision: number) => call("deleteReview", { dream, revision }),
   };
 }

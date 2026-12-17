@@ -274,6 +274,10 @@ try {
   await rpc("favorites", { ids: [], revision: 0 }, "traveler", 409);
   await rpc("review", { dream, score: 4, text: "好" });
   assert.equal((await rpc("reviews", { dream }))[0].score, 4);
+  if (!preview) {
+    const { verifyListing } = await import("./verify-listing.mjs");
+    await verifyListing({ rpc, db, dream });
+  }
   const data = {
     dream,
     version,
@@ -519,33 +523,39 @@ try {
   assert.doesNotMatch(await policy("/"), /unsafe-eval/);
   assert.equal((await fetch(`${backend}/daydream.volume`)).status, 404);
   console.log("Worker CSP and separate web root OK");
-  async function installProgram(radio = false, notes = false) {
-    const folder = notes ? "notes" : radio ? "radio" : "manual";
+  async function installProgram(radio = false, notes = false, points = false) {
+    const folder = points ? "points" : notes ? "notes" : radio ? "radio" : "manual";
     const read = (name) =>
       JSON.parse(readFileSync(new URL(`./examples/${folder}/${name}`, import.meta.url), "utf8"));
     const pkg = read("dream.json");
     const sum = read("dream.lock.json").packageManifestDigest;
-    const source = notes
-      ? "https://github.com/example/field-notes"
-      : radio
-        ? "https://github.com/example/radio"
-        : "https://github.com/example/standalone-manual";
-    const revision = notes
-      ? "a3".repeat(32)
-      : radio
-        ? "b481363c3505c12bc1f53b532924743eb8ea9ef972392108b1803894edc5f0b9"
-        : "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
+    const source = points
+      ? "https://github.com/example/rewards"
+      : notes
+        ? "https://github.com/example/field-notes"
+        : radio
+          ? "https://github.com/example/radio"
+          : "https://github.com/example/standalone-manual";
+    const revision = points
+      ? "a4".repeat(32)
+      : notes
+        ? "a3".repeat(32)
+        : radio
+          ? "b481363c3505c12bc1f53b532924743eb8ea9ef972392108b1803894edc5f0b9"
+          : "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
     const { id: dream } = await rpc(
       "create",
       {
-        slug: notes ? "field-notes" : radio ? "cloud-radio" : "manual",
-        summary: notes
-          ? "在本机收藏一小段时光。"
-          : radio
-            ? "让本机的音乐随你同行。"
-            : "通过独立项目打包的说明书",
+        slug: points ? "rewards" : notes ? "field-notes" : radio ? "cloud-radio" : "manual",
+        summary: points
+          ? "领取每天的奖励。"
+          : notes
+            ? "在本机收藏一小段时光。"
+            : radio
+              ? "让本机的音乐随你同行。"
+              : "通过独立项目打包的说明书",
         category: radio ? "音乐" : "阅读",
-        title: notes ? "窗边便笺" : radio ? "云海随身听" : "旅者说明书",
+        title: points ? "晨光积分" : notes ? "窗边便笺" : radio ? "云海随身听" : "旅者说明书",
         source,
       },
       "studio",
@@ -568,6 +578,10 @@ try {
     return { dream, revision, sum, pkg };
   }
   if (!preview) {
+    const { verifyRecords } = await import("./verify-records.mjs");
+    await verifyRecords({ rpc, db, builder, instance });
+    const { verifyFunctions } = await import("./verify-functions.mjs");
+    await verifyFunctions({ rpc, db, builder, instance });
     const radio = await installProgram(true);
     const local = {
       dream: radio.dream,
@@ -721,6 +735,10 @@ try {
     ]);
     await rpc("publish", { dream: almanac, digest: sum, policy: "compatible" }, "studio");
     if (programTest) {
+      const initial = await rpc("functionPolicy", {}, "admin");
+      assert.equal(initial.enabled, false);
+      await rpc("setFunctionPolicy", { ...initial, enabled: true }, "admin");
+      await installProgram(false, false, true);
       await installProgram(true);
       const { sum, revision } = await installProgram();
       assert.match(await policy("/device/program.worker.js"), /'wasm-unsafe-eval'/);

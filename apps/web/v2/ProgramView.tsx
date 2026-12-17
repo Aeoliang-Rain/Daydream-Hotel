@@ -1,6 +1,7 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import type { Listing } from "../../../platform/sdk/src/client";
+import { cloudFunctions } from "../../../platform/sdk/src/functions";
 import {
   type Action,
   type Layer,
@@ -11,6 +12,8 @@ import {
   bytes,
   checkFields,
 } from "../../../platform/sdk/src/program";
+import type { RecordContext } from "../../../platform/sdk/src/records";
+import { FunctionConsent, cloudActions } from "./CloudPanel";
 import { rpc } from "./connection";
 import { environment } from "./environment";
 
@@ -113,7 +116,7 @@ type Props = {
   entry: Listing;
   program: Program;
   local?: LocalBinding;
-  identity: Record<string, unknown>;
+  identity: RecordContext & Record<string, unknown>;
   quit: () => void;
   renew: () => Promise<void>;
 };
@@ -143,6 +146,8 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
   }, [source]);
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
+  const [cloudNote, say] = useState("");
+  const [checked, stamp] = useState(0);
   const [screen, show] = useState<ViewModel>();
   const [error, report] = useState("");
   const [busy, wait] = useState(true);
@@ -165,6 +170,9 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       return;
     }
     const info = environment(node);
+    say("");
+    const eligible = cloudActions(program, selected);
+    const remote = cloudFunctions(rpc, actions.current.identity, selected);
     void retry;
     const frontend = new ModuleChannel();
     const context = actions.current.identity;
@@ -235,6 +243,49 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       const { call, state: next } = reply as Transition;
       if (next !== undefined) state = next;
       if (!call) return;
+      const action = eligible.find((a) => a.name === call.name && a.version === call.version);
+      if (action) {
+        if (opening || !checkFields(action.input, call.input)) throw Error("OPERATION_DENIED");
+        say("");
+        let reply: Awaited<ReturnType<typeof remote.invoke>>;
+        try {
+          const consent = await remote.access(action.name, action.version);
+          if (!live || blocked) return;
+          if (!consent.enabled || !consent.allowed) {
+            say(consent.enabled ? "请先在上方允许此云函数。" : "酒店尚未开放这项能力。");
+            return;
+          }
+          reply = await remote.invoke(action.name, action.version, call.input);
+        } catch (e) {
+          if (live && !blocked) {
+            const code = e instanceof Error ? e.message : "";
+            say(
+              code === "FUNCTION_RATE_LIMIT" || code === "QUOTA_EXCEEDED"
+                ? "暂时达到调用上限，请稍后重试。"
+                : "无法确认结果。请先核对授权和账户记录，系统不会自动重试。",
+            );
+            await check();
+          }
+          return;
+        } finally {
+          if (live) stamp((n) => n + 1);
+        }
+        if (!live || blocked) return;
+        if (
+          reply.name !== action.name ||
+          reply.version !== action.version ||
+          !checkFields(action.output, reply.value)
+        )
+          throw Error("INVALID_OUTPUT");
+        const received = (await frontend.run("receive", [
+          { name: action.name, value: reply.value },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
       const spec = link?.actions.find((a) => a.name === call.name && a.version === call.version);
       if (
         !local ||
@@ -323,10 +374,13 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
           detach();
           return;
         }
-        if (layer?.allow?.length) {
-          await transition(await frontend.run("connect", [link?.actions, info.current()]), true);
-          if (!live) return;
-        }
+      }
+      if (layer.allow?.length && (link || eligible.length)) {
+        await transition(
+          await frontend.run("connect", [[...(link?.actions ?? []), ...eligible], info.current()]),
+          true,
+        );
+        if (!live) return;
       }
       active.current = draw;
       stop = info.listen(() => void draw());
@@ -366,6 +420,18 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
           </Select>
         </Field>
       )}
+      {selected &&
+        cloudActions(program, selected).map((a) => (
+          <FunctionConsent
+            key={`${selected}/${a.name}/${a.version}`}
+            source={selected}
+            spec={a}
+            identity={identity}
+            locked={busy || update.startsWith("需要")}
+            refresh={checked}
+          />
+        ))}
+      {cloudNote && <output>{cloudNote}</output>}
       {media && (
         <div className="stack">
           <div className="row">

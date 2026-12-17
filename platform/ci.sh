@@ -45,7 +45,7 @@ for channel in development stable; do
   cargo build --release --locked --offline --bins
   dir="$RUNNER_TEMP/daydream-$channel"
   mkdir "$dir"
-  for bin in hotel traveler studio admin identity; do
+  for bin in hotel traveler studio admin identity hotel-transfer; do
     install -m755 "$CARGO_TARGET_DIR/release/$bin" "$dir/$bin"
     if grep -aFq "$GITHUB_WORKSPACE/" "$dir/$bin"; then exit 1; fi
     ldd "$dir/$bin" | grep -v 'linux-vdso' > "$out/$channel-$bin.ldd"
@@ -56,6 +56,8 @@ for channel in development stable; do
   node check-identity.mjs "$dir"
   node check-forge.mjs "$dir"
   cp ../LICENSE release.json README.md identity.md forgejo.md versions.md storage.md native-tunnel.conf "$dir/"
+  cp transfer/README.md "$dir/transfer.md"
+  cp functions.md records.md "$dir/"
   cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
   cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
   cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"

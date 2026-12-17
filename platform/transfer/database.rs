@@ -1,0 +1,728 @@
+//! Read a cluster of related PostgreSQL databases through simultaneous
+//! repeatable-read views. Only the short view-creation phase blocks writers.
+use super::*;
+use archive::{Package, Stream, Writer};
+use daydream_platform::volume::Volume;
+use futures_util::{SinkExt, TryStreamExt, pin_mut};
+use sha2::{Digest, Sha256};
+use std::{
+    io::Cursor,
+    time::{Duration, Instant},
+};
+use tokio::time::timeout;
+use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
+
+const SKIP: &[&str] = &[
+    "activity",
+    "upload_consent",
+    "device_challenge",
+    "device_recovery",
+    "managed_subscription",
+    "secure_consent",
+    "restore_review",
+    "removal_review",
+    "chunk_retirement",
+    "secure_prekey",
+];
+const GUARDED: &[&str] = &[
+    "traveler",
+    "device_identity",
+    "sdk_policy",
+    "sdk_access",
+    "sdk_membership",
+    "program_grant",
+    "grants_v2",
+    "erase_barrier",
+    "secure_reader",
+    "secure_member",
+    "managed_item",
+    "managed_contract",
+    "managed_policy",
+    "forge_permission",
+    "forge_policy",
+    "edition",
+    "secure_message",
+    "hotel_instance",
+];
+const WRONG: &str = "DATABASE_LAYOUT_MISMATCH";
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Schema {
+    pub schema: String,
+    // Foreign tables are opt-in. Classify every table in a reviewed release.
+    #[serde(default)]
+    pub persistent: BTreeSet<String>,
+    #[serde(default)]
+    pub transient: BTreeSet<String>,
+}
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Table {
+    columns: String,
+    definition: Value,
+    dependencies: BTreeSet<String>,
+    keep: bool,
+    rows: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Database {
+    tables: BTreeMap<String, Table>,
+    sequences: BTreeMap<String, (i64, bool)>,
+    owner_grants: Value,
+    extensions: Value,
+    major: i32,
+}
+fn ident(k: &str) -> Result<String> {
+    require(
+        !k.is_empty() && k.len() <= 63 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        WRONG,
+    )?;
+    Ok(format!("\"{k}\""))
+}
+pub fn pg<T>(v: std::result::Result<T, tokio_postgres::Error>) -> Result<T> {
+    v.map_err(|e| {
+        if let Some(code) = e.code() {
+            eprintln!("postgres state {}", code.code());
+        }
+        DB
+    })
+}
+pub struct Source {
+    pub name: String,
+    pub schema: Schema,
+    db: Client,
+}
+async fn connect(name: &str) -> Result<Client> {
+    let opts: tokio_postgres::Config = pg(env::var(format!(
+        "MIGRATE_{}_DATABASE_URL",
+        name.to_ascii_uppercase()
+    ))
+    .map_err(|_| CONFIG)?
+    .parse())?;
+    for host in opts.get_hosts() {
+        match host {
+            tokio_postgres::config::Host::Tcp(v) => {
+                require(v == "127.0.0.1" || v == "::1", CONFIG)?
+            }
+            #[cfg(unix)]
+            _ => (),
+        }
+    }
+    let (client, conn) = pg(opts.connect(NoTls).await)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    pg(client.batch_execute("SET search_path=pg_catalog; SET timezone='UTC'; SET DateStyle='ISO, YMD'; SET intervalstyle='postgres'; SET client_encoding='UTF8'; SET bytea_output='hex'; SET extra_float_digits=3; SET lock_timeout='4s'; SET row_security=off").await)?;
+    Ok(client)
+}
+pub async fn connections(layout: &BTreeMap<String, Schema>, target: bool) -> Result<Vec<Source>> {
+    require(
+        (2..=3).contains(&layout.len())
+            && layout.contains_key("hotel")
+            && layout.contains_key("rauthy"),
+        CONFIG,
+    )?;
+    let mut list = Vec::new();
+    for (key, s) in layout {
+        require(
+            matches!(key.as_str(), "hotel" | "rauthy" | "forgejo"),
+            CONFIG,
+        )?;
+        ident(&s.schema)?;
+        require(
+            !s.schema.starts_with("pg_") && s.schema != "information_schema",
+            CONFIG,
+        )?;
+        if target {
+            require(
+                s.schema.starts_with("restore_") && s.schema.len() >= 16,
+                "NOT_QUARANTINE",
+            )?;
+        }
+        if key == "hotel" {
+            require(s.persistent.is_empty() && s.transient.is_empty(), CONFIG)?;
+        } else {
+            require(
+                !s.persistent.is_empty() && s.persistent.is_disjoint(&s.transient),
+                CONFIG,
+            )?;
+        }
+        let db = connect(key).await?;
+        list.push(Source {
+            name: key.clone(),
+            schema: s.clone(),
+            db,
+        });
+    }
+    Ok(list)
+}
+
+pub async fn operator_source(schema: String) -> Result<Source> {
+    ident(&schema)?;
+    Ok(Source {
+        name: "hotel".to_string(),
+        schema: Schema {
+            schema,
+            persistent: BTreeSet::new(),
+            transient: BTreeSet::new(),
+        },
+        db: connect("hotel").await?,
+    })
+}
+pub async fn live_operator(sources: &[Source], id: Uuid, operator: Uuid) -> Result<()> {
+    let src = sources.iter().find(|s| s.name == "hotel").ok_or(WRONG)?;
+    let schema = ident(&src.schema.schema)?;
+    let sql = format!(
+        "SELECT 1 FROM {schema}.hotel_instance h,{schema}.traveler t WHERE h.id=$1 AND t.id=$2 AND t.enabled AND t.operator"
+    );
+    let row = pg(src.db.query_opt(&sql, &[&id, &operator]).await)?;
+    require(row.is_some(), "OPERATOR_REQUIRED")
+}
+pub struct View<'a> {
+    pub name: String,
+    schema: Schema,
+    pub tx: Transaction<'a>,
+}
+async fn tables(tx: &Transaction<'_>, schema: &str) -> Result<Vec<String>> {
+    let names=pg(tx.query("SELECT c.relname,c.relkind::text FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=$1 AND c.relkind IN ('r','p','m','f') ORDER BY c.relname",&[&schema]).await)?;
+    let mut out = Vec::new();
+    for row in names {
+        require(row.get::<_, &str>(1) == "r", "UNSUPPORTED_RELATION")?;
+        let name: String = row.get(0);
+        ident(&name)?;
+        out.push(name);
+    }
+    Ok(out)
+}
+pub async fn pin() -> Result<Client> {
+    let db = connect("hotel").await?;
+    // Acquire on a distinct session *before* forming a view. Reclamation
+    // takes this same lock exclusively before its first object selection.
+    let ok: bool = pg(db
+        .query_one("SELECT pg_try_advisory_lock_shared(208040)", &[])
+        .await)?
+    .get(0);
+    require(ok, "RECLAMATION_IN_PROGRESS")?;
+    Ok(db)
+}
+async fn set_path(tx: &Transaction<'_>, schema: &str) -> Result<()> {
+    pg(tx
+        .batch_execute(&format!(
+            "SET LOCAL search_path={}, pg_catalog",
+            ident(schema)?
+        ))
+        .await)
+}
+async fn freeze<'a>(dbs: &'a mut [Source], guards: &mut [Source]) -> Result<Vec<View<'a>>> {
+    let mut locks = Vec::new();
+    for g in guards {
+        let tx = pg(g.db.transaction().await)?;
+        pg(tx.batch_execute("SET LOCAL idle_in_transaction_session_timeout='24s'; SET LOCAL statement_timeout='5s'").await)?;
+        let schema = ident(&g.schema.schema)?;
+        let list = tables(&tx, &g.schema.schema).await?;
+        require(!list.is_empty(), WRONG)?;
+        let names = list
+            .iter()
+            .map(|n| ident(n).map(|t| format!("{schema}.{t}")))
+            .collect::<Result<Vec<_>>>()?;
+        pg(tx
+            .batch_execute(&format!("LOCK TABLE {} IN SHARE MODE", names.join(",")))
+            .await)?;
+        locks.push((tx, list));
+    }
+    let mut views = Vec::new();
+    for (src, (_, expected)) in dbs.iter_mut().zip(&locks) {
+        let tx = pg(src
+            .db
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await)?;
+        set_path(&tx, &src.schema.schema).await?;
+        let names = tables(&tx, &src.schema.schema).await?;
+        require(*expected == names, WRONG)?;
+        // Hold only access-share locks after handing the application back.
+        let locked = names.iter().map(|t| ident(t)).collect::<Result<Vec<_>>>()?;
+        pg(tx
+            .batch_execute(&format!(
+                "LOCK TABLE {} IN ACCESS SHARE MODE",
+                locked.join(",")
+            ))
+            .await)?;
+        if src.name == "hotel" {
+            let ok: bool = pg(tx
+                .query_one(
+                    "SELECT NOT EXISTS(SELECT FROM build_job WHERE status='building')",
+                    &[],
+                )
+                .await)?
+            .get(0);
+            require(ok, "BUILDER_BUSY")?;
+        }
+        views.push(View {
+            name: src.name.clone(),
+            schema: src.schema.clone(),
+            tx,
+        });
+    }
+    for (guard, _) in locks {
+        pg(guard.rollback().await)?;
+    }
+    Ok(views)
+}
+pub async fn snapshot<'a>(
+    dbs: &'a mut [Source],
+    guards: &mut [Source],
+) -> Result<(Vec<View<'a>>, u64)> {
+    let start = Instant::now();
+    let views = timeout(Duration::from_secs(20), freeze(dbs, guards))
+        .await
+        .map_err(|_| "SNAPSHOT_TIMEOUT")??;
+    Ok((views, start.elapsed().as_millis() as u64))
+}
+
+fn classify(name: &str, schema: &Schema, table: &str) -> Result<bool> {
+    if name == "hotel" && SKIP.contains(&table) {
+        return Ok(false);
+    }
+    if name != "hotel" && schema.transient.contains(table) {
+        return Ok(false);
+    }
+    let lower = table.to_ascii_lowercase();
+    require(
+        ![
+            "session",
+            "token",
+            "login_choice",
+            "challenge",
+            "preallow",
+            "pre_allow",
+            "one_time",
+            "oauth2_grant",
+            "otp_code",
+            "access_code",
+            "magic_link",
+            "jwt_sign",
+            "jwk",
+            "_queue",
+            "pending_job",
+        ]
+        .iter()
+        .any(|v| lower.contains(v)),
+        "TRANSIENT_TABLE_UNCLASSIFIED",
+    )?;
+    if name != "hotel" {
+        require(schema.persistent.contains(table), "UNCLASSIFIED_TABLE")?;
+    }
+    Ok(true)
+}
+async fn describe(v: &View<'_>) -> Result<Database> {
+    let tx = &v.tx;
+    let schema = &v.schema.schema;
+    let mut map = BTreeMap::new();
+    for name in tables(tx, schema).await? {
+        let keep = classify(&v.name, &v.schema, &name)?;
+        let columns=pg(tx.query("SELECT a.attname, format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity::text,a.attgenerated::text
+   FROM pg_attribute a JOIN pg_class c ON a.attrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",&[schema,&name]).await)?;
+        let mut insert = Vec::new();
+        let mut description = Vec::new();
+        for row in columns {
+            let col: &str = row.get(0);
+            let generated: &str = row.get(4);
+            if generated.is_empty() {
+                insert.push(ident(col)?);
+            }
+            description.push(json!([
+                col,
+                row.get::<_, &str>(1),
+                row.get::<_, bool>(2),
+                row.get::<_, &str>(3),
+                generated
+            ]));
+        }
+        require(!insert.is_empty(), WRONG)?;
+        let deps=pg(tx.query("SELECT p.relname,n2.nspname FROM pg_constraint k JOIN pg_class c ON k.conrelid=c.oid
+   JOIN pg_class p ON k.confrelid=p.oid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_namespace n2 ON n2.oid=p.relnamespace
+   WHERE k.contype='f' AND n.nspname=$1 AND c.relname=$2 AND p.oid<>c.oid AND NOT k.condeferrable",&[schema,&name]).await)?;
+        let mut dependencies = BTreeSet::new();
+        for r in deps {
+            require(r.get::<_, &str>(1) == schema, WRONG)?;
+            dependencies.insert(r.get(0));
+        }
+        map.insert(
+            name,
+            Table {
+                columns: insert.join(","),
+                definition: json!(description),
+                dependencies,
+                keep,
+                rows: 0,
+            },
+        );
+    }
+    if v.name != "hotel" {
+        require(
+            v.schema.persistent.len() + v.schema.transient.len() == map.len(),
+            "STALE_CLASSIFICATION",
+        )?;
+    }
+    let mut sequences = BTreeMap::new();
+    for row in pg(tx
+        .query(
+            "SELECT sequencename FROM pg_sequences WHERE schemaname=$1",
+            &[schema],
+        )
+        .await)?
+    {
+        let name: String = row.get(0);
+        let r = pg(tx
+            .query_one(
+                &format!("SELECT last_value,is_called FROM {}", ident(&name)?),
+                &[],
+            )
+            .await)?;
+        sequences.insert(name, (r.get(0), r.get(1)));
+    }
+    let info=pg(tx.query_one("SELECT current_setting('server_version_num')::int/10000,
+    (SELECT jsonb_object_agg(extname,extversion) FROM pg_extension),
+    (SELECT jsonb_agg(jsonb_build_array(c.relname,pg_get_userbyid(c.relowner),c.relacl::text) ORDER BY c.relname) FROM pg_class c
+     JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=$1 AND c.relkind IN ('r','S','v'))",&[schema]).await)?;
+    require(!map.is_empty(), WRONG)?;
+    Ok(Database {
+        tables: map,
+        sequences,
+        extensions: info.get(1),
+        owner_grants: info.get(2),
+        major: info.get(0),
+    })
+}
+
+pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(b"daydream/transfer/restrictions/1");
+    for v in views {
+        h.update(v.name.as_bytes());
+        for name in tables(&v.tx, &v.schema.schema).await? {
+            if !classify(&v.name, &v.schema, &name)? {
+                continue;
+            }
+            if v.name == "hotel"
+                && !GUARDED.contains(&name.as_str())
+                && !name.contains("privacy")
+                && !name.contains("barrier")
+                && !name.contains("permission")
+                && !name.contains("consent")
+                && !name.contains("revoke")
+                && !name.contains("restrict")
+            {
+                continue;
+            }
+            let projection = match (v.name.as_str(), name.as_str()) {
+                ("hotel", "traveler") => "id,subject,enabled,operator,creator,trust_revision",
+                ("hotel", "edition") => "dream_id,digest,revoked,until_time",
+                ("hotel", "secure_message") => "message_id,retracted",
+                _ => "*",
+            };
+            h.update(name.as_bytes());
+            h.update([0]);
+            let stmt = format!(
+                "COPY (SELECT row_to_json(q)::text AS line FROM (SELECT {projection} FROM {}) q ORDER BY row_to_json(q)::text COLLATE \"C\") TO STDOUT",
+                ident(&name)?
+            );
+            let data = pg(v.tx.copy_out(&*stmt).await)?;
+            pin_mut!(data);
+            while let Some(chunk) = pg(data.try_next().await)? {
+                h.update(chunk);
+            }
+            h.update([0]);
+        }
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+pub async fn export(v: &View<'_>, out: &mut Writer<'_>) -> Result<Database> {
+    let mut db = describe(v).await?;
+    for (name, t) in &mut db.tables {
+        if !t.keep {
+            continue;
+        }
+        let stmt = format!("COPY {} ({}) TO STDOUT", ident(name)?, t.columns);
+        let data = pg(v.tx.copy_out(&*stmt).await)?;
+        pin_mut!(data);
+        let mut entry = Stream::new();
+        while let Some(chunk) = pg(data.try_next().await)? {
+            t.rows += chunk.iter().filter(|b| **b == b'\n').count() as u64;
+            entry.push(out, &chunk)?;
+        }
+        entry.finish(out, &format!("db/{}/{name}", v.name), false)?;
+    }
+    Ok(db)
+}
+
+pub fn hotel<'v, 't>(views: &'v [View<'t>]) -> Result<&'v Transaction<'t>> {
+    views
+        .iter()
+        .find(|v| v.name == "hotel")
+        .map(|v| &v.tx)
+        .ok_or(WRONG)
+}
+
+pub async fn authorize(tx: &Transaction<'_>, id: Uuid, operator: Uuid) -> Result<()> {
+    let state=pg(tx.query_opt("SELECT 1 FROM hotel_instance,traveler WHERE hotel_instance.id=$1 AND schema_version=1 AND traveler.id=$2 AND enabled AND operator",&[&id,&operator]).await)?;
+    require(state.is_some(), "OPERATOR_REQUIRED")
+}
+
+// The export connection is read only. Refuse corruption instead of invoking
+// repair routines which would replace data in the source environment.
+pub async fn inspect(
+    tx: &Transaction<'_>,
+    instance: Uuid,
+    public: &[u8],
+) -> Result<(u64, Option<String>, Option<String>)> {
+    require(
+        pg(tx
+            .query_opt(
+                "SELECT id FROM hotel_instance WHERE id=$1 AND schema_version=1",
+                &[&instance],
+            )
+            .await)?
+        .is_some(),
+        "WRONG_INSTANCE",
+    )?;
+    require(
+        daydream_platform::seals::healthy(tx)
+            .await
+            .map_err(|_| INTEGRITY)?,
+        "POINT_CORRUPT",
+    )?;
+    let points = pg(tx
+        .query(
+            "SELECT id,captured::text FROM checkpoint ORDER BY captured,id",
+            &[],
+        )
+        .await)?;
+    for row in &points {
+        daydream_platform::seals::validate(tx, row.get(0))
+            .await
+            .map_err(|_| "POINT_CORRUPT")?;
+    }
+    for (err,query) in [
+  ("RECORD_CORRUPT","SELECT 1 FROM record_blob WHERE sha256(payload)<>decode(digest,'hex') OR payload<>replica LIMIT 1"),
+  ("PARITY_CORRUPT","SELECT 1 FROM repair_stripe WHERE sha256(payload)<>decode(checksum,'hex') LIMIT 1"),
+  ("SOURCE_CORRUPT","SELECT 1 FROM build_source WHERE sha256(content)<>decode(hash,'hex') LIMIT 1"),
+  ("SOURCE_MISSING","SELECT 1 FROM build_job b LEFT JOIN build_source s ON s.job=b.id WHERE b.status='verified' AND s.job IS NULL LIMIT 1"),
+  ("PACKAGE_MISSING","SELECT 1 FROM dream d LEFT JOIN edition e ON d.id=e.dream_id AND d.current_digest=e.digest WHERE d.current_digest IS NOT NULL AND e.digest IS NULL LIMIT 1"),
+  ("ATTACHMENT_CORRUPT","SELECT a.id FROM attachment a LEFT JOIN attachment_chunk c ON c.file_id=a.id WHERE a.committed IS NOT NULL GROUP BY a.id
+     HAVING sum(c.bytes) FILTER(WHERE part>=0) IS DISTINCT FROM a.bytes::bigint OR min(c.part) FILTER(WHERE part>=0)<>0 OR max(c.part)+1<>count(*) FILTER(WHERE part>=0)
+     OR (a.kind LIKE 'image/%' AND count(*) FILTER(WHERE part=-1)<>1)
+     OR encode(sha256(convert_to(string_agg(c.hash,chr(10) ORDER BY c.part) FILTER(WHERE part>=0),'UTF8')),'hex') IS DISTINCT FROM a.expected
+     OR NOT EXISTS(SELECT FROM repair_link r WHERE r.file_id=a.id) LIMIT 1")
+ ]{require(pg(tx.query_opt(query,&[]).await)?.is_none(),err)?;}
+    let editions=pg(tx.query_raw("SELECT e.dream_id,e.revision,d.source,e.manifest,e.digest,e.signature FROM edition e JOIN dream d ON d.id=e.dream_id",
+    std::iter::empty::<&str>()).await)?;
+    pin_mut!(editions);
+    while let Some(row) = pg(editions.try_next().await)? {
+        let app: Uuid = row.get(0);
+        let rev: &str = row.get(1);
+        let source: &str = row.get(2);
+        let mut m: Value = row.get(3);
+        let h: &str = row.get(4);
+        let sig: &[u8] = row.get::<_, Option<&[u8]>>(5).ok_or("PACKAGE_UNSIGNED")?;
+        let kind = if m["format"] == "daydream.dream/1" {
+            for layer in m["layers"].as_object_mut().ok_or(INTEGRITY)?.values_mut() {
+                let raw = layer
+                    .as_object_mut()
+                    .ok_or(INTEGRITY)?
+                    .remove("body")
+                    .ok_or(INTEGRITY)?;
+                let body = B64
+                    .decode(raw.as_str().ok_or(INTEGRITY)?)
+                    .map_err(|_| INTEGRITY)?;
+                require(layer["sha256"] == digest(&body), INTEGRITY)?;
+            }
+            "ddh-program-v1"
+        } else {
+            "ddh-library-v1"
+        };
+        require(digest(&bytes(&m)?) == h, "PACKAGE_CORRUPT")?;
+        let msg = format!("{kind}\n{instance}\n{app}\n{rev}\n{source}\n{h}");
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(msg.as_bytes(), sig)
+            .map_err(|_| "PACKAGE_UNSIGNED")?;
+    }
+    let date = |row: &tokio_postgres::Row| row.get::<_, String>(1);
+    Ok((
+        points.len() as u64,
+        points.first().map(date),
+        points.last().map(date),
+    ))
+}
+const OBJECTS: &str =
+    "SELECT DISTINCT object_key,hash,bytes FROM attachment_chunk ORDER BY object_key,hash,bytes";
+pub async fn objects(tx: &Transaction<'_>, disk: &Volume, out: &mut Writer<'_>) -> Result<()> {
+    let stream = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?;
+    pin_mut!(stream);
+    while let Some(r) = pg(stream.try_next().await)? {
+        let key: &str = r.get(0);
+        let hash: &str = r.get(1);
+        let raw = disk
+            .read(key, hash)
+            .await
+            .map_err(|_| "OBJECT_MISSING_OR_CORRUPT")?;
+        require(raw.len() == r.get::<_, i32>(2) as usize, INTEGRITY)?;
+        require(out.add(&format!("objects/{key}"), &raw)? == hash, INTEGRITY)?;
+    }
+    Ok(())
+}
+pub async fn import_objects(
+    tx: &Transaction<'_>,
+    disk: &Volume,
+    p: &Package,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let mut count = 0;
+    let stream = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?;
+    pin_mut!(stream);
+    while let Some(r) = pg(stream.try_next().await)? {
+        check()?;
+        let key: &str = r.get(0);
+        let hash: &str = r.get(1);
+        let raw = p.small(&format!("objects/{key}"), daydream_platform::volume::CHUNK)?;
+        require(
+            raw.len() == r.get::<_, i32>(2) as usize && digest(&raw) == hash,
+            INTEGRITY,
+        )?;
+        disk.put(key, hash, raw)
+            .await
+            .map_err(|_| "TARGET_OBJECT_WRITE_FAILED")?;
+        count += 1;
+    }
+    require(
+        count
+            == p.manifest
+                .files
+                .keys()
+                .filter(|n| n.starts_with("objects/"))
+                .count(),
+        INTEGRITY,
+    )
+}
+
+pub async fn empty_views(dbs: &mut [Source]) -> Result<Vec<View<'_>>> {
+    let mut out = Vec::new();
+    for d in dbs {
+        let tx = pg(d.db.transaction().await)?;
+        let occupied=pg(tx.query_opt("SELECT FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid
+      WHERE n.nspname<>$1 AND n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema' AND relkind IN ('r','p','m','f') LIMIT 1",&[&d.schema.schema]).await)?;
+        require(occupied.is_none(), "TARGET_DATABASE_NOT_EMPTY")?;
+        let names = tables(&tx, &d.schema.schema).await?;
+        require(!names.is_empty(), "NO_SCHEMA_TEMPLATE")?;
+        set_path(&tx, &d.schema.schema).await?;
+        for name in &names {
+            let t = ident(name)?;
+            pg(tx
+                .batch_execute(&format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE NOWAIT"))
+                .await)?;
+            require(
+                pg(tx
+                    .query_opt(&format!("SELECT 1 FROM {t} LIMIT 1"), &[])
+                    .await)?
+                .is_none(),
+                "TARGET_DATABASE_NOT_EMPTY",
+            )?;
+        }
+        out.push(View {
+            name: d.name.clone(),
+            schema: d.schema.clone(),
+            tx,
+        });
+    }
+    Ok(out)
+}
+pub async fn restore(
+    v: &View<'_>,
+    expected: &Database,
+    p: &Package,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let actual = describe(v).await?;
+    require(
+        actual.major == expected.major
+            && actual.extensions == expected.extensions
+            && actual.owner_grants == expected.owner_grants
+            && actual.tables.len() == expected.tables.len()
+            && actual.sequences.keys().eq(expected.sequences.keys()),
+        WRONG,
+    )?;
+    for (name, def) in &actual.tables {
+        let original = expected.tables.get(name).ok_or(WRONG)?;
+        require(
+            def.columns == original.columns
+                && def.definition == original.definition
+                && def.dependencies == original.dependencies
+                && def.keep == original.keep,
+            WRONG,
+        )?;
+    }
+    let tx = &v.tx;
+    pg(tx.batch_execute("SET CONSTRAINTS ALL DEFERRED").await)?;
+    if v.name == "hotel" {
+        pg(tx
+            .batch_execute("ALTER TABLE journal DISABLE TRIGGER journal_sizes")
+            .await)?;
+    }
+    let mut done = BTreeSet::new();
+    while done.len() < expected.tables.len() {
+        let (name, t) = expected
+            .tables
+            .iter()
+            .find(|(key, t)| !done.contains(*key) && t.dependencies.is_subset(&done))
+            .ok_or("UNSUPPORTED_FK_CYCLE")?;
+        done.insert(name.clone());
+        if !t.keep {
+            continue;
+        }
+        let stmt = format!("COPY {} ({}) FROM STDIN", ident(name)?, t.columns);
+        let entry = p.part(&format!("db/{}/{name}", v.name))?;
+        let sink = pg(tx.copy_in::<_, Cursor<Vec<u8>>>(&*stmt).await)?;
+        pin_mut!(sink);
+        let mut hash = Sha256::new();
+        for id in &entry.blocks {
+            check()?;
+            let data = p.read(id)?;
+            hash.update(&data);
+            pg(sink.send(Cursor::new(data)).await)?;
+        }
+        require(format!("{:x}", hash.finalize()) == entry.sha256, INTEGRITY)?;
+        let rows = pg(sink.as_mut().finish().await)?;
+        require(rows == t.rows, "ROW_COUNT_MISMATCH")?;
+    }
+    // setval is not transactional. Only empty, explicitly paired recovery databases
+    // are accepted. A failed run must be discarded, never treated as a standby.
+    for (name, (value, called)) in &expected.sequences {
+        let quoted = ident(name)?;
+        pg(tx
+            .query_one(
+                "SELECT setval($1::text::regclass,$2,$3)",
+                &[&quoted, &value, &called],
+            )
+            .await)?;
+    }
+    if v.name == "hotel" {
+        pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
+      UPDATE attachment SET cancelled=true WHERE committed IS NULL;
+      UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
+    }
+    pg(tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await)?;
+    for (name, t) in &expected.tables {
+        let actual: i64 = pg(tx
+            .query_one(&format!("SELECT count(*) FROM {}", ident(name)?), &[])
+            .await)?
+        .get(0);
+        require(actual as u64 == t.rows, "ROW_COUNT_MISMATCH")?;
+    }
+    Ok(())
+}

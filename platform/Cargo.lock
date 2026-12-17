@@ -525,6 +525,7 @@ dependencies = [
  "base64 0.22.1",
  "daydream-device",
  "deadpool-postgres",
+ "flate2",
  "fs2",
  "futures-util",
  "hyper",

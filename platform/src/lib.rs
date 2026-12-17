@@ -7,15 +7,17 @@ mod device_worker;
 pub mod devices;
 mod files;
 mod forge;
+mod functions;
 mod program;
 mod protection;
 mod reclamation;
-mod seals;
+mod records;
+pub mod seals;
 mod secure;
 #[path = "../tls_channel.rs"]
 mod tls_channel;
 mod visit;
-mod volume;
+pub mod volume;
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},

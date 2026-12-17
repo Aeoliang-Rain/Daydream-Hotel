@@ -1,0 +1,58 @@
+# 白日梦酒店异机备份与接管
+
+`hotel-transfer` 随酒店后端构建。命令均须显式执行，不设定时任务，重启和重新联网均不会自动发起任务。默认无授权文件，连本机操作也关闭。异机副本暴露内部历史、私有仓库和服务密钥，按最高敏感级别保护。
+
+## 上线准备
+
+1. 在受控离线环境运行 `hotel-transfer keygen /absolute/new-directory`。将 `recovery.key` 另存到独立保管处，导出和校验期间按需挂载。`source.pk8` 仅供源端签名。`restrictions.pk8` 由独立限制证明签发流程持有。分别把 `source.pub` 和 `restrictions.pub` 的可信副本交给目标管理员，核对指纹。前两种公钥均为 32 字节原始值。不要从待恢复包读取可信公钥。
+2. 为操作准备独占目录、绝对路径、只允许所有者访问的配置、票据、密钥和公钥。Linux 用 `0700` 目录与 `0600` 文件。密钥、连接串和票据不放在命令行或日志中。用服务管理器注入 `MIGRATE_HOTEL_DATABASE_URL`、`MIGRATE_RAUTHY_DATABASE_URL` 和启用时的 `MIGRATE_FORGEJO_DATABASE_URL`。只接受服务器本机 PostgreSQL 回环地址或 Unix 套接字。禁止环境间共享写入凭据。
+3. 本地存储配置 `FILE_BACKEND=local` 与绝对 `FILE_ROOT`，卷根的 `daydream.volume` 内容为实例 UUID。S3 设置 `FILE_BACKEND=s3` 与 `FILE_S3_ENDPOINT`、`FILE_S3_BUCKET`、`FILE_S3_PREFIX`、`FILE_S3_REGION`、`FILE_S3_ACCESS_KEY`、`FILE_S3_SECRET_KEY`。每次恢复使用全新隔离目录或前缀。禁止让目标凭据访问源存储，工具还会拒绝同一存储指纹。
+4. 为对应发布版审核 `databases` 映射。`hotel` 只填 `schema`。`rauthy` 和可选 `forgejo` 各填 `schema` 与两份完整的表名数组 `persistent`、`transient`。逐表确认用户、凭据绑定、权限、许可、社区内容及撤销记录，划出会话、令牌、密钥缓存、队列和临时确认。混放长期和短期秘密的表需先提供经过脱敏验证的适配。缺表、未分类、新表、分区表、外部表或循环依赖等不受支持的情况会拒绝操作。测试中的 people 和 sessions 是合成样本，不能当真实 Rauthy 清单。数据库账号需要读表、锁表和核查权限的能力，目标另需写隔离表及设置序列的权限。
+5. 在独立只读资产目录内准备以下内容。不要用开发目录、整机配置、运行中可写的仓库目录或符号链接。检查模板及附带文件的内容，文件名检查无法识别随意命名的秘密。
+
+| 路径 | 内容 |
+| --- | --- |
+| `runtime/` | CI 的 hotel、traveler、studio、admin、identity、hotel-transfer 最终产物及 BUILD，版本、渠道与提交须匹配。另含依赖服务的受信部署产物及校验记录。 |
+| `templates/deployment.json` 及同目录 | 无秘密配置、同版建表与授权脚本、扩展清单、存储映射、域名与证书要求、外部服务版本及退回流程 |
+| `legal/versions.json` 及同目录 | 条款、历史版本、法务与授权依据 |
+| `keys/` | 原始 32 字节 builder.seed、必要的 rauthy.key，启用时附 forgejo.key。按需附 data-keys.json 保存数据加密密钥版本。禁止导出终端私钥、备份签名和恢复材料。 |
+| `forgejo/` | 仅启用 Forgejo 时提供 repositories、lfs、attachments，同一时点的完整仓库及对象。 |
+
+启用 Forgejo 时配置受信的绝对路径 `forgeHook`，工具以空环境、无标准输入调用 `pause <generation>` 和 `resume <generation>`。前者排空任务、暂停写入并挂载只读文件系统快照，后者恢复写入并保留挂载到导出结束。每次调用须在 3 秒内完成。部署方应实现幂等和独立的 30 秒超时解锁，即使导出进程崩溃也能解冻。上线前用实际版本演练，不满足即保持关闭。
+
+## 授权与审计
+
+在 `permit` 同目录创建 `transfer-policy.json`。下方仅示意字段，UUID 每次重新生成。
+
+```json
+{
+  "enabled": false,
+  "instance": "<酒店 UUID>",
+  "epoch": "<启用批次 UUID>",
+  "scopes": ["backup", "serve"]
+}
+```
+
+由本机管理员独立审核、重新认证后按最小范围启用。`backup`、`serve`、`verify`、`witness`、`restore` 分权，目标独立配置 `target` UUID，禁止把源端策略搬到目标。每次发放一个独立 `permit`，字段有 `enabled=true`、`instance`、`epoch`、`actor`（管理员 UUID）、`scope`、`generation`（全新 UUID）、`issuedAt`、`expiresAt`（Unix 秒，最长两小时）。源库会核验当前管理员资格。此处的本机控制文件是高权限接口，绝不可让下载账户或业务前端写入。
+
+每个 generation 独占 `.claimed`，结果写 `.receipt`。中断时只有前者，不算成功。单项撤销在同目录创建 `<generation>.revoked`。禁用时原子替换策略为关闭状态并轮换 epoch，撤销所有在途票据。重新启用必须使用新 epoch。工具逐块复核策略和票据，停用后拒绝继续服务。已下载的副本无法回收。审计文件另行送至只增不删的受控存储。禁止为复用票据而删除标记。
+
+## 手工导出、验包与恢复
+
+通用命令为 `hotel-transfer 操作 /absolute/config.json`。下面列出每种操作的配置差异。所有操作均有 `instance`、`permit`、`package`，后两项为绝对路径。
+
+1. `backup` 使用不存在的包目录、`assets`、`databases`、`authority`（source.pub）、`signing`（source.pk8）、`recovery`（recovery.key），可附 `previous` 指向旧包。复用旧包时校验并复制密文块，每份成功包独立完整。只在建立各库一致读视图期间阻塞写入，目标 5 秒，快照阶段限时 20 秒，另加钩子，总上限 30 秒。禁止在此期间做结构迁移。导出全程用独立连接固定历史对象，保留所有恢复点与修复数据。压缩后逐块认证加密，成功标记为原子发布的 `index.json`。每块明文最多 1 MiB，目录密文索引上限 64 MiB，解密清单 256 MiB，最多 700000 个唯一块，逻辑总量 2 TiB。超限应另行评估格式和容量。
+2. `verify` 指向现有包，附 `authority` 与 `recovery`。在隔离环境逐块验签、解密、解压并核对总量及每个文件摘要。可脱离源库和源存储运行。只验证密文签名与块摘要不能替代此操作。
+3. `witness` 使用独立 `signing`（restrictions.pk8）、`databases` 和启用时的 `forgeHook`。`package` 此处指新的证明文件。每次导出后及限制、撤销、删除等记录变化时同步到独立保管处，保留最新 `receiptSha256`。若源已离线，需有经可信独立渠道确认的最新证明，不能回退到随旧包存在的旧证明。任一受保护状态变化会阻断旧包，需要受控对账后重新生成一致副本。工具不会自动合并差异。
+4. `restore` 先在空白隔离机准备与源相同的产物、渠道、PostgreSQL 主版本、扩展、角色与授权。用已核对的同版模板在独立数据库内建立 `restore_` 加至少八位随机安全字符的独占 schema，所有表须为空，包括模板初始化行。演练脚本展示了如何只在全新测试库中清掉种子行。目标 `databases` 指向这些隔离 schema。禁止选择线上连接。`assets` 为不存在的新目录，另附 `authority`、`recovery`、`target`、`witness`（最新证明文件）、`witnessKey`（restrictions.pub）。目标票据额外绑定 `target`、`package`（源包 UUID）、`restrictionsHash`（独立保管的最新证明 SHA-256）。目标策略绑定同一个 target。先预留数据库、WAL、展开后资产和对象空间，配额与存储池需要管理员独立核算。
+5. 核实 `RESTORED-QUARANTINED.json`、`.receipt` 以及恢复点数量与范围。多库提交和对象写入没有全局事务，中断后必须保留失败证据，废弃整套隔离目标并用另一套空目标重做。禁止将半成品接入业务。恢复期间禁止出站通知、队列执行、发布和公网入口。预置只访问目标 schema 的服务账号，重新绑定域名、证书、存储和身份服务配置，轮换连接、登录及临时材料。核验旧会话失效，登录、设备解密、附件、应用包、私有仓库及许可，没有高清缓存时的基础缩略图，五档历史的全服、单人和单梦境回档及下一小时备份。记录恢复点、缺口、停写、传输、验证和人工等待耗时。确认旧机不可写，人工批准后才切流。回退前隔离新机并核对新增写入。
+
+## 限制传输通道
+
+`serve` 仅在 `127.0.0.1` 监听单个已签名包。配置另需 `authority`、`deviceKey`（独立设备原始公钥文件）、`hotelSchema`、`port`（1024 以上）、`ticketHash`。票据额外绑定 `package` UUID、`deviceHash`（原始设备公钥 SHA-256）和 `ticketHash`（32 字节随机票据的无填充 Base64URL 文本的 SHA-256）。设备授权与 SSH 主机指纹分别核对。专用 SSH 账号禁用 shell、代理和其他转发，只允许本地转发到指定回环端口。服务不应接入公网反向代理。参见 [OpenSSH 转发范围](https://man.openbsd.org/sshd_config#PermitOpen)及[主机验证](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)。
+
+`GET /v1/index` 返回签名索引，`GET /v1/blocks/<小写密文摘要>` 返回一个块，`POST /v1/cancel` 撤销当前任务。每次请求提供 Bearer 票据和 `X-Transfer-Nonce`（全新 UUID）、`X-Transfer-Time`（Unix 秒，允许 30 秒偏差）、`X-Transfer-Signature`（无填充 Base64URL Ed25519 签名）。依次签入 `daydream/transfer/request/1`、generation、包 UUID、方法、路径、nonce、时间、ticketHash，以 LF 分隔，末尾无 LF。断开后须由人发起续传，使用同一在有效期内的任务并更换请求 nonce。
+
+## 专项演练
+
+在独立测试机准备全新可丢弃的本机 PostgreSQL、已安装依赖的工作区和仅用于此次测试的临时目录。设置 `TRANSFER_TEST_DISPOSABLE=isolated` 与 `TRANSFER_TEST_URL` 指向回环地址上的测试集群 postgres 库，账号须能创建数据库。运行 `node platform/transfer/check.mjs <hotel-transfer 绝对路径>`。分别设置 `TRANSFER_STORAGE=source-s3` 与 `target-s3`，覆盖本地和 S3 两个方向。CI 产物须传同构建的 `HOTEL_REVISION` 与 `HOTEL_CHANNEL`。结束后销毁专属集群与测试目录。样本使用合成身份表与回环 S3 接口，实际 Rauthy、Forgejo、对象存储权限、百 GiB 千兆网络接管和再切流须另行演练。

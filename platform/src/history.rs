@@ -81,7 +81,7 @@ pub async fn record(
 ) -> Res<Value> {
     if data["key"]
         .as_str()
-        .is_some_and(|k| k.starts_with("@sealed/"))
+        .is_some_and(|k| k.starts_with("@sealed/") || k.starts_with("@record/"))
     {
         return Err(Fault(400, "INVALID_KEY"));
     }
@@ -105,7 +105,13 @@ pub(super) async fn sealed(
     }
     apply(t, user, app, cmd, &data).await
 }
-async fn apply(t: &Transaction<'_>, user: Uuid, app: Uuid, cmd: &str, data: &Value) -> Res<Value> {
+pub(super) async fn apply(
+    t: &Transaction<'_>,
+    user: Uuid,
+    app: Uuid,
+    cmd: &str,
+    data: &Value,
+) -> Res<Value> {
     let k = data["key"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.starts_with("@file/") && s.len() <= 128)

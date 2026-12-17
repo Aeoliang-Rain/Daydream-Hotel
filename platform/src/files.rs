@@ -156,6 +156,7 @@ async fn begin(
         let k = text(&v["recordKey"], 128)?;
         if k.starts_with("@file/")
             || k.starts_with("@sealed/")
+            || k.starts_with("@record/")
             || !readable(t, user, app, k).await?
         {
             return Err(DENY);

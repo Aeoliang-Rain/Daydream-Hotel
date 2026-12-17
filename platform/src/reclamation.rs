@@ -157,6 +157,14 @@ pub async fn drain(db: &mut deadpool_postgres::Object, disk: &Volume, limit: usi
     let before = disk.status().await?.map(|p| p.0);
     for _ in 0..limit {
         let t = db.transaction().await?;
+        // A consistent export owns the shared side until its last object is sealed.
+        if !t
+            .query_one("SELECT pg_try_advisory_xact_lock(208040)", &[])
+            .await?
+            .get::<_, bool>(0)
+        {
+            break;
+        }
         let Some(r)=t.query_opt("SELECT object_key,hash,bytes,batch,actor,failures FROM chunk_retirement
             WHERE target=$1 AND retry<=clock_timestamp() ORDER BY retry,object_key LIMIT 1 FOR UPDATE SKIP LOCKED",&[&target]).await? else{break};
         let key: &str = r.get(0);
