@@ -17,6 +17,8 @@ use std::{
 use uuid::Uuid;
 #[derive(Clone)]
 struct Session {
+    operation: Option<String>,
+    native_guard: Option<String>,
     subject: String,
     expires: u64,
     auth_time: u64,
@@ -115,8 +117,9 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
             if b.others.len() >= 7 {
                 return Err(Fault(409, "ACCOUNT_LIMIT"));
             }
-            b.others
-                .push(b.active.take().ok_or(Fault(409, "ACCOUNT_CHANGED"))?);
+            let mut old = b.active.take().ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
+            old.auth.operation = None;
+            b.others.push(old);
         }
         Some(action @ ("switch" | "forget")) => {
             let target = hotel::id(&v, "target")?;
@@ -127,8 +130,9 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
                 .ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
             let next = b.others.remove(index);
             if action == "switch"
-                && let Some(old) = b.active.replace(next)
+                && let Some(mut old) = b.active.replace(next)
             {
+                old.auth.operation = None;
                 b.others.push(old)
             }
         }
@@ -200,16 +204,25 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
     Ok(value)
 }
 impl Site {
-    async fn retire(&self, handle: &str) {
-        if let Some(base) = &self.identity {
-            let _ = self
-                .http
-                .post(format!("{base}/private/finish"))
-                .header("x-identity-key", &self.identity_key)
-                .json(&json!({"handle":handle}))
-                .send()
-                .await;
+    async fn retire(&self, handle: &str) -> Option<String> {
+        let base = self.identity.as_ref()?;
+        let res = self
+            .http
+            .post(format!("{base}/private/finish"))
+            .header("x-identity-key", &self.identity_key)
+            .json(&json!({"handle":handle}))
+            .send()
+            .await
+            .ok()?;
+        if res.status() != StatusCode::NO_CONTENT {
+            return None;
         }
+        res.headers()
+            .get(visit::HEADER)?
+            .to_str()
+            .ok()
+            .filter(|s| s.len() < 120)
+            .map(str::to_owned)
     }
     fn name(&self, kind: &str) -> String {
         format!(
@@ -243,7 +256,17 @@ impl Site {
         check(h, "x-daydream", "4")
     }
     async fn rpc(&self, session: &Session, command: &str, data: Value) -> Res<Response> {
-        let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data});
+        self.send(session, command, data, None).await
+    }
+    async fn send(
+        &self,
+        session: &Session,
+        command: &str,
+        data: Value,
+        proof: Option<String>,
+    ) -> Res<Response> {
+        let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
+           "visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -551,7 +574,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             .http
             .post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel}))
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance}))
             .send()
             .await?
             .error_for_status()?
@@ -610,9 +633,11 @@ async fn callback(
         .unwrap()
         .remove(&digest(handle.as_bytes()))
         .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-    if pending.gated {
-        s.retire(&handle).await;
-    }
+    let proof = if pending.gated {
+        s.retire(&handle).await
+    } else {
+        None
+    };
     let (modes, rev) = active_methods(&s).await?;
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
@@ -697,12 +722,17 @@ async fn callback(
     {
         return Err(bad());
     }
-    let session = Session {
+    let guard = (!pending.web && proof.is_some()).then(secret);
+    let mut session = Session {
+        operation: proof
+            .as_ref()
+            .map(|_| visit::operation(s.instance, s.product, &pending.nonce, &code)),
+        native_guard: guard.as_ref().map(|v| digest(v.as_bytes())),
         subject,
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
-    let check = s.rpc(&session, "me", Value::Null).await?;
+    let check = s.send(&session, "me", Value::Null, proof).await?;
     if !check.status().is_success() {
         return Err(Fault(403, "NOT_AUTHORIZED"));
     }
@@ -713,6 +743,13 @@ async fn callback(
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
     let mut r = Redirect::to("/").into_response();
+    if me["loginChoices"]["cloudPrivacy"] != true {
+        session.operation = None;
+    } else if let Some(key) = guard {
+        let mut header = HeaderValue::from_str(&key).map_err(|_| bad())?;
+        header.set_sensitive(true);
+        r.headers_mut().insert("x-hotel-visit", header);
+    }
     let mut sessions = s.sessions.lock().unwrap();
     sessions.retain(|_, p| p.expire());
     if sessions.len() >= 10000 && pending.browser.is_none() {
@@ -763,15 +800,27 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
-        let current = b.active.as_ref().ok_or(Fault(401, "SIGNED_OUT"))?;
         if cmd != "me" {
             b.guard(&h)?;
         }
-        (
-            current.auth.clone(),
-            b.web.then_some(b.context),
-            b.runs.clone(),
-        )
+        let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
+        let mut auth = current.auth.clone();
+        // A persisted native profile only stores the login cookie. A new
+        // process never receives the in-memory proof from this interaction.
+        if let Some(guard) = &auth.native_guard
+            && h.get("x-hotel-visit")
+                .map(|v| digest(v.as_bytes()))
+                .as_ref()
+                != Some(guard)
+        {
+            auth.operation = None;
+        }
+        if cmd == "closeLoginChoice"
+            && matches!(v["data"]["scope"].as_str(), Some("all" | "cloudPrivacy"))
+        {
+            current.auth.operation = None;
+        }
+        (auth, b.web.then_some(b.context), b.runs.clone())
     };
     if cmd == "setLoginPolicy"
         && s.product == "admin"
@@ -846,6 +895,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             .map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
         let mut me: Value =
             serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+        still_active()?;
         me["context"] = json!(context);
         return Ok(Json(me).into_response());
     }

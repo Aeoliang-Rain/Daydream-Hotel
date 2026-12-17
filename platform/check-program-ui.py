@@ -130,6 +130,16 @@ def run(b):
         assert p.evaluate("trackStatus()")[0]["paused"]
         print("One track, two independent frontend modules and one Rust session",first,second)
         btn("关闭梦境").click()
+        btn("旅者档案").click()
+        status=p.get_by_role("region",name="本次登录的自动允许")
+        status.get_by_text("已关闭",exact=True).wait_for()
+        assert status.get_by_text("仅本机客户端",exact=True).count()==2
+        assert status.get_by_role("button",name="全部关闭").is_disabled()
+        assert status.locator(".visitOption").count()==3
+        assert status.get_by_role("button").count()==2
+        assert status.get_by_role("switch").count()==0
+        shot("visit-status")
+        print("Three individual statuses, no grant controls, Web local features unavailable")
         assert not errors,errors
         print("No ambient browser or server APIs, runaway CPU stopped, oversized result rejected")
     except Exception:

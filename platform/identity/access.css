@@ -248,6 +248,31 @@ body::before {
 #set label:not(:first-child) {
   margin-top: 16px;
 }
+#cloudChoice {
+  margin: 12px 0;
+  text-align: start;
+}
+#cloudChoice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+#cloudPrivacy {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  accent-color: #375ba2;
+}
+#visitScope {
+  margin: 0 0 0 28px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
 input::placeholder {
   color: var(--second);
   opacity: 1;

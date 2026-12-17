@@ -88,7 +88,89 @@ public final class HotelActivity extends Activity {
         }
     }
 
+
+    private static volatile HotelActivity owner;
+    private volatile boolean foreground;
+    private android.app.AlertDialog scopeDialog;
+
+    // Called by a Rust worker after the hotel confirmed the traveler identity.
+    // No JavaScript interface, account token, saved instance state or preference.
+    private static int chooseForLogin(String summary) {
+        HotelActivity activity = owner;
+        if (activity == null || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return 0;
+        long until = android.os.SystemClock.elapsedRealtime() + 110000;
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger result = new java.util.concurrent.atomic.AtomicInteger(0);
+        try {
+            while (owner == activity && !activity.foreground && android.os.SystemClock.elapsedRealtime() < until) {
+                Thread.sleep(150);
+            }
+            activity.runOnUiThread(() -> {
+                if (activity != owner || !activity.foreground || activity.isDestroyed() ||
+                        activity.isFinishing() || activity.scopeDialog != null ||
+                        android.os.SystemClock.elapsedRealtime() >= until || done.getCount() == 0) {
+                    done.countDown();
+                    return;
+                }
+                android.widget.LinearLayout layout = new android.widget.LinearLayout(activity);
+                layout.setOrientation(android.widget.LinearLayout.VERTICAL);
+                int padding = Math.round(22 * activity.getResources().getDisplayMetrics().density);
+                layout.setPadding(padding, padding / 2, padding, 0);
+                TextView scope = new TextView(activity);
+                scope.setText(summary);
+                layout.addView(scope);
+                android.widget.CheckBox local = new android.widget.CheckBox(activity);
+                android.widget.CheckBox device = new android.widget.CheckBox(activity);
+                local.setText("自动允许本地隐私数据读取");
+                device.setText("自动允许设备权限");
+                local.setFilterTouchesWhenObscured(true);
+                device.setFilterTouchesWhenObscured(true);
+                layout.addView(local);
+                layout.addView(device);
+                android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+                scroll.addView(layout);
+                android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
+                        .setTitle("本次登录的本机权限")
+                        .setView(scroll)
+                        .setNegativeButton("保持关闭", null)
+                        .setPositiveButton("继续", (d, which) -> {
+                            if (activity == owner && activity.foreground && activity.scopeDialog == d &&
+                                    android.os.SystemClock.elapsedRealtime() < until) {
+                                result.set((local.isChecked() ? 1 : 0) | (device.isChecked() ? 2 : 0));
+                            }
+                        }).create();
+                dialog.setOnDismissListener(d -> {
+                    if (activity.scopeDialog == d) activity.scopeDialog = null;
+                    done.countDown();
+                });
+                activity.scopeDialog = dialog;
+                dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+                dialog.show();
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+                layout.postDelayed(() -> {
+                    if (activity.scopeDialog == dialog) dialog.dismiss();
+                }, Math.max(0, until - android.os.SystemClock.elapsedRealtime()));
+            });
+            return done.await(Math.max(0, until - android.os.SystemClock.elapsedRealtime()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS) ? result.get() : 0;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } finally {
+            done.countDown();
+        }
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+    }
+    @Override protected void onPause() {
+        foreground = false;
+        if (scopeDialog != null) scopeDialog.dismiss();
+        super.onPause();
+    }
     @Override public void onCreate(Bundle state) {
+        owner = this;
         super.onCreate(state);
         if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -172,6 +254,7 @@ public final class HotelActivity extends Activity {
         browser.loadUrl(url);
     }
     @Override protected void onDestroy(){
+        if(owner==this) owner=null;
         if(browser!=null){browser.stopLoading();browser.destroy();stop();}
         super.onDestroy();
     }

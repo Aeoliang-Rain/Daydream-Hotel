@@ -372,6 +372,7 @@ const child = spawn(
       HOTEL_BIND: "127.0.0.1:0",
       IDENTITY_ORIGIN: origin,
       IDENTITY_KEY_TRAVELER: key,
+      HOTEL_VISIT_KEY: id(),
       IDENTITY_KEY_ADMIN: operatorKey,
       IDENTITY_UPSTREAM: `http://127.0.0.1:${fixture.address().port}`,
     },
@@ -447,7 +448,11 @@ try {
     await call(
       "/private/grant",
       "POST",
-      { handle, authorize: `${origin + auth}?${q}` },
+      {
+        handle,
+        instance: "72616469-6f00-4000-8000-000000000001",
+        authorize: `${origin + auth}?${q}`,
+      },
       privateHeaders,
     )
   ).json().ticket;
@@ -568,9 +573,15 @@ try {
   assert.equal((await post(auth, form)).json().result, "rejected");
   assert.equal((await post(auth, form)).json().result, "provider");
   assert.equal((await post(auth, form)).status, 403);
-  assert.equal((await post(auth, form)).json().result, "return");
+  const returned = await post(auth, { ...form, cloudPrivacy: true });
+  assert.equal(returned.json().result, "return");
+  assert.equal(returned.headers["x-hotel-cloud-receipt"], undefined);
   assert.equal((await post(auth, form)).status, 403);
-  assert.equal((await call("/private/finish", "POST", { handle }, privateHeaders)).status, 204);
+  const retire = () => call("/private/finish", "POST", { handle }, privateHeaders);
+  const completed = await retire();
+  assert.equal(completed.status, 204);
+  assert.match(completed.headers["x-hotel-cloud-receipt"], /^\d+\.[\w-]{43}$/);
+  assert.equal((await retire()).headers["x-hotel-cloud-receipt"], undefined);
   assert.equal((await get(`${ui}access.css`)).status, 403);
   const openAccount = async (admin = false, mfa = false) => {
     const accountTicket = (

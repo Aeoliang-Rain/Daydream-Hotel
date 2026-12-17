@@ -28,6 +28,7 @@ fn protocols(earlier: &str) -> Res<Vec<i32>> {
     Ok(versions)
 }
 struct Hotel {
+    visits: visit::Ledger,
     forge: Option<forge::Forge>,
     protocols: Vec<i32>,
     volume: volume::Volume,
@@ -98,6 +99,7 @@ pub async fn start() {
         .await
         .expect("file volume");
     let state = Arc::new(Hotel {
+        visits: visit::Ledger::new(),
         forge,
         protocols: protocols(&env::var("HOTEL_EARLIER_PROTOCOLS").unwrap_or_default())
             .expect("invalid protocol setting"),
@@ -259,7 +261,11 @@ async fn api(
  let result=json!({"modes":modes,"revision":row.get::<_,i64>(0)});
  t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'setLoginPolicy',$2)",&[&uid,&result]).await?;
  result},
- "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
+ "closeLoginChoice" if matches!(data["scope"].as_str(), Some("cloudPrivacy" | "all"))=>{
+     s.visits.cloud(&v,uid,product,true);
+     json!({"cloudPrivacy":false})
+ },
+ "me"=>json!({"loginChoices":{"cloudPrivacy":s.visits.cloud(&v,uid,product,false),"localPrivacy":false,"device":false},"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
  let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion','requirements',e.manifest->'requirements',
  'localModule',jsonb_path_exists(e.manifest,'$.layers.* ? (@.role == \"local\")'),

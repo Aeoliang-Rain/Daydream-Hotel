@@ -91,6 +91,25 @@ pub(super) fn crypt(label: &str, seal: bool, data: &[u8]) -> Result<Zeroizing<Ve
 pub(super) fn erase(label: &str) -> Result<(), ()> {
     operate(label, 3, &[]).map(drop)
 }
+pub(super) fn choose(message: &str) -> Result<i32, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<i32> = env.with_local_frame(5, |env| {
+        let summary = env.new_string(message)?;
+        env.call_static_method(
+            class,
+            "chooseForLogin",
+            "(Ljava/lang/String;)I",
+            &[JValue::Object(&summary)],
+        )?
+        .i()
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())
+}
 fn operate(label: &str, action: i32, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;

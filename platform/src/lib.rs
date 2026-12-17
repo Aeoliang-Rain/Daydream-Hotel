@@ -14,6 +14,7 @@ mod seals;
 mod secure;
 #[path = "../tls_channel.rs"]
 mod tls_channel;
+mod visit;
 mod volume;
 use axum::{
     Json,

@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import {
   createHash,
+  createHmac,
   generateKeyPairSync,
   randomBytes,
   sign,
@@ -46,9 +47,47 @@ const keys = Object.fromEntries(
 const builder = generateKeyPairSync("ed25519");
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const enc = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
+const visitKey = randomBytes(32);
+const visitGate = randomBytes(32).toString("hex");
+const trusted = "https://identity.example.test/auth/v1/";
 let auth;
+let pending;
+let confirm;
+let visitProof;
+
 let testSubject = "alice";
 const oidc = createServer(async (req, res) => {
+  if (req.url === "/private/grant" || req.url === "/private/finish") {
+    assert.equal(req.headers["x-identity-key"], visitGate);
+    let body = "";
+    for await (const data of req) body += data;
+    const request = JSON.parse(body);
+    if (req.url.endsWith("/grant")) {
+      assert.equal(request.instance, instance);
+      auth = new URL(request.authorize).searchParams;
+      pending = request.handle;
+      return res.end(JSON.stringify({ ticket: randomBytes(32).toString("base64url") }));
+    }
+    assert.equal(request.handle, pending);
+    pending = undefined;
+    const op = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "ddh/cloud-privacy/1",
+          instance,
+          "traveler",
+          auth.get("nonce"),
+          "synthetic",
+        ]),
+      )
+      .digest("hex");
+    const time = Date.now();
+    const tag = createHmac("sha256", visitKey).update(`${time}.${op}`).digest("base64url");
+    if (confirm === "accept") visitProof = `${time}.${tag}`;
+    return res
+      .writeHead(204, confirm === "skip" ? {} : { "x-hotel-cloud-receipt": visitProof })
+      .end();
+  }
   if (preview && req.url.startsWith("/auth?")) {
     const params = new URL(req.url, issuer).searchParams;
     if (
@@ -68,7 +107,7 @@ const oidc = createServer(async (req, res) => {
         keys: [{ kid: "test", alg: "RS256", use: "sig", ...publicKey.export({ format: "jwk" }) }],
       }),
     );
-  if (req.url !== "/token") return res.writeHead(404).end();
+  if (!["/token", "/visit/token"].includes(req.url)) return res.writeHead(404).end();
   let b = "";
   for await (const chunk of req) b += chunk;
   const data = new URLSearchParams(b);
@@ -79,7 +118,7 @@ const oidc = createServer(async (req, res) => {
   );
   const now = Math.floor(Date.now() / 1000);
   const head = `${enc({ alg: "RS256", kid: "test" })}.${enc({
-    iss: issuer,
+    iss: req.url === "/visit/token" ? trusted : issuer,
     aud: "demo",
     sub: testSubject,
     iat: now,
@@ -174,6 +213,7 @@ try {
       ...files,
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
+      HOTEL_VISIT_KEY: visitKey.toString("base64url"),
       BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
       KEY_STUDIO: keys.studio,
       KEY_TRAVELER: keys.traveler,
@@ -784,6 +824,104 @@ try {
     assert.equal((await send("logout", lastCookie, alone.context, {})).status, 200);
     assert.equal((await post("rpc", lastCookie)).status, 401);
     console.log("Web account isolation, expired cookies, stale writes, switch and forget OK");
+    const endpoint = "http://127.0.0.1:48544";
+    await run(
+      "traveler",
+      endpoint,
+      {
+        ENABLE_WEB: "1",
+        CLIENT_KEY: keys.traveler,
+        WEB_ROOT: site,
+        PUBLIC_ORIGIN: endpoint,
+        HOTEL_ENTRY: hotel,
+        OIDC_CLIENT: "demo",
+        OIDC_NATIVE_CLIENT: "demo",
+        OIDC_ISSUER: trusted,
+        OIDC_AUTHORIZE: `${trusted}oidc/authorize`,
+        OIDC_TOKEN: `${issuer}/visit/token`,
+        OIDC_JWKS: `${issuer}/jwks`,
+        IDENTITY_GATEWAY: issuer,
+        IDENTITY_KEY: visitGate,
+        AUTH_METHODS: "external,internal",
+      },
+      "/client/info",
+    );
+    const invoke = (path, headers = {}, body = {}) =>
+      fetch(`${endpoint}/client/${path}`, {
+        method: "POST",
+        headers: {
+          origin: endpoint,
+          "x-daydream": "4",
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify(body),
+        redirect: "manual",
+      });
+    const enter = async (mode, choice, local = false) => {
+      confirm = choice;
+      testSubject = "alice";
+      const first = await invoke(
+        `login?mode=${mode}`,
+        local ? { "x-loopback-port": "54321" } : {},
+        { cloudPrivacy: true },
+      );
+      assert.equal(first.status, 200);
+      const resume = () =>
+        fetch(`${endpoint}/client/callback?state=${auth.get("state")}&code=synthetic`, {
+          headers: { cookie: jar(first) },
+          redirect: "manual",
+        });
+      const callback = await resume();
+      assert.equal(callback.status, 303);
+      assert.equal((await resume()).status, 401);
+      const headers = { cookie: jar(callback) };
+      const guard = callback.headers.get("x-hotel-visit");
+      if (!local) assert.equal(guard, null);
+      if (guard) headers["x-hotel-visit"] = guard;
+      const account = async (h = headers) =>
+        (
+          await invoke("rpc", h, {
+            command: "me",
+            data: { privacy: true, cloudPrivacy: true, device: true, visitReceipt: visitProof },
+          })
+        ).json();
+      const me = await account();
+      assert.deepEqual(me.loginChoices, {
+        cloudPrivacy: choice === "accept",
+        localPrivacy: false,
+        device: false,
+      });
+      if (me.context) headers["x-daydream-context"] = me.context;
+      return { account, headers, cloud: async () => (await account()).loginChoices.cloudPrivacy };
+    };
+    const interactive = await enter("external", "accept");
+    const separate = await enter("internal", "replay");
+    assert.equal(await separate.cloud(), false);
+    assert.equal(await interactive.cloud(), true);
+    assert.equal(
+      (
+        await invoke("rpc", interactive.headers, {
+          command: "closeLoginChoice",
+          data: { scope: "cloudPrivacy" },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(await interactive.cloud(), false);
+    const local = await enter("internal", "accept", true);
+    assert.equal(
+      (await local.account({ cookie: local.headers.cookie })).loginChoices.cloudPrivacy,
+      false,
+    );
+    assert.equal(await local.cloud(), true);
+    const absent = await enter("external", "skip");
+    assert.equal(await absent.cloud(), false);
+    assert.equal((await invoke("logout", local.headers)).status, 200);
+    assert.equal((await invoke("rpc", local.headers, { command: "me" })).status, 401);
+    console.log(
+      "Cloud login: external and isolated, replay, forged client fields, cold native restore, revoke and logout OK",
+    );
     assert.equal((await post("rpc", session)).status, 401);
     console.log(
       "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",

@@ -162,6 +162,19 @@ pub(super) fn complete(
         ui.account = Some(security::Account::new(second_factor));
         return Ok(result(json!({"result":"account"})));
     }
+    if ui.cloud
+        && let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key)
+    {
+        let u = url::Url::parse(dest).map_err(|_| deny())?;
+        let code = u
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .ok_or_else(deny)?
+            .1;
+        let operation = visit::operation(*instance, product, nonce, &code);
+        *l.verified.lock().unwrap() = Some(visit::receipt(key, &operation));
+    }
+    ui.closed = true;
     Ok(Some(
         (
             StatusCode::ACCEPTED,

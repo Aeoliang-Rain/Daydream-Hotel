@@ -1,0 +1,106 @@
+import { Button } from "@fluentui/react-components";
+import { useEffect, useRef, useState } from "react";
+import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
+import { native, rpc } from "./connection";
+
+const options = [
+  ["cloudPrivacy", "云端隐私数据读取"],
+  ["localPrivacy", "本地隐私数据读取"],
+  ["device", "设备权限"],
+] as const;
+
+export function VisitPanel({ account }: { account: Account }) {
+  const [choices, setChoices] = useState<LoginChoices>();
+  const [problem, setProblem] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [revision, change] = useState(0);
+  const version = useRef(0);
+  useEffect(() => {
+    if (busy) return;
+    const seq = revision;
+    version.current = seq;
+    const guard = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load() {
+      try {
+        const me = await rpc<Account>("me", {}, guard.signal);
+        if (guard.signal.aborted || seq !== version.current) return;
+        if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
+          throw Error("UNVERIFIED_SESSION");
+        setProblem(false);
+        setChoices(me.loginChoices);
+        if (me.loginChoices.pending) timer = setTimeout(load, 1200);
+      } catch {
+        if (guard.signal.aborted || seq !== version.current) return;
+        setChoices(undefined);
+        setProblem(true);
+      }
+    }
+    void load();
+    return () => {
+      clearTimeout(timer);
+      guard.abort();
+    };
+  }, [busy, revision, account.id, account.instance]);
+  async function close(scope: (typeof options)[number][0] | "all") {
+    if (busy) return;
+    version.current++;
+    setBusy(true);
+    setChoices(undefined);
+    try {
+      await rpc("closeLoginChoice", { scope });
+    } catch {
+      setProblem(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="visitOptions" aria-label="本次登录的自动允许">
+      <h3>本次登录的自动允许</h3>
+      <p>仅免除已有权限范围内的重复询问。系统权限仍需单独确认，当前未包含 AI。</p>
+      {options.map(([key, label]) => {
+        const available = native || key === "cloudPrivacy";
+        const pending = key !== "cloudPrivacy" && choices?.pending;
+        const enabled = available && choices?.[key] === true;
+        return (
+          <div key={key} className="visitOption">
+            <span>{label}</span>
+            <span>
+              {!available
+                ? "仅本机客户端"
+                : !choices
+                  ? "未核验"
+                  : pending
+                    ? "等待本机确认"
+                    : enabled
+                      ? "已开启"
+                      : "已关闭"}
+            </span>
+            {enabled && (
+              <Button
+                size="small"
+                aria-label={`关闭${label}的自动允许`}
+                onClick={() => void close(key)}
+              >
+                关闭
+              </Button>
+            )}
+          </div>
+        );
+      })}
+      {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
+      <div>
+        <Button
+          disabled={busy || (!choices?.pending && !options.some(([k]) => choices?.[k] === true))}
+          onClick={() => void close("all")}
+        >
+          全部关闭
+        </Button>
+        <Button appearance="subtle" disabled={busy} onClick={() => change(revision + 1)}>
+          重新核验
+        </Button>
+      </div>
+    </section>
+  );
+}

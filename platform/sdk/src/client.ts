@@ -2,7 +2,14 @@ export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type LoginMethod = "internal" | "external";
 export type LoginPolicy = { modes: LoginMethod[]; revision: number };
+export interface LoginChoices {
+  cloudPrivacy: boolean;
+  localPrivacy: boolean;
+  device: boolean;
+  pending?: boolean;
+}
 export interface Account {
+  loginChoices?: LoginChoices;
   context?: string;
   id: string;
   name: string;

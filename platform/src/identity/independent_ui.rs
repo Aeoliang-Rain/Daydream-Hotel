@@ -26,6 +26,7 @@ const WORKER_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-
 #[derive(Default)]
 pub(super) struct Screen {
     provider: bool,
+    cloud: bool,
     factor: factor::Stage,
     closed: bool,
     manage: bool,
@@ -77,6 +78,8 @@ struct Credentials {
     pow: String,
     consent: Option<String>,
     manage: Option<bool>,
+    #[serde(rename = "cloudPrivacy")]
+    cloud: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -422,13 +425,19 @@ pub(super) async fn handle(
     }
     if path == REGISTRATION && method == Method::GET && url.query().is_none() {
         check(h, "x-hotel-identity", "1")?;
+        let details = l
+            .request
+            .as_ref()
+            .map(|(instance, product, _)| json!({"hotel":instance,"client":product}));
         let r = send(g, l, Method::GET, "/auth/v1/users/register", h, None, None).await?;
         if r.status() != StatusCode::OK {
-            return Ok(answer(StatusCode::OK, "closed"));
+            return Ok(Some(
+                Json(json!({"result":"closed","visit":details})).into_response(),
+            ));
         }
         let fields = registration::policy(g, l, h).await?;
         return Ok(Some(
-            Json(json!({"result":"open","fields":fields})).into_response(),
+            Json(json!({"result":"open","fields":fields,"visit":details})).into_response(),
         ));
     }
     if method != Method::POST || url.query().is_some() || body.len() > 16384 || l.expires <= now() {
@@ -437,6 +446,7 @@ pub(super) async fn handle(
     check(h, "x-hotel-identity", "1")?;
     if path == PROVIDER {
         ui.reset = None;
+        ui.cloud = false;
         ui.provider = true;
         ui.factor = factor::Stage::default();
         ui.csrf = None;
@@ -549,6 +559,7 @@ pub(super) async fn handle(
     ui.factor
         .attach(&mut payload, &input.email, input.consent.as_deref())?;
     ui.manage = input.manage.unwrap_or(false);
+    ui.cloud = !ui.manage && input.cloud == Some(true) && l.request.is_some();
     ui.passwordless = passwordless;
     for (k, v) in original.query_pairs() {
         match k.as_ref() {

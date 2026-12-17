@@ -20,6 +20,20 @@ const send = (path, data) =>
 let busy = false;
 let passwordless = false;
 let view = "login";
+let visit;
+function visitChoice() {
+  const show = visit && view === "login" && !accountMode;
+  byId("cloudChoice").hidden = !show;
+  if (!show) byId("cloudPrivacy").checked = false;
+  if (show) {
+    const client = { traveler: "白日梦酒店", admin: "酒店后台", studio: "造梦空间" }[visit.client];
+    byId("visitScope").textContent =
+      `${location.host} · ${client}。仅限上方旅者账号本次登录，已有权限的梦境读取云端隐私数据时将不再询问。未包含 AI 或其他设备。`;
+  }
+}
+window.addEventListener("pageshow", () => {
+  byId("cloudPrivacy").checked = false;
+});
 let registrationOpen = false;
 let signupFields = {};
 const signupEntries = [
@@ -147,6 +161,7 @@ function change(mode) {
   byId("accept").required = false;
   submit.hidden = mode === "choice";
   const signingIn = mode === "login";
+  visitChoice();
   const joining = mode === "register";
   clearSecrets();
   if (!signingIn && !challenge) passwordless = false;
@@ -197,6 +212,8 @@ fetch("/auth/v1/hotel/registration", {
   .then((r) => r.json())
   .then((v) => {
     if (v.result === "account") return openAccount();
+    visit = v.visit;
+    visitChoice();
     registrationOpen = v.result === "open";
     signupFields = v.fields || {};
     byId("join").hidden = !(registrationOpen && view === "login" && !consent && !accountMode);
@@ -280,6 +297,7 @@ function promptConsent(out) {
   byId("accept").focus();
 }
 email.addEventListener("input", () => {
+  byId("cloudPrivacy").checked = false;
   if (consent) change("login");
 });
 function choose(list) {
@@ -417,6 +435,7 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       const data = { email: email.value.trim(), pow };
       if (view === "login") {
         if (accountMode) data.manage = true;
+        else if (visit && byId("cloudPrivacy").checked) data.cloudPrivacy = true;
         if (passwordless) data.passwordless = true;
         else data.password = password.value;
         if (consent && byId("accept").checked) data.consent = consent;

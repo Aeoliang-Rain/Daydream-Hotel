@@ -33,6 +33,7 @@ import {
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
 import { StoragePanel, bytes } from "./StoragePanel";
+import { VisitPanel } from "./VisitPanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { native, post, rpc } from "./connection";
@@ -189,6 +190,7 @@ function Settings({
         <section className="stack">
           <h2>{account.name}</h2>
           <Accounts me={account} />
+          <VisitPanel key={account.id} account={account} />
           {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
           <p>
             当前软件　{title} {version}

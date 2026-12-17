@@ -1,4 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+mod choices;
 #[cfg(any(windows, target_os = "android"))]
 mod custody;
 #[path = "../../device_runtime.rs"]
@@ -29,6 +30,8 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
 struct Connection {
+    choices: choices::Choices,
+    visit: Option<reqwest::header::HeaderValue>,
     runs: device_runtime::Sessions,
     #[cfg(any(windows, target_os = "android"))]
     binding: profiles::Binding,
@@ -298,6 +301,8 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
         instance: instance.clone(),
         http,
         pending: None,
+        choices: Default::default(),
+        visit: None,
         session: None,
         modes,
     })
@@ -546,10 +551,20 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     if res.status() != StatusCode::SEE_OTHER {
         return Err(signed_out());
     }
+    c.visit = res
+        .headers()
+        .get("x-hotel-visit")
+        .filter(|v| v.as_bytes().len() == 43)
+        .cloned()
+        .map(|mut v| {
+            v.set_sensitive(true);
+            v
+        });
     c.session = Some(credential(
         &res,
         &format!("__Host-ddh-{}-session", s.product),
     )?);
+    c.choices = choices::Choices::interactive();
     Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
 }
 #[cfg(windows)]
@@ -626,6 +641,17 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if body["command"] != "me" || c.binding.owner.is_some() {
         c.binding.verify(&h)?;
     }
+    if body["command"] == "closeLoginChoice" {
+        let scope = body["data"]["scope"].as_str().ok_or_else(bad)?;
+        match scope {
+            "localPrivacy" | "device" => {
+                c.choices.close(scope);
+                return Ok(Json(json!({"closed":scope})).into_response());
+            }
+            "cloudPrivacy" | "all" => c.choices.close(scope),
+            _ => return Err(bad()),
+        }
+    }
     if body["command"] == "local" && s.product == "traveler" {
         if let Some(check) = c
             .runs
@@ -696,9 +722,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     {
         surfaces.close(app);
     }
-    let reply = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
+    let mut request = c.http.post(format!("{}/client/rpc", c.entry));
+    if let Some(proof) = &c.visit {
+        request = request.header("x-hotel-visit", proof.clone());
+    }
+    let reply = request
         .header(header::COOKIE, combine(&c.routing, cookie)?)
         .header("origin", &c.entry)
         .header("x-daydream", "4")
@@ -770,6 +798,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .is_none_or(|v| !v.matches(&c.instance, user))
         {
             c.surfaces = Some(shortcut::Surfaces::new(&c.instance, user));
+        }
+    }
+    if status.is_success() {
+        if body["command"] == "me" {
+            choices::confirm(&s, c, &mut value);
+        } else if body["command"] == "closeLoginChoice" {
+            c.visit = None;
         }
     }
     Ok((status, Json(value)).into_response())

@@ -23,6 +23,8 @@ const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
 mod independent_ui;
 struct Login {
+    request: Option<(uuid::Uuid, &'static str, String)>,
+    verified: Mutex<Option<String>>,
     admin_client: bool,
     screen: tokio::sync::Mutex<independent_ui::Screen>,
     tunnel: Option<tls_channel::Window>,
@@ -34,6 +36,7 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    visit_key: Option<ring::hmac::Key>,
     admin_key: Option<String>,
     hotel_ui: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
@@ -47,6 +50,7 @@ struct Gateway {
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
 struct Permit {
+    instance: Option<uuid::Uuid>,
     #[serde(default)]
     tunnel: bool,
     handle: String,
@@ -124,6 +128,19 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            request: if let (Some(_), Some(instance)) = (&g.visit_key, p.instance) {
+                let product = ["traveler", "studio", "admin"]
+                    .into_iter()
+                    .find(|product| {
+                        env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
+                            .is_ok_and(|value| check(&h, "x-identity-key", &value).is_ok())
+                    })
+                    .ok_or_else(deny)?;
+                Some((instance, product, field("nonce")?))
+            } else {
+                None
+            },
+            verified: Mutex::default(),
             admin_client: g
                 .admin_key
                 .as_ref()
@@ -139,14 +156,24 @@ async fn grant(
     );
     Ok(Json(json!({"ticket":token,"tunnel":p.tunnel})))
 }
-async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) -> Res<StatusCode> {
+async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) -> Res<Response> {
     let account = key(&g, &h, &p.handle)?;
     let mut t = g.tickets.lock().unwrap();
     let mut a = g.active.lock().unwrap();
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Some(l) = a
+        .values()
+        .find(|l| l.account_key == account && l.expires > now())
+        && let Some(proof) = l.verified.lock().unwrap().take()
+    {
+        let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
+        v.set_sensitive(true);
+        response.headers_mut().insert(visit::HEADER, v);
+    }
     for list in [&mut *t, &mut *a] {
         list.retain(|_, v| v.account_key != account && v.expires > now());
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(response)
 }
 fn check_host(g: &Gateway, h: &HeaderMap) -> Res<()> {
     check(
@@ -541,6 +568,7 @@ pub async fn start() {
         .build()
         .unwrap();
     let g = Arc::new(Gateway {
+        visit_key: visit::configured(),
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
         hotel_ui: match env::var("IDENTITY_UI").as_deref() {
             Err(env::VarError::NotPresent) | Ok("hotel") => true,
