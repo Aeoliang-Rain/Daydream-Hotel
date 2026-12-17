@@ -59,7 +59,7 @@ function Photo({ id, files }: { id: string; files: Files }) {
     <>
       {src && (
         <img
-          style={{ maxWidth: "100%", width: large ? "auto" : 88, borderRadius: 8 }}
+          className={large ? "filePreview" : "fileThumbnail"}
           src={src}
           alt={large ? "高清预览" : "基础缩略图"}
         />

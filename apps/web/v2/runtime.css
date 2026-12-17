@@ -104,3 +104,12 @@
 .hotelPane[data-width="auto"] {
   width: 100%;
 }
+
+.fileThumbnail,
+.filePreview {
+  max-width: 100%;
+  border-radius: var(--borderRadiusLarge);
+}
+.fileThumbnail {
+  width: 88px;
+}

@@ -88,6 +88,8 @@ jobs:
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,"$pwd/packages/$name")
                 $hash = (Get-FileHash "packages/$name").Hash.ToLowerInvariant()
                 if ($hash -ne $a.files.$name -or ($lines -cnotcontains "$hash  $name" -and $lines -cnotcontains "$hash *$name")) { throw 'Package changed' }
+                # Preview APKs have their own existing certificate and are signed separately.
+                if ($name.EndsWith('-preview-unsigned.apk')) { Remove-Item -LiteralPath "packages/$name" }
               }
             } finally { $zip.Dispose() }
           }
@@ -111,7 +113,7 @@ jobs:
             $approved = $env:APPROVAL | ConvertFrom-Json
             $inputs = @(Get-ChildItem -LiteralPath packages -File)
             $apks = @($inputs | Where-Object Extension -CEQ '.apk')
-            if ($inputs.Count -ne 16 -or $apks.Count -ne 4) { throw 'Incomplete packages' }
+            if ($inputs.Count -ne 14 -or $apks.Count -ne 2 -or @($apks | Where-Object Name -like '*-preview-*').Count) { throw 'Incomplete packages' }
             foreach ($file in $inputs) {
               $name = $file.Name
               if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $approved.files.$name) { throw 'Android or Windows package changed' }
@@ -127,7 +129,7 @@ jobs:
               Remove-Item -LiteralPath $apk.FullName
             }
             $outputs = @(Get-ChildItem -LiteralPath packages -File | Sort-Object Name)
-            if ($outputs.Count -ne 16 -or @($outputs | Where-Object Name -like '*-unsigned.apk').Count) { throw 'Incomplete signing' }
+            if ($outputs.Count -ne 14 -or @($outputs | Where-Object Name -like '*-unsigned.apk').Count) { throw 'Incomplete signing' }
             $outputs | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name } |
               Set-Content -LiteralPath packages/SHA256SUMS -Encoding ascii
           } finally {
