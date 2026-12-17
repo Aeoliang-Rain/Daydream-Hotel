@@ -48,6 +48,7 @@
 <p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
 <noscript>请启用 JavaScript，以便在独立窗口完成登录。</noscript>
 </form>
+<button type="button" id="passkeyLogin" class="link">使用无密码账号</button>
 <button type="button" id="more" class="more">其他验证方式</button>
 <div id="join" class="register" hidden>初次来访？<button type="button" class="link" id="register">注册旅者账号</button></div>
 <button type="button" class="link" id="verify">已有验证邮件</button>
@@ -67,6 +68,7 @@
 <h2>通行密钥</h2>
 <div id="credentials"></div>
 <button type="button" id="keyTask" class="more">添加通行密钥</button>
+<button type="button" class="more" id="convert" hidden>改为仅用通行密钥</button>
 <button type="button" id="openGrants" class="more">应用授权与登录设备</button>
 <div id="identityAdmin" hidden>
 <h2>白日梦酒店后台</h2>
@@ -124,6 +126,7 @@
 <p id="consequence"></p>
 <div id="nameField" hidden><label for="labelKey">通行密钥名称</label><input id="labelKey" type="text" maxlength="32" autocomplete="off" placeholder="例如 随身电脑"></div>
 <div id="checkField" hidden><label for="checkPassword">再次输入密码</label><input type="password" id="checkPassword" autocomplete="current-password" maxlength="1024"></div>
+<div id="confirmMode" hidden><label for="modeWord">输入“停用密码”确认</label><input id="modeWord" autocomplete="off" maxlength="4"></div>
 <button type="button" id="authorizeChange" class="primary">确认身份</button>
 </div>
 <div id="challenge" hidden>

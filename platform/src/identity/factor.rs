@@ -48,6 +48,16 @@ fn result(data: Value) -> Option<Response> {
 fn short() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
+// Check the presence and verification flags on the exact assertion sent to
+// Rauthy. Signature, challenge, origin and RP validation stay with Rauthy.
+// https://www.w3.org/TR/webauthn-2/#sctn-authenticator-data
+pub(super) fn verified_assertion(v: &Value) -> bool {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    v["response"]["authenticatorData"]
+        .as_str()
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .is_some_and(|data| data.len() >= 37 && data[32] & 0x05 == 0x05)
+}
 impl Stage {
     pub(super) fn attach(&mut self, body: &mut Value, email: &str, id: Option<&str>) -> Res<()> {
         let old = std::mem::take(self);
@@ -90,7 +100,7 @@ impl Stage {
             json!({"result":"consent","id":id,"intro":raw["intro"].as_str(),"name":raw["name"].as_str(),"terms":raw["terms_url"].as_str(),"warning":scope["warning"]==true,"description":scope["description"].as_str()}),
         ))
     }
-    pub(super) fn offer(&mut self, v: &Value) -> Res<Option<Response>> {
+    pub(super) fn offer(&mut self, v: &Value, passwordless: bool) -> Res<Option<Response>> {
         let Some(list) = v.as_array().filter(|l| !l.is_empty() && l.len() <= 12) else {
             return Ok(answer(StatusCode::CONFLICT, "provider"));
         };
@@ -103,6 +113,9 @@ impl Stage {
                 return Err(unavailable());
             }
             if let Some(methods) = row["active_otps"].as_array() {
+                if passwordless {
+                    continue;
+                }
                 for m in methods.iter().take(12) {
                     if !text(m, "otp_kind")?.eq_ignore_ascii_case("email") {
                         continue;
@@ -215,6 +228,9 @@ pub(super) async fn run(
                     .assertion
                     .filter(|v| v["type"] == "public-key" && v["response"].is_object())
                     .ok_or_else(deny)?;
+                if ui.passwordless && !verified_assertion(&credential) {
+                    return Err(deny());
+                }
                 ("webauthn_finish", json!({"code":a.code,"data":credential}))
             }
         }
@@ -244,7 +260,16 @@ pub(super) async fn run(
         if status != StatusCode::ACCEPTED {
             return Err(deny());
         }
-        return complete(l, g, ui, data["loc"].as_str().ok_or_else(deny)?, true);
+        if ui.passwordless && endpoint != "webauthn_finish" {
+            return Err(deny());
+        }
+        return complete(
+            l,
+            g,
+            ui,
+            data["loc"].as_str().ok_or_else(deny)?,
+            !ui.passwordless,
+        );
     }
     let id = short();
     let otp = endpoint == "otp_start";

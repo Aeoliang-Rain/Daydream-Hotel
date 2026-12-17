@@ -39,6 +39,7 @@ enum Task {
     Passkey(String),
     RemoveKey(String),
     RemoveEmail(String),
+    Convert,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
@@ -212,6 +213,18 @@ impl<'a> Caller<'a> {
         let m = self.post("/mfa_token", proof).await?;
         let token = text(&m, "id")?;
         match task {
+            Task::Convert => {
+                let me = self.get("").await?;
+                let current = self.get("/webauthn").await?;
+                if !conversion_allowed(&me, current.as_array().ok_or_else(unavailable)?)
+                    || me["id"] != self.uid.as_str()
+                {
+                    return Err(failed());
+                }
+                self.request(Method::POST, "/self/convert_passkey", None)
+                    .await?;
+                Ok(out(json!({"result":"converted"})))
+            }
             Task::Email => {
                 let v = self
                     .post(
@@ -248,6 +261,13 @@ impl<'a> Caller<'a> {
                 ))
             }
             Task::RemoveKey(name) => {
+                let me = self.get("").await?;
+                let current = self.get("/webauthn").await?;
+                if me["id"] != self.uid.as_str()
+                    || !can_remove(&me, current.as_array().ok_or_else(unavailable)?, &name)
+                {
+                    return Err(failed());
+                }
                 if name.is_empty()
                     || name
                         .chars()
@@ -298,6 +318,9 @@ impl<'a> Caller<'a> {
         };
         match stage {
             Operation::Verify { task, code, otp } => {
+                if matches!(task, Task::Convert) && (otp || !factor::verified_assertion(proof()?)) {
+                    return Err(failed());
+                }
                 let response = if otp {
                     self.post("otp_finish", json!({"code":code,"otp_code":digits()?}))
                         .await?
@@ -329,6 +352,27 @@ impl<'a> Caller<'a> {
     }
 }
 
+fn conversion_allowed(me: &Value, keys: &[Value]) -> bool {
+    // This interface requires a password followed by MFA for operators.
+    me["account_type"] == "password"
+        && me["enabled"] == true
+        && me["roles"]
+            .as_array()
+            .is_some_and(|roles| roles.iter().all(Value::is_string))
+        && !directory::role(me)
+        && keys.iter().any(|v| v["user_verified"] == true)
+}
+fn can_remove(me: &Value, keys: &[Value], name: &str) -> bool {
+    me["enabled"] == true
+        && keys.iter().any(|k| k["name"] == name)
+        && (profile::password_account(me)
+            || keys.iter().any(|k| {
+                k["name"]
+                    .as_str()
+                    .is_some_and(|n| !n.is_empty() && n != name)
+                    && k["user_verified"] == true
+            }))
+}
 fn close(g: &Gateway, l: &Login, ui: &mut Screen, result: &str) -> Option<Response> {
     ui.closed = true;
     ui.account = None;
@@ -403,7 +447,19 @@ pub(super) async fn run(
         let action = pending_action
             .filter(|a| a.handle == id && a.until > now())
             .ok_or_else(failed)?;
-        return caller.resume(account, action.state, otp, assertion).await;
+        let converting = matches!(
+            &action.state,
+            Operation::Verify {
+                task: Task::Convert,
+                otp: false,
+                ..
+            }
+        );
+        let r = caller.resume(account, action.state, otp, assertion).await?;
+        if converting {
+            return Ok(close(g, l, ui, "converted"));
+        }
+        return Ok(r);
     }
     let keys = caller.get("/webauthn").await?;
     let keys = keys.as_array().ok_or_else(unavailable)?;
@@ -422,12 +478,25 @@ pub(super) async fn run(
     } = action
     {
         let task = match task.as_str() {
+            "convert"
+                if !keys.is_empty()
+                    && name.as_deref() == Some("停用密码")
+                    && conversion_allowed(&caller.get("").await?, keys) =>
+            {
+                Task::Convert
+            }
             "email" if available && email.is_none() => Task::Email,
             "removeEmail" => Task::RemoveEmail(text(email.ok_or_else(failed)?, "id")?.into()),
-            "removeKey" => Task::RemoveKey(
-                name.filter(|n| keys.iter().any(|k| k["name"] == n.as_str()))
-                    .ok_or_else(failed)?,
-            ),
+            "removeKey" => {
+                let me = caller.get("").await?;
+                if me["id"] != caller.uid.as_str() {
+                    return Err(bad());
+                }
+                Task::RemoveKey(
+                    name.filter(|n| can_remove(&me, keys, n))
+                        .ok_or_else(failed)?,
+                )
+            }
             "passkey" => Task::Passkey(
                 name.filter(|n| {
                     !n.trim().is_empty()
@@ -480,8 +549,12 @@ pub(super) async fn run(
         return Err(bad());
     }
     let names: Vec<_> = keys.iter().filter_map(|v| v["name"].as_str()).collect();
+    let protected: Vec<_> = names
+        .iter()
+        .filter(|name| !can_remove(&me, keys, name))
+        .collect();
     Ok(out(
-        json!({"result":"profile","canChangePassword":profile::password_account(&me),"operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
+        json!({"result":"profile","canConvert":conversion_allowed(&me,keys),"protected":protected,"canChangePassword":profile::password_account(&me),"operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
        "given":me["given_name"].as_str(),"family":me["family_name"].as_str(),"created":me["created_at"].as_i64(),
        "otpAvailable":available,"otp":email.is_some(),"keys":names,"remaining":l.expires.saturating_sub(now())}),
     ))

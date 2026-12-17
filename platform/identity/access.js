@@ -18,6 +18,7 @@ const send = (path, data) =>
     signal,
   });
 let busy = false;
+let passwordless = false;
 let view = "login";
 let registrationOpen = false;
 let signupFields = {};
@@ -148,8 +149,11 @@ function change(mode) {
   const signingIn = mode === "login";
   const joining = mode === "register";
   clearSecrets();
-  password.required = signingIn;
-  byId("pass").hidden = !signingIn;
+  if (!signingIn && !challenge) passwordless = false;
+  password.required = signingIn && !passwordless;
+  byId("pass").hidden = !password.required;
+  byId("passkeyLogin").hidden = !signingIn;
+  byId("passkeyLogin").textContent = passwordless ? "改用密码" : "使用无密码账号";
   byId("join").hidden = !(signingIn && registrationOpen);
   byId("back").hidden = signingIn;
   byId("names").hidden = !joining;
@@ -170,11 +174,15 @@ function change(mode) {
   byId("hint").hidden = signingIn && !accountMode;
   byId("manage").hidden = !signingIn;
   byId("more").hidden = accountMode;
+  if (signingIn && passwordless) {
+    byId("hint").hidden = false;
+    byId("hint").textContent = "输入无密码账号的邮箱，再用系统通行密钥验证。";
+  }
   if (accountMode) {
     byId("join").hidden = true;
     byId("verify").hidden = true;
     byId("forgot").hidden = true;
-  } else byId("forgot").hidden = false;
+  } else byId("forgot").hidden = passwordless || !signingIn;
   document.title = `${byId("welcome").textContent} · 白日梦酒店`;
   submit.textContent = actionText();
   message("");
@@ -195,6 +203,11 @@ fetch("/auth/v1/hotel/registration", {
   })
   .catch(() => {});
 byId("verify").onclick = () => change("confirm");
+byId("passkeyLogin").onclick = () => {
+  if (busy) return;
+  passwordless = !passwordless;
+  change("login");
+};
 byId("forgot").onclick = () => change("reset");
 byId("register").onclick = () => change("register");
 byId("digits").addEventListener("input", (event) => {
@@ -259,7 +272,11 @@ function promptConsent(out) {
     .join("\n");
   byId("back").hidden = false;
   byId("join").hidden = true;
-  message("请阅读授权内容。确认后重新输入密码登录。");
+  message(
+    passwordless
+      ? "请阅读授权内容。确认后使用通行密钥登录。"
+      : "请阅读授权内容。确认后重新输入密码登录。",
+  );
   byId("accept").focus();
 }
 email.addEventListener("input", () => {
@@ -335,6 +352,7 @@ async function begin(item) {
     }
     if (data.result !== "passkey") throw Error();
     message("请在系统窗口中完成通行密钥验证。", true);
+    if (passwordless) data.options.userVerification = "required";
     const assertion = await requestKey(data.options, data.remaining);
     const finish = await verify("finish", data.id, { assertion });
     const out = await finish.json();
@@ -367,7 +385,7 @@ byId("resend").onclick = async () => {
 byId("back").onclick = back;
 byId("more").onclick = () => provider(location.href);
 email.addEventListener("keydown", (e) => {
-  if (view === "login" && !password.value && e.key === "Enter" && !e.isComposing) {
+  if (view === "login" && !passwordless && !password.value && e.key === "Enter" && !e.isComposing) {
     e.preventDefault();
     password.focus();
   }
@@ -399,7 +417,8 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       const data = { email: email.value.trim(), pow };
       if (view === "login") {
         if (accountMode) data.manage = true;
-        data.password = password.value;
+        if (passwordless) data.passwordless = true;
+        else data.password = password.value;
         if (consent && byId("accept").checked) data.consent = consent;
       }
       if (view === "register") {
@@ -479,7 +498,11 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     } else if (out.result === "limited") {
       message("请求过于频繁，请稍后再试。");
     } else if (out.result === "rejected") {
-      message("登录未成功，请检查邮箱和密码，或使用其他验证方式。");
+      message(
+        passwordless
+          ? "无法使用无密码登录。请核对邮箱和验证方式。"
+          : "登录未成功，请检查邮箱和密码，或使用其他验证方式。",
+      );
     } else {
       message("登录请求已失效，请回到客户端重试。");
     }
@@ -574,6 +597,7 @@ async function refreshAccount(notice = "") {
   const who = [data.family, data.given].filter(Boolean).join("");
   byId("holder").textContent = who || "旅者";
   byId("editSecret").hidden = !data.canChangePassword;
+  byId("convert").hidden = !data.canConvert;
   byId("verified").textContent = `${data.email} · ${data.verified ? "已验证" : "未验证"}`;
   byId("otpDescription").textContent = data.otp
     ? "已启用"
@@ -598,7 +622,9 @@ async function refreshAccount(notice = "") {
     title.textContent = name;
     remove.setAttribute("aria-label", `移除通行密钥 ${name}`);
     remove.onclick = () => prepare("removeKey", `移除通行密钥“${name}”`, name);
-    div.append(title, remove);
+    if (data.protected.includes(name)) {
+      div.append(title, document.createTextNode("保留此密钥以便登录"));
+    } else div.append(title, remove);
     keys.append(div);
   }
   accountView("overview");
@@ -718,13 +744,19 @@ function prepare(task, label, name) {
   accountView("changeAction");
   byId("changeTitle").textContent = label;
   byId("nameField").hidden = task !== "passkey";
+  byId("confirmMode").hidden = task !== "convert";
   byId("checkField").hidden = !needsPassword();
   byId("authorizeChange").textContent = task.startsWith("remove") ? "验证并移除" : "验证并添加";
   byId("consequence").textContent = task.startsWith("remove")
     ? "移除后将不能再用它登录。请确认仍有其他可用的登录方式。"
     : "为保护账号，需要再次确认是你本人。";
   accountMessage("");
-  if (task === "passkey") byId("labelKey").focus();
+  if (task === "convert") {
+    byId("authorizeChange").textContent = "验证通行密钥并停用密码";
+    byId("consequence").textContent =
+      "这会删除原有登录密码。以后需要使用通行密钥，丢失密钥可能导致无法登录。请先为其他可信设备准备备用密钥。";
+    byId("modeWord").focus();
+  } else if (task === "passkey") byId("labelKey").focus();
   else if (needsPassword()) byId("checkPassword").focus();
 }
 async function enrollKey(options) {
@@ -754,6 +786,11 @@ async function enrollKey(options) {
   };
 }
 async function nextStep(res) {
+  if (res.result === "converted") {
+    finishAccount();
+    byId("hint").textContent = "原有密码已停用。请关闭此窗口，下次登录时选择“使用无密码账号”。";
+    return;
+  }
   if (["removed", "attached"].includes(res.result)) {
     await refreshAccount(res.result === "removed" ? "验证方式已移除。" : "验证方式已添加。");
     return;
@@ -771,15 +808,27 @@ async function nextStep(res) {
   }
   if (!["registerKey", "confirmKey"].includes(res.result)) throw Error();
   accountMessage("请在系统窗口中确认。", true);
+  if (edit?.task === "convert" && res.result === "confirmKey")
+    res.options.userVerification = "required";
   const assertion =
     res.result === "registerKey" ? await enrollKey(res.options) : await requestKey(res.options, 90);
   const result = await accountRequest({ action: "continue", id: res.id, assertion });
   if (result.result === "confirmKey") throw Error();
   await nextStep(result);
 }
+byId("convert").onclick = () => prepare("convert", "改为仅用通行密钥");
 byId("keyTask").onclick = () => prepare("passkey", "添加通行密钥");
 byId("authorizeChange").onclick = () => {
-  const name = edit.task === "passkey" ? byId("labelKey").value.trim() : edit.name;
+  const name =
+    edit.task === "passkey"
+      ? byId("labelKey").value.trim()
+      : edit.task === "convert"
+        ? byId("modeWord").value.trim()
+        : edit.name;
+  if (edit.task === "convert" && name !== "停用密码") {
+    accountMessage("请输入“停用密码”后再确认。");
+    return;
+  }
   if (edit.task === "passkey" && !name) {
     accountMessage("请输入通行密钥名称。");
     return;

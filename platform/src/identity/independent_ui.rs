@@ -29,6 +29,7 @@ pub(super) struct Screen {
     factor: factor::Stage,
     closed: bool,
     manage: bool,
+    passwordless: bool,
     account: Option<security::Account>,
     reset: Option<Reset>,
     csrf: Option<HeaderValue>,
@@ -71,7 +72,8 @@ struct Session {
 #[serde(deny_unknown_fields)]
 struct Credentials {
     email: String,
-    password: String,
+    password: Option<String>,
+    passwordless: Option<bool>,
     pow: String,
     consent: Option<String>,
     manage: Option<bool>,
@@ -527,21 +529,27 @@ pub(super) async fn handle(
     }
     check(h, "content-type", "application/json")?;
     let input: Credentials = serde_json::from_slice(body).map_err(|_| deny())?;
-    ui.manage = input.manage.unwrap_or(false);
+    let passwordless = input.passwordless.unwrap_or(false);
     if input.email.len() > 320
         || input.email.is_empty()
-        || input.password.is_empty()
-        || input.password.chars().count() > 1024
+        || match input.password.as_deref() {
+            Some(s) => passwordless || s.is_empty() || s.chars().count() > 1024,
+            None => !passwordless,
+        }
         || input.pow.is_empty()
         || input.pow.len() > 4096
     {
         return Err(deny());
     }
     let original = allowed_url(g, &l.authorize)?;
-    let mut payload =
-        json!({"email":input.email,"password":input.password,"pow":input.pow,"scopes":["openid"]});
+    let mut payload = json!({"email":input.email,"pow":input.pow,"scopes":["openid"]});
+    if let Some(v) = input.password {
+        payload["password"] = json!(v)
+    }
     ui.factor
         .attach(&mut payload, &input.email, input.consent.as_deref())?;
+    ui.manage = input.manage.unwrap_or(false);
+    ui.passwordless = passwordless;
     for (k, v) in original.query_pairs() {
         match k.as_ref() {
             "state"
@@ -561,6 +569,7 @@ pub(super) async fn handle(
         return Err(deny());
     }
     match status {
+        StatusCode::ACCEPTED if passwordless => Err(deny()),
         StatusCode::ACCEPTED => {
             let dest = r
                 .headers()
@@ -572,7 +581,7 @@ pub(super) async fn handle(
         StatusCode::OK => {
             let data = limited(r, 65536).await?;
             if let Ok(v) = serde_json::from_slice(&data) {
-                ui.factor.offer(&v)
+                ui.factor.offer(&v, passwordless)
             } else {
                 Ok(answer(StatusCode::CONFLICT, "provider"))
             }

@@ -36,6 +36,14 @@ const transaction = id();
 const address = id();
 const hash = id();
 let scenario = "";
+let accountType = "password";
+let keys = [];
+let conversions = 0;
+const assertion = (flags) => {
+  const data = Buffer.alloc(37);
+  data[32] = flags;
+  return { type: "public-key", response: { authenticatorData: data.toString("base64url") } };
+};
 let subject = user;
 const personal = { city: "London", tz: "Europe/London", phone: "+123456789" };
 let edits = 0;
@@ -182,17 +190,25 @@ const fixture = createServer(async (req, res) => {
           email_verified: true,
           given_name: "Jane",
           family_name: "Doe",
-          account_type: "password",
+          account_type: accountType,
           language: "en",
           user_values: { ...personal, preferred_username: "my-name" },
           roles: identityRole ? ["private-role", "rauthy_admin"] : ["private-role"],
         }),
       );
     }
-    if (path === `users/${user}/webauthn`) return res.end("[]");
+    if (path === `users/${user}/webauthn`) return res.end(JSON.stringify(keys));
+    if (path === `users/${user}/self/convert_passkey`) {
+      assert.equal(req.method, "POST");
+      assert.deepEqual(data, {});
+      assert(!identityRole && keys.some((k) => k.user_verified));
+      accountType = "passkey";
+      conversions++;
+      return res.end();
+    }
     if (path === `users/${user}/mfa_token`) {
       assert.equal(req.method, "POST");
-      assert.deepEqual(data, { password: formPassword });
+      assert.deepEqual(data, keys.length ? { mfa_code: hash } : { password: formPassword });
       return res.end(JSON.stringify({ id: mod }));
     }
     assert.equal(path, `users/${user}/otp`);
@@ -237,6 +253,19 @@ const fixture = createServer(async (req, res) => {
     groups.push({ id: id(), name: data.group });
     return res.end(JSON.stringify(groups[0]));
   }
+  if (req.headers["x-csrf-token"] === fresh) {
+    if (path === "users/webauthn_start") {
+      assert.deepEqual(data, { purpose: "MfaModToken" });
+      return res.end(
+        JSON.stringify({ code: transaction, rcr: { publicKey: { challenge: id() } } }),
+      );
+    }
+    if (path === "users/webauthn_finish") {
+      assert.equal(data.code, transaction);
+      assert.deepEqual(data.data, assertion(5));
+      return res.end(JSON.stringify({ code: hash }));
+    }
+  }
   assert.equal(req.headers["x-csrf-token"], antiForgery);
   if (path === "pow") return res.end("test-proof");
   if (path === "users/request_reset" || path === "users/register") {
@@ -273,6 +302,11 @@ const fixture = createServer(async (req, res) => {
   if (path === "users/webauthn_finish") {
     assert.equal(data.code, transaction);
     assert.equal(data.data.type, "public-key");
+    if (scenario === "pwdless") {
+      assert.deepEqual(data.data, assertion(5));
+      res.statusCode = 202;
+      return res.end(JSON.stringify({ loc: `${redirect}?code=ok&state=${state}` }));
+    }
     res.statusCode = 403;
     return res.end();
   }
@@ -280,6 +314,15 @@ const fixture = createServer(async (req, res) => {
   assert.equal(data.state, state);
   assert.equal(data.redirect_uri, redirect);
   assert.equal(data.code_challenge_method, "S256");
+  if (scenario.startsWith("pwdless")) assert(!Object.hasOwn(data, "password"));
+  if (scenario === "pwdless-direct") {
+    res.writeHead(202, { location: `${redirect}?code=ok&state=${state}` });
+    return res.end();
+  }
+  if (scenario === "pwdless-email")
+    return res.end(
+      JSON.stringify([{ code: mfa, active_otps: [{ otp_id: address, otp_kind: "email" }] }]),
+    );
   if (scenario === "ask") {
     res.statusCode = 400;
     return res.end(
@@ -466,6 +509,24 @@ try {
   );
   assert.equal((await post(auth, { ...form, redirect_uri: redirect })).status, 403);
   const factor = (action, id, extra) => post(`${ui}factor`, { action, id, ...extra });
+  const noPassword = { ...registration, passwordless: true };
+  assert.equal((await post(auth, registration)).status, 403);
+  assert.equal((await post(auth, { ...form, passwordless: true })).status, 403);
+  scenario = "pwdless-direct";
+  assert.equal((await post(auth, noPassword)).status, 403);
+  scenario = "pwdless-email";
+  assert.equal((await post(auth, noPassword)).status, 409);
+  scenario = "pwdless";
+  for (const flag of [1, 4]) {
+    const offered = (await post(auth, noPassword)).json();
+    assert.deepEqual(
+      offered.options.map((row) => row.kind),
+      ["passkey"],
+    );
+    const attempt = (await factor("start", offered.options[0].id)).json().id;
+    assert.equal((await factor("finish", attempt, { assertion: assertion(flag) })).status, 403);
+    assert.equal((await factor("finish", attempt, { assertion: assertion(5) })).status, 409);
+  }
   scenario = "ask";
   const consent = (await post(auth, form)).json();
   assert.equal(consent.result, "consent");
@@ -630,6 +691,80 @@ try {
     "Profile UI: unchanged fields, password scope, optimistic revision, replay and closure OK",
   );
   const users = { action: "directory", section: "users" };
+  const conversion = (await openAccount()).manage;
+  const convert = { action: "begin", task: "convert", name: "停用密码" };
+  const attemptConversion = async (proof = assertion(5)) => {
+    const begin = (await conversion(convert)).json();
+    assert.equal(begin.result, "confirmKey");
+    return { action: "continue", id: begin.id, assertion: proof };
+  };
+  const view = async () => (await conversion({ action: "view" })).json();
+  assert.equal((await conversion(convert)).status, 409);
+  keys = [{ name: "Cloud", user_verified: false }];
+  assert.equal((await view()).canConvert, false);
+  assert.equal((await conversion(convert)).status, 409);
+  keys[0].user_verified = true;
+  assert.equal((await view()).canConvert, true);
+  assert.equal((await conversion({ ...convert, name: "" })).status, 409);
+  assert.equal((await conversion(await attemptConversion(assertion(1)))).status, 409);
+  const beforeRole = await attemptConversion();
+  identityRole = true;
+  assert.equal((await conversion(beforeRole)).status, 409);
+  assert.equal((await conversion(convert)).status, 409);
+  assert.equal((await view()).canConvert, false);
+  identityRole = false;
+  assert.equal(conversions, 0);
+  assert.equal((await conversion(beforeRole)).status, 409);
+  assert.equal((await conversion(await attemptConversion())).json().result, "converted");
+  assert.equal(conversions, 1);
+  assert.equal((await conversion({ action: "view" })).status, 403);
+  const aTicket = (
+    await call(
+      "/private/grant",
+      "POST",
+      { handle: id(), authorize: `${origin + auth}?${q}` },
+      { "x-identity-key": operatorKey },
+    )
+  ).json().ticket;
+  const aPortal = await call(`/_ddh/start/${aTicket}`);
+  const aHeaders = { ...h, cookie: aPortal.headers["set-cookie"][0].split(";")[0] };
+  await call(`${auth}?${q}`, "GET", undefined, aHeaders);
+  const viaKey = (path, v) => call(path, "POST", v, aHeaders);
+  const accountKey = (v) => viaKey(`${ui}account`, v);
+  scenario = "pwdless";
+  const chosenKey = (await viaKey(auth, { ...noPassword, manage: true })).json().options[0];
+  const startedKey = (await viaKey(`${ui}factor`, { action: "start", id: chosenKey.id })).json();
+  assert.equal(
+    (
+      await viaKey(`${ui}factor`, { action: "finish", id: startedKey.id, assertion: assertion(5) })
+    ).json().result,
+    "account",
+  );
+  identityRole = true;
+  keys.push({ name: "Backup", user_verified: false });
+  const afterConversion = (await accountKey({ action: "view" })).json();
+  assert(
+    !afterConversion.canConvert &&
+      !afterConversion.canChangePassword &&
+      !afterConversion.verifiedFactor,
+  );
+  assert.deepEqual(afterConversion.protected, ["Cloud"]);
+  assert.equal((await accountKey({ action: "directory", section: "users" })).status, 403);
+  const remove = { action: "begin", task: "removeKey", name: "Cloud" };
+  assert.equal((await accountKey(remove)).status, 409);
+  keys[1].user_verified = true;
+  const reviewed = (await accountKey(remove)).json();
+  assert.equal(reviewed.result, "confirmKey");
+  keys.pop();
+  assert.equal(
+    (await accountKey({ action: "continue", id: reviewed.id, assertion: assertion(5) })).status,
+    409,
+  );
+  scenario = "";
+  keys = [];
+  accountType = "password";
+  identityRole = false;
+  console.log("Passkey UI: verified presence, conversion, operator isolation and final key OK");
   const admin = await openAccount(true, true);
   assert.equal((await admin.manage(users)).status, 403);
   identityRole = true;
