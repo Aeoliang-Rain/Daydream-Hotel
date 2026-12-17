@@ -27,5 +27,14 @@ pub(crate) fn assets<S: Clone + Send + Sync + 'static>(
                 ),
             ),
         )
+        .route(
+            "/device/program.worker.js",
+            get_service(ServeFile::new(root.join("device/program.worker.js"))).layer(
+                SetResponseHeaderLayer::overriding(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(POLICY),
+                ),
+            ),
+        )
         .fallback_service(ServeDir::new(root))
 }

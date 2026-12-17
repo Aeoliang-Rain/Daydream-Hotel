@@ -8,7 +8,7 @@ import {
   randomUUID as uuid,
 } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -28,7 +28,12 @@ const ports = new Map([
   ["admin", 4933],
 ]);
 assert(ports.has(selected));
-const app = preview ? "http://127.0.0.1:5173" : "http://127.0.0.1:48543";
+const programTest = preview && selected === "traveler" && process.argv[5] === "--test-program";
+const app = programTest
+  ? "http://127.0.0.1:4931"
+  : preview
+    ? "http://127.0.0.1:5173"
+    : "http://127.0.0.1:48543";
 const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
 const hotel = "http://127.0.0.1:48541";
@@ -243,11 +248,11 @@ try {
   await rpc("write", data, "traveler", 403);
   for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
   const health = await fetch(`${hotel}/ready`).then((r) => r.json());
-  assert.deepEqual(health.protocols, [4, 3]);
+  assert.deepEqual(health.protocols, [5, 4]);
   assert.equal(health.manifestVersion, 1);
-  assert.equal(health.protocolVersion, 4);
+  assert.equal(health.protocolVersion, 5);
   assert.equal((await rpc("me")).version, "0.2.1");
-  assert.deepEqual((await rpc("catalog"))[0].protocols, [4, 3]);
+  assert.deepEqual((await rpc("catalog"))[0].protocols, [5, 4]);
   await rpc("open", { ...data, hostSdkVersion: 4 }, "traveler", 400);
   await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 4, manifestVersion: 1 });
   await rpc("open", { ...data, manifestVersion: 2 }, "traveler", 409);
@@ -444,6 +449,8 @@ try {
   mkdirSync(join(site, "device"), { recursive: true });
   writeFileSync(join(site, "device/worker.js"), "// device");
   writeFileSync(join(site, "index.html"), `<html data-product="${selected}"></html>`);
+  if (programTest)
+    cpSync(new URL("../apps/web/v2/dist/traveler/", import.meta.url), site, { recursive: true });
   await run(
     selected,
     backend,
@@ -472,6 +479,69 @@ try {
   assert.doesNotMatch(await policy("/"), /unsafe-eval/);
   assert.equal((await fetch(`${backend}/daydream.volume`)).status, 404);
   console.log("Worker CSP and separate web root OK");
+  async function installProgram() {
+    const read = (name) =>
+      JSON.parse(readFileSync(new URL(`./examples/manual/${name}`, import.meta.url), "utf8"));
+    const pkg = read("dream.json");
+    const sum = read("dream.lock.json").packageManifestDigest;
+    const source = "https://github.com/example/standalone-manual";
+    const revision = "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
+    const { id: dream } = await rpc(
+      "create",
+      {
+        slug: "manual",
+        summary: "通过独立项目打包的说明书",
+        category: "阅读",
+        title: "旅者说明书",
+        source,
+      },
+      "studio",
+    );
+    const signature = sign(
+      null,
+      Buffer.from(["ddh-program-v1", instance, dream, revision, source, sum].join("\n")),
+      builder.privateKey,
+    );
+    await rpc("queue", { dream, revision }, "studio");
+    await db.query(
+      "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
+      [dream, sum, pkg.version, revision, pkg, signature],
+    );
+    await db.query("update build_job set status='verified',digest=$1 where dream_id=$2", [
+      sum,
+      dream,
+    ]);
+    await rpc("publish", { dream, digest: sum, policy: "compatible" }, "studio");
+    return { dream, revision, sum, pkg };
+  }
+  if (!preview) {
+    const { dream, sum, pkg } = await installProgram();
+    const ctx = {
+      dream,
+      digest: sum,
+      version: pkg.version,
+      sdk: 5,
+      hostSdkVersion: "0.5.0",
+      protocolVersion: 5,
+      manifestVersion: 1,
+    };
+    await rpc("open", ctx, "traveler", 403);
+    await rpc("grant", { dream, cap: "open" });
+    assert.deepEqual((await rpc("open", ctx)).result, pkg);
+    assert.equal((await rpc("check", ctx)).state, "CURRENT");
+    await rpc("read", ctx, "traveler", 403);
+    await rpc("write", ctx, "traveler", 403);
+    await rpc("open", { ...ctx, protocolVersion: 4 }, "traveler", 409);
+    await rpc("open", { ...ctx, manifestVersion: undefined }, "traveler", 400);
+    await rpc("open", { ...ctx, hostSdkVersion: "1.2.0" });
+    const altered = structuredClone(pkg);
+    altered.layers.main.body = "YQ";
+    await db.query("update edition set manifest=$1 where dream_id=$2", [altered, dream]);
+    await rpc("open", ctx, "traveler", 400);
+    console.log(
+      "Protocol 5 publication, integrity checks, operation boundary and independent SDK version OK",
+    );
+  }
   if (preview) {
     await db.query("update edition set revoked=false");
     // Opt-in only on the disposable preview issuer. No changes to deployed defaults.
@@ -523,22 +593,30 @@ try {
       almanac,
     ]);
     await rpc("publish", { dream: almanac, digest: sum, policy: "compatible" }, "studio");
-    const { createRequire } = await import("node:module");
-    const web = createRequire(new URL("../apps/web/package.json", import.meta.url));
-    const { createServer } = await import("node:url").then(
-      (m) => import(m.pathToFileURL(web.resolve("vite")).href),
-    );
-    process.env.VITE_PRODUCT = selected;
-    vite = await createServer({
-      configFile: resolve("apps/web/v2/vite.config.mjs"),
-      server: { port: 5173, strictPort: true, host: "127.0.0.1" },
-    });
-    await vite.listen();
-    console.log(
-      "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/lab.html · press Enter to stop",
-    );
-    await once(process.stdin, "data");
-    process.stdin.destroy();
+    if (programTest) {
+      const { sum, revision } = await installProgram();
+      assert.match(await policy("/device/program.worker.js"), /'wasm-unsafe-eval'/);
+      console.log("Signed local project", revision, sum, "press Enter to stop");
+      await once(process.stdin, "data");
+      process.stdin.destroy();
+    } else {
+      const { createRequire } = await import("node:module");
+      const web = createRequire(new URL("../apps/web/package.json", import.meta.url));
+      const { createServer } = await import("node:url").then(
+        (m) => import(m.pathToFileURL(web.resolve("vite")).href),
+      );
+      process.env.VITE_PRODUCT = selected;
+      vite = await createServer({
+        configFile: resolve("apps/web/v2/vite.config.mjs"),
+        server: { port: 5173, strictPort: true, host: "127.0.0.1" },
+      });
+      await vite.listen();
+      console.log(
+        "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/lab.html · press Enter to stop",
+      );
+      await once(process.stdin, "data");
+      process.stdin.destroy();
+    }
   } else {
     const post = (cmd, cookie = "", origin = app) =>
       fetch(`${app}/client/${cmd}`, {

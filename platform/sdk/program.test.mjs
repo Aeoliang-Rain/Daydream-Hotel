@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { compileProject, verifyProject } from "./bin/daydream.mjs";
+import { verifyProgram } from "./dist/program.js";
+
+const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
+const sample = fileURLToPath(new URL("../examples/manual/", import.meta.url));
+const read = (name) => JSON.parse(readFileSync(sample + name, "utf8"));
+
+test("compile the standalone project, verify the whole combination and reject substitutions", async () => {
+  const { pkg, report } = await compileProject(sample, web("esbuild"));
+  assert.deepEqual(pkg, read("dream.json"));
+  const { packageManifestDigest: digest } = read("dream.lock.json");
+  assert.equal(report.packageManifestDigest, digest);
+  await verifyProgram(pkg, digest);
+  const clone = structuredClone(pkg);
+  clone.layers.main.version = "0.2.0";
+  await assert.rejects(verifyProgram(clone, digest), /PACKAGE_DIGEST_MISMATCH/);
+  const edit = structuredClone(pkg);
+  edit.layers.main.body = "YQ";
+  await assert.rejects(verifyProgram(edit, digest), /LAYER_DIGEST_MISMATCH/);
+  const leak = structuredClone(pkg);
+  leak.layers.main.role = "cloud";
+  await assert.rejects(verifyProgram(leak, digest), /INVALID_PACKAGE/);
+});
+
+test("reject undeclared imports, indirect role crossing, opaque privacy and inconsistent lock", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "daydream-compiler-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ["frontend", "shared", "cloud"]) mkdirSync(join(root, name));
+  const put = (name, value) =>
+    writeFileSync(join(root, name), typeof value === "string" ? value : JSON.stringify(value));
+  const build = () => compileProject(root, web("esbuild"));
+  const m = read("manifest.json");
+  put("manifest.json", m);
+  put("frontend/main.ts", "export {view} from '../shared/view.ts'");
+  put("shared/view.ts", "export {view} from '../cloud/server.ts'");
+  put("cloud/server.ts", "export function view(){return 42}");
+  await assert.rejects(build(), /LAYER_DEPENDENCY_DENIED/);
+  put("shared/view.ts", "export {readFile as view} from 'node:fs'");
+  await assert.rejects(build(), /UNDECLARED_IMPORT/);
+  put("shared/view.ts", "export function view(){return 42}");
+  m.resources.push({
+    id: "private",
+    classification: "private",
+    label: "文章",
+    privacy: { purpose: "查看记录", revision: 1, contents: ["个人信息"] },
+  });
+  put("manifest.json", m);
+  await assert.rejects(build(), /PRIVACY_DESCRIPTION_REQUIRED/);
+  const pkg = read("dream.json");
+  put("dream.json", pkg);
+  put("dream.lock.json", read("dream.lock.json"));
+  verifyProject(root);
+  pkg.version = "1.0.1";
+  put("dream.json", pkg);
+  assert.throws(() => verifyProject(root), /PACKAGE_DIGEST_MISMATCH/);
+});

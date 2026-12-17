@@ -28,7 +28,7 @@ Preview builds display the public version in the application. NSIS uses a numeri
 
 Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Windows and Android outputs are unsigned integration candidates.
 
-Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. Native route headers and cookies stay on the configured entry. The isolated identity gateway uses a separate short-lived authorization transaction. Direct-mode browser routes must be reachable without the business routing headers. The Windows identity tunnel supports per-account routing. No saved passwords. The current Windows shell has an ephemeral profile, so first-use acknowledgement may recur on restart. Sessions are single-account and in memory.
+Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. Native route headers and cookies stay on the configured entry. The isolated identity gateway uses a separate short-lived authorization transaction. Direct-mode browser routes must be reachable without the business routing headers. The Windows identity tunnel supports per-account routing. No saved passwords. Each native connection has one owner. The account manager records the connection, storage choices and optional login session in a protected directory scoped to the product and channel. Windows uses DPAPI and Android uses Android Keystore. The service can expire the session at any time. The oldest retained account is the default until changed. Reopening an account validates the hotel and traveler. Signed-in documents carry a context identifier which changes on account switch. Background persistence and complete multi-window lifecycle testing are pending.
 
 ## Preview with test identities
 
@@ -36,11 +36,28 @@ For isolated development only, run from the repository root with a disposable Po
 
 Visit http://127.0.0.1:5173/ for the test login and http://127.0.0.1:5173/lab.html for the multi-device canvas. Use Codex Annotation or your IDE to mark a control. A change must preserve the account, selected page and unaffected component state during CSS hot updates. Check each layout for unobstructed navigation. Verify that no custom picker, position-copy action or floating annotation toolbar appears in development or packaged software.
 
+## 可执行项目与 SDK 0.5.0
+
+在独立目录安装本次构建的 SDK 压缩包。下面以仓库中的 `platform/examples/manual` 为例。编译器版本锁定为 esbuild 0.25.12。把源文件、清单及两份生成文件一起提交。在造梦空间选定公开仓库和完整提交号。平台侧检验包和签署来源，发布操作由造梦者完成。酒店尚未独立从源码复编译，不能用当前的包签名证明公布的源码产生了相同字节。
+
+```sh
+npm install --ignore-scripts ./daydream-sdk-0.5.0.tgz
+npx --no-install daydream init MyDream
+npx --no-install daydream check MyDream
+npx --no-install daydream build MyDream
+npx --no-install daydream verify MyDream
+```
+
+- `manifest.json` 列出入口、依赖的接口版本、运行要求、动作和资源。源文件只可静态导入同层或 `shared` 下的相对路径。工具不执行项目脚本。`dream.json` 保存各层模块和描述，`dream.lock.json` 记录编译器、逐项哈希与组合摘要。`verify` 对照本地锁文件，分发前需单独核实签名和受信任的来源。
+- 此阶段可运行纯前端 JS/TS。`view(state, environment)` 返回标题、正文和动作按钮。`interact(id, state, environment)` 返回含 `state` 的对象。每份前端位于独立的 QuickJS 工作线程。限制为 8 MiB 运行时堆、256 KiB 栈、每次调用 150 ms 中断检查和外层超时。单层至多 384 KiB，组合包至多 768 KiB。前端无 DOM、网络、系统文件接口或插件加载权限。
+- 协议 5 以 `daydream.dream/1` 为格式。宿主 SDK 包版本、协议代次与清单版本分别校验。云模块只下发描述和摘要。设备模块与云函数的执行、隐私授权、替换界面与后台运行须按各自测试记录确认。协议 4 的书库兼容测试不覆盖这些功能。
+- 在测试库编译普通客户端与设备模块后，运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-program`，另开终端执行 `python platform/check-program-ui.py`。测试只用临时签名与模拟身份，检查目录跳转、运行时接口隔离、超时和输出上限。
+
 ## Signed library format
 
-To enable the limited data-only builder in an isolated hotel, provision a separate Ed25519 signing seed outside the deployment tree. Supply its protected 32-byte raw file via BUILDER_PRIVATE_FILE and pin its raw public key as unpadded base64url in BUILDER_PUBLIC_KEY. By default no source is fetched. An instance without the public key cannot publish or open these packages. Key rotation and independent build isolation remain pending. Never use release signing keys for dream packages.
+To enable package verification and signing in an isolated hotel, provision a separate Ed25519 signing seed outside the deployment tree. Supply its protected 32-byte raw file via BUILDER_PRIVATE_FILE and pin its raw public key as unpadded base64url in BUILDER_PUBLIC_KEY. By default no source is fetched. An instance without the public key cannot publish or open these packages. Key rotation and independent build isolation remain pending. Never use release signing keys for dream packages.
 
-A creator registers a public GitHub repository URL or an optional [Forgejo source](forgejo.md), then queues a full lower-case Git revision. A subdirectory can be selected with the path /tree/HEAD/platform/examples/library. HEAD in this notation is replaced by the immutable queued revision. The only resource fetched is dream.json at that revision, up to 32 KiB. No scripts, HTML, dependencies or build hooks are accepted. See platform/examples/library. The worker signs a binding of hotel, local dream UUID, revision, source and canonical package hash. Publication still requires an explicit creator action. Each open and record request checks the signature and effective release status. A traveler grants open access separately from notes. Release compatibility, revocation, optimistic concurrency and snapshot epochs are enforced on the server. The active count reflects contact within 90 seconds. For window controls and shortcuts see the verification guide below.
+A creator registers a public GitHub repository URL or an optional [Forgejo source](forgejo.md), then queues a full lower-case Git revision. A subdirectory can be selected with the path /tree/HEAD/platform/examples/library. HEAD in this notation is replaced by the immutable queued revision. Only dream.json is fetched. The limit for the library format is 32 KiB. This format accepts no scripts, HTML, dependencies or build hooks. See platform/examples/library. The worker signs a binding of hotel, local dream UUID, revision, source and canonical package hash. Publication still requires an explicit creator action. Each open and record request checks the signature and effective release status. A traveler grants open access separately from notes. Release compatibility, revocation, optimistic concurrency and snapshot epochs are enforced on the server. The active count reflects contact within 90 seconds. For window controls and shortcuts see the verification guide below.
 
 ## Verification and limits
 
@@ -48,7 +65,7 @@ Run bash platform/ci.sh via Compatibility for the pinned GitHub revision. It tes
 
 A restore review expires after two minutes. A new review supersedes the previous review by that operator. The server checks scope, record revisions, operator and generation under the restore lock. An empty change set is rejected. Checkpoints cover dream records and their journaled file references. Save both the database and its volume. They do not back up all hotel data. Revisions share two checked copies of each payload within one database. This does not protect against loss of the database. Explicit record erasure prevents restoration of older values. Removing a file reference can be reversed at an authorized checkpoint. Test data only. General executable packages, independent worker isolation, native isolation, all SDK capabilities, instance migration and independent production qualification remain outstanding.
 
-## SDK 0.4.1 access and live record budgets
+## SDK 0.5.0 access and live record budgets
 
 Use the administration app to control opening dreams, reading records, changing records (including deletion), favorites, reviews, creating projects, submitting builds, publishing, reading files, uploading files and removing files. These operations start open to callers who already meet the other authorization requirements. The four encryption operations have separate settings. Protected display and sending require session consent. Plaintext reading and exporting decrypted files are disabled by default. Each may be disabled, explicitly assigned, approved on request, or open. Changing the mode cancels pending requests and invalidates existing assignments for that operation. Dream operations target a dream. The remaining operations target a traveler. Studio requests build rights even when no project exists. The client exposes requests under account settings. Application owners can tighten dream rules for members of their own project. The operator and the owner use different user identifiers. Roles and groups currently use UUIDs. Assignment to people is explicit. No organization directory synchronization is provided.
 
@@ -87,7 +104,9 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 
 上述流程不覆盖外部身份提供方、任意可执行梦境、实体触控设备和跨系统账号恢复。
 
-## 加密会话与附件的验收范围
+## 协议 4 书库的加密会话与附件验收范围
+
+以下旧接口仅用于协议 4 的兼容测试。协议 5 取消强制受保护展示和输入。隐私提醒与加密分别管理。本地隐私读取由 Rust 客户端后端判断并在本地独立显示。云端隐私读取由酒店服务端判断，默认经独立系统浏览器的可信授权页确认。仅当实例允许且本次采用内置认证时才可在隔离认证环境呈现，外置失败不得自动切换。登录预允许隐私读取和设备权限的两项选择均默认关闭，只对本次登录有效。
 
 普通客户端按酒店、旅者、已发布梦境、包摘要、设备和会话分别核验。标准 SDK 对外提供 `sdk.e2ee`。在受信宿主里使用，当前运行包是已签名的数据型书库。调试书库提供验收入口，发行包移除此入口。没有附带聊天梦境。平台尚未通过第三方可执行代码隔离和独立安全审计，测试请使用虚拟身份和合成内容。
 

@@ -18,8 +18,10 @@ import {
   sdkVersion,
   supportsLibrary,
 } from "../../../platform/sdk/src/index";
+import { type Program, supportsProgram, verifyProgram } from "../../../platform/sdk/src/program";
 import { Attachments } from "./Attachments";
 import { EncryptionDemo } from "./EncryptionDemo";
+import { ProgramView } from "./ProgramView";
 import { useSecureDialog } from "./SecurePanel";
 import { type Detached, Surface, detach } from "./Surface";
 import { post, rpc, windowsClient } from "./connection";
@@ -33,9 +35,11 @@ interface Library {
   version: string;
   books: { title: string; author: string }[];
 }
-export type Opened = { entry: Listing; data: Library; notes: boolean; epoch: number };
+export type Opened = { entry: Listing; data: Library | Program; notes: boolean; epoch: number };
 export const supported = (entry: Listing) =>
-  !!entry.manifest && supportsLibrary(entry.manifest, entry.protocols);
+  !!entry.manifest &&
+  (supportsLibrary(entry.manifest, entry.protocols) ||
+    supportsProgram(entry.manifest, entry.protocols));
 const identity = (entry: Listing) => ({
   dream: entry.id,
   version: entry.version,
@@ -47,7 +51,16 @@ const identity = (entry: Listing) => ({
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
-  const { result, epoch } = await rpc<{ result: Library; epoch: number }>("open", identity(entry));
+  const { result, epoch } = await rpc<{ result: Library | Program; epoch: number }>(
+    "open",
+    identity(entry),
+  );
+  if (result.format === "daydream.dream/1") {
+    if (result.version !== entry.version || result.sdk !== entry.manifest.sdk)
+      throw Error("INVALID_PACKAGE");
+    await verifyProgram(result, entry.digest);
+    return { entry, data: result, notes: false, epoch };
+  }
   if (
     !supportsLibrary({ ...result }, entry.protocols) ||
     result.version !== entry.version ||
@@ -105,17 +118,19 @@ export function Permission({
   }
   return (
     <section className="stack panel">
-      <h2>书库梦境</h2>
+      <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
-      <label>
-        <input
-          type="checkbox"
-          checked={notes}
-          disabled={!grants || busy}
-          onChange={(e) => change(e.target.checked)}
-        />{" "}
-        允许读写我在此梦境的阅读笔记
-      </label>
+      {entry.manifest.sdk !== 5 && (
+        <label>
+          <input
+            type="checkbox"
+            checked={notes}
+            disabled={!grants || busy}
+            onChange={(e) => change(e.target.checked)}
+          />{" "}
+          允许读写我在此梦境的阅读笔记
+        </label>
+      )}
       <div className="row">
         <Button appearance="primary" disabled={!grants || busy} onClick={() => update(true)}>
           {grants?.includes("open") ? "打开梦境" : "授权并打开"}
@@ -266,15 +281,16 @@ function LibraryView({
       {import.meta.env.DEV && (
         <EncryptionDemo key={value.entry.digest} api={() => handle.current?.e2ee} />
       )}
-      {value.data.books.map((book, i) => (
-        <div className="bookLine" key={String(i) + book.title}>
-          <BookOpenRegular />
-          <span>
-            <strong>{book.title}</strong>
-            <small>{book.author}</small>
-          </span>
-        </div>
-      ))}
+      {value.data.format === "daydream.library/1" &&
+        value.data.books.map((book, i) => (
+          <div className="bookLine" key={String(i) + book.title}>
+            <BookOpenRegular />
+            <span>
+              <strong>{book.title}</strong>
+              <small>{book.author}</small>
+            </span>
+          </div>
+        ))}
       {value.notes && (
         <>
           <Field label="阅读笔记">
@@ -459,7 +475,7 @@ export function Workspace({
       if (!live.current) return;
       owners.current.set(id, lease);
       if (grants) {
-        for (const cap of ["open", "read", "write"]) {
+        for (const cap of entry.manifest.sdk === 5 ? ["open"] : ["open", "read", "write"]) {
           const want = cap === "open" || notes;
           if (want !== grants.includes(cap))
             await rpc(want ? "grant" : "revoke", { dream: id, cap });
@@ -736,17 +752,33 @@ export function Workspace({
                     onClick={() => show(id, null)}
                   />
                 </section>
-                <LibraryView
-                  account={me}
-                  value={t}
-                  quit={() => show(id, null)}
-                  renew={async () => {
-                    const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
-                    if (!entry) throw Error("UNAVAILABLE");
-                    const next = await start(entry, t.notes);
-                    set((prev) => prev.map((item) => (item === t ? next : item)));
-                  }}
-                />
+                {t.data.format === "daydream.dream/1" ? (
+                  <ProgramView
+                    key={t.entry.digest}
+                    entry={t.entry}
+                    program={t.data}
+                    identity={{ ...identity(t.entry), epoch: t.epoch }}
+                    quit={() => show(id, null)}
+                    renew={async () => {
+                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+                      if (!entry) throw Error("UNAVAILABLE");
+                      const next = await start(entry, false);
+                      set((prev) => prev.map((item) => (item === t ? next : item)));
+                    }}
+                  />
+                ) : (
+                  <LibraryView
+                    account={me}
+                    value={t}
+                    quit={() => show(id, null)}
+                    renew={async () => {
+                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+                      if (!entry) throw Error("UNAVAILABLE");
+                      const next = await start(entry, t.notes);
+                      set((prev) => prev.map((item) => (item === t ? next : item)));
+                    }}
+                  />
+                )}
               </Surface>
             );
           })}

@@ -14,21 +14,36 @@ const session = secret
       headers: { "X-Native-Session": secret },
       redirect: "error",
     })
-      .then(async (r) => (r.ok ? (await r.json()).session : null))
+      .then(
+        async (r): Promise<{ session: string; initial: string } | null> => (r.ok ? r.json() : null),
+      )
       .catch(() => null)
   : undefined;
+let nativeContext: string | undefined;
+let usedInitial = false;
+export async function initialAccount() {
+  if (usedInitial) return "new";
+  usedInitial = true;
+  return (await session)?.initial ?? "new";
+}
+function restart(boot: string) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(boot)) throw Error("NATIVE_EXPIRED");
+  nativeContext = undefined;
+  // Force a fresh document even when returning to the same entry route.
+  location.replace(`/?resume=${crypto.randomUUID()}#native=${boot}`);
+}
 export async function post(
   path: string,
   data?: unknown,
   signal?: AbortSignal,
-  expected = context(),
+  expected = native ? nativeContext : context(),
 ) {
   const headers = new Headers({ "X-Daydream": "4", "Content-Type": "application/json" });
-  if (!native && expected) headers.set("X-Daydream-Context", expected);
+  if (expected) headers.set("X-Daydream-Context", expected);
   if (session) {
     const token = await session;
     if (!token) throw Error("NATIVE_EXPIRED");
-    headers.set("X-Native-Session", token);
+    headers.set("X-Native-Session", token.session);
   }
   const response = await fetch(`/client/${path}`, {
     method: "POST",
@@ -38,7 +53,20 @@ export async function post(
     signal,
   });
   const v = await response.json();
-  if (!response.ok) throw Error(v.error ?? "REQUEST_FAILED");
+  if (!response.ok) {
+    if (native && v.error === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
+    throw Error(v.error ?? "REQUEST_FAILED");
+  }
+  if (native && path === "rpc" && (data as { command?: string })?.command === "me") {
+    if (
+      typeof v.context !== "string" ||
+      expected !== nativeContext ||
+      (expected && expected !== v.context)
+    )
+      throw Error("ACCOUNT_CHANGED");
+    nativeContext = v.context;
+  }
+  if (native && (path === "logout" || path === "accounts") && v.boot) restart(v.boot);
   if (!native && path === "logout") signedOut();
   return v;
 }

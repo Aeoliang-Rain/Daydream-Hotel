@@ -24,6 +24,7 @@ base64="0.22"
 ring="0.17"
 futures-util="0.3"
 subtle="2"
+serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 jni="0.21.1"

@@ -5,6 +5,7 @@ mod device_worker;
 pub mod devices;
 mod files;
 mod forge;
+mod program;
 mod protection;
 mod reclamation;
 mod seals;
@@ -32,7 +33,8 @@ pub mod hotel;
 pub mod identity;
 pub mod policy;
 // Never infer wire compatibility from the software version or the SDK package.
-pub const PROTOCOL: i32 = 4;
+pub const PROTOCOL: i32 = 5;
+pub const LIBRARY_PROTOCOLS: &[i32] = &[4, 3, 2, 1];
 pub const LIBRARY_MANIFEST: i32 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD: &str = match option_env!("HOTEL_REVISION") {

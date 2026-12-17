@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { bindHost } from "./dist/host.js";
 import {
+  defaultProtocols,
   dream,
   evaluate,
+  libraryProtocols,
   manifestVersion,
   protocolVersion,
   sdkVersion,
@@ -142,10 +145,21 @@ test("file transfer resumes with the original request and validates downloads", 
 });
 
 test("software, SDK, protocol and manifest compatibility are independent", () => {
-  assert.equal(sdkVersion, "0.4.1");
-  assert.equal(protocolVersion, 4);
+  const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf-8"));
+  const release = read("../release.json");
+  assert.equal(read("./package.json").version, sdkVersion);
+  assert.equal(release.sdkVersion, sdkVersion);
+  assert.equal(release.previewVersion, `${release.softwareVersion}-preview`);
+  assert.equal(release.protocolVersion, protocolVersion);
+  assert.deepEqual(release.defaultProtocols, defaultProtocols);
+  assert.deepEqual(release.formats["daydream.library"].protocols, libraryProtocols);
+  assert.ok(supportsLibrary(read("../examples/library/protocol4.fixture.json").manifest));
+  assert.equal(sdkVersion, "0.5.0");
+  assert.equal(protocolVersion, 5);
   assert.equal(manifestVersion, 1);
-  const data = { format: "daydream.library/1", sdk: 3 };
+  const data = { format: "daydream.library/1", sdk: 4 };
+  assert.ok(!supportsLibrary({ ...data, sdk: 3 }));
+  assert.ok(supportsLibrary({ ...data, sdk: 3 }, [5, 4, 3]));
   assert.ok(supportsLibrary(data));
   for (const sdkVersion of ["0.4.1", "1.0.0", "7.2.0-alpha.1+test"])
     assert.ok(supportsLibrary({ ...data, sdkVersion }));
@@ -157,7 +171,7 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
   assert.ok(!supportsLibrary({ ...data, sdk: 5 }, [5]));
   assert.ok(!supportsLibrary({ ...data, sdk: "0.4.1" }));
   assert.ok(!supportsLibrary({ ...data, manifestVersion: 2 }));
-  assert.ok(!supportsLibrary({ ...data, protocolVersion: 4 }));
+  assert.ok(!supportsLibrary({ ...data, protocolVersion: 5 }));
 });
 
 test("sealed bridge denies raw RPC, detaches references and disposes pending reads on update", async () => {

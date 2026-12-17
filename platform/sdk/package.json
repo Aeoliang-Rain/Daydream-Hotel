@@ -1,13 +1,10 @@
 {
   "name": "@daydream/sdk",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Daydream Hotel · Dream, client and creator interfaces",
   "type": "module",
   "license": "MIT",
-  "files": [
-    "dist",
-    "LICENSE"
-  ],
+  "files": ["dist", "bin", "LICENSE"],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -26,8 +23,10 @@
       "import": "./dist/host.js"
     }
   },
+  "bin": { "daydream": "./bin/daydream.mjs" },
+  "dependencies": { "esbuild": "0.25.12" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs program.test.mjs"
   }
 }

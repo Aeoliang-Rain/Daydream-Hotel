@@ -16,6 +16,9 @@ use crate::android::crypt;
 use dpapi::crypt;
 
 type Safe<T> = Result<T, ()>;
+pub(super) fn protect(label: &str, seal: bool, data: &[u8]) -> Safe<Zeroizing<Vec<u8>>> {
+    crypt(label, seal, data)
+}
 fn encode(device: &DeviceVault) -> Safe<Zeroizing<Vec<u8>>> {
     let public = device.public_identity().map_err(|_| ())?;
     let mut key = Zeroizing::new([0u8; 32]);
@@ -237,6 +240,10 @@ pub(super) async fn handle(
     }
     let lock = s.connection.lock().await;
     let c = lock.as_ref().ok_or_else(signed_out)?;
+    c.binding.verify(&h)?;
+    if !c.binding.policy.keys {
+        return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
+    }
     let me = read_account(c, "me").await?;
     let user = me["id"]
         .as_str()

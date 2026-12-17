@@ -2,6 +2,7 @@ import { Button } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
+import { NativeAccounts } from "./NativeAccounts";
 import { native, post } from "./connection";
 type List = { current: string | null; context: string; others: { name: string; id: string }[] };
 const notify = () => {
@@ -58,7 +59,8 @@ export function Accounts({ me }: { me?: Account }) {
       live = false;
     };
   }, [me]);
-  if (native || !list || (!me && !list.others.length)) return null;
+  if (native) return <NativeAccounts signed={Boolean(me)} />;
+  if (!list || (!me && !list.others.length)) return null;
   async function act(action: string, target?: string) {
     if (!list || busy) return;
     if (

@@ -248,8 +248,17 @@ ALTER TABLE build_job ADD COLUMN IF NOT EXISTS published boolean NOT NULL DEFAUL
 -- separately from the normalized public book package. Never return this via RPC.
 CREATE TABLE IF NOT EXISTS build_source(
   job uuid PRIMARY KEY REFERENCES build_job, hash text NOT NULL,
-  content bytea NOT NULL CHECK(octet_length(content)<=32768)
+  content bytea NOT NULL CHECK(octet_length(content)<=786432)
 );
+DO $upgrade$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_constraint
+   WHERE conrelid='build_source'::regclass AND conname='build_source_content_check'
+   AND pg_get_constraintdef(oid) LIKE '%32768%') THEN
+   ALTER TABLE build_source DROP CONSTRAINT build_source_content_check;
+   ALTER TABLE build_source ADD CONSTRAINT build_source_content_check CHECK(octet_length(content)<=786432);
+ END IF;
+END $upgrade$;
 -- Security state is not part of a rewindable dream or traveler journal.
 ALTER TABLE traveler ADD COLUMN IF NOT EXISTS trust_revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS device_identity(

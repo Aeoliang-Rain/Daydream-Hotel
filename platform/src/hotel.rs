@@ -17,7 +17,7 @@ fn protocols(earlier: &str) -> Res<Vec<i32>> {
                 .trim()
                 .parse::<i32>()
                 .ok()
-                .filter(|v| (1..PROTOCOL - 1).contains(v))
+                .filter(|v| (1..PROTOCOL - 1).contains(v) && LIBRARY_PROTOCOLS.contains(v))
                 .ok_or(Fault(400, "UNSUPPORTED_PROTOCOL"))?;
             if !versions.contains(&v) {
                 versions.push(v)
@@ -261,7 +261,7 @@ async fn api(
  result},
  "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
- let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion')),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
+ let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion','requirements',e.manifest->'requirements')),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
  list(items)},
  "favorites" if product=="traveler"=>{
  let ids:Vec<Uuid>=serde_json::from_value(data["ids"].clone()).map_err(|_|Fault(400,"INVALID_ID"))?;
@@ -404,6 +404,19 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
         return Err(Fault(400, "INVALID_SDK_VERSION"));
     }
     let protocol: i32 = row.get(1);
+    if protocol == 5 {
+        if data.get("hostSdkVersion").is_none()
+            || data.get("protocolVersion").is_none()
+            || data.get("manifestVersion").is_none()
+        {
+            return Err(Fault(400, "MISSING_RUNTIME_CONTEXT"));
+        }
+        // A fifth-generation program cannot inherit direct access to an
+        // earlier library's private data by reusing its local app UUID.
+        if !matches!(cmd, "open" | "check") {
+            return Err(Fault(403, "UNDECLARED_OPERATION"));
+        }
+    }
     if !s.protocols.contains(&protocol)
         || data.get("protocolVersion").is_some_and(|p| p != protocol)
     {
@@ -444,7 +457,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
                 &[&app, &uid],
             )
             .await?;
-            value = manifest;
+            value = program::for_client(manifest)?;
         }
         t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
     } else {
@@ -481,9 +494,9 @@ mod protocol_test {
     use super::*;
     #[test]
     fn compatibility() {
-        assert_eq!(protocols("").unwrap(), [4, 3]);
-        assert_eq!(protocols("1, 2,1").unwrap(), [4, 3, 2, 1]);
-        for v in ["0", "3", "4", "5", "0.4.1", "-1", "1,"] {
+        assert_eq!(protocols("").unwrap(), [5, 4]);
+        assert_eq!(protocols("1, 2,1,3").unwrap(), [5, 4, 3, 2, 1]);
+        for v in ["0", "4", "5", "6", "0.4.1", "-1", "1,"] {
             assert!(protocols(v).is_err());
         }
     }

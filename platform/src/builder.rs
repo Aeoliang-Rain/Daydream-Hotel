@@ -1,4 +1,4 @@
-//! Pure data compiler. Never install packages or execute repository code.
+//! Offline artifact validation and signing. Never install packages or execute repository code.
 use super::*;
 use deadpool_postgres::Pool;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
@@ -55,6 +55,16 @@ fn text(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
+    if bytes.len() > program::MAX {
+        return Err(invalid());
+    }
+    #[derive(Deserialize)]
+    struct Format {
+        format: String,
+    }
+    if serde_json::from_slice::<Format>(bytes).is_ok_and(|m| m.format == program::FORMAT) {
+        return program::compile(bytes);
+    }
     if bytes.len() > 32768 {
         return Err(invalid());
     }
@@ -65,7 +75,7 @@ pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
         || m.developer_sdk
             .as_deref()
             .is_some_and(|v| v.len() > 128 || semver::Version::parse(v).is_err())
-        || !(1..=PROTOCOL).contains(&m.sdk)
+        || !LIBRARY_PROTOCOLS.contains(&m.sdk)
         || m.books.is_empty()
         || m.books.len() > 100
         || !m
@@ -123,7 +133,7 @@ async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<(Val
     }
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() + buf.len() > 32768 {
+        if chunk.len() + buf.len() > program::MAX {
             return Err(invalid());
         }
         buf.extend_from_slice(&chunk)
@@ -132,6 +142,20 @@ async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<(Val
 }
 fn message(instance: Uuid, app: Uuid, revision: &str, source: &str, hash: &str) -> Vec<u8> {
     format!("ddh-library-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}").into_bytes()
+}
+fn signed_message(
+    m: &Value,
+    instance: Uuid,
+    app: Uuid,
+    revision: &str,
+    source: &str,
+    hash: &str,
+) -> Vec<u8> {
+    if m["format"] == program::FORMAT {
+        return format!("ddh-program-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}")
+            .into_bytes();
+    }
+    message(instance, app, revision, source, hash)
 }
 fn validate(public: &[u8], signature: &[u8], bytes: &[u8]) -> Res<()> {
     UnparsedPublicKey::new(&ED25519, public)
@@ -162,7 +186,7 @@ pub async fn verify(
     let source: String = row.get(2);
     let sig: Option<Vec<u8>> = row.get(3);
     let bytes = serde_json::to_vec(&m).map_err(|_| invalid())?;
-    if digest(&bytes) != h
+    if program::package_digest(&m)? != h
         || compile(&bytes)? != m
         || m["version"] != row.get::<_, String>(4)
         || m["sdk"] != row.get::<_, i32>(5)
@@ -172,7 +196,7 @@ pub async fn verify(
     validate(
         public.ok_or(Fault(403, "BUILDER_DISABLED"))?,
         &sig.ok_or(invalid())?,
-        &message(instance, app, &rev, &source, h),
+        &signed_message(&m, instance, app, &rev, &source, h),
     )?;
     Ok(m)
 }
@@ -191,7 +215,7 @@ pub(crate) fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>, forge: Opt
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(15))
-        .user_agent("Daydream-Data-Builder/2")
+        .user_agent("Daydream-Artifact-Builder/3")
         .build()
         .unwrap();
     tokio::spawn(async move {
@@ -277,8 +301,8 @@ async fn next(
     let mut result = None::<String>;
     let status = match fetched {
         Ok((m, raw)) => {
-            let h = digest(&serde_json::to_vec(&m).map_err(|_| invalid())?);
-            let sig = key.sign(&message(instance, app, &rev, &source, &h));
+            let h = program::package_digest(&m)?;
+            let sig = key.sign(&signed_message(&m, instance, app, &rev, &source, &h));
             let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,$7,$4,$5,$6) ON CONFLICT DO NOTHING",
                 &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref(),&i32::try_from(m["sdk"].as_i64().ok_or(invalid())?).map_err(|_|invalid())?]).await?;
             // Re-authorizing a private job may reuse an identical, unpublished,
@@ -308,6 +332,49 @@ async fn next(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_protocol_four_remains_byte_compatible() {
+        let f: Value =
+            serde_json::from_str(include_str!("../examples/library/protocol4.fixture.json"))
+                .unwrap();
+        let get = |key: &str| f[key].as_str().unwrap();
+        let m = compile(include_bytes!("../examples/library/dream.json")).unwrap();
+        assert_eq!(m, f["manifest"]);
+        assert_eq!(m["sdk"], 4);
+        let h = digest(&serde_json::to_vec(&m).unwrap());
+        assert_eq!(get("digest"), h);
+        let public = URL_SAFE_NO_PAD.decode(get("publicKey")).unwrap();
+        assert_eq!(get("signature").len(), 128);
+        let signature = get("signature")
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect::<Vec<_>>();
+        let msg = message(
+            get("instance").parse().unwrap(),
+            get("dream").parse().unwrap(),
+            get("revision"),
+            get("source"),
+            &h,
+        );
+        validate(&public, &signature, &msg).unwrap();
+        let mut changed = msg;
+        changed.push(0);
+        assert!(validate(&public, &signature, &changed).is_err());
+        let release: Value = serde_json::from_str(include_str!("../release.json")).unwrap();
+        assert_eq!(release["softwareVersion"], VERSION);
+        assert_eq!(release["protocolVersion"], PROTOCOL);
+        assert_eq!(
+            release["formats"]["daydream.library"]["manifestVersion"],
+            LIBRARY_MANIFEST
+        );
+        assert_eq!(
+            release["formats"]["daydream.library"]["protocols"],
+            json!(LIBRARY_PROTOCOLS)
+        );
+    }
     #[test]
     fn data_only() {
         let sample = include_bytes!("../examples/library/dream.json");

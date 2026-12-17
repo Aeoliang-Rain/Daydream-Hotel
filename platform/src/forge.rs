@@ -278,7 +278,7 @@ impl Forge {
             .get(
                 &format!("{base}/contents/dream.json?ref={revision}"),
                 cred,
-                65536,
+                2 * program::MAX,
             )
             .await?;
         if obj["type"] != "file" || obj["encoding"] != "base64" || obj["path"] != "dream.json" {
@@ -292,7 +292,7 @@ impl Forge {
                     .replace(['\n', '\r'], ""),
             )
             .map_err(|_| invalid())?;
-        if raw.len() > 32768 || obj["size"].as_u64() != Some(raw.len() as u64) {
+        if raw.len() > program::MAX || obj["size"].as_u64() != Some(raw.len() as u64) {
             return Err(invalid());
         }
         let manifest = builder::compile(&raw)?;
@@ -664,7 +664,7 @@ impl Forge {
         let snapshot = entry.snapshot.as_ref().ok_or_else(denied)?;
         if expected.owner != uid
             || !expected.matches(snapshot)
-            || digest(&serde_json::to_vec(&snapshot.manifest).map_err(|_| invalid())?) != h
+            || program::package_digest(&snapshot.manifest)? != h
         {
             return Err(stale());
         }

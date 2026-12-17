@@ -1,0 +1,419 @@
+//! Protocol 5 artifacts contain the executable bytes, never installation hooks.
+//! Validate the complete combination before signing and on every load. Never
+//! execute project code in the source fetcher, builder or HTTP handler.
+use super::*;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const FORMAT: &str = "daydream.dream/1";
+pub(crate) const MAX: usize = 768 * 1024;
+const MISSING: Fault = Fault(400, "INVALID_PROGRAM");
+fn require(v: bool) -> Res<()> {
+    if v { Ok(()) } else { Err(MISSING) }
+}
+fn label(s: &str, n: usize) -> bool {
+    !s.is_empty() && s.trim()==s && s.len()<=n && !s.chars().any(|c|c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+}
+fn name(s: &str) -> bool {
+    s.len() <= 64
+        && s.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                && !matches!(part, "prototype" | "constructor" | "__proto__")
+        })
+}
+fn unique(xs: &[String], limit: usize) -> bool {
+    xs.len() <= limit
+        && xs.iter().all(|s| name(s))
+        && xs.iter().collect::<BTreeSet<_>>().len() == xs.len()
+}
+fn options(xs: &[String], allowed: &[&str]) -> bool {
+    !xs.is_empty() && unique(xs, allowed.len()) && xs.iter().all(|v| allowed.contains(&v.as_str()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Layer {
+    role: String,
+    version: String,
+    kind: String,
+    body: String,
+    sha256: String,
+    interface: u32,
+    requires: BTreeMap<String, u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Action {
+    name: String,
+    version: u32,
+    layer: String,
+    audience: Vec<String>,
+    permission: String,
+    side_effect: String,
+    idempotent: bool,
+    cancelable: bool,
+    risk: String,
+    input: BTreeMap<String, String>,
+    output: BTreeMap<String, String>,
+    errors: Vec<String>,
+    timeout_ms: u32,
+    max_calls: u32,
+}
+fn fields(schema: &BTreeMap<String, String>) -> bool {
+    schema.len() <= 32
+        && schema.iter().all(|(k, t)| {
+            name(k)
+                && !k.contains('.')
+                && matches!(
+                    t.as_str(),
+                    "string" | "integer" | "boolean" | "number" | "strings"
+                )
+        })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Privacy {
+    purpose: String,
+    contents: Vec<String>,
+    revision: u32,
+}
+
+fn concrete(text: &str) -> bool {
+    if !label(text, 240) || text.chars().count() < 3 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let normalized: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    !matches!(
+        normalized.as_str(),
+        "个人信息"
+            | "隐私数据"
+            | "用户数据"
+            | "用户信息"
+            | "私人数据"
+            | "用于优化体验"
+            | "优化体验"
+            | "personaldata"
+            | "private"
+            | "privatedata"
+            | "userdata"
+            | "data"
+            | "other"
+            | "todo"
+            | "tbd"
+            | "测试数据"
+    ) && !lower.contains("://")
+        && !lower.contains('@')
+        && !lower.contains("-----begin")
+        && !lower.contains("bearer ")
+        && !lower.contains("sk-")
+        && !text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|s| s.len() >= 7)
+        && (text.contains(' ') || !text.is_ascii())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Resource {
+    id: String,
+    kind: String,
+    location: String,
+    label: String,
+    access: String,
+    encrypted: bool,
+    classification: String,
+    privacy: Option<Privacy>,
+}
+impl Resource {
+    fn validate(&self, has_cloud: bool) -> Res<()> {
+        require(
+            name(&self.id)
+                && label(&self.label, 96)
+                && matches!(self.kind.as_str(), "database" | "folder")
+                && matches!(self.location.as_str(), "local" | "cloud")
+                && matches!(self.access.as_str(), "owner" | "function")
+                && (self.access != "function"
+                    || (has_cloud && self.location == "cloud" && !self.encrypted)),
+        )?;
+        if !matches!(
+            (self.classification.as_str(), &self.privacy),
+            ("ordinary", None) | ("private", Some(_))
+        ) {
+            return Err(Fault(400, "PRIVACY_DESCRIPTION_REQUIRED"));
+        }
+        if let Some(p) = &self.privacy
+            && (p.revision == 0
+                || p.contents.is_empty()
+                || p.contents.len() > 16
+                || !label(&p.purpose, 240)
+                || p.purpose.chars().count() < 3
+                || p.contents.iter().collect::<BTreeSet<_>>().len() != p.contents.len()
+                || p.contents
+                    .iter()
+                    .any(|s| !concrete(s) || s == &p.purpose || s == &self.label || s == &self.id))
+        {
+            return Err(Fault(400, "PRIVACY_DESCRIPTION_REQUIRED"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Requirements {
+    platforms: Vec<String>,
+    devices: Vec<String>,
+    windows: Vec<String>,
+    orientation: Vec<String>,
+    input_any: Vec<String>,
+    min_width: u32,
+    min_height: u32,
+    preferred_width: u32,
+    preferred_height: u32,
+    required: Vec<String>,
+    optional: Vec<String>,
+    #[serde(rename = "memoryMiB")]
+    memory_mib: u32,
+}
+impl Requirements {
+    fn check(&self) -> Res<()> {
+        require(
+            options(&self.platforms, &["windows", "web", "android"])
+                && options(&self.devices, &["desktop", "phone", "tablet"])
+                && options(&self.windows, &["fullscreen", "split", "window"])
+                && options(&self.orientation, &["landscape", "portrait"])
+                && options(&self.input_any, &["touch", "pointer", "pen"])
+                && (1..=self.preferred_width).contains(&self.min_width)
+                && self.preferred_width <= 16384
+                && (1..=self.preferred_height).contains(&self.min_height)
+                && self.preferred_height <= 16384
+                && unique(&self.required, 64)
+                && unique(&self.optional, 64)
+                && !self.required.iter().any(|s| self.optional.contains(s))
+                && (1..=256).contains(&self.memory_mib),
+        )
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Package {
+    format: String,
+    manifest_version: u32,
+    sdk_version: String,
+    protocol_version: i32,
+    sdk: i32,
+    version: String,
+    default_frontend: Option<String>,
+    layers: BTreeMap<String, Layer>,
+    actions: Vec<Action>,
+    resources: Vec<Resource>,
+    requirements: Requirements,
+}
+impl Package {
+    fn validate(&self) -> Res<()> {
+        require(
+            self.format == FORMAT
+                && self.sdk == 5
+                && self.protocol_version == 5
+                && self.manifest_version == 1
+                && self.version.len() <= 48
+                && semver::Version::parse(&self.version).is_ok()
+                && self.sdk_version.len() <= 128
+                && semver::Version::parse(&self.sdk_version).is_ok()
+                && (1..=10).contains(&self.layers.len())
+                && self.actions.len() <= 64
+                && self.resources.len() <= 32,
+        )?;
+        self.requirements.check()?;
+        let count = |role: &str| self.layers.values().filter(|l| l.role == role).count();
+        require(
+            count("local") <= 1
+                && count("cloud") <= 1
+                && match &self.default_frontend {
+                    Some(k) => self.layers.get(k).is_some_and(|l| l.role == "frontend"),
+                    None => count("frontend") == 0,
+                },
+        )?;
+        for (key, layer) in &self.layers {
+            require(
+                name(key)
+                    && matches!(layer.role.as_str(), "frontend" | "local" | "cloud")
+                    && layer.interface > 0
+                    && layer.version.len() <= 48
+                    && semver::Version::parse(&layer.version).is_ok()
+                    && !layer.body.is_empty()
+                    && layer.body.len() <= 512 * 1024,
+            )?;
+            let bytes = URL_SAFE_NO_PAD.decode(&layer.body).map_err(|_| MISSING)?;
+            if digest(&bytes) != layer.sha256 {
+                return Err(Fault(400, "LAYER_DIGEST_MISMATCH"));
+            }
+            let valid = match layer.kind.as_str() {
+                "js" => std::str::from_utf8(&bytes).is_ok_and(|s| {
+                    !s.contains('\0')
+                        && !s.contains("sourceMappingURL")
+                        && !s.contains("-----BEGIN PRIVATE KEY")
+                }),
+                "wasm" => layer.role != "frontend" && bytes.starts_with(b"\0asm\x01\0\0\0"),
+                _ => false,
+            };
+            require(valid)?;
+            for (target, version) in &layer.requires {
+                let dest = self.layers.get(target).ok_or(Fault(400, "MISSING_LAYER"))?;
+                if !matches!(
+                    (layer.role.as_str(), dest.role.as_str()),
+                    ("frontend", "local" | "cloud") | ("local", "cloud")
+                ) || version != &dest.interface
+                {
+                    return Err(Fault(400, "LAYER_DEPENDENCY_DENIED"));
+                }
+            }
+        }
+        let mut names = BTreeSet::new();
+        for a in &self.actions {
+            require(
+                name(&a.name)
+                    && names.insert(&a.name)
+                    && a.version > 0
+                    && name(&a.permission)
+                    && self
+                        .layers
+                        .get(&a.layer)
+                        .is_some_and(|l| l.role != "frontend")
+                    && options(&a.audience, &["ui", "ai", "dream", "local"])
+                    && matches!(
+                        a.side_effect.as_str(),
+                        "none" | "write" | "device" | "external" | "payment"
+                    )
+                    && matches!(a.risk.as_str(), "low" | "medium" | "high")
+                    && (a.side_effect != "payment"
+                        || (a.risk == "high" && a.idempotent && !a.cancelable))
+                    && fields(&a.input)
+                    && fields(&a.output)
+                    && unique(&a.errors, 32)
+                    && (1..=30000).contains(&a.timeout_ms)
+                    && (1..=100000).contains(&a.max_calls),
+            )?;
+        }
+        let mut ids = BTreeSet::new();
+        for r in &self.resources {
+            require(ids.insert(&r.id))?;
+            r.validate(count("cloud") > 0)?;
+        }
+        Ok(())
+    }
+}
+pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
+    require(bytes.len() <= MAX)?;
+    let pkg: Package = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
+    pkg.validate()?;
+    let data: Value = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
+    require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
+    Ok(data)
+}
+// A signature binds the hashes of *all* executable bodies. Keep private
+// function code on the hotel. The device can recompute this digest from
+// the public descriptors and rehash every body it actually receives.
+pub(crate) fn package_digest(m: &Value) -> Res<String> {
+    let mut meta = m.clone();
+    if m["format"] == FORMAT {
+        for layer in meta["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
+            layer.as_object_mut().ok_or(MISSING)?.remove("body");
+        }
+    }
+    Ok(digest(&serde_json::to_vec(&meta).map_err(|_| MISSING)?))
+}
+pub(crate) fn for_client(mut m: Value) -> Res<Value> {
+    if m["format"] == FORMAT {
+        for layer in m["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
+            if layer["role"] == "cloud" {
+                layer.as_object_mut().ok_or(MISSING)?.remove("body");
+            }
+        }
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn example() -> Value {
+        let m = compile(include_bytes!("../examples/manual/dream.json")).unwrap();
+        let report: Value =
+            serde_json::from_str(include_str!("../examples/manual/dream.lock.json")).unwrap();
+        assert_eq!(package_digest(&m).unwrap(), report["packageManifestDigest"]);
+        m
+    }
+    fn check(m: &Value) -> Res<Value> {
+        compile(&serde_json::to_vec(m).unwrap())
+    }
+    #[test]
+    fn verified_bytes_and_layer_boundary() {
+        let mut m = example();
+        m["layers"]["main"]["body"] = json!("YQ");
+        assert_eq!(check(&m).unwrap_err().1, "LAYER_DIGEST_MISMATCH");
+        let mut m = example();
+        let mut cloud = m["layers"]["main"].clone();
+        cloud["role"] = json!("cloud");
+        m["layers"]["service"] = cloud;
+        m["layers"]["main"]["requires"] = json!({"service":1});
+        check(&m).unwrap();
+        let client = for_client(m.clone()).unwrap();
+        assert!(client["layers"]["service"].get("body").is_none());
+        assert_eq!(
+            package_digest(&m).unwrap(),
+            package_digest(&client).unwrap()
+        );
+        assert_ne!(
+            package_digest(&m).unwrap(),
+            package_digest(&example()).unwrap()
+        );
+        m["layers"]["service"]["requires"] = json!({"main":1});
+        assert!(check(&m).is_err());
+        m["layers"]["service"]["requires"] = json!({});
+        m["layers"]["main"]["requires"] = json!({"service":2});
+        assert!(check(&m).is_err());
+        m["layers"]["main"]["requires"] = json!({"no_handler":1});
+        assert!(check(&m).is_err());
+    }
+    #[test]
+    fn description_and_encryption_are_independent() {
+        let mut m = example();
+        for (location, kind) in [
+            ("local", "database"),
+            ("local", "folder"),
+            ("cloud", "database"),
+            ("cloud", "folder"),
+        ] {
+            for encrypted in [true, false] {
+                m["resources"] = json!([{"id":"diary","kind":kind,"location":location,"access":"owner","classification":"private","label":"日记库","encrypted":encrypted}]);
+                assert_eq!(check(&m).unwrap_err().1, "PRIVACY_DESCRIPTION_REQUIRED");
+                m["resources"][0]["classification"] = json!("ordinary");
+                check(&m).unwrap();
+                m["resources"][0]["classification"] = json!("private");
+                for contents in [
+                    json!([]),
+                    json!(["   "]),
+                    json!(["个人信息"]),
+                    json!(["用于优化体验"]),
+                    json!(["topic_name"]),
+                    json!(["日记库"]),
+                    json!(["本人查询日记"]),
+                ] {
+                    m["resources"][0]["privacy"] =
+                        json!({"revision":1,"purpose":"本人查询日记","contents":contents});
+                    assert_eq!(check(&m).unwrap_err().1, "PRIVACY_DESCRIPTION_REQUIRED");
+                }
+                m["resources"][0]["privacy"]["contents"] = json!(["日记正文", "记录日期"]);
+                check(&m).unwrap();
+                m["resources"][0]["classification"] = json!("ordinary");
+                assert!(check(&m).is_err());
+            }
+        }
+    }
+}

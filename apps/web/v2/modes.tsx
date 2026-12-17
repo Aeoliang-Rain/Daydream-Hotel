@@ -42,8 +42,24 @@ export function LoginMethods({
       try {
         const a = await rpc<Account>("me", {}, active.signal);
         if (!active.signal.aborted) onChange(a);
-      } catch {
+      } catch (e) {
         if (active.signal.aborted) return;
+        if (
+          e instanceof Error &&
+          ["ACCOUNT_CHANGED", "ACCOUNT_OPEN", "PROFILES_UNAVAILABLE", "PROFILE_LIMIT"].includes(
+            e.message,
+          )
+        ) {
+          set(undefined);
+          fail(
+            e.message === "ACCOUNT_CHANGED"
+              ? "登录的旅者与所选账号不一致。本次登录已停止。"
+              : e.message === "ACCOUNT_OPEN"
+                ? "这个账号已在其他窗口打开。"
+                : "账号无法保存，请检查本机空间及账号数量。",
+          );
+          return;
+        }
         if (Date.now() >= deadline) {
           set(undefined);
           await post("logout").catch(() => {});

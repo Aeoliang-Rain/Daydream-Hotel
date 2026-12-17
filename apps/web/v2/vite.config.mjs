@@ -48,6 +48,7 @@ export default defineConfig(({ command }) => ({
   base: "./",
   publicDir: fileURLToPath(new URL("../../../platform/device/dist", import.meta.url)),
   plugins: [react()],
+  worker: { format: "es", rollupOptions: { output: { entryFileNames: "device/[name].js" } } },
   build: {
     outDir: `dist/${product}`,
     emptyOutDir: true,

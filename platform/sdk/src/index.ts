@@ -2,9 +2,21 @@ import { type SecureRequest, encryption } from "./e2ee.js";
 export type { Access, Session, Summary, DeviceState, Completion, Change } from "./e2ee.js";
 import { type FileCommand, attachments } from "./files.js";
 export { transferQueue, type Attachment, type UploadOptions } from "./files.js";
-export const sdkVersion = "0.4.1";
-export const protocolVersion = 4;
+export {
+  type Program,
+  type Layer,
+  type Action,
+  type Resource,
+  type Fields,
+  type ViewModel,
+  checkFields,
+  supportsProgram,
+  verifyProgram,
+} from "./program.js";
+export const sdkVersion = "0.5.0";
+export const protocolVersion = 5;
 export const manifestVersion = 1;
+export const libraryProtocols = Object.freeze([4, 3, 2, 1]);
 export const defaultProtocols = Object.freeze([protocolVersion, protocolVersion - 1]);
 // Validate package metadata separately. A valid SemVer does not select a protocol.
 function packageVersion(value: unknown) {
@@ -30,8 +42,7 @@ export function supportsLibrary(
     (m.protocolVersion === undefined || m.protocolVersion === protocol) &&
     typeof protocol === "number" &&
     Number.isSafeInteger(protocol) &&
-    protocol >= 1 &&
-    protocol <= protocolVersion &&
+    libraryProtocols.includes(protocol) &&
     allowed.includes(protocol)
   );
 }

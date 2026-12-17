@@ -330,6 +330,7 @@ dependencies = [
  "jni",
  "reqwest",
  "ring",
+ "serde",
  "serde_json",
  "subtle",
  "tokio",
