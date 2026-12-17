@@ -19,7 +19,7 @@ const parents = (id) => rev("show", "-s", "--format=%P", id);
 export function refs(pr, newRepoId) {
   assert(Number.isSafeInteger(newRepoId) && newRepoId > 0);
   assert(pr.base.repo.id === newRepoId && pr.head.repo.id === newRepoId);
-  assert(pr.base.ref === "main" && pr.head.ref === "core");
+  assert(pr.base.ref === "main" && pr.head.ref === "dev");
 }
 function checkEnv(owner, allowToken) {
   for (const prop of Object.keys(owner)) {
@@ -47,11 +47,11 @@ const actions = new Set([
 // comments, early exits, altered shells and commands hidden behind conditions.
 // Recompute SHA-256(JSON.stringify(job.steps)) only after reviewing the diff.
 const stepDigests = {
-  deleted: "34b6ddce53fd8519ec594394d0664215b747c885a6d076d5808d93291521ae3a",
-  full: "9af3a0fa77087f67e2b1809c7279ec02572bb2097d5ff780d4be47f65c9feca7",
-  windows: "f3b70e8b6db98a6dbf7c330c2927319042ac568a78ca9c8df9a6b09cbc9e1311",
-  android: "27dec0daac60839523576ecdb50cfadd5d4cbdd251dd23a200ddd5d1e5575ede",
-  sign: "8a18d484fa09cb0a53c812a347e03164eeeeed25b7fdd7d745a1271cad47ec30",
+  deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
+  full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
+  windows: "9fe9a41d9eb6ca7a56ca853051d4a79f8c5b69bba30267c40661e2c9ab1eab7e",
+  android: "2b0d7d6e5428a24cb12a8f993d8b44ece2d83ab21a2179efbb502d6983a7c00f",
+  sign: "c4c73c41b07f78e6f4744fe273bab63ecb40b3909ffad5654e481e58a4e33359",
 };
 export function checkWorkflow(data, file = "ci.yml") {
   checkEnv(data, false);
@@ -75,7 +75,7 @@ export function checkWorkflow(data, file = "ci.yml") {
     assert(!("uses" in job || "permissions" in job || "strategy" in job || "container" in job));
     for (const [i, step] of job.steps.entries()) {
       assert(!Object.hasOwn(step, "continue-on-error"));
-      if (name === "full" && i === 5)
+      if (name === "full" && i === 7)
         assert.equal(step.if, "always() && env.LOCK_SHA_READY == '1'");
       else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
       if ("uses" in step) assert(actions.has(step.uses));
@@ -135,7 +135,7 @@ export function checkWorkflow(data, file = "ci.yml") {
   // Match the whole trigger. Branch checks alone allow path filters or
   // missing PR activities to suppress a required run before any job starts.
   assert.deepEqual(data.on, {
-    push: { branches: ["main", "core"] },
+    push: { branches: ["main", "dev"] },
     pull_request: {
       branches: ["main"],
       types: ["opened", "reopened", "synchronize", "edited"],
@@ -254,7 +254,7 @@ export async function gate(e, pr, get = query, pause = delay) {
   );
   const push = event === "push";
   if (push) {
-    assert(ref === "refs/heads/core" || ref === "refs/heads/main");
+    assert(ref === "refs/heads/dev" || ref === "refs/heads/main");
     assert(["true", "false"].includes(e.EVENT_CREATED));
     if (e.EVENT_DELETED === "true") {
       assert(e.EVENT_CREATED === "false" && oid(before) && head === zero && after === zero);
@@ -296,15 +296,22 @@ export async function gate(e, pr, get = query, pause = delay) {
     return "merge";
   }
   if (e.EVENT_CREATED === "true") {
-    assert(before === zero && head === e.BOOTSTRAP_ROOT_SHA && main === head);
-    assert(!parents(head) && rev("rev-list", "--count", head) === "1");
-    return "bootstrap-root";
+    assert(before === zero);
+    if (ref === "refs/heads/main") {
+      assert(head === e.BOOTSTRAP_ROOT_SHA && main === head);
+      assert(!parents(head) && rev("rev-list", "--count", head) === "1");
+      return "bootstrap-root";
+    }
+    if (head === main) return "aligned";
+    assert(rev("merge-base", main, head) === main);
+    diff(main, head);
+    return "dev";
   }
   assert(oid(before) && before !== head);
-  if (ref === "refs/heads/core") {
+  if (ref === "refs/heads/dev") {
     if (head === main) return "aligned";
     diff(rev("merge-base", main, head), head);
-    return "core";
+    return "dev";
   }
   assert(parents(after) === before);
   await merged(repo, id, after, get, pause);

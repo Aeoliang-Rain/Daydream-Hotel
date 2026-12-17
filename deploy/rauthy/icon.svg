@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="name">
+<title id="name">Daydream Hotel · 眠月，云间旅馆</title>
+<defs>
+ <linearGradient id="dusk" x2=".12" y2="1"><stop stop-color="#152759"/><stop offset=".52" stop-color="#5855AF"/><stop offset=".85" stop-color="#ED8EA6"/><stop offset="1" stop-color="#FFCF92"/></linearGradient>
+ <linearGradient id="moon" x2=".3" y2="1"><stop stop-color="#FFFADE"/><stop offset="1" stop-color="#FFBB71"/></linearGradient>
+ <linearGradient id="front" x2="0" y2="1"><stop stop-color="#FFF4D7"/><stop offset="1" stop-color="#FFB1A0"/></linearGradient>
+ <path id="star" d="M0-28Q4-4 24 0Q4 4 0 28Q-4 4-24 0Q-4-4 0-28" fill="#FFEBB0"/>
+ <path id="window" d="M-12 17V-3A12 12 0 0 1 12-3V17Z" fill="#FFDF83" stroke="#2C295F" stroke-width="7"/>
+ <clipPath id="box"><rect width="512" height="512" rx="118"/></clipPath>
+</defs>
+<rect id="background" width="512" height="512" rx="118" fill="url(#dusk)"/>
+<g id="foreground" clip-path="url(#box)">
+ <path d="M298 51C204 98 236 248 373 240C401 239 422 227 437 216A181 181 0 1 1 298 51" fill="url(#moon)"/>
+ <use href="#star" x="350" y="124" transform="translate(-128 -46) scale(1.38)"/><use href="#star" x="69" y="121"/><use href="#star" x="416" y="187" transform="translate(121 60) scale(.68)"/>
+ <g fill="#FDE5BB"><circle cx="112" cy="73" r="5"/><circle cx="415" cy="91" r="6"/><circle cx="297" cy="111" r="4"/><circle cx="45" cy="239" r="5"/></g>
+ <path fill="#FFCDD4" d="M-6 336Q29 286 76 301Q88 258 129 271Q154 272 166 320L341 332Q359 284 402 299Q434 257 477 295Q501 281 518 286V496H-6Z"/>
+ <g stroke="#262557" stroke-linejoin="round" stroke-width="11">
+  <path fill="#A8A5EA" d="M109 312H395V442H109Z"/>
+  <path fill="#4B4289" d="M86 324L145 254H367L422 324Z"/>
+  <path fill="#A8A5EA" d="M337 290V240H369V301Z"/>
+  <path stroke-linecap="round" d="M253 190V104"/>
+  <path fill="#FD8F93" stroke-width="8" d="M254 106L313 126L254 146Z"/>
+  <path fill="url(#front)" d="M182 276L253 193L325 276V432H182Z"/>
+  <path fill="#544896" d="M153 294L253 157L355 294H324L253 214L182 294Z"/>
+  <circle fill="#FFDE89" cx="253" cy="282" r="23"/>
+  <path fill="#FFDD87" d="M219 416V362A34 34 0 0 1 287 362V416Z"/>
+  <path d="M253 335V413" stroke-width="7"/>
+ </g>
+ <use href="#window" x="146" y="362"/><use href="#window" x="359" y="362"/>
+ <path d="M-15 441C0 397 54 399 78 409Q103 359 161 399Q195 389 212 423Q263 386 304 420Q322 382 375 389Q420 344 467 372Q499 344 530 365V540H-15Z" fill="#FFF3DB"/>
+ <path d="M-6 447Q37 427 76 448Q110 404 162 444Q219 436 244 484Q309 417 367 442Q389 398 434 411Q471 382 521 423V525H-6Z" fill="#CEB9F6"/>
+ <path fill="#8C78D5" d="M0 470Q64 442 105 469Q153 462 195 503Q271 462 345 479Q380 430 423 461Q460 412 512 439V530H0Z"/>
+</g></svg>

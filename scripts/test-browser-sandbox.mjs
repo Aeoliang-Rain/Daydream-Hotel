@@ -6,6 +6,7 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "../apps/web/node_modules/vite/dist/node/index.js";
+import { deriveCapabilities } from "../packages/contracts/dist/index.js";
 import { compileBox } from "./plugin-build.mjs";
 import { withIdentity } from "./test-identity.mjs";
 import { digest, fixture } from "./test-wasi-supervisor.mjs";
@@ -16,25 +17,56 @@ const classes =
 const source = `import * as R from "react"
 import * as DOM from "react-dom"
 import * as SDK from "@daydream/sdk"
+import * as SDKReact from "@daydream/sdk/react"
 import {HeartRegular as Heart} from "@fluentui/react-icons"
 let counter=0
+const report=(key,value)=>{document.body.dataset[key]=JSON.stringify(value)}
 export default function Room(){
  const [count,set]=R.useState(0)
  const [show,toggle]=R.useState(true)
- const social=SDK.useSocialActions()
+ const social=SDKReact.useSocial()
+ const kv=SDKReact.useKV("probe",{defaultValue:null})
  R.useLayoutEffect(()=>{
- if(!window.firstTheme){
+ if(!document.body.dataset.firstTheme){
  const el=document.querySelector(".dh-surface")
- window.firstTheme=[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()]
- social.requestShareCard({title:"Room",summary:"Test"}).then(result=>window.share=result.code)
+ report("firstTheme",[el.dataset.theme,getComputedStyle(el).getPropertyValue("--colorBrandBackground").trim()])
  }
  },[])
- const kv=SDK.useMiniAppKV("probe",{defaultValue:null})
+ R.useEffect(()=>{
+ const snapshot=SDK.env.getSnapshot()
+ const launch=SDK.env.getLaunch()
+ report("boundary",{
+  protocol:SDK.PROTOCOL_VERSION,
+  sdkVersion:SDK.SDK_VERSION,
+  appSlug:SDK.env.getApp().slug,
+  launchType:typeof launch,
+  launchKeys:launch&&typeof launch==="object"?Object.keys(launch).sort():[],
+  formFactor:snapshot.formFactor,
+  hasSafeArea:!!snapshot.safeArea&&typeof snapshot.safeArea.top==="string",
+  visible:snapshot.visible,
+  capabilities:[...SDK.env.getCapabilities()],
+  permissions:SDK.env.getApp().permissions??{},
+ })
+ SDK.members.list().then(
+  ()=>report("capabilityGate",{ok:true}),
+  (error)=>report("capabilityGate",{ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,message:error.message})
+ )
+ SDK.host.openExternal("not-a-url").then(
+  ()=>report("errorPropagation",{ok:true}),
+  (error)=>report("errorPropagation",{ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code})
+ )
+ },[])
+ const probeNet=async (url)=>{
+  try{const response=await SDK.net.request(url);return {ok:true,status:response.status}}
+  catch(error){return {ok:false,isDaydream:SDK.isDaydreamError(error),code:error.code,retryable:error.retryable,originalCode:error.details&&error.details.originalCode,message:error.message}}
+ }
  return R.createElement("form",{onSubmit:e=>{e.preventDefault();set(++counter);kv.setValue(counter)}},
  R.createElement("div",{id:"probe-style",className:"${classes}"},R.createElement(Heart,{})),
+ R.createElement("button",{type:"button",id:"share",onClick:()=>social.requestShareCard({title:"Room",summary:"Test"}).then(result=>report("share",result.code), error=>report("share",error.code??"FAILED"))},"share"),
+ R.createElement("button",{type:"button",id:"network",onClick:()=>probeNet("https://api.vendor.test/v1/redirect").then(result=>report("net",result))},"network"),
  R.createElement("button",{id:"submit"},"ok"+count),
  R.createElement("button",{type:"button",id:"hide",onClick:()=>toggle(false)},"hide"),
- show&&R.createElement(SDK.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
+ show&&R.createElement(SDKReact.AuthenticatedImage,{src:"/api/v1/files/${imageId}",alt:"probe"}),
  DOM.createPortal(R.createElement("span",{id:"portal"},"portal"),document.body))
 }`;
 async function compileFixture() {
@@ -57,7 +89,25 @@ const { code, css } = await compileFixture();
 async function signedFixture(dir) {
   const { service, close, manifest, proof, item, trust, catalog } = await fixture();
   try {
-    const capabilities = { required: ["kv.storage", "files", "social"], optional: [] };
+    const permissions = {
+      kv: true,
+      files: { upload: true },
+      net: {
+        endpoints: [
+          {
+            id: "vendor",
+            origin: "https://api.vendor.test",
+            paths: ["/v1/"],
+            methods: ["GET"],
+            purpose: "Probe redirect",
+            sends: ["none"],
+            receives: ["json"],
+          },
+        ],
+      },
+    };
+    manifest.permissions = permissions;
+    const capabilities = { required: deriveCapabilities(permissions).required, optional: [] };
     manifest.capabilities = capabilities;
     manifest.assets = [code, css].map((content, i) => ({
       kind: i ? "css" : "js",

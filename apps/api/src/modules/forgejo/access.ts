@@ -9,7 +9,7 @@ import {
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDatabase } from "../../db/index.js";
-import { ok } from "../../lib/http.js";
+import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import type { ForgeClient } from "./client.js";
@@ -32,18 +32,14 @@ const createSchema = z
     slug,
     description: z.string().max(300).optional(),
     visibility: z.enum(["private", "public"]).optional(),
+    template: z.enum(["starter", "empty"]).default("starter"),
   })
   .strict();
 export const credentialSchema = z
   .object({
     mode: z.enum(["read", "write"]),
     ttlSeconds: z.number().int().positive().max(1800).default(300),
-    allowedRefPrefix: z
-      .string()
-      .max(240)
-      .regex(/^refs\/(?:heads|tags)\/[a-zA-Z0-9_/-]*$/)
-      .refine((s) => !s.includes("//"))
-      .optional(),
+    allowedRefPrefix: z.enum(["refs/heads/feat/", "refs/heads/main", "refs/tags/v"]).optional(),
   })
   .strict()
   .refine((r) => (r.mode === "write" ? !!r.allowedRefPrefix : r.allowedRefPrefix === undefined));
@@ -189,21 +185,182 @@ export const allocateForgeIdentity: AllocateIdentity = async (tx, instanceId, re
 export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: AllocateIdentity) {
   const router = createOpenApiRouter();
   const { instanceId, gitOrigin } = client.config;
+  async function ensurePrincipalMapping(
+    tx: Tx,
+    user: {
+      id: string;
+      username: string;
+      displayName: string;
+      oidcSubject: string | null;
+    },
+    sessionId: string,
+  ): Promise<void> {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended('forge_principal:' || ${instanceId}::text || ':' || ${user.id}::text, 0))`,
+    );
+    const live = await rows<{ id: string }>(
+      tx,
+      sql`select u.id from users u where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
+ and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${sessionId} and s.channel='native_rust' and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())
+ for share of u`,
+    );
+    requireCurrent(live.length === 1);
+    const existing = await rows<{ login: string }>(
+      tx,
+      sql`select login from forge_principals where instance_id=${instanceId} and user_id=${user.id}`,
+    );
+    if (existing.length) return;
+    const bound = await rows<{ id: string }>(
+      tx,
+      sql`select forge_id::text as id from forge_principals where instance_id=${instanceId}`,
+    );
+    const identity = await client.ensurePrincipalUser({
+      instanceId,
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      oidcSubject: user.oidcSubject ?? "",
+      boundForgeIds: new Set(bound.map((row) => row.id)),
+      oidcSourceId: client.config.oidcSourceId,
+    });
+    await tx.execute(
+      sql`insert into forge_principals(instance_id, user_id, login, forge_id) values(${instanceId}, ${user.id}, ${identity.login}, ${identity.id}) on conflict do nothing`,
+    );
+  }
+  // Leave room in the connection pool for independent durable receipts.
+  let creating = 0;
   router.post("/forgejo/repos", async (c) => {
+    noBrowser(c.req.raw);
+    ensure(c.req.header("x-daydream-client") === "native-rust/2");
     const user = requireAuthUser(c);
     const session = c.get("session");
     ensure(session);
-    const input = createSchema.parse(await c.req.json());
-    const result = await db.transaction(async (tx) => {
-      const p = await principal(tx, instanceId, user.id, session.id, true);
-      const r = await client.create(p, input);
-      const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
-      await tx.execute(
-        sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
-      );
-      return r;
-    });
-    return ok(c, result, 201);
+    ensure(session.channel === "native_rust");
+    const parsed = createSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new AppException("VALIDATION_FAILED", "小程序标识或模板无效");
+    const input = parsed.data;
+    if (creating >= 4) throw new AppException("RATE_LIMITED", "建仓繁忙，请稍后重试");
+    creating++;
+    try {
+      await db.transaction(async (tx) => {
+        await ensurePrincipalMapping(tx, user, String(session.id));
+      });
+      const result = await db.transaction(async (tx) => {
+        const p = await principal(tx, instanceId, user.id, session.id, true);
+        const existing = await rows(
+          tx,
+          sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug} union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}`,
+        );
+        if (existing.length) throw new AppException("REPO_ALREADY_EXISTS", "标识已使用");
+        const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+        const r = await client.create(p, input, {
+          authorDisplayName: user.displayName,
+          receipt: {
+            async lookup() {
+              await tx.execute(
+                sql`select pg_advisory_xact_lock(hashtextextended(${`forge-create:${instanceId}:${input.slug}`},0))`,
+              );
+              const [prior] = await rows<{ id: string; initialized: boolean; matches: boolean }>(
+                tx,
+                sql`select repo_id::text id, initialized,(user_id=${user.id} and actor_id=${p.actorId} and request_hash=${fingerprint}) as matches from forge_creation_receipts where instance_id=${instanceId} and slug=${input.slug}`,
+              );
+              if (prior && !prior.matches)
+                throw new AppException("REPO_ALREADY_EXISTS", "仓库标识已保留");
+              return prior;
+            },
+            async store(id) {
+              await db.execute(
+                sql`insert into forge_creation_receipts(instance_id,slug,user_id,actor_id,request_hash,repo_id)values(${instanceId},${input.slug},${user.id},${p.actorId},${fingerprint},${id})`,
+              );
+            },
+            async initialized(id) {
+              await db.execute(
+                sql`update forge_creation_receipts set initialized=true where instance_id=${instanceId} and slug=${input.slug} and repo_id=${id}`,
+              );
+            },
+          },
+        });
+        try {
+          const uuid = await allocate(tx, instanceId, r.immutableRepoId, input.slug);
+          await tx.execute(
+            sql`insert into forge_repositories(instance_id,immutable_repo_id,local_app_uuid,slug) values(${instanceId},${r.immutableRepoId},${uuid},${input.slug})`,
+          );
+        } catch {
+          throw new AppException("REPO_SETUP_PENDING", "远端已创建，平台身份尚未绑定");
+        }
+        return r;
+      });
+      return ok(c, result, 201);
+    } finally {
+      creating--;
+    }
+  });
+  router.get("/forgejo/repos", async (c) => {
+    const user = requireAuthUser(c);
+    const session = c.get("session");
+    ensure(session);
+    const expiresAt: unknown = session.expiresAt;
+    const expiry =
+      expiresAt instanceof Date
+        ? expiresAt.getTime()
+        : typeof expiresAt === "string" || typeof expiresAt === "number"
+          ? new Date(expiresAt).getTime()
+          : Number.NaN;
+    ensure(Number.isFinite(expiry) && expiry > Date.now());
+    const bound = await rows<{
+      instanceId: string;
+      userId: string;
+      epoch: string;
+      subject: string;
+      actorId: string | null;
+      login: string | null;
+      sessionId: string;
+    }>(
+      db,
+      sql`select u.instance_id as "instanceId",u.id as "userId",u.oidc_subject as subject,u.authz_revocation_epoch::text as epoch,
+ p.forge_id::text as "actorId",p.login,''::text as "sessionId"
+ from users u left join forge_principals p on p.user_id=u.id and p.instance_id=u.instance_id
+ where u.id=${user.id} and u.instance_id=${instanceId} and u.status='active'
+ and exists(select 1 from sessions s where s.user_id=u.id and s.id::text=${session.id} and s.session_epoch=u.authz_revocation_epoch and s.expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())`,
+    );
+    requireCurrent(bound.length === 1);
+    const mapped = bound[0]!;
+    if (!mapped.actorId || !mapped.login) return ok(c, []);
+    const p: Principal = {
+      ...mapped,
+      actorId: mapped.actorId,
+      login: mapped.login,
+    };
+    const records = await rows<{ immutableRepoId: string; slug: string }>(
+      db,
+      sql`select immutable_repo_id::text as "immutableRepoId", slug from forge_repositories where instance_id=${instanceId} order by immutable_repo_id`,
+    );
+    const repositories: {
+      immutableRepoId: string;
+      slug: string;
+      owner: string;
+      repoName: string;
+      cloneUrlHttps: string;
+      defaultBranch: string;
+    }[] = [];
+    for (const record of records) {
+      try {
+        const repo = await client.repository(record.immutableRepoId);
+        if (repo.owner.toLowerCase() === packageOrg) continue;
+        if (!(await client.can(p, repo, false))) continue;
+        repositories.push({
+          immutableRepoId: record.immutableRepoId,
+          slug: record.slug,
+          owner: repo.owner,
+          repoName: repo.name,
+          cloneUrlHttps: `${gitOrigin}/${repo.owner}/${repo.name}.git`,
+          defaultBranch: repo.defaultBranch ?? "main",
+        });
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === "FORGE_UNAVAILABLE") throw error;
+      }
+    }
+    return ok(c, repositories);
   });
   router.post("/forgejo/repos/:immutableRepoId/git-credentials", async (c) => {
     noBrowser(c.req.raw);
@@ -256,6 +413,34 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
       sql`update short_git_credentials set revoked_at=coalesce(revoked_at,clock_timestamp()) where instance_id=${instanceId} and user_id=${u.id} and credential_id=${z.string().uuid().parse(c.req.param("credentialId"))}`,
     );
     return c.body(null, 204);
+  });
+  router.post("/forgejo/window-ticket", async (c) => {
+    noBrowser(c.req.raw);
+    ensure(c.req.header("x-daydream-client") === "native-rust/2");
+    const user = requireAuthUser(c);
+    const session = c.get("session");
+    ensure(session);
+    ensure(session.channel === "native_rust");
+    const ticket = randomBytes(32).toString("base64url");
+    const hash = createHash("sha256").update(ticket).digest("hex");
+    const expiresAt = await db.transaction(async (tx) => {
+      await ensurePrincipalMapping(tx, user, String(session.id));
+      const p = await principal(tx, instanceId, user.id, String(session.id), true);
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended('forge_window_ticket:' || ${String(session.id)}::text, 0))`,
+      );
+      await tx.execute(sql`delete from forge_window_tickets where expires_at <= clock_timestamp()`);
+      await tx.execute(
+        sql`delete from forge_window_tickets where instance_id=${instanceId} and session_id=${String(session.id)}`,
+      );
+      return one<{ expiresAt: string }>(
+        tx,
+        sql`insert into forge_window_tickets(ticket_hash,instance_id,user_id,session_id,authz_epoch,login,expires_at)
+ values(${hash},${instanceId},${user.id},${String(session.id)},${p.epoch},${p.login},clock_timestamp()+interval '60 seconds')
+ returning expires_at::text as "expiresAt"`,
+      );
+    });
+    return ok(c, { ticket, expiresAt: new Date(expiresAt.expiresAt).toISOString() });
   });
   return router;
 }

@@ -4,10 +4,15 @@ import { lstat, open, readdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { submit } from "./build.mjs";
+import { parseNpmFetchConfig } from "./npm-fetch.mjs";
 
 assert.equal(process.getuid() === 0, false);
 assert.equal(process.versions.node.split(".")[0], "24");
 assert(process.env.INGEST_SERVICE_TOKEN?.length >= 32);
+assert(/^sha256:[a-f0-9]{64}$/.test(process.env.BUILDER_IMAGE_DIGEST ?? ""));
+if (process.env.EXTERNAL_NPM_REGISTRY_ORIGIN) {
+  parseNpmFetchConfig(process.env);
+}
 for (const address of [process.env.INGEST_ORIGIN, process.env.GIT_ORIGIN]) {
   const url = new URL(address);
   assert(url.origin === address && url.protocol === "https:");

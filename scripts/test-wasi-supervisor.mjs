@@ -25,7 +25,6 @@ import { signer } from "../deploy/forgejo/sign.mjs";
 import {
   CatalogTier1ItemSchema,
   PackageTier2Schema,
-  WASI_SUPERVISOR_CSP,
   bytesDigest,
   canonicalJcs,
   evaluateLaunch,
@@ -37,7 +36,8 @@ import {
   verifyCatalog,
   verifyPackage,
 } from "../packages/contracts/dist/index.js";
-import { wasiUnavailable } from "../packages/sdk/dist/wasi.js";
+import { DaydreamError, compute, isDaydreamError } from "../packages/sdk/dist/index.js";
+import { testPort } from "./test-ports.mjs";
 
 async function browserCatalog(send, product) {
   const require = createRequire(new URL("../apps/web/package.json", import.meta.url));
@@ -51,9 +51,22 @@ async function browserCatalog(send, product) {
       const port=e.ports[0];
       port.onmessage=({data})=>{
         if(data.type==="init"){
+          parent.postMessage({handshake:{
+            protocol:data.protocol,
+            sdkVersion:data.sdkVersion,
+            hasApp:!!data.app&&typeof data.app.slug==="string",
+            hasEnv:!!data.env&&typeof data.env.formFactor==="string",
+            hasUser:!!data.user&&typeof data.user.id==="string",
+            hasLaunch:data.launch!==undefined,
+            hasLimits:!!data.limits,
+            collectionLimit:data.limits?.maxCollectionRecords,
+            hasTheme:!!data.theme,
+            capabilities:Array.isArray(data.capabilities)?data.capabilities:[],
+          }},"*");
           port.postMessage({type:"mounted"});
-          port.postMessage({type:"request",op:"requestShareCard",id:1,args:{title:"Demo",summary:""}});
-          port.postMessage({type:"request",op:"drawer",id:2,args:{}});
+          port.postMessage({type:"request",id:1,op:"kv.get",args:{key:"probe",scope:"user"}});
+          port.postMessage({type:"request",id:2,op:"social.requestShareCard",args:{title:"Demo",summary:""}});
+      port.postMessage({type:"request",id:3,op:"members.list",args:{}});
         }else if(data.type==="result"||data.type==="error")parent.postMessage({reply:data},"*");
       };
       port.postMessage({type:"ready"});
@@ -88,11 +101,18 @@ async function browserCatalog(send, product) {
       import {createRoot} from "react-dom/client";
       import {QueryClientProvider,QueryClient} from "@tanstack/react-query";
       import {DaydreamHostProvider} from "@daydream/sdk/host";
+      import {defaultLimits} from "@daydream/contracts";
       import {PluginFrame} from "./src/shell/PluginFrame.tsx";
       import {loadCatalog,configureCatalog,loadSignedBundle} from "./src/shell/catalog.ts";
       window.fetch=async url=>{
-        if(url.endsWith("/catalog"))return new Response(fixtures.catalogs[window.scenario]);
-        if(!url.includes("/assets/"))return new Response(fixtures.manifests[url.split("/").at(-1)]);
+        const path=String(url);
+        if(path.endsWith("/api/v1/miniapps/limits"))return Response.json({ok:true,data:{...defaultLimits,maxCollectionRecords:407}});
+        if(path.endsWith("/catalog"))return new Response(fixtures.catalogs[window.scenario]);
+        if(path.includes("/api/v1/storage/")&&path.includes("/kv/"))
+          return Response.json({ok:true,data:{value:42,version:1}});
+        if(path.endsWith("/api/v1/auth/instance"))
+          return Response.json({ok:true,data:{services:{}}});
+        if(!path.includes("/assets/"))return new Response(fixtures.manifests[path.split("/").at(-1)]);
         if(window.scenario==="interrupted")return new Response(new ReadableStream({start(c){
           c.enqueue(new Uint8Array([1]));
           setTimeout(()=>c.error(Error("interrupted stream")),5);
@@ -101,7 +121,7 @@ async function browserCatalog(send, product) {
       };
       window.openCatalog=async (trust,scenario)=>{
         window.scenario=scenario;
-        const caps=new Set(["kv.storage","social"]);
+        const caps=new Set(["kv.storage"]);
         configureCatalog({trust,versions:[],policy:()=>()=>[caps,caps,caps,caps]});
         window.entries=(await loadCatalog()).plugins;
         return window.entries.length;
@@ -109,16 +129,19 @@ async function browserCatalog(send, product) {
       window.activate=(n,fail=false)=>loadSignedBundle(window.entries[n],new AbortController().signal,async()=>{if(fail)throw Error("INITIALIZATION_ABORTED")}).then(()=>true);
       window.mount=(n)=>new Promise((resolve,reject)=>{
         const replies=[];
+        let handshake=null;
         const host=document.body.appendChild(document.createElement("section"));
         const app=createRoot(host);
         const timeout=setTimeout(()=>reject(Error("RPC timeout")),6000);
         function reply(e){
-          if(e.source!==host.querySelector("iframe")?.contentWindow||!e.data.reply)return;
-          replies.push(e.data.reply);
-          if(e.data.reply.id===2){
+          if(e.source!==host.querySelector("iframe")?.contentWindow)return;
+          if(e.data.handshake)handshake=e.data.handshake;
+          if(e.data.reply)replies.push(e.data.reply);
+          if(handshake&&replies.some(r=>r.id===1)&&replies.some(r=>r.id===2)&&replies.some(r=>r.id===3)){
             clearTimeout(timeout);
             removeEventListener("message",reply);
-            app.unmount();host.remove();resolve(replies);
+            app.unmount();host.remove();
+            resolve({handshake,replies:[...replies].sort((x,y)=>x.id-y.id)});
           }
         }
         addEventListener("message",reply);
@@ -128,8 +151,6 @@ async function browserCatalog(send, product) {
       });`,
     },
   });
-  const { guestResults } = await import("../packages/contracts/dist/index.js");
-  const share = "requestShareCard" in guestResults;
   const code = Buffer.from("export default ()=>null");
   const sample = await fixture();
   const { trust, privateKey, catalog, item, manifest } = sample;
@@ -189,7 +210,10 @@ async function browserCatalog(send, product) {
   const fresh = pack(
     other.privateKey,
     pin.kid,
-    { localAppUuid: randomUUID(), capabilities: { required: ["social"], optional: [] } },
+    {
+      localAppUuid: randomUUID(),
+      capabilities: { required: ["kv.storage"], optional: ["files.upload"] },
+    },
     "new-demo",
     "2",
   );
@@ -309,13 +333,28 @@ ${outputFiles[0].text}`,
       assert.deepEqual(await a(`${ring}.verificationKeys.map(p=>p.kid)`), [catalog.kid, pin.kid]);
     }
     for (const i of [0, 1]) {
-      const results = await a(`mount(${i})`);
-      assert.deepEqual(results, [
-        share && i
-          ? { type: "result", id: 1, data: { ok: false, code: "CHAT_UNAVAILABLE" } }
-          : { type: "error", id: 1, conflict: false },
-        i ? { type: "result", id: 2, data: true } : { type: "error", id: 2, conflict: false },
-      ]);
+      const { handshake, replies } = await a(`mount(${i})`);
+      assert.equal(handshake.protocol, 3);
+      assert.equal(handshake.sdkVersion, "3.1.0");
+      assert.equal(handshake.collectionLimit, 407);
+      assert.equal(handshake.hasApp, true);
+      assert.equal(handshake.hasEnv, true);
+      assert.equal(handshake.hasUser, true);
+      assert.equal(handshake.hasLaunch, true);
+      assert.equal(handshake.hasLimits, true);
+      assert.equal(handshake.hasTheme, true);
+      assert.deepEqual(handshake.capabilities, ["kv.storage"]);
+      assert.deepEqual(replies[0], {
+        type: "result",
+        id: 1,
+        data: { value: 42, version: 1 },
+      });
+      assert.equal(replies[1].type, "error");
+      assert.equal(replies[1].id, 2);
+      assert.equal(replies[1].error.code, "USER_GESTURE_REQUIRED");
+      assert.equal(replies[2].type, "error");
+      assert.equal(replies[2].id, 3);
+      assert.equal(replies[2].error.code, "PERMISSION_DENIED");
     }
     await b(discover(next, "revoked"));
     await assert.rejects(b("activate(0)"), /UNTRUSTED_KEY/);
@@ -325,7 +364,7 @@ ${outputFiles[0].text}`,
     console.log(
       product,
       "first visit, stream loss, reload, tab race, failed upgrade recovery, both rotation orders, revocation and signed RPC passed",
-      { share },
+      { protocol: 3 },
     );
   } finally {
     for (const targetId of targets) await send("Target.closeTarget", { targetId }).catch(() => {});
@@ -501,7 +540,7 @@ async function catalogActivation() {
     await assert.rejects(bundle(active), /CATALOG_ROLLBACK/);
     for (const required of [true, false]) {
       const capabilities = {
-        required: required ? ["wasi.compute"] : [],
+        required: required ? ["kv.storage", "wasi.compute"] : ["kv.storage"],
         optional: required ? [] : ["wasi.compute"],
       };
       const attrs = { capabilities, wasiVersion: "preview1" };
@@ -645,11 +684,13 @@ export async function sourceTests(db, query, work, user, client, service, sample
   const manifests = new Map();
   let broken = false;
   let seen = 0;
+  const wasmHeader = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  const wasmDigest = digest(wasmHeader);
   const prepare = (n, expanded = false) => {
     const fields = {
       localAppUuid: uuid,
       version: `${n}.0.0`,
-      capabilities: { required: ["kv.storage"], optional: expanded ? ["files"] : [] },
+      capabilities: { required: ["kv.storage"], optional: expanded ? ["files.upload"] : [] },
     };
     tier2 = signWire("tier2", { ...sample.manifest, ...fields, instanceId, kid: "remote" });
     tier1 = signWire("tier1", {
@@ -689,14 +730,16 @@ export async function sourceTests(db, query, work, user, client, service, sample
     }
     if (req.url.includes("/raw/")) return res.end(readFileSync("deploy/forgejo/release.yml"));
     if (req.url.endsWith("/catalog")) return res.end(tier1);
-    if (req.url.includes("/assets/")) return res.writeHead(302, { Location: `${cdn}/asset` }).end();
+    if (req.url.includes("/assets/"))
+      return res.writeHead(302, { Location: `${cdn}/asset/${req.url.split("/").at(-1)}` }).end();
     res.end(manifests.get(req.url.split("/").at(-1)) ?? tier2);
   });
   const second = createServer(tls, (req, res) => {
     assert.equal(req.headers.authorization, undefined);
     seen++;
     if (broken) return res.destroy();
-    res.end("export default ()=>null");
+    const requested = req.url.split("/").at(-1);
+    res.end(requested === wasmDigest ? wasmHeader : "export default ()=>null");
   });
   await Promise.all([
     new Promise((r) => server.listen(port, ip, r)),
@@ -783,15 +826,20 @@ export async function sourceTests(db, query, work, user, client, service, sample
     await assert.rejects(sync(), /CATALOG_ROLLBACK/);
     assert(seen >= 3);
     const delegate = { sourceId: "archive", localAppUuid: randomUUID(), slug: "archive-demo" };
-    const entry = (fields, expanded = false, version = "3.0.0") => {
+    const entry = (fields, expanded = false, version = "3.0.0", options = {}) => {
       const { slug, ...common } = fields;
-      const capabilities = { required: ["kv.storage"], optional: expanded ? ["files"] : [] };
+      const capabilities = options.capabilities ?? {
+        required: ["kv.storage"],
+        optional: expanded ? ["files.upload"] : [],
+      };
       const signed = signWire("tier2", {
         ...sample.manifest,
         ...common,
         instanceId,
         kid: "remote",
         capabilities,
+        permissions: options.permissions ?? sample.manifest.permissions,
+        assets: options.assets ?? sample.manifest.assets,
         version,
       });
       manifests.set(digest(signed), signed);
@@ -864,7 +912,7 @@ export async function sourceTests(db, query, work, user, client, service, sample
     const same = await qualified("self");
     const revised = same.state === "PENDING" ? await sub.publish(same.id, user) : same;
     assert.equal(revised.item.localAppUuid, item.localAppUuid);
-    assert.deepEqual(revised.item.capabilities.optional, ["files"]);
+    assert.deepEqual(revised.item.capabilities.optional, ["files.upload"]);
     assert.deepEqual(imported.capabilities.optional, []);
     for (const app of [item, imported]) {
       const [partition] = await query(
@@ -887,6 +935,130 @@ export async function sourceTests(db, query, work, user, client, service, sample
       item.localAppUuid,
     ]);
     assert.deepEqual(values, [{ value: item.slug }]);
+    const sameScopeBase = entry(
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo" },
+      true,
+      "5.0.0",
+    );
+    tier1 = merged([sameScopeBase], 5);
+    const autoPublished = await qualified("self");
+    assert.equal(autoPublished.state, "PUBLISHED");
+    assert.equal(autoPublished.item.version, "5.0.0");
+    assert.equal(autoPublished.item.localAppUuid, item.localAppUuid);
+    assert.deepEqual(autoPublished.item.capabilities.optional, ["files.upload"]);
+    assert.equal(await high(), 5);
+    const sdkRangeChanged = entry(
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
+      true,
+      "5.0.1",
+    );
+    tier1 = merged([sdkRangeChanged], 6);
+    const sdkRangePending = await qualified("self");
+    assert.equal(sdkRangePending.state, "PENDING");
+    assert.equal(sdkRangePending.item.version, "5.0.1");
+    assert.equal(await high(), 5);
+    const endpointA = {
+      id: "vendor",
+      origin: "https://api.vendor.test",
+      paths: ["/v1/"],
+      methods: ["GET"],
+      purpose: "Fetch vendor data",
+      sends: ["none"],
+      receives: ["json"],
+    };
+    const endpointB = { ...endpointA, origin: "https://api2.vendor.test" };
+    const netCapabilities = {
+      required: ["kv.storage", "net.egress"],
+      optional: ["files.upload"],
+    };
+    const netBase = entry(
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
+      true,
+      "5.2.0",
+      {
+        permissions: { kv: true, net: { endpoints: [endpointA] } },
+        capabilities: netCapabilities,
+      },
+    );
+    tier1 = merged([netBase], 7);
+    const netBasePending = await qualified("self");
+    assert.equal(netBasePending.state, "PENDING");
+    assert.equal(await high(), 5);
+    const netPublished = await sub.publish(netBasePending.id, user);
+    assert.equal(netPublished.item.version, "5.2.0");
+    assert.equal(await high(), 7);
+    const netChanged = entry(
+      { sourceId: "self", localAppUuid: uuid, slug: "remote-demo", sdkRange: "^3.1.0" },
+      true,
+      "5.2.1",
+      {
+        permissions: { kv: true, net: { endpoints: [endpointB] } },
+        capabilities: netCapabilities,
+      },
+    );
+    tier1 = merged([netChanged], 8);
+    const netPending = await qualified("self");
+    assert.equal(netPending.state, "PENDING");
+    assert.equal(netPending.item.version, "5.2.1");
+    assert.equal(await high(), 7);
+    await sub.reject(netPending.id, user);
+    assert.equal(await high(), 7);
+    const wasmAsset = {
+      path: "worker.wasm",
+      kind: "wasm",
+      size: wasmHeader.length,
+      sha256: wasmDigest,
+      wasmMaxPages: 0,
+    };
+    const commandDecl = {
+      id: "run",
+      module: "worker.wasm",
+      purpose: "Run a command",
+      args: [],
+      stdin: "none",
+      stdout: "text",
+      limits: { timeoutMs: 1000, memoryPages: 4 },
+    };
+    const commandAssets = [...sample.manifest.assets, wasmAsset];
+    const commandsPermissions = { kv: true, commands: [commandDecl] };
+    const commandsCapabilities = {
+      required: ["kv.storage", "compute.commands", "wasi.compute"],
+      optional: [],
+    };
+    const commandsBaseFields = {
+      sourceId: "self",
+      localAppUuid: uuid,
+      slug: "remote-demo",
+      sdkRange: "^3.1.0",
+      wasiVersion: "preview1",
+    };
+    const commandsBase = entry(commandsBaseFields, false, "5.3.0", {
+      permissions: commandsPermissions,
+      capabilities: commandsCapabilities,
+      assets: commandAssets,
+    });
+    tier1 = merged([commandsBase], 9);
+    const commandsBasePending = await qualified("self");
+    assert.equal(commandsBasePending.state, "PENDING");
+    assert.equal(await high(), 7);
+    const commandsPublished = await sub.publish(commandsBasePending.id, user);
+    assert.equal(commandsPublished.item.version, "5.3.0");
+    assert.equal(await high(), 9);
+    const commandsChanged = entry(commandsBaseFields, false, "5.3.1", {
+      permissions: { kv: true, commands: [{ ...commandDecl, purpose: "Run a command v2" }] },
+      capabilities: commandsCapabilities,
+      assets: commandAssets,
+    });
+    tier1 = merged([commandsChanged], 10);
+    const commandsPending = await qualified("self");
+    assert.equal(commandsPending.state, "PENDING");
+    assert.equal(commandsPending.item.version, "5.3.1");
+    assert.equal(await high(), 9);
+    await sub.reject(commandsPending.id, user);
+    assert.equal(await high(), 9);
+    console.log(
+      "Programmatic same-scope checks passed for sdkRange, netPolicyHash and commandsPolicyHash",
+    );
     console.log(
       "Both source orders, ambiguity before ingest, evidence, approval, alias, separate grants and KV partitions passed",
     );
@@ -1282,7 +1454,18 @@ async function main() {
     code: "CAPABILITY_UNAVAILABLE",
     capability: "wasi.compute",
   };
-  assert.deepEqual(wasiUnavailable(), unavailable);
+  const unavailableError = new DaydreamError("COMPUTE_UNAVAILABLE", "WASI compute is unavailable", {
+    details: { capability: "wasi.compute" },
+  });
+  assert.equal(isDaydreamError(unavailableError), true);
+  assert.equal(unavailableError.name, "DaydreamError");
+  assert.equal(unavailableError.code, "COMPUTE_UNAVAILABLE");
+  assert.equal(unavailableError.retryable, false);
+  assert.equal(unavailableError.details?.capability, "wasi.compute");
+  assert.deepEqual(
+    ["getAccessStatus", "requestAccess", "run"].map((method) => typeof compute[method]),
+    ["function", "function", "function"],
+  );
   for (const required of [false, true])
     for (const grant of [false, true]) {
       const result = evaluateLaunch(
@@ -1547,18 +1730,21 @@ async function main() {
         await delay(20);
       }
       assert.equal(await evaluate("location.href"), origin);
-      const source = readFileSync("apps/web/src/shell/WasiSupervisorFrame.ts", "utf8").replace(
-        /^import [\s\S]*?from "@daydream\/contracts";/m,
-        "",
-      );
-      const code = ts.transpileModule(source, {
-        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-      }).outputText;
-      await evaluate(`(function(){const exports={},WASI_SUPERVISOR_CSP=${JSON.stringify(WASI_SUPERVISOR_CSP)};
- function check(ok){if(!ok)throw Error()}
- const inspectWasm=${inspectWasm.toString()};
- ${code}
- window.Supervisor=exports.WasiSupervisorFrame;
+      // Bundle the same schema, command builder and limits as the deployed host.
+      const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+      const { build } = webRequire("esbuild");
+      const runtime = await build({
+        entryPoints: ["apps/web/src/shell/WasiSupervisorFrame.ts"],
+        bundle: true,
+        platform: "browser",
+        format: "iife",
+        globalName: "runtime",
+        write: false,
+        target: "es2022",
+      });
+      await evaluate(`(function(){
+ ${runtime.outputFiles[0].text}
+ window.Supervisor=runtime.WasiSupervisorFrame;
  window.bench=${benchmark.toString().replace("...header", header.join(","))};
  window.caps=new Set(["wasi.compute"]);window.policy=()=>[caps,caps,caps,caps];
  })()`);
@@ -1726,6 +1912,461 @@ async function main() {
           });
         }
       }
+      const watBytes = (value) =>
+        [...Buffer.from(value, "utf8")]
+          .map((byte) => `\\${byte.toString(16).padStart(2, "0")}`)
+          .join("");
+      const progressLine = '::daydream-progress::{"percent":40,"message":"working"}\n';
+      const warnLine = "warn line\n";
+      const traversalPath = "/../secret";
+      const inputPath = "/in/data";
+      const outputPath = "/out/result";
+      const cliWat = {
+        exit: `(module
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1 2)
+          (func (export "_start") i32.const 7 call $exit))`,
+        trap: `(module
+          (memory (export "memory") 1 2)
+          (func (export "_start") unreachable))`,
+        loop: `(module
+          (memory (export "memory") 1 2)
+          (func (export "_start") (loop br 0)))`,
+        argv: `(module
+          (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1 4)
+          (func (export "_start")
+            (if (call $sizes (i32.const 0) (i32.const 4)) (then (call $exit (i32.const 10))))
+            (if (call $args (i32.const 64) (i32.const 512)) (then (call $exit (i32.const 11))))
+            (i32.store (i32.const 16) (i32.const 512))
+            (i32.store (i32.const 20) (i32.load (i32.const 4)))
+            (if (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)) (then (call $exit (i32.const 12))))
+            (call $exit (i32.const 0))))`,
+        io: `(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1 4)
+          (data (i32.const 1024) "${watBytes(progressLine)}")
+          (data (i32.const 2048) "${watBytes(warnLine)}")
+          (func (export "_start")
+            (i32.store (i32.const 16) (i32.const 1024))
+            (i32.store (i32.const 20) (i32.const ${progressLine.length}))
+            (if (call $write (i32.const 2) (i32.const 16) (i32.const 1) (i32.const 64)) (then (call $exit (i32.const 10))))
+            (i32.store (i32.const 32) (i32.const 2048))
+            (i32.store (i32.const 36) (i32.const ${warnLine.length}))
+            (if (call $write (i32.const 2) (i32.const 32) (i32.const 1) (i32.const 64)) (then (call $exit (i32.const 11))))
+            (i32.store (i32.const 48) (i32.const 4096))
+            (i32.store (i32.const 52) (i32.const 512))
+            (if (call $read (i32.const 0) (i32.const 48) (i32.const 1) (i32.const 68)) (then (call $exit (i32.const 12))))
+            (i32.store (i32.const 52) (i32.load (i32.const 68)))
+            (if (call $write (i32.const 1) (i32.const 48) (i32.const 1) (i32.const 64)) (then (call $exit (i32.const 13))))
+            (call $exit (i32.const 0))))`,
+        files: `(module
+          (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1 4)
+          (data (i32.const 1024) "${traversalPath}")
+          (data (i32.const 1040) "${inputPath}")
+          (data (i32.const 1056) "${outputPath}")
+          (data (i32.const 2112) "x")
+          (func (export "_start")
+            (if (i32.eqz (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const ${traversalPath.length}) (i32.const 0) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 16))) (then (call $exit (i32.const 11))))
+            (if (call $open (i32.const 3) (i32.const 0) (i32.const 1040) (i32.const ${inputPath.length}) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 12))))
+            (i32.store (i32.const 32) (i32.const 2112))
+            (i32.store (i32.const 36) (i32.const 1))
+            (if (i32.eqz (call $write (i32.load (i32.const 16)) (i32.const 32) (i32.const 1) (i32.const 48))) (then (call $exit (i32.const 13))))
+            (i32.store (i32.const 64) (i32.const 2048))
+            (i32.store (i32.const 68) (i32.const 64))
+            (if (call $read (i32.load (i32.const 16)) (i32.const 64) (i32.const 1) (i32.const 72)) (then (call $exit (i32.const 14))))
+            (if (call $open (i32.const 3) (i32.const 0) (i32.const 1056) (i32.const ${outputPath.length}) (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 20)) (then (call $exit (i32.const 15))))
+            (i32.store (i32.const 80) (i32.const 2048))
+            (i32.store (i32.const 84) (i32.load (i32.const 72)))
+            (if (call $write (i32.load (i32.const 20)) (i32.const 80) (i32.const 1) (i32.const 88)) (then (call $exit (i32.const 16))))
+            (call $exit (i32.const 0))))`,
+      };
+      const cliModules = {};
+      for (const [name, source] of Object.entries(cliWat))
+        cliModules[name] = [...(await parse(source))];
+      const cliSummary = await evaluate(`(async()=>{
+        const cli=${JSON.stringify(cliModules)};
+        const bytes=(name)=>Uint8Array.from(cli[name]);
+        const modules=new Map([
+          ["cli/argv.wasm",bytes("argv")],
+          ["cli/io.wasm",bytes("io")],
+          ["cli/exit.wasm",bytes("exit")],
+          ["cli/trap.wasm",bytes("trap")],
+          ["cli/loop.wasm",bytes("loop")],
+          ["cli/files.wasm",bytes("files")],
+        ]);
+        const commands=[
+          {id:"argv",module:"cli/argv.wasm",purpose:"Echo argv values",args:[
+            {name:"text",type:"string",flag:"--text",required:true},
+            {name:"count",type:"integer",flag:"--count",min:0,max:10},
+            {name:"verbose",type:"boolean",flag:"--verbose"},
+            {name:"mode",type:"enum",values:["fast","slow"]},
+          ],limits:{timeoutMs:2000,memoryPages:8}},
+          {id:"io",module:"cli/io.wasm",purpose:"Echo stdin bytes",args:[],stdin:"text",stdout:"text",limits:{timeoutMs:2000,memoryPages:8}},
+          {id:"exit",module:"cli/exit.wasm",purpose:"Return exit code",args:[],limits:{timeoutMs:2000,memoryPages:8}},
+          {id:"trap",module:"cli/trap.wasm",purpose:"Trap isolation probe",args:[],limits:{timeoutMs:2000,memoryPages:8}},
+          {id:"loop",module:"cli/loop.wasm",purpose:"Timeout isolation probe",args:[],limits:{timeoutMs:2000,memoryPages:8}},
+          {id:"transform",module:"cli/files.wasm",purpose:"Transform input file",args:[
+            {name:"data",type:"file",access:"read",required:true,maxBytes:1024},
+            {name:"result",type:"file",access:"write",maxBytes:1024},
+          ],limits:{timeoutMs:2000,memoryPages:8}},
+        ];
+        const caps=new Set(["wasi.compute","wasi.vfs"]);
+        const policy=()=>[caps,caps,caps,caps];
+        const handleId="01234567-89ab-4cde-8fab-0123456789ab";
+        const results={};
+        let badModule="";
+        try{
+          new Supervisor("550e8400-e29b-41d4-a716-446655440000","preview1",{modules:new Map([["../evil.wasm",bytes("exit")]])},policy);
+        }catch(error){badModule=String(error.message||error);}
+        results.badModule=badModule;
+        const frame=new Supervisor("550e8400-e29b-41d4-a716-446655440000","preview1",{modules,commands},policy);
+        await frame.ready;
+        try{
+          let traversalArgs="";
+          try{
+            await frame.runCommand("transform",{data:handleId},{readFiles:[{name:"../secret",bytes:new Uint8Array([1])}]});
+          }catch(error){traversalArgs=error.code||error.message;}
+          results.traversalArgs=traversalArgs;
+          const argvResult=await frame.runCommand("argv",{text:"hello; $(id)",count:3,verbose:true,mode:"fast"});
+          results.argv={exitCode:argvResult.exitCode,argv:argvResult.stdoutText.split("\\0").filter(Boolean)};
+          const progress=[];
+          const ioResult=await frame.runCommand("io",{stdinText:"hello stdin",onProgress:(event)=>progress.push({percent:event.percent,message:event.message})});
+          results.io={exitCode:ioResult.exitCode,stdout:ioResult.stdoutText,stderr:ioResult.stderrText,progress};
+          const exitResult=await frame.runCommand("exit");
+          results.exit={exitCode:exitResult.exitCode};
+          const transformResult=await frame.runCommand("transform",{data:handleId},{
+            readFiles:[{name:"data",bytes:new TextEncoder().encode("payload bytes"),maxBytes:1024}],
+            writeFiles:[{name:"result",maxBytes:1024}],
+          });
+          const output=transformResult.outputData instanceof Map?transformResult.outputData.get("result"):transformResult.outputs[0]&&transformResult.outputs[0].data;
+          results.files={
+            exitCode:transformResult.exitCode,
+            outputText:output?new TextDecoder().decode(output):"",
+            outputs:transformResult.outputs.map((item)=>({name:item.name,virtualPath:item.virtualPath,bytes:item.bytes})),
+          };
+          const loopRun=frame.runCommand("loop",{timeoutMs:5000});
+          await new Promise((resolve)=>setTimeout(resolve,20));
+          let trapCode="";
+          try{
+            await frame.runCommand("trap",{timeoutMs:1000});
+          }catch(error){trapCode=error.code||error.message;}
+          const exitDuringLoop=await frame.runCommand("exit");
+          const loopCancelled=frame.cancel();
+          let loopCode="";
+          try{await loopRun;}catch(error){loopCode=error.code||error.message;}
+          const exitAfterCancel=await frame.runCommand("exit");
+          results.trap={trapCode,exitDuringLoop:exitDuringLoop.exitCode,loopCancelled,loopCode,exitAfterCancel:exitAfterCancel.exitCode};
+          let timeoutCode="";
+          try{
+            await frame.runCommand("loop",{timeoutMs:60});
+          }catch(error){timeoutCode=error.code||error.message;}
+          const exitAfterTimeout=await frame.runCommand("exit");
+          results.timeout={timeoutCode,exitAfterTimeout:exitAfterTimeout.exitCode};
+          const firstLoop=frame.runCommand("loop",{timeoutMs:500});
+          const secondLoop=frame.runCommand("loop",{timeoutMs:500});
+          const third=frame.runCommand("exit",{timeoutMs:500});
+          let concurrencyCode="";
+          try{
+            await third;
+          }catch(error){concurrencyCode=error.code||error.message;}
+          const bothCancelled=frame.cancel();
+          const pair=await Promise.allSettled([firstLoop,secondLoop]);
+          const pairCodes=pair.map((item)=>item.status==="rejected"?(item.reason&&(item.reason.code||item.reason.message)):"fulfilled");
+          const exitAfterConcurrency=await frame.runCommand("exit");
+          results.concurrency={concurrencyCode,bothCancelled,pairCodes,exitAfterConcurrency:exitAfterConcurrency.exitCode};
+          return results;
+        }finally{
+          frame.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+      })()`);
+      assert.deepEqual(cliSummary, {
+        badModule: "INVALID_WASM_MODULE",
+        traversalArgs: "INVALID_COMMAND_ARGS",
+        argv: {
+          exitCode: 0,
+          argv: ["argv", "--text", "hello; $(id)", "--count", "3", "--verbose", "fast"],
+        },
+        io: {
+          exitCode: 0,
+          stdout: "hello stdin",
+          stderr: "warn line\n",
+          progress: [{ percent: 40, message: "working" }],
+        },
+        exit: { exitCode: 7 },
+        files: {
+          exitCode: 0,
+          outputText: "payload bytes",
+          outputs: [{ name: "result", virtualPath: "/out/result", bytes: 13 }],
+        },
+        trap: {
+          trapCode: "COMPUTE_TRAP",
+          exitDuringLoop: 7,
+          loopCancelled: true,
+          loopCode: "COMPUTE_CANCELLED",
+          exitAfterCancel: 7,
+        },
+        timeout: { timeoutCode: "COMPUTE_TIMEOUT", exitAfterTimeout: 7 },
+        concurrency: {
+          concurrencyCode: "COMPUTE_CONCURRENCY_LIMIT",
+          bothCancelled: true,
+          pairCodes: ["COMPUTE_CANCELLED", "COMPUTE_CANCELLED"],
+          exitAfterConcurrency: 7,
+        },
+      });
+      const componentEofWat = `(module
+        (import "wasi:cli/stdin@0.2.0" "get-stdin" (func $get-stdin (result i32)))
+        (import "wasi:cli/stdout@0.2.0" "get-stdout" (func $get-stdout (result i32)))
+        (import "wasi:io/streams@0.2.0" "[method]input-stream.blocking-read" (func $blocking-read (param i32 i32 i32)))
+        (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush" (func $write-stdout (param i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.open-at" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.read-via-stream" (func $read-via-stream (param i32 i64 i32)))
+        (memory (export "memory") 1 4)
+        (global $accLen (mut i32) (i32.const 0))
+        (global $heap (mut i32) (i32.const 32768))
+        (data (i32.const 128) "/in/src")
+        (func (export "cabi_realloc") (param $old i32) (param $oldSize i32) (param $align i32) (param $newSize i32) (result i32)
+          (local $ptr i32)
+          (local.set $ptr
+            (i32.and
+              (i32.add (global.get $heap) (i32.sub (local.get $align) (i32.const 1)))
+              (i32.sub (i32.const 0) (local.get $align))))
+          (global.set $heap (i32.add (local.get $ptr) (local.get $newSize)))
+          (local.get $ptr))
+        (func $append (param $src i32) (param $len i32)
+          (local $i i32)
+          (block $done
+            (loop $copy
+              (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+              (i32.store8
+                (i32.add (i32.const 4096) (i32.add (global.get $accLen) (local.get $i)))
+                (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $copy)))
+          (global.set $accLen (i32.add (global.get $accLen) (local.get $len))))
+        (func $drain (param $fd i32)
+          (loop $read
+            (call $blocking-read (local.get $fd) (i32.const 512) (i32.const 0))
+            (if (i32.eqz (i32.load8_u (i32.const 0)))
+              (then
+                (call $append (i32.load (i32.const 4)) (i32.load (i32.const 8)))
+                (br $read)))
+            (if (i32.ne (i32.load (i32.const 4)) (i32.const 1))
+              (then (unreachable)))))
+        (func (export "_start")
+          (local $stdinFd i32)
+          (local $stdoutFd i32)
+          (local $fileFd i32)
+          (local $streamFd i32)
+          (local.set $stdinFd (call $get-stdin))
+          (local.set $stdoutFd (call $get-stdout))
+          (call $drain (local.get $stdinFd))
+          (call $open-at (i32.const 3) (i32.const 0) (i32.const 128) (i32.const 7) (i32.const 0) (i32.const 0) (i32.const 16))
+          (if (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)) (then (unreachable)))
+          (local.set $fileFd (i32.load (i32.const 20)))
+          (call $read-via-stream (local.get $fileFd) (i64.const 0) (i32.const 32))
+          (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then (unreachable)))
+          (local.set $streamFd (i32.load (i32.const 36)))
+          (call $drain (local.get $streamFd))
+          (call $write-stdout (local.get $stdoutFd) (i32.const 4096) (global.get $accLen) (i32.const 48))
+          (if (i32.ne (i32.load8_u (i32.const 48)) (i32.const 0)) (then (unreachable)))))`;
+      const previewTruncWat = `(module
+        (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+        (memory (export "memory") 2 4)
+        (data (i32.const 1024) "/out/result")
+        (data (i32.const 2048) "LONG_PAYLOAD_12345")
+        (data (i32.const 2080) "SHORT")
+        (func $writeData (param $fd i32) (param $ptr i32) (param $len i32)
+          (i32.store (i32.const 32) (local.get $ptr))
+          (i32.store (i32.const 36) (local.get $len))
+          (if (call $write (local.get $fd) (i32.const 32) (i32.const 1) (i32.const 48))
+            (then (unreachable)))
+          (if (i32.ne (i32.load (i32.const 48)) (local.get $len)) (then (unreachable))))
+        (func $openResult (param $oflags i32) (result i32)
+          (if (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const 11) (local.get $oflags) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 16))
+            (then (unreachable)))
+          (i32.load (i32.const 16)))
+        (func (export "_start")
+          (local $fd i32)
+          (local $cycle i32)
+          (local $chunk i32)
+          (local.set $fd (call $openResult (i32.const 1)))
+          (call $writeData (local.get $fd) (i32.const 2048) (i32.const 18))
+          (if (call $close (local.get $fd)) (then (unreachable)))
+          (local.set $fd (call $openResult (i32.const 8)))
+          (call $writeData (local.get $fd) (i32.const 2080) (i32.const 5))
+          (if (call $close (local.get $fd)) (then (unreachable)))
+          (local.set $cycle (i32.const 0))
+          (block $cyclesDone
+            (loop $cycles
+              (br_if $cyclesDone (i32.ge_u (local.get $cycle) (i32.const 18)))
+              (local.set $fd (call $openResult (i32.const 1)))
+              (local.set $chunk (i32.const 0))
+              (block $chunksDone
+                (loop $chunks
+                  (br_if $chunksDone (i32.ge_u (local.get $chunk) (i32.const 16)))
+                  (call $writeData (local.get $fd) (i32.const 65536) (i32.const 65536))
+                  (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+                  (br $chunks)))
+              (if (call $close (local.get $fd)) (then (unreachable)))
+              (local.set $fd (call $openResult (i32.const 8)))
+              (call $writeData (local.get $fd) (i32.const 2080) (i32.const 5))
+              (if (call $close (local.get $fd)) (then (unreachable)))
+              (local.set $cycle (i32.add (local.get $cycle) (i32.const 1)))
+              (br $cycles)))))`;
+      const componentTruncWat = `(module
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.open-at" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "wasi:filesystem/types@0.2.0" "[method]descriptor.write-via-stream" (func $write-via-stream (param i32 i64 i32)))
+        (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush" (func $write-stream (param i32 i32 i32 i32)))
+        (memory (export "memory") 2 4)
+        (data (i32.const 1024) "/out/result")
+        (data (i32.const 2048) "LONG_PAYLOAD_12345")
+        (data (i32.const 2080) "SHORT")
+        (func $openResult (param $oflags i32) (result i32)
+          (call $open-at (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const 11) (local.get $oflags) (i32.const 0) (i32.const 16))
+          (if (i32.ne (i32.load8_u (i32.const 16)) (i32.const 0)) (then (unreachable)))
+          (i32.load (i32.const 20)))
+        (func $openStream (param $oflags i32) (result i32)
+          (local $fd i32)
+          (local.set $fd (call $openResult (local.get $oflags)))
+          (call $write-via-stream (local.get $fd) (i64.const 0) (i32.const 32))
+          (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then (unreachable)))
+          (i32.load (i32.const 36)))
+        (func $writeData (param $stream i32) (param $ptr i32) (param $len i32)
+          (call $write-stream (local.get $stream) (local.get $ptr) (local.get $len) (i32.const 48))
+          (if (i32.ne (i32.load8_u (i32.const 48)) (i32.const 0)) (then (unreachable))))
+        (func (export "_start")
+          (local $stream i32)
+          (local $cycle i32)
+          (local $chunk i32)
+          (local.set $stream (call $openStream (i32.const 1)))
+          (call $writeData (local.get $stream) (i32.const 2048) (i32.const 18))
+          (local.set $stream (call $openStream (i32.const 8)))
+          (call $writeData (local.get $stream) (i32.const 2080) (i32.const 5))
+          (local.set $cycle (i32.const 0))
+          (block $cyclesDone
+            (loop $cycles
+              (br_if $cyclesDone (i32.ge_u (local.get $cycle) (i32.const 18)))
+              (local.set $stream (call $openStream (i32.const 1)))
+              (local.set $chunk (i32.const 0))
+              (block $chunksDone
+                (loop $chunks
+                  (br_if $chunksDone (i32.ge_u (local.get $chunk) (i32.const 16)))
+                  (call $writeData (local.get $stream) (i32.const 65536) (i32.const 65536))
+                  (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+                  (br $chunks)))
+              (local.set $stream (call $openStream (i32.const 8)))
+              (call $writeData (local.get $stream) (i32.const 2080) (i32.const 5))
+              (local.set $cycle (i32.add (local.get $cycle) (i32.const 1)))
+              (br $cycles)))))`;
+      const wasiRegressions = {};
+      for (const [name, source] of Object.entries({
+        componentEof: componentEofWat,
+        previewTrunc: previewTruncWat,
+        componentTrunc: componentTruncWat,
+      }))
+        wasiRegressions[name] = [...(await parse(source))];
+      const regressionSummary = await evaluate(`(async()=>{
+        const fixtures=${JSON.stringify(wasiRegressions)};
+        const bytes=(name)=>Uint8Array.from(fixtures[name]);
+        const caps=new Set(["wasi.compute","wasi.vfs"]);
+        const policy=()=>[caps,caps,caps,caps];
+        const stdin="stdin-part";
+        const file="file-part";
+        const expected=stdin+file;
+        const eofFrame=new Supervisor("550e8400-e29b-41d4-a716-446655440000","0.2",{
+          modules:new Map([["eof.wasm",bytes("componentEof")]])
+        },policy);
+        let eof;
+        try {
+          await eofFrame.ready;
+          const started=performance.now();
+          const result=await eofFrame.runCommand({
+            commandId:"eof",
+            modulePath:"eof.wasm",
+            argv:[],
+            stdinText:stdin,
+            readFiles:[{name:"src",bytes:new TextEncoder().encode(file),maxBytes:128}],
+            timeoutMs:2000
+          });
+          eof={exitCode:result.exitCode,stdoutText:result.stdoutText,stdoutBytes:result.stdoutBytes,elapsed:performance.now()-started};
+        } finally {
+          eofFrame.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        const preview=new Supervisor("550e8400-e29b-41d4-a716-446655440000","preview1",{
+          modules:new Map([["trunc.wasm",bytes("previewTrunc")]])
+        },policy);
+        let previewTrunc;
+        try {
+          await preview.ready;
+          const result=await preview.runCommand({
+            commandId:"trunc",
+            modulePath:"trunc.wasm",
+            argv:[],
+            writeFiles:[{name:"result",maxBytes:1048576}],
+            timeoutMs:5000
+          });
+          const output=result.outputData.get("result");
+          previewTrunc={exitCode:result.exitCode,bytes:result.outputs[0].bytes,text:new TextDecoder().decode(output)};
+        } finally {
+          preview.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        const component=new Supervisor("550e8400-e29b-41d4-a716-446655440000","0.2",{
+          modules:new Map([["trunc02.wasm",bytes("componentTrunc")]])
+        },policy);
+        let componentTrunc;
+        try {
+          await component.ready;
+          const result=await component.runCommand({
+            commandId:"trunc",
+            modulePath:"trunc02.wasm",
+            argv:[],
+            writeFiles:[{name:"result",maxBytes:1048576}],
+            timeoutMs:5000
+          });
+          const output=result.outputData.get("result");
+          componentTrunc={exitCode:result.exitCode,bytes:result.outputs[0].bytes,text:new TextDecoder().decode(output)};
+        } finally {
+          component.terminate("room_closed");
+          await new Promise((resolve)=>setTimeout(resolve,30));
+        }
+        return {eof,expected,previewTrunc,componentTrunc};
+      })()`);
+      assert.equal(regressionSummary.eof.exitCode, 0);
+      assert.equal(regressionSummary.eof.stdoutText, regressionSummary.expected);
+      assert.equal(regressionSummary.eof.stdoutBytes, regressionSummary.expected.length);
+      assert(regressionSummary.eof.elapsed < 2000);
+      for (const trunc of [regressionSummary.previewTrunc, regressionSummary.componentTrunc]) {
+        assert.equal(trunc.exitCode, 0);
+        assert.equal(trunc.bytes, 5);
+        assert.equal(trunc.text, "SHORT");
+      }
+      for (let n = 0; workers.size && n < 100; n++) await delay(5);
+      assert.equal(workers.size, 0);
+      console.log(
+        version.product,
+        "WASI 0.2 EOF and Preview1/0.2 O_TRUNC quota regressions passed",
+      );
+      for (let n = 0; workers.size && n < 100; n++) await delay(5);
+      assert.equal(workers.size, 0);
+      console.log(
+        version.product,
+        "dual-slot WASI CLI argv, stdio, progress, exit code, VFS isolation, traversal, trap/timeout recovery and concurrency passed",
+      );
       await browserCatalog(send, version.product);
     } finally {
       try {
@@ -1754,7 +2395,8 @@ const sized = (obj, key, n) => {
   obj[key] += "x".repeat(padding);
   return obj;
 };
-let offset = 0;
+// Session fixtures use offsets through 655. Desktop probes start at 934.
+let offset = 700;
 export async function fixture() {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
@@ -1764,12 +2406,8 @@ export async function fixture() {
   const pin = { kid, publicKeyBase64: raw.toString("base64"), sha256Fingerprint: digest(raw) };
   const trust = { roots: [pin], instanceId, endorsements: [] };
   const server = signer({ key: privateKey, token, kid, instanceId });
-  server.listen(
-    process.env.DAYDREAM_TEST_PORT_BASE
-      ? Number(process.env.DAYDREAM_TEST_PORT_BASE) + offset++
-      : 0,
-    "127.0.0.1",
-  );
+  assert(offset < 934);
+  server.listen(testPort(offset++), "127.0.0.1");
   await once(server, "listening");
   const service = new SigningService(`http://127.0.0.1:${server.address().port}`, token, pin);
   const close = () => {
@@ -1795,15 +2433,18 @@ export async function fixture() {
     localAppUuid: randomUUID(),
     version: "1.0.0",
     platforms: ["web", "pwa", "windows", "android"],
-    formFactors: ["desktop", "mobile"],
+    formFactors: ["desktop", "tablet", "mobile"],
     capabilities: { required: ["kv.storage"], optional: [] },
     wasiVersion: "none",
+    sdkRange: ">=3.0.0 <4.0.0",
   };
   const manifest = {
     ...common,
     instanceId,
     kid,
     description: "",
+    permissions: { kv: true },
+    sourceCommitSha: proof.resolved_commit_sha,
     assets: [
       {
         kind: "js",
@@ -1820,6 +2461,9 @@ export async function fixture() {
     slug: "demo",
     summary: "",
     iconPaths: [],
+    displayMode: "standard",
+    accentPreset: "amber",
+    category: "tools",
     packageManifestDigest: "a".repeat(64),
     packageManifestSize: 1,
   };
@@ -1837,6 +2481,49 @@ export async function fixture() {
 export async function fullCatalog() {
   const { service, close, manifest, proof, item, trust, catalog } = await fixture();
   try {
+    const { sourceCommitSha: _sourceCommitSha, ...withoutCommitSha } = manifest;
+    await assert.rejects(service.sign("tier2", proof, withoutCommitSha));
+    await assert.rejects(
+      service.sign("tier2", proof, { ...withoutCommitSha, sourceCommitSha: "b".repeat(40) }),
+    );
+    const importProof = {
+      event: "catalog_import",
+      instance_id: catalog.instanceId,
+      source_id: "remote",
+      upstream_id: "1",
+      envelope_sha256: "d".repeat(64),
+      import_id: randomUUID(),
+      local_app_uuid: manifest.localAppUuid,
+      version: manifest.version,
+      artifact_sha256_map: proof.artifact_sha256_map,
+      total_bytes: proof.total_bytes,
+    };
+    const importManifest = {
+      ...withoutCommitSha,
+      localAppUuid: importProof.local_app_uuid,
+      sourceId: importProof.source_id,
+      version: importProof.version,
+    };
+    const importTier2 = await service.sign("tier2", importProof, importManifest);
+    await service.sign("tier2", importProof, {
+      ...importManifest,
+      sourceCommitSha: "a".repeat(40),
+    });
+    const importItem = {
+      ...item,
+      sourceId: importProof.source_id,
+      localAppUuid: importProof.local_app_uuid,
+      immutableUpstreamAppId: importProof.upstream_id,
+      version: importProof.version,
+      packageManifestDigest: await bytesDigest(importTier2),
+      packageManifestSize: importTier2.length,
+    };
+    const importTier1 = await service.sign("tier1", importProof, {
+      ...catalog,
+      catalogSequence: 2,
+      items: [importItem],
+    });
+    assert.equal((await verifyCatalog(importTier1, trust)).catalog.items[0].version, "1.0.0");
     const tier2 = await service.sign("tier2", proof, manifest);
     item.packageManifestDigest = await bytesDigest(tier2);
     item.packageManifestSize = tier2.length;
@@ -1902,7 +2589,7 @@ export async function fullCatalog() {
       if (kind === "wasm") {
         asset.wasmMaxPages = 1024;
         m.wasiVersion = "preview1";
-        m.capabilities = { required: ["wasi.compute"], optional: [] };
+        m.capabilities = { required: ["kv.storage", "wasi.compute"], optional: [] };
       }
       PackageTier2Schema.parse(m);
       asset.size++;
@@ -1920,14 +2607,24 @@ export async function fullCatalog() {
           `M1 0${" L1 1".repeat(100)}`,
         ],
         summary: "界".repeat(79),
-        capabilities: {
-          required: Array.from({ length: 6 }, (_, j) => `feature.${j}${"a".repeat(90)}`),
-          optional: [],
-        },
+        capabilities: { required: [], optional: [] },
       };
-      const need = n - Buffer.byteLength(canonicalJcs(v));
-      if (need < 0) v.iconPaths[2] = v.iconPaths[2].slice(0, need);
-      else if (need > 55) v.capabilities.required.push("c".repeat(need - 25));
+      let need = n - Buffer.byteLength(canonicalJcs(v));
+      for (const index of [2, 1, 0]) {
+        while (need < 0 && v.iconPaths[index].length > 2) {
+          const remove = Math.min(-need, v.iconPaths[index].length - 2);
+          v.iconPaths[index] = v.iconPaths[index].slice(0, v.iconPaths[index].length - remove);
+          need += remove;
+        }
+      }
+      let capabilityIndex = 0;
+      while (need > 60) {
+        const length = Math.min(128, need - 60);
+        const suffix = String(capabilityIndex++);
+        const body = "a".repeat(Math.max(0, length - 1 - suffix.length));
+        v.capabilities.required.push(`c${body}${suffix}`);
+        need -= length + 3;
+      }
       return sized(v, "name", n);
     };
     for (const n of [2799, 2800, 2801])

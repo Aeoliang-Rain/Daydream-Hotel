@@ -26,6 +26,14 @@ map $http_cookie $daydream_git_lang {
     default "";
     "~(?:^|;)[ \t]*(lang=[^;]*)" "$1; ";
 }
+map $http_cookie $daydream_git_session {
+    default "";
+    "~(?:^|;)[ \t]*(session=[^;]*)" "$1; ";
+}
+map $http_cookie $daydream_git_persistent {
+    default "";
+    "~(?:^|;)[ \t]*(persistent=[^;]*)" "$1; ";
+}
 map $http_cookie $daydream_git_gitea {
     default "";
     "~(?:^|;)[ \t]*(gitea_[A-Za-z0-9_-]+=[^;]*)" "$1; ";
@@ -34,14 +42,14 @@ map $http_cookie $daydream_git_forgejo {
     default "";
     "~(?:^|;)[ \t]*(forgejo_[A-Za-z0-9_-]+=[^;]*)" "$1; ";
 }
-map "$daydream_git_i_like_gitea$daydream_git_csrf$daydream_git_flash$daydream_git_lang$daydream_git_gitea$daydream_git_forgejo" $daydream_git_cookie {
+map "$daydream_git_i_like_gitea$daydream_git_csrf$daydream_git_flash$daydream_git_lang$daydream_git_session$daydream_git_persistent$daydream_git_gitea$daydream_git_forgejo" $daydream_git_cookie {
     default "";
     "~^(.*); $" "$1";
 }
 map $http_cookie $daydream_git_cookie_clean {
     default "";
     "" "1";
-    "~^(?:i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*(?:;[ \t]*(?:i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*)*$" "1";
+    "~^(?:i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*(?:;[ \t]*(?:i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)=[^;]*)*$" "1";
 }
 map $daydream_git_cookie_clean $daydream_git_cookie_forward {
     default $daydream_git_cookie;
@@ -49,7 +57,7 @@ map $daydream_git_cookie_clean $daydream_git_cookie_forward {
 }
 map $http_cookie $daydream_auth_cookie_ok {
     default "1";
-    "~*(?:^|;)[ \t]*(?:(?:__Host-|__Secure-)?dh_[A-Za-z0-9_-]*|i_like_gitea|_csrf|_flash|lang|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)(?:[ \t]*=|;|$)" "";
+    "~*(?:^|;)[ \t]*(?:(?:__Host-|__Secure-)?dh_[A-Za-z0-9_-]*|i_like_gitea|_csrf|_flash|lang|session|persistent|gitea_[A-Za-z0-9_-]+|forgejo_[A-Za-z0-9_-]+)(?:[ \t]*=|;|$)" "";
 }
 map "$daydream_target:$daydream_auth_cookie_ok" $daydream_allowed_target {
     default "";
@@ -96,6 +104,7 @@ server {
     proxy_intercept_errors off;
     proxy_cache off;
     proxy_hide_header Cache-Control;
+    proxy_hide_header X-Content-Type-Options;
     add_header Cache-Control "private, no-store" always;
     add_header X-Content-Type-Options nosniff always;
     proxy_set_header Host $daydream_host;
@@ -111,8 +120,17 @@ server {
     proxy_set_header X-Gateway-Route "";
     proxy_set_header X-Daydream-Route "";
     proxy_set_header Cookie $daydream_cookie;
+    proxy_set_header X-WEBAUTH-USER "";
+    proxy_set_header X-WEBAUTH-EMAIL "";
+    proxy_set_header X-WEBAUTH-FULLNAME "";
+    proxy_set_header X-Remote-User "";
+    proxy_set_header X-Forwarded-User "";
+    proxy_set_header X-Forgejo-Login-Ticket "";
+    proxy_set_header X-Catalog-Service "";
     location ^~ /api/v1/internal/ { return 404; }
     location ^~ /internal/ { return 404; }
+    @@FORGE_INTERNAL_LOCATION@@
+    @@FORGE_LOGIN_LOCATION@@
     location = /_share-target { client_max_body_size 1k; access_log off; return 405; }
     location = /.well-known/daydream-native-oidc/callback { access_log off; return 404; }
     location = /api/v1/catalog/packages/quarantine-upload {
@@ -152,5 +170,25 @@ server {
     location / {
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
+        proxy_set_header Host $daydream_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
+        proxy_set_header Via "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Internal-Proxy-Secret $daydream_internal_secret;
+        proxy_set_header X-Gateway-Route "";
+        proxy_set_header X-Daydream-Route "";
+        proxy_set_header Cookie $daydream_cookie;
+        proxy_set_header X-WEBAUTH-USER "";
+        proxy_set_header X-WEBAUTH-EMAIL "";
+        proxy_set_header X-WEBAUTH-FULLNAME "";
+        proxy_set_header X-Remote-User "";
+        proxy_set_header X-Forwarded-User "";
+        proxy_set_header X-Forgejo-Login-Ticket "";
+        proxy_set_header X-Catalog-Service "";
     }
 }

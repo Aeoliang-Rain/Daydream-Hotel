@@ -18,9 +18,46 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{mpsc, watch};
 use url::Url;
 use zeroize::Zeroize;
+
+mod egress;
+mod permissions;
+mod vault;
+
+pub(crate) mod channel {
+    pub const IS_PREVIEW: bool = cfg!(feature = "preview");
+    pub const CHANNEL_NAME: &str = if IS_PREVIEW { "preview" } else { "stable" };
+    pub const APP_NAME: &str = if IS_PREVIEW {
+        "Daydream Hotel Preview"
+    } else {
+        "Daydream Hotel"
+    };
+    pub const APP_IDENTIFIER: &str = if IS_PREVIEW {
+        "org.daydream.hotel.preview"
+    } else {
+        "org.daydream.hotel"
+    };
+    pub const AUTH_WINDOW_TITLE: &str = if IS_PREVIEW {
+        "Daydream Hotel Preview · 成员登录"
+    } else {
+        "Daydream Hotel · 成员登录"
+    };
+    pub const REPO_WINDOW_TITLE: &str = if IS_PREVIEW {
+        "Daydream Hotel Preview · 代码仓库"
+    } else {
+        "Daydream Hotel · 代码仓库"
+    };
+    pub const APP_VERSION: &str = if IS_PREVIEW {
+        "1.4.0-preview.1"
+    } else {
+        env!("CARGO_PKG_VERSION")
+    };
+}
+
 mod events;
 mod git;
 mod oidc;
+pub(crate) mod oidc_proxy;
+mod probe;
 mod transport;
 #[cfg(windows)]
 mod windows_host;
@@ -30,12 +67,14 @@ pub use windows_host::run;
 mod android;
 #[cfg(test)]
 mod tests;
+
 type Res<T> = Result<T, &'static str>;
 const DENY: &str = "FORBIDDEN";
 const CHANGED: &str = "CONNECTION_CHANGED";
 const STORE: &str = "SECURE_STORAGE_UNAVAILABLE";
 const NET: &str = "SERVICE_UNAVAILABLE";
 const INVALID: &str = "INVALID_INSTANCE_TOPOLOGY";
+
 fn require(ok: bool) -> Res<()> {
     ok.then_some(()).ok_or(DENY)
 }
@@ -66,62 +105,174 @@ fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 96
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
 }
+fn canonical_origin(raw: &str) -> Res<String> {
+    Ok(transport::base_url(raw)?.origin().ascii_serialization())
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Services {
-    platform_origin: String,
-    git_origin: String,
-    auth_origin: String,
+pub struct Services {
+    pub platform_origin: String,
+    pub git_origin: String,
+    pub auth_origin: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Pin {
-    kid: String,
-    public_key_base64: String,
-    sha256_fingerprint: String,
+pub struct CustomHeader {
+    pub name: String,
+    pub value: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Profile {
-    instance_id: String,
-    display_name: String,
-    services: Services,
-    oidc_issuer_url: String,
-    catalog_root_public_keys: Vec<Pin>,
+pub struct ServiceCustomHeaders {
     #[serde(default)]
-    has_custom_headers: HashMap<String, bool>,
+    pub platform: Vec<CustomHeader>,
+    #[serde(default)]
+    pub auth: Vec<CustomHeader>,
+    #[serde(default)]
+    pub git: Vec<CustomHeader>,
 }
+
+impl ServiceCustomHeaders {
+    fn get(&self, service: &str) -> Res<&Vec<CustomHeader>> {
+        match service {
+            "platform" => Ok(&self.platform),
+            "auth" => Ok(&self.auth),
+            "git" => Ok(&self.git),
+            _ => Err(DENY),
+        }
+    }
+    fn get_mut(&mut self, service: &str) -> Res<&mut Vec<CustomHeader>> {
+        match service {
+            "platform" => Ok(&mut self.platform),
+            "auth" => Ok(&mut self.auth),
+            "git" => Ok(&mut self.git),
+            _ => Err(DENY),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HasCustomHeaders {
+    #[serde(default)]
+    pub platform: bool,
+    #[serde(default)]
+    pub auth: bool,
+    #[serde(default)]
+    pub git: bool,
+}
+
+impl HasCustomHeaders {
+    fn get(&self, service: &str) -> Res<bool> {
+        match service {
+            "platform" => Ok(self.platform),
+            "auth" => Ok(self.auth),
+            "git" => Ok(self.git),
+            _ => Err(DENY),
+        }
+    }
+    fn set(&mut self, service: &str, value: bool) -> Res<()> {
+        match service {
+            "platform" => self.platform = value,
+            "auth" => self.auth = value,
+            "git" => self.git = value,
+            _ => return Err(DENY),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pin {
+    pub kid: String,
+    pub public_key_base64: String,
+    pub sha256_fingerprint: String,
+}
+
+impl Pin {
+    fn validate(&self) -> Res<()> {
+        require(
+            identifier(&self.kid)
+                && self.sha256_fingerprint.len() == 64
+                && self
+                    .sha256_fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        )?;
+        let bytes = STANDARD
+            .decode(&self.public_key_base64)
+            .map_err(|_| DENY)?;
+        require(
+            bytes.len() == 32
+                && format!("{:x}", Sha256::digest(&bytes)) == self.sha256_fingerprint,
+        )?;
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes.try_into().map_err(|_| DENY)?)
+            .map_err(|_| DENY)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profile {
+    pub instance_id: String,
+    pub display_name: String,
+    pub services: Services,
+    pub oidc_issuer_url: String,
+    pub catalog_root_public_keys: Vec<Pin>,
+    #[serde(default)]
+    pub has_custom_headers: HasCustomHeaders,
+    #[serde(default)]
+    pub custom_headers: ServiceCustomHeaders,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migration_warnings: Vec<String>,
+}
+
 impl Profile {
     fn validate(&self) -> Res<()> {
         require(
             identifier(&self.instance_id)
-                && self.display_name.trim().len() > 0
+                && !self.display_name.trim().is_empty()
                 && self.display_name.len() <= 128,
         )?;
         transport::validate_distinct_https_services(&self.services, &self.oidc_issuer_url)?;
-        require(!self.catalog_root_public_keys.is_empty())?;
         for key in &self.catalog_root_public_keys {
-            let bytes = STANDARD.decode(&key.public_key_base64).map_err(|_| DENY)?;
-            require(
-                identifier(&key.kid)
-                    && bytes.len() == 32
-                    && format!("{:x}", Sha256::digest(&bytes)) == key.sha256_fingerprint,
-            )?;
-            ed25519_dalek::VerifyingKey::from_bytes(&bytes.try_into().map_err(|_| DENY)?)
-                .map_err(|_| DENY)?;
+            key.validate()?;
         }
+        transport::valid_custom_headers(&self.custom_headers.platform)?;
+        transport::valid_custom_headers(&self.custom_headers.auth)?;
+        transport::valid_custom_headers(&self.custom_headers.git)?;
         Ok(())
     }
+    fn service_headers(&self, service: &str) -> Res<Vec<CustomHeader>> {
+        let configured = self.custom_headers.get(service)?;
+        if self.has_custom_headers.get(service)? && configured.is_empty() {
+            return Err(STORE);
+        }
+        transport::valid_custom_headers(configured)
+    }
+    fn binding(&self) -> String {
+        binding_key(&self.instance_id, &self.services, &self.oidc_issuer_url)
+    }
     fn key(&self, service: &str) -> String {
-        let fields = [
-            self.instance_id.as_str(),
-            self.services.platform_origin.as_str(),
-            self.services.git_origin.as_str(),
-            self.services.auth_origin.as_str(),
-            self.oidc_issuer_url.as_str(),
-        ];
+        format!("{}-{}", self.binding(), service)
+    }
+}
+
+fn binding_key(instance_id: &str, services: &Services, oidc_issuer_url: &str) -> String {
+    let fields = [
+        instance_id,
+        services.platform_origin.as_str(),
+        services.git_origin.as_str(),
+        services.auth_origin.as_str(),
+        oidc_issuer_url,
+    ];
         let digest = if fields.iter().any(|field| field.contains('|')) {
             let mut hash = Sha256::new();
             hash.update(b"daydream.profile-key.v2\0");
@@ -136,28 +287,70 @@ impl Profile {
                 fields[0], fields[1], fields[2], fields[3], fields[4]
             ))
         };
-        format!("{:x}-{}", digest, service)
-    }
+        format!("{:x}", digest)
 }
+
+// Host-private record of the last successful probe for a profile binding.
+// It is persisted alongside profiles.json and never exposed through the bridge.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedGroup {
+    origin: String,
+    #[serde(default)]
+    headers: Vec<CustomHeader>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedServices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform: Option<VerifiedGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<VerifiedGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<VerifiedGroup>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Profiles {
     active: String,
+    #[serde(default)]
     entries: HashMap<String, Profile>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    discoveries: HashMap<String, VerifiedServices>,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Header(String, String);
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Session {
     user: String,
     epoch: String,
     token: String,
 }
+
 #[derive(Serialize, Deserialize)]
 struct StoredSession {
     nonce: String,
     #[serde(flatten)]
     session: Session,
 }
+
+#[allow(dead_code)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    instance_id: String,
+    connection_generation: u64,
+    profile: Profile,
+    authenticated_user_id: Option<String>,
+    channel: String,
+    app_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    migration_warnings: Vec<String>,
+}
+
 fn sync_directory(path: &Path) -> Res<()> {
     #[cfg(unix)]
     std::fs::File::open(path)
@@ -167,6 +360,7 @@ fn sync_directory(path: &Path) -> Res<()> {
     let _ = path;
     Ok(())
 }
+
 fn persist(dir: &Path, name: &str, data: &[u8]) -> Res<()> {
     use std::io::Write;
     let tmp = dir.join(format!("{name}.tmp"));
@@ -178,6 +372,7 @@ fn persist(dir: &Path, name: &str, data: &[u8]) -> Res<()> {
     std::fs::rename(tmp, dir.join(name)).map_err(|_| STORE)?;
     sync_directory(dir)
 }
+
 trait Platform: Send + Sync {
     fn path(&self) -> PathBuf;
     fn close_repos(&self) {}
@@ -195,12 +390,27 @@ trait Platform: Send + Sync {
     }
     fn read(&self, key: &str) -> Res<Option<String>>;
     fn write(&self, key: &str, value: Option<&str>) -> Res<()>;
-    fn edit(&self, service: &str) -> Res<Option<Header>>;
+    // Only Android may restore a session from the hardware vault without an
+    // orderly shutdown handoff. Desktop keeps the one-use resume grant.
+    fn cold_restore_allowed(&self) -> bool {
+        false
+    }
+    fn pick_directory(&self, _default_dir: Option<&str>) -> Res<Option<String>> {
+        Err("UNSUPPORTED")
+    }
     fn confirm(&self, message: &str) -> bool;
-    fn launch(&self, url: &str) -> Res<()>;
-    fn repo(&self, g: u64, p: &Profile, url: &str, header: Option<Header>) -> Res<()>;
+    fn launch(&self, url: &str, on_exit: Arc<tokio::sync::Notify>) -> Res<()>;
+    fn repo(
+        &self,
+        g: u64,
+        p: &Profile,
+        url: &str,
+        headers: Vec<CustomHeader>,
+        ticket: Option<&str>,
+    ) -> Res<()>;
     fn post(&self, packet: Value, generation: u64);
 }
+
 #[derive(Clone)]
 struct Frame {
     main: bool,
@@ -217,6 +427,7 @@ impl Frame {
         require(self.main && self.host && self.source == local)
     }
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Message {
@@ -225,6 +436,7 @@ struct Message {
     cap_token: Option<String>,
     args: Vec<Value>,
 }
+
 struct State {
     profiles: Profiles,
     generation: u64,
@@ -240,10 +452,13 @@ struct State {
     share_reads: HashMap<String, events::ShareRead>,
     sockets: HashMap<String, mpsc::Sender<String>>,
     repos: HashMap<String, git::Repo>,
+    repo_tasks: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     stop: watch::Sender<bool>,
     relay: Option<git::Lease>,
     readers: HashMap<String, git::Lease>,
+    pub(crate) protected_unlocks: HashMap<(String, String, String), std::time::Instant>,
 }
+
 impl State {
     fn active(&self) -> Res<&Profile> {
         self.profiles
@@ -253,7 +468,17 @@ impl State {
     }
     fn snapshot(&self) -> Value {
         let p = self.active().cloned().unwrap_or_default();
-        json!({"instanceId":p.instance_id,"connectionGeneration":self.generation,"profile":p,"authenticatedUserId":self.session.as_ref().map(|s|&s.user)})
+        let migration_warnings = p.migration_warnings.clone();
+        let snapshot = Snapshot {
+            instance_id: p.instance_id.clone(),
+            connection_generation: self.generation,
+            profile: p,
+            authenticated_user_id: self.session.as_ref().map(|s| s.user.clone()),
+            channel: channel::CHANNEL_NAME.to_owned(),
+            app_version: channel::APP_VERSION.to_owned(),
+            migration_warnings,
+        };
+        serde_json::to_value(snapshot).unwrap_or(Value::Null)
     }
     fn check(&self, g: u64) -> Res<()> {
         if self.closed || self.generation != g {
@@ -262,34 +487,131 @@ impl State {
             Ok(())
         }
     }
+    fn verified_group(
+        &self,
+        binding: &str,
+        service: &str,
+        target_origin: &str,
+    ) -> Res<Option<&VerifiedGroup>> {
+        let Some(record) = self.profiles.discoveries.get(binding) else {
+            return Ok(None);
+        };
+        let group = match service {
+            "platform" => record.platform.as_ref(),
+            "auth" => record.auth.as_ref(),
+            "git" => record.git.as_ref(),
+            _ => return Err(DENY),
+        };
+        let target = canonical_origin(target_origin)?;
+        Ok(group.filter(|group| group.origin == target))
+    }
+    fn effective_headers(
+        &self,
+        p: &Profile,
+        service: &str,
+        target_origin: &str,
+    ) -> Res<Vec<CustomHeader>> {
+        let manual = p.service_headers(service)?;
+        let binding = p.binding();
+        let discovered = match self.verified_group(&binding, service, target_origin)? {
+            Some(group) => group.headers.as_slice(),
+            None => &[],
+        };
+        transport::merge_custom_headers(&manual, discovered)
+    }
+    pub(crate) fn authenticated_identity(&self, g: u64) -> Res<(String, String)> {
+        self.check(g)?;
+        let instance_id = self.active()?.instance_id.clone();
+        let user_id = self.session.as_ref().ok_or(DENY)?.user.clone();
+        Ok((instance_id, user_id))
+    }
     fn admit(&self, frame: &Frame, m: &Message) -> Res<u64> {
         frame.verify()?;
         require(self.issued && eq(&self.cap, m.cap_token.as_deref().ok_or(DENY)?))?;
         let argc = m.args.len();
         require(match m.method.as_str() {
             "getConnectionSnapshot" => argc == 0,
-            "logout" | "subscribeHostEvents" | "listPendingQuarantinedShares" | "apiRequest" => {
-                argc == 1
-            }
-            "openNativeSecretHeaderEditor" | "sendChatSocket" | "createAndCloneMiniAppRepo" => {
-                argc == 3
-            }
+            "logout"
+            | "subscribeHostEvents"
+            | "listPendingQuarantinedShares"
+            | "apiRequest"
+            | "miniappEgressRequest"
+            | "listDevicePermissions"
+            | "setDevicePermission"
+            | "resetAppPermissions"
+            | "appendDevicePermissionAudit"
+            | "listDevicePermissionAudit"
+            | "chatStorageKey"
+            | "vaultGet"
+            | "vaultSet"
+            | "vaultDelete"
+            | "vaultList"
+            | "vaultStats"
+            | "vaultUnlockProtected"
+            | "vaultLockProtected"
+            | "vaultClear" => argc == 1,
+            "saveInstanceProfile"
+            | "probeInstance"
+            | "cancelRepoOperation"
+            | "generateZeroSecretAiPrompt"
+            | "switchInstance"
+            | "unsubscribeHostEvents"
+            | "inspectQuarantinedShare"
+            | "discardQuarantinedShare"
+            | "closeChatSocket" => argc == 2,
+            "startOidcLogin" => argc == 2,
+            "registerWithInvite" => argc == 3,
+            "updateCatalogTrustPins" | "sendChatSocket" => argc == 3,
+            "claimQuarantinedShareBytes"
+            | "cloneExistingMiniAppRepo" => argc == 4,
+            "createAndCloneMiniAppRepo" => matches!(argc, 3 | 4),
             "enableLoopbackGitRelay" => matches!(argc, 3 | 4),
-            "openIsolatedRepoWindow" => matches!(argc, 1 | 2),
-            "claimQuarantinedShareBytes" => argc == 4,
-            _ => argc == 2,
+            "pickDirectory" | "openIsolatedRepoWindow" | "openChatSocket" => {
+                matches!(argc, 1 | 2)
+            }
+            _ => false,
         })?;
         let index = match m.method.as_str() {
             "getConnectionSnapshot" => {
                 require(m.args.is_empty())?;
                 return Ok(self.generation);
             }
-            "apiRequest" => {
+            "apiRequest"
+            | "miniappEgressRequest"
+            | "listDevicePermissions"
+            | "setDevicePermission"
+            | "resetAppPermissions"
+            | "appendDevicePermissionAudit"
+            | "listDevicePermissionAudit"
+            | "chatStorageKey"
+            | "vaultGet"
+            | "vaultSet"
+            | "vaultDelete"
+            | "vaultList"
+            | "vaultStats"
+            | "vaultUnlockProtected"
+            | "vaultLockProtected"
+            | "vaultClear" => {
                 require(m.args.len() == 1)?;
                 self.check(m.args[0]["expectedGeneration"].as_u64().ok_or(DENY)?)?;
                 return Ok(self.generation);
             }
+            "saveInstanceProfile"
+            | "logout"
+            | "probeInstance"
+            | "updateCatalogTrustPins"
+            | "pickDirectory"
+            | "cancelRepoOperation"
+            | "createAndCloneMiniAppRepo"
+            | "cloneExistingMiniAppRepo"
+            | "enableLoopbackGitRelay"
+            | "openIsolatedRepoWindow"
+            | "generateZeroSecretAiPrompt"
+            | "subscribeHostEvents"
+            | "listPendingQuarantinedShares"
+            | "openChatSocket" => 0,
             "switchInstance"
+            | "registerWithInvite"
             | "startOidcLogin"
             | "sendChatSocket"
             | "closeChatSocket"
@@ -297,16 +619,6 @@ impl State {
             | "inspectQuarantinedShare"
             | "discardQuarantinedShare" => 1,
             "claimQuarantinedShareBytes" => 3,
-            "saveInstanceProfile"
-            | "logout"
-            | "openNativeSecretHeaderEditor"
-            | "openChatSocket"
-            | "subscribeHostEvents"
-            | "createAndCloneMiniAppRepo"
-            | "enableLoopbackGitRelay"
-            | "openIsolatedRepoWindow"
-            | "generateZeroSecretAiPrompt"
-            | "listPendingQuarantinedShares" => 0,
             _ => return Err(DENY),
         };
         self.check(m.args.get(index).and_then(Value::as_u64).ok_or(DENY)?)?;
@@ -314,12 +626,17 @@ impl State {
     }
     fn invalidate(&mut self, os: &dyn Platform, reason: &str) -> Value {
         self.stop.send_replace(true);
+        for flag in self.repo_tasks.values() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.repo_tasks.clear();
         os.close_repos();
         let old = self.generation;
         self.generation += 1;
         self.tx = None;
         self.pending_logout = None;
         self.queue.clear();
+        self.protected_unlocks.clear();
         self.clear_shares();
         self.sockets.clear();
         self.repos.clear();
@@ -342,24 +659,124 @@ impl State {
         snap
     }
 }
+
+fn migrate_legacy_headers(os: &dyn Platform, profiles: &mut Profiles) -> Res<()> {
+    if channel::IS_PREVIEW {
+        return Ok(());
+    }
+    let mut old_keys: Vec<String> = Vec::new();
+    let mut dirty = false;
+    for p in profiles.entries.values_mut() {
+        let display_name = p.display_name.clone();
+        for service in ["platform", "auth", "git"] {
+            if !p.has_custom_headers.get(service)? || !p.custom_headers.get(service)?.is_empty() {
+                continue;
+            }
+            let key = p.key(service);
+            let mut migrated = false;
+            if let Ok(Some(raw)) = os.read(&key) {
+                if let Ok(header) = serde_json::from_str::<Header>(&raw) {
+                    let candidate = CustomHeader {
+                        name: header.0,
+                        value: header.1,
+                    };
+                    if let Ok(normalized) =
+                        transport::valid_custom_headers(std::slice::from_ref(&candidate))
+                    {
+                        if let Ok(list) = p.custom_headers.get_mut(service) {
+                            *list = normalized;
+                            p.has_custom_headers.set(service, false)?;
+                            old_keys.push(key.clone());
+                            migrated = true;
+                        }
+                    }
+                }
+            }
+            if migrated {
+                dirty = true;
+            } else {
+                let label = match service {
+                    "platform" => "平台",
+                    "auth" => "认证",
+                    "git" => "Git",
+                    _ => service,
+                };
+                let warning = format!(
+                    "实例「{}」的 {}（{}）服务存在旧版自定义请求头标记，但系统凭据库中的条目缺失或无法安全迁移，请重新填写该服务的自定义请求头。",
+                    display_name, label, service
+                );
+                if !p.migration_warnings.iter().any(|w| w == &warning) {
+                    p.migration_warnings.push(warning);
+                    dirty = true;
+                }
+            }
+        }
+    }
+    if dirty {
+        persist(
+            &os.path(),
+            "profiles.json",
+            &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
+        )?;
+    }
+    for key in old_keys {
+        let _ = os.write(&key, None);
+    }
+    Ok(())
+}
+
 struct Host {
     os: Arc<dyn Platform>,
     state: Mutex<State>,
     net: transport::Clients,
+    egress: egress::EgressLimiter,
+    pub(crate) device_store_lock: Mutex<()>,
 }
+
 impl Host {
     fn new(os: Arc<dyn Platform>) -> Res<Arc<Self>> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let file = os.path().join("profiles.json");
         std::fs::create_dir_all(os.path()).map_err(|_| STORE)?;
-        let profiles: Profiles = if file.exists() {
+        let mut profiles: Profiles = if file.exists() {
             serde_json::from_slice(&std::fs::read(file).map_err(|_| STORE)?).map_err(|_| STORE)?
         } else {
             Profiles::default()
         };
         for p in profiles.entries.values() {
             p.validate()?;
+        }
+        migrate_legacy_headers(&*os, &mut profiles)?;
+        for p in profiles.entries.values() {
+            p.validate()?;
+        }
+        let mut discoveries_dirty = false;
+        let bindings: std::collections::HashSet<String> =
+            profiles.entries.values().map(Profile::binding).collect();
+        let valid_group = |group: &Option<VerifiedGroup>| match group {
+            None => true,
+            Some(group) => {
+                canonical_origin(&group.origin).is_ok_and(|origin| origin == group.origin)
+                    && transport::valid_custom_headers(&group.headers).is_ok()
+            }
+        };
+        profiles.discoveries.retain(|binding, record| {
+            let keep = bindings.contains(binding)
+                && valid_group(&record.platform)
+                && valid_group(&record.auth)
+                && valid_group(&record.git);
+            if !keep {
+                discoveries_dirty = true;
+            }
+            keep
+        });
+        if discoveries_dirty {
+            persist(
+                &os.path(),
+                "profiles.json",
+                &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
+            )?;
         }
         // A vault record alone never grants a session. Consume the one-use
         // handoff before accepting it. While live, even a read-only vault
@@ -377,13 +794,43 @@ impl Host {
         let mut session = None;
         if let Some(p) = profiles.entries.get(&profiles.active) {
             let key = p.key("session");
+            let load = |raw: Option<String>| -> Option<Session> {
+                let raw = raw?;
+                let stored: StoredSession = serde_json::from_str(&raw).ok()?;
+                let valid_nonce = stored.nonce.len() == 43
+                    && stored
+                        .nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !valid_nonce
+                    || stored.session.user.is_empty()
+                    || stored.session.epoch.is_empty()
+                    || stored.session.token.is_empty()
+                {
+                    return None;
+                }
+                Some(stored.session)
+            };
             if let Some(n) = nonce {
-                if let Some(raw) = os.read(&key)? {
-                    let stored: StoredSession = serde_json::from_str(&raw).map_err(|_| STORE)?;
-                    if n.len() == 43 && eq(&n, &stored.nonce) {
-                        session = Some(stored.session);
+                let raw = match os.read(&key) {
+                    Ok(raw) => raw,
+                    Err(_) => None,
+                };
+                if let Some(raw) = raw {
+                    if let Ok(stored) = serde_json::from_str::<StoredSession>(&raw) {
+                        if n.len() == 43 && eq(&n, &stored.nonce) {
+                            session = load(Some(raw));
+                        }
                     }
                 }
+            } else if os.cold_restore_allowed() {
+                // Android may resume from the hardware vault after the process
+                // is killed without an orderly shutdown handoff.
+                let raw = match os.read(&key) {
+                    Ok(raw) => raw,
+                    Err(_) => None,
+                };
+                session = load(raw);
             }
             if session.is_none() {
                 // Retry local cleanup without reading a revoked token.
@@ -393,6 +840,8 @@ impl Host {
         Ok(Arc::new(Self {
             os,
             net: transport::Clients::new()?,
+            egress: egress::EgressLimiter::new(),
+            device_store_lock: Mutex::new(()),
             state: Mutex::new(State {
                 generation: 1,
                 profiles,
@@ -408,9 +857,11 @@ impl Host {
                 share_reads: Default::default(),
                 sockets: Default::default(),
                 repos: Default::default(),
+                repo_tasks: Default::default(),
                 stop: watch::channel(false).0,
                 relay: None,
                 readers: Default::default(),
+                protected_unlocks: HashMap::new(),
             }),
         }))
     }
@@ -441,62 +892,135 @@ impl Host {
         s.check(g)?;
         Ok(s)
     }
-    fn header(&self, p: &Profile, service: &str) -> Res<Option<Header>> {
-        let h = self
-            .os
-            .read(&p.key(service))?
-            .map(|s| serde_json::from_str::<Header>(&s).map_err(|_| STORE))
-            .transpose()?;
-        if p.has_custom_headers.get(service) == Some(&true) && h.is_none() {
-            return Err(STORE);
+    fn discoveries_for(&self, g: u64, binding: &str) -> Res<VerifiedServices> {
+        let s = self.at(g)?;
+        Ok(s.profiles
+            .discoveries
+            .get(binding)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn record_verified_services(
+        &self,
+        g: u64,
+        binding: &str,
+        record: VerifiedServices,
+    ) -> Res<()> {
+        let mut s = self.at(g)?;
+        let mut profiles = s.profiles.clone();
+        let empty =
+            record.platform.is_none() && record.auth.is_none() && record.git.is_none();
+        let previous = profiles.discoveries.get(binding).cloned();
+        if empty {
+            profiles.discoveries.remove(binding);
+        } else {
+            profiles.discoveries.insert(binding.to_owned(), record);
         }
-        if let Some(h) = &h {
-            transport::valid_custom(h)?;
+        let current = profiles.discoveries.get(binding).cloned();
+        if previous == current {
+            return Ok(());
         }
-        Ok(h)
+        persist(
+            &self.os.path(),
+            "profiles.json",
+            &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
+        )?;
+        s.profiles = profiles;
+        Ok(())
     }
     // Slow vault I/O must not block revocation. Serialize only the actual
     // transfer (including child registration or acknowledgement) with close.
     fn with_repo<T>(
         &self,
         g: u64,
-        send: impl FnOnce(&Profile, Option<Header>) -> Res<T>,
+        send: impl FnOnce(&Profile, Vec<CustomHeader>) -> Res<T>,
     ) -> Res<T> {
-        let p = {
+        let s = self.at(g)?;
+        require(s.session.is_some())?;
+        let p = s.active()?.clone();
+        let headers = s.effective_headers(&p, "git", &p.services.git_origin)?;
+        send(&p, headers)
+    }
+    async fn request_forgejo_ticket(&self, g: u64) -> Res<String> {
+        let api = self.api(g)?;
+        let response = api
+            .call("POST", "/api/v1/forgejo/window-ticket", None)
+            .await?;
+        let ticket = response["ticket"].as_str().ok_or(DENY)?;
+        require(
+            !ticket.is_empty()
+                && ticket.len() <= 4096
+                && !ticket.chars().any(char::is_control),
+        )?;
+        Ok(ticket.to_owned())
+    }
+    async fn open_repo_window(&self, g: u64, path: &str) -> Res<()> {
+        let (p, headers, eligible, url) = {
             let s = self.at(g)?;
             require(s.session.is_some())?;
-            s.active()?.clone()
+            let p = s.active()?.clone();
+            let headers = s.effective_headers(&p, "git", &p.services.git_origin)?;
+            let eligible = s
+                .verified_group(&p.binding(), "git", &p.services.git_origin)?
+                .is_some();
+            let url = transport::route(&p.services.git_origin, path)?;
+            (p, headers, eligible, url)
         };
-        let header = self.header(&p, "git");
-        let s = self.at(g)?;
-        require(s.session.is_some() && *s.active()? == p)?;
-        send(&p, header?)
+        // Ticket acquisition failures only downgrade to the normal repository
+        // login flow; they must never block opening the window.
+        let ticket = if eligible {
+            self.request_forgejo_ticket(g).await.ok()
+        } else {
+            None
+        };
+        {
+            let s = self.at(g)?;
+            require(s.session.is_some())?;
+            require(s.active()?.binding() == p.binding())?;
+        }
+        self.os
+            .repo(g, &p, url.as_str(), headers, ticket.as_deref())
     }
     fn update(&self, g: u64, profile: Profile, reason: &str) -> Res<Value> {
         let mut s = self.at(g)?;
         let mut profiles = s.profiles.clone();
         let mut p = profile;
         p.validate()?;
+        let platform_headers = transport::valid_custom_headers(&p.custom_headers.platform)?;
+        let auth_headers = transport::valid_custom_headers(&p.custom_headers.auth)?;
+        let git_headers = transport::valid_custom_headers(&p.custom_headers.git)?;
+        p.custom_headers.platform = platform_headers;
+        p.custom_headers.auth = auth_headers;
+        p.custom_headers.git = git_headers;
         // Never let JS or a missing entry erase a native requirement. A changed
         // credential key starts with fresh requirements from its own entries.
         let previous = profiles.entries.get(&p.instance_id);
-        let mut flags = HashMap::new();
+        let mut flags = HasCustomHeaders::default();
         for service in ["platform", "auth", "git"] {
-            let same_key = previous.is_some_and(|v| v.key(service) == p.key(service));
-            if same_key {
-                if previous.is_some_and(|v| v.has_custom_headers.get(service) == Some(&true)) {
-                    p.has_custom_headers.insert(service.into(), true);
-                }
-            } else {
-                p.has_custom_headers.remove(service);
-            }
-            flags.insert(service.into(), self.header(&p, service)?.is_some());
+            let has_headers = !p.custom_headers.get(service)?.is_empty();
+            let legacy_kept = previous.is_some_and(|v| {
+                v.key(service) == p.key(service)
+                    && v.has_custom_headers.get(service).unwrap_or(false)
+                    && v.custom_headers
+                        .get(service)
+                        .is_ok_and(|headers| headers.is_empty())
+                    && !has_headers
+            });
+            flags.set(service, has_headers || legacy_kept)?;
         }
         p.has_custom_headers = flags;
         let old_key = s.active().ok().map(|v| v.key("session"));
         let new_key = p.key("session");
         profiles.active = p.instance_id.clone();
         profiles.entries.insert(profiles.active.clone(), p);
+        // Host-private discovery records follow the profile binding key. Old
+        // bindings for the same instance (and any removed profiles) are cleaned.
+        profiles.discoveries.retain(|binding, _| {
+            profiles
+                .entries
+                .values()
+                .any(|entry| entry.binding() == *binding)
+        });
         persist(
             &self.os.path(),
             "profiles.json",
@@ -514,6 +1038,25 @@ impl Host {
         s.profiles = profiles;
         let snap = s.invalidate(&*self.os, reason);
         erased.map(|_| snap)
+    }
+    fn update_catalog_trust_pins(&self, g: u64, instance_id: &str, pins: Vec<Pin>) -> Res<Value> {
+        let mut s = self.at(g)?;
+        require(s.active()?.instance_id == instance_id)?;
+        let mut p = s.active()?.clone();
+        for pin in &pins {
+            pin.validate()?;
+        }
+        p.catalog_root_public_keys = pins;
+        p.validate()?;
+        let mut profiles = s.profiles.clone();
+        profiles.entries.insert(instance_id.to_owned(), p);
+        persist(
+            &self.os.path(),
+            "profiles.json",
+            &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
+        )?;
+        s.profiles = profiles;
+        Ok(s.invalidate(&*self.os, "catalog_trust_updated"))
     }
     fn erase_session_key(&self, key: &str) -> Res<()> {
         self.os.write(key, None)?;
@@ -538,8 +1081,18 @@ impl Host {
     async fn logout(&self, g: u64) -> Res<Value> {
         let (snap, local, pending) = {
             let mut s = self.at(g)?;
+            let binding = s.active().ok().map(Profile::binding);
             let session = s.session.take().or_else(|| s.pending_logout.take());
-            let local = self.erase_session(&mut s);
+            let local = self.erase_session(&mut s).and_then(|()| {
+                if binding.is_some_and(|binding| s.profiles.discoveries.remove(&binding).is_some()) {
+                    persist(
+                        &self.os.path(),
+                        "profiles.json",
+                        &serde_json::to_vec(&s.profiles).map_err(|_| STORE)?,
+                    )?;
+                }
+                Ok(())
+            });
             let snap = s.invalidate(&*self.os, "logged_out");
             s.pending_logout = session.clone();
             (snap, local, session)
@@ -557,6 +1110,38 @@ impl Host {
             s.pending_logout = None;
         }
         local.map(|_| snap)
+    }
+    pub(crate) fn repo_progress(
+        &self,
+        g: u64,
+        task_id: &str,
+        stage: &str,
+        message: Option<&str>,
+        code: Option<&str>,
+        immutable_repo_id: Option<&str>,
+        worktree_path: Option<&str>,
+    ) {
+        let mut event = json!({
+            "kind": "repo_op_progress",
+            "generation": g,
+            "taskId": task_id,
+            "stage": stage,
+        });
+        if let Some(message) = message {
+            event["message"] = json!(message);
+        }
+        if let Some(code) = code {
+            event["code"] = json!(code);
+        }
+        if let Some(id) = immutable_repo_id {
+            event["immutableRepoId"] = json!(id);
+        }
+        if let Some(path) = worktree_path {
+            event["worktreePath"] = json!(path);
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.emit(&*self.os, event);
+        }
     }
     async fn dispatch(self: Arc<Self>, frame: Frame, raw: String) {
         if frame.verify().is_err() || raw.len() > 36 * 1024 * 1024 {
@@ -593,9 +1178,11 @@ impl Host {
             }
         };
         let mut result = self.execute(g, &m).await;
-        if matches!(result, Err("UNAUTHORIZED")) && m.method != "startOidcLogin" {
+        if matches!(result, Err("UNAUTHORIZED") | Err("AUTH_REQUIRED"))
+            && !matches!(m.method.as_str(),"startOidcLogin" | "registerWithInvite")
+        {
             let _ = self.revoke(g, "revoked");
-            result = Err(CHANGED);
+            result = Err("AUTH_REQUIRED");
         }
         let mut s = self.lock();
         if frame.verify().is_err() || !eq(&s.cap, m.cap_token.as_deref().unwrap_or("")) {
@@ -642,48 +1229,88 @@ impl Host {
                     .ok_or(DENY)?;
                 return updated(self.update(g, p, "switched")?);
             }
-            "openNativeSecretHeaderEditor" => {
-                let service = arg(2)?;
-                let p = self.at(g)?.active()?.clone();
-                require(
-                    a.len() == 3
-                        && arg(1)? == p.instance_id
-                        && matches!(service, "platform" | "git" | "auth"),
-                )?;
-                if let Some(h) = os.edit(service)? {
-                    let clear = h.0.is_empty() && h.1.is_empty();
-                    if !clear {
-                        transport::valid_custom(&h)?;
-                    }
-                    let value = (!clear).then(|| json!(h).to_string());
-                    let mut s = self.at(g)?;
-                    let configured = p.has_custom_headers.get(service) == Some(&true);
-                    let key = p.key(service);
-                    if os.read(&key)? != value || configured != value.is_some() {
-                        return updated(self.save_header_state(
-                            &mut s,
-                            p,
-                            service,
-                            value.as_deref(),
-                        )?);
-                    }
+            "probeInstance" => {
+                let req: probe::InstanceProbeRequest = parse(a[1].clone())?;
+                let result = self.probe_instance(g, req).await?;
+                json!(result)
+            }
+            "updateCatalogTrustPins" => {
+                let pins: Vec<Pin> = parse(a[2].clone())?;
+                return updated(self.update_catalog_trust_pins(g, arg(1)?, pins)?);
+            }
+            "pickDirectory" => {
+                let default_dir = match a.get(1) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => return Err(DENY),
+                };
+                match os.pick_directory(default_dir)? {
+                    Some(path) => Value::String(path),
+                    None => Value::Null,
                 }
-                self.at(g)?.snapshot()
+            }
+            "cancelRepoOperation" => {
+                self.cancel_repo_operation(g, arg(1)?)?;
+                Value::Null
             }
             "startOidcLogin" => return updated(self.login(g, arg(0)?).await?),
+            "registerWithInvite" => {
+                let api = self.api(g)?;
+                require(api.session.is_none() && api.profile.instance_id == arg(0)?
+                    && api.profile.services.platform_origin.starts_with("https://"))?;
+                let input = a[2].as_object().ok_or(DENY)?;
+                require(input.len()==4 && ["invite","username","email","password"].iter()
+                    .all(|key|input.get(*key).is_some_and(Value::is_string))
+                    && a[2].to_string().len()<=4096)?;
+                let result = api.call("POST", "/api/v1/auth/invite-registration", Some(a[2].clone())).await?;
+                require(result["registered"]==true)?;
+                json!(true)
+            }
             "logout" => return updated(self.logout(g).await?),
             "apiRequest" => self.proxy(g, parse(a[0].clone())?).await?,
-            "createAndCloneMiniAppRepo" => self.clone_repo(g, arg(1)?, arg(2)?).await?,
+            "miniappEgressRequest" => self.miniapp_egress(g, parse(a[0].clone())?).await?,
+            "listDevicePermissions" => {
+                self.list_device_permissions(g, parse(a[0].clone())?)?
+            }
+            "setDevicePermission" => self.set_device_permission(g, parse(a[0].clone())?)?,
+            "resetAppPermissions" => self.reset_app_permissions(g, parse(a[0].clone())?)?,
+            "appendDevicePermissionAudit" => {
+                self.append_device_permission_audit(g, parse(a[0].clone())?)?
+            }
+            "listDevicePermissionAudit" => {
+                self.list_device_permission_audit(g, parse(a[0].clone())?)?
+            }
+            "chatStorageKey" => self.chat_storage_key(g, parse(a[0].clone())?)?,
+            "vaultGet" => self.vault_get(g, parse(a[0].clone())?)?,
+            "vaultSet" => self.vault_set(g, parse(a[0].clone())?)?,
+            "vaultDelete" => self.vault_delete(g, parse(a[0].clone())?)?,
+            "vaultList" => self.vault_list(g, parse(a[0].clone())?)?,
+            "vaultStats" => self.vault_stats(g, parse(a[0].clone())?)?,
+            "vaultUnlockProtected" => {
+                self.vault_unlock_protected(g, parse(a[0].clone())?)
+                    .await?
+            }
+            "vaultLockProtected" => self.vault_lock_protected(g, parse(a[0].clone())?)?,
+            "vaultClear" => self.vault_clear(g, parse(a[0].clone())?)?,
+            "createAndCloneMiniAppRepo" => {
+                let task_id = match a.get(3) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Err(DENY),
+                };
+                self.clone_repo(g, arg(1)?, arg(2)?, task_id).await?
+            }
+            "cloneExistingMiniAppRepo" => {
+                self.clone_existing_repo(g, arg(1)?, arg(2)?, arg(3)?)
+                    .await?
+            }
             "enableLoopbackGitRelay" => {
                 self.relay(g, arg(1)?, arg(2)?, a.get(3).and_then(Value::as_str))
                     .await?
             }
             "openIsolatedRepoWindow" => {
                 let path = a.get(1).and_then(Value::as_str).unwrap_or("/");
-                self.with_repo(g, |p, header| {
-                    let url = transport::route(&p.services.git_origin, path)?;
-                    os.repo(g, p, url.as_str(), header)
-                })?;
+                self.open_repo_window(g, path).await?;
                 Value::Null
             }
             "generateZeroSecretAiPrompt" => git::prompt(arg(1)?)?,
@@ -723,43 +1350,5 @@ impl Host {
             _ => self.at(g)?.share_command(m)?,
         };
         Ok((g, v))
-    }
-    fn save_header_state(
-        &self,
-        s: &mut State,
-        mut p: Profile,
-        service: &str,
-        value: Option<&str>,
-    ) -> Res<Value> {
-        // Require the header durably before writing it. Lift that requirement
-        // only after an explicit clear and a confirmed physical deletion.
-        let key = p.key(service);
-        let erased = self.erase_session(s);
-        let mut save = |set| -> Res<()> {
-            p.has_custom_headers.insert(service.into(), set);
-            let mut profiles = s.profiles.clone();
-            profiles.entries.insert(p.instance_id.clone(), p.clone());
-            persist(
-                &self.os.path(),
-                "profiles.json",
-                &serde_json::to_vec(&profiles).map_err(|_| STORE)?,
-            )?;
-            s.profiles = profiles;
-            Ok(())
-        };
-        let result = (|| {
-            save(true)?;
-            self.os.write(&key, value)?;
-            if self.os.read(&key)?.as_deref() != value {
-                return Err(STORE);
-            }
-            if value.is_none() {
-                save(false)?;
-            }
-            Ok(())
-        })();
-        let snap = s.invalidate(&*self.os, "profile_updated");
-        result?;
-        erased.map(|_| snap)
     }
 }

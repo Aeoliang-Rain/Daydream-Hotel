@@ -1,0 +1,106 @@
+.desk {
+  display: flex;
+  height: 100%;
+}
+.hotelPane,
+.dreamPane,
+.dreamSlot {
+  min-width: 0;
+  min-height: 0;
+}
+.dreamPane,
+.dreamSlot {
+  flex: 1;
+}
+.dreamPane {
+  display: flex;
+  flex-direction: column;
+  background: var(--colorNeutralBackground1);
+}
+.hostBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.hostBar [role="tablist"] {
+  min-width: 0;
+  overflow: auto;
+}
+.hostBar [role="tab"] {
+  white-space: nowrap;
+}
+.capsule {
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusCircular);
+  display: flex;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow2);
+}
+.splitGrip {
+  appearance: none;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+  background: var(--colorNeutralBackground3);
+  margin: 0;
+}
+.splitGrip::-webkit-slider-thumb {
+  appearance: none;
+  width: 5px;
+  height: 48px;
+  background: var(--colorNeutralStrokeAccessible);
+  border-radius: var(--borderRadiusCircular);
+}
+.library {
+  height: 100%;
+  overflow: auto;
+  padding: clamp(18px, 4vw, 54px);
+  max-width: 820px;
+  margin: auto;
+}
+.library .bookLine {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.bookLine svg {
+  color: var(--colorBrandForeground1);
+  font-size: var(--fontSizeBase600);
+  flex-shrink: 0;
+}
+.bookLine span {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+.hotelPane {
+  container-type: inline-size;
+}
+@container (max-width: 720px) {
+  .desk .shell {
+    grid-template-columns: 72px minmax(0, 1fr);
+  }
+  .desk .rail button span {
+    visibility: hidden;
+  }
+  .desk .content {
+    padding: 16px;
+  }
+  .desk .preferences {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hotelPane {
+  width: 49%;
+  width: clamp(35%, attr(data-width px, 49%), 68%);
+}
+.hotelPane[data-width="auto"] {
+  width: 100%;
+}

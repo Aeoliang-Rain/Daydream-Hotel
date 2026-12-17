@@ -9,6 +9,7 @@ import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAdminUser, requireAuthUser } from "../../middlewares/auth-guard.js";
 import type { SessionUser } from "../../types.js";
 import type { Revocations } from "../oidc/revocation.js";
+import { registerInvite } from "./signup.js";
 function profile(u: SessionUser) {
   const { id, username, displayName, role, avatarFileId, createdAt } = u;
   return {
@@ -24,7 +25,7 @@ function profile(u: SessionUser) {
     authzRevocationEpoch: String(u.authzRevocationEpoch),
   };
 }
-const inviteFields = sql`invite_id "inviteId",instance_id "instanceId",target_hint "targetHint",purpose,expires_at "expiresAt",consumed_at "consumedAt",revoked_at "revokedAt"`;
+const inviteFields = sql`invite_id "inviteId",instance_id "instanceId",signup_started_at "startedAt",purpose,expires_at "expiresAt",consumed_at "consumedAt",revoked_at "revokedAt"`;
 const invalid = () => new AppException("VALIDATION_FAILED", "请求数据无效");
 export function createAuthModule(revocations: Revocations) {
   const r = createOpenApiRouter();
@@ -78,27 +79,37 @@ export function createAuthModule(revocations: Revocations) {
       return ok(c, profile(updated!));
     });
   });
+  r.post("/auth/invite-registration", registerInvite);
+  r.get("/invites/policy", (c) => {
+    requireAdminUser(c);
+    const { registrationPolicy, inviteSignupKey } = c.get("config");
+    return ok(c, {
+      policy: registrationPolicy,
+      canSignup: !!inviteSignupKey && registrationPolicy === "invite_only",
+    });
+  });
   r.post("/invites", async (c) => {
     const u = requireAdminUser(c);
     const config = c.get("config");
-    if (config.registrationPolicy === "closed")
-      throw new AppException("FORBIDDEN_ROLE", "注册已关闭");
+    if (!config.inviteSignupKey || config.registrationPolicy !== "invite_only")
+      throw new AppException("FORBIDDEN_ROLE", "未开启受邀注册");
     const parsed = z
       .object({
-        targetHint: z.string().trim().min(1).max(255),
         purpose: z.string().trim().min(1).max(200),
         expiresInHours: z.number().int().min(1).max(168).default(72),
       })
       .strict()
       .safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) throw new AppException("INVITE_TARGET_MISMATCH", "必须指定受邀主体与用途");
-    const { targetHint, purpose, expiresInHours } = parsed.data;
+    if (!parsed.success) throw invalid();
+    const { purpose, expiresInHours } = parsed.data;
+    c.get("limits").storageWriteLimiter.consume(`invites:${u.id}`);
     const code = randomToken();
     const invite = await first(
       c.get("db"),
-      sql`INSERT INTO invites(instance_id,created_by,token_digest,target_hint,purpose,expires_at)
- VALUES(${config.instanceId},${u.id},${digest(code)},${targetHint},${purpose},clock_timestamp()+${expiresInHours}*interval '1 hour') RETURNING ${inviteFields}`,
+      sql`INSERT INTO invites(instance_id,created_by,token_digest,purpose,expires_at)
+VALUES(${config.instanceId},${u.id},${digest(code)},${purpose},clock_timestamp()+${expiresInHours}*interval '1 hour') RETURNING ${inviteFields}`,
     );
+    c.header("Cache-Control", "no-store");
     return ok(c, { ...invite, code }, 201);
   });
   r.get("/invites", async (c) => {

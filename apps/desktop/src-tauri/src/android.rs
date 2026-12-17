@@ -1,4 +1,5 @@
 use super::*;
+use crate::oidc_proxy;
 use futures_util::FutureExt;
 use jni::{
     objects::{GlobalRef, JByteArray, JObject, JString, JValue},
@@ -7,8 +8,6 @@ use jni::{
 };
 use std::sync::OnceLock;
 use url::Url;
-#[path = "oidc_proxy.rs"]
-mod repo_proxy;
 fn loopback_port(url: &str) -> Res<u16> {
     require(
         url.starts_with("http://127.0.0.1:")
@@ -86,6 +85,26 @@ fn git_allowed(p: &Profile, raw: &str) -> Res<()> {
                 .any(|other| other.prefix.len() > base.prefix.len() && other.allows(raw)),
     )
 }
+fn git_excluded_bases(p: &Profile) -> Res<Vec<oidc_proxy::ExcludedBase>> {
+    let base = GitBase::parse(&p.services.git_origin)?;
+    let mut excluded = Vec::new();
+    for origin in [&p.services.platform_origin, &p.services.auth_origin] {
+        let Ok(other) = GitBase::parse(origin) else {
+            continue;
+        };
+        if other.scheme == base.scheme
+            && other.host == base.host
+            && other.port == base.port
+            && other.prefix.len() > base.prefix.len()
+            && !other.prefix.is_empty()
+        {
+            excluded.push(oidc_proxy::ExcludedBase {
+                prefix: other.prefix,
+            });
+        }
+    }
+    Ok(excluded)
+}
 fn git_target(base_origin: &str, raw: &str) -> Res<String> {
     let base = transport::base_url(base_origin)?;
     let url = Url::parse(raw).map_err(|_| DENY)?;
@@ -121,7 +140,7 @@ struct Android {
     vm: JavaVM,
     activity: GlobalRef,
     path: PathBuf,
-    repos: Mutex<Vec<repo_proxy::Handle>>,
+    repos: Mutex<Vec<oidc_proxy::Handle>>,
     git_client: OnceLock<reqwest::Client>,
 }
 impl Android {
@@ -169,6 +188,9 @@ impl Android {
     }
 }
 impl Platform for Android {
+    fn cold_restore_allowed(&self) -> bool {
+        true
+    }
     fn share_clock(&self) -> u64 {
         self.call("elapsed", Value::Null)
             .ok()
@@ -191,47 +213,77 @@ impl Platform for Android {
     fn write(&self, k: &str, v: Option<&str>) -> Res<()> {
         require(self.call("write", json!([k, v]))? == "ok")
     }
-    fn edit(&self, k: &str) -> Res<Option<Header>> {
-        serde_json::from_str(&self.call("edit", json!(k))?).map_err(|_| DENY)
+    fn pick_directory(&self, _default_dir: Option<&str>) -> Res<Option<String>> {
+        Err("UNSUPPORTED")
     }
-    fn launch(&self, url: &str) -> Res<()> {
+    fn launch(&self, url: &str, _on_exit: Arc<tokio::sync::Notify>) -> Res<()> {
         loopback_port(url)?;
         require(self.call("launch", json!(url))? == "ok")
     }
     fn confirm(&self, msg: &str) -> bool {
         self.call("confirm", json!(msg)).as_deref() == Ok("ok")
     }
-    fn repo(&self, _: u64, p: &Profile, url: &str, header: Option<Header>) -> Res<()> {
+    fn repo(
+        &self,
+        _: u64,
+        p: &Profile,
+        url: &str,
+        headers: Vec<CustomHeader>,
+        ticket: Option<&str>,
+    ) -> Res<()> {
         git_allowed(p, url)?;
         let target = git_target(&p.services.git_origin, url)?;
+        let excluded_bases = git_excluded_bases(p)?;
         let base = transport::base_url(&p.services.git_origin)?;
         let public_origin = base.origin().ascii_serialization();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
-        listener.set_nonblocking(true).map_err(|_| NET)?;
-        let addr = listener.local_addr().map_err(|_| NET)?;
-        require(addr.ip().is_loopback() && addr.port() >= 1024)?;
-        let port = addr.port();
-        let config = repo_proxy::Config {
-            redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
-            start_target: target,
-            auth_origin: p.services.git_origin.clone(),
-            public_origin: public_origin.clone(),
-            public_origins: vec![public_origin],
-            auth_header: header,
-            state: random()?,
-            issuer: String::new(),
-            instance_id: p.instance_id.clone(),
-            client: self.git_client()?,
+        let client = self.git_client()?;
+        let start_proxy = |ticket: Option<String>| -> Res<oidc_proxy::Handle> {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
+            listener.set_nonblocking(true).map_err(|_| NET)?;
+            let addr = listener.local_addr().map_err(|_| NET)?;
+            require(addr.ip().is_loopback() && addr.port() >= 1024)?;
+            let port = addr.port();
+            let config = oidc_proxy::Config {
+                redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
+                start_target: target.clone(),
+                auth_origin: p.services.git_origin.clone(),
+                public_origin: public_origin.clone(),
+                public_origins: vec![public_origin.clone()],
+                state: random()?,
+                issuer: String::new(),
+                instance_id: p.instance_id.clone(),
+                client: client.clone(),
+                mode: oidc_proxy::ProxyMode::Repository,
+                custom_headers: headers.clone(),
+                excluded_bases: excluded_bases.clone(),
+                forgejo_login_path: ticket
+                    .as_ref()
+                    .map(|_| "/_daydream/forgejo/login".to_owned()),
+                window_ticket: ticket,
+            };
+            let started = {
+                let _guard = runtime().enter();
+                let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
+                oidc_proxy::start(listener, config).now_or_never()
+            };
+            let Some(started) = started else {
+                return Err(NET);
+            };
+            let (handle, _) = started?;
+            Ok(handle)
         };
-        let started = {
-            let _guard = runtime().enter();
-            let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
-            repo_proxy::start(listener, config).now_or_never()
-        };
-        let Some(started) = started else {
-            return Err(NET);
-        };
-        let (handle, _callback) = started?;
+        let mut handle = start_proxy(ticket.map(str::to_owned))?;
+        if ticket.is_some()
+            && tokio::task::block_in_place(|| runtime().block_on(handle.preflight_forgejo()))
+                .is_err()
+        {
+            let _ = tokio::task::block_in_place(|| runtime().block_on(handle.shutdown()));
+            handle = start_proxy(None)?;
+        }
+        let port = Url::parse(handle.entry_url())
+            .ok()
+            .and_then(|value| value.port())
+            .ok_or(NET)?;
         let entry = handle.entry_url().to_owned();
         let origin = format!("http://127.0.0.1:{port}");
         {
@@ -379,5 +431,123 @@ pub extern "system" fn Java_org_daydream_hotel_MainActivity_stop(env: JNIEnv, a:
         drop(slot);
         let _guard = runtime().enter();
         let _ = h.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_with(git: &str, platform: &str, auth: &str) -> Profile {
+        serde_json::from_value(serde_json::json!({
+            "instanceId": "one",
+            "displayName": "Example",
+            "services": {
+                "platformOrigin": platform,
+                "gitOrigin": git,
+                "authOrigin": auth
+            },
+            "oidcIssuerUrl": "https://app.example.test/auth/v1/",
+            "catalogRootPublicKeys": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn loopback_launch_url_must_be_a_loopback_callback() {
+        assert_eq!(
+            loopback_port("http://127.0.0.1:43210/oauth/callback"),
+            Ok(43210)
+        );
+        for invalid in [
+            "https://127.0.0.1:43210/oauth/callback",
+            "http://localhost:43210/oauth/callback",
+            "http://127.0.0.1:80/oauth/callback",
+            "http://127.0.0.1:43210/",
+            "http://127.0.0.1:43210/oauth/callback#fragment",
+            "http://user@127.0.0.1:43210/oauth/callback",
+            "http://127.0.0.1:43210/oauth/ callback",
+            "http://127.0.0.1:43210/oauth\\callback",
+        ] {
+            assert!(loopback_port(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn git_base_and_target_enforce_origin_and_prefix_boundaries() {
+        let base = GitBase::parse("https://app.example.test/git/").unwrap();
+        assert_eq!(base.prefix, "/git");
+        assert!(base.allows("https://app.example.test/git/owner/repo.git"));
+        assert!(base.allows("https://app.example.test/git"));
+        assert!(!base.allows("https://app.example.test/gitx/owner/repo.git"));
+        assert!(!base.allows("https://app.example.test/git/a%2fb"));
+        assert!(!base.allows("https://app.example.test/git/a%2e"));
+        assert!(!base.allows("https://app.example.test/git/a b"));
+        assert!(!base.allows("https://user@app.example.test/git/repo"));
+        assert!(!base.allows("https://other.example.test/git/repo"));
+
+        assert_eq!(
+            git_target(
+                "https://app.example.test/git",
+                "https://app.example.test/git/owner/repo.git?ref=main"
+            ),
+            Ok("/owner/repo.git?ref=main".into())
+        );
+        assert_eq!(
+            git_target(
+                "https://app.example.test/git",
+                "https://app.example.test/git"
+            ),
+            Ok("/".into())
+        );
+        assert_eq!(
+            git_target(
+                "https://app.example.test",
+                "https://app.example.test/owner/repo"
+            ),
+            Ok("/owner/repo".into())
+        );
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://app.example.test/gitx/repo"
+        )
+        .is_err());
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://other.example.test/git/repo"
+        )
+        .is_err());
+        assert!(git_target(
+            "https://app.example.test/git",
+            "https://app.example.test/git/repo#fragment"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn git_route_excludes_more_specific_platform_and_auth_bases() {
+        let profile = profile_with(
+            "https://app.example.test",
+            "https://app.example.test/platform",
+            "https://app.example.test/auth/v1",
+        );
+        assert!(git_allowed(&profile, "https://app.example.test/git/repo").is_ok());
+        assert!(git_allowed(&profile, "https://app.example.test/platform/x").is_err());
+        assert!(git_allowed(&profile, "https://app.example.test/auth/v1/x").is_err());
+
+        let excluded: Vec<String> = git_excluded_bases(&profile)
+            .unwrap()
+            .into_iter()
+            .map(|base| base.prefix)
+            .collect();
+        assert_eq!(excluded, vec!["/platform", "/auth/v1"]);
+
+        let separate = profile_with(
+            "https://git.example.test",
+            "https://app.example.test/platform",
+            "https://auth.example.test/auth/v1",
+        );
+        assert!(git_allowed(&separate, "https://git.example.test/anything").is_ok());
+        assert!(git_excluded_bases(&separate).unwrap().is_empty());
     }
 }

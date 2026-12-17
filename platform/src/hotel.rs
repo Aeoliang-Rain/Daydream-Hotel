@@ -1,0 +1,281 @@
+use super::*;
+use axum::{
+    Router,
+    extract::State,
+    routing::{get, post},
+};
+use deadpool_postgres::{Manager, Object, Pool};
+use serde_json::Value;
+use std::sync::Arc;
+use tokio_postgres::{NoTls, Transaction};
+use uuid::Uuid;
+struct Hotel {
+    pool: Pool,
+    trusted: Option<Vec<u8>>,
+    instance: Uuid,
+    keys: [String; 3],
+}
+impl Hotel {
+    async fn db(&self) -> Res<Object> {
+        self.pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))
+    }
+}
+const APPS: [&str; 3] = ["traveler", "studio", "admin"];
+pub async fn start() {
+    let config = required("DATABASE_URL")
+        .parse::<tokio_postgres::Config>()
+        .expect("DATABASE_URL");
+    for host in config.get_hosts() {
+        match host {
+            tokio_postgres::config::Host::Tcp(s) => {
+                assert!(
+                    matches!(s.as_str(), "127.0.0.1" | "::1"),
+                    "use local PostgreSQL or a private TLS tunnel"
+                );
+            }
+            #[cfg(unix)]
+            _ => (),
+        }
+    }
+    let pool = Pool::builder(Manager::new(config, NoTls))
+        .max_size(16)
+        .build()
+        .unwrap();
+    let db = pool.get().await.expect("PostgreSQL");
+    db.batch_execute(include_str!("schema.sql"))
+        .await
+        .expect("migration");
+    let instance: Uuid = required("HOTEL_ID").parse().expect("HOTEL_ID");
+    db.execute(
+        "INSERT INTO hotel_instance(id) VALUES ($1) ON CONFLICT DO NOTHING",
+        &[&instance],
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.query_opt(
+            "SELECT 1 FROM hotel_instance WHERE id=$1 AND schema_version=1",
+            &[&instance]
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "instance mismatch"
+    );
+    drop(db);
+    let keys = APPS.map(|app| env::var(format!("KEY_{}", app.to_uppercase())).unwrap_or_default());
+    assert!(keys.iter().any(|s| s.len() >= 32));
+    for (i, key) in keys.iter().enumerate() {
+        assert!(key.is_empty() || (key.len() >= 32 && !keys[..i].contains(key)))
+    }
+    let trusted = builder::trust();
+    builder::start(pool.clone(), instance, trusted.as_deref());
+    let state = Arc::new(Hotel {
+        trusted,
+        pool,
+        instance,
+        keys,
+    });
+    let worker = state.clone();
+    tokio::spawn(async move {
+        loop {
+            if tick(&worker).await.is_err() {
+                eprintln!("checkpoint unavailable")
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":VERSION,"build":BUILD,"channel":CHANNEL})) }),
+        )
+        .route("/ready", get(ready))
+        .route("/v2", post(api))
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
+        .with_state(state);
+    serve(router, "127.0.0.1:4920").await;
+}
+async fn tick(s: &Hotel) -> Res<()> {
+    let mut db = s.db().await?;
+    let t = db.transaction().await?;
+    history::capture(&t, true).await?;
+    t.commit().await?;
+    Ok(())
+}
+async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
+    s.db().await?.simple_query("SELECT 1").await?;
+    Ok(Json(json!({"id":s.instance,"sdk":[3,4]})))
+}
+pub fn id(v: &Value, k: &str) -> Res<Uuid> {
+    v[k].as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Fault(400, "INVALID_ID"))
+}
+fn field<'a>(v: &'a Value, k: &str, max: usize) -> Res<&'a str> {
+    v[k].as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= max && !s.contains('\0'))
+        .ok_or(Fault(400, "INVALID_FIELD"))
+}
+fn hash(raw: &str) -> bool {
+    raw.bytes()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+async fn api(
+    State(s): State<Arc<Hotel>>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Res<Json<Value>> {
+    let product = field(&v, "product", 16)?;
+    let key = APPS
+        .iter()
+        .position(|p| *p == product)
+        .map(|i| &s.keys[i])
+        .filter(|k| !k.is_empty())
+        .ok_or(Fault(403, "DENIED"))?;
+    check(&headers, "x-hotel-key", key)?;
+    if id(&v, "instance")? != s.instance {
+        return Err(Fault(403, "WRONG_INSTANCE"));
+    }
+    let subject = field(&v, "subject", 512)?;
+    let cmd = field(&v, "command", 32)?;
+    let data = &v["data"];
+    let mut db = s.db().await?;
+    let t = db.transaction().await?;
+    let actor=t.query_opt("SELECT id,name,operator,creator,revision,favorites FROM traveler WHERE subject=$1 AND enabled FOR UPDATE",&[&subject]).await?.ok_or(Fault(403,"NOT_MEMBER"))?;
+    let uid: Uuid = actor.get(0);
+    let admin: bool = actor.get(2);
+    let creator: bool = actor.get(3);
+    if (product == "admin" && !admin) || (product == "studio" && !creator) {
+        return Err(Fault(403, "WRONG_ROLE"));
+    }
+    let operator = admin && product == "admin";
+    let studio = creator && product == "studio";
+    let result=match cmd{
+ "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
+ "catalog"=>{
+ let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'manifest',jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[]).await?;
+ list(items)},
+ "favorites" if product=="traveler"=>{
+ let ids:Vec<Uuid>=serde_json::from_value(data["ids"].clone()).map_err(|_|Fault(400,"INVALID_ID"))?;
+ if ids.len()>500||data["revision"].as_i64()!=Some(actor.get(4)){return Err(Fault(409,"WRITE_CONFLICT"))}
+ let count:i64=t.query_one("SELECT count(*) FROM dream WHERE id=ANY($1) AND current_digest IS NOT NULL",&[&ids]).await?.get(0);
+ if count as usize!=ids.len(){return Err(Fault(400,"INVALID_LIST"))}
+ t.execute("UPDATE traveler SET favorites=$2,revision=revision+1 WHERE id=$1",&[&uid,&ids]).await?;
+ json!({"revision":actor.get::<_,i64>(4)+1})},
+ "review" if product=="traveler"=>{
+ let score=data["score"].as_i64().filter(|s|(1..=5).contains(s)).ok_or(Fault(400,"INVALID_SCORE"))? as i32;
+ let n=t.execute("INSERT INTO review SELECT id,$2,$3,$4 FROM dream WHERE id=$1 AND current_digest IS NOT NULL ON CONFLICT(dream_id,traveler_id) DO UPDATE SET score=excluded.score,body=excluded.body",&[&id(data,"dream")?,&uid,&score,&field(data,"text",2000)?]).await?;
+ if n==0{return Err(Fault(404,"MISSING"))}json!({"saved":true})},
+ "reviews"=>list(t.query("SELECT jsonb_build_object('text',body,'score',score) FROM review WHERE dream_id=$1 ORDER BY traveler_id LIMIT 100",&[&id(data,"dream")?]).await?),
+ "projects" if studio=>list(t.query("SELECT to_jsonb(d) FROM dream d WHERE owner_id=$1 ORDER BY created DESC",&[&uid]).await?),
+ "create" if studio=>{
+ let slug=field(data,"slug",50)?;let repo=field(data,"source",512)?;builder::validate_source(repo)?;
+ if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'){return Err(Fault(400,"INVALID_SOURCE"))}
+ let row=t.query_one("INSERT INTO dream(owner_id,slug,title,about,category,source) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",&[&uid,&slug,&field(data,"title",90)?,&field(data,"summary",500)?,&field(data,"category",48)?,&repo]).await?;
+ json!({"id":row.get::<_,Uuid>(0)})},
+ "queue" if studio=>{
+ let revision=field(data,"revision",64)?;
+ if !matches!(revision.len(),40|64)||!hash(revision){return Err(Fault(400,"INVALID_COMMIT"))}
+ if t.query_one("SELECT count(*) FROM build_job j JOIN dream d ON d.id=j.dream_id WHERE d.owner_id=$1 AND j.status IN ('queued','building')",&[&uid]).await?.get::<_,i64>(0)>=10{return Err(Fault(429,"QUEUE_LIMIT"))}
+ let row=t.query_opt("INSERT INTO build_job(dream_id,revision) SELECT id,$2 FROM dream WHERE id=$1 AND owner_id=$3 ON CONFLICT(dream_id,revision) DO UPDATE SET status='queued',created=now() WHERE build_job.status='unavailable' RETURNING id",&[&id(data,"dream")?,&revision,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
+ json!({"id":row.get::<_,Uuid>(0)})},
+ "jobs" if studio=>list(t.query("SELECT to_jsonb(j) FROM build_job j JOIN dream d ON j.dream_id=d.id WHERE owner_id=$1 ORDER BY j.created DESC LIMIT 100",&[&uid]).await?),
+ "publish" if studio=>{
+ let dream=id(data,"dream")?;
+ let h=field(data,"digest",64)?;
+ let old:Option<String>=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
+ if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
+ if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk IN (3,4)",&[&dream,&h]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
+ builder::verify(&t,s.trusted.as_deref(),s.instance,dream,h).await?;
+ if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
+ let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
+ t.execute("UPDATE edition SET until_time=to_timestamp($3::bigint::double precision),revoked=revoked OR $4 WHERE dream_id=$1 AND digest=$2",&[&dream,&old,&until,&(data["policy"]=="revoke")]).await?;
+ t.execute("UPDATE edition SET until_time=NULL WHERE dream_id=$1 AND digest=$2",&[&dream,&h]).await?;
+ t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
+ json!({"digest":h})},
+ "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
+ "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id",&[]).await?),
+ "checkpoint" if operator=>json!({"point":history::capture(&t,false).await?}),
+ "points" if operator||studio=>list(t.query("SELECT jsonb_build_object('id',id,'captured',captured,'locked',locked) FROM checkpoint ORDER BY captured DESC LIMIT 500",&[]).await?),
+ "inspect"|"restore" if operator||studio=>{
+ if cmd=="restore"&& v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ history::restore(&t,uid,operator,cmd,data).await?},
+ "grant"|"revoke" if product=="traveler"=>{
+ let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
+ if !matches!(cap,"open"|"read"|"write"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
+ if cmd=="grant"{t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
+ json!({"saved":true})},
+ "open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
+ "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
+ "close" if product=="traveler"=>{t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
+ _=>return Err(Fault(403,"DENIED"))
+ };
+    if matches!(
+        cmd,
+        "create" | "queue" | "publish" | "recommend" | "checkpoint" | "grant" | "revoke"
+    ) {
+        let info = json!({"dream":data["dream"].as_str().and_then(|v|v.parse::<Uuid>().ok()),"action":cmd});
+        t.execute(
+            "INSERT INTO event_log(actor,action,detail) VALUES($1,$2,$3)",
+            &[&uid, &cmd, &info],
+        )
+        .await?;
+    }
+    t.commit().await?;
+    Ok(Json(result))
+}
+fn list(rows: Vec<tokio_postgres::Row>) -> Value {
+    Value::Array(rows.into_iter().map(|r| r.get(0)).collect())
+}
+async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Value> {
+    let app = id(data, "dream")?;
+    let h = field(data, "digest", 64)?;
+    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+        .await?;
+    let row=t.query_opt("SELECT e.version,e.sdk,e.revoked,e.until_time<=now(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.status='verified') FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e",&[&app,&h]).await?.ok_or(Fault(403,"UNKNOWN_PACKAGE"))?;
+    if !row.get::<_, bool>(7) || row.get::<_, bool>(2) {
+        return Err(Fault(410, "VERSION_REVOKED"));
+    }
+    if row.get::<_, Option<bool>>(3) == Some(true) {
+        return Err(Fault(409, "UPDATE_REQUIRED"));
+    }
+    if data["version"] != row.get::<_, String>(0) || data["sdk"] != row.get::<_, i32>(1) {
+        return Err(Fault(409, "SDK_INCOMPATIBLE"));
+    }
+    let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
+    let current: String = row.get(4);
+    let state = if current == h {
+        "CURRENT"
+    } else {
+        "UPDATE_AVAILABLE"
+    };
+    let epoch: i64 = row.get(5);
+    let mut value = Value::Null;
+    if matches!(cmd, "open" | "check") {
+        if t.query_opt(
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
+            &[&uid, &app],
+        )
+        .await?
+        .is_none()
+        {
+            return Err(Fault(403, "DENIED"));
+        }
+        if cmd == "open" {
+            value = manifest;
+        }
+        t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
+    } else {
+        if data["epoch"] != epoch {
+            return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+        }
+        let cap = if cmd == "read" { "read" } else { "write" };
+        if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
+        value = history::record(t, uid, app, cmd, data).await?;
+    }
+    Ok(
+        json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value}),
+    )
+}

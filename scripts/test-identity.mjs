@@ -124,6 +124,8 @@ export async function withIdentity(dir, web, probe) {
     INTERNAL_PROXY_SECRET: secret(),
     OIDC_WEB_CLIENT_SECRET: clientSecret,
     OIDC_INTROSPECTION_SECRET: clientSecret,
+    REGISTRATION_POLICY: "invite_only",
+    RAUTHY_INVITE_SIGNUP_KEY: `signup$${secret()}`,
     RAUTHY_ADMIN_KEY: `sessionadmin$${secret()}`,
     RAUTHY_REVOCATION_VERIFIER_TOKEN: secret(),
     TLS_CERT: cert,

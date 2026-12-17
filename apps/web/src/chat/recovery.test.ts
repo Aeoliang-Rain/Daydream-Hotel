@@ -1,9 +1,10 @@
 // @vitest-environment node
-import type { ChatWireMessageRecord as Message } from "@daydream/contracts";
+import type { ChatWsDownlinkFrame, ChatWireMessageRecord as Message } from "@daydream/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { archive, reconcileArchive, restore } from "./backup";
 import { ChatClient } from "./client";
 import {
+  type Anchor,
   type Device,
   b64,
   bytes,
@@ -15,10 +16,29 @@ import {
   safetyNumber,
 } from "./crypto";
 
-vi.mock("./history", () => ({}));
-vi.mock("@daydream/sdk/host", () => ({ currentSession: () => 1 }));
+const mocks = vi.hoisted(() => ({
+  resetHistory: vi.fn(async () => {}),
+  apiFetch: vi.fn(),
+  currentSession: vi.fn(() => 1),
+  nativeHost: vi.fn(() => undefined),
+  onSessionReset: vi.fn(),
+  resolveApiUrl: vi.fn(),
+}));
+vi.mock("./history", () => ({
+  History: class {},
+  resetHistory: mocks.resetHistory,
+}));
+vi.mock("@daydream/sdk/host", () => ({
+  DaydreamApiError: class extends Error {},
+  apiFetch: mocks.apiFetch,
+  currentSession: mocks.currentSession,
+  nativeHost: mocks.nativeHost,
+  onSessionReset: mocks.onSessionReset,
+  resolveApiUrl: mocks.resolveApiUrl,
+}));
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
 });
 
 const owner = { instanceId: crypto.randomUUID(), userId: crypto.randomUUID() };
@@ -196,4 +216,162 @@ it("invalidates both displayed and verified numbers on either half changing, not
       changed: true,
     });
   }
+});
+
+const snapshot = {
+  instanceId: owner.instanceId,
+  snapshotEventSeq: "20",
+  activeChannelEpochId: "1",
+  activeRosterVersion: "1",
+  latestKtSeq: "0",
+  latestKtEntrySha256: "0".repeat(64),
+  messages: [],
+};
+const mailbox = {
+  epoch: "1",
+  roster: "1",
+  incoming: [],
+  remaining: 128,
+  sent: [],
+  closing: [],
+};
+
+function runtime() {
+  let tail = Promise.resolve();
+  const timers: Array<() => void> = [];
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: (_key: string, _opts: unknown, task: () => Promise<unknown>) => {
+        const run = tail.then(() => task());
+        tail = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      },
+    },
+  });
+  vi.stubGlobal("window", {
+    setTimeout: (handler: () => void) => {
+      timers.push(handler);
+      return timers.length;
+    },
+    clearTimeout: (id?: number) => {
+      if (id) timers[id - 1] = () => {};
+    },
+  });
+  return timers;
+}
+
+function chatClient() {
+  const device = identity(owner.instanceId, owner.userId).device;
+  const state = {
+    identity: { device },
+    epoch: "1",
+    chains: {},
+    cursor: "10",
+    maxId: 0,
+  };
+  const anchor: Anchor = {
+    seq: "0",
+    digest: "0".repeat(64),
+    roster: "1",
+    devices: [device],
+    membership: { [device.deviceId]: { joined: "1" } },
+  };
+  const history = {
+    state,
+    anchor,
+    load: vi.fn(async () => state),
+    save: vi.fn(async () => {}),
+    saveAnchor: vi.fn(async () => {}),
+    recalibrate: vi.fn(async () => {}),
+    switchEpoch: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  };
+  const errors: string[] = [];
+  const client = new ChatClient(vi.fn(), (message) => errors.push(message));
+  const session = { ...owner, csrf: null, admin: false };
+  Object.assign(client, { session, history });
+  return { client, history, device, errors, session };
+}
+
+type ClientInternals = {
+  terminal: boolean;
+  deviceRevoked: boolean;
+  retry?: number;
+  handleFrame(frame: ChatWsDownlinkFrame): void;
+  handleSocketClosed(code: number, reason: string): void;
+};
+
+async function flushUntil(condition: () => boolean) {
+  for (let i = 0; i < 100 && !condition(); i++) await Promise.resolve();
+}
+
+it("recalibrates on cursor expiry without wiping local keys or turning terminal", async () => {
+  const timers = runtime();
+  const { client, history, device, errors } = chatClient();
+  const request = vi.fn(async (route: string) => {
+    if (route === "recalibrate") return snapshot;
+    if (route === `devices/${device.deviceId}/mailbox`) return mailbox;
+    throw new Error(`unexpected request ${route}`);
+  });
+  let subscribedCursor: string | undefined;
+  const subscribe = vi.fn(async () => {
+    subscribedCursor = history.state.cursor;
+  });
+  Object.assign(client, { request, subscribe });
+  const internals = client as unknown as ClientInternals;
+  internals.handleFrame({
+    type: "control_error",
+    code: "CURSOR_EXPIRED_RECALIBRATE",
+    message: "CURSOR_EXPIRED_RECALIBRATE",
+  });
+  internals.handleSocketClosed(1008, "CLOSED");
+  expect(timers).toHaveLength(1);
+  timers[0]!();
+  await flushUntil(() => subscribe.mock.calls.length > 0);
+  expect(mocks.resetHistory).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledWith("recalibrate");
+  expect(history.recalibrate).toHaveBeenCalledTimes(1);
+  expect(history.state.cursor).toBe(snapshot.snapshotEventSeq);
+  expect(history.dispose).not.toHaveBeenCalled();
+  expect(client.device).toEqual(device);
+  expect(client.status).not.toBe("error");
+  expect(internals.terminal).toBe(false);
+  expect(internals.deviceRevoked).toBe(false);
+  expect(errors).toEqual([]);
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  expect(subscribedCursor).toBe(snapshot.snapshotEventSeq);
+});
+
+it("wipes local history on device revocation without platform logout", async () => {
+  const timers = runtime();
+  const { client, history, errors, session } = chatClient();
+  const request = vi.fn(async () => {
+    throw new Error("unexpected request");
+  });
+  const subscribe = vi.fn(async () => {});
+  Object.assign(client, { request, subscribe });
+  const internals = client as unknown as ClientInternals;
+  internals.handleFrame({
+    type: "control_error",
+    code: "UNAUTHORIZED",
+    message: "DEVICE_REVOKED",
+  });
+  internals.handleSocketClosed(1008, "CLOSED");
+  expect(internals.deviceRevoked).toBe(true);
+  expect(internals.terminal).toBe(true);
+  expect(client.status).toBe("error");
+  expect(client.statusError).toBe("本设备已被吊销");
+  expect(errors).toEqual(["本设备已被吊销"]);
+  expect(mocks.resetHistory).toHaveBeenCalledTimes(1);
+  expect(history.dispose).toHaveBeenCalledTimes(1);
+  expect(timers).toHaveLength(0);
+  expect(internals.retry).toBeUndefined();
+  expect(subscribe).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+  expect(mocks.apiFetch).not.toHaveBeenCalled();
+  expect(mocks.currentSession()).toBe(1);
+  expect(client.session).toEqual(session);
 });

@@ -1,0 +1,108 @@
+{
+  "cases": [
+    {
+      "name": " X-Test ",
+      "value": " value ",
+      "valid": true,
+      "expected": { "name": "X-Test", "value": "value" }
+    },
+    {
+      "name": "\tX-Trimmed\t",
+      "value": "\t value with\tinner tab \t",
+      "valid": true,
+      "expected": { "name": "X-Trimmed", "value": "value with\tinner tab" }
+    },
+    {
+      "name": "X-Ascii",
+      "value": "!~ visible-ascii_09",
+      "valid": true,
+      "expected": { "name": "X-Ascii", "value": "!~ visible-ascii_09" }
+    },
+    {
+      "name": "CF-Access-Client-Id",
+      "value": "value",
+      "valid": true,
+      "expected": { "name": "CF-Access-Client-Id", "value": "value" }
+    },
+    {
+      "name": "X-Test",
+      "value": "a\r\nb",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u0000b",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u000bb",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u007fb",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u0085b",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u2028b",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "值",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "a\u00a0b",
+      "valid": false
+    },
+    {
+      "name": "X Test",
+      "value": "v",
+      "valid": false
+    },
+    {
+      "name": "X\tTest",
+      "value": "v",
+      "valid": false
+    },
+    {
+      "name": "Host",
+      "value": "v",
+      "valid": false
+    },
+    {
+      "name": "X-Daydream-Client",
+      "value": "v",
+      "valid": false
+    },
+    {
+      "name": "X-Test",
+      "value": "   ",
+      "valid": false
+    },
+    {
+      "name": " \t ",
+      "value": "v",
+      "valid": false
+    },
+    {
+      "name": "X-Empty-Prefix",
+      "value": "",
+      "valid": false
+    },
+    {
+      "name": "X-Empty-Name",
+      "value": "",
+      "valid": false
+    }
+  ]
+}

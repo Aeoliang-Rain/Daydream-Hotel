@@ -1,26 +1,117 @@
 import type { CurrentUserDto } from "@daydream/contracts";
 import { DaydreamHostProvider, apiFetch, onSessionReset, resolveApiUrl } from "@daydream/sdk/host";
-import { DaydreamBrandIcon, Skeleton, ThemeProvider, Toaster, guestTheme } from "@daydream/ui";
+import { Button, Skeleton, ThemeProvider, Toaster, guestTheme } from "@daydream/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { Suspense, lazy, useEffect, useState } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  type ReactNode,
+  Suspense,
+  lazy,
+  useEffect,
+  useState,
+} from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
-import { AccountView } from "./shell/AccountView.js";
 import { AuthGate } from "./shell/AuthGate.js";
 import { FeedView } from "./shell/FeedView.js";
 import { HostLayout } from "./shell/HostLayout.js";
 import { LobbyView } from "./shell/LobbyView.js";
-import { MiniAppHostContainer } from "./shell/MiniAppHostContainer.js";
+import { EntryStatus, MoonGate } from "./shell/MoonGate.js";
+import { exportSanitizedDiagnostics, recordDiagnostic } from "./shell/diagnostics.js";
 import { useShellStore } from "./shell/store.js";
 
 const ChatView = lazy(() => import("./chat/ChatView.js"));
+const AccountView = lazy(() =>
+  import("./shell/AccountView.js").then((m) => ({ default: m.AccountView })),
+);
+const MiniAppHostContainer = lazy(() =>
+  import("./shell/MiniAppHostContainer.js").then((m) => ({ default: m.MiniAppHostContainer })),
+);
 export function App() {
   const theme = useShellStore((s) => s.theme);
   return (
     <ThemeProvider theme={guestTheme(theme)}>
-      <Session />
+      <RootErrorBoundary>
+        <Session />
+      </RootErrorBoundary>
       <Toaster />
     </ThemeProvider>
   );
+}
+class RootErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null; copied: boolean; copyFailed: boolean }
+> {
+  override state: { error: Error | null; copied: boolean; copyFailed: boolean } = {
+    error: null,
+    copied: false,
+    copyFailed: false,
+  };
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+  override componentDidCatch(error: Error, info: ErrorInfo) {
+    recordDiagnostic({
+      level: "error",
+      event: "react.error_boundary",
+      message: error.message,
+      data: { stack: error.stack, componentStack: info.componentStack },
+    });
+  }
+  private returnToLobby = () => {
+    if (typeof window !== "undefined" && window.location.pathname !== "/") {
+      window.history.pushState(null, "", "/");
+    }
+    this.setState({ error: null, copied: false, copyFailed: false });
+  };
+  private reload = () => {
+    window.location.reload();
+  };
+  private copyDiagnostics = async () => {
+    const report = exportSanitizedDiagnostics({
+      source: "root_error_boundary",
+      error: this.state.error?.message ?? "unknown",
+      stack: this.state.error?.stack,
+    });
+    try {
+      await navigator.clipboard.writeText(report);
+      this.setState({ copied: true, copyFailed: false });
+    } catch {
+      this.setState({ copied: false, copyFailed: true });
+    }
+  };
+  override render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <main
+        role="alert"
+        className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-background p-6 text-center"
+      >
+        <div className="max-w-md space-y-2">
+          <h1 className="text-lg font-semibold">页面暂时无法显示</h1>
+          <p className="text-sm text-muted-foreground">
+            应用遇到未处理的错误，已记录脱敏诊断信息。
+          </p>
+        </div>
+        <div className="flex flex-wrap justify-center gap-2">
+          <Button type="button" onClick={this.returnToLobby}>
+            返回大堂
+          </Button>
+          <Button type="button" variant="outline" onClick={this.reload}>
+            重新加载
+          </Button>
+          <Button type="button" variant="outline" onClick={() => void this.copyDiagnostics()}>
+            {this.state.copied ? "已复制脱敏诊断" : "复制脱敏诊断"}
+          </Button>
+        </div>
+        {this.state.copyFailed && (
+          <output className="text-xs text-muted-foreground">
+            无法写入剪贴板，请检查浏览器权限
+          </output>
+        )}
+      </main>
+    );
+  }
 }
 function Session() {
   const [currentUser, setCurrentUser] = useState<CurrentUserDto | null>(null);
@@ -29,7 +120,8 @@ function Session() {
 
   useEffect(
     () =>
-      onSessionReset(() => {
+      onSessionReset(({ wipeStorage }) => {
+        if (!wipeStorage) return;
         void import("./chat/history").then(({ resetHistory }) => resetHistory());
         queryClient.clear();
         setCurrentUser(null);
@@ -59,16 +151,12 @@ function Session() {
     };
   }, []);
 
-  if (checkingSession) {
+  if (checkingSession)
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background p-4">
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-          <DaydreamBrandIcon size={20} />
-        </div>
-        <Skeleton className="h-4 w-36 rounded-md" />
-      </div>
+      <MoonGate>
+        <EntryStatus>正在验证会话，准备进入大堂…</EntryStatus>
+      </MoonGate>
     );
-  }
 
   return (
     <>
@@ -126,17 +214,32 @@ function Session() {
                 path="/account"
                 element={
                   <HostLayout>
-                    <AccountView
-                      onUserUpdated={(next) => setCurrentUser(next)}
-                      onLoggedOut={() => {
-                        queryClient.clear();
-                        setCurrentUser(null);
-                      }}
-                    />
+                    <Suspense fallback={<Skeleton className="h-44" />}>
+                      <AccountView
+                        onUserUpdated={(next) => setCurrentUser(next)}
+                        onLoggedOut={() => {
+                          queryClient.clear();
+                          setCurrentUser(null);
+                        }}
+                      />
+                    </Suspense>
                   </HostLayout>
                 }
               />
-              <Route path="/app/:slug" element={<MiniAppHostContainer />} />
+              <Route
+                path="/app/:slug"
+                element={
+                  <Suspense
+                    fallback={
+                      <div className="flex min-h-dvh items-center justify-center bg-background p-4">
+                        <Skeleton className="h-4 w-36 rounded-md" />
+                      </div>
+                    }
+                  >
+                    <MiniAppHostContainer />
+                  </Suspense>
+                }
+              />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </BrowserRouter>

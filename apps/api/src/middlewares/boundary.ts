@@ -50,6 +50,7 @@ export const internalProxyGuardMiddleware = createMiddleware<ApiEnv>(async (c, n
 });
 
 export function transportLimit(method: string, path: string) {
+  if (method === "POST" && path === "/api/v1/auth/invite-registration") return 4096;
   if (method === "POST" && path === "/api/v1/files/upload") return null;
   if (
     method === "POST" &&
@@ -63,6 +64,7 @@ export function transportLimit(method: string, path: string) {
   const storage =
     (method === "PUT" && /^\/api\/v1\/storage\/[^/]+\/kv\/[^/]+$/.test(path)) ||
     (method === "POST" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+$/.test(path)) ||
+    (method === "POST" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+\/batch$/.test(path)) ||
     (method === "PATCH" && /^\/api\/v1\/storage\/[^/]+\/collections\/[^/]+\/[^/]+$/.test(path));
   return storage ? 327680 : 262144;
 }

@@ -56,7 +56,26 @@ if (
   policy[1] === key
 )
   throw Error("Missing separate enrollment credential");
+const signup = (env.RAUTHY_INVITE_SIGNUP_KEY ?? "").split("$");
+if (
+  env.RAUTHY_INVITE_SIGNUP_KEY &&
+  (signup.length !== 2 ||
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(signup[0]) ||
+    signup[1].length !== 64 ||
+    [policy[0], name].includes(signup[0]) ||
+    [key, policy[1]].includes(signup[1]))
+)
+  throw Error("Invalid dedicated signup credential");
 save("api_keys.json", [
+  ...(env.RAUTHY_INVITE_SIGNUP_KEY
+    ? [
+        {
+          name: signup[0],
+          secret: { Plain: signup[1] },
+          access: [{ group: "Users", access_rights: ["create", "update"] }],
+        },
+      ]
+    : []),
   {
     name: policy[0],
     secret: { Plain: policy[1] },

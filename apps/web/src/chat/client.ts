@@ -9,7 +9,14 @@ import type {
   PostEncryptedChatMessageResponse as Receipt,
   UploadEncryptedChatMediaResponse,
 } from "@daydream/contracts";
-import { apiFetch, currentSession, onSessionReset, resolveApiUrl } from "@daydream/sdk/host";
+import {
+  DaydreamApiError,
+  apiFetch,
+  currentSession,
+  nativeHost,
+  onSessionReset,
+  resolveApiUrl,
+} from "@daydream/sdk/host";
 import { type HistoryRecord, type Manifest, archive, reconcileArchive, restore } from "./backup";
 import {
   type Bytes,
@@ -29,11 +36,28 @@ import {
   safetyBinding,
   safetyNumber,
   seal,
+  signTrust,
   utf,
 } from "./crypto";
 import { History, resetHistory } from "./history";
 import { prepare } from "./media";
-type Session = { userId: string; instanceId: string; csrf: string; admin: boolean };
+export type TrustRequest = {
+  id: string;
+  status: string;
+  userId: string;
+  deviceId: string;
+  identity: Pick<Device, "deviceId" | "identityDhPubKeyBase64" | "identitySignPubKeyBase64">;
+  createdAt: string;
+  changedAt: string;
+  expiresAt: string;
+};
+type Session = {
+  userId: string;
+  instanceId: string;
+  csrf: string | null;
+  historyKeyTag?: string;
+  admin: boolean;
+};
 type Inbox = { epoch: string; roster: string; incoming: Envelope[] };
 type Mail = Inbox & {
   remaining: number;
@@ -41,17 +65,144 @@ type Mail = Inbox & {
   closing: Inbox[];
 };
 export type View = { message: Message; clear?: Plain };
+type Outgoing = {
+  id: string;
+  payload: Plain;
+  files: File[];
+  status: "暂存中" | "排队中" | "发送中" | "等待连接" | "发送失败";
+  storageHold?: boolean;
+  saved: boolean;
+  tries: number;
+};
+export type ChatStatus =
+  | "connecting"
+  | "waiting"
+  | "registering_device"
+  | "syncing"
+  | "online"
+  | "reconnecting"
+  | "offline"
+  | "error";
 const path = "/api/v1/chat/";
+const reconnectDelays = [1500, 3000, 6000, 15000] as const;
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "聊天连接不可用";
+}
+function currentNativeHost() {
+  return typeof nativeHost === "function" ? nativeHost() : undefined;
+}
+function isFatalChatError(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  const status = (error as { status?: unknown } | null)?.status;
+  return (
+    status === 401 ||
+    status === 403 ||
+    code === "UNAUTHORIZED" ||
+    code === "FORBIDDEN" ||
+    code === "DEVICE_REVOKED" ||
+    (error instanceof Error && /本设备已被吊销|会话或设备已失效/.test(error.message))
+  );
+}
+function capacityFailure(e: unknown) {
+  const error = e as { status?: number; code?: string } | null;
+  return (
+    error?.status === 507 ||
+    error?.code === "INSUFFICIENT_STORAGE" ||
+    error?.code === "THUMBNAIL_QUOTA_EXCEEDED"
+  );
+}
+class UploadRejected extends Error {}
 export class ChatClient {
   session!: Session;
   history!: History;
   views: View[] = [];
   earlier?: { before: string; views: View[] };
+  status: ChatStatus = "connecting";
+  statusError?: string;
   private removals = 0;
   private generation = currentSession();
   private controller = new AbortController();
   private ws?: WebSocket;
   private retry?: number;
+  private retryAttempt = 0;
+  private terminal = false;
+  private deviceRevoked = false;
+  waiting?: TrustRequest;
+  requests: TrustRequest[] = [];
+  private watchDevices?: number;
+  async deviceOperation(operation: string, target = "", bundle?: unknown) {
+    const { nonce } = await this.request<{ nonce: string }>("trust/challenge", {});
+    const { deviceId, identitySignPubKeyBase64, identityDhPubKeyBase64, instanceId, userId } =
+      this.device;
+    const device = { deviceId, identitySignPubKeyBase64, identityDhPubKeyBase64 };
+    const signature = signTrust(this.history.state.identity, {
+      instanceId,
+      userId,
+      nonce,
+      device,
+      operation,
+      target,
+    });
+    return this.request<TrustRequest>("trust", {
+      device,
+      nonce,
+      operation,
+      target,
+      signature,
+      bundle,
+    });
+  }
+  async review(r: TrustRequest, operation: "approve" | "deny" | "reset" | "decline") {
+    await this.deviceOperation(operation, `${r.id}:${jcs(r.identity)}`);
+    await this.listDevices();
+  }
+  notice?: TrustRequest;
+  async listDevices() {
+    this.requests = await this.request<TrustRequest[]>("trust");
+    const latest = this.requests.find(
+      (r) =>
+        r.deviceId !== this.device.deviceId &&
+        ["registered", "revoked", "recovery"].includes(r.status),
+    );
+    this.notice =
+      latest && (await this.history.lastNotice()) !== latest.id + latest.status
+        ? latest
+        : undefined;
+    this.render();
+  }
+  async requestRecovery(cancel = false) {
+    if (this.waiting)
+      this.waiting = await this.deviceOperation(cancel ? "cancel" : "recover", this.waiting.id);
+    this.render();
+  }
+  async continueEnrollment(retry = false) {
+    const result = await this.deviceOperation(retry ? "join" : "resume");
+    if (result.status === "revoked") {
+      await this.history.forgetDevice();
+      throw new Error("本机信任已撤销。请重新发起设备申请。");
+    }
+    if (result.status === "enroll") {
+      await this.replenish(0, true);
+    } else if (result.status !== "trusted") {
+      this.waiting = result;
+      this.setStatus("waiting");
+      this.render();
+      return false;
+    }
+    this.waiting = undefined;
+    return true;
+  }
+  private cursorRecalibrating = false;
+  private nativeSubscription?: {
+    id: string;
+    generation: number;
+    unsubscribe: () => Promise<void>;
+  };
+  private nativeSocket?: {
+    id: string;
+    generation: number;
+    close: () => Promise<void>;
+  };
   private unsubscribe?: () => void;
   private readonly signal = this.controller.signal;
   private revision = 0;
@@ -64,10 +215,24 @@ export class ChatClient {
     this.signal.throwIfAborted();
     check(this.generation === currentSession(), "CONNECTION_CHANGED");
   }
+  private setStatus(status: ChatStatus, statusError?: string) {
+    if (this.status === status && this.statusError === statusError) return;
+    this.status = status;
+    this.statusError = statusError;
+    this.render();
+  }
+  private terminate(message: string, wipeStorage = true) {
+    this.terminal = true;
+    this.setStatus("error", message);
+    this.error(message);
+    if (wipeStorage) void resetHistory();
+    this.close();
+  }
   async request<T>(route: string, body?: unknown, init?: RequestInit) {
     this.valid();
     const headers = new Headers(init?.headers);
-    if (body !== undefined || init) headers.set("X-Daydream-CSRF", this.session.csrf);
+    if (!currentNativeHost() && this.session?.csrf && (body !== undefined || init))
+      headers.set("X-Daydream-CSRF", this.session.csrf);
     const result = await apiFetch<T>(path + route, {
       ...init,
       headers,
@@ -91,28 +256,78 @@ export class ChatClient {
     );
   }
   async start() {
-    this.unsubscribe = onSessionReset(() => {
-      void resetHistory();
+    this.unsubscribe = onSessionReset(({ wipeStorage }) => {
+      if (wipeStorage) void resetHistory();
       this.close();
     });
-    this.session = await this.request<Session>("session");
-    const { instanceId, userId, csrf } = this.session;
-    this.history = new History(instanceId, userId, hash(utf(csrf)));
-    await this.exclusive(async () => {
-      if (!this.history.state) {
-        this.history.state = {
-          identity: identity(instanceId, userId),
-          epoch: "",
-          chains: {},
-          cursor: "0",
-          maxId: 0,
-        };
-        await this.replenish(0, true);
+    try {
+      this.setStatus("connecting");
+      this.session = await this.request<Session>("session");
+      const { instanceId, userId, csrf } = this.session;
+      const host = currentNativeHost();
+      this.history = new History(
+        instanceId,
+        userId,
+        this.session.historyKeyTag ?? hash(utf(csrf ?? "")),
+        host
+          ? async (salt, initialize) => {
+              const { connectionGeneration } = await host.getConnectionSnapshot();
+              this.valid();
+              const key = await host.chatStorageKey({
+                expectedGeneration: connectionGeneration,
+                instanceId,
+                userId,
+                salt,
+                initialize,
+              });
+              this.valid();
+              return key;
+            }
+          : undefined,
+      );
+      await this.exclusive(async () => {
+        if (!this.history.state) {
+          this.setStatus("registering_device");
+          this.history.state = {
+            identity: identity(instanceId, userId),
+            epoch: "",
+            chains: {},
+            cursor: "0",
+            maxId: 0,
+          };
+          await this.history.save();
+        }
+        if (!(await this.continueEnrollment(true))) return;
+        this.setStatus("syncing");
+        this.outbox = (await this.history.staged()).map((row) => ({
+          ...row,
+          tries: 0,
+          saved: true,
+          status: row.storageHold ? "发送失败" : "排队中",
+        }));
+        if (
+          this.history.state.pending &&
+          !this.outbox.some((row) => row.id === this.history.state.pending?.id)
+        )
+          await this.commit();
+        else await this.refresh();
+      });
+      if (this.waiting) return;
+      await this.listDevices();
+      void this.drain();
+      this.watchDevices = window.setInterval(() => {
+        if (!document.hidden) void this.listDevices().catch(() => {});
+      }, 12000);
+      await this.subscribe();
+      this.valid();
+      if (!this.signal.aborted && !this.terminal && this.status !== "online") {
+        this.retryAttempt = 0;
+        this.setStatus("online");
       }
-      if (this.history.state.pending) await this.commit();
-      else await this.refresh();
-    });
-    this.subscribe();
+    } catch (error) {
+      if (!this.signal.aborted) this.terminate(errorMessage(error), false);
+      throw error;
+    }
   }
   get device() {
     return this.history.state.identity.device;
@@ -163,14 +378,18 @@ export class ChatClient {
       keys.map((k) => [k.record.preKeyId, k.secret] as [number, Bytes]),
     );
     const { deviceId, identitySignPubKeyBase64, identityDhPubKeyBase64 } = this.device;
-    if (!first) await this.history.save();
-    await this.request(first ? "devices" : "prekeys", {
-      deviceId,
-      identitySignPubKeyBase64,
-      identityDhPubKeyBase64,
-      preKeys: keys.map((k) => k.record),
-    });
     await this.history.save();
+    const preKeys = keys.map((k) => k.record);
+    if (first) {
+      const result = await this.deviceOperation("join", "", preKeys);
+      check(result.status === "trusted", "请重新检查设备审批状态");
+    } else
+      await this.request("prekeys", {
+        deviceId,
+        identitySignPubKeyBase64,
+        identityDhPubKeyBase64,
+        preKeys,
+      });
   }
   private async reconcile(snapshot: ChatRecalibrateResponse, catchUp: boolean) {
     const h = this.history;
@@ -196,8 +415,10 @@ export class ChatClient {
     await h.saveAnchor(anchor);
     const mine = this.devices.find((d) => d.deviceId === this.device.deviceId);
     if (!mine || jcs(mine) !== jcs(this.device)) {
+      this.deviceRevoked = true;
+      await h.forgetDevice?.();
       await resetHistory();
-      this.close();
+      this.terminate("本设备已被吊销", false);
       throw new Error("本设备已被吊销");
     }
     this.render();
@@ -317,17 +538,36 @@ export class ChatClient {
     await h.save();
     if (this.earlier) await this.readPage(this.earlier.before);
     this.valid();
+    if (
+      !this.terminal &&
+      (this.ws || this.nativeSocket) &&
+      (this.status === "syncing" || this.status === "error")
+    ) {
+      this.status = "online";
+      this.statusError = undefined;
+    }
     this.render();
     return mail;
   }
-  private subscribe() {
+  private releaseNative() {
+    const socket = this.nativeSocket;
+    const subscription = this.nativeSubscription;
+    this.nativeSocket = undefined;
+    this.nativeSubscription = undefined;
+    if (socket) void socket.close().catch(() => {});
+    if (subscription) void subscription.unsubscribe().catch(() => {});
+  }
+  private subscribeWeb() {
     this.valid();
     const url = new URL(resolveApiUrl(`${path}ws`), location.href);
     check(url.origin === location.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(url);
     this.ws = ws;
-    ws.onopen = () =>
+    ws.onopen = () => {
+      if (this.ws !== ws || this.signal.aborted) return;
+      this.retryAttempt = 0;
+      this.setStatus("online");
       ws.send(
         JSON.stringify({
           type: "subscribe",
@@ -335,52 +575,215 @@ export class ChatClient {
           after: this.history.state.cursor,
         }),
       );
-    ws.onmessage = ({ data }) => {
-      const frame: ChatWsDownlinkFrame = JSON.parse(data);
-      if (frame.type === "pong") return;
-      if (frame.type === "control_error" && frame.code === "UNAUTHORIZED") {
-        void resetHistory();
-        this.close();
-        this.error("会话或设备已失效");
-        return;
-      }
-      if (
-        frame.type === "chat_event" &&
-        BigInt(frame.event.eventSeq) <= BigInt(this.history.state.cursor)
-      )
-        return;
-      if (
-        frame.type === "chat_event" &&
-        frame.event.targetMessageId &&
-        ["message_recalled", "message_admin_deleted"].includes(frame.event.eventKind)
-      ) {
-        const id = frame.event.targetMessageId;
-        this.removals++;
-        if (this.earlier)
-          this.earlier.views = this.earlier.views.filter((v) => v.message.messageId !== id);
-        this.views = this.views.filter((v) => v.message.messageId !== id);
-        void this.history.forget(id);
-        this.render();
-      }
-      const rev = ++this.revision;
-      void this.exclusive(async () => {
-        if (frame.type === "control_error" && frame.code === "CURSOR_EXPIRED_RECALIBRATE")
-          await this.refresh(true);
-        else if (rev === this.revision) await this.refresh();
-      }).catch((e) => this.fail(e));
+      this.cursorRecalibrating = false;
     };
-    ws.onclose = () => {
-      if (!this.signal.aborted) this.retry = window.setTimeout(() => this.subscribe(), 1500);
+    ws.onmessage = ({ data }) => {
+      if (this.ws !== ws || this.signal.aborted) return;
+      if (typeof data !== "string") return;
+      this.handleFrameJson(data);
+    };
+    ws.onclose = (event) => {
+      if (this.ws !== ws) return;
+      this.ws = undefined;
+      if (this.signal.aborted || this.terminal) return;
+      this.handleSocketClosed(event.code, event.reason);
     };
   }
+  private async subscribe() {
+    this.valid();
+    const host = currentNativeHost();
+    if (!host) {
+      this.subscribeWeb();
+      return;
+    }
+    this.releaseNative();
+    const snapshot = await host.getConnectionSnapshot();
+    const g = snapshot.connectionGeneration;
+    this.valid();
+    const handle = await host.subscribeHostEvents(g, (event) => {
+      if (this.signal.aborted || this.terminal) return;
+      if (event.kind === "chat_ws_frame") {
+        if (event.generation !== g) return;
+        const socket = this.nativeSocket;
+        if (!socket || socket.id !== event.socketId || socket.generation !== g) return;
+        this.handleFrameJson(event.payloadJson);
+      } else if (event.kind === "chat_ws_closed") {
+        if (event.generation !== g) return;
+        const socket = this.nativeSocket;
+        if (!socket || socket.id !== event.socketId || socket.generation !== g) return;
+        this.nativeSocket = undefined;
+        this.handleSocketClosed(event.code, event.reason);
+      }
+    });
+    if (this.signal.aborted || this.terminal) {
+      void host.unsubscribeHostEvents(handle.subscriptionId, g).catch(() => {});
+      this.valid();
+    }
+    this.nativeSubscription = {
+      id: handle.subscriptionId,
+      generation: g,
+      unsubscribe: () => host.unsubscribeHostEvents(handle.subscriptionId, g),
+    };
+    this.valid();
+    const opened = await host.openChatSocket(g, this.history.state.cursor);
+    if (this.signal.aborted || this.terminal) {
+      void host.closeChatSocket(opened.socketId, g).catch(() => {});
+      this.valid();
+    }
+    this.valid();
+    this.nativeSocket = {
+      id: opened.socketId,
+      generation: g,
+      close: () => host.closeChatSocket(opened.socketId, g),
+    };
+    await host.sendChatSocket(
+      opened.socketId,
+      g,
+      JSON.stringify({
+        type: "subscribe",
+        deviceId: this.device.deviceId,
+        after: this.history.state.cursor,
+      }),
+    );
+    this.valid();
+    this.retryAttempt = 0;
+    this.setStatus("online");
+    this.cursorRecalibrating = false;
+  }
+  private handleFrameJson(payload: string) {
+    let frame: ChatWsDownlinkFrame;
+    try {
+      frame = JSON.parse(payload) as ChatWsDownlinkFrame;
+    } catch {
+      this.fail(new Error("聊天消息格式无效"));
+      return;
+    }
+    this.handleFrame(frame);
+  }
+  private handleFrame(frame: ChatWsDownlinkFrame) {
+    if (this.signal.aborted || this.terminal) return;
+    if (frame.type === "pong") return;
+    if (frame.type === "control_error") {
+      const code = String((frame as { code?: unknown }).code ?? "");
+      const message = String((frame as { message?: unknown }).message ?? "");
+      if (code === "CURSOR_EXPIRED_RECALIBRATE") {
+        this.cursorRecalibrating = true;
+      } else if (
+        code === "DEVICE_REVOKED" ||
+        code.endsWith("_REVOKED") ||
+        message === "DEVICE_REVOKED"
+      ) {
+        this.deviceRevoked = true;
+        this.terminate("本设备已被吊销", true);
+        return;
+      } else if (code === "UNAUTHORIZED" || code === "FORBIDDEN") {
+        this.terminate("会话或设备已失效", true);
+        return;
+      }
+    }
+    if (
+      frame.type === "chat_event" &&
+      BigInt(frame.event.eventSeq) <= BigInt(this.history.state.cursor)
+    )
+      return;
+    if (
+      frame.type === "chat_event" &&
+      frame.event.targetMessageId &&
+      ["message_recalled", "message_admin_deleted"].includes(frame.event.eventKind)
+    ) {
+      const id = frame.event.targetMessageId;
+      this.removals++;
+      if (this.earlier)
+        this.earlier.views = this.earlier.views.filter((v) => v.message.messageId !== id);
+      this.views = this.views.filter((v) => v.message.messageId !== id);
+      void this.history.forget(id);
+      this.render();
+    }
+    const rev = ++this.revision;
+    void this.exclusive(async () => {
+      if (frame.type === "control_error" && frame.code === "CURSOR_EXPIRED_RECALIBRATE")
+        await this.refresh(true);
+      else if (rev === this.revision) await this.refresh();
+    }).catch((e) => this.fail(e));
+  }
+  private scheduleReconnect() {
+    if (this.signal.aborted || this.terminal) return;
+    this.setStatus("reconnecting");
+    const delay = reconnectDelays[Math.min(this.retryAttempt, reconnectDelays.length - 1)] ?? 15000;
+    this.retryAttempt++;
+    clearTimeout(this.retry);
+    this.retry = window.setTimeout(() => {
+      this.retry = undefined;
+      if (this.signal.aborted || this.terminal) return;
+      void this.exclusive(async () => {
+        if (!this.signal.aborted && !this.terminal) await this.subscribe();
+      }).catch((error) => this.handleReconnectFailure(error));
+    }, delay);
+  }
+  private handleReconnectFailure(error: unknown) {
+    if (this.signal.aborted || this.terminal) return;
+    const message = errorMessage(error);
+    if (isFatalChatError(error)) {
+      this.terminate(message, true);
+      return;
+    }
+    this.error(message);
+    this.scheduleReconnect();
+  }
+  private handleSocketClosed(code: number, reason: string) {
+    if (this.signal.aborted || this.terminal) return;
+    if (code === 4001 || code === 4401 || code === 4403) {
+      this.terminate("会话或设备已失效", true);
+      return;
+    }
+    if (code === 1008) {
+      if (
+        !this.cursorRecalibrating &&
+        (this.deviceRevoked ||
+          (/device_revoked|revok|吊销/i.test(reason) &&
+            !/CURSOR_EXPIRED_RECALIBRATE/i.test(reason)))
+      ) {
+        this.terminate("本设备已被吊销", true);
+        return;
+      }
+      this.scheduleReconnect();
+      return;
+    }
+    this.scheduleReconnect();
+  }
   private fail(e: unknown) {
-    if (!this.signal.aborted) this.error(e instanceof Error ? e.message : "聊天连接不可用");
+    if (this.signal.aborted) return;
+    const message = errorMessage(e);
+    if (isFatalChatError(e)) {
+      this.terminate(message, true);
+      return;
+    }
+    this.setStatus("error", message);
+    this.error(message);
   }
   async sync() {
     return this.exclusive(() => this.refresh());
   }
+  async acknowledge() {
+    if (this.notice) await this.history.markNotice(this.notice.id + this.notice.status);
+    this.notice = undefined;
+    this.render();
+  }
   async revoke(id: string) {
-    await this.request(`devices/${id}/revoke`, {});
+    const self = id === this.device.deviceId;
+    try {
+      await this.deviceOperation("revoke", id);
+    } catch (error) {
+      // The signed roster or revocation frame may arrive before the HTTP
+      // acknowledgement and abort the request. A disconnect alone is insufficient.
+      if (!self || !this.deviceRevoked) throw error;
+    }
+    if (self) {
+      await this.history.forgetDevice();
+      this.terminate("已移除此设备，本机聊天密钥已删除", false);
+      return;
+    }
+    await this.listDevices();
     await this.sync();
   }
   async action(id: string, op: string, active?: boolean) {
@@ -449,6 +852,136 @@ export class ChatClient {
     for (let n = 0; n < envelopes.length; n += 128)
       await this.request("sender-keys", envelopes.slice(n, n + 128));
   }
+  outbox: Outgoing[] = [];
+  private writing = Promise.resolve();
+  private draining = false;
+  private resendTimer?: number;
+  enqueue(payload: Plain, files: File[]) {
+    this.valid();
+    const total =
+      files.reduce((n, f) => n + f.size, 0) +
+      this.outbox.flatMap((r) => r.files).reduce((n, f) => n + f.size, 0);
+    if (this.outbox.length >= 50 || total > 64 * 1024 * 1024)
+      throw new Error("待发队列已满，请先处理未发送的消息");
+    const row: Outgoing = {
+      id: `${String(Date.now()).padStart(14, "0")}-${String(this.outbox.length).padStart(3, "0")}-${crypto.randomUUID()}`,
+      payload,
+      files: [...files],
+      saved: false,
+      status: "暂存中",
+      tries: 0,
+    };
+    this.outbox.push(row);
+    this.render();
+    this.stage(row);
+  }
+  private stage(row: Outgoing) {
+    this.writing = this.writing
+      .then(async () => {
+        this.valid();
+        await this.history.stage(row.id, row.payload, row.files);
+        row.saved = true;
+        row.storageHold = false;
+        row.status = "排队中";
+        this.render();
+        void this.drain();
+      })
+      .catch(() => {
+        row.status = "发送失败";
+        this.render();
+      });
+  }
+  retryItem(row: Outgoing) {
+    if (row.status !== "发送失败") return;
+    row.tries = 0;
+    if (row.storageHold) row.saved = false;
+    row.status = row.saved ? "排队中" : "暂存中";
+    this.render();
+    if (row.saved) void this.drain();
+    else this.stage(row);
+  }
+  async discard(row: Outgoing) {
+    if (row.status !== "发送失败") return;
+    await this.exclusive(async () => {
+      if (this.history.state.pending?.id === row.id)
+        throw new Error("服务器尚未确认，请先重试以核对发送结果");
+      await this.history.forgetStaged(row.id);
+      this.outbox = this.outbox.filter((x) => x !== row);
+      this.render();
+    });
+    void this.drain();
+  }
+  private async drain() {
+    if (this.draining || this.signal.aborted || this.resendTimer) return;
+    this.draining = true;
+    try {
+      while (this.outbox.length) {
+        // An unacknowledged encrypted body always wins. A rejected upload
+        // precedes ratchet advancement and can safely wait for manual retry.
+        const pending = this.history.state.pending?.id;
+        const row =
+          (pending && this.outbox.find((x) => x.id === pending)) ||
+          this.outbox.find((x) => !x.storageHold || !x.saved);
+        if (!row || !row.saved || row.status === "发送失败") return;
+        row.status = "发送中";
+        this.render();
+        try {
+          await this.send(row.payload, row.files, row.id);
+          this.outbox = this.outbox.filter((item) => item !== row);
+          this.render();
+        } catch (e) {
+          if (this.signal.aborted) return;
+          if (e instanceof UploadRejected || capacityFailure(e)) {
+            // Never restage an acknowledged ciphertext after a refresh failure.
+            if (!(await this.history.hasStaged(row.id))) {
+              this.outbox = this.outbox.filter((item) => item !== row);
+              this.render();
+              continue;
+            }
+            const blocked = !!this.history.state.pending;
+            if (!blocked && !(e instanceof UploadRejected)) {
+              row.status = "发送失败";
+              this.error("服务器存储空间不足，请稍后手动重试。");
+              this.render();
+              return;
+            }
+            try {
+              await this.history.stage(row.id, row.payload, row.files, true);
+              row.storageHold = true;
+            } catch {
+              row.status = "发送失败";
+              this.error("无法保存暂停状态，请检查本机空间。");
+              this.render();
+              return;
+            }
+            row.status = "发送失败";
+            this.render();
+            if (blocked) return;
+            continue;
+          }
+          const transient =
+            !(e instanceof DaydreamApiError) ||
+            e.status >= 500 ||
+            e.status === 429 ||
+            e.status === 408;
+          if (transient && ++row.tries <= 4) {
+            row.status = "等待连接";
+            this.resendTimer = window.setTimeout(
+              () => {
+                this.resendTimer = undefined;
+                void this.drain();
+              },
+              1000 * 2 ** (row.tries - 1),
+            );
+          } else row.status = "发送失败";
+          this.render();
+          return;
+        }
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
   private async commit() {
     const h = this.history;
     const p = h.state.pending;
@@ -457,7 +990,13 @@ export class ChatClient {
     try {
       result = await this.request<Receipt>("messages", JSON.parse(p.body));
     } catch (e) {
-      if ((e as { status?: number }).status) {
+      if (
+        typeof DaydreamApiError === "function" &&
+        e instanceof DaydreamApiError &&
+        e.status >= 400 &&
+        e.status < 500 &&
+        ![408, 429].includes(e.status)
+      ) {
         h.state.pending = undefined;
         await h.save();
       }
@@ -465,16 +1004,23 @@ export class ChatClient {
     }
     await h.cache(result.messageId, p.view, p.id);
     h.state.pending = undefined;
-    await h.save();
+    await h.save(p.id);
     await this.refresh();
     return result;
   }
-  async send(payload: Plain, files: File[] = []) {
+  async send(payload: Plain, files?: File[]): Promise<Receipt>;
+  async send(payload: Plain, files: File[], queuedId: string): Promise<Receipt | undefined>;
+  async send(payload: Plain, files: File[] = [], queuedId?: string) {
     let clear = payload;
     const encrypted = await prepare(files);
     return this.exclusive(async () => {
       const h = this.history;
-      if (h.state.pending) await this.commit();
+      if (queuedId && !(await h.hasStaged(queuedId))) return;
+      if (h.state.pending) {
+        const same = queuedId === h.state.pending.id;
+        const receipt = await this.commit();
+        if (same) return receipt;
+      }
       if (clear.kind === "text" && encrypted.length) {
         const attachments = [];
         for (const { request, describe } of encrypted)
@@ -484,7 +1030,10 @@ export class ChatClient {
                 "media/upload",
                 undefined,
                 request,
-              ),
+              ).catch((error: unknown) => {
+                if (queuedId && capacityFailure(error)) throw new UploadRejected();
+                throw error;
+              }),
             ),
           );
         clear = { ...clear, attachments };
@@ -495,7 +1044,7 @@ export class ChatClient {
       const r = h.chain(device) ?? new Ratchet(random());
       await h.advance(device, r);
       await this.distribute(mail, r);
-      const id = crypto.randomUUID();
+      const id = queuedId ?? crypto.randomUUID();
       const aad = messageAad(this.device.instanceId, this.device.userId, {
         senderDeviceId: device,
         channelEpochId: mail.epoch,
@@ -547,11 +1096,19 @@ export class ChatClient {
       this.render();
     });
   }
+  private backupSession() {
+    return {
+      userId: this.session.userId,
+      instanceId: this.session.instanceId,
+      csrf: this.session.csrf ?? "",
+      admin: this.session.admin,
+    };
+  }
   async backup(pass: string) {
     const clear = (this.earlier?.views ?? this.views).flatMap((v) =>
       v.clear ? [[v.message.messageId, v.clear] as [string, Plain]] : [],
     );
-    const { header, parts } = await archive(this.session, pass, clear);
+    const { header, parts } = await archive(this.backupSession(), pass, clear);
     for (const part of parts)
       await this.request("backups", { archiveId: header.archiveId, ...part });
     await this.request("backups", { ...header, part: 0, parts: parts.length });
@@ -563,7 +1120,7 @@ export class ChatClient {
   async unlock(pass: string, archiveId?: string) {
     const list = await this.listBackups();
     const headers = archiveId ? list.filter((h) => h.archiveId === archiveId) : list;
-    const recovered = await restore(this.session, pass, headers, (id) =>
+    const recovered = await restore(this.backupSession(), pass, headers, (id) =>
       this.request(`backups/${id}`),
     );
     return this.exclusive(async () => {
@@ -604,14 +1161,35 @@ export class ChatClient {
     });
   }
   close() {
+    clearInterval(this.watchDevices);
+    clearTimeout(this.resendTimer);
+    this.outbox = [];
     this.controller.abort();
-    this.unsubscribe?.();
-    this.ws?.close();
     clearTimeout(this.retry);
+    this.retry = undefined;
+    const ws = this.ws;
+    this.ws = undefined;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        // The socket may already be closed.
+      }
+    }
+    this.releaseNative();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     this.cacheVersion++;
     this.history?.dispose();
     this.earlier = undefined;
     this.views = [];
+    if (this.status !== "error") {
+      this.status = "offline";
+      this.statusError = undefined;
+    }
     this.render();
   }
 }

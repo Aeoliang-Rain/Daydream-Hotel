@@ -1,0 +1,372 @@
+import { strict as assert } from "node:assert";
+import { spawn } from "node:child_process";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  randomUUID as uuid,
+} from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+const dbUrl = process.env.TEST_DATABASE_URL;
+assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
+const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
+const binaries = resolve(process.argv[2]);
+const children = [];
+const preview = process.argv[3] === "--preview";
+const selected = preview ? (process.argv[4] ?? "traveler") : "traveler";
+const ports = new Map([
+  ["traveler", 4931],
+  ["studio", 4932],
+  ["admin", 4933],
+]);
+assert(ports.has(selected));
+const app = preview ? "http://127.0.0.1:5173" : "http://127.0.0.1:48543";
+const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
+let vite;
+const hotel = "http://127.0.0.1:48541";
+const issuer = "http://127.0.0.1:48542";
+const db = new pg.Client({ connectionString: dbUrl });
+const instance = uuid();
+const keys = Object.fromEntries(
+  ["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
+);
+const builder = generateKeyPairSync("ed25519");
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const enc = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
+let auth;
+const oidc = createServer(async (req, res) => {
+  if (preview && req.url.startsWith("/auth?")) {
+    const params = new URL(req.url, issuer).searchParams;
+    if (
+      params.get("redirect_uri") !== `${app}/client/callback` ||
+      params.get("client_id") !== "demo"
+    )
+      return res.writeHead(400).end();
+    auth = params;
+    const back = new URL("/client/callback", app);
+    back.searchParams.set("state", auth.get("state"));
+    back.searchParams.set("code", "synthetic");
+    return res.writeHead(303, { location: back.href }).end();
+  }
+  if (req.url === "/jwks")
+    return res.end(
+      JSON.stringify({
+        keys: [{ kid: "test", alg: "RS256", use: "sig", ...publicKey.export({ format: "jwk" }) }],
+      }),
+    );
+  if (req.url !== "/token") return res.writeHead(404).end();
+  let b = "";
+  for await (const chunk of req) b += chunk;
+  const data = new URLSearchParams(b);
+  assert.equal(data.get("code"), "synthetic");
+  assert.equal(
+    createHash("sha256").update(data.get("code_verifier")).digest("base64url"),
+    auth.get("code_challenge"),
+  );
+  const now = Math.floor(Date.now() / 1000);
+  const head = `${enc({ alg: "RS256", kid: "test" })}.${enc({
+    iss: issuer,
+    aud: "demo",
+    sub: "alice",
+    iat: now,
+    exp: now + 300,
+    nonce: auth.get("nonce"),
+    auth_time: now,
+  })}`;
+  res.end(
+    JSON.stringify({
+      id_token: `${head}.${sign("RSA-SHA256", Buffer.from(head), privateKey).toString("base64url")}`,
+    }),
+  );
+});
+async function run(name, bind, env, health) {
+  const child = spawn(join(binaries, name + (process.platform === "win32" ? ".exe" : "")), [], {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TMP: root,
+      TEMP: root,
+      HOTEL_ID: instance,
+      HOTEL_BIND: bind.slice(7),
+      ...env,
+    },
+    stdio: "inherit",
+    windowsHide: true,
+  });
+  children.push(child);
+  for (let i = 0; i < 100; i++) {
+    if (child.exitCode !== null) throw Error(`${name} failed`);
+    if (
+      await fetch(bind + health)
+        .then((r) => r.ok)
+        .catch(() => false)
+    )
+      return;
+    await delay(100);
+  }
+  throw Error("startup timed out");
+}
+async function rpc(
+  command,
+  data = {},
+  product = "traveler",
+  status = 200,
+  subject = "alice",
+  key = keys[product],
+) {
+  const r = await fetch(`${hotel}/v2`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-hotel-key": key },
+    body: JSON.stringify({
+      subject,
+      authenticated: Math.floor(Date.now() / 1000),
+      command,
+      data,
+      product,
+      instance,
+    }),
+  });
+  const value = await r.json();
+  assert.equal(r.status, status, `${command} ${JSON.stringify(value)}`);
+  return value;
+}
+try {
+  await db.connect();
+  const schema = `it_${randomBytes(8).toString("hex")}`;
+  await db.query(`CREATE SCHEMA ${schema}`);
+  await db.query(`SET search_path=${schema}`);
+  const url = new URL(dbUrl);
+  url.searchParams.set("options", `-csearch_path=${schema}`);
+  await run(
+    "hotel",
+    hotel,
+    {
+      DATABASE_URL: url.href,
+      KEY_ADMIN: keys.admin,
+      BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
+      KEY_STUDIO: keys.studio,
+      KEY_TRAVELER: keys.traveler,
+    },
+    "/ready",
+  );
+  await db.query(
+    "insert into traveler(subject,name,operator,creator) values ('alice','旅者',true,true),('bob','Bob',false,false)",
+  );
+  await rpc("me", {}, "admin", 403, "bob");
+  await rpc("me", {}, "admin", 403, "alice", keys.traveler);
+  await rpc("storage", {}, "traveler", 403);
+  const { id: dream } = await rpc(
+    "create",
+    {
+      slug: "book",
+      summary: "阅读",
+      category: "书籍",
+      title: "书库",
+      source: "https://github.com/example/book",
+    },
+    "studio",
+  );
+  const manifest = {
+    books: [{ author: "作者", title: "书" }],
+    format: "daydream.library/1",
+    sdk: 4,
+    version: "1.0.0",
+  };
+  const digest = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  const revision = "a".repeat(40);
+  const version = "1.0.0";
+  await rpc("queue", { dream, revision }, "studio");
+  await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
+  await db.query(
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
+    [dream, digest, version, revision, manifest, Buffer.alloc(64)],
+  );
+  await db.query("update build_job set status='verified',digest=$1", [digest]);
+  await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
+  const signature = sign(
+    null,
+    Buffer.from(
+      ["ddh-library-v1", instance, dream, revision, "https://github.com/example/book", digest].join(
+        "\n",
+      ),
+    ),
+    builder.privateKey,
+  );
+  await db.query("update edition set signature=$1 where dream_id=$2", [signature, dream]);
+  await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
+  assert.equal((await rpc("catalog")).length, 1);
+  await rpc("favorites", { ids: [dream], revision: 0 });
+  await rpc("favorites", { ids: [], revision: 0 }, "traveler", 409);
+  await rpc("review", { dream, score: 4, text: "好" });
+  assert.equal((await rpc("reviews", { dream }))[0].score, 4);
+  const data = {
+    dream,
+    version,
+    sdk: 4,
+    digest,
+    epoch: 1,
+    key: "book",
+    value: "A",
+    revision: 0,
+    request: uuid(),
+  };
+  await rpc("write", data, "traveler", 403);
+  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  assert.deepEqual((await rpc("open", data)).result, manifest);
+  assert.equal((await rpc("catalog"))[0].online, 1);
+  await rpc("revoke", { dream, cap: "open" });
+  await rpc("open", data, "traveler", 403);
+  await rpc("read", data, "traveler", 403);
+  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  await db.query("update edition set manifest='{}'");
+  await rpc("read", data, "traveler", 400);
+  await db.query("update edition set manifest=$1", [manifest]);
+  const r = await rpc("write", data);
+  assert.deepEqual(await rpc("write", data), r);
+  await rpc("write", { ...data, value: "X" }, "traveler", 409);
+  const point = (await rpc("checkpoint", {}, "admin")).point;
+  await rpc("write", { ...data, revision: r.result.revision, request: uuid(), value: "B" });
+  const scope = { scope: "hotel", point, confirmScope: "hotel" };
+  await rpc("inspect", scope, "studio", 403);
+  const first = await rpc("inspect", scope, "admin");
+  const who = (await rpc("me")).id;
+  const scoped = { ...scope, scope: "traveler", confirmScope: "traveler", traveler: who };
+  await rpc("restore", { ...scoped, confirm: first.plan }, "admin", 409);
+  await db.query("UPDATE restore_review SET expires=now()-interval '1 second'");
+  await rpc("restore", { ...scope, confirm: first.plan }, "admin", 409);
+  const replaced = await rpc("inspect", scope, "admin");
+  const plan = await rpc("inspect", scope, "admin");
+  assert.notEqual(replaced.plan, plan.plan);
+  await rpc("restore", { ...scope, confirm: replaced.plan }, "admin", 409);
+  assert.equal(plan.changes, 1);
+  await rpc("restore", scope, "admin", 409);
+  await rpc("restore", { ...scope, confirm: plan.plan }, "admin");
+  await rpc("restore", { ...scope, confirm: plan.plan }, "admin", 409);
+  const empty = await rpc("inspect", scope, "admin");
+  await rpc("restore", { ...scope, confirm: empty.plan }, "admin", 409);
+  await rpc("read", data, "traveler", 409);
+  data.epoch = 2;
+  const restored = (await rpc("read", data)).result;
+  assert.equal(restored.value, "A");
+  const bob = { ...data, request: uuid(), value: "untouched" };
+  for (const cap of ["open", "read", "write"])
+    await rpc("grant", { dream, cap }, "traveler", 200, "bob");
+  await rpc("write", bob, "traveler", 200, "bob");
+  await rpc("write", { ...data, revision: restored.revision, request: uuid(), value: "C" });
+  const single = await rpc("inspect", scoped, "admin");
+  assert.equal(single.changes, 1);
+  await rpc("restore", { ...scoped, confirm: single.plan }, "admin");
+  data.epoch = 3;
+  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, "untouched");
+  const owned = { scope: "dream", confirmScope: "dream", dream, point };
+  const appPlan = await rpc("inspect", owned, "studio");
+  assert.equal(appPlan.changes, 1);
+  await rpc("restore", { ...owned, confirm: appPlan.plan }, "studio");
+  data.epoch = 4;
+  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, null);
+  const prior = (await rpc("read", data)).result;
+  assert.equal(prior.value, "A");
+  console.log(
+    "Recovery: scope, expiry, replacement, single-use, empty, traveler isolation and creator restoration OK",
+  );
+  await rpc("delete", { ...data, revision: prior.revision, request: uuid() });
+  assert.equal((await rpc("inspect", scope, "admin")).changes, 0);
+  await db.query("update edition set revoked=true");
+  await rpc("read", data, "traveler", 410);
+  console.log(
+    "PG: isolation, ACL, publication, optimistic writes, replay, rollback, deletion, revocation OK",
+  );
+  oidc.listen(48542, "127.0.0.1");
+  await once(oidc, "listening");
+  writeFileSync(join(root, "index.html"), `<html data-product="${selected}"></html>`);
+  await run(
+    selected,
+    backend,
+    {
+      ENABLE_WEB: "1",
+      CLIENT_KEY: keys[selected],
+      WEB_ROOT: root,
+      PUBLIC_ORIGIN: app,
+      HOTEL_ENTRY: hotel,
+      OIDC_CLIENT: "demo",
+      OIDC_NATIVE_CLIENT: "desktop",
+      OIDC_ISSUER: issuer,
+      OIDC_AUTHORIZE: `${issuer}/auth`,
+      OIDC_TOKEN: `${issuer}/token`,
+      OIDC_JWKS: `${issuer}/jwks`,
+    },
+    "/client/info",
+  );
+  if (preview) {
+    await db.query("update edition set revoked=false");
+    await rpc("revoke", { dream, cap: "open" });
+    const { createRequire } = await import("node:module");
+    const web = createRequire(new URL("../apps/web/package.json", import.meta.url));
+    const { createServer } = await import("node:url").then(
+      (m) => import(m.pathToFileURL(web.resolve("vite")).href),
+    );
+    process.env.VITE_PRODUCT = selected;
+    vite = await createServer({
+      configFile: resolve("apps/web/v2/vite.config.mjs"),
+      server: { port: 5173, strictPort: true, host: "127.0.0.1" },
+    });
+    await vite.listen();
+    console.log(
+      "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/?inspect=1 · press Enter to stop",
+    );
+    await once(process.stdin, "data");
+    process.stdin.destroy();
+  } else {
+    const post = (cmd, cookie = "", origin = app) =>
+      fetch(`${app}/client/${cmd}`, {
+        method: "POST",
+        headers: { cookie, origin, "x-daydream": "4", "content-type": "application/json" },
+        body: JSON.stringify({ command: "me", subject: "bob" }),
+      });
+    assert.equal((await post("login", "", "https://other.invalid")).status, 403);
+    const native = async (port) =>
+      fetch(`${app}/client/login`, {
+        method: "POST",
+        headers: { origin: app, "x-daydream": "4", "x-loopback-port": port },
+      });
+    assert.equal((await native("80")).status, 400);
+    const options = new URL((await (await native("50001")).json()).authorize).searchParams;
+    assert.equal(options.get("redirect_uri"), "http://127.0.0.1:50001/client/callback");
+    assert.equal(options.get("client_id"), "desktop");
+    const login = await post("login");
+    auth = new URL((await login.json()).authorize).searchParams;
+    const cookie = login.headers.getSetCookie()[0].split(";")[0];
+    const cb = () =>
+      fetch(`${app}/client/callback?state=${auth.get("state")}&code=synthetic`, {
+        redirect: "manual",
+        headers: { cookie },
+      });
+    const result = await cb();
+    assert.equal(result.status, 303);
+    assert.equal((await cb()).status, 401);
+    const session = result.headers.getSetCookie()[0].split(";")[0];
+    assert.equal((await (await post("rpc", session)).json()).name, "旅者");
+    assert.equal((await post("logout", session)).status, 200);
+    assert.equal((await post("rpc", session)).status, 401);
+    console.log(
+      "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",
+    );
+  }
+} finally {
+  if (vite) await vite.close();
+  for (const child of children.reverse())
+    if (child.exitCode === null) {
+      child.kill();
+      await once(child, "exit");
+    }
+  oidc.close();
+  await db.end();
+}

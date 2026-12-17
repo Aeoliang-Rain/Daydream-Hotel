@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { CatalogRootKeyPin } from "@daydream/contracts";
 import { and, eq, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { getCookie } from "hono/cookie";
@@ -16,6 +17,7 @@ import {
 } from "../../lib/auth.js";
 import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
+import { deleteSessionByDigest, deleteSessionById } from "../../lib/session-cleanup.js";
 import type { ApiEnv } from "../../types.js";
 import {
   authEndpoint,
@@ -33,14 +35,7 @@ import {
 type C = Context<ApiEnv>;
 const callback = (c: C) => `${c.get("config").platformOrigin}/api/v1/auth/oidc/callback`;
 type Meta = Awaited<ReturnType<typeof discover>>;
-async function exchange(
-  c: C,
-  meta: Meta,
-  idToken: string,
-  accessToken: string,
-  nonce?: string,
-  invite?: string | null,
-) {
+async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, nonce?: string) {
   const config = c.get("config");
   const instanceId = config.instanceId;
   const isWeb = nonce !== undefined;
@@ -80,46 +75,33 @@ async function exchange(
       )
         throw new AppException("NATIVE_PROOF_REPLAYED", "此证明已使用");
     }
-    if (invite || !u) {
+    if (!u) {
       if (config.registrationPolicy === "closed")
         throw new AppException("FORBIDDEN_ROLE", "注册已关闭");
-      if (config.registrationPolicy === "invite_only" || invite) {
-        if (
-          !invite ||
-          !(await first(
-            tx,
-            sql`UPDATE invites SET consumed_at=clock_timestamp()
- WHERE instance_id=${instanceId} AND token_digest=${invite} AND target_hint=${oidcSubject}
- AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>clock_timestamp() RETURNING invite_id`,
-          ))
-        )
-          throw new AppException("INVITE_TARGET_MISMATCH", "邀请无效或身份不符");
-      }
-      if (!u) {
-        const username = `u_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
-        const displayName =
-          typeof id.name === "string" && id.name.trim()
-            ? Array.from(id.name.trim()).slice(0, 48).join("")
-            : username;
-        [u] = await tx
-          .insert(users)
-          .values({
-            username,
-            displayName,
-            email: `${username}@users.invalid`,
-            emailVerified: false,
-            instanceId,
-            oidcSubject,
-            oidcIssuer,
-          })
-          .returning();
-      }
+      if (config.registrationPolicy !== "open")
+        throw new AppException("INVITE_TARGET_MISMATCH", "请先完成受邀注册");
+      const username = `u_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+      const displayName =
+        typeof id.name === "string" && id.name.trim()
+          ? Array.from(id.name.trim()).slice(0, 48).join("")
+          : username;
+      [u] = await tx
+        .insert(users)
+        .values({
+          username,
+          displayName,
+          email: `${username}@users.invalid`,
+          emailVerified: false,
+          instanceId,
+          oidcSubject,
+          oidcIssuer,
+        })
+        .returning();
     }
     if (!u) throw rejected();
     const token = randomToken();
     const previous = getCookie(c, sessionCookie);
-    if (isWeb && previous)
-      await tx.delete(sessions).where(eq(sessions.tokenDigest, digest(previous)));
+    if (isWeb && previous) await deleteSessionByDigest(tx, digest(previous));
     const [s] = await tx
       .insert(sessions)
       .values({
@@ -149,16 +131,27 @@ async function exchange(
     };
   });
 }
-export function createOidcModule() {
+export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   const r = createOpenApiRouter();
   r.get("/auth/instance", (c) => {
-    const { instanceId, platformOrigin, gitOrigin, authOrigin, oidcIssuerUrl, registrationPolicy } =
-      c.get("config");
+    const {
+      instanceId,
+      platformOrigin,
+      gitOrigin,
+      authOrigin,
+      oidcIssuerUrl,
+      registrationPolicy,
+      customHeaders,
+    } = c.get("config");
     return ok(c, {
       instanceId,
       services: { platformOrigin, gitOrigin, authOrigin },
       oidcIssuerUrl,
       registrationPolicy,
+      ...(customHeaders !== undefined ? { customHeaders } : {}),
+      catalog: options?.catalogPin
+        ? { enabled: true as const, rootPublicKey: options.catalogPin }
+        : { enabled: false as const },
     });
   });
   r.get("/auth/oidc/login", async (c) => {
@@ -167,9 +160,9 @@ export function createOidcModule() {
     const state = randomToken();
     const nonce = randomToken();
     const binding = randomToken();
-    const invite = c.req.query("invite");
-    if (invite && config.registrationPolicy === "closed")
-      throw new AppException("INVITE_INVALID", "注册已关闭");
+    if (c.req.query("invite") !== undefined)
+      throw new AppException("INVITE_INVALID", "请通过受邀注册使用邀请码");
+    c.header("Cache-Control", "no-store");
     const verifier = mac(config.authSecret, `pkce:${binding}${state}`);
     const target = new URL(meta.authorization_endpoint);
     target.search = new URLSearchParams({
@@ -185,53 +178,63 @@ export function createOidcModule() {
     await c
       .get("db")
       .execute(
-        sql`INSERT INTO oidc_transactions VALUES(${digest(state)},${digest(binding)},${config.instanceId},${meta.issuer},${nonce},${invite ? digest(invite) : null},clock_timestamp()+interval '300 seconds')`,
+        sql`INSERT INTO oidc_transactions(state_digest,binding_digest,instance_id,oidc_issuer,nonce,expires_at) VALUES(${digest(state)},${digest(binding)},${config.instanceId},${meta.issuer},${nonce},clock_timestamp()+interval '300 seconds')`,
       );
     cookie(c, transactionCookie, binding, 300);
     return c.redirect(target.toString());
   });
   r.get("/auth/oidc/callback", async (c) => {
-    const config = c.get("config");
-    const binding = getCookie(c, transactionCookie);
-    const { state, code, iss } = c.req.query();
-    cookie(c, transactionCookie, "", 0);
-    if (!binding || !state) throw rejected();
-    const tx = await first<{ nonce: string; invite_digest: string | null }>(
-      c.get("db"),
-      sql`DELETE FROM oidc_transactions WHERE state_digest=${digest(state)}
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cache-Control", "no-store");
+    try {
+      const config = c.get("config");
+      const binding = getCookie(c, transactionCookie);
+      const { state, code, iss } = c.req.query();
+      cookie(c, transactionCookie, "", 0);
+      if (!binding || !state) throw rejected();
+      const tx = await first<{ nonce: string }>(
+        c.get("db"),
+        sql`DELETE FROM oidc_transactions WHERE state_digest=${digest(state)}
  AND binding_digest=${digest(binding)} AND instance_id=${config.instanceId} AND oidc_issuer=${config.oidcIssuerUrl} AND expires_at>clock_timestamp() RETURNING *`,
-    );
-    if (!tx || !code || (iss !== undefined && iss !== config.oidcIssuerUrl)) throw rejected();
-    const meta = await discover(config);
-    const pair = await request(authEndpoint(config, meta.token_endpoint), {
-      method: "POST",
-      headers: { authorization: basic(web, config.webClientSecret) },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        client_id: web,
-        redirect_uri: callback(c),
-        code_verifier: mac(config.authSecret, `pkce:${binding}${state}`),
-      }),
-    });
-    if (typeof pair.id_token !== "string" || typeof pair.access_token !== "string")
-      throw rejected();
-    const session = await exchange(
-      c,
-      meta,
-      pair.id_token,
-      pair.access_token,
-      tx.nonce,
-      tx.invite_digest,
-    );
-    renew(c, session.nativeSessionToken, session.expiresAt);
-    return c.redirect("/", 303);
+      );
+      if (tx && !code && c.req.query("error") === "access_denied") return c.redirect("/", 303);
+      if (!tx || !code || (iss !== undefined && iss !== config.oidcIssuerUrl)) throw rejected();
+      const meta = await discover(config);
+      const pair = await request(authEndpoint(config, meta.token_endpoint), {
+        method: "POST",
+        headers: { authorization: basic(web, config.webClientSecret) },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: web,
+          redirect_uri: callback(c),
+          code_verifier: mac(config.authSecret, `pkce:${binding}${state}`),
+        }),
+      });
+      if (typeof pair.id_token !== "string" || typeof pair.access_token !== "string")
+        throw rejected();
+      const session = await exchange(c, meta, pair.id_token, pair.access_token, tx.nonce);
+      renew(c, session.nativeSessionToken, session.expiresAt);
+      return c.redirect("/", 303);
+    } catch (error) {
+      if (!c.req.header("accept")?.includes("text/html")) throw error;
+      return c.redirect(
+        error instanceof AppException && error.code === "INVITE_TARGET_MISMATCH"
+          ? "/?login=invite"
+          : "/?login=retry",
+        303,
+      );
+    }
   });
   r.post("/auth/native/session", async (c) => {
     const config = c.get("config");
     const token = z.string().min(1).max(32768);
     const parsed = z
-      .object({ instanceId: z.literal(config.instanceId), idToken: token, accessToken: token })
+      .object({
+        instanceId: z.literal(config.instanceId),
+        idToken: token,
+        accessToken: token,
+      })
       .strict()
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success || c.req.header("authorization") !== undefined) throw rejected();
@@ -242,7 +245,7 @@ export function createOidcModule() {
   });
   r.post("/auth/logout", async (c) => {
     const s = c.get("session")!;
-    await c.get("db").delete(sessions).where(eq(sessions.id, s.id));
+    await c.get("db").transaction((tx) => deleteSessionById(tx, s.id));
     if (s.channel === "web_cookie") cookie(c, sessionCookie, "", 0);
     return ok(c, { loggedOut: true });
   });

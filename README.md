@@ -2,7 +2,7 @@
 
 Daydream Hotel 是可自托管的跨平台创意小程序平台。部署者运行独立的 Web 宿主、API 和 PostgreSQL 数据库。成员可使用通用存储、文件和互动接口。新安装的大堂为空，可在本地创建和预览小程序。
 
-阶段 0 通过邀请码注册，提供 Argon2id 口令登录和 WebAuthn Passkey。生产 Web 和可选 PWA 只使用安全 Cookie。独立 OIDC 与三态注册（开放、邀请、关闭）属于阶段 1 路线。
+本分支通过 OIDC 登录，支持关闭、受邀和公开注册。管理员可在设置中管理邀请及设备恢复。参考[运行与恢复指南](docs/operations.md)和[小程序开发指南](docs/03-miniapp-developer-guide.md)。
 
 ## 本地开发
 

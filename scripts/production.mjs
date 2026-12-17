@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
+  existsSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
@@ -185,6 +186,126 @@ export function expectedFiles() {
       if (entry.type === "symlink") {
         const resolved = posix.join(posix.dirname(name), entry.target);
         assert(resolved.startsWith("app/") && files.has(resolved), name);
+      }
+    return new Map([...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export function expectedBuilderFiles() {
+  assert(
+    process.platform === "linux" &&
+      process.arch === "x64" &&
+      process.report.getReport().header.glibcVersionRuntime,
+    "Release requires Linux x64 with glibc",
+  );
+  const tmp = mkdtempSync(join(tmpdir(), "builder-"));
+  try {
+    const manifests = [
+      "package.json",
+      "pnpm-workspace.yaml",
+      "pnpm-lock.yaml",
+      "packages/contracts/package.json",
+      "packages/sdk/package.json",
+      "packages/ui/package.json",
+      "apps/web/package.json",
+    ];
+    for (const path of manifests) cpSync(path, join(tmp, path));
+    const manager = process.env.npm_execpath ?? "pnpm";
+    const js = /\.[cm]?js$/.test(manager);
+    const run = (...args) =>
+      execFileSync(js ? process.execPath : manager, js ? [manager, ...args] : args, {
+        cwd: tmp,
+        encoding: "utf8",
+      });
+    assert.equal(
+      `pnpm@${run("--version").trim()}`,
+      JSON.parse(readFileSync("package.json")).packageManager,
+    );
+    run(
+      "install",
+      "--offline",
+      "--frozen-lockfile",
+      "--ignore-scripts",
+      "--config.package-import-method=copy",
+    );
+    checkNotices(tmp, false);
+    for (const path of [".modules.yaml", ".pnpm-workspace-state-v1.json"])
+      rmSync(join(tmp, "node_modules", path), { force: true });
+    const files = new Map();
+    for (const path of [
+      "opt",
+      "opt/daydream-builder",
+      "opt/daydream-builder/apps",
+      "opt/daydream-builder/apps/web",
+      "opt/daydream-builder/packages",
+      "opt/daydream-builder/packages/contracts",
+      "opt/daydream-builder/packages/sdk",
+      "opt/daydream-builder/packages/ui",
+      "opt/daydream-builder/packages/ui/src",
+      "opt/daydream-builder/scripts",
+      "opt/daydream-builder/deploy",
+      "opt/daydream-builder/deploy/forgejo",
+    ])
+      files.set(path, { type: "dir" });
+    const prefix = "opt/daydream-builder/";
+    const add = (root, rel) => {
+      const path = join(root, rel);
+      const name = `${prefix}${rel}`;
+      assert(!files.has(name));
+      const st = lstatSync(path);
+      if (st.isDirectory()) {
+        files.set(name, { type: "dir" });
+        for (const child of readdirSync(path).sort()) add(root, `${rel}/${child}`);
+      } else if (st.isSymbolicLink()) {
+        assert(root === tmp);
+        const target = readlinkSync(path);
+        assert(!posix.isAbsolute(target));
+        files.set(name, { type: "symlink", target });
+      } else {
+        assert(st.isFile());
+        files.set(name, {
+          type: "file",
+          sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
+        });
+      }
+    };
+    for (const root of [
+      "node_modules",
+      "apps/web/node_modules",
+      "packages/contracts/node_modules",
+      "packages/sdk/node_modules",
+      "packages/ui/node_modules",
+    ])
+      if (existsSync(join(tmp, root))) add(tmp, root);
+    for (const file of [
+      "package.json",
+      "apps/web/package.json",
+      "packages/contracts/package.json",
+      "packages/sdk/package.json",
+      "packages/ui/package.json",
+      "packages/contracts/dist",
+      "packages/sdk/dist",
+      "packages/ui/dist",
+      "packages/ui/src/theme.css",
+      "packages/ui/src/icons.tsx",
+      "packages/ui/src/overlays.tsx",
+      "packages/ui/src/primitives.tsx",
+      "scripts/box-policy.mjs",
+      "scripts/check-guards.mjs",
+      "scripts/plugin-build.mjs",
+      "deploy/forgejo/compile-miniapp.mjs",
+      "deploy/forgejo/materialize-deps.mjs",
+      "deploy/forgejo/wasi-compile.mjs",
+      "deploy/forgejo/release.yml",
+      "deploy/images.lock.json",
+    ])
+      add(".", file);
+    for (const [name, entry] of files)
+      if (entry.type === "symlink") {
+        const resolved = posix.join(posix.dirname(name), entry.target);
+        assert(resolved.startsWith(prefix) && files.has(resolved), name);
       }
     return new Map([...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   } finally {

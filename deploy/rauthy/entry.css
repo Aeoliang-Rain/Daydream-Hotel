@@ -1,0 +1,733 @@
+/* Shared by the application and the isolated identity provider. */
+@import "./gate/layout.css";
+body:has(main.public-page) {
+  margin: 0 !important;
+  background: #14193a !important;
+}
+html:has(.moon-gate),
+body:has(.moon-gate) {
+  margin: 0;
+  overflow: auto;
+}
+.moon-gate {
+  --face: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --button: linear-gradient(113deg, #574ba9, #6453bd 56%, #4b5ba4);
+  --label: #272c58;
+  --muted: #555d82;
+  --accent: #5346ae;
+  --line: #b7bedb;
+  --surface: #ffffffea;
+  --hover: #6253be16;
+  --on: #fff;
+  --danger: #a32345;
+  --touch: 44px;
+  --control: 48px;
+  --gutter: 24px;
+  --hint: 104px;
+  position: relative;
+  isolation: isolate;
+  font: 400 16px / 1.5 var(--face);
+  letter-spacing: normal;
+  color: var(--label);
+  margin: 0;
+  width: 100%;
+  max-width: none;
+  min-height: 100vh;
+  min-height: 100svh;
+  background: #14193a;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+.moon-gate * {
+  box-sizing: border-box;
+}
+.moon-gate :is(.moon-panel, .page-column) {
+  min-width: 0;
+  z-index: 1;
+  flex: none;
+}
+.moon-gate .moon-view {
+  position: fixed;
+  z-index: 0;
+}
+.moon-gate :where(.gate-brand) :where(h1, p),
+.gate-title h2,
+.moon-gate .moon-form {
+  margin: 0;
+}
+.moon-gate [hidden] {
+  display: none !important;
+}
+.moon-gate .gate-motion,
+.moon-gate .identity-back,
+.moon-gate .moon-foot button,
+.moon-gate .gate-title button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch);
+  min-height: var(--touch);
+  height: auto;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--accent);
+  font: 500 14px / 1.5 var(--face);
+  border-radius: 16px;
+  gap: 6px;
+  cursor: pointer;
+}
+.moon-gate .gate-motion {
+  padding: 0;
+  border-radius: 50%;
+  width: var(--touch);
+  height: var(--touch);
+  flex: none;
+}
+.moon-gate .gate-motion svg {
+  width: 21px;
+  height: 21px;
+}
+.moon-gate
+  :is(
+    button.gate-motion,
+    button.identity-back,
+    .moon-foot button,
+    .gate-title button
+  ):enabled:hover {
+  background-color: var(--hover);
+}
+.moon-gate[data-still="true"] .moon-view * {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+.moon-gate .moon-tabs,
+.identity-steps {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  min-height: var(--touch);
+}
+.moon-gate .moon-tabs [role="tab"] {
+  padding: 0 12px;
+  min-height: var(--touch);
+  flex: 1;
+  justify-content: center;
+  color: var(--muted);
+  font: 500 15px / 1.4 var(--face);
+  border-radius: 12px;
+}
+.moon-gate .moon-tabs [aria-selected="true"] {
+  background: var(--hover);
+  color: var(--accent);
+}
+.moon-gate .moon-tabs [role="tab"]:after,
+.moon-gate .moon-tabs [role="tab"]:before {
+  display: none;
+}
+.moon-gate .moon-new {
+  display: contents;
+}
+.moon-gate .gate-fields,
+.moon-gate .moon-origin {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.moon-gate .gate-fields .fui-Field {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.moon-gate .gate-fields label,
+.moon-gate .moon-origin span,
+.identity-card form .label label {
+  color: var(--label) !important;
+  font: 600 14px / 22px var(--face) !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  letter-spacing: 0 !important;
+}
+.moon-gate .gate-fields .fui-Input,
+.moon-gate .moon-origin strong,
+.identity-card form input:not([hidden]) {
+  width: 100% !important;
+  min-width: 0;
+  min-height: var(--control) !important;
+  height: auto !important;
+  border-radius: 14px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--surface) !important;
+  padding: 0 14px !important;
+  font: 400 16px / 1.45 var(--face) !important;
+  color: var(--label) !important;
+  box-shadow: 0 3px 12px #14164509 !important;
+}
+.moon-gate .moon-origin strong {
+  display: flex;
+  align-items: center;
+}
+.moon-gate .gate-fields .fui-Input input {
+  min-width: 0;
+  color: var(--label);
+  font: inherit;
+  width: 100%;
+  padding: 0;
+}
+.moon-gate .gate-fields .fui-Input:after {
+  display: none;
+}
+.moon-gate .gate-fields input::placeholder,
+.identity-card form input::placeholder {
+  color: var(--muted) !important;
+  opacity: 0.86;
+}
+.moon-gate .gate-fields .lake-test {
+  min-height: var(--touch);
+  height: auto;
+  min-width: max-content;
+  font: 500 13px var(--face);
+  color: var(--accent);
+  padding: 0 8px;
+  margin-right: -9px;
+  background: none;
+}
+.moon-gate .gate-fields .lake-test:enabled:hover {
+  background: var(--hover);
+}
+.moon-gate .gate-fields .fui-Input__contentBefore {
+  color: var(--muted);
+}
+.moon-gate :is(button, a):focus-visible,
+.moon-gate .gate-fields .fui-Input:focus-within,
+.identity-card input:focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+.moon-gate .gate-hint {
+  min-height: var(--hint);
+  padding: 10px 1px 12px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 21px;
+}
+
+.moon-gate .gate-hint .lake-feedback {
+  margin: 0;
+}
+.moon-gate .gate-hint .fui-MessageBar {
+  background: transparent;
+  color: var(--label);
+  padding: 0;
+  border: 0;
+}
+.moon-gate .gate-hint .fui-MessageBar__body {
+  color: inherit;
+}
+.moon-gate .gate-hint .lake-feedback:has(.fui-MessageBar__icon) {
+  color: var(--danger);
+}
+.moon-gate .fui-Field__validationMessage,
+.moon-gate p[role="alert"],
+.identity-card .error {
+  color: var(--danger) !important;
+}
+.moon-gate .moon-action,
+.identity-card form > .btn > button[type="submit"] {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100% !important;
+  min-width: 0;
+  background: var(--button) !important;
+  color: var(--on) !important;
+  border: 1px solid #ffffff40 !important;
+  border-radius: 15px !important;
+  min-height: var(--control) !important;
+  font: 600 16px / 1.5 var(--face) !important;
+  padding: 8px 12px !important;
+  box-shadow: inset 0 1px #ffffff38, 0 5px 22px #41369f22;
+  transition: filter .12s;
+}
+.moon-gate .moon-action:enabled:hover,
+.identity-card button[type="submit"]:enabled:hover {
+  filter: brightness(1.09);
+}
+.moon-gate .moon-action:disabled,
+.identity-card button[type="submit"]:disabled {
+  opacity: 0.66 !important;
+}
+.moon-gate .moon-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 8px;
+  min-height: var(--touch);
+}
+.moon-gate .moon-foot svg {
+  font-size: 18px;
+}
+.moon-gate .moon-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.moon-gate .moon-status > span {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid;
+  border-top-color: transparent;
+  animation: gate-spin 1s linear infinite;
+}
+@keyframes gate-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes gate-in {
+  from {
+    opacity: 0.5;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.moon-gate .moon-new:not([hidden]) .fui-Field,
+.identity-card .admin-password-field {
+  animation: gate-in .12s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .moon-gate * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .moon-gate .gate-motion {
+    visibility: hidden;
+  }
+}
+@media (forced-colors: active) {
+  .moon-gate .moon-view {
+    display: none;
+  }
+  .moon-gate button,
+  .moon-gate input,
+  .moon-gate [aria-selected="true"] {
+    border: 1px solid ButtonText !important;
+  }
+  .moon-gate [aria-selected="true"] {
+    outline: 2px solid Highlight;
+  }
+  .moon-gate .gate-motion {
+    display: none;
+  }
+}
+
+/* Rauthy still renders and submits its own form, including MFA and passkeys. */
+body:has(main.public-page) {
+  display: block !important;
+  min-width: 0 !important;
+}
+body main.public-page:not(.moon-gate) {
+  background: linear-gradient(165deg, #14193a, #313e78) !important;
+  min-height: 100svh;
+}
+body main.public-page:not(.moon-gate) .public-card {
+  border-radius: 24px;
+}
+body main.public-page.moon-gate {
+  gap: 0 !important;
+  max-height: none !important;
+  overflow: visible !important;
+  flex-direction: row !important;
+}
+.moon-gate .page-column {
+  display: block !important;
+  gap: 0 !important;
+  max-width: 100% !important;
+}
+.moon-gate .public-card.identity-card {
+  display: block !important;
+  border: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  background: none !important;
+  overflow: visible !important;
+  color: var(--label) !important;
+}
+.identity-steps {
+  justify-content: space-around;
+  list-style: none;
+  color: var(--muted);
+  font: 500 14px / 1.4 var(--face);
+}
+.identity-steps li {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: auto;
+}
+.identity-steps li:before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.4;
+}
+.identity-steps [aria-current] {
+  color: var(--accent);
+  font-weight: 600;
+}
+.identity-steps [aria-current]:before {
+  opacity: 1;
+  box-shadow: 0 0 0 5px var(--hover);
+}
+.moon-gate .gate-motion:empty:before {
+  content: "";
+  width: 12px;
+  height: 16px;
+  border-inline: 4px solid currentColor;
+  box-sizing: border-box;
+}
+.moon-gate .gate-motion[data-paused="true"]:empty:before {
+  border: 8px solid transparent;
+  border-left: 13px solid currentColor;
+  width: 0;
+  height: 0;
+  margin-left: 10px;
+}
+.identity-card > .head,
+.identity-card.standard-step .public-divider {
+  display: none !important;
+}
+.identity-card.standard-step form,
+.identity-card.standard-step form > div:first-of-type,
+.identity-card.standard-step .admin-input-field,
+.identity-card.standard-step .admin-password-field {
+  display: block !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  gap: 0 !important;
+  padding: 0 !important;
+  width: 100% !important;
+}
+.identity-card.standard-step form > div:first-of-type,
+.identity-card.standard-step .admin-password-field {
+  min-height: calc(26px + var(--control) + var(--hint)) !important;
+}
+.identity-card.standard-step.password-step form > div:first-of-type:not(.admin-password-field) {
+  display: none !important;
+}
+.identity-card .label {
+  display: flex !important;
+  align-items: center;
+  height: 22px !important;
+  margin: 0 0 4px !important;
+  padding: 0 !important;
+}
+.identity-card form input:not([hidden]) {
+  box-sizing: border-box !important;
+}
+.identity-card .admin-password-field .input-row {
+  position: relative;
+}
+.identity-card form input[name="password"] {
+  padding-right: 50px !important;
+}
+.identity-card .admin-password-field .input-row button {
+  color: var(--accent) !important;
+  min-width: var(--touch) !important;
+  min-height: var(--touch) !important;
+}
+.identity-card .error {
+  position: static !important;
+  display: block !important;
+  line-height: 21px !important;
+  margin: 8px 0 0 !important;
+  font: 400 14px / 21px var(--face) !important;
+}
+.identity-card.standard-step form > .btn {
+  margin: 0 !important;
+  padding: 0 !important;
+  display: block !important;
+  width: 100% !important;
+}
+.identity-card.standard-step .providers {
+  margin: 8px 0 0 !important;
+  gap: 0 !important;
+}
+.identity-card .providers button,
+.moon-gate .preferences button {
+  color: var(--accent) !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  min-height: var(--touch) !important;
+  min-width: var(--touch) !important;
+}
+.identity-card .providers button:hover,
+.moon-gate .preferences button:hover {
+  background: var(--hover) !important;
+}
+.moon-gate .preferences {
+  display: flex !important;
+  justify-content: center !important;
+  margin: 0 !important;
+  gap: 8px;
+}
+.moon-gate .preferences svg,
+.identity-card button svg {
+  color: inherit !important;
+}
+.moon-gate .identity-card button .children {
+  color: inherit !important;
+  font: inherit !important;
+}
+.moon-gate .identity-card .providers .flex {
+  color: var(--accent);
+}
+.moon-gate
+  .identity-card
+  :is(.admin-input-field, .admin-password-field)
+  input[aria-invalid="true"] {
+  border-color: var(--danger) !important;
+}
+
+.identity-card > .name {
+  display: none !important;
+}
+html:has(.moon-gate) {
+  scrollbar-gutter: auto !important;
+}
+
+body:has(.moon-gate) {
+  scrollbar-gutter: auto !important;
+}
+.moon-gate .page-column .preferences {
+  margin-top: 8px !important;
+}
+.moon-gate .page-column:has(.standard-step .providers) .preferences {
+  justify-content: flex-end !important;
+  margin-top: calc(-1 * var(--touch)) !important;
+}
+.moon-gate .identity-card.standard-step .providers {
+  align-items: flex-start !important;
+}
+.moon-gate .identity-card.standard-step .providers .btn {
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.moon-gate .identity-card.standard-step .providers button {
+  margin: 0 !important;
+  max-width: 100% !important;
+  padding: 0 12px !important;
+}
+.identity-card.standard-step .providers .btn button .children {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.moon-gate .gate-fields .fui-Field label {
+  display: block;
+  min-height: 22px !important;
+  height: auto !important;
+}
+
+.moon-gate .moon-tabs [role="tab"] span {
+  color: inherit !important;
+}
+.moon-gate .moon-tabs [role="tab"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.moon-gate .moon-form:has(.moon-new) .gate-fields {
+  min-height: calc(26px + var(--control) + var(--hint));
+  margin-bottom: 0;
+  align-content: start;
+}
+.moon-gate .gate-fields .fui-Field__validationMessage {
+  font: 500 13px / 18px var(--face);
+  margin: 0;
+}
+.moon-gate .gate-fields .fui-Field__validationMessageIcon {
+  color: var(--danger);
+}
+.moon-gate .gate-fields .fui-Field__validationMessageIcon svg {
+  vertical-align: middle;
+}
+.moon-gate .identity-card.standard-step.password-step {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(calc(var(--control) + 26px), auto) minmax(42px, auto) minmax(
+      calc(var(--hint) - 42px),
+      auto
+    ) auto;
+  gap: 0 !important;
+}
+.identity-card.standard-step.password-step form {
+  display: contents !important;
+}
+.identity-card.standard-step.password-step form .admin-password-field {
+  grid-area: 1 / 1;
+  min-height: calc(var(--control) + 26px) !important;
+}
+.identity-card.standard-step.password-step .errMsg {
+  grid-area: 2 / 1;
+  align-self: center;
+  color: var(--danger) !important;
+  font: 500 14px / 20px var(--face);
+  margin: 0 !important;
+}
+.identity-card.standard-step.password-step .forgotten {
+  grid-area: 3 / 1;
+  align-self: start;
+  margin: 0 !important;
+}
+.identity-card.standard-step.password-step .forgotten button {
+  background: transparent !important;
+  border-color: transparent;
+  color: var(--accent) !important;
+  min-height: var(--touch);
+}
+.identity-card.standard-step.password-step form > .btn:has(button[type="submit"]) {
+  grid-area: 4 / 1;
+}
+.identity-card.standard-step.password-step .providers {
+  grid-area: 5 / 1;
+}
+.moon-gate .identity-card.standard-step .providers {
+  width: fit-content !important;
+  max-width: 100% !important;
+}
+.moon-gate .page-column:has(.standard-step .providers) .preferences {
+  width: fit-content !important;
+  margin-left: auto !important;
+}
+@media (max-width: 370px) {
+  .moon-gate .page-column:has(.standard-step .providers) .preferences {
+    margin-top: 4px !important;
+    margin-inline: auto !important;
+  }
+  .moon-gate .identity-card.standard-step .providers {
+    margin-inline: auto !important;
+  }
+}
+.moon-gate .gate-fields .fui-Input__contentAfter {
+  margin-left: auto;
+}
+.moon-gate .gate-fields .fui-Input input {
+  flex: 1;
+}
+.moon-gate .gate-fields .fui-Input input {
+  scroll-margin-block: 80px;
+}
+
+.moon-gate .moon-tabs [role="tab"] * {
+  color: inherit !important;
+}
+.moon-gate .gate-fields .fui-Field__validationMessage {
+  padding: 0 2px;
+}
+.moon-gate .moon-form .gate-fields .fui-Field .fui-Input:has([aria-invalid="true"]) {
+  border-color: var(--danger) !important;
+}
+.moon-gate .moon-form .gate-fields .fui-Field .fui-Input__contentBefore {
+  margin-inline-end: 6px;
+}
+.moon-gate .gate-hint .fui-MessageBar__body,
+.moon-gate .gate-hint .fui-MessageBar__icon {
+  color: inherit;
+}
+.moon-gate .gate-fields .fui-Input__contentAfter {
+  flex: none;
+}
+.moon-gate .preferences button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .forgotten button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .providers button * {
+  color: var(--accent) !important;
+}
+.moon-gate .identity-card .error,
+.moon-gate .identity-card .errMsg * {
+  color: var(--danger) !important;
+}
+.moon-gate .identity-card .forgotten button {
+  min-height: var(--touch) !important;
+}
+
+/* Delay only the provider's unstyled login card. If enhancement fails the
+   original accessible form becomes usable, including in reduced motion. */
+html:has(meta[name="hotel-platform"]) main.public-page:not(.moon-gate):has(.login-card) {
+  position: relative;
+}
+html:has(meta[name="hotel-platform"])
+  main.public-page:not(.moon-gate):has(.login-card)
+  .page-column {
+  animation: provider-fallback 0s 4s both;
+}
+html:has(meta[name="hotel-platform"]) main.public-page:not(.moon-gate):has(.login-card)::before {
+  content: "白日梦酒店 · 正在加载验证页面…";
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font: 500 16px / 1.5 system-ui, sans-serif;
+  color: #fff;
+  background: linear-gradient(165deg, #14193a, #313e78);
+  animation: provider-fallback 0s 4s reverse both;
+  pointer-events: none;
+}
+@keyframes provider-fallback {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+/* Share the reserved message row between provider validation and server errors.
+   If both exist, let the field grow so neither message gets covered. */
+.identity-card.standard-step.password-step .admin-password-field .input-row {
+  display: flex !important;
+  align-items: center;
+  min-height: var(--control);
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.identity-card.standard-step.password-step .admin-password-field input[name="password"] {
+  margin: 0 !important;
+  min-width: 0;
+}
+.identity-card.standard-step.password-step:not(:has(.errMsg))
+  form
+  .admin-password-field:has(.error) {
+  grid-row: 1 / 3;
+  align-self: start;
+}
+.identity-card.standard-step.password-step form .admin-password-field .error {
+  margin-top: 6px !important;
+}
+.moon-gate :is(button, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.moon-gate :is(input, button, a) {
+  scroll-margin-block: 64px;
+}

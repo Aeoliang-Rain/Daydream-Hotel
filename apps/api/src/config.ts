@@ -2,8 +2,83 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { domainToASCII } from "node:url";
-import type { InstanceServiceOrigins, RegistrationPolicy } from "@daydream/contracts";
-import { UsernameSchema } from "@daydream/contracts";
+import { type EffectiveLimits, LimitOverridesSchema, resolveLimits } from "@daydream/contracts";
+import type {
+  InstanceServiceOrigins,
+  RegistrationPolicy,
+  ServiceCustomHeaders,
+} from "@daydream/contracts";
+import {
+  UsernameSchema,
+  parseJsonWithoutDuplicateKeys,
+  parseServiceCustomHeadersShape,
+  validateCustomHeadersGroup,
+} from "@daydream/contracts";
+import { z } from "zod";
+
+const CUSTOM_HEADER_GROUPS = ["platform", "auth", "git"] as const;
+
+/**
+ * Parses a strict custom header document. Errors only carry the variable name
+ * and a coarse position, never caller-supplied header names or values.
+ */
+export function parseCustomHeadersDocument(
+  raw: string,
+  variableName = "CLIENT_CUSTOM_HEADERS_JSON",
+): ServiceCustomHeaders | undefined {
+  const fail = (position?: string): never => {
+    throw new Error(`配置无效 ${variableName}${position ? `（${position}）` : ""}`);
+  };
+  let parsed: unknown;
+  try {
+    parsed = parseJsonWithoutDuplicateKeys(raw);
+  } catch {
+    return fail();
+  }
+  let shaped: ReturnType<typeof parseServiceCustomHeadersShape>;
+  try {
+    shaped = parseServiceCustomHeadersShape(parsed);
+  } catch {
+    return fail();
+  }
+  const normalized: ServiceCustomHeaders = { platform: [], auth: [], git: [] };
+  for (const group of CUSTOM_HEADER_GROUPS) {
+    try {
+      normalized[group] = validateCustomHeadersGroup(shaped[group]);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.split(": ")[1] : undefined;
+      return fail(detail ? `${group}:${detail}` : group);
+    }
+  }
+  if (
+    normalized.platform.length === 0 &&
+    normalized.auth.length === 0 &&
+    normalized.git.length === 0
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function parseCustomHeadersOverride(value: unknown): ServiceCustomHeaders | undefined {
+  try {
+    const shaped = parseServiceCustomHeadersShape(value);
+    const normalized: ServiceCustomHeaders = { platform: [], auth: [], git: [] };
+    for (const group of CUSTOM_HEADER_GROUPS) {
+      normalized[group] = validateCustomHeadersGroup(shaped[group]);
+    }
+    if (
+      normalized.platform.length === 0 &&
+      normalized.auth.length === 0 &&
+      normalized.git.length === 0
+    ) {
+      return undefined;
+    }
+    return normalized;
+  } catch {
+    throw new Error("配置无效 CLIENT_CUSTOM_HEADERS_JSON（overrides）");
+  }
+}
 
 function publicHost(raw: string) {
   const u = new URL(raw);
@@ -93,6 +168,7 @@ export interface AppConfig extends InstanceServiceOrigins {
   introspectionClientId: string;
   introspectionSecret: string;
   rauthyAdminKey: string;
+  inviteSignupKey?: string;
   verifierUrl: string;
   verifierToken: string;
   registrationPolicy: RegistrationPolicy;
@@ -115,12 +191,56 @@ export interface AppConfig extends InstanceServiceOrigins {
   pluginSigningPublicKey?: string;
   uploadDir: string;
   maxUploadSizeMb: number;
+  guestLimits?: Partial<EffectiveLimits>;
+  dataPolicy?: z.infer<typeof DataPolicy>;
   isProduction: boolean;
   singleOriginNative: boolean;
   authInternalOrigin: string | null;
   gitInternalOrigin: string | null;
+  /** 手动自定义请求头配置（不含服务端发现的头） */
+  customHeaders?: ServiceCustomHeaders;
 }
 
+const DataPolicy = z
+  .object({
+    maxRows: z.number().int().min(1).max(1000).default(1000),
+    maxBytes: z.number().int().min(1024).max(1048576).default(1048576),
+    maxPackageBytes: z.number().int().min(1024).max(225280).default(225280),
+    maxPlans: z.number().int().min(1).max(5).default(5),
+    reviewMinutes: z.number().int().min(1).max(15).default(15),
+  })
+  .strict();
+export function parseDataPolicy(raw?: string) {
+  try {
+    return DataPolicy.parse(parseJsonWithoutDuplicateKeys(raw || "{}"));
+  } catch {
+    throw Error("配置无效 MANAGED_DATA_LIMITS_JSON");
+  }
+}
+export function dataPolicy(config: AppConfig) {
+  const policy = config.dataPolicy ?? parseDataPolicy();
+  return {
+    ...policy,
+    maxRows: Math.min(policy.maxRows, deploymentLimits(config).maxCollectionRecords),
+  };
+}
+function parseLimitPolicy(raw?: string) {
+  try {
+    const limits = LimitOverridesSchema.parse(parseJsonWithoutDuplicateKeys(raw || "{}"));
+    if ((limits.maxVaultEntryBytes ?? 0) > (limits.maxVaultTotalBytes ?? Number.POSITIVE_INFINITY))
+      throw Error();
+    return limits;
+  } catch {
+    throw Error("配置无效 MINIAPP_LIMITS_JSON");
+  }
+}
+export function deploymentLimits(c: AppConfig) {
+  const cap = c.maxUploadSizeMb * 1048576;
+  return resolveLimits({
+    ...c.guestLimits,
+    maxUploadBytes: Math.min(cap, c.guestLimits?.maxUploadBytes ?? cap),
+  }).values;
+}
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const e = process.env;
   const isProduction = overrides.isProduction ?? e.NODE_ENV === "production";
@@ -141,6 +261,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     introspectionClientId: e.OIDC_INTROSPECTION_CLIENT_ID ?? "daydream-web",
     introspectionSecret: e.OIDC_INTROSPECTION_SECRET ?? "",
     rauthyAdminKey: e.RAUTHY_ADMIN_KEY ?? "",
+    inviteSignupKey: e.RAUTHY_INVITE_SIGNUP_KEY || undefined,
     verifierUrl: e.RAUTHY_REVOCATION_VERIFIER_URL ?? "http://rauthy-revocation-verifier:9091",
     verifierToken: e.RAUTHY_REVOCATION_VERIFIER_TOKEN ?? "",
     bootstrapAdminUsername: e.BOOTSTRAP_ADMIN_USERNAME ?? "admin",
@@ -161,9 +282,15 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     pluginSigningPublicKey: e.PLUGIN_SIGNING_PUBLIC_KEY,
     uploadDir: resolve(e.UPLOAD_DIR ?? "./data/uploads"),
     maxUploadSizeMb: Number(e.MAX_UPLOAD_SIZE_MB ?? 15),
+    guestLimits: parseLimitPolicy(e.MINIAPP_LIMITS_JSON),
+    dataPolicy: parseDataPolicy(e.MANAGED_DATA_LIMITS_JSON),
     singleOriginNative: e.SINGLE_ORIGIN_NATIVE === "true",
     authInternalOrigin: e.AUTH_INTERNAL_ORIGIN?.trim() || null,
     gitInternalOrigin: e.GIT_INTERNAL_ORIGIN?.trim() || null,
+    customHeaders:
+      e.CLIENT_CUSTOM_HEADERS_JSON !== undefined && e.CLIENT_CUSTOM_HEADERS_JSON.trim() !== ""
+        ? parseCustomHeadersDocument(e.CLIENT_CUSTOM_HEADERS_JSON)
+        : undefined,
     ...overrides,
   };
 }
@@ -201,6 +328,17 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.instanceId),
     "INSTANCE_ID",
   );
+  if (c.inviteSignupKey)
+    check(
+      /^[a-zA-Z0-9_-]{1,64}\$[^\s$]{64}$/.test(c.inviteSignupKey) &&
+        ![c.rauthyAdminKey].some(
+          (k) =>
+            k &&
+            (k.split("$")[0] === c.inviteSignupKey?.split("$")[0] ||
+              k.split("$")[1] === c.inviteSignupKey?.split("$")[1]),
+        ),
+      "RAUTHY_INVITE_SIGNUP_KEY",
+    );
   check(["open", "invite_only", "closed"].includes(c.registrationPolicy), "REGISTRATION_POLICY");
   check(c.instanceTimezone && !/^[+-]/.test(c.instanceTimezone), "INSTANCE_TIMEZONE");
   new Intl.DateTimeFormat("en", { timeZone: c.instanceTimezone });
@@ -224,6 +362,22 @@ export function assertValidConfig(c: AppConfig, rawEnv: NodeJS.ProcessEnv = proc
       /^[1-9]\d*$/.test(rawEnv.API_PORT ?? "3000"),
     "API_PORT",
   );
+  check(
+    rawEnv.CLIENT_CUSTOM_HEADERS_JSON === undefined ||
+      rawEnv.CLIENT_CUSTOM_HEADERS_JSON.trim() === "" ||
+      (() => {
+        try {
+          parseCustomHeadersDocument(rawEnv.CLIENT_CUSTOM_HEADERS_JSON);
+          return true;
+        } catch {
+          return false;
+        }
+      })(),
+    "CLIENT_CUSTOM_HEADERS_JSON",
+  );
+  if (c.customHeaders !== undefined) {
+    c.customHeaders = parseCustomHeadersOverride(c.customHeaders);
+  }
 
   check(["bare", "docker"].includes(c.deploymentRuntime), "RUNTIME");
   if (!c.isProduction) return;

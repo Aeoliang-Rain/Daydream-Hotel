@@ -25,6 +25,8 @@ export interface ReserveQuotaInput {
   worstCaseThumbnailBytes?: number;
   /** 上传流暂存 + 处理并存峰值临时盘字节（计入 staging_transcode_temp，>= 0） */
   worstCaseStagingBytes: number;
+  /** 写入租约对应的受校验相对路径（user_files: YYYY-MM/<blobId>.<ext>；app_packages: <blobId>；chat_media 留空） */
+  storagePath?: string;
 }
 
 export interface QuotaReservationReceipt {
@@ -64,6 +66,8 @@ export interface FinalizeWriteActuals {
     actualDiskBytes: number; // <= reservedOriginalBytes
     deduplicatedExistingBlob: boolean;
     initialRef: Omit<BlobReferenceKey, "blobId">;
+    /** 受校验相对路径；app_packages/chat_media 可由 blobId 推导，user_files 必须提供或沿用租约 */
+    storagePath?: string;
   };
   thumbnailBlob?: {
     blobId: string;
@@ -71,6 +75,7 @@ export interface FinalizeWriteActuals {
     actualDiskBytes: number; // <= reservedThumbnailBytes
     deduplicatedExistingBlob: boolean;
     initialRef: Omit<BlobReferenceKey, "blobId">;
+    storagePath?: string;
   };
 }
 
@@ -96,6 +101,8 @@ export interface ReadLeaseHandle {
   blobId: string;
   storagePath: string;
   byteLength: number;
+  /** 受校验路径所属桶，调用方据此解析真实路径 */
+  bucket?: QuotaBucketKind;
 }
 
 export interface ReclaimBatchResult {

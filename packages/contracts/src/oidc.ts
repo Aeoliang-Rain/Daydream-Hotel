@@ -14,11 +14,16 @@ export interface AuthenticatedUserSummary {
   authzRevocationEpoch: EpochString;
 }
 
+export interface InviteRegistration {
+  invite: string;
+  username: string;
+  email: string;
+  password: string;
+}
 export interface InviteGrantSummary {
   inviteId: string;
   instanceId: string;
-  /** 服务端强制核对的受邀主体约束（如受邀规范化邮箱 SHA-256 或预定用户名，缺失或失配必拒，绝非仅提示！） */
-  targetHint: string;
+  startedAt: string | null;
   purpose: string;
   expiresAt: string;
   revokedAt: string | null;
@@ -105,7 +110,7 @@ export interface ChatRevocationHook<Tx = unknown> {
       deviceId: string | null;
       reason: "user_deactivated" | "device_revoked";
       targetUserEpoch: EpochString;
-    }
+    },
   ): Promise<{ newChannelEpochId: string; newRosterVersion: string }>;
 }
 

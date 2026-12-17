@@ -6,8 +6,13 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bundleMeta, describePlugin, registryDigest } from "../packages/contracts/dist/index.js";
-import { testPort } from "./test-ports.mjs";
+import {
+  bundleMeta,
+  defaultLimits,
+  describePlugin,
+  registryDigest,
+} from "../packages/contracts/dist/index.js";
+import { listenProbe, testPort } from "./test-ports.mjs";
 
 import { sessions } from "./test-sessions.mjs";
 const user = {
@@ -36,6 +41,25 @@ const fixture = async (displayMode) => {
     version: "1.0.0",
     displayMode,
     icon: "Box",
+    sdk: ">=3.0.0 <4.0.0",
+    wasiVersion: "none",
+    permissions: {
+      kv: true,
+      files: { upload: true },
+      net: {
+        endpoints: [
+          {
+            id: "vendor",
+            origin: "https://api.vendor.test",
+            paths: ["/v1/"],
+            methods: ["GET"],
+            purpose: "Probe redirect",
+            sends: ["none"],
+            receives: ["json"],
+          },
+        ],
+      },
+    },
   });
   return { manifest, code, css, item: await describePlugin(manifest, code, css) };
 };
@@ -86,7 +110,7 @@ function respondToClear(req, res) {
     }
   }
   if (scenario === "competing" || scenario === "expired") {
-    send(409, { ok: false, error: { code: "CONFLICT_VERSION", message: "分区已更新" } });
+    send(409, { ok: false, error: { code: "SANDBOX_RESET", message: "分区已更新" } });
     return;
   }
   pendingDeletes = 0;
@@ -146,22 +170,33 @@ const site = createServer(async (req, res) => {
       );
       return;
     }
-    if (req.method === "PUT") writes.push(req.headers);
-    const data = url.endsWith("/auth/me")
-      ? user
-      : url.endsWith("/registry")
-        ? registry
-        : url.endsWith("/bundle")
-          ? { ...bundleMeta(official.item), code, css }
-          : url.includes("partitions/")
-            ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
-            : url.includes("lobby-meta")
-              ? { apps: {}, favorites: [] }
-              : url.includes("/kv/")
-                ? { value: keep, version: 1 }
-                : url.includes("summary")
-                  ? discussion
-                  : [];
+    if (req.method === "PUT" && url.includes("/kv/")) writes.push(req.headers);
+    const data = url.endsWith("/miniapps/limits")
+      ? defaultLimits
+      : url.endsWith("/auth/me")
+        ? user
+        : url.endsWith("/auth/instance")
+          ? {
+              services: {
+                platformOrigin: "http://127.0.0.1",
+                gitOrigin: "https://git.example.test",
+                authOrigin: "https://auth.example.test",
+              },
+              oidcIssuerUrl: "https://auth.example.test/auth/v1/",
+            }
+          : url.endsWith("/registry")
+            ? registry
+            : url.endsWith("/bundle")
+              ? { ...bundleMeta(official.item), code, css }
+              : url.includes("partitions/")
+                ? { partitionKey: key, targetSlug: "probe", generation, pendingDeletes }
+                : url.includes("lobby-meta")
+                  ? { apps: {}, favorites: [] }
+                  : url.includes("/kv/")
+                    ? { value: keep, version: 1 }
+                    : url.includes("summary")
+                      ? discussion
+                      : [];
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, data, meta: { hasMore: false, nextCursor: null } }));
     return;
@@ -181,8 +216,7 @@ const site = createServer(async (req, res) => {
   res.end(readFileSync(join(useNative ? process.env.TEST_NATIVE_DIR : process.env.TEST_WEB, path)));
 });
 for (const server of [site, trap]) {
-  server.listen(testPort(server === site ? 50 : 52), "127.0.0.1");
-  await once(server, "listening");
+  await listenProbe(server, server === site ? 50 : 52);
 }
 const base = `http://127.0.0.1:${site.address().port}`;
 const browser =
@@ -308,6 +342,8 @@ try {
   let session;
   const attached = new Set();
   let blocked = 0;
+  let egressIntercept = false;
+  let enableEgressFetch = () => Promise.resolve();
   const calls = new Map();
   const network = [];
   ws.onmessage = ({ data }) => {
@@ -317,13 +353,42 @@ try {
       void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
     if (message.method === "Target.attachedToTarget" && p.targetInfo.type === "iframe") {
       attached.add(p.sessionId);
-      session = p.sessionId;
+      if (!session) session = p.sessionId;
       void send("Network.enable", {}, p.sessionId).catch(() => {});
-      void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      if (egressIntercept) {
+        void enableEgressFetch(p.sessionId).then(() =>
+          send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {}),
+        );
+      } else {
+        void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      }
     }
     if (message.method === "Target.detachedFromTarget") {
       attached.delete(p.sessionId);
-      session = [...attached].at(-1);
+      if (session === p.sessionId) session = [...attached].at(-1);
+    }
+    if (message.method === "Fetch.requestPaused") {
+      const requestUrl = String(p.request?.url ?? "");
+      if (requestUrl.startsWith("https://api.vendor.test/")) {
+        void send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: p.requestId,
+            responseCode: 302,
+            responsePhrase: "Found",
+            responseHeaders: [
+              { name: "Location", value: "https://api.vendor.test/v1/next" },
+              { name: "Access-Control-Allow-Origin", value: "*" },
+            ],
+          },
+          message.sessionId,
+        ).catch(() => {});
+      } else {
+        void send("Fetch.continueRequest", { requestId: p.requestId }, message.sessionId).catch(
+          () => {},
+        );
+      }
+      return;
     }
     if (
       !message.sessionId &&
@@ -358,6 +423,12 @@ try {
       });
       ws.send(JSON.stringify({ method, params, id: n, sessionId }));
     });
+  enableEgressFetch = (sessionId) =>
+    send(
+      "Fetch.enable",
+      { patterns: [{ urlPattern: "https://api.vendor.test/*", requestStage: "Request" }] },
+      sessionId,
+    ).catch(() => {});
   for (const domain of ["Page", "Runtime", "Network"]) await send(`${domain}.enable`);
   await send("Target.setAutoAttach", {
     autoAttach: true,
@@ -428,28 +499,61 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
         ...(type === "keyDown" && key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
       });
   };
-  const menuButton = '[aria-label="选择主题"]';
   const themeState = `(()=>{const e=document.querySelector(".dh-surface");const s=getComputedStyle(e);
     return [e.dataset.theme,...["colorBrandBackground","colorNeutralBackground1","colorNeutralForeground1","fontFamilyBase","borderRadiusMedium","shadow4"].map(k=>s.getPropertyValue("--"+k).trim())]})()`;
-  const chooseTheme = async (mode) => {
-    await evaluate(
-      `[...document.querySelectorAll('${menuButton}')].find(b=>b.getClientRects().length).click()`,
-    );
-    await poll(() => evaluate('!!document.querySelector("[role=menuitemradio]")'));
-    assert(
-      await evaluate(`(()=>{const m=document.querySelector("[role=menu]");const r=m.getBoundingClientRect();
-    return !!m.closest(".fui-MenuPopover")&&!document.querySelector("#root").contains(m)&&!!m.closest(".fui-FluentProvider")&&m.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})()`),
-    );
-    await evaluate(
-      `[...document.querySelectorAll("[role=menuitemradio]")].find(i=>i.innerText.trim()==="${{ light: "浅色", dark: "深色", highContrast: "高对比度" }[mode]}").click()`,
+  async function settings(section) {
+    const value = JSON.stringify(`settings-${section}`);
+    await poll(() =>
+      evaluate(`(() => {
+        const id = ${value};
+        const tab = document.getElementById("tab-" + id);
+        if (tab) {
+          tab.click();
+          return true;
+        }
+        const select = document.querySelector('select[aria-label="设置分区"]');
+        if (!select || !Array.from(select.options).some(option => option.value === id)) return false;
+        select.value = id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      })()`),
     );
     await poll(() =>
-      evaluate(
-        `document.documentElement.dataset.theme==="${mode}"&&!document.querySelector("[role=menu]")`,
-      ),
+      evaluate(`(() => {
+        const id = ${value};
+        const tab = document.getElementById("tab-" + id);
+        const select = document.querySelector('select[aria-label="设置分区"]');
+        return (tab ? tab.getAttribute("aria-selected") === "true" : select?.value === id)
+          && !!document.getElementById("panel-" + id)?.getClientRects().length;
+      })()`),
     );
-  };
-  await chooseTheme("light");
+  }
+  async function chooseTheme(mode) {
+    await settings("appearance");
+    await evaluate(`document.querySelector('input[type=radio][value="${mode}"]').click()`);
+    await poll(() => evaluate(`document.documentElement.dataset.theme==="${mode}"`));
+  }
+  await navigate("/account");
+  const colors = new Set();
+  for (const mode of ["light", "dark", "highContrast", "light"]) {
+    await chooseTheme(mode);
+    colors.add((await evaluate(themeState)).slice(1, 4).join());
+  }
+  assert.equal(colors.size, 3);
+  const report = (key) =>
+    guest(`JSON.parse(document.body.dataset[${JSON.stringify(key)}] ?? "null")`);
+  async function pressGuestButton(id) {
+    const frame = await evaluate(
+      'document.querySelector("iframe").getBoundingClientRect().toJSON()',
+    );
+    const button = await guest(
+      `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().toJSON()`,
+    );
+    const x = frame.x + button.x + button.width / 2;
+    const y = frame.y + button.y + button.height / 2;
+    for (const type of ["mousePressed", "mouseReleased"])
+      await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+  }
   async function rendered() {
     await poll(() =>
       guest(
@@ -458,7 +562,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     );
     assert.equal(
       await evaluate('document.querySelector("iframe").getAttribute("sandbox")'),
-      "allow-scripts allow-forms",
+      "allow-scripts",
     );
     assert(
       await guest(
@@ -468,20 +572,25 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     const state = await evaluate(themeState);
     assert(state.slice(1).every(Boolean));
     assert.match(state[4], /Microsoft YaHei UI.*PingFang SC/);
-    assert.deepEqual(await guest("firstTheme"), state.slice(0, 2));
+    assert.deepEqual(await report("firstTheme"), state.slice(0, 2));
     assert.deepEqual(await guest(themeState), state);
-    if (!(await evaluate("location.search.includes('sandbox')"))) {
-      await poll(() => evaluate('document.body.innerText.includes("分享到加密公屏")'));
+    const sandbox = await evaluate("location.search.includes('sandbox')");
+    if (sandbox) await guest('document.getElementById("share").click()');
+    else await pressGuestButton("share");
+    await poll(
+      async () =>
+        !!(await report("share")) || evaluate('document.body.innerText.includes("分享到加密公屏")'),
+    );
+    if (!sandbox) {
+      assert.equal(await report("share"), null);
       await evaluate(
         'Array.from(document.querySelectorAll("button")).find(b=>b.innerText==="取消").click()',
       );
     }
-    await poll(() => guest("window.share!==undefined"));
+    await poll(() => report("share"));
     assert.equal(
-      await guest("window.share"),
-      (await evaluate("location.search.includes('sandbox')"))
-        ? "SHARE_FORBIDDEN_UNPUBLISHED"
-        : "SHARE_CANCELLED",
+      await report("share"),
+      sandbox ? "SHARE_FORBIDDEN_UNPUBLISHED" : "SHARE_CANCELLED",
     );
     assert.equal(await guest("typeof __DAYDREAM_BRIDGE__"), "undefined");
     assert(
@@ -493,17 +602,32 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   step = "official";
   await navigate("/app/probe");
   await rendered();
+  step = "protocol boundary";
+  await poll(() =>
+    guest(
+      "!!document.body.dataset.boundary&&!!document.body.dataset.capabilityGate&&!!document.body.dataset.errorPropagation",
+    ).catch(() => false),
+  );
+  const boundary = await report("boundary");
+  assert.equal(boundary.protocol, 3);
+  assert.equal(boundary.sdkVersion, "3.1.0");
+  assert.equal(boundary.appSlug, "probe");
+  assert.equal(boundary.launchType, "object");
+  assert(Array.isArray(boundary.launchKeys));
+  assert(["desktop", "tablet", "mobile"].includes(boundary.formFactor));
+  assert.equal(boundary.hasSafeArea, true);
+  assert.equal(boundary.visible, true);
+  for (const capability of ["kv.storage", "files.upload", "net.egress"])
+    assert(boundary.capabilities.includes(capability), capability);
+  const capabilityGate = await report("capabilityGate");
+  assert.equal(capabilityGate.ok, false);
+  assert.equal(capabilityGate.isDaydream, true);
+  assert.equal(capabilityGate.code, "PERMISSION_DENIED");
+  const errorPropagation = await report("errorPropagation");
+  assert.equal(errorPropagation.ok, false);
+  assert.equal(errorPropagation.isDaydream, true);
+  assert.equal(errorPropagation.code, "VALIDATION_FAILED");
   step = "live themes";
-  const colors = new Set();
-  for (const mode of ["light", "dark", "highContrast", "light"]) {
-    await chooseTheme(mode);
-    const state = await evaluate(themeState);
-    await poll(async () => JSON.stringify(await guest(themeState)) === JSON.stringify(state));
-    colors.add(state.slice(1, 4).join());
-    assert.equal(await guest("firstTheme[0]"), "light");
-    assert.equal(await evaluate("transfers"), 1);
-  }
-  assert.equal(colors.size, 3);
   await send("Emulation.setEmulatedMedia", {
     features: [{ name: "forced-colors", value: "active" }],
   });
@@ -513,6 +637,9 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     ),
   );
   await poll(() => guest('document.documentElement.dataset.theme==="highContrast"'));
+  assert.deepEqual(await guest(themeState), await evaluate(themeState));
+  assert.equal((await report("firstTheme"))[0], "light");
+  assert.equal(await evaluate("transfers"), 1);
   await send("Emulation.setEmulatedMedia", { features: [] });
   await poll(() => guest('document.documentElement.dataset.theme==="light"'));
   for (const width of [360, 767, 768, 1280]) {
@@ -530,10 +657,6 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
         `innerWidth===${width}&&innerHeight===800&&document.documentElement.scrollWidth<=innerWidth`,
       ),
     );
-    if (width === 360) {
-      await chooseTheme("dark");
-      await chooseTheme("light");
-    }
     assert(
       await evaluate("!!document.querySelector('[aria-label=\"打开加密公屏\"]')?.offsetWidth"),
     );
@@ -542,7 +665,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
   await send("Emulation.clearDeviceMetricsOverride");
   console.log(
-    "Fluent menu portal, fonts, 360px, forced colors, initial and live guest tokens verified",
+    "Fluent appearance settings, fonts, 360px, forced colors, initial and live guest tokens verified",
   );
   const policy = await guest(
     'document.querySelector("meta[http-equiv=Content-Security-Policy]").content',
@@ -579,6 +702,40 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   await poll(() => writes.length && guest(`revoked>${before}`));
   assert.equal(writes[0]["x-daydream-caller-scope"], "probe");
   assert.equal(await guest('document.getElementById("submit").innerText'), "ok1");
+  step = "egress broker";
+  egressIntercept = true;
+  await enableEgressFetch();
+  for (const sessionId of attached) await enableEgressFetch(sessionId);
+  await pressGuestButton("network");
+  await poll(() =>
+    evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="仅本次允许")'),
+  );
+  await evaluate(
+    '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="仅本次允许").click()',
+  );
+  await poll(() => report("net"));
+  const netResult = await report("net");
+  assert.equal(netResult.ok, false);
+  assert.equal(netResult.isDaydream, true);
+  assert.equal(netResult.code, "NET_REDIRECT_BLOCKED");
+  assert.equal(netResult.retryable, false);
+  await poll(() =>
+    evaluate(
+      `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");return !!f})()`,
+    ),
+  );
+  const broker = await evaluate(
+    `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");const match=/Content-Security-Policy" content="([^"]*)"/.exec(f.srcdoc);return {sandbox:f.getAttribute("sandbox"),csp:match?match[1]:""}})()`,
+  );
+  assert.equal(broker.sandbox, "allow-scripts");
+  assert.match(broker.csp, /^default-src 'none';/);
+  assert.match(broker.csp, /connect-src https:\/\/api\.vendor\.test;/);
+  assert.match(broker.csp, /form-action 'none'/);
+  assert.match(broker.csp, /frame-src 'none'/);
+  assert.match(broker.csp, /worker-src 'none'/);
+  assert(!broker.csp.includes("*"));
+  assert(!broker.csp.includes("unsafe-eval"));
+  egressIntercept = false;
   step = "blocked requests";
   for (const origin of [base, `http://127.0.0.1:${trap.address().port}`]) {
     const path = `${origin}/denied`;
@@ -622,11 +779,13 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     await evaluate('document.querySelector("[aria-label=关闭小程序返回大堂]").click()');
     await poll(() => evaluate('!!document.querySelector("[aria-label=打开成员设置]")'));
     await evaluate('document.querySelector("[aria-label=打开成员设置]").click()');
+    await settings("developer");
     await poll(() => enabled("清空沙盒数据重测"));
   };
   for (const single of [true, false]) {
     step = `local ${single ? "single" : "triple"}`;
     await navigate("/account");
+    await settings("developer");
     await poll(() => evaluate('document.body.innerText.includes("开发者模式")'));
     await evaluate(
       'if(!document.querySelector("input[type=file][multiple]"))[...document.querySelectorAll("label")].find(l=>l.innerText.includes("开发者模式")).click()',
@@ -664,7 +823,9 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
     assert.equal(writes.at(-1)["x-daydream-sandbox-gen"], "1");
     await evaluate('document.querySelector("[aria-label=关闭小程序返回大堂]").click()');
     await poll(() => evaluate('!document.querySelector("iframe")'));
+    await evaluate('document.querySelector("[aria-label=打开成员设置]").click()');
     await chooseTheme(single ? "dark" : "light");
+    await settings("developer");
     await click("开发沙盒");
     await rendered();
     assert.equal(

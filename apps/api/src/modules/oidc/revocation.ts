@@ -11,6 +11,7 @@ import type { AppConfig } from "../../config.js";
 import { type Tx, first, rows } from "../../db/index.js";
 import { AppException } from "../../lib/http.js";
 import { internalServiceUrl } from "../../lib/internal-url.js";
+import { deleteSessionsByUser } from "../../lib/session-cleanup.js";
 import { readBounded } from "../../middlewares/boundary.js";
 
 type Binding = Pick<
@@ -234,7 +235,7 @@ export class Revocations {
       await tx.execute(
         sql`UPDATE users SET status='disabled',authz_revocation_epoch=authz_revocation_epoch+1,last_deactivated_at=clock_timestamp() WHERE id=${userId}`,
       );
-      await tx.execute(sql`DELETE FROM sessions WHERE user_id=${userId}`);
+      await deleteSessionsByUser(tx, userId);
       const created = await first<Op>(
         tx,
         sql`INSERT INTO revocation_operations(instance_id,user_id,oidc_issuer,oidc_subject,target_user_epoch)

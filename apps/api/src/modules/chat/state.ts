@@ -52,7 +52,7 @@ export function binary(value: string, size?: number) {
 }
 export function signature(
   publicKey: string,
-  domain: "prekey" | "sk-sig" | "e2ee-sig",
+  domain: "trust" | "prekey" | "sk-sig" | "e2ee-sig",
   payload: unknown,
   sig: string,
 ) {
@@ -188,6 +188,9 @@ export const revocationHook: ChatRevocationHook<Tx> = {
     );
     await tx.execute(sql`update chat_device_prekeys set invalidated_at=now() where instance_id=${i} and device_id in
  (select device_id from chat_device_keys where instance_id=${i} and user_id=${u} and revoked_at is not null) and claimed_at is null and invalidated_at is null`);
+    await tx.execute(sql`update chat_device_requests set status='cancelled',changed_at=clock_timestamp()
+      where instance_id=${i} and user_id=${u} and status in ('approved','pending','recovery')
+      and (${d}::uuid is null or signer=${d} or device_id=${d})`);
     await logDevice(tx, s, u, d ? "revoke_device" : "deactivate_user", device);
     await rotate(tx, s, true);
     await tx.execute(sql`select pg_notify('chat_revoked',${JSON.stringify({ i, u, d })})`);

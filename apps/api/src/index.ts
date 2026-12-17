@@ -20,6 +20,7 @@ import { sourceFiles } from "./source.js";
 import type { AppDatabase } from "./db/index.js";
 import { type ForgeControl, connectForge } from "./modules/forgejo/control.js";
 import { environmentBindings, loadForgeSettings } from "./modules/forgejo/environment.js";
+import { verifyCandidate } from "./modules/miniapps/jobs.js";
 import { sweepIncompleteSandboxClears } from "./modules/sandbox.js";
 export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl) {
   const enabled = process.env.FORGE_ENABLED === "true";
@@ -58,7 +59,12 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
     const installation =
       enabled && !forgeControl ? await environmentBindings(handle.db, config) : undefined;
     const control = forgeControl?.(handle.db) ?? installation?.control;
-    const forge = control ? await connectForge(handle.db, control) : undefined;
+    const forge = control
+      ? await connectForge(handle.db, {
+          ...control,
+          validateData: (app, job) => verifyCandidate(config, app, job),
+        })
+      : undefined;
     const revocations = installation?.bindings.revocations ?? new Revocations(handle.db, config);
     const scan = setInterval(
       () => void revocations.scan().catch(() => console.error("Revocation scan failed")),

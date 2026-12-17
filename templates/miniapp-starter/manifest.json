@@ -6,7 +6,20 @@
   "author": "成员",
   "category": "工具",
   "description": "新房间",
+  "summary": "新房间",
   "icon": "Box",
   "displayMode": "standard",
-  "accentPreset": "indigo"
+  "accentPreset": "indigo",
+  "platforms": ["web", "pwa", "windows", "android", "ios-pwa"],
+  "formFactors": ["desktop", "mobile", "tablet"],
+  "capabilities": {
+    "required": ["kv.storage", "members"],
+    "optional": []
+  },
+  "sdk": ">=3.0.0 <4.0.0",
+  "wasiVersion": "none",
+  "permissions": {
+    "kv": true,
+    "members": true
+  }
 }

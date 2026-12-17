@@ -32,7 +32,8 @@ X-Catalog-Service). Keep the header file outside the repositories.
 Create data/forge-control/settings.json following the strict schema in
 apps/api/src/modules/forgejo/environment.ts. The config object contains
 instanceId, gitOrigin, readToken, adminToken, publisherToken, publisherId
-(decimal string), builderDigest (the locked Node manifest digest) and
+(decimal string), builderDigest (the deterministic daydream-hotel-builder
+image ID, sha256:..., recorded in dist-release/images.json) and
 workflowDigest (SHA-256 of the unchanged release.yml). At the top level set
 signerOrigin (http://signer:9092), signerToken, bridgeOrigin, bridgeToken,
 inboundToken and pin. Use independent high-entropy credentials of at least
@@ -76,21 +77,49 @@ Podman and delegated cgroup v2 CPU, memory and PID controllers. Install with
 pnpm install --frozen-lockfile and run pnpm build. Provision
 @bytecodealliance/jco 1.43.0 in the build environment for component input.
 Preload the locked Node manifest and blobs in this account's Podman store.
-The inner build validates image identity and actual cgroup limits, runs
-offline as UID 65534 and receives only a read-only source tree.
+Load dist-release/builder.tar into the executor account's rootless Podman
+store with podman load -i dist-release/builder.tar. Set BUILDER_IMAGE to the
+loaded daydream-hotel-builder tag and BUILDER_IMAGE_DIGEST to its image ID
+from dist-release/images.json; the executor verifies the loaded image ID,
+RootFS layers and runtime user before every build. The inner build validates
+image identity and actual cgroup limits, runs offline as UID 65534 and
+receives only a read-only source tree.
 
 Install executor.service as a user unit. In ~/.config/daydream/executor.env
 set REQUEST_DIRECTORY to the absolute host path of data/requests, GIT_ORIGIN,
-INGEST_ORIGIN and INGEST_SERVICE_TOKEN (the API inboundToken). In a
-single-origin deployment also set GIT_INTERNAL_ORIGIN to the trusted internal
-Git backend for source fetches and Actions token requests while keeping the
-public GIT_ORIGIN and issuer unchanged. Restrict the file to its owner. Start
-the service before allowing release jobs. Commit release.yml byte-for-byte as
-.forgejo/workflows/release.yml and restrict v* tags to approved maintainers.
+INGEST_ORIGIN, INGEST_SERVICE_TOKEN (the API inboundToken), BUILDER_IMAGE and
+BUILDER_IMAGE_DIGEST. In a single-origin deployment also set
+GIT_INTERNAL_ORIGIN to the trusted internal Git backend for source fetches
+and Actions token requests while keeping the public GIT_ORIGIN and issuer
+unchanged. Restrict the file to its owner. Start the service before allowing
+release jobs. Commit release.yml byte-for-byte as .forgejo/workflows/release.yml
+and restrict v* tags to approved maintainers.
+
+External npm dependencies are fail-closed. Leave EXTERNAL_NPM_REGISTRY_ORIGIN
+unset to reject packages with EXTERNAL_NPM_FETCH_DISABLED. To enable the
+two-stage fetch and verification path, set EXTERNAL_NPM_REGISTRY_ORIGIN to an
+HTTPS registry origin and optionally list comma-separated HTTPS redirect
+origins in EXTERNAL_NPM_ALLOWED_REDIRECT_ORIGINS. List exact allowed private
+addresses per origin as JSON in EXTERNAL_NPM_PRIVATE_ADDRESSES. Reserved
+addresses and metadata endpoints are always rejected. The outer executor
+fetches each locked tarball with SRI verification and mounts read-only
+tarballs into the offline container for materialization.
+
+The executor obtains build metadata from
+GET /api/v1/internal/catalog/build-context on INGEST_ORIGIN with the Actions
+OIDC bearer token and X-Catalog-Service set to INGEST_SERVICE_TOKEN. Never
+route browser headers to this endpoint. The API validates the protected tag,
+workflow digest, repository maintainer and single running producer job, and
+returns instanceId, kid, sourceId, localAppUuid, immutableRepoId, slug,
+version, sourceCommitSha and builderDigest. A missing or ambiguous producer
+job returns 409 AMBIGUOUS_OR_MISSING_PRODUCER_JOB. The executor requires the
+returned builderDigest to equal BUILDER_IMAGE_DIGEST before freezing.
 
 For an offline build set RELEASE_IMAGE_DIR to a verified cache containing
 node-dir, postgres-dir, forgejo-dir and runner-dir. Preserve manifest.json,
 the locked index.json where applicable, and each config and compressed
-layer under its digest without the algorithm prefix. Run pnpm build:release
-twice and compare SHA256SUMS.txt. Run python3 scripts/test-images.py with
-the same cache.
+layer under its digest without the algorithm prefix. Verify the generated
+release archives api.tar, signer.tar, builder.tar, forgejo.tar, runner.tar,
+postgres.tar and rauthy.tar against SHA256SUMS.txt and images.json. Run
+pnpm build:release twice and compare SHA256SUMS.txt. Run python3
+scripts/test-images.py with the same cache.

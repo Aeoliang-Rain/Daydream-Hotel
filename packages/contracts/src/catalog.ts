@@ -1,3 +1,5 @@
+import type { MiniAppAccentPreset, MiniAppDisplayMode, MiniAppPermissions } from "./miniapp.js";
+
 export type TargetPlatform = "web" | "pwa" | "windows" | "android" | "ios-pwa";
 export type TargetFormFactor = "desktop" | "mobile" | "tablet";
 export type WasiRuntimeVersion = "none" | "0.2" | "preview1";
@@ -13,8 +15,8 @@ export interface KeyRotationEndorsementPayload {
   oldKid: string;
   oldPubKeySha256: string; // 64 hex
   newKid: string;
-  newPubKeyBytes: string;  // 32 字节裸公钥 Base64
-  issuedAt: string;        // RFC 3339 UTC "...Z"
+  newPubKeyBytes: string; // 32 字节裸公钥 Base64
+  issuedAt: string; // RFC 3339 UTC "...Z"
   notBefore: string;
   expiresAt: string;
 }
@@ -33,6 +35,10 @@ export interface CatalogTier1Item {
   formFactors: TargetFormFactor[];
   capabilities: { required: string[]; optional: string[] };
   wasiVersion: WasiRuntimeVersion;
+  sdkRange: string;
+  displayMode: MiniAppDisplayMode;
+  accentPreset: MiniAppAccentPreset;
+  category: string;
   packageManifestDigest: string; // 二级原始信封 UTF-8 字节的 SHA-256（64 hex）
   packageManifestSize: number;
 }
@@ -48,8 +54,9 @@ export interface CatalogTier1Payload {
   items: CatalogTier1Item[];
 }
 
-/** 二级包清单唯一 11 字段已签载荷（先验未解析原始信封字节长度与 SHA-256 === item.packageManifestDigest，再验签 "daydream-pkg-manifest-v2\0" + JCS(payload)） */
+/** 二级包清单已签载荷（先验未解析原始信封字节长度与 SHA-256 === item.packageManifestDigest，再验签 "daydream-pkg-manifest-v2\0" + JCS(payload)） */
 export interface PackageTier2Payload {
+  data?: import("./managed-data.js").ManagedData;
   instanceId: string;
   sourceId: string;
   localAppUuid: string;
@@ -59,6 +66,9 @@ export interface PackageTier2Payload {
   formFactors: TargetFormFactor[];
   capabilities: { required: string[]; optional: string[] };
   wasiVersion: WasiRuntimeVersion;
+  sdkRange: string;
+  permissions: MiniAppPermissions;
+  sourceCommitSha?: string;
   description: string;
   assets: Array<{
     path: string;
@@ -70,5 +80,12 @@ export interface PackageTier2Payload {
 }
 
 export type CatalogLaunchEvaluation =
-  | { runnable: false; reasonCode: "UNSUPPORTED_PLATFORM" | "UNSUPPORTED_FORM_FACTOR" | "MISSING_REQUIRED_CAPABILITY" | "MISSING_REQUIRED_WASI" }
+  | {
+      runnable: false;
+      reasonCode:
+        | "UNSUPPORTED_PLATFORM"
+        | "UNSUPPORTED_FORM_FACTOR"
+        | "MISSING_REQUIRED_CAPABILITY"
+        | "MISSING_REQUIRED_WASI";
+    }
   | { runnable: true; wasiEnabled: boolean; degradedOptionalCapabilities: string[] };

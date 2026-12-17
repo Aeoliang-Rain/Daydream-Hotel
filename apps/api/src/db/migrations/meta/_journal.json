@@ -43,6 +43,62 @@
       "when": 1797159600005,
       "tag": "0005_stage3_e2ee_public_chat",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797246000006,
+      "tag": "0006_sdk_v2_platform_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797246000007,
+      "tag": "0007_forgejo_window_tickets",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797291600007,
+      "tag": "0008_sdk_v3_device_local_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797340000000,
+      "tag": "0009_device_trust",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797340000001,
+      "tag": "0010_forge_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797340000002,
+      "tag": "0011_invite_signup",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797340000003,
+      "tag": "0012_local_device_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797340000004,
+      "tag": "0013_managed_data",
+      "breakpoints": true
     }
   ]
 }

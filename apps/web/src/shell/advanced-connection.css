@@ -1,0 +1,200 @@
+.lake-feedback {
+  min-width: 0;
+  font-size: var(--fontSizeBase300);
+  overflow-wrap: anywhere;
+  margin-top: 16px;
+}
+.moon-panel .lake-feedback {
+  margin-top: 12px;
+}
+.moon-panel .lake-feedback .fui-MessageBar {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  white-space: normal;
+}
+.moon-panel .lake-feedback .fui-MessageBarBody {
+  min-width: 0;
+  white-space: normal;
+}
+.lake-settings {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  background: var(--colorBackgroundOverlay);
+  backdrop-filter: blur(12px);
+}
+.lake-sheet {
+  width: min(100%, 1080px);
+  min-width: 0;
+  height: min(100%, 760px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--borderRadiusXLarge);
+  box-shadow: var(--shadow64);
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.lake-sheet header,
+.lake-sheet footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 18px 24px;
+}
+.lake-sheet header {
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.lake-sheet h2 {
+  font-size: var(--fontSizeBase500);
+  font-weight: var(--fontWeightSemibold);
+}
+.lake-sheet footer {
+  border-top: 1px solid var(--colorNeutralStroke2);
+  justify-content: flex-end;
+}
+.lake-sheet footer button:first-child {
+  margin-right: auto;
+}
+.lake-sheet .fui-Button {
+  min-height: 40px;
+  border-radius: var(--borderRadiusLarge);
+}
+.lake-layout {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+}
+.lake-layout nav,
+.lake-edit {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 24px;
+  min-width: 0;
+}
+.lake-layout nav {
+  background: var(--colorNeutralBackground2);
+  width: 228px;
+  padding: 20px 12px;
+}
+.lake-layout nav button {
+  width: 100%;
+  min-height: 48px;
+  justify-content: flex-start;
+  font-weight: var(--fontWeightMedium);
+  gap: 10px;
+}
+.lake-layout nav button[aria-current] {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+  font-weight: var(--fontWeightSemibold);
+}
+.lake-edit {
+  flex: 1;
+  padding: 28px 36px;
+  overflow-wrap: anywhere;
+}
+.lake-edit > h3 {
+  font-size: var(--fontSizeBase600);
+  line-height: var(--lineHeightBase600);
+  font-weight: var(--fontWeightSemibold);
+  margin: 0 0 20px;
+}
+.lake-edit > div {
+  animation: lake-fade .14s ease-out;
+}
+.lake-edit .fui-Input {
+  min-height: 40px;
+  border-radius: var(--borderRadiusLarge);
+}
+.lake-edit input,
+.lake-edit .fui-Field {
+  min-width: 0;
+}
+.lake-edit .fui-Field label {
+  font-weight: var(--fontWeightMedium);
+}
+.lake-sheet .lake-feedback {
+  overflow: auto;
+  max-height: 22dvh;
+  padding: 4px 20px 12px;
+  margin: 0;
+}
+.lake-sheet .fui-MessageBarBody {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  white-space: normal;
+}
+.lake-sheet footer .fui-Button {
+  min-width: 0;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .lake-settings {
+    padding: 0;
+  }
+  .lake-sheet {
+    height: 100dvh;
+    max-height: 100dvh;
+    max-width: 100vw;
+    border: 0;
+    border-radius: var(--borderRadiusNone);
+    padding: max(10px, env(safe-area-inset-top)) env(safe-area-inset-right)
+      max(10px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  }
+  .lake-sheet header,
+  .lake-sheet footer {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  .lake-sheet header h2 {
+    font-size: var(--fontSizeBase500);
+  }
+  .lake-layout nav {
+    width: 100%;
+  }
+  .lake-layout nav button > svg:last-child {
+    margin-left: auto;
+  }
+  .lake-edit {
+    padding: 16px;
+  }
+  .lake-sheet .fui-Button,
+  .lake-edit .fui-Input {
+    min-height: 48px;
+  }
+  .lake-sheet footer button {
+    font-size: var(--fontSizeBase300);
+    padding-inline: 10px;
+  }
+  .lake-edit input {
+    font-size: var(--fontSizeBase400);
+  }
+}
+@media (max-height: 500px) {
+  .lake-settings {
+    padding-block: 0;
+  }
+  .lake-sheet {
+    max-height: 100dvh;
+    overflow: auto;
+  }
+  .lake-layout {
+    flex: none;
+    min-height: 0;
+  }
+  .lake-layout nav,
+  .lake-edit,
+  .lake-sheet .lake-feedback {
+    max-height: none;
+    overflow: visible;
+  }
+}

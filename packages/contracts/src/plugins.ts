@@ -1,9 +1,11 @@
+import { MiniAppManifestFields } from "./miniapp.js";
 import {
   MiniAppPluginManifestSchema,
   PluginBundleDtoSchema,
   type PluginRegistryDto,
   PluginRegistryDtoSchema,
   type PluginRegistryItem,
+  PluginWasmAssetMetaSchema,
 } from "./miniapp.js";
 
 export const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -11,8 +13,23 @@ export async function sha256(s: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8(s)));
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
-export const computePluginBundleSha256 = (manifest: string, js: string, css: string) =>
-  sha256(["daydream-plugin-v1", manifest, js, css].join("\n"));
+export const computePluginBundleSha256 = (
+  manifest: string,
+  js: string,
+  css: string,
+  wasmAssets: readonly (string | { path: string; sha256: string })[] = [],
+) =>
+  sha256(
+    [
+      "daydream-plugin-v1",
+      manifest,
+      js,
+      css,
+      ...wasmAssets
+        .map((asset) => (typeof asset === "string" ? asset : `${asset.path}:${asset.sha256}`))
+        .sort(),
+    ].join("\n"),
+  );
 export function registryDigest({
   apiVersion,
   generatedAt,
@@ -21,7 +38,7 @@ export function registryDigest({
   return sha256(JSON.stringify({ apiVersion, generatedAt, plugins }));
 }
 export function manifestOf(item: PluginRegistryItem) {
-  return MiniAppPluginManifestSchema.strip().parse(item);
+  return MiniAppPluginManifestSchema.parse(MiniAppManifestFields.strip().parse(item));
 }
 export function bundleMeta({
   slug,
@@ -45,10 +62,41 @@ export function bundleMeta({
     cssBytes,
   };
 }
+export interface PluginWasmAssetInput {
+  path: string;
+  bytes?: Uint8Array | ArrayBuffer;
+  base64?: string;
+}
+
+function wasmAssetBytes(input: PluginWasmAssetInput): Uint8Array {
+  if (input.bytes instanceof Uint8Array) return input.bytes;
+  if (input.bytes instanceof ArrayBuffer) return new Uint8Array(input.bytes);
+  if (typeof input.base64 === "string") {
+    const binary = atob(input.base64);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    if (btoa(binary) !== input.base64) throw Error("插件 WASM 资源编码无效");
+    return bytes;
+  }
+  throw Error("插件 WASM 资源无效");
+}
+
+function assertWasmAssetLimit(assets: readonly { path: string; bytes: number }[]) {
+  if (assets.length > 8) throw Error("插件 WASM 资源超限");
+  let total = 0;
+  const paths = new Set<string>();
+  for (const asset of assets) {
+    if (paths.has(asset.path)) throw Error("插件 WASM 路径重复");
+    paths.add(asset.path);
+    total += asset.bytes;
+  }
+  if (total > 4194304) throw Error("插件 WASM 资源超限");
+}
+
 export async function describePlugin(
   manifest: string,
   code: string,
   css: string,
+  wasmAssets?: readonly PluginWasmAssetInput[],
 ): Promise<PluginRegistryItem> {
   if (
     utf8(manifest).length > 16384 ||
@@ -61,9 +109,36 @@ export async function describePlugin(
   const [manifestSha256, entrySha256, cssSha256] = (await Promise.all(
     [manifest, code, css].map(sha256),
   )) as [string, string, string];
-  const bundleSha256 = await computePluginBundleSha256(manifestSha256, entrySha256, cssSha256);
+  const meta: Array<{ path: string; sha256: string; bytes: number; wasmMaxPages: number }> = [];
+  if (wasmAssets) {
+    assertWasmAssetLimit(
+      wasmAssets.map((asset) => ({ path: asset.path, bytes: wasmAssetBytes(asset).length })),
+    );
+    for (const input of wasmAssets) {
+      const bytes = wasmAssetBytes(input);
+      const wasmMaxPages = inspectWasm(
+        bytes,
+        def.wasiVersion === "none" ? undefined : def.wasiVersion,
+      );
+      meta.push(
+        PluginWasmAssetMetaSchema.parse({
+          path: input.path,
+          sha256: await bytesDigest(bytes),
+          bytes: bytes.length,
+          wasmMaxPages,
+        }),
+      );
+    }
+  }
+  const bundleSha256 = await computePluginBundleSha256(
+    manifestSha256,
+    entrySha256,
+    cssSha256,
+    meta,
+  );
   return {
     ...def,
+    ...(meta.length ? { wasmAssets: meta } : {}),
     bundleSha256,
     manifestSha256,
     entrySha256,
@@ -88,7 +163,12 @@ export async function verifyRegistry(data: unknown) {
       slugs.has(p.slug) ||
       p.releaseDir !== `${p.slug}--${p.bundleSha256.slice(0, 24)}` ||
       p.bundleSha256 !==
-        (await computePluginBundleSha256(p.manifestSha256, p.entrySha256, p.cssSha256))
+        (await computePluginBundleSha256(
+          p.manifestSha256,
+          p.entrySha256,
+          p.cssSha256,
+          p.wasmAssets ?? [],
+        ))
     )
       throw Error("清单冲突");
     rooms.add(p.roomCode);
@@ -107,6 +187,32 @@ export async function verifyBundle(item: PluginRegistryItem, data: unknown) {
     (await sha256(b.css)) !== item.cssSha256
   )
     throw Error("插件完整性校验失败");
+  const left = [...(item.wasmAssets ?? [])].sort((a, x) =>
+    a.path < x.path ? -1 : a.path > x.path ? 1 : 0,
+  );
+  const right = [...(b.wasmAssets ?? [])].sort((a, x) =>
+    a.path < x.path ? -1 : a.path > x.path ? 1 : 0,
+  );
+  if (left.length !== right.length) throw Error("插件完整性校验失败");
+  assertWasmAssetLimit(left);
+  for (let i = 0; i < left.length; i++) {
+    const expected = left[i]!;
+    const actual = right[i]!;
+    if (
+      expected.path !== actual.path ||
+      expected.sha256 !== actual.sha256 ||
+      expected.bytes !== actual.bytes ||
+      expected.wasmMaxPages !== actual.wasmMaxPages
+    )
+      throw Error("插件完整性校验失败");
+    const bytes = decodeBase64(actual.base64, actual.bytes);
+    if ((await bytesDigest(bytes)) !== actual.sha256) throw Error("插件完整性校验失败");
+    if (
+      inspectWasm(bytes, item.wasiVersion === "none" ? undefined : item.wasiVersion) !==
+      actual.wasmMaxPages
+    )
+      throw Error("插件完整性校验失败");
+  }
   return b;
 }
 
@@ -130,7 +236,7 @@ function check(condition: unknown, code = "INVALID_CATALOG"): asserts condition 
 }
 export function canonicalJcs(value: unknown): string {
   if (typeof value === "string") check(!/[\ud800-\udfff]/u.test(value));
-  if (typeof value === "number") check(Number.isFinite(value));
+  if (typeof value === "number") check(Number.isFinite(value) && !Object.is(value, -0));
   if (value === null || ["boolean", "string", "number"].includes(typeof value))
     return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJcs).join(",")}]`;
@@ -164,7 +270,12 @@ export function parseWireJson(raw: string, integersAsText = false): unknown {
       } else if (integersAsText) {
         check(/^-?(?:0|[1-9][0-9]*)$/.test(token));
         return `"${token}"`;
-      } else check(/^(?:0|[1-9][0-9]*)$/.test(token) && Number.isSafeInteger(Number(token)));
+      } else
+        check(
+          /^-?(?:0|[1-9][0-9]*)$/.test(token) &&
+            token !== "-0" &&
+            Number.isSafeInteger(Number(token)),
+        );
       return token;
     },
   );
@@ -391,6 +502,7 @@ export async function verifyPackage(
     "formFactors",
     "capabilities",
     "wasiVersion",
+    "sdkRange",
   ] as const)
     check(canonicalJcs(p[k]) === canonicalJcs(item[k]), "PACKAGE_METADATA_MISMATCH");
   return p;
@@ -445,6 +557,10 @@ export function inspectWasm(bytes: Uint8Array, version?: string) {
     "wasi:clocks/monotonic-clock": ["now", "resolution"],
     "wasi:clocks/wall-clock": ["now", "resolution"],
     "wasi:cli/environment": ["get-arguments", "get-environment"],
+    "wasi:cli/stdin": ["get-stdin"],
+    "wasi:cli/stdout": ["get-stdout"],
+    "wasi:cli/stderr": ["get-stderr"],
+    "wasi:cli/exit": ["exit"],
     "wasi:filesystem/preopens": ["get-directories"],
     "wasi:filesystem/types": [
       "[method]descriptor.open-at",
@@ -455,9 +571,14 @@ export function inspectWasm(bytes: Uint8Array, version?: string) {
     "wasi:io/streams": [
       "[method]input-stream.read",
       "[method]output-stream.write",
+      "[method]input-stream.blocking-read",
+      "[method]output-stream.blocking-write-and-flush",
+      "[method]output-stream.check-write",
+      "[method]output-stream.flush",
       "[resource-drop]input-stream",
       "[resource-drop]output-stream",
     ],
+    "wasi:io/error": ["[resource-drop]error"],
   };
   check(bytes.length <= 4194304 && bytes.length >= 8, "INVALID_WASM_MODULE");
   let i = 0;

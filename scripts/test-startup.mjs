@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fixture } from "./plugin-fixtures.mjs";
 import { publish } from "./plugin-publish.mjs";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe } from "./test-ports.mjs";
 if (process.argv.includes("--require-positive") && !process.env.STARTUP_TEST_URL)
   throw Error("Missing STARTUP_TEST_URL");
 const local = "127.0.0.1";
@@ -18,13 +18,10 @@ const trap = createServer((s) => {
   hits++;
   s.destroy();
 });
-trap.listen(testPort(20), local);
-await once(trap, "listening");
+await listenProbe(trap, 20);
 const free = createServer();
-free.listen(testPort(21), local);
-await once(free, "listening");
-const port = free.address().port;
-free.close();
+const port = await listenProbe(free, 21);
+await new Promise((resolve) => free.close(resolve));
 const upload = mkdtempSync(join(tmpdir(), "dh-start-"));
 const admin = "admin-subject";
 const base = {

@@ -21,10 +21,13 @@ import {
   type Tx,
   bounded,
   ensure,
+  noBrowser,
   one,
   requireCurrent,
   rows,
 } from "../forgejo/common.js";
+import { gateRelease } from "../miniapps/generations.js";
+import { bindings, canRelease, planHash } from "../miniapps/jobs.js";
 import { type PackageStorage, unpack } from "./pack.js";
 import { actionsIdentity, bindProducer, hash, outcome } from "./producer.js";
 export type ImportProof = {
@@ -138,6 +141,10 @@ export class Coordinator {
     readonly store: PackageStorage,
     readonly signer: SigningService,
     readonly publishObject: PublishObject,
+    private readonly validateData?: (
+      app: string,
+      job: import("../miniapps/generations.js").Job,
+    ) => void,
   ) {}
   async stage(req: Request) {
     const config = this.client.config;
@@ -171,6 +178,7 @@ export class Coordinator {
           manifest.kid === this.signer.pin.kid &&
             manifest.instanceId === config.instanceId &&
             manifest.sourceId === "self" &&
+            manifest.sourceCommitSha === jwt.sha &&
             item.immutableUpstreamAppId === repo.id &&
             item.slug === binding.slug &&
             manifest.localAppUuid === binding.local_app_uuid &&
@@ -205,6 +213,50 @@ export class Coordinator {
         return { id, state: "STAGED_AWAITING_RUN_SUCCESS" };
       },
     );
+  }
+  async buildContext(req: Request) {
+    noBrowser(req);
+    const config = this.client.config;
+    const jwt = await actionsIdentity(
+      config.gitOrigin,
+      req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] ?? "",
+      config.internalOrigin,
+    );
+    const actor = await this.client.user(jwt.actor);
+    const binding = await one<{
+      user_id: string;
+      immutable_repo_id: string;
+      local_app_uuid: string;
+      slug: string;
+    }>(
+      this.db,
+      sql`select p.user_id,r.immutable_repo_id::text,r.local_app_uuid,r.slug from forge_principals p join forge_repositories r using(instance_id) where p.instance_id=${config.instanceId} and p.forge_id=${actor.id} and r.slug=${jwt.repository.split("/")[1]}`,
+    );
+    const repo = await this.client.repository(binding.immutable_repo_id);
+    ensure(`${repo.owner}/${repo.name}` === jwt.repository);
+    const before = await principal(this.db, config.instanceId, binding.user_id);
+    ensure(before.actorId === actor.id && (await this.client.can(before, repo, true)));
+    await this.client.source(repo, jwt.ref, jwt.sha);
+    const tasks = await this.client.tasks(repo);
+    const run = await this.client.run(repo, jwt.run_id);
+    ensure(
+      run.index_in_repo === jwt.run_number &&
+        run.commit_sha === jwt.sha &&
+        run.trigger_user.id === actor.id,
+    );
+    bindProducer({ ...jwt, repository_id: repo.id }, run, await this.client.jobs(), tasks);
+    ensure(BigInt(jwt.exp) > BigInt(Math.floor(Date.now() / 1000)));
+    return {
+      instanceId: config.instanceId,
+      kid: this.signer.pin.kid,
+      sourceId: "self" as const,
+      localAppUuid: binding.local_app_uuid,
+      immutableRepoId: repo.id,
+      slug: binding.slug,
+      version: jwt.ref.slice(11),
+      sourceCommitSha: jwt.sha,
+      builderDigest: config.builderDigest,
+    };
   }
   async stillAuthorized(db: Db, d: Draft, lock = false) {
     const who = await principal(db, d.instance_id, d.user_id, "", lock);
@@ -268,6 +320,7 @@ export class Coordinator {
     await this.advance(id, "CONSUMED_SIGNING", async (tx, d) => {
       if (d.frozen_tier2_envelope_utf8) return;
       await this.stillAuthorized(tx, d);
+      ensure(d.manifest.sourceCommitSha === d.resolved_commit_sha);
       const raw = await this.signer.sign("tier2", attestation(d), d.manifest);
       await this.stillAuthorized(tx, d, true);
       await tx.execute(
@@ -308,6 +361,34 @@ export class Coordinator {
         await tx.execute(sql`update provenance_drafts set state='REJECTED' where id=${id}`);
         return;
       }
+      if (
+        !(await gateRelease(
+          tx,
+          instanceId,
+          item.localAppUuid,
+          d.package_manifest_digest,
+          d.manifest.data,
+          async (actor, job) => {
+            ensure(this.validateData);
+            this.validateData(item.localAppUuid, job);
+            const proof = (job.report as { ownerProof: string | null }).ownerProof;
+            if (proof)
+              ensure(
+                proof ===
+                  planHash([
+                    ...(await bindings(
+                      tx,
+                      item.localAppUuid,
+                      instanceId,
+                      job.contract.sourceNamespace,
+                    )),
+                  ]),
+              );
+            ensure(await canRelease(tx, this.client, actor, d.immutable_repo_id));
+          },
+        ))
+      )
+        return;
       const now = Date.now();
       const payload: CatalogTier1Payload = {
         instanceId,

@@ -11,7 +11,7 @@ export function denyScope(): never {
   throw new AppException("FORBIDDEN_ROLE", "当前分区无权访问");
 }
 export function conflict(): never {
-  throw new AppException("CONFLICT_VERSION", "沙盒状态已变更，请刷新后重试");
+  throw new AppException("SANDBOX_RESET", "沙盒状态已变更，请刷新后重试");
 }
 export function assertScope(c: Context<ApiEnv>, slug: string) {
   const caller = c.req.header("X-Daydream-Caller-Scope");

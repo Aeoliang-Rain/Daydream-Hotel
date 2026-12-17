@@ -4,7 +4,7 @@ on:
     branches: [main]
     types: [opened, reopened, synchronize, edited]
   push:
-    branches: [main, core]
+    branches: [main, dev]
 permissions: { contents: read }
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
@@ -26,13 +26,13 @@ jobs:
     steps:
       - name: Check deletion event
         run: |
-          [[ "$EVENT_CREATED" == false && "$EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/(main|core)$ ]]
+          [[ "$EVENT_CREATED" == false && "$EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/(main|dev)$ ]]
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$TARGET_SHA" =~ ^0{64}$ && "$AFTER" == "$TARGET_SHA" && "$BEFORE" =~ ^[a-f0-9]{64}$ && ! "$BEFORE" =~ ^0+$ ]]
   full:
     if: github.event_name != 'push' || github.event.deleted != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     services:
       postgres:
         image: postgres:17-alpine
@@ -56,10 +56,10 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
           refs=("+refs/heads/main:refs/remotes/origin/main")
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == core && "$GITHUB_BASE_REF" == main && "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+            [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == dev && "$GITHUB_BASE_REF" == main && "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
             refs+=("+$GITHUB_REF:refs/remotes/origin/pr-merge")
           else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(core|main)$ ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(dev|main)$ ]]
             refs+=("$TARGET_SHA")
           fi
           config=$(mktemp "$RUNNER_TEMP/auth.XXXXXXXX")
@@ -132,6 +132,13 @@ jobs:
           pnpm test:heap
           pnpm test:gateway
           pnpm test:browser-sandbox
+      - name: Build isolated platform candidates
+        run: bash platform/ci.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-candidates-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-artifacts/*
+          if-no-files-found: error
       - name: Verify root lock and report cost
         if: always() && env.LOCK_SHA_READY == '1'
         run: |

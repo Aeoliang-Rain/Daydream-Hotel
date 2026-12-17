@@ -19,6 +19,7 @@ import type { Tx } from "./common.js";
 import { SmartHttp } from "./smart-http.js";
 
 export interface ForgeBindings {
+  validateData?: (app: string, job: import("../miniapps/generations.js").Job) => void;
   config: ForgeSettings;
   sources?: import("../catalog/sources.js").Source[];
   allocate?: AllocateIdentity;
@@ -41,6 +42,7 @@ export async function startForge(db: AppDatabase, b: ForgeBindings) {
     new PackageStorage(db, b.quota, b.directory),
     b.signer,
     b.publishObject,
+    b.validateData,
   );
   b.register(new ForgeRevocations(db, b.inventory), new ForgeMaintainerResolver(db, client));
   const gateway = new SmartHttp(db, client, b.transfer);

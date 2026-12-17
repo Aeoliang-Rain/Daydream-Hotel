@@ -1,8 +1,8 @@
 # Daydream Hotel 总体架构与技术选型规范
 
 - **文档编号**：`DH-SPEC-00`
-- **版本**：`v1.0.0`
-- **适用范围** 可自托管的跨平台创意小程序平台
+- **版本**：`v3.0.0`
+- **适用范围** 可自托管的跨平台创意小程序平台（SDK 3.0）
 
 ## 1. 平台边界
 
@@ -20,7 +20,7 @@
 | 构建与 PWA | Vite 与可选 vite-plugin-pwa | Vite 6 | 默认无 SW 和 source map，独立域可启用 PWA |
 | 样式引擎 | **Tailwind CSS** | `^4.0` | 原生支持 `@theme inline` 与 OKLCH 色彩变量，严格执行 4pt 间距栅格 |
 | 基础组件体系 | **shadcn/ui**（基于 Radix UI） | 最新源码级集成 | 组件源码直接落仓于 `packages/ui`，无黑盒样式锁定，天然支持无障碍与键盘导航 |
-| 矢量图标库 | **`lucide-react` + 自定义标准 SVG** | `^0.470+` | 统一 `24x24` 画布与 `1.75px` 圆角描边；**全平台严禁使用 Emoji 充当图标** |
+| 矢量图标库 | **`@fluentui/react-icons` + 自定义标准 SVG** | `^2.0` | Fluent 体系图标与宿主统一 `createFluentIcon` 工厂；只允许具名导入且每个小程序少于 100 个图标；**全平台严禁使用 Emoji 充当图标** |
 | 路由管理 | React Router | v7 | 根据服务端清单解析 `/app/:slug`，本地 `?sandbox=1` 单独解析 |
 | 服务端状态 | **TanStack Query** | `^5.60+` | 统一管理接口缓存、乐观更新（表态/评论秒回显）、轮询与加载态 |
 | 客户端状态 | **Zustand** | `^5.0+` | 极简管理宿主外壳状态（深浅色主题、互动抽屉开关、当前运行小程序上下文） |
@@ -59,9 +59,22 @@ Web / PWA 宿主
                                 宿主权限与操作分派
 ```
 
-父页创建子帧前设置 `frame-src 'none'`、`object-src 'none'`、`base-uri 'self'`。初始 `srcdoc` 只含可信引导和 128 位一次性随机数。子帧只开 `allow-scripts allow-forms`。它禁止外连、表单导航、嵌套、Worker 和外部脚本。父页核对当前窗口、空源、实例、登录代次和 5 秒期限，仅移交一次端口。专用端口就绪后才发送校验过的 ESM 和样式，由子帧创建 Blob 加载。重放不会获得端口。第二次加载、异常、离场、换号均销毁实例。
+父页创建子帧前设置 `frame-src 'none'`、`object-src 'none'`、`base-uri 'self'`。初始 `srcdoc` 只含可信引导和 128 位一次性随机数。子帧使用 `sandbox="allow-scripts"`，不开放同源、表单导航、弹窗或顶层跳转。它禁止外连、嵌套、Worker 和外部脚本。父页核对当前窗口、空源、实例、登录代次和 5 秒期限，仅移交一次端口。专用端口就绪后才下发校验过的 Protocol v3 `init` 与样式，由子帧创建 Blob 加载；运行时通过 `globalThis.__runtime` 暴露 React、React DOM、JSX runtime、`@daydream/ui`、`@daydream/contracts`、`@daydream/sdk` 与 `@daydream/sdk/react`。重放不会获得端口。第二次加载、异常、离场、换号均销毁实例。
 
-每端口最多 32 个未决请求。双方验证结构和结果，宿主生成路径、请求头、存储键与代次。Guest 只能调用约定操作。原生桥、认证、文件鉴权和网络归宿主。宿主切换身份时作废查询、缓存与在途回调。详见[接口约定](02-api-and-database-spec.md)和[接入指南](03-miniapp-developer-guide.md)。
+Protocol v3 端口双向校验 `GuestRequestSchema`、`ReplySchema` 与控制消息结构，支持 `theme`、`env`、`visibility`、`beforeUnmount`、`collectionEvent`、`computeProgress`、`invalidate` 等控制消息，错误统一收敛到 `GuestErrorCode`。每端口最多 32 个未决请求。双方验证结构和结果，宿主生成路径、请求头、存储键、出口端点匹配与沙盒代次。Guest 只能调用约定操作，动态导入与全局网络对象在源码 AST 和打包后 AST 双重拦截。原生桥、认证、文件鉴权、网络出口与计算监督帧均由宿主管理。宿主切换身份时作废查询、缓存、在途回调与调试包。详见[接口约定](02-api-and-database-spec.md)和[开发者指南](03-miniapp-developer-guide.md)。
+
+### 3.1 受控网络出口双路径
+
+网络出口由清单 `permissions.net.endpoints` 声明，宿主在子帧外展示授权对话框。权限、策略快照和访问审计仅在当前设备保存，按实例、用户和应用隔离。网络或命令策略变更需要重新确认。服务器不接收这些授权决定与审计记录。
+
+- **原生路径**：桌面与移动端的 Rust 宿主解析域名并校验公网 IP 后绑定该 IP 建立 TLS 连接，重定向逐跳重校验并剥离跨源凭据，阻止回环、私网、链路本地、保留地址与不安全协议，防御 SSRF 与 DNS 重绑定；失败返回 `NET_REDIRECT_BLOCKED`、`NET_BLOCKED` 等统一错误。
+- **Web 路径**：浏览器宿主创建隐藏的 `EgressBrokerFrame`，使用 `sandbox="allow-scripts"` 与仅包含已声明端点 origin 的动态 CSP `connect-src`，以 `mode: "cors"`、`credentials: "omit"`、`redirect: "manual"` 发起请求。目标服务必须返回 `Access-Control-Allow-Origin: *`；3xx 直接以 `NET_REDIRECT_BLOCKED` 拒绝；浏览器无法在连接前校验解析后的 IP，DNS 重绑定探测局域网风险依赖浏览器 Private Network Access 缓解。
+
+### 3.2 受控 WASI CLI 命令与双槽隔离（dual-slot）
+
+计算命令在独立隐藏的 `WasiSupervisorFrame` 中执行，使用 `sandbox="allow-scripts"` 与严格 CSP（允许 `'unsafe-inline'` 引导、`'wasm-unsafe-eval'` 与 `data:` Worker，禁止网络与客体脚本）。宿主维护两个隔离 Worker 执行槽（dual-slot）：每个命令获得类型化参数与受限 VFS（只读 `/in/<arg>`、可写 `/out/<arg>`），零 shell 拼接；单槽陷阱、内存超限、VFS 配额超限或非法模块只终止本槽，另一槽继续服务并在下次按需重建。正式 WASI 资产由 Forgejo 隔离发布流水线在 rootless Podman 与固定镜像摘要中离线构建，并附带 Ed25519 签名的来源证明（signed provenance）与资产摘要，客户端加载前校验目录、包清单、策略哈希与 WASM 限制。
+
+存储 v2 使用 JSONB KV（`user`/`shared`/`app` 作用域、CAS、`ifAbsent` 与键前缀分页）和共享集合（`private`/`members_read`/`members_write` ACL、过滤 AST、`NULLS LAST` v2 游标、批量事务、幂等键与实时变更事件）。沙盒分区按用户与代次隔离，陈旧代次返回 `SANDBOX_RESET`。
 
 ## 4. 工程目录与发布单元
 
@@ -70,7 +83,7 @@ Web / PWA 宿主
 | `apps/web` | 登录、大堂、动态、账户、胶囊、抽屉、子帧容器和延迟加载的 Guest |
 | `apps/api` | 认证、通用数据、受控文件、清单与沙盒。数据库变更由迁移管理 |
 | `packages/contracts` | 严格清单、指纹、DTO 与端口协议 |
-| `packages/sdk` | 公共 Hooks 与独立 `/host` 入口 |
+| `packages/sdk` | SDK 3.0 公共入口（`.`、`/react`、`/testing`、`/host`）与 `api-snapshot.json` 导出快照 |
 | `packages/ui` | 两侧共用的视觉组件和图标 |
 | `miniapps/<slug>` | 可独立删除的纯前端插件，独立依赖和锁文件，排除于根 workspace |
 | `dist-plugins` | 不可变 releases 和当前清单，容器内置副本只读 |

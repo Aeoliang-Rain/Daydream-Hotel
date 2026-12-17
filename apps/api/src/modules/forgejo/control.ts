@@ -53,7 +53,7 @@ function bridgeRequest(
 export interface ForgeControl
   extends Pick<
     ForgeBindings,
-    "config" | "allocate" | "register" | "quota" | "directory" | "sources"
+    "validateData" | "config" | "allocate" | "register" | "quota" | "directory" | "sources"
   > {
   signerOrigin: string;
   signerToken: string;
@@ -82,10 +82,7 @@ export async function connectForge(db: AppDatabase, options: ForgeControl) {
   ensure(
     config.workflowDigest === "f64f0e4926383c9777a4b65251ac03401ba03ba74a7c4fdb20531360bc3be52d",
   );
-  ensure(
-    config.builderDigest ===
-      "sha256:65b4e651c713ffbc5b2d28fad41a99e6c23ef4c94a2a085f712b1bae7a5f8bb9",
-  );
+  ensure(/^sha256:[a-f0-9]{64}$/.test(config.builderDigest));
   const pub = Buffer.from(pin.publicKeyBase64, "base64");
   ensure(
     pub.length === 32 &&

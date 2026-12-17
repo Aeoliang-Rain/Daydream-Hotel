@@ -1,0 +1,335 @@
+{
+  "version": "1.8",
+  "project": "Daydream Hotel",
+  "status": "「我的美梦」采用 B 前排优先，梦境大厅采用 A 应用商店布局。旅者档案已选定三端布局。当前为设计与预览，快捷方式尚未实施。",
+  "units": {
+    "length": "CSS px",
+    "tracking": "em",
+    "duration": "ms"
+  },
+  "logo": {
+    "day": ["#3158B1", "#507EE4", "#8263D9", "#E99E33"],
+    "night": ["#99E5FE", "#A1C3FF", "#BDACFF", "#FFDA89"]
+  },
+  "art": {
+    "day": ["#94C7FA", "#BDDDFD", "#FFE1E1", "#FFF2BE", "#547FAA", "#C58256"],
+    "night": ["#25295E", "#535BA5", "#B58BC9", "#FBC894", "#203357", "#FFDE83"]
+  },
+  "color": {
+    "day": {
+      "canvas": "#F5F8FF",
+      "surface": "#FFFFFF",
+      "tint": "#E4EDFF",
+      "text": "#1D3358",
+      "muted": "#425976",
+      "line": "#D7E2F3",
+      "stroke": "#697F9E",
+      "primary": "#37598D",
+      "onPrimary": "#FFFFFF",
+      "hover": "#294875",
+      "pressed": "#193760",
+      "focus": "#234B93",
+      "link": "#234F9A",
+      "success": "#176747",
+      "warning": "#875009",
+      "danger": "#AA283D",
+      "info": "#295A9E"
+    },
+    "night": {
+      "canvas": "#151935",
+      "surface": "#202747",
+      "tint": "#2A3356",
+      "text": "#FAF6FF",
+      "muted": "#C7CFE9",
+      "line": "#394365",
+      "stroke": "#97A6C9",
+      "primary": "#FFDCA2",
+      "onPrimary": "#1B203C",
+      "hover": "#FFE9C7",
+      "pressed": "#FFC571",
+      "focus": "#A8DAFF",
+      "link": "#A8D9FF",
+      "success": "#8AE4BC",
+      "warning": "#FFDA87",
+      "danger": "#FFA7B7",
+      "info": "#AACFFF"
+    }
+  },
+  "font": {
+    "display": "\"DDH Serif\", \"DDH Sans\", serif",
+    "body": "\"DDH Sans\", sans-serif",
+    "mono": "\"DDH Mono\", \"DDH Sans\", monospace"
+  },
+  "typography": {
+    "display": {
+      "family": "display",
+      "weight": 700,
+      "trackingEm": 0.04,
+      "regular": {
+        "size": 48,
+        "line": 64
+      },
+      "touch": {
+        "size": 32,
+        "line": 44
+      }
+    },
+    "headline": {
+      "family": "display",
+      "weight": 700,
+      "trackingEm": 0.03,
+      "regular": {
+        "size": 32,
+        "line": 44
+      },
+      "touch": {
+        "size": 26,
+        "line": 36
+      }
+    },
+    "title": {
+      "family": "body",
+      "weight": 600,
+      "trackingEm": 0,
+      "regular": {
+        "size": 24,
+        "line": 32
+      },
+      "touch": {
+        "size": 24,
+        "line": 32
+      }
+    },
+    "section": {
+      "family": "body",
+      "weight": 600,
+      "trackingEm": 0,
+      "regular": {
+        "size": 20,
+        "line": 28
+      },
+      "touch": {
+        "size": 20,
+        "line": 28
+      }
+    },
+    "subtitle": {
+      "family": "body",
+      "weight": 600,
+      "trackingEm": 0,
+      "regular": {
+        "size": 16,
+        "line": 22
+      },
+      "touch": {
+        "size": 16,
+        "line": 24
+      }
+    },
+    "body": {
+      "family": "body",
+      "weight": 400,
+      "trackingEm": 0,
+      "regular": {
+        "size": 14,
+        "line": 20
+      },
+      "touch": {
+        "size": 16,
+        "line": 24
+      }
+    },
+    "reading": {
+      "family": "body",
+      "weight": 400,
+      "trackingEm": 0,
+      "regular": {
+        "size": 16,
+        "line": 26
+      },
+      "touch": {
+        "size": 16,
+        "line": 26
+      }
+    },
+    "action": {
+      "family": "body",
+      "weight": 600,
+      "trackingEm": 0,
+      "regular": {
+        "size": 14,
+        "line": 20
+      },
+      "touch": {
+        "size": 16,
+        "line": 24
+      }
+    },
+    "caption": {
+      "family": "body",
+      "weight": 400,
+      "trackingEm": 0,
+      "regular": {
+        "size": 12,
+        "line": 16
+      },
+      "touch": {
+        "size": 13,
+        "line": 18
+      }
+    },
+    "code": {
+      "family": "mono",
+      "weight": 400,
+      "trackingEm": 0,
+      "regular": {
+        "size": 14,
+        "line": 20
+      },
+      "touch": {
+        "size": 14,
+        "line": 22
+      }
+    }
+  },
+  "space": [2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64],
+  "radius": {
+    "small": 4,
+    "control": 8,
+    "layer": 12,
+    "feature": 16
+  },
+  "icon": [16, 20, 24, 32],
+  "target": {
+    "min": 24,
+    "desktop": 32,
+    "touch": 44
+  },
+  "motion": {
+    "fast": 120,
+    "normal": 180,
+    "layer": 240,
+    "scene": 550,
+    "float": 11000,
+    "glow": 5400,
+    "reduced": 0
+  },
+  "home": {
+    "layout": "frontRow",
+    "formFactors": ["phone", "tablet", "desktop"],
+    "frontCount": 3,
+    "order": "manualFavorites",
+    "directShortcut": {
+      "required": true,
+      "implementation": "planned"
+    },
+    "label": "我的美梦"
+  },
+  "hall": {
+    "layouts": ["mobile", "tablet", "desktop"],
+    "selection": "A",
+    "search": ["keyword", "category"],
+    "sections": [
+      {
+        "label": "精选梦境",
+        "curatedBy": "instanceAdmin"
+      },
+      {
+        "tabs": ["使用榜", "在线榜", "评分榜"],
+        "orientation": "horizontal"
+      },
+      {
+        "label": "新梦境",
+        "order": "publishedAt desc"
+      }
+    ],
+    "card": ["icon", "name", "shortDescription", "compatibility"],
+    "detail": {
+      "creatorMaintained": [
+        "icon",
+        "name",
+        "category",
+        "shortDescription",
+        "description",
+        "images"
+      ],
+      "platform": ["rating", "reviews", "compatibility"]
+    },
+    "categoryDirectory": {
+      "presentation": "page",
+      "search": ["category", "group"],
+      "selection": "categoryResults",
+      "restoreOnBack": ["directoryQuery", "scrollPosition", "focus"],
+      "navigation": {
+        "entry": "类型目录",
+        "back": "返回",
+        "samePositionAndSize": true,
+        "behavior": "backOneLevel"
+      }
+    }
+  },
+  "hotelNavigation": {
+    "phone": "bottom",
+    "tablet": "leftSidebar",
+    "desktop": "leftSidebar",
+    "collapsibleToIconRail": true,
+    "followPaneWidthForNavigationEdge": false,
+    "appliesWhenHotelVisible": true,
+    "collapseControl": "whale",
+    "fixedIconColumn": true,
+    "equalIconBoxes": true,
+    "equalEdgeInsets": true,
+    "titleAlignment": ["left", "baseline"],
+    "previewMeasurementsPx": {
+      "iconBox": 32,
+      "edgeInset": 16,
+      "hitArea": 48
+    },
+    "orientation": {
+      "phone": "portrait",
+      "phoneDream": ["portrait", "landscape"],
+      "respectDreamManifest": true,
+      "restorePhonePortraitOnExit": true,
+      "tablet": ["portrait", "landscape"]
+    }
+  },
+  "desktopDreamTabs": {
+    "supported": true,
+    "placement": "pendingReview",
+    "visualDesign": "pendingReview",
+    "copyPreviewPlaceholder": false
+  },
+  "profile": {
+    "label": "旅者档案",
+    "layoutStatus": "selected",
+    "phone": "groupedList",
+    "desktop": "directCategories",
+    "tablet": "adaptive",
+    "tabletPreviewRule": {
+      "directWhen": "hotelAreaLandscapeAndEnoughRoomForTwoColumns",
+      "otherwise": "groupedList",
+      "contentWidthMinPxForDemoOnly": 706
+    },
+    "preserveOnResize": ["category", "draft"],
+    "sharedPlacement": ["group", "category", "fieldOrder"],
+    "directCategories": {
+      "nestedMenus": false,
+      "identityInNavigator": false,
+      "groupHeadingsInteractive": false
+    },
+    "previewGroups": [
+      {
+        "label": "资料与账号",
+        "items": ["个人资料", "账号管理"]
+      },
+      {
+        "label": "安全与授权",
+        "items": ["登录与数据", "账号与安全", "梦境授权"]
+      },
+      {
+        "label": "连接与设置",
+        "items": ["酒店连接", "客户端设置"]
+      }
+    ]
+  }
+}

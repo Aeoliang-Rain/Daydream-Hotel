@@ -51,6 +51,9 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:?required}
       INSTANCE_ID: ${INSTANCE_ID:?required}
       INSTANCE_TIMEZONE: ${INSTANCE_TIMEZONE:-UTC}
+      MANAGED_DATA_LIMITS_JSON: ${MANAGED_DATA_LIMITS_JSON:-}
+      STORAGE_RESERVE_PERCENT: ${STORAGE_RESERVE_PERCENT:-15}
+      STORAGE_WARNING_PERCENT: ${STORAGE_WARNING_PERCENT:-20}
       API_NODE_ID: ${API_NODE_ID:-gateway}
       GIT_ORIGIN: ${GIT_ORIGIN:?required}
       AUTH_ORIGIN: ${AUTH_ORIGIN:?required}
@@ -58,6 +61,8 @@ services:
       SINGLE_ORIGIN_NATIVE: ${SINGLE_ORIGIN_NATIVE:-false}
       AUTH_INTERNAL_ORIGIN: "http://rauthy-password-guard:8080"
       GIT_INTERNAL_ORIGIN: "http://forgejo:3000"
+      RAUTHY_INVITE_SIGNUP_KEY: ${RAUTHY_INVITE_SIGNUP_KEY:-}
+      MINIAPP_LIMITS_JSON: ${MINIAPP_LIMITS_JSON:-}
       REGISTRATION_POLICY: ${REGISTRATION_POLICY:-closed}
       OIDC_WEB_CLIENT_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
       OIDC_INTROSPECTION_SECRET: ${OIDC_WEB_CLIENT_SECRET:?required}
@@ -123,6 +128,8 @@ services:
     image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
     pull_policy: never
     entrypoint: ["node", "/app/apps/api/password-guard.mjs"]
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?required}
     healthcheck: { disable: true }
     user: node
     read_only: true
@@ -134,6 +141,11 @@ services:
       - "127.0.0.1:${AUTH_LISTEN_PORT:-13001}:8080"
     volumes:
       - ./deploy/rauthy/password-guard.mjs:/app/apps/api/password-guard.mjs:ro
+      - ./deploy/rauthy/gate:/app/apps/api/gate:ro
+      - ./deploy/rauthy/entry.css:/app/apps/api/entry.css:ro
+      - ./deploy/rauthy/hotel.svg:/app/apps/api/hotel.svg:ro
+      - ./deploy/rauthy/icon.svg:/app/apps/api/icon.svg:ro
+      - ./deploy/rauthy/sky.svg:/app/apps/api/sky.svg:ro
   rauthy-verifier-grants:
     image: postgres:17-alpine
     pull_policy: never
@@ -182,6 +194,7 @@ services:
       FORGEJO__database__USER: ${FORGE_DB_USER:-forgejo}
       FORGEJO__database__PASSWD__FILE: /run/secrets/forge_database
       FORGEJO__server__ROOT_URL: ${GIT_ORIGIN:-}/
+      FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES: "127.0.0.0/8,::1/128,${FORGE_NETWORK_GATEWAY:-172.31.250.1}/32"
     ports:
       - "127.0.0.1:${GIT_LISTEN_PORT:-13002}:3000"
     secrets: [forge_database]
@@ -279,6 +292,11 @@ services:
       INSTANCE_ID: ${INSTANCE_ID:-}
     logging: *logs
 networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${FORGE_NETWORK_SUBNET:-172.31.250.0/24}
+          gateway: ${FORGE_NETWORK_GATEWAY:-172.31.250.1}
   auth:
     internal: true
   auth-backend:

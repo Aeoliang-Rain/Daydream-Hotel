@@ -15,6 +15,7 @@ import {
 } from "@daydream/contracts";
 import type { AppDatabase } from "../../db/index.js";
 import { AppException } from "../../lib/http.js";
+import { resolveStoredPath } from "../files/paths.js";
 import { type Tx, ensure } from "../forgejo/common.js";
 import { hash } from "./producer.js";
 export const uploadMax = 16777216;
@@ -86,6 +87,7 @@ export function unpack(compressed: Buffer) {
     "formFactors",
     "capabilities",
     "wasiVersion",
+    "sdkRange",
   ] as const)
     ensure(canonicalJcs(item[k]) === canonicalJcs(manifest[k]));
   return { manifest, item, files, map, total };
@@ -111,6 +113,7 @@ export class PackageStorage {
         authDomain,
         bucket: "app_packages",
         idempotencyKey: id,
+        storagePath: id,
         worstCaseFinalBytes: uploadMax,
         worstCaseStagingBytes: uploadMax,
       }),
@@ -131,6 +134,7 @@ export class PackageStorage {
             contentSha256: digest,
             actualDiskBytes: size,
             deduplicatedExistingBlob: false,
+            storagePath: id,
             initialRef: { instanceId, authDomain, refKind: "app_package", refId: id },
           },
         });
@@ -156,7 +160,13 @@ export class PackageStorage {
       ensure(
         lease.blobId === blobId && lease.storagePath === blobId && lease.byteLength <= 4194304,
       );
-      return unpack(await readFile(join(this.directory, blobId)));
+      const path = await resolveStoredPath({
+        uploadDir: this.directory,
+        bucket: "app_packages",
+        blobId,
+        storagePath: lease.storagePath,
+      });
+      return unpack(await readFile(path));
     } finally {
       await this.quota.releaseReadLease(lease.leaseId);
     }

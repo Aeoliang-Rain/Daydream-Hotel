@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -12,15 +13,73 @@ use webview2_com::{
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
-    core::{w, HSTRING, PWSTR},
+    core::{w, HSTRING, PCWSTR, PWSTR},
     Win32::{
-        Security::Credentials::*,
-        UI::{Controls::Dialogs::*, WindowsAndMessaging::*},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::{
+            Controls::Dialogs::*,
+            Shell::{
+                FileOpenDialog, IFileOpenDialog, IShellItem, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+                SIGDN_FILESYSPATH,
+            },
+            WindowsAndMessaging::*,
+        },
     },
 };
 use wry::WebViewExtWindows;
 const DOCUMENT: &str = "http://tauri.localhost/native.html";
 const AUTH_CALLBACK: &str = "/oauth/callback";
+
+// The isolated process owns its own WebView profile and no app IPC port.
+// Only the native window is parented, so external content cannot reach the host DOM.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ParentSurface { hwnd:isize, process:u32 }
+fn main_surface(app:&tauri::AppHandle)->Option<ParentSurface>{
+ let main=app.get_webview_window("main")?;
+ Some(ParentSurface{hwnd:main.hwnd().ok()?.0 as isize,process:std::process::id()})
+}
+impl ParentSurface {
+ fn bounds(&self)->Res<(i32,i32)>{
+  let parent=windows::Win32::Foundation::HWND(self.hwnd as _);
+  let mut rect=windows::Win32::Foundation::RECT::default();
+  let mut pid=0;
+  unsafe{
+   GetWindowThreadProcessId(parent,Some(&mut pid));
+   require(pid!=0&&pid==self.process)?;
+   GetClientRect(parent,&mut rect).map_err(|_|DENY)?;
+  }
+  Ok((rect.right,rect.bottom))
+ }
+ fn open(&self,event_loop:&tao::event_loop::EventLoop<()>,title:&str)->Res<tao::window::Window>{
+  use tao::platform::windows::WindowBuilderExtWindows;
+  self.bounds()?;
+  let window=tao::window::WindowBuilder::new()
+   .with_title(title).with_parent_window(self.hwnd).with_skip_taskbar(true)
+   .with_decorations(title != channel::AUTH_WINDOW_TITLE).with_visible(false).with_resizable(false).with_minimizable(false).with_maximizable(false)
+   .build(event_loop).map_err(|_|DENY)?;
+  self.fit(&window,true)?;
+  if title != channel::AUTH_WINDOW_TITLE { window.set_visible(true); window.set_focus(); }
+  Ok(window)
+ }
+ fn fit(&self,window:&tao::window::Window,first:bool)->Res<()>{
+  use tao::platform::windows::WindowExtWindows;
+  let (w,h)=self.bounds()?;
+  let child=windows::Win32::Foundation::HWND(window.hwnd() as _);
+  if w<=0||h<=0{return Ok(())}
+  let mut rect=windows::Win32::Foundation::RECT::default();
+  unsafe{
+    GetWindowRect(child,&mut rect).map_err(|_|DENY)?;
+    if first || (rect.right-rect.left,rect.bottom-rect.top)!=(w,h) {
+      SetWindowPos(child,Some(HWND_TOP),0,0,w,h,SWP_NOACTIVATE).map_err(|_|DENY)?;
+    }
+  }
+  Ok(())
+ }
+}
+
 #[derive(Clone)]
 struct WebBase {
     scheme: String,
@@ -88,6 +147,37 @@ fn git_allowed(base: &WebBase, others: &[WebBase], raw: &str) -> bool {
             .iter()
             .any(|other| other.prefix.len() > base.prefix.len() && other.allows(raw))
 }
+fn git_target(base_origin: &str, raw: &str) -> Res<String> {
+    let base = transport::base_url(base_origin)?;
+    let url = Url::parse(raw).map_err(|_| DENY)?;
+    require(
+        url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+    )?;
+    let prefix = base.path().trim_end_matches('/');
+    let path = url.path();
+    let suffix = if prefix.is_empty() {
+        path.to_owned()
+    } else if path == prefix {
+        "/".to_owned()
+    } else if let Some(rest) = path.strip_prefix(prefix) {
+        require(rest.starts_with('/'))?;
+        rest.to_owned()
+    } else {
+        return Err(DENY);
+    };
+    require(suffix.starts_with('/'))?;
+    let target = match url.query() {
+        Some(query) => format!("{suffix}?{query}"),
+        None => suffix,
+    };
+    transport::route(base_origin, &target)?;
+    Ok(target)
+}
 fn plain_url(raw: &str) -> bool {
     !raw.contains('\\') && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
 }
@@ -143,10 +233,15 @@ struct AuthChild {
     _input: Mutex<ChildStdin>,
     profile: PathBuf,
 }
+struct RepoEntry {
+    child: Arc<Mutex<Child>>,
+    _input: Mutex<ChildStdin>,
+    proxy: Arc<oidc_proxy::Handle>,
+}
 struct Windows {
     app: tauri::AppHandle,
     dir: PathBuf,
-    repos: Mutex<Vec<Arc<Mutex<Child>>>>,
+    repos: Mutex<Vec<Arc<RepoEntry>>>,
     auth: Mutex<Vec<Arc<AuthChild>>>,
 }
 impl Windows {
@@ -164,7 +259,61 @@ fn terminate(child: &Mutex<Child>) {
     let _ = child.wait();
 }
 fn entry(key: &str) -> Res<keyring::Entry> {
-    keyring::Entry::new("org.daydream.hotel", key).map_err(|_| STORE)
+    keyring::Entry::new(channel::APP_IDENTIFIER, key).map_err(|_| STORE)
+}
+fn download_target(raw: &str, origin: &str) -> Option<String> {
+    if !same_loopback(raw, origin) {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let path = url.path();
+    if !path.starts_with('/') || path.contains('\\') {
+        return None;
+    }
+    let mut target = path.to_owned();
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    Some(target)
+}
+fn download_save(
+    app: &tauri::AppHandle,
+    proxy: &oidc_proxy::Handle,
+    runtime: &tokio::runtime::Handle,
+    target: &str,
+) -> Res<()> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|main| main.hwnd().ok());
+    let title = HSTRING::from("选择下载文件保存位置");
+    let mut file = [0u16; 1024];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    if let Some(owner) = owner {
+        dialog.hwndOwner = owner;
+    }
+    require(unsafe { GetSaveFileNameW(&mut dialog) }.as_bool())?;
+    let path = String::from_utf16(&file[..file.iter().position(|c| *c == 0).ok_or(DENY)?])
+        .map_err(|_| DENY)?;
+    let bytes = runtime.block_on(proxy.download_bytes(target))?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|_| DENY)?;
+    output.write_all(&bytes).map_err(|_| DENY)?;
+    output.flush().map_err(|_| DENY)
 }
 impl Platform for Windows {
     fn path(&self) -> PathBuf {
@@ -188,58 +337,64 @@ impl Platform for Windows {
             }
         }
     }
-    fn edit(&self, service: &str) -> Res<Option<Header>> {
-        let mut name = [0u16; 128];
-        let mut value = [0u16; 768];
-        let title = HSTRING::from(format!("Daydream · {service}"));
-        let info = CREDUI_INFOW {
-            cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
-            pszCaptionText: windows::core::PCWSTR(title.as_ptr()),
-            pszMessageText: w!(
-                "Enter the gateway header name and value. Enter CLEAR to remove it."
-            ),
-            ..Default::default()
-        };
-        let rc = unsafe {
-            CredUIPromptForCredentialsW(
-                Some(&info),
-                w!("Daydream"),
-                None,
-                0,
-                &mut name,
-                &mut value,
-                None,
-                CREDUI_FLAGS_GENERIC_CREDENTIALS
-                    | CREDUI_FLAGS_ALWAYS_SHOW_UI
-                    | CREDUI_FLAGS_DO_NOT_PERSIST,
-            )
-        };
-        let text = |b: &[u16]| {
-            String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])
-        };
-        let mut h = Header(text(&name), text(&value));
-        name.zeroize();
-        value.zeroize();
-        if rc.0 == 1223 {
-            return Ok(None);
-        }
-        require(rc.0 == 0)?;
-        if h.0 == "CLEAR" {
-            h = Header(String::new(), String::new())
-        }
-        Ok(Some(h))
+    fn pick_directory(&self, _default_dir: Option<&str>) -> Res<Option<String>> {
+        let owner_raw = self
+            .app
+            .get_webview_window("main")
+            .and_then(|main| main.hwnd().ok())
+            .map(|hwnd| hwnd.0 as isize);
+        std::thread::spawn(move || -> Res<Option<String>> {
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            hr.ok().map_err(|_| DENY)?;
+            let result = (|| -> Res<Option<String>> {
+                let dialog: IFileOpenDialog =
+                    unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+                        .map_err(|_| DENY)?;
+                unsafe {
+                    dialog
+                        .SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                        .map_err(|_| DENY)?;
+                    dialog
+                        .SetTitle(&HSTRING::from("选择本地仓库保存目录"))
+                        .map_err(|_| DENY)?;
+                }
+                let owner = owner_raw.map(|raw| windows::Win32::Foundation::HWND(raw as *mut _));
+                match unsafe { dialog.Show(owner) } {
+                    Ok(()) => {}
+                    Err(error) if error.code().0 as u32 == 0x8007_04C7 => return Ok(None),
+                    Err(_) => return Err(DENY),
+                }
+                let item: IShellItem = unsafe { dialog.GetResult() }.map_err(|_| DENY)?;
+                let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.map_err(|_| DENY)?;
+                let path = take_pwstr(raw);
+                require(!path.is_empty() && path.len() <= 32767)?;
+                Ok(Some(path))
+            })();
+            unsafe {
+                CoUninitialize();
+            }
+            result
+        })
+        .join()
+        .map_err(|_| DENY)?
     }
     fn confirm(&self, msg: &str) -> bool {
+        let owner = self
+            .app
+            .get_webview_window("main")
+            .and_then(|main| main.hwnd().ok());
         unsafe {
             MessageBoxW(
-                None,
+                owner,
                 &HSTRING::from(msg),
-                w!("Daydream Hotel"),
+                &HSTRING::from(channel::APP_NAME),
                 MB_YESNO | MB_DEFBUTTON2,
             ) == IDYES
         }
     }
-    fn launch(&self, url: &str) -> Res<()> {
+    fn launch(&self, url: &str, on_exit: Arc<tokio::sync::Notify>) -> Res<()> {
         let _ = loopback_origin(url)?;
         self.close_auth();
         let root = self.dir.join("auth-webview-profiles");
@@ -266,7 +421,12 @@ impl Platform for Windows {
             cleanup_profile(&profile);
             return Err(DENY);
         };
-        if writeln!(input, "{}", json!({"url": url, "profile": profile_text})).is_err() {
+        let init = json!({
+            "url": url,
+            "profile": profile_text,
+            "surface": main_surface(&self.app),
+        });
+        if writeln!(input, "{}", init).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             cleanup_profile(&profile);
@@ -278,6 +438,7 @@ impl Platform for Windows {
             profile,
         });
         self.auth.lock().unwrap().push(slot.clone());
+        let app = self.app.clone();
         let started = std::time::Instant::now();
         std::thread::spawn(move || loop {
             let exited = {
@@ -289,78 +450,194 @@ impl Platform for Windows {
             };
             if exited {
                 cleanup_profile(&slot.profile);
+                on_exit.notify_one();
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.set_focus();
+                }
                 break;
             }
             if started.elapsed() >= Duration::from_secs(300) {
                 terminate(&slot.child);
                 cleanup_profile(&slot.profile);
+                on_exit.notify_one();
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.set_focus();
+                }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         });
         Ok(())
     }
-    fn repo(&self, g: u64, p: &Profile, url: &str, _: Option<Header>) -> Res<()> {
+    fn repo(
+        &self,
+        _: u64,
+        p: &Profile,
+        url: &str,
+        headers: Vec<CustomHeader>,
+        ticket: Option<&str>,
+    ) -> Res<()> {
         let (scope, others) = git_scope(p)?;
         require(git_allowed(&scope, &others, url))?;
-        let mut child = Command::new(std::env::current_exe().map_err(|_| DENY)?)
+        let target = git_target(&p.services.git_origin, url)?;
+        let excluded_bases: Vec<oidc_proxy::ExcludedBase> = others
+            .iter()
+            .filter(|other| other.prefix.len() > scope.prefix.len() && !other.prefix.is_empty())
+            .map(|other| oidc_proxy::ExcludedBase {
+                prefix: other.prefix.clone(),
+            })
+            .collect();
+        let public_origin = transport::base_url(&p.services.git_origin)?
+            .origin()
+            .ascii_serialization();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|_| NET)?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| NET)?;
+        let start_proxy = |ticket: Option<String>| -> Res<oidc_proxy::Handle> {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| NET)?;
+            listener.set_nonblocking(true).map_err(|_| NET)?;
+            let addr = listener.local_addr().map_err(|_| NET)?;
+            require(addr.ip().is_loopback() && addr.port() >= 1024)?;
+            let port = addr.port();
+            let config = oidc_proxy::Config {
+                redirect_uri: format!("http://127.0.0.1:{port}/oauth/callback"),
+                start_target: target.clone(),
+                auth_origin: p.services.git_origin.clone(),
+                public_origin: public_origin.clone(),
+                public_origins: vec![public_origin.clone()],
+                state: random()?,
+                issuer: String::new(),
+                instance_id: p.instance_id.clone(),
+                client: client.clone(),
+                mode: oidc_proxy::ProxyMode::Repository,
+                custom_headers: headers.clone(),
+                excluded_bases: excluded_bases.clone(),
+                forgejo_login_path: ticket
+                    .as_ref()
+                    .map(|_| "/_daydream/forgejo/login".to_owned()),
+                window_ticket: ticket,
+            };
+            let started = {
+                let _guard = runtime.enter();
+                let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| NET)?;
+                oidc_proxy::start(listener, config).now_or_never()
+            };
+            let Some(started) = started else {
+                return Err(NET);
+            };
+            let (handle, _) = started?;
+            Ok(handle)
+        };
+        let mut handle = start_proxy(ticket.map(str::to_owned))?;
+        if ticket.is_some()
+            && tokio::task::block_in_place(|| runtime.block_on(handle.preflight_forgejo()))
+                .is_err()
+        {
+            let _ = tokio::task::block_in_place(|| runtime.block_on(handle.shutdown()));
+            handle = start_proxy(None)?;
+        }
+        let port = Url::parse(handle.entry_url())
+            .ok()
+            .and_then(|value| value.port())
+            .ok_or(NET)?;
+        let handle = Arc::new(handle);
+        let origin = format!("http://127.0.0.1:{port}");
+        let entry = handle.entry_url().to_owned();
+        let scope_key = format!(
+            "{:x}",
+            Sha256::digest(format!("{}|{}", p.instance_id, p.services.git_origin))
+        );
+        let profile_dir = self
+            .dir
+            .join("git-webview-profiles")
+            .join(p.instance_id.as_str())
+            .join(scope_key);
+        std::fs::create_dir_all(&profile_dir).map_err(|_| STORE)?;
+        let profile_text = profile_dir.to_str().ok_or(STORE)?.to_owned();
+        let mut child = match Command::new(std::env::current_exe().map_err(|_| DENY)?)
             .arg("--repository")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| DENY)?;
-        let host = Arc::downgrade(self.app.state::<Arc<Host>>().inner());
-        let mut input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        // The bootstrap contains no gateway header. Each subsequent use
-        // requires its own grant from the parent over inherited pipes.
-        if writeln!(input, "{}", json!([p, url])).is_err() {
+        {
+            Ok(child) => child,
+            Err(_) => {
+                handle.stop();
+                return Err(DENY);
+            }
+        };
+        let Some(mut input) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
+            handle.stop();
+            return Err(DENY);
+        };
+        let Some(output) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            handle.stop();
+            return Err(DENY);
+        };
+        let init = json!({
+            "url": entry,
+            "origin": origin,
+            "profile": profile_text,
+            "title": channel::REPO_WINDOW_TITLE,
+            "surface": main_surface(&self.app),
+        });
+        if writeln!(input, "{}", init).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            handle.stop();
             return Err(DENY);
         }
         let child = Arc::new(Mutex::new(child));
-        let mut repos = self.repos.lock().unwrap();
-        repos.retain(|c| c.lock().unwrap().try_wait().ok().flatten().is_none());
-        repos.push(child.clone());
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
+        let entry_guard = Arc::new(RepoEntry {
+            child: child.clone(),
+            _input: Mutex::new(input),
+            proxy: handle.clone(),
         });
+        self.close_repos();
+        self.repos.lock().unwrap().push(entry_guard);
+        let app = self.app.clone();
+        let proxy = handle;
         std::thread::spawn(move || {
-            while let Ok(kind) = rx.recv() {
-                let Some(host) = host.upgrade() else { break };
-                if !matches!(kind.as_str(), "open" | "request") {
+            let reader = BufReader::new(output);
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(payload) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                if payload["action"] != "download" {
                     break;
                 }
-                if host
-                    .with_repo(g, |_, header| {
-                        let grant = if kind == "request" { header } else { None };
-                        if writeln!(input, "{}", json!(grant)).is_ok()
-                            && rx.recv_timeout(Duration::from_secs(5)).as_deref() == Ok("done")
-                        {
-                            return Ok(());
-                        }
-                        terminate(&child);
-                        Err(DENY)
-                    })
-                    .is_err()
-                {
+                let Some(url) = payload["url"].as_str() else {
                     break;
-                }
+                };
+                let Some(target) = download_target(url, &origin) else {
+                    break;
+                };
+                let app = app.clone();
+                let proxy = proxy.clone();
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    let _ = download_save(&app, &proxy, &runtime, &target);
+                });
             }
+            proxy.stop();
             terminate(&child);
         });
         Ok(())
     }
     fn close_repos(&self) {
-        for child in self.repos.lock().unwrap().drain(..) {
-            terminate(&child);
+        for entry in self.repos.lock().unwrap().drain(..) {
+            entry.proxy.stop();
+            terminate(&entry.child);
         }
         self.close_auth();
     }
@@ -444,6 +721,17 @@ pub fn run() {
     }
     let app = tauri::Builder::default()
         .setup(|app| {
+            if app.config().identifier.as_str() != channel::APP_IDENTIFIER {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!(
+                        "应用标识与发布通道不匹配：期望 {}，实际 {}",
+                        channel::APP_IDENTIFIER,
+                        app.config().identifier
+                    ),
+                )
+                .into());
+            }
             let os = Arc::new(Windows {
                 app: app.handle().clone(),
                 dir: app.path().app_local_data_dir()?,
@@ -458,7 +746,7 @@ pub fn run() {
                 "main",
                 WebviewUrl::External("about:blank".parse()?),
             )
-            .title("Daydream Hotel")
+            .title(channel::APP_NAME)
             .inner_size(1060.0, 760.0)
             .devtools(false)
             .on_navigation(|u| matches!(u.as_str(), "about:blank" | DOCUMENT))
@@ -493,140 +781,95 @@ pub fn run() {
         }
     });
 }
-// Keep the parent's state lock until the actual side effect has completed.
-// A lost or malformed grant terminates this isolated process fail-closed.
-fn granted<T>(kind: &str, use_grant: impl FnOnce(Option<Header>) -> T) -> T {
-    static PIPE: Mutex<()> = Mutex::new(());
-    let _guard = PIPE.lock().unwrap();
-    let mut reply = String::new();
-    println!("{kind}");
-    if std::io::stdin().read_line(&mut reply).is_err() {
-        std::process::exit(1);
-    }
-    let Ok(header) = serde_json::from_str::<Option<Header>>(&reply) else {
-        std::process::exit(1)
-    };
-    reply.zeroize();
-    let result = use_grant(header);
-    println!("done");
-    result
-}
-fn download(url: String) -> Res<()> {
-    let mut file = [0u16; 1024];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFile: PWSTR(file.as_mut_ptr()),
-        nMaxFile: file.len() as u32,
-        Flags: OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT,
-        ..Default::default()
-    };
-    require(unsafe { GetSaveFileNameW(&mut dialog) }.as_bool())?;
-    let path = String::from_utf16(&file[..file.iter().position(|c| *c == 0).ok_or(DENY)?])
-        .map_err(|_| DENY)?;
-    let rt = tokio::runtime::Runtime::new().map_err(|_| NET)?;
-    let bytes = rt.block_on(async {
-        let client = if url.starts_with("https://") {
-            transport::Clients::new()?.git
-        } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .timeout(Duration::from_secs(45))
-                .build()
-                .map_err(|_| NET)?
-        };
-        let request = client.get(url.as_str());
-        let request = granted("request", |header| match header {
-            Some(h) => request.header(h.0, h.1),
-            None => request,
-        });
-        let r = request.send().await.map_err(|_| NET)?;
-        require(r.status().is_success())?;
-        transport::bytes(r, 64 * 1024 * 1024).await
-    })?;
-    std::fs::File::create_new(path)
-        .and_then(|mut f| f.write_all(&bytes))
-        .map_err(|_| DENY)
-}
+// Isolated repository surface. It never receives credentials or
+// gateway headers: every resource is served by the parent loopback proxy.
 fn repository() -> Res<()> {
-    // Run Wry without Tauri initialization or IPC in this process.
     let mut init = String::new();
     std::io::stdin().read_line(&mut init).map_err(|_| DENY)?;
-    let (p, url): (Profile, String) = serde_json::from_str(&init).map_err(|_| DENY)?;
-    p.validate()?;
-    let (base, others) = git_scope(&p)?;
-    require(git_allowed(&base, &others, &url))?;
-    let allowed = move |raw: &str| git_allowed(&base, &others, raw);
-    let scope = format!(
-        "{:x}",
-        Sha256::digest(format!("{}|{}", p.instance_id, p.services.git_origin))
-    );
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(STORE)?)
-        .join("DaydreamHotel/git-webview-profiles")
-        .join(p.instance_id.as_str())
-        .join(scope);
-    std::fs::create_dir_all(&dir).map_err(|_| STORE)?;
-    let mut context = wry::WebContext::new(Some(dir));
+    let input: Value = serde_json::from_str(&init).map_err(|_| DENY)?;
+    init.zeroize();
+    let url = input["url"].as_str().ok_or(DENY)?;
+    let origin = input["origin"].as_str().ok_or(DENY)?;
+    let loopback = loopback_origin(url)?;
+    require(loopback == origin && same_loopback(url, origin))?;
+    require(input["title"].as_str() == Some(channel::REPO_WINDOW_TITLE))?;
+    let entry = url.to_owned();
+    let origin = origin.to_owned();
+    let profile = PathBuf::from(input["profile"].as_str().ok_or(DENY)?);
+    let parent:ParentSurface=serde_json::from_value(input["surface"].clone()).map_err(|_| DENY)?;
+    require(
+        profile.is_absolute()
+            && profile.components().all(|part| {
+                !matches!(
+                    part,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+            && profile.components().any(|part| {
+                matches!(part, std::path::Component::Normal(name) if name.to_str() == Some("git-webview-profiles"))
+            }),
+    )?;
+    std::fs::create_dir_all(&profile).map_err(|_| STORE)?;
+    std::thread::spawn(|| {
+        let mut sink = [0u8; 64];
+        loop {
+            match std::io::stdin().read(&mut sink) {
+                Ok(0) | Err(_) => std::process::exit(0),
+                Ok(_) => {}
+            }
+        }
+    });
+    let mut context = wry::WebContext::new(Some(profile));
     let loop_ = tao::event_loop::EventLoop::new();
-    let window = granted("open", |_| {
-        tao::window::WindowBuilder::new()
-            .with_title("Git")
-            .build(&loop_)
-    })
-    .map_err(|_| DENY)?;
-    let nav = allowed.clone();
-    let dl = allowed.clone();
+    let window=parent.open(&loop_,channel::REPO_WINDOW_TITLE)?;
+
+    let nav_origin = origin.clone();
+    let download_origin = origin.clone();
+    let resource_origin = origin.clone();
     let view = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(false)
-        .with_navigation_handler(move |u| nav(&u))
+        .with_navigation_handler(move |target| same_loopback(&target, &nav_origin))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(move |url, _| {
-            if dl(&url) {
-                std::thread::spawn(move || {
-                    let _ = download(url);
-                });
+            if same_loopback(&url, &download_origin) {
+                let line = json!({"action":"download","url":url}).to_string();
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
             }
             false
         })
         .build(&window)
         .map_err(|_| DENY)?;
     let core = view.webview();
-    let mut cookie = 0;
+    let mut token = 0;
     unsafe {
         core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
             .map_err(|_| DENY)?;
         core.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, e| {
-                let result = (|| -> windows::core::Result<()> {
-                    let Some(e) = e else {std::process::exit(1)};
-                    let r = e.Request()?;
-                    let mut uri = PWSTR::null();
-                    r.Uri(&mut uri)?;
-                    if allowed(&take_pwstr(uri)) {
-                        granted("request", |header| -> windows::core::Result<()> {
-                            if let Some(h) = header {
-                                r.Headers()?
-                                    .SetHeader(&HSTRING::from(&h.0), &HSTRING::from(&h.1))?;
-                            }
-                            Ok(())
-                        })?;
-                    } else {
-                        r.SetUri(w!("about:blank"))?;
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, event| {
+                if let Some(event) = event {
+                    if let Ok(request) = event.Request() {
+                        let mut uri = PWSTR::null();
+                        let allowed = request.Uri(&mut uri).is_ok()
+                            && same_loopback(&take_pwstr(uri), &resource_origin);
+                        if !allowed {
+                            let _ = request.SetUri(w!("about:blank"));
+                        }
                     }
-                    Ok(())
-                })();
-                // An interceptor error must never allow an unprotected request.
-                if result.is_err() {std::process::exit(1);}
+                }
                 Ok(())
             })),
-            &mut cookie,
+            &mut token,
         )
         .map_err(|_| DENY)?;
     }
-    view.load_url(&url).map_err(|_| DENY)?;
+    view.load_url(&entry).map_err(|_| DENY)?;
+    let _ = window.set_focus();
     loop_.run(move |event, _, flow| {
         let _keep = (&window, &view, &context);
-        *flow = tao::event_loop::ControlFlow::Wait;
+        *flow = tao::event_loop::ControlFlow::WaitUntil(std::time::Instant::now()+Duration::from_millis(100));
+        if parent.fit(&window,false).is_err(){*flow=tao::event_loop::ControlFlow::Exit;return;}
         if matches!(
             event,
             tao::event::Event::WindowEvent {
@@ -647,13 +890,14 @@ fn auth_window() -> Res<()> {
     let url = input["url"].as_str().ok_or(DENY)?;
     let entry = url.to_owned();
     let origin = loopback_origin(url)?;
+    let parent:ParentSurface=serde_json::from_value(input["surface"].clone()).map_err(|_| DENY)?;
     let cancel_url = format!("{origin}/oauth/callback?error=access_denied");
     // Closing the inherited stdin pipe means the parent is gone: fail closed.
     std::thread::spawn(|| {
         let mut sink = [0u8; 64];
         loop {
             match std::io::stdin().read(&mut sink) {
-                Ok(0) | Err(_) => std::process::exit(1),
+                Ok(0) | Err(_) => std::process::exit(0),
                 Ok(_) => {}
             }
         }
@@ -698,11 +942,9 @@ fn auth_window() -> Res<()> {
     let resources = move |raw: &str| same_loopback(raw, &resources_origin);
     let mut context = wry::WebContext::new(Some(profile));
     let loop_ = tao::event_loop::EventLoop::new();
-    let window = tao::window::WindowBuilder::new()
-        .with_title("Daydream Hotel")
-        .with_inner_size(tao::dpi::LogicalSize::new(520.0, 720.0))
-        .build(&loop_)
-        .map_err(|_| DENY)?;
+    let window=parent.open(&loop_,channel::AUTH_WINDOW_TITLE)?;
+    let painted = Arc::new(AtomicBool::new(false));
+    let ready = painted.clone();
     let view = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(false)
         .with_navigation_handler(move |target| navigation(&target))
@@ -718,20 +960,15 @@ fn auth_window() -> Res<()> {
             .map_err(|_| DENY)?;
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, event| {
-                let result = (|| -> windows::core::Result<()> {
-                    let Some(event) = event else {
-                        std::process::exit(1);
-                    };
-                    let request = event.Request()?;
-                    let mut uri = PWSTR::null();
-                    request.Uri(&mut uri)?;
-                    if !resources(&take_pwstr(uri)) {
-                        request.SetUri(w!("about:blank"))?;
+                if let Some(event) = event {
+                    if let Ok(request) = event.Request() {
+                        let mut uri = PWSTR::null();
+                        if request.Uri(&mut uri).is_err()
+                            || !resources(&take_pwstr(uri))
+                        {
+                            let _ = request.SetUri(w!("about:blank"));
+                        }
                     }
-                    Ok(())
-                })();
-                if result.is_err() {
-                    std::process::exit(1);
                 }
                 Ok(())
             })),
@@ -743,6 +980,7 @@ fn auth_window() -> Res<()> {
                 let loaded = sender.as_ref().is_some_and(|sender| {
                     source(sender).is_ok_and(|uri| is_callback(&uri, &callback_check))
                 });
+                ready.store(true, Ordering::SeqCst);
                 if loaded
                     || (!cancel_check.load(Ordering::SeqCst)
                         && callback_done.load(Ordering::SeqCst))
@@ -756,12 +994,15 @@ fn auth_window() -> Res<()> {
         .map_err(|_| DENY)?;
     }
     view.load_url(url).map_err(|_| DENY)?;
+    let opened = std::time::Instant::now();
+    let mut visible = false;
     let mut cancel_started: Option<std::time::Instant> = None;
     let mut cancel_sent = false;
     let mut drain_started: Option<std::time::Instant> = None;
     loop_.run(move |event, _, flow| {
         let _keep = (&window, &view, &context);
-        *flow = tao::event_loop::ControlFlow::Wait;
+        *flow = tao::event_loop::ControlFlow::WaitUntil(std::time::Instant::now()+Duration::from_millis(100));
+        if parent.fit(&window,false).is_err(){*flow=tao::event_loop::ControlFlow::Exit;return;}
         if closed.load(Ordering::SeqCst) {
             *flow = tao::event_loop::ControlFlow::Exit;
             return;
@@ -783,6 +1024,12 @@ fn auth_window() -> Res<()> {
                 }
             }
         }
+        if !visible && !callback_watch.load(Ordering::SeqCst)
+            && (painted.load(Ordering::SeqCst) || opened.elapsed() >= Duration::from_secs(5)) {
+            window.set_visible(true);
+            window.set_focus();
+            visible = true;
+        }
         if cancel_started.is_some() && !cancel_sent && entry_ready.load(Ordering::SeqCst) {
             cancel_sent = true;
             if view.load_url(&cancel_url).is_err() {
@@ -797,9 +1044,7 @@ fn auth_window() -> Res<()> {
         if deadline.is_some_and(|deadline| now >= deadline) {
             *flow = tao::event_loop::ControlFlow::Exit;
         } else if deadline.is_some() || callback_watch.load(Ordering::SeqCst) {
-            *flow = tao::event_loop::ControlFlow::WaitUntil(
-                now + Duration::from_millis(50),
-            );
+            *flow = tao::event_loop::ControlFlow::WaitUntil(now + Duration::from_millis(50));
         }
     })
 }

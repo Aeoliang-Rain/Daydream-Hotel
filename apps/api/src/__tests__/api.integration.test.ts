@@ -55,6 +55,58 @@ interface ErrBox {
 async function readJson<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Error(message)), ms);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function createSseReader(response: Response) {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const nextEvent = async (timeoutMs = 3000): Promise<unknown> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const separator = buffer.indexOf("\n\n");
+      if (separator >= 0) {
+        const frame = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+        if (dataLine) return JSON.parse(dataLine.slice(6));
+        continue;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw Error("SSE timeout");
+      const result = await withTimeout(reader.read(), remaining, "SSE timeout");
+      if (result.done) throw Error("SSE closed");
+      buffer += decoder.decode(result.value, { stream: true });
+    }
+  };
+  const waitClosed = async (timeoutMs = 3000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const result = await withTimeout(reader.read(), remaining, "SSE close timeout").catch(
+        () => null,
+      );
+      if (!result) return false;
+      if (result.done) return true;
+    }
+  };
+  return {
+    nextEvent,
+    waitClosed,
+    cancel: () => reader.cancel().catch(() => {}),
+  };
+}
 describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
   let uploadTmpDir: string;
   let dbHandle: DatabaseHandle;
@@ -63,6 +115,8 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
   let adminUserId = "";
   let memberCookie = "";
   let memberUserId = "";
+  let member2Cookie = "";
+  let member2UserId = "";
 
   const testOrigin = "https://app.example.test";
   const fromApp = (url: string | Request, init?: RequestInit) => {
@@ -132,10 +186,23 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       });
       return `__Host-dh_session=${token}`;
     }
+    const [member2] = await db
+      .insert(schema.users)
+      .values({
+        instanceId: config.instanceId,
+        oidcSubject: "member-beta-subject",
+        oidcIssuer: config.oidcIssuerUrl,
+        username: "member_beta",
+        displayName: "成员乙",
+        email: "member2@example.test",
+      })
+      .returning();
     adminUserId = admin!.id;
     memberUserId = member!.id;
+    member2UserId = member2!.id;
     adminCookie = await fixture(adminUserId);
     memberCookie = await fixture(memberUserId);
+    member2Cookie = await fixture(member2UserId);
     app = createApp({ db: dbHandle.db, config });
   });
 
@@ -214,7 +281,7 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     };
     const conflict = async (result: Response) => {
       expect(result.status).toBe(409);
-      expect(await result.json()).toMatchObject({ ok: false, error: { code: "CONFLICT_VERSION" } });
+      expect(await result.json()).toMatchObject({ ok: false, error: { code: "SANDBOX_RESET" } });
     };
     const lost = crypto.randomUUID();
     // The first client loses the response after commit. The second still holds generation 1.
@@ -347,8 +414,12 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
         .from(schema.sandboxPendingFileDeletes)
         .where(eq(schema.sandboxPendingFileDeletes.opId, opId)),
     ).toHaveLength(1);
-    expect((await write(headers)).status).toBe(409);
-    expect((await upload()).status).toBe(409);
+    const staleWrite = await write(headers);
+    expect(staleWrite.status).toBe(409);
+    expect((await readJson<ErrBox>(staleWrite)).error.code).toBe("SANDBOX_RESET");
+    const staleUpload = await upload();
+    expect(staleUpload.status).toBe(409);
+    expect((await readJson<ErrBox>(staleUpload)).error.code).toBe("SANDBOX_RESET");
     expect((await write(scope(key, 2))).status).toBe(200);
     const next = await upload(2);
     expect(next.status).toBe(201);
@@ -367,7 +438,9 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
         targetSlug: slug,
       });
     }
-    expect((await clear(1, crypto.randomUUID())).status).toBe(409);
+    const staleClear = await clear(1, crypto.randomUUID());
+    expect(staleClear.status).toBe(409);
+    expect((await readJson<ErrBox>(staleClear)).error.code).toBe("SANDBOX_RESET");
     expect((await clear(1, opId, scope(b.partitionKey), other)).status).toBe(403);
     expect((await clear(1, opId, { ...scope(c.partitionKey), Cookie: adminCookie })).status).toBe(
       403,
@@ -445,7 +518,10 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
           .toBeGreaterThanOrEqual(4);
         await owner.query("COMMIT");
         expect((await early).status).toBe(200);
-        expect((await Promise.all(late)).map((r) => r.status)).toEqual([409, 409, 409]);
+        const lateResponses = await Promise.all(late);
+        expect(lateResponses.map((r) => r.status)).toEqual([409, 409, 409]);
+        for (const response of lateResponses)
+          expect((await readJson<ErrBox>(response)).error.code).toBe("SANDBOX_RESET");
         expect(
           await db.select().from(schema.miniappKv).where(eq(schema.miniappKv.appSlug, key)),
         ).toHaveLength(0);
@@ -456,7 +532,9 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
           expect(await readdir(join(uploadTmpDir, f))).toEqual([]);
         for (let g = 4; g <= 20; g++)
           expect((await clear(g, crypto.randomUUID())).status).toBe(200);
-        expect((await clear()).status).toBe(409);
+        const expiredClear = await clear();
+        expect(expiredClear.status).toBe(409);
+        expect((await readJson<ErrBox>(expiredClear)).error.code).toBe("SANDBOX_RESET");
         expect(
           await db
             .select()
@@ -468,8 +546,9 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       }
     }
   }, 30000);
-  it("3. enforces miniapp_kv UNIQUE NULLS NOT DISTINCT & concurrent expectedVersion=0 CAS", async () => {
-    const missingRes = await fromApp("/api/v1/storage/sample-room-1/kv/announcement?scope=app", {
+  it("3. enforces KV scopes, admin-only app writes, CAS/ifAbsent, pagination and safe keys", async () => {
+    const route = "/api/v1/storage/sample-room-1/kv";
+    const missingRes = await fromApp(`${route}/announcement?scope=app`, {
       headers: { Cookie: adminCookie },
     });
     expect(missingRes.status).toBe(200);
@@ -478,56 +557,50 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       data: { value: null, version: 0 },
     });
 
-    const [resA, resB] = await Promise.all([
-      fromApp("/api/v1/storage/sample-room-1/kv/announcement", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Cookie: adminCookie },
-        body: JSON.stringify({
-          scope: "app",
-          value: { banner: "已更新公告" },
-          expectedVersion: 0,
-        }),
-      }),
-      fromApp("/api/v1/storage/sample-room-1/kv/announcement", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Cookie: memberCookie },
-        body: JSON.stringify({
-          scope: "app",
-          value: { banner: "改到八点半出发" },
-          expectedVersion: 0,
-        }),
-      }),
-    ]);
-
-    const statuses = [resA.status, resB.status].sort();
-    expect(statuses).toEqual([200, 409]);
-
-    const [userKv1, userKv2] = await Promise.all([
-      fromApp("/api/v1/storage/sample-room-1/kv/diet-pref", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Cookie: adminCookie },
-        body: JSON.stringify({
-          scope: "user",
-          value: { spicy: "hot" },
-          expectedVersion: 0,
-        }),
-      }),
-      fromApp("/api/v1/storage/sample-room-1/kv/diet-pref", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Cookie: memberCookie },
-        body: JSON.stringify({
-          scope: "user",
-          value: { spicy: "none" },
-          expectedVersion: 0,
-        }),
-      }),
-    ]);
-    expect(userKv1.status).toBe(200);
-    expect(userKv2.status).toBe(200);
-
-    const casOk = await fromApp("/api/v1/storage/sample-room-1/kv/announcement", {
+    const memberAppWrite = await fromApp(`${route}/announcement`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({
+        scope: "app",
+        value: { banner: "改到八点半出发" },
+        expectedVersion: 0,
+      }),
+    });
+    expect(memberAppWrite.status).toBe(403);
+    expect((await readJson<ErrBox>(memberAppWrite)).error.code).toBe("FORBIDDEN_ROLE");
+
+    const appCreate = await fromApp(`${route}/announcement`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        scope: "app",
+        value: { banner: "已更新公告" },
+        ifAbsent: true,
+      }),
+    });
+    expect(appCreate.status).toBe(200);
+    expect((await readJson<OkBox<KvValueDto>>(appCreate)).data.version).toBe(1);
+    const appDuplicate = await fromApp(`${route}/announcement`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        scope: "app",
+        value: { banner: "重复创建" },
+        expectedVersion: 0,
+      }),
+    });
+    expect(appDuplicate.status).toBe(409);
+    expect(await readJson<ErrBox>(appDuplicate)).toMatchObject({
+      ok: false,
+      error: {
+        code: "CONFLICT_VERSION",
+        details: { currentVersion: 1, expectedVersion: 0 },
+      },
+    });
+
+    const casOk = await fromApp(`${route}/announcement`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
       body: JSON.stringify({
         scope: "app",
         value: { banner: "最终定在潮汕牛肉火锅" },
@@ -536,8 +609,7 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     });
     expect(casOk.status).toBe(200);
     expect((await readJson<OkBox<KvValueDto>>(casOk)).data.version).toBe(2);
-
-    const casStale = await fromApp("/api/v1/storage/sample-room-1/kv/announcement", {
+    const casStale = await fromApp(`${route}/announcement`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Cookie: adminCookie },
       body: JSON.stringify({
@@ -547,32 +619,212 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       }),
     });
     expect(casStale.status).toBe(409);
-    expect((await readJson<ErrBox>(casStale)).error.details?.currentVersion).toBe(2);
-  });
-
-  it("4. enforces owner_only ACL across shallow_merge & replace, JSONB @> GIN filter, 55-item ranking & identical-timestamp keyset pagination", async () => {
-    const collabCreate = await fromApp("/api/v1/storage/sample-room-1/collections/dishes", {
-      method: "POST",
+    expect((await readJson<ErrBox>(casStale)).error).toMatchObject({
+      code: "CONFLICT_VERSION",
+      details: { currentVersion: 2, expectedVersion: 1 },
+    });
+    const invalidIfAbsent = await fromApp(`${route}/announcement`, {
+      method: "PUT",
       headers: { "Content-Type": "application/json", Cookie: adminCookie },
       body: JSON.stringify({
-        data: { name: "潮汕牛肉火锅", category: "hotpot", weight: 2 },
+        scope: "app",
+        value: { banner: "非法组合" },
+        ifAbsent: true,
+        expectedVersion: 2,
       }),
     });
-    expect(collabCreate.status).toBe(201);
-    const collabId = (await readJson<OkBox<CollectionRecordDto>>(collabCreate)).data.id;
+    expect(invalidIfAbsent.status).toBe(400);
+    expect((await readJson<ErrBox>(invalidIfAbsent)).error.code).toBe("VALIDATION_FAILED");
 
-    const collabPatch = await fromApp(
-      `/api/v1/storage/sample-room-1/collections/dishes/${collabId}`,
-      {
-        method: "PATCH",
+    const memberAppRead = await fromApp(`${route}/announcement?scope=app`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(await readJson<OkBox<KvValueDto>>(memberAppRead)).toMatchObject({
+      ok: true,
+      data: { value: { banner: "最终定在潮汕牛肉火锅" }, version: 2 },
+    });
+    const memberAppDelete = await fromApp(`${route}/announcement?scope=app`, {
+      method: "DELETE",
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberAppDelete.status).toBe(403);
+    expect((await readJson<ErrBox>(memberAppDelete)).error.code).toBe("FORBIDDEN_ROLE");
+    const adminDelete = await fromApp(`${route}/announcement?scope=app`, {
+      method: "DELETE",
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminDelete.status).toBe(200);
+    expect(await readJson<OkBox<{ deleted: boolean }>>(adminDelete)).toEqual({
+      ok: true,
+      data: { deleted: true },
+    });
+    const adminDeleteAgain = await fromApp(`${route}/announcement?scope=app`, {
+      method: "DELETE",
+      headers: { Cookie: adminCookie },
+    });
+    expect(await readJson<OkBox<{ deleted: boolean }>>(adminDeleteAgain)).toEqual({
+      ok: true,
+      data: { deleted: false },
+    });
+
+    for (const [cookie, value] of [
+      [memberCookie, { spicy: "hot" }],
+      [adminCookie, { spicy: "none" }],
+    ] as const) {
+      const res = await fromApp(`${route}/diet-pref`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ scope: "user", value, expectedVersion: 0 }),
+      });
+      expect(res.status).toBe(200);
+      expect((await readJson<OkBox<KvValueDto>>(res)).data.version).toBe(1);
+    }
+    expect(
+      (
+        await readJson<OkBox<KvValueDto>>(
+          await fromApp(`${route}/diet-pref?scope=user`, { headers: { Cookie: memberCookie } }),
+        )
+      ).data.value,
+    ).toEqual({ spicy: "hot" });
+    expect(
+      (
+        await readJson<OkBox<KvValueDto>>(
+          await fromApp(`${route}/diet-pref?scope=user`, { headers: { Cookie: adminCookie } }),
+        )
+      ).data.value,
+    ).toEqual({ spicy: "none" });
+
+    const sharedCreate = await fromApp(`${route}/shared:banner`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ scope: "shared", value: { text: "hi" }, expectedVersion: 0 }),
+    });
+    expect(sharedCreate.status).toBe(200);
+    const sharedAdminRead = await fromApp(`${route}/shared:banner?scope=shared`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect((await readJson<OkBox<KvValueDto>>(sharedAdminRead)).data).toMatchObject({
+      value: { text: "hi" },
+      version: 1,
+    });
+    const sharedAdminWrite = await fromApp(`${route}/shared:banner`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({ scope: "shared", value: { text: "bye" }, expectedVersion: 1 }),
+    });
+    expect(sharedAdminWrite.status).toBe(200);
+    expect((await readJson<OkBox<KvValueDto>>(sharedAdminWrite)).data.version).toBe(2);
+    const sharedMemberRead = await fromApp(`${route}/shared:banner?scope=shared`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect((await readJson<OkBox<KvValueDto>>(sharedMemberRead)).data).toMatchObject({
+      value: { text: "bye" },
+      version: 2,
+    });
+    const sharedDelete = await fromApp(`${route}/shared:banner?scope=shared`, {
+      method: "DELETE",
+      headers: { Cookie: memberCookie },
+    });
+    expect(await readJson<OkBox<{ deleted: boolean }>>(sharedDelete)).toEqual({
+      ok: true,
+      data: { deleted: true },
+    });
+
+    for (const index of [1, 2, 3]) {
+      const res = await fromApp(`${route}/page:${index}`, {
+        method: "PUT",
         headers: { "Content-Type": "application/json", Cookie: memberCookie },
-        body: JSON.stringify({
-          patch: { weight: 5 },
-          mode: "shallow_merge",
-          expectedVersion: 1,
-        }),
-      },
+        body: JSON.stringify({ scope: "shared", value: index, expectedVersion: 0 }),
+      });
+      expect(res.status).toBe(200);
+    }
+    const prefix = encodeURIComponent("page:");
+    const page1 = await fromApp(`${route}?scope=shared&prefix=${prefix}&limit=2`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(page1.status).toBe(200);
+    expect(await readJson<OkBox<KvValueDto[]>>(page1)).toMatchObject({
+      ok: true,
+      data: [
+        { key: "page:1", version: 1 },
+        { key: "page:2", version: 1 },
+      ],
+      meta: { hasMore: true, nextCursor: "page:2" },
+    });
+    const page2 = await fromApp(
+      `${route}?scope=shared&prefix=${prefix}&limit=2&cursor=${encodeURIComponent("page:2")}`,
+      { headers: { Cookie: memberCookie } },
     );
+    expect(page2.status).toBe(200);
+    const page2Json = await readJson<OkBox<KvValueDto[]>>(page2);
+    expect(page2Json.data).toMatchObject([{ key: "page:3", version: 1 }]);
+    expect(page2Json.meta).toEqual({ hasMore: false, nextCursor: null });
+
+    for (const cursor of [".", ".."]) {
+      const rejected = await fromApp(`${route}?scope=user&cursor=${encodeURIComponent(cursor)}`, {
+        headers: { Cookie: memberCookie },
+      });
+      expect(rejected.status).toBe(400);
+      expect((await readJson<ErrBox>(rejected)).error.code).toBe("VALIDATION_FAILED");
+    }
+    const badKey = await fromApp(`${route}/${encodeURIComponent("bad$key")}`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(badKey.status).toBe(400);
+    expect((await readJson<ErrBox>(badKey)).error.code).toBe("VALIDATION_FAILED");
+    const oversized = await fromApp(`${route}/huge`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ scope: "user", value: "x".repeat(262145) }),
+    });
+    expect(oversized.status).toBe(413);
+    expect((await readJson<ErrBox>(oversized)).error.code).toBe("PAYLOAD_TOO_LARGE");
+  }, 20000);
+
+  it("4. enforces private/members_read/members_write ACL across reads, writes, batches, lists, counts and changes", async () => {
+    const coll = "/api/v1/storage/acl-v2/collections/dishes";
+    const jsonHeaders = (cookie: string) => ({
+      Cookie: cookie,
+      "Content-Type": "application/json",
+    });
+    const create = (cookie: string, body: unknown) =>
+      fromApp(coll, { method: "POST", headers: jsonHeaders(cookie), body: JSON.stringify(body) });
+    const patch = (cookie: string, id: string, body: unknown) =>
+      fromApp(`${coll}/${id}`, {
+        method: "PATCH",
+        headers: jsonHeaders(cookie),
+        body: JSON.stringify(body),
+      });
+    const remove = (cookie: string, id: string) =>
+      fromApp(`${coll}/${id}`, { method: "DELETE", headers: { Cookie: cookie } });
+    const get = (cookie: string, id: string) =>
+      fromApp(`${coll}/${id}`, { headers: { Cookie: cookie } });
+    const list = (cookie: string, query = "") =>
+      fromApp(`${coll}${query}`, { headers: { Cookie: cookie } });
+
+    const collabCreate = await create(adminCookie, {
+      data: { name: "潮汕牛肉火锅", category: "hotpot", weight: 2 },
+    });
+    expect(collabCreate.status).toBe(201);
+    const collab = (await readJson<OkBox<CollectionRecordDto>>(collabCreate)).data;
+    expect(collab.accessPolicy).toBe("members_read");
+    expect(collab.createdBy.id).toBe(adminUserId);
+    const collabId = collab.id;
+    expect((await get(member2Cookie, collabId)).status).toBe(200);
+    const blockedReadPatch = await patch(member2Cookie, collabId, {
+      patch: { weight: 5 },
+      mode: "shallow_merge",
+      expectedVersion: 1,
+    });
+    expect(blockedReadPatch.status).toBe(403);
+    expect((await readJson<ErrBox>(blockedReadPatch)).error.code).toBe("FORBIDDEN_ROLE");
+    expect((await remove(member2Cookie, collabId)).status).toBe(403);
+    expect((await patch(member2Cookie, collabId, { access: "members_write" })).status).toBe(403);
+    const collabPatch = await patch(adminCookie, collabId, {
+      patch: { weight: 5 },
+      mode: "shallow_merge",
+      expectedVersion: 1,
+    });
     expect(collabPatch.status).toBe(200);
     const patchedBody = await readJson<OkBox<CollectionRecordDto>>(collabPatch);
     expect(patchedBody.data.data).toEqual({
@@ -581,70 +833,185 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       weight: 5,
     });
     expect(patchedBody.data.version).toBe(2);
+    expect(patchedBody.data.accessPolicy).toBe("members_read");
+    const collabReplace = await patch(adminCookie, collabId, {
+      patch: { name: "潮汕牛肉火锅 v2", category: "hotpot" },
+      mode: "replace",
+      access: "members_write",
+    });
+    expect(collabReplace.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(collabReplace)).data).toMatchObject({
+      accessPolicy: "members_write",
+      version: 3,
+      data: { name: "潮汕牛肉火锅 v2", category: "hotpot" },
+    });
 
-    const unauthorizedDel = await fromApp(
-      `/api/v1/storage/sample-room-1/collections/dishes/${collabId}`,
-      { method: "DELETE", headers: { Cookie: memberCookie } },
-    );
-    expect(unauthorizedDel.status).toBe(403);
+    const member2Patch = await patch(member2Cookie, collabId, {
+      patch: { weight: 7 },
+      mode: "shallow_merge",
+      expectedVersion: 3,
+    });
+    expect(member2Patch.status).toBe(200);
+    const member2Patched = (await readJson<OkBox<CollectionRecordDto>>(member2Patch)).data;
+    expect(member2Patched).toMatchObject({
+      version: 4,
+      accessPolicy: "members_write",
+      data: { name: "潮汕牛肉火锅 v2", category: "hotpot", weight: 7 },
+    });
+    expect(member2Patched.updatedBy?.id).toBe(member2UserId);
+    expect(
+      (await patch(member2Cookie, collabId, { patch: { weight: 8 }, access: "members_read" }))
+        .status,
+    ).toBe(403);
+    expect((await remove(member2Cookie, collabId)).status).toBe(403);
+    const adminReplaceWrite = await patch(adminCookie, collabId, {
+      patch: { name: "成员可写", category: "hotpot", weight: 9 },
+      mode: "replace",
+    });
+    expect(adminReplaceWrite.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(adminReplaceWrite)).data).toMatchObject({
+      version: 5,
+      accessPolicy: "members_write",
+    });
+    const memberWriteAgain = await patch(member2Cookie, collabId, {
+      patch: { weight: 10 },
+      mode: "shallow_merge",
+    });
+    expect(memberWriteAgain.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(memberWriteAgain)).data).toMatchObject({
+      version: 6,
+      accessPolicy: "members_write",
+      data: { name: "成员可写", category: "hotpot", weight: 10 },
+    });
 
-    const ownerOnlyCreate = await fromApp("/api/v1/storage/sample-room-1/collections/dishes", {
+    const privateCreate = await create(memberCookie, {
+      data: { name: "成员甲私藏甜品铺", category: "dessert" },
+      access: "private",
+    });
+    expect(privateCreate.status).toBe(201);
+    const privateRecord = (await readJson<OkBox<CollectionRecordDto>>(privateCreate)).data;
+    expect(privateRecord.accessPolicy).toBe("private");
+    expect(privateRecord.createdBy.id).toBe(memberUserId);
+    const privateId = privateRecord.id;
+    const privateGetBlocked = await get(member2Cookie, privateId);
+    expect(privateGetBlocked.status).toBe(404);
+    expect((await readJson<ErrBox>(privateGetBlocked)).error.code).toBe("RESOURCE_NOT_FOUND");
+    const privatePatchBlocked = await patch(member2Cookie, privateId, {
+      patch: { name: "越权修改" },
+    });
+    expect(privatePatchBlocked.status).toBe(404);
+    expect((await readJson<ErrBox>(privatePatchBlocked)).error.code).toBe("RESOURCE_NOT_FOUND");
+    expect((await remove(member2Cookie, privateId)).status).toBe(404);
+    const privateBatchUpdate = await fromApp(`${coll}/batch`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      headers: jsonHeaders(member2Cookie),
       body: JSON.stringify({
-        data: { name: "成员甲私藏甜品铺", category: "dessert", _acl: "owner_only" },
+        operations: [{ op: "update", id: privateId, patch: { name: "批量越权" } }],
       }),
     });
-    expect(ownerOnlyCreate.status).toBe(201);
-    const ownerRecId = (await readJson<OkBox<CollectionRecordDto>>(ownerOnlyCreate)).data.id;
+    expect(privateBatchUpdate.status).toBe(404);
+    expect((await readJson<ErrBox>(privateBatchUpdate)).error.code).toBe("RESOURCE_NOT_FOUND");
+    const privateBatchDelete = await fromApp(`${coll}/batch`, {
+      method: "POST",
+      headers: jsonHeaders(member2Cookie),
+      body: JSON.stringify({ operations: [{ op: "delete", id: privateId }] }),
+    });
+    expect(privateBatchDelete.status).toBe(404);
+    expect((await readJson<ErrBox>(privateBatchDelete)).error.code).toBe("RESOURCE_NOT_FOUND");
+    const privateBatchRollback = await fromApp(`${coll}/batch`, {
+      method: "POST",
+      headers: jsonHeaders(member2Cookie),
+      body: JSON.stringify({
+        operations: [
+          { op: "create", data: { name: "成员乙的回滚尝试" } },
+          { op: "update", id: privateId, patch: { name: "越权修改" } },
+        ],
+      }),
+    });
+    expect(privateBatchRollback.status).toBe(404);
+    expect((await readJson<ErrBox>(privateBatchRollback)).error.code).toBe("RESOURCE_NOT_FOUND");
 
-    for (const mode of ["shallow_merge", "replace"] as const) {
-      const blocked = await fromApp(
-        `/api/v1/storage/sample-room-1/collections/dishes/${ownerRecId}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json", Cookie: adminCookie },
-          body: JSON.stringify({ patch: { name: "越权修改" }, mode }),
-        },
-      );
-      expect(blocked.status).toBe(403);
-    }
-
-    const ownerReplace = await fromApp(
-      `/api/v1/storage/sample-room-1/collections/dishes/${ownerRecId}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", Cookie: memberCookie },
-        body: JSON.stringify({
-          patch: { name: "成员甲私藏糖水铺 v2", category: "dessert" },
-          mode: "replace",
-        }),
-      },
+    const member2List = (
+      await readJson<OkBox<CollectionRecordDto[]>>(await list(member2Cookie, "?limit=50"))
+    ).data;
+    expect(member2List.map((record) => record.id)).toContain(collabId);
+    expect(member2List.map((record) => record.id)).not.toContain(privateId);
+    expect(member2List.some((record) => record.data.name === "成员乙的回滚尝试")).toBe(false);
+    const memberList = (
+      await readJson<OkBox<CollectionRecordDto[]>>(await list(memberCookie, "?limit=50"))
+    ).data;
+    expect(memberList.map((record) => record.id)).toContain(privateId);
+    const adminList = (
+      await readJson<OkBox<CollectionRecordDto[]>>(await list(adminCookie, "?limit=50"))
+    ).data;
+    expect(adminList.map((record) => record.id)).toContain(privateId);
+    const member2Count = await readJson<OkBox<{ count: number }>>(
+      await fromApp(`${coll}/count`, { headers: { Cookie: member2Cookie } }),
     );
-    expect(ownerReplace.status).toBe(200);
-    expect((await readJson<OkBox<CollectionRecordDto>>(ownerReplace)).data.accessPolicy).toBe(
-      "owner_only",
+    expect(member2Count.data.count).toBe(1);
+    const adminCount = await readJson<OkBox<{ count: number }>>(
+      await fromApp(`${coll}/count`, { headers: { Cookie: adminCookie } }),
     );
-
-    const stillBlocked = await fromApp(
-      `/api/v1/storage/sample-room-1/collections/dishes/${ownerRecId}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", Cookie: adminCookie },
-        body: JSON.stringify({ patch: { name: "再次尝试越权" }, mode: "shallow_merge" }),
-      },
+    expect(adminCount.data.count).toBe(2);
+    const since = encodeURIComponent(new Date(Date.now() - 60000).toISOString());
+    const member2Changes = await readJson<OkBox<Array<{ recordId: string }>>>(
+      await fromApp(`${coll}/changes?since=${since}`, { headers: { Cookie: member2Cookie } }),
     );
-    expect(stillBlocked.status).toBe(403);
-
-    const filteredRes = await fromApp(
-      `/api/v1/storage/sample-room-1/collections/dishes?filter=${encodeURIComponent(
-        JSON.stringify({ category: "hotpot" }),
-      )}`,
-      { headers: { Cookie: memberCookie } },
+    expect(member2Changes.data.map((change) => change.recordId)).toEqual([collabId]);
+    const adminChanges = await readJson<OkBox<Array<{ recordId: string }>>>(
+      await fromApp(`${coll}/changes?since=${since}`, { headers: { Cookie: adminCookie } }),
+    );
+    expect(adminChanges.data.map((change) => change.recordId)).toEqual(
+      expect.arrayContaining([collabId, privateId]),
+    );
+    const filteredRes = await list(
+      member2Cookie,
+      `?filter=${encodeURIComponent(JSON.stringify({ category: "hotpot" }))}`,
     );
     expect(filteredRes.status).toBe(200);
     const filteredData = (await readJson<OkBox<CollectionRecordDto[]>>(filteredRes)).data;
-    expect(filteredData.map((d) => d.id)).toEqual([collabId]);
+    expect(filteredData.map((record) => record.id)).toEqual([collabId]);
+    const hiddenFilterRes = await list(
+      member2Cookie,
+      `?filter=${encodeURIComponent(JSON.stringify({ category: "dessert" }))}`,
+    );
+    expect((await readJson<OkBox<CollectionRecordDto[]>>(hiddenFilterRes)).data).toEqual([]);
+
+    expect((await get(memberCookie, privateId)).status).toBe(200);
+    const ownerReplace = await patch(memberCookie, privateId, {
+      patch: { name: "成员甲私藏糖水铺 v2", category: "dessert" },
+      mode: "replace",
+    });
+    expect(ownerReplace.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(ownerReplace)).data).toMatchObject({
+      accessPolicy: "private",
+      version: 2,
+      data: { name: "成员甲私藏糖水铺 v2", category: "dessert" },
+    });
+    const adminPrivatePatch = await patch(adminCookie, privateId, {
+      patch: { weight: 3 },
+      mode: "shallow_merge",
+    });
+    expect(adminPrivatePatch.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(adminPrivatePatch)).data).toMatchObject({
+      accessPolicy: "private",
+      data: { name: "成员甲私藏糖水铺 v2", category: "dessert", weight: 3 },
+    });
+    expect((await get(adminCookie, privateId)).status).toBe(200);
+    const reveal = await patch(memberCookie, privateId, { access: "members_read" });
+    expect(reveal.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(reveal)).data.accessPolicy).toBe(
+      "members_read",
+    );
+    expect((await get(member2Cookie, privateId)).status).toBe(200);
+    expect((await patch(member2Cookie, privateId, { patch: { weight: 4 } })).status).toBe(403);
+    const secondPrivate = await create(memberCookie, {
+      data: { name: "待管理员删除的私藏" },
+      access: "private",
+    });
+    expect(secondPrivate.status).toBe(201);
+    const secondPrivateId = (await readJson<OkBox<CollectionRecordDto>>(secondPrivate)).data.id;
+    expect((await remove(adminCookie, secondPrivateId)).status).toBe(200);
 
     const fixedSameTimestamp = new Date("2026-12-10T08:00:00.123456Z");
     const batchValues = Array.from({ length: 55 }, (_, idx) => ({
@@ -699,7 +1066,7 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       const created = await fromApp("/api/v1/storage/sample-room-1/collections/dishes", {
         method: "POST",
         headers: { Cookie: adminCookie, "Content-Type": "application/json" },
-        body: JSON.stringify({ data: { name: "shared" } }),
+        body: JSON.stringify({ data: { name: "shared" }, access: "members_write" }),
       });
       expect(created.status).toBe(201);
       const {
@@ -711,7 +1078,7 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       try {
         await owner.query("BEGIN");
         await owner.query(
-          "UPDATE miniapp_records SET access_policy = 'owner_only', version = version + 1 WHERE id = $1 AND created_by = $2",
+          "UPDATE miniapp_records SET access_policy = 'private', version = version + 1 WHERE id = $1 AND created_by = $2",
           [id, adminUserId],
         );
         pending = Promise.resolve(
@@ -733,13 +1100,15 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
           )
           .toBe(true);
         await owner.query("COMMIT");
-        expect((await pending).status).toBe(403);
+        const blocked = await pending;
+        expect(blocked.status).toBe(404);
+        expect((await readJson<ErrBox>(blocked)).error.code).toBe("RESOURCE_NOT_FOUND");
         const result = await owner.query(
           "SELECT access_policy, data, version FROM miniapp_records WHERE id = $1",
           [id],
         );
         expect(result.rows[0]).toEqual({
-          access_policy: "owner_only",
+          access_policy: "private",
           data: { name: "shared" },
           version: 2,
         });
@@ -749,6 +1118,560 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
       }
     },
   );
+
+  it("enforces filter AST mixed-type numeric safety and rejects invalid filters", async () => {
+    const coll = "/api/v1/storage/filter-v2/collections/records";
+    const create = (data: Record<string, unknown>) =>
+      fromApp(coll, {
+        method: "POST",
+        headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ data }),
+      });
+    const rows: Array<Record<string, unknown>> = [
+      { label: "num5", score: 5, tags: ["a", "b"], meta: { stats: { score: 10 } } },
+      { label: "num15", score: 15, tags: ["b"], meta: { stats: { score: 20 } } },
+      { label: "str7", score: "7", tags: ["a"], meta: { stats: { score: 30 } } },
+      { label: "null", score: null },
+      { label: "bool", score: true },
+      { label: "object", score: { nested: 1 } },
+      { label: "array", score: [1, 2] },
+      { label: "missing" },
+    ];
+    for (const data of rows) {
+      const response = await create(data);
+      expect(response.status).toBe(201);
+    }
+    const listLabels = async (filter: unknown): Promise<string[]> => {
+      const response = await fromApp(
+        `${coll}?limit=100&filter=${encodeURIComponent(JSON.stringify(filter))}`,
+        { headers: { Cookie: memberCookie } },
+      );
+      expect(response.status).toBe(200);
+      const json = await readJson<OkBox<Array<{ data: { label: string } }>>>(response);
+      return json.data.map((record) => record.data.label).sort();
+    };
+    expect(await listLabels({ score: { $gt: 4 } })).toEqual(["num15", "num5"]);
+    expect(await listLabels({ score: { $gte: 5, $lt: 20 } })).toEqual(["num15", "num5"]);
+    expect(await listLabels({ score: { $lte: 5 } })).toEqual(["num5"]);
+    expect(await listLabels({ score: { $gt: "6" } })).toEqual(["str7"]);
+    expect(await listLabels({ score: { $eq: null } })).toEqual(["null"]);
+    expect(await listLabels({ score: { $in: [5, "7", null] } })).toEqual(["null", "num5", "str7"]);
+    expect(await listLabels({ score: { $exists: false } })).toEqual(["missing"]);
+    expect(await listLabels({ "meta.stats.score": { $gte: 10 } })).toEqual([
+      "num15",
+      "num5",
+      "str7",
+    ]);
+    expect(await listLabels({ meta: { stats: { score: 20 } } })).toEqual(["num15"]);
+    const filteredCount = await fromApp(
+      `${coll}/count?filter=${encodeURIComponent(JSON.stringify({ score: { $gt: 4 } }))}`,
+      { headers: { Cookie: memberCookie } },
+    );
+    expect(filteredCount.status).toBe(200);
+    expect((await readJson<OkBox<{ count: number }>>(filteredCount)).data.count).toBe(2);
+    for (const badFilter of [
+      "{",
+      "[]",
+      JSON.stringify({ "a.b.c.d": 1 }),
+      JSON.stringify({ "bad/key": 1 }),
+      JSON.stringify({ score: { $gt: 5, eq: 1 } }),
+      JSON.stringify({ score: { $regex: "x" } }),
+      JSON.stringify({ score: { $in: "x" } }),
+      JSON.stringify({ score: { $in: Array.from({ length: 51 }, (_, index) => index) } }),
+      JSON.stringify(
+        Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`field${index}`, 1])),
+      ),
+      JSON.stringify({ score: { $exists: "yes" } }),
+      JSON.stringify({ score: { $gt: null } }),
+      `{"score":"${"x".repeat(9000)}"}`,
+    ]) {
+      const response = await fromApp(`${coll}?limit=10&filter=${encodeURIComponent(badFilter)}`, {
+        headers: { Cookie: memberCookie },
+      });
+      expect(response.status).toBe(400);
+      expect((await readJson<ErrBox>(response)).error.code).toBe("VALIDATION_FAILED");
+    }
+  }, 20000);
+
+  it("supports data.* orderBy with NULLS LAST v2 cursor pagination and rejects cursor mismatches", async () => {
+    const coll = "/api/v1/storage/order-v2/collections/ranked";
+    const records: CollectionRecordDto[] = [];
+    for (const data of [
+      { label: "low", rank: 1, tag: "b" },
+      { label: "missing" },
+      { label: "high", rank: 3, tag: "a" },
+      { label: "string", rank: "2", tag: "z" },
+      { label: "null", rank: null },
+      { label: "mid", rank: 2, tag: "c" },
+      { label: "mid2", rank: 2, tag: "d" },
+    ]) {
+      const response = await fromApp(coll, {
+        method: "POST",
+        headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ data }),
+      });
+      expect(response.status).toBe(201);
+      records.push((await readJson<OkBox<CollectionRecordDto>>(response)).data);
+    }
+    const byLabel = new Map(records.map((record) => [String(record.data.label), record]));
+    const collect = async (params: Record<string, string>) => {
+      const seen: CollectionRecordDto[] = [];
+      let cursor: string | null = null;
+      let pages = 0;
+      for (;;) {
+        const query = new URLSearchParams({ limit: "2", ...params });
+        if (cursor) query.set("cursor", cursor);
+        const response = await fromApp(`${coll}?${query.toString()}`, {
+          headers: { Cookie: memberCookie },
+        });
+        expect(response.status).toBe(200);
+        const json = await readJson<OkBox<CollectionRecordDto[]>>(response);
+        seen.push(...json.data);
+        pages++;
+        expect(pages).toBeLessThan(10);
+        if (!json.meta?.hasMore) {
+          expect(json.meta?.nextCursor).toBeNull();
+          break;
+        }
+        expect(typeof json.meta.nextCursor).toBe("string");
+        cursor = json.meta.nextCursor;
+      }
+      expect(new Set(seen.map((record) => record.id)).size).toBe(seen.length);
+      expect(seen).toHaveLength(7);
+      return seen;
+    };
+    const tieAscIds = [byLabel.get("mid")!.id, byLabel.get("mid2")!.id].sort();
+    const tieAscLabels = tieAscIds.map((id) =>
+      String(byLabel.get("mid")!.id === id ? "mid" : "mid2"),
+    );
+    const tieDescLabels = [...tieAscLabels].reverse();
+    const ascRank = await collect({ orderBy: "data.rank", sortType: "number", order: "asc" });
+    expect(ascRank.slice(0, 4).map((record) => record.data.label)).toEqual([
+      "low",
+      ...tieAscLabels,
+      "high",
+    ]);
+    expect(
+      ascRank
+        .slice(4)
+        .map((record) => record.data.label)
+        .sort(),
+    ).toEqual(["missing", "null", "string"]);
+    expect(ascRank.slice(4).map((record) => record.id)).toEqual(
+      ascRank
+        .slice(4)
+        .map((record) => record.id)
+        .sort(),
+    );
+    const descRank = await collect({ orderBy: "data.rank", sortType: "number", order: "desc" });
+    expect(descRank.slice(0, 4).map((record) => record.data.label)).toEqual([
+      "high",
+      ...tieDescLabels,
+      "low",
+    ]);
+    expect(
+      descRank
+        .slice(4)
+        .map((record) => record.data.label)
+        .sort(),
+    ).toEqual(["missing", "null", "string"]);
+    expect(descRank.slice(4).map((record) => record.id)).toEqual(
+      descRank
+        .slice(4)
+        .map((record) => record.id)
+        .sort()
+        .reverse(),
+    );
+    const ascTag = await collect({ orderBy: "data.tag", sortType: "string", order: "asc" });
+    expect(ascTag.slice(0, 5).map((record) => record.data.label)).toEqual([
+      "high",
+      "low",
+      "mid",
+      "mid2",
+      "string",
+    ]);
+    expect(
+      ascTag
+        .slice(5)
+        .map((record) => record.data.label)
+        .sort(),
+    ).toEqual(["missing", "null"]);
+    const descTag = await collect({ orderBy: "data.tag", sortType: "string", order: "desc" });
+    expect(descTag.slice(0, 5).map((record) => record.data.label)).toEqual([
+      "string",
+      "mid2",
+      "mid",
+      "low",
+      "high",
+    ]);
+    expect(
+      descTag
+        .slice(5)
+        .map((record) => record.data.label)
+        .sort(),
+    ).toEqual(["missing", "null"]);
+    const firstPage = await fromApp(`${coll}?limit=2&orderBy=data.rank&sortType=number&order=asc`, {
+      headers: { Cookie: memberCookie },
+    });
+    const firstJson = await readJson<OkBox<CollectionRecordDto[]>>(firstPage);
+    expect(firstJson.meta?.hasMore).toBe(true);
+    const cursor = firstJson.meta!.nextCursor!;
+    for (const query of [
+      `limit=2&orderBy=data.rank&sortType=string&order=asc&cursor=${encodeURIComponent(cursor)}`,
+      `limit=2&orderBy=data.rank&sortType=number&order=desc&cursor=${encodeURIComponent(cursor)}`,
+      `limit=2&orderBy=updatedAt&sortType=number&order=asc&cursor=${encodeURIComponent(cursor)}`,
+      "limit=2&cursor=not-base64!",
+      "orderBy=data..bad",
+      "orderBy=data.a.b.c.d",
+    ]) {
+      const response = await fromApp(`${coll}?${query}`, {
+        headers: { Cookie: memberCookie },
+      });
+      expect(response.status).toBe(400);
+      expect((await readJson<ErrBox>(response)).error.code).toBe("VALIDATION_FAILED");
+    }
+  }, 20000);
+
+  it("shares a server-enforced ceiling across concurrent single and batch writes", async () => {
+    const snapshot = await fromApp("/api/v1/miniapps/limits", { headers: { Cookie: adminCookie } });
+    expect(await snapshot.json()).toMatchObject({
+      data: { maxCollectionRecords: 10000, maxUploadBytes: 5 * 1048576 },
+    });
+    const coll = "/api/v1/storage/batch-v2/collections/limited";
+    const writes = await Promise.all(
+      [false, true].map((batch) =>
+        fromApp(`${coll}${batch ? "/batch" : ""}?maxRecords=1`, {
+          method: "POST",
+          headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+          body: JSON.stringify(
+            batch
+              ? { operations: [{ op: "create", data: { title: "b" } }] }
+              : { data: { title: "a" } },
+          ),
+        }),
+      ),
+    );
+    expect(writes.filter((r) => r.ok)).toHaveLength(1);
+    expect(await writes.find((r) => !r.ok)?.json()).toMatchObject({
+      error: { code: "RECORD_QUOTA_EXCEEDED" },
+    });
+  });
+  it("supports atomic collection batches and idempotent record creation", async () => {
+    const coll = "/api/v1/storage/batch-v2/collections/items";
+    const jsonHeaders = (cookie: string) => ({
+      Cookie: cookie,
+      "Content-Type": "application/json",
+    });
+    const post = (cookie: string, body: unknown) =>
+      fromApp(coll, { method: "POST", headers: jsonHeaders(cookie), body: JSON.stringify(body) });
+    const seedResponse = await post(adminCookie, { data: { name: "seed", count: 1 } });
+    expect(seedResponse.status).toBe(201);
+    const seed = (await readJson<OkBox<CollectionRecordDto>>(seedResponse)).data;
+    const victimResponse = await post(adminCookie, { data: { name: "victim" } });
+    expect(victimResponse.status).toBe(201);
+    const victim = (await readJson<OkBox<CollectionRecordDto>>(victimResponse)).data;
+
+    const idemFirst = await post(adminCookie, {
+      data: { name: "idem" },
+      idempotencyKey: "key-1",
+    });
+    expect(idemFirst.status).toBe(201);
+    const idem = (await readJson<OkBox<CollectionRecordDto>>(idemFirst)).data;
+    const idemReplay = await post(adminCookie, {
+      data: { name: "idem" },
+      idempotencyKey: "key-1",
+    });
+    expect(idemReplay.status).toBe(200);
+    expect((await readJson<OkBox<CollectionRecordDto>>(idemReplay)).data).toMatchObject({
+      id: idem.id,
+      version: 1,
+    });
+    const idemConflict = await post(adminCookie, {
+      data: { name: "changed" },
+      idempotencyKey: "key-1",
+    });
+    expect(idemConflict.status).toBe(409);
+    expect((await readJson<ErrBox>(idemConflict)).error.code).toBe("IDEMPOTENCY_CONFLICT");
+    const idemAccessConflict = await post(adminCookie, {
+      data: { name: "idem" },
+      access: "private",
+      idempotencyKey: "key-1",
+    });
+    expect(idemAccessConflict.status).toBe(409);
+    expect((await readJson<ErrBox>(idemAccessConflict)).error.code).toBe("IDEMPOTENCY_CONFLICT");
+    const idemOtherUser = await post(memberCookie, {
+      data: { name: "idem" },
+      idempotencyKey: "key-1",
+    });
+    expect(idemOtherUser.status).toBe(201);
+    expect((await readJson<OkBox<CollectionRecordDto>>(idemOtherUser)).data.id).not.toBe(idem.id);
+    const otherCollection = await fromApp("/api/v1/storage/batch-v2/collections/other", {
+      method: "POST",
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({ data: { name: "idem" }, idempotencyKey: "key-1" }),
+    });
+    expect(otherCollection.status).toBe(201);
+    const badIdemKey = await post(adminCookie, {
+      data: { name: "bad-key" },
+      idempotencyKey: "not valid!",
+    });
+    expect(badIdemKey.status).toBe(400);
+
+    const listIds = async () =>
+      (
+        await readJson<OkBox<CollectionRecordDto[]>>(
+          await fromApp(`${coll}?limit=100`, { headers: { Cookie: adminCookie } }),
+        )
+      ).data.map((record) => record.id);
+    const beforeRollback = await listIds();
+    const batchPath = `${coll}/batch`;
+    const rollback = await fromApp(batchPath, {
+      method: "POST",
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        operations: [
+          { op: "create", data: { name: "rollback" } },
+          {
+            op: "update",
+            id: "00000000-0000-4000-8000-000000000000",
+            patch: { name: "missing" },
+          },
+        ],
+      }),
+    });
+    expect(rollback.status).toBe(404);
+    expect((await readJson<ErrBox>(rollback)).error.code).toBe("RESOURCE_NOT_FOUND");
+    expect(await listIds()).toEqual(beforeRollback);
+    const rollbackCas = await fromApp(batchPath, {
+      method: "POST",
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        operations: [
+          { op: "create", data: { name: "cas-rollback" } },
+          {
+            op: "update",
+            id: seed.id,
+            patch: { count: 2 },
+            expectedVersion: 9,
+          },
+        ],
+      }),
+    });
+    expect(rollbackCas.status).toBe(409);
+    expect((await readJson<ErrBox>(rollbackCas)).error.code).toBe("CONFLICT_VERSION");
+    expect(await listIds()).toEqual(beforeRollback);
+
+    const success = await fromApp(batchPath, {
+      method: "POST",
+      headers: jsonHeaders(adminCookie),
+      body: JSON.stringify({
+        operations: [
+          { op: "create", data: { name: "batch-a" }, idempotencyKey: "batch-key" },
+          { op: "create", data: { name: "batch-a" }, idempotencyKey: "batch-key" },
+          {
+            op: "update",
+            id: seed.id,
+            patch: { count: 2 },
+            mode: "shallow_merge",
+            expectedVersion: 1,
+          },
+          { op: "delete", id: victim.id },
+        ],
+      }),
+    });
+    expect(success.status).toBe(200);
+    const results = (await readJson<OkBox<{ results: Array<Record<string, unknown>> }>>(success))
+      .data.results;
+    expect(results).toHaveLength(4);
+    expect(results[0]).toMatchObject({
+      op: "create",
+      created: true,
+      record: { data: { name: "batch-a" } },
+    });
+    const batchId = (results[0]!.record as { id: string }).id;
+    expect(results[1]).toMatchObject({
+      op: "create",
+      created: false,
+      record: { id: batchId },
+    });
+    expect(results[2]).toMatchObject({
+      op: "update",
+      record: { id: seed.id, version: 2, data: { name: "seed", count: 2 } },
+    });
+    expect(results[3]).toEqual({ op: "delete", id: victim.id, deleted: true });
+    const finalList = await readJson<OkBox<CollectionRecordDto[]>>(
+      await fromApp(`${coll}?limit=100`, { headers: { Cookie: adminCookie } }),
+    );
+    expect(finalList.data.some((record) => record.id === victim.id)).toBe(false);
+    expect(finalList.data.filter((record) => record.data.name === "batch-a")).toHaveLength(1);
+    expect(finalList.data.find((record) => record.id === seed.id)).toMatchObject({
+      version: 2,
+      data: { name: "seed", count: 2 },
+    });
+    for (const operations of [[], Array.from({ length: 51 }, () => ({ op: "create", data: {} }))]) {
+      const invalidBatch = await fromApp(batchPath, {
+        method: "POST",
+        headers: jsonHeaders(adminCookie),
+        body: JSON.stringify({ operations }),
+      });
+      expect(invalidBatch.status).toBe(400);
+      expect((await readJson<ErrBox>(invalidBatch)).error.code).toBe("VALIDATION_FAILED");
+    }
+  }, 20000);
+
+  it("streams secured SSE events with private filtering and closes streams on sandbox clear", async () => {
+    const coll = "/api/v1/storage/sse-v2/collections/items";
+    const readers: Array<{ cancel: () => Promise<void> }> = [];
+    const memberRes = await fromApp(`${coll}/events`, { headers: { Cookie: memberCookie } });
+    expect(memberRes.status).toBe(200);
+    expect(memberRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(memberRes.headers.get("cache-control")).toBe("private, no-store, no-transform");
+    expect(memberRes.headers.get("x-accel-buffering")).toBe("no");
+    expect(memberRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(memberRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const memberStream = createSseReader(memberRes);
+    readers.push(memberStream);
+    const outsiderRes = await fromApp(`${coll}/events`, {
+      headers: { Cookie: member2Cookie },
+    });
+    expect(outsiderRes.status).toBe(200);
+    const outsiderStream = createSseReader(outsiderRes);
+    readers.push(outsiderStream);
+    try {
+      const privateRes = await fromApp(coll, {
+        method: "POST",
+        headers: { Cookie: memberCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ data: { name: "private event" }, access: "private" }),
+      });
+      expect(privateRes.status).toBe(201);
+      const privateId = (await readJson<OkBox<CollectionRecordDto>>(privateRes)).data.id;
+      const sharedRes = await fromApp(coll, {
+        method: "POST",
+        headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ data: { name: "shared event" } }),
+      });
+      expect(sharedRes.status).toBe(201);
+      const sharedId = (await readJson<OkBox<CollectionRecordDto>>(sharedRes)).data.id;
+      const memberEvent = await memberStream.nextEvent();
+      expect(memberEvent).toMatchObject({
+        type: "created",
+        recordId: privateId,
+        version: 1,
+      });
+      await memberStream.cancel();
+      const outsiderEvent = await outsiderStream.nextEvent();
+      expect(outsiderEvent).toMatchObject({
+        type: "created",
+        recordId: sharedId,
+        version: 1,
+      });
+      await outsiderStream.cancel();
+
+      const partitionResponse = await fromApp("/api/v1/sandbox/partitions/sse-sandbox", {
+        method: "POST",
+        headers: { Cookie: memberCookie },
+      });
+      expect(partitionResponse.status).toBe(200);
+      const partition = (
+        await readJson<OkBox<{ partitionKey: string; generation: number }>>(partitionResponse)
+      ).data;
+      const sandboxHeaders = {
+        Cookie: memberCookie,
+        "X-Daydream-Caller-Scope": partition.partitionKey,
+        "X-Daydream-Sandbox-Gen": "1",
+      };
+      const sandboxRes = await fromApp(
+        `/api/v1/storage/${partition.partitionKey}/collections/items/events`,
+        { headers: sandboxHeaders },
+      );
+      expect(sandboxRes.status).toBe(200);
+      const sandboxStream = createSseReader(sandboxRes);
+      readers.push(sandboxStream);
+      const clearRes = await fromApp(
+        `/api/v1/storage/sandbox/sse-sandbox?expectedGeneration=1&opId=${crypto.randomUUID()}`,
+        { method: "DELETE", headers: sandboxHeaders },
+      );
+      expect(clearRes.status).toBe(200);
+      expect(await sandboxStream.waitClosed()).toBe(true);
+    } finally {
+      await Promise.all(readers.map((reader) => reader.cancel()));
+    }
+  }, 20000);
+
+  it("enforces announce 8 KiB payload cap, rate limit and formal scope refusal", async () => {
+    const endpoint = "/api/v1/social/feed/announce";
+    const announce = (cookie: string, body: unknown) =>
+      fromApp(endpoint, {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const payloadOfSize = (bytes: number) => {
+      const overhead = Buffer.byteLength(JSON.stringify({ blob: "" }), "utf8");
+      return { blob: "x".repeat(bytes - overhead) };
+    };
+    const capPayload = payloadOfSize(8192);
+    expect(Buffer.byteLength(JSON.stringify(capPayload), "utf8")).toBe(8192);
+    const atCap = await announce(memberCookie, {
+      appSlug: "announce-cap",
+      summary: "cap accepted",
+      payload: capPayload,
+    });
+    expect(atCap.status).toBe(201);
+    const overCap = await announce(memberCookie, {
+      appSlug: "announce-cap",
+      summary: "cap rejected",
+      payload: payloadOfSize(8193),
+    });
+    expect(overCap.status).toBe(413);
+    expect(await readJson<ErrBox>(overCap)).toMatchObject({
+      ok: false,
+      error: {
+        code: "PAYLOAD_TOO_LARGE",
+        details: { sizeBytes: 8193, maxBytes: 8192 },
+      },
+    });
+    for (let index = 0; index < 10; index++) {
+      const response = await announce(memberCookie, {
+        appSlug: "announce-limit",
+        summary: `limit ${index}`,
+      });
+      expect(response.status).toBe(201);
+    }
+    const limited = await announce(memberCookie, {
+      appSlug: "announce-limit",
+      summary: "too many",
+    });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+    expect(await readJson<ErrBox>(limited)).toMatchObject({
+      ok: false,
+      error: { code: "RATE_LIMITED" },
+    });
+    const shellAnnounce = await announce(memberCookie, {
+      appSlug: "shell",
+      summary: "blocked",
+    });
+    expect(shellAnnounce.status).toBe(403);
+    expect((await readJson<ErrBox>(shellAnnounce)).error.code).toBe("FORBIDDEN_ROLE");
+  }, 20000);
+
+  it("keeps permissions and outbound audit off the server", async () => {
+    for (const [method, path] of [
+      ["GET", "consents"],
+      ["GET", "demo/consents"],
+      ["PUT", "demo/consents/net"],
+      ["GET", "demo/egress-audit"],
+      ["POST", "demo/egress-audit"],
+    ] as const) {
+      const response = await fromApp(`/api/v1/miniapps/${path}`, {
+        method,
+        headers: { Cookie: memberCookie, "Content-Type": "application/json" },
+        body: method === "GET" ? undefined : "{}",
+      });
+      expect(response.status).toBe(404);
+    }
+  });
 
   const fileRows = (id: string) =>
     dbHandle.db.select().from(schema.files).where(eq(schema.files.id, id));
@@ -1064,7 +1987,11 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
           ["PATCH", row, "patch"],
         ] as const) {
           await expect(
-            write(method, url, { [key]: obj(262145), mode: "replace" }),
+            write(
+              method,
+              url,
+              method === "PATCH" ? { [key]: obj(262145), mode: "replace" } : { [key]: obj(262145) },
+            ),
           ).rejects.toMatchObject({
             status: 413,
             code: "PAYLOAD_TOO_LARGE",

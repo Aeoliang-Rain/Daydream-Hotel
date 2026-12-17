@@ -2,37 +2,21 @@
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
     "build": {
-      "dependsOn": [
-        "^build"
-      ],
-      "env": [
-        "VITE_*"
-      ],
-      "outputs": [
-        "dist/**"
-      ]
+      "dependsOn": ["^build"],
+      "env": ["VITE_*"],
+      "outputs": ["dist/**"]
     },
     "typecheck": {
-      "dependsOn": [
-        "^build",
-        "@daydream/sdk#build"
-      ]
+      "dependsOn": ["^build", "@daydream/sdk#build"]
     },
     "lint": {},
     "test": {
       "cache": false,
-      "passThroughEnv": [
-        "TEST_DATABASE_URL"
-      ],
-      "dependsOn": [
-        "^build",
-        "@daydream/sdk#build"
-      ]
+      "passThroughEnv": ["TEST_DATABASE_URL"],
+      "dependsOn": ["^build", "@daydream/sdk#build"]
     },
     "dev": {
-      "dependsOn": [
-        "^build"
-      ],
+      "dependsOn": ["^build"],
       "cache": false,
       "persistent": true,
       "passThroughEnv": [
@@ -46,6 +30,10 @@
         "REGISTRATION_POLICY",
         "INSTANCE_*",
         "RAUTHY_ADMIN_KEY",
+        "RAUTHY_INVITE_SIGNUP_KEY",
+        "STORAGE_RESERVE_PERCENT",
+        "MANAGED_DATA_LIMITS_JSON",
+        "STORAGE_WARNING_PERCENT",
         "RAUTHY_REVOCATION_VERIFIER_*",
         "INTERNAL_PROXY_SECRET",
         "ENABLE_API_DOCS",

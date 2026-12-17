@@ -66,6 +66,8 @@ describe("resource budgets", () => {
       [8, 600000],
       [20, 300000],
       [30, 300000],
+      [120, 60000],
+      [10, 600000],
     ]);
     for (const l of limits) {
       const buckets: ReadonlyMap<string, unknown> = Reflect.get(l, "buckets");

@@ -43,10 +43,14 @@
   --shadow-card-hover: var(--shadow8);
   --shadow-capsule: var(--shadow8);
 }
-.dh-surface {
+#root > .dh-surface {
   min-height: 100dvh;
 }
-.dh-surface :focus-visible,
+.fui-Input input:focus-visible,
+.fui-Textarea textarea:focus-visible,
+.fui-Select select:focus-visible {
+  outline: none;
+}
 .fui-FluentProvider [role="menuitemradio"]:focus-visible {
   outline: var(--strokeWidthThick) solid var(--colorStrokeFocus2);
   outline-offset: var(--spacingHorizontalXXS);
@@ -54,6 +58,12 @@
 @media (forced-colors: active) {
   .fui-FluentProvider :focus-visible {
     outline-color: Highlight;
+  }
+  .fui-Input input:focus-visible,
+  .fui-Textarea textarea:focus-visible,
+  .fui-Select select:focus-visible {
+    outline: var(--strokeWidthThick) solid Highlight;
+    outline-offset: var(--spacingHorizontalXXS);
   }
   .fui-Card,
   .fui-DialogSurface,
@@ -79,4 +89,293 @@
 }
 .fui-Button.dh-danger {
   background-color: var(--colorPaletteRedBackground3);
+}
+
+.dh-inset-head {
+  padding-block-start: calc(env(safe-area-inset-top, 0px) + var(--spacingVerticalL)) !important;
+}
+.dh-inset-body {
+  padding-block-end: calc(env(safe-area-inset-bottom, 0px) + var(--spacingVerticalXL)) !important;
+}
+.dh-navigation {
+  max-width: calc(100vw - 48px);
+}
+.dh-composer.fui-Textarea {
+  min-height: 0;
+  padding: 0;
+}
+.dh-composer.fui-Textarea textarea {
+  min-height: 0;
+  padding: var(--spacingVerticalS) var(--spacingHorizontalM);
+  line-height: var(--lineHeightBase500);
+  font-size: var(--fontSizeBase400);
+  resize: none;
+  overflow-y: auto;
+}
+[aria-label="加密公屏消息流"] {
+  overflow-wrap: anywhere;
+  overscroll-behavior-x: contain;
+}
+[aria-label="加密公屏消息流"] article {
+  max-width: 100%;
+}
+@media (min-width: 768px) {
+  .dh-brand {
+    display: none !important;
+  }
+}
+
+/* One navigation model in both the rail and overlay. */
+.dh-shell {
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+}
+.dh-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacingHorizontalM);
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeBase400);
+  line-height: var(--lineHeightBase400);
+  font-weight: var(--fontWeightSemibold);
+  white-space: nowrap;
+}
+.dh-wordmark [lang="en"] {
+  display: block;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  font-weight: var(--fontWeightRegular);
+}
+.dh-rail {
+  width: 14rem;
+  overflow-y: auto;
+  gap: var(--spacingVerticalXXL);
+  padding: calc(24px + env(safe-area-inset-top, 0px)) 12px
+    calc(16px + env(safe-area-inset-bottom, 0px));
+}
+.dh-rail .dh-wordmark {
+  padding-inline-start: var(--spacingHorizontalXS);
+}
+.dh-destinations {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacingVerticalXS);
+  flex: 1 0 auto;
+}
+.dh-destinations .fui-Button.dh-destination {
+  position: relative;
+  min-height: 44px;
+  justify-content: flex-start;
+  padding-inline: var(--spacingHorizontalL);
+  gap: var(--spacingHorizontalXS);
+  font-weight: var(--fontWeightRegular);
+  border-radius: var(--borderRadiusMedium);
+}
+.dh-destinations .dh-destination[aria-current="page"] {
+  color: var(--colorBrandForeground1);
+  font-weight: var(--fontWeightSemibold);
+  background-color: var(--colorBrandBackground2);
+}
+.dh-destinations .dh-destination[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  height: 20px;
+  border-inline-start: 3px solid currentColor;
+  border-radius: var(--borderRadiusCircular);
+}
+.dh-content {
+  padding: 16px;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  overflow-wrap: anywhere;
+}
+.dh-guest {
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+.dh-page-heading h1 {
+  font-size: var(--fontSizeBase600);
+  line-height: var(--lineHeightBase600);
+  font-weight: var(--fontWeightSemibold);
+  color: var(--colorNeutralForeground1);
+}
+.dh-page-heading p,
+.dh-retry {
+  font-size: var(--fontSizeBase300);
+  line-height: var(--lineHeightBase300);
+  color: var(--colorNeutralForeground2);
+}
+.dh-event.fui-Card {
+  flex-direction: row;
+}
+.dh-catalog-tools,
+.dh-retry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacingHorizontalM);
+}
+.dh-catalog-tools .fui-Input {
+  flex: 1 1 16rem;
+  max-width: 28rem;
+  min-width: 0;
+}
+.dh-catalog-tools :is(.fui-Input, .fui-Tab),
+.dh-settings-tabs .fui-Tab {
+  min-height: 44px;
+}
+.dh-catalog-grid {
+  display: grid;
+  gap: var(--spacingHorizontalL);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+}
+.dh-settings-tabs.fui-TabList {
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-block-end: 1px solid var(--colorNeutralStroke2);
+}
+.dh-settings-tabs.fui-TabList .fui-Tab {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.dh-settings-panel {
+  padding: var(--spacingHorizontalXXS);
+  scroll-padding-block: var(--spacingVerticalM);
+}
+.dh-settings-panel .fui-Input {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (min-width: 48rem) {
+  .dh-content,
+  .dh-recent {
+    padding-block: calc(24px + env(safe-area-inset-top, 0px))
+      calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+  .dh-content {
+    padding-inline: 24px;
+  }
+}
+@media (min-width: 64rem) {
+  .dh-settings-tabs.fui-TabList {
+    height: 100%;
+    width: 12rem;
+    padding-inline-end: var(--spacingHorizontalM);
+    border-block-end: none;
+    border-inline-end: 1px solid var(--colorNeutralStroke2);
+  }
+}
+@media (max-height: 32rem) {
+  .dh-content {
+    padding-block: 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+  .dh-page-heading p {
+    font-size: var(--fontSizeBase200);
+  }
+}
+
+.dh-settings-nav {
+  min-height: 0;
+}
+.dh-settings-nav .dh-settings-select {
+  width: 100%;
+}
+.dh-settings-select select {
+  min-height: 44px;
+}
+.dh-settings-panel > section > .fui-Card + .fui-Card {
+  margin-block-start: var(--spacingVerticalM);
+}
+.dh-settings-panel > section {
+  max-width: 52rem;
+  margin-inline: auto;
+}
+.dh-content .fui-Text.block,
+.dh-content .fui-CardHeader .fui-Text {
+  display: block;
+}
+.dh-content .fui-Text.block,
+.dh-content .fui-CardHeader .fui-Text + .fui-Text {
+  color: var(--colorNeutralForeground2);
+  line-height: var(--lineHeightBase300);
+  margin-top: var(--spacingVerticalXS);
+}
+.dh-content .fui-Card .fui-Input {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (max-width: 63.999rem) {
+  .dh-settings {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    align-items: center;
+  }
+  .dh-settings-panel {
+    grid-column: 1 / -1;
+    align-self: stretch;
+    height: 100%;
+  }
+}
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .dh-content :is(.fui-Button, .fui-Input),
+  .dh-shell .dh-recent button {
+    min-height: 44px;
+  }
+  .dh-content .fui-Input input {
+    font-size: var(--fontSizeBase400);
+  }
+  .dh-content .fui-Card {
+    gap: var(--spacingVerticalM);
+  }
+}
+
+.dh-room.fui-Card {
+  position: relative;
+  isolation: isolate;
+  justify-content: space-between;
+}
+.dh-room .dh-open-room::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--borderRadiusMedium);
+}
+.dh-room .dh-open-room:focus-visible::after {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -3px;
+}
+.dh-room button:not(.dh-open-room) {
+  position: relative;
+  z-index: 1;
+}
+.dh-room .dh-open-room:not(:disabled) {
+  cursor: pointer;
+}
+
+.dh-settings-panel {
+  container-type: inline-size;
+}
+.dh-settings-panel .dh-themes {
+  display: grid;
+  gap: var(--spacingHorizontalS);
+}
+.dh-themes .fui-Radio {
+  align-items: center;
+  min-height: 44px;
+  padding-inline: var(--spacingHorizontalS);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+}
+.dh-themes .fui-Radio:has(input:checked) {
+  border-color: var(--colorBrandStroke1);
+  background-color: var(--colorBrandBackground2);
+}
+.dh-themes .fui-Radio:focus-within {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
+@container (min-width: 30rem) {
+  .dh-settings-panel .dh-themes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }

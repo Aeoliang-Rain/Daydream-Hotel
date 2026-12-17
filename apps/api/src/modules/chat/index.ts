@@ -1,11 +1,10 @@
-import { join } from "node:path";
 import type { KeyTransparencyLogEntry, SealedEpochSenderKeyEnvelope } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import { getCookie } from "hono/cookie";
 import { z } from "zod";
 import type { AppConfig } from "../../config.js";
 import type { AppDatabase } from "../../db/index.js";
-import { mac, sessionCookie } from "../../lib/auth.js";
+import { mac, matches, nativeMarker, sessionCookie } from "../../lib/auth.js";
 import { ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
@@ -26,6 +25,7 @@ import {
   rows,
   state,
 } from "./state.js";
+import { challenge, listRequests, manage, trusted } from "./trust.js";
 
 export function mountChat(db: AppDatabase, config: AppConfig, services?: Services) {
   const router = createOpenApiRouter();
@@ -50,17 +50,32 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         "FORBIDDEN_ROLE",
       );
       const origin = req.headers.get("origin");
-      requireThat(
-        session &&
-          session.channel === "web_cookie" &&
-          !req.headers.has("authorization") &&
-          (!origin || origin === config.appOrigin),
-        403,
-        "FORBIDDEN_ROLE",
-      );
-      const token = getCookie(c, sessionCookie);
-      requireThat(token, 403, "FORBIDDEN_ROLE");
-      const csrf = mac(config.authSecret, `csrf:${token}`);
+      requireThat(session, 403, "FORBIDDEN_ROLE");
+      const activeSession = session;
+      const tag = mac(config.authSecret, `chat-trust:${activeSession.id}`);
+      const isNative = activeSession.channel === "native_rust";
+      const browserContextFree = ![...req.headers.keys()].some((name) => {
+        const key = name.toLowerCase();
+        return (
+          key === "cookie" || key === "origin" || key === "referer" || key.startsWith("sec-fetch-")
+        );
+      });
+      let csrf: string | null = null;
+      if (isNative) {
+        requireThat(nativeMarker(req.headers) && browserContextFree, 403, "FORBIDDEN_ROLE");
+      } else {
+        requireThat(
+          activeSession.channel === "web_cookie" &&
+            !config.singleOriginNative &&
+            !req.headers.has("authorization") &&
+            (!origin || origin === config.appOrigin),
+          403,
+          "FORBIDDEN_ROLE",
+        );
+        const token = getCookie(c, sessionCookie);
+        requireThat(token, 403, "FORBIDDEN_ROLE");
+        csrf = mac(config.authSecret, `csrf:${token}`);
+      }
       const write = <T>(f: (tx: Tx, s: State) => Promise<T>) =>
         db.transaction(async (tx) => {
           const s = await state(tx, i);
@@ -74,8 +89,20 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           await write(async (tx, s) => {
             if (await expired(tx, s)) await rotate(tx, s, false);
           });
-          return ok(c, { instanceId: i, userId: user.id, admin: a.admin, csrf });
+          const historyKeyTag = mac(config.authSecret, `chat-history:${activeSession.id}`);
+          return ok(c, {
+            instanceId: i,
+            userId: user.id,
+            admin: a.admin,
+            historyKeyTag,
+            csrf: isNative ? null : csrf,
+          });
         }
+        if (path === "trust" || path === "trust/recovery")
+          return ok(c, await write((tx) => listRequests(tx, a, tag, path === "trust/recovery")));
+        const bound = await db.transaction((tx) => trusted(tx, a, tag));
+        requireThat(bound, 403, "RECIPIENT_REVOKED");
+        if (path === "trust/bound") return ok(c, { deviceId: bound });
         if (path === "recalibrate") return ok(c, await recalibrate(db, a));
         if (kind === "events" && !action) return ok(c, await events(db, a, seq.parse(id)));
         if (kind === "transparency" && !action) {
@@ -89,10 +116,11 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           );
         }
         if (kind === "media" && (action === "original" || action === "thumbnail") && !tail)
-          return await download(db, a, uuid.parse(id), action === "thumbnail", q);
+          return await download(db, a, uuid.parse(id), action === "thumbnail", q, config.uploadDir);
         if (kind === "devices" && action === "mailbox" && !extra) {
           const since = tail && seq.parse(tail);
           const device = uuid.parse(id);
+          requireThat(device === bound, 403, "RECIPIENT_REVOKED");
           return ok(
             c,
             await db.transaction(async (tx) => {
@@ -175,22 +203,37 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         }
         throw new ChatError(404, "RESOURCE_NOT_FOUND");
       }
-      requireThat(
-        req.method === "POST" &&
-          origin === config.appOrigin &&
-          req.headers.get("X-Daydream-CSRF") === csrf,
-        403,
-        "FORBIDDEN_ROLE",
-      );
+      requireThat(req.method === "POST", 403, "FORBIDDEN_ROLE");
+      if (isNative) {
+        requireThat(nativeMarker(req.headers) && browserContextFree, 403, "FORBIDDEN_ROLE");
+      } else {
+        requireThat(
+          csrf !== null &&
+            origin === config.appOrigin &&
+            matches(csrf, req.headers.get("X-Daydream-CSRF") ?? ""),
+          403,
+          "FORBIDDEN_ROLE",
+        );
+      }
+      if (path === "trust/challenge") return ok(c, await write((tx) => challenge(tx, a, tag)));
+      if (path === "trust") {
+        requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
+        const input: unknown = await req.json();
+        return ok(c, await write((tx, s) => manage(tx, a, s, tag, input)));
+      }
+      const bound = await db.transaction((tx) => trusted(tx, a, tag));
+      requireThat(bound, 403, "RECIPIENT_REVOKED");
       if (path === "media/upload") {
-        const response = await upload(db, a, req, join(config.uploadDir, "chat"), q);
+        const response = await upload(db, a, req, config.uploadDir, q);
         return ok(c, response);
       }
       requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
       const data: unknown = await req.json();
       if (path === "history") return ok(c, await history(db, a, data));
-      if (path === "devices" || path === "prekeys")
-        return ok(c, await write((tx, s) => register(tx, a, s, data, path === "devices")));
+      if (path === "prekeys") {
+        requireThat((data as { deviceId?: string })?.deviceId === bound, 403, "FORBIDDEN_ROLE");
+        return ok(c, await write((tx, s) => register(tx, a, s, data, false)));
+      }
       if (path === "prekeys/claim") return ok(c, await write((tx, s) => claim(tx, a, s, data)));
       if (path === "sender-keys") return ok(c, await write((tx, s) => deliver(tx, a, s, data)));
       if (path === "messages") return ok(c, await write((tx, s) => send(tx, a, s, data, services)));
@@ -230,20 +273,6 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
       }
       requireThat(!tail && !extra && action && id, 404, "RESOURCE_NOT_FOUND");
       uuid.parse(id);
-      if (kind === "devices" && action === "revoke") {
-        return ok(
-          c,
-          await write((tx) =>
-            revocationHook.onPrincipalRevoked(tx, {
-              instanceId: i,
-              userId: a.user,
-              deviceId: id,
-              reason: "device_revoked",
-              targetUserEpoch: "0",
-            }),
-          ),
-        );
-      }
       if (
         (kind === "cards" && action === "launch-check") ||
         (kind === "messages" && ["pin", "star", "recall", "delete"].includes(action))
@@ -287,7 +316,7 @@ export async function maintain(db: AppDatabase, services: Services, uploadDir?: 
       and b.part>0 and b.created_at < now()-interval '24 hours'
       and not exists(select 1 from chat_encrypted_key_backups h where h.instance_id=b.instance_id
         and h.user_id=b.user_id and h.archive_id=b.archive_id and h.part=0)`);
-    if (uploadDir) await recoverWrites(tx, i, join(uploadDir, "chat"), q);
+    if (uploadDir) await recoverWrites(tx, i, uploadDir, q);
     return detach(tx, i, q);
   });
   for (const blob of pending) await q.confirmPhysicalUnlinkAndRelease(blob);

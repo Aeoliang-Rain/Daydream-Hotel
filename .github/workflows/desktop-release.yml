@@ -35,7 +35,7 @@ jobs:
           if ($tag.type -ne 'commit' -or $tag.sha -cne $a.commit -or !$main.protected -or
               $main.commit.sha -cne $a.commit -or !$pr.merged -or $pr.merge_commit_sha -cne $a.commit -or
               $pr.head.repo.id -ne $a.repoId -or $pr.base.repo.id -ne $a.repoId -or
-              $pr.head.ref -cne 'core' -or $pr.base.ref -cne 'main') { throw 'Unreviewed commit' }
+              $pr.head.ref -cne 'dev' -or $pr.base.ref -cne 'main') { throw 'Unreviewed commit' }
           $workflow = Read-GitHub 'actions/workflows/desktop-ci.yml'
           $run = Read-GitHub "actions/runs/$($a.workflowRunId)"
           if ($run.id -ne $a.workflowRunId -or $run.run_attempt -ne $a.attempt -or $run.workflow_id -ne $workflow.id -or

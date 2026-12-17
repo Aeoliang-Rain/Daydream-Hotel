@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -21,8 +20,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
 import android.webkit.WebStorage
-import android.widget.Button
-import android.widget.LinearLayout
+import android.graphics.Color
 
 private var authDataDirectorySet = false
 
@@ -34,7 +32,7 @@ class AuthLoginActivity : Activity() {
     private var web: WebView? = null
     private var port = 0
     private var launchUrl = ""
-    private var cancelButton: Button? = null
+    private var returning = false
     private var callbackSeen = false
     private var cookieReady = false
     private var cancelPending = false
@@ -59,19 +57,13 @@ class AuthLoginActivity : Activity() {
             authDataDirectorySet = true
         }
         WebView.setWebContentsDebuggingEnabled(false)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val cancel = Button(this).apply {
-            text = "取消"
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            isSaveEnabled = false
-            setOnClickListener { cancelAndFinish() }
-        }
-        cancelButton = cancel
-        root.addView(cancel)
         val view = WebView(this)
         web = view
-        root.addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
+        view.setBackgroundColor(Color.TRANSPARENT)
+        view.alpha = 0f
+        setContentView(view)
+        // Keep the calling view visible until the identity page can be painted.
+        timeout.postDelayed({ view.alpha = 1f }, 4500L)
         view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         view.settings.apply {
             setJavaScriptEnabled(true)
@@ -112,6 +104,16 @@ class AuthLoginActivity : Activity() {
                 if (cancelPending && !callbackSeen) sendCancel()
             }
 
+            override fun onPageCommitVisible(v: WebView, url: String) {
+                if (!isCallback(url, port) && url != launchUrl) {
+                    v.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            if (!callbackSeen && !isFinishing) v.alpha = 1f
+                        }
+                    })
+                }
+            }
+
             override fun onPageFinished(v: WebView, url: String) {
                 if (isCallback(url, port)) {
                     callbackSeen = true
@@ -126,10 +128,22 @@ class AuthLoginActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
-            ) { cancelAndFinish() }
+            ) { previousStep() }
         }
         timeout.postDelayed({ finish() }, 300_000L)
         view.loadUrl(launch)
+    }
+
+    private fun previousStep() {
+        if (callbackSeen || returning || cancelling || completed || isFinishing) return
+        val view = web ?: return cancelAndFinish()
+        if (!cookieReady || !sameLoopback(view.url, port)) return cancelAndFinish()
+        // One-way navigation intent. No host object or access to form fields.
+        returning = true
+        view.evaluateJavascript("!window.dispatchEvent(new Event('hotel-back',{cancelable:true}))") { handled ->
+            returning = false
+            if (handled != "true" && !callbackSeen) cancelAndFinish()
+        }
     }
 
     private fun cancelAndFinish() {
@@ -140,7 +154,6 @@ class AuthLoginActivity : Activity() {
             return
         }
         cancelling = true
-        cancelButton?.isEnabled = false
         timeout.removeCallbacksAndMessages(null)
         timeout.postDelayed({ if (!isFinishing) finish() }, 2000L)
         if (callbackSeen) return
@@ -157,7 +170,7 @@ class AuthLoginActivity : Activity() {
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        cancelAndFinish()
+        previousStep()
     }
 
     override fun onDestroy() {

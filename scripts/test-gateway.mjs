@@ -6,7 +6,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, verifySite } from "./render-nginx-conf.mjs";
-import { testPort } from "./test-ports.mjs";
+import { listenProbe } from "./test-ports.mjs";
 
 const work = mkdtempSync(join(tmpdir(), "dh-gateway-")).replaceAll("\\", "/");
 const local = "127.0.0.1";
@@ -26,8 +26,7 @@ async function listen(log, offset) {
     });
     res.end('{"ok":false,"error":{"code":"FORBIDDEN_ROLE","message":"denied"}}');
   });
-  server.listen(testPort(offset), local);
-  await once(server, "listening");
+  await listenProbe(server, offset);
   return server;
 }
 async function upstream(log) {
@@ -37,6 +36,7 @@ async function upstream(log) {
     log.push({ body, headers: req.headers, url: req.url });
     res.writeHead(403, {
       "content-type": "application/json",
+      "x-content-type-options": "nosniff",
       "set-cookie": "test=ok; Secure; HttpOnly; Path=/; SameSite=Strict",
     });
     res.end('{"ok":false,"error":{"code":"FORBIDDEN_ROLE","message":"denied"}}');
@@ -54,10 +54,10 @@ async function freePort() {
   await once(server, "close");
   return value;
 }
-const api = await listen(platform, 10);
-const free = await listen([], 11);
+const api = await listen(platform, 30);
+const free = await listen([], 31);
 const port = free.address().port;
-free.close();
+await new Promise((resolve) => free.close(resolve));
 const env = {
   APP_ORIGIN: "https://unit.invalid",
   AUTH_ORIGIN: "https://auth.unit.invalid",
@@ -65,6 +65,7 @@ const env = {
   OIDC_ISSUER_URL: "https://auth.unit.invalid/auth/v1/",
   INTERNAL_PROXY_SECRET: internal,
   AUTH_SECRET: auth,
+  FORGE_CATALOG_TOKEN: "forge".repeat(8),
   PLATFORM_ROOT: `${work}/platform`,
   MAX_UPLOAD_SIZE_MB: "1",
   API_LISTEN_PORT: api.address().port,
@@ -80,6 +81,7 @@ function sendTo(targetPort, path, headers, method, body) {
         resolve({
           status: res.statusCode,
           headers: res.headers,
+          rawHeaders: res.rawHeaders,
           body: Buffer.concat(chunks).toString(),
         });
       },
@@ -89,6 +91,12 @@ function sendTo(targetPort, path, headers, method, body) {
   });
 }
 const send = (path, headers, method, body) => sendTo(port, path, headers, method, body);
+const rawHeaderCount = (rawHeaders, name) => {
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2)
+    if (rawHeaders[i].toLowerCase() === name.toLowerCase()) count++;
+  return count;
+};
 const nginxAt = (dir, ...args) =>
   spawnSync("nginx", ["-p", `${dir}/`, "-c", "nginx.conf", ...args], {
     cwd: dir,
@@ -102,6 +110,15 @@ try {
   const site = render(env, options);
   verifySite(site, env, options);
   assert.throws(() => verifySite(`${site}#`, env, options));
+  assert.match(site, /location = \/_internal\/forgejo\/window-auth \{/);
+  assert.match(site, /location = \/_daydream\/forgejo\/login \{/);
+  assert.match(site, /auth_request \/_internal\/forgejo\/window-auth;/);
+  assert.match(site, /proxy_set_header X-WEBAUTH-USER \$forge_user;/);
+  assert.match(site, /limit_except GET \{ deny all; \}/);
+  const noForgeEnv = { ...env, FORGE_CATALOG_TOKEN: undefined };
+  const noForgeSite = render(noForgeEnv, options);
+  verifySite(noForgeSite, noForgeEnv, options);
+  assert.match(noForgeSite, /location = \/_internal\/forgejo\/window-auth \{\s*return 404;/);
   for (const patch of [
     { APP_ORIGIN: "http://unit.invalid" },
     { INTERNAL_PROXY_SECRET: auth },
@@ -232,6 +249,7 @@ ${site}
       GIT_INTERNAL_ORIGIN: "http://127.0.0.1:13002",
       INTERNAL_PROXY_SECRET: internal,
       AUTH_SECRET: auth,
+      FORGE_CATALOG_TOKEN: "forge".repeat(8),
       MAX_UPLOAD_SIZE_MB: "1",
       API_LISTEN_PORT: String(platformServer.address().port),
       AUTH_LISTEN_PORT: String(authServer.address().port),
@@ -241,6 +259,9 @@ ${site}
     const singleSite = render(singleEnv, singleOptions);
     verifySite(singleSite, singleEnv, singleOptions);
     assert.throws(() => verifySite(`${singleSite}#`, singleEnv, singleOptions));
+    assert.match(singleSite, /location = \/_internal\/forgejo\/window-auth \{/);
+    assert.match(singleSite, /auth_request \/_internal\/forgejo\/window-auth;/);
+    assert.match(singleSite, /proxy_set_header Cookie \$daydream_cookie;/);
     for (const patch of [
       { SINGLE_ORIGIN_NATIVE: "yes" },
       { SINGLE_ORIGIN_NATIVE: "false" },
@@ -312,6 +333,8 @@ ${singleSite}
     assert.equal(platformResponse.status, 403);
     assert.equal(JSON.parse(platformResponse.body).error.code, "FORBIDDEN_ROLE");
     assert.match(platformResponse.headers["cache-control"], /no-store/);
+    assert.equal(rawHeaderCount(platformResponse.rawHeaders, "X-Content-Type-Options"), 1);
+    assert.equal(platformResponse.headers["x-content-type-options"], "nosniff");
     assert.equal(platformLog.length, 1);
     let h = platformLog[0].headers;
     assert.equal(platformLog[0].url, "/api/v1/health");
@@ -421,6 +444,8 @@ ${singleSite}
       "RauthySession=keep; _csrf=csrf",
       "RauthySession=keep; _flash=flash",
       "RauthySession=keep; lang=zh-CN",
+      "RauthySession=keep; session=forge-session",
+      "RauthySession=keep; persistent=1",
       "RauthySession=keep; gitea_theme=dark",
       "RauthySession=keep; forgejo_theme=light",
       [
@@ -451,6 +476,8 @@ ${singleSite}
       "_csrf=csrf",
       "lang=zh-CN",
       "i_like_gitea=forge",
+      "session=forge-session",
+      "persistent=1",
       "forgejo_theme=light",
       "_flash=flash",
       "gitea_theme=dark",
@@ -491,6 +518,8 @@ ${singleSite}
         "RauthySession=keep",
         "_flash=flash",
         "lang=zh-CN",
+        "session=forge-session",
+        "persistent=1",
         "gitea_theme=dark",
         "unknown_cookie=value",
       ].join("; "),
@@ -499,7 +528,7 @@ ${singleSite}
     assert.equal(gitLog.length, before + 1);
     assert.equal(
       gitLog.at(-1).headers.cookie,
-      "i_like_gitea=forge; _csrf=csrf; _flash=flash; lang=zh-CN; gitea_theme=dark",
+      "i_like_gitea=forge; _csrf=csrf; _flash=flash; lang=zh-CN; session=forge-session; persistent=1; gitea_theme=dark",
     );
 
     before = gitLog.length;

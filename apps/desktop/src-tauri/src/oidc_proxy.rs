@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::TIMEOUT;
 use reqwest::{
     header::HeaderValue,
     Method, Response,
@@ -19,35 +20,51 @@ const CALLBACK_PATH: &str = "/oauth/callback";
 const COOKIE_NAME: &str = "dh_auth_session";
 const COOKIE_AGE: u64 = 300;
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_BODY: usize = 1024 * 1024;
-const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const MAX_BODY_OIDC: usize = 1024 * 1024;
+const MAX_BODY_REPOSITORY: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_OIDC: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_REPOSITORY: usize = 64 * 1024 * 1024;
 const MAX_HEADER_VALUE: usize = 4096;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_REQUESTS: usize = 256;
 const MAX_COOKIES: usize = 32;
 const MAX_COOKIE_BYTES: usize = 8192;
-// Longer values are treated as opaque credentials; short route markers may occur naturally in markup.
-const MIN_REDACT_LEN: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) struct Config {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProxyMode {
+    Oidc,
+    Repository,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExcludedBase {
+    pub prefix: String,
+}
+
+pub struct Config {
     pub redirect_uri: String,
     pub start_target: String,
     pub auth_origin: String,
     pub public_origin: String,
     pub public_origins: Vec<String>,
-    pub auth_header: Option<Header>,
     pub state: String,
     pub issuer: String,
     pub instance_id: String,
     pub client: reqwest::Client,
+    pub mode: ProxyMode,
+    pub custom_headers: Vec<CustomHeader>,
+    pub excluded_bases: Vec<ExcludedBase>,
+    pub window_ticket: Option<String>,
+    pub forgejo_login_path: Option<String>,
 }
 
-pub(super) struct Handle {
+pub struct Handle {
     entry_url: String,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    inner: Arc<Inner>,
 }
 
 impl Handle {
@@ -62,6 +79,14 @@ impl Handle {
     pub async fn shutdown(mut self) {
         self.stop();
         let _ = (&mut self.task).await;
+    }
+
+    pub async fn download_bytes(&self, target_path_and_query: &str) -> Res<Vec<u8>> {
+        self.inner.download_bytes(target_path_and_query).await
+    }
+
+    pub async fn preflight_forgejo(&self) -> Res<()> {
+        self.inner.preflight_forgejo().await
     }
 }
 
@@ -89,6 +114,7 @@ struct CookieJar {
 }
 
 struct Cookie {
+    origin: String,
     name: String,
     value: String,
     path: String,
@@ -107,12 +133,12 @@ impl CookieJar {
         self.list.clear();
     }
 
-    fn header_for(&mut self, path: &str, at: Instant) -> Res<Option<String>> {
+    fn header_for(&mut self, origin: &str, path: &str, at: Instant) -> Res<Option<String>> {
         self.list.retain(|c| c.expires.is_none_or(|e| e > at));
         let mut out = String::new();
         let mut count = 0;
         for c in &self.list {
-            if !path_matches(path, &c.path) {
+            if c.origin != origin || !path_matches(path, &c.path) {
                 continue;
             }
             count += 1;
@@ -131,8 +157,21 @@ impl CookieJar {
         Ok((!out.is_empty()).then_some(out))
     }
 
-    fn update(&mut self, request_path: &str, headers: &[HeaderValue], at: Instant) -> Res<()> {
+    fn update(
+        &mut self,
+        origin: &str,
+        request_path: &str,
+        headers: &[HeaderValue],
+        at: Instant,
+    ) -> Res<usize> {
         require(headers.len() <= MAX_COOKIES)?;
+        let request_url = transport::base_url(origin)?;
+        let secure_request = request_url.scheme() == "https";
+        let request_host = request_url
+            .host_str()
+            .ok_or(DENY)?
+            .to_ascii_lowercase();
+        let mut accepted = 0usize;
         for raw in headers {
             let s = raw.to_str().map_err(|_| DENY)?;
             require(
@@ -148,6 +187,8 @@ impl CookieJar {
             let mut path = default_cookie_path(request_path);
             let mut max_age = None;
             let mut expires_at = None;
+            let mut secure = false;
+            let mut invalid = false;
             for attr in parts {
                 let attr = attr.trim();
                 if attr.is_empty() {
@@ -180,15 +221,41 @@ impl CookieJar {
                     }
                 } else if key.eq_ignore_ascii_case("domain") {
                     if let Some(v) = val {
-                        require(
-                            !v.is_empty()
-                                && v.len() <= 256
-                                && !v
-                                    .chars()
-                                    .any(|c| c.is_control() || c == ';' || c.is_whitespace()),
-                        )?;
+                        let candidate = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                        let valid = !candidate.is_empty()
+                            && candidate.len() <= 253
+                            && !candidate.starts_with('.')
+                            && !candidate.ends_with('.')
+                            && candidate
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+                        if !valid || !domain_matches(&request_host, &candidate) {
+                            invalid = true;
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("secure") {
+                    require(val.is_none())?;
+                    secure = true;
+                } else if key.eq_ignore_ascii_case("httponly") {
+                    require(val.is_none())?;
+                } else if key.eq_ignore_ascii_case("samesite") {
+                    let Some(v) = val else {
+                        invalid = true;
+                        continue;
+                    };
+                    if v.eq_ignore_ascii_case("none") {
+                        if !secure_request {
+                            invalid = true;
+                        }
+                    } else if !v.eq_ignore_ascii_case("lax")
+                        && !v.eq_ignore_ascii_case("strict")
+                    {
+                        invalid = true;
                     }
                 }
+            }
+            if invalid || (secure && !secure_request) {
+                continue;
             }
             let expires = match (max_age, expires_at) {
                 (Some(n), _) if n <= 0 => Some(at),
@@ -203,20 +270,36 @@ impl CookieJar {
                 (None, None) => None,
             };
             self.list
-                .retain(|c| !(c.name.as_str() == name && c.path.as_str() == path.as_str()));
+                .retain(|c| {
+                    !(c.origin.as_str() == origin
+                        && c.name.as_str() == name
+                        && c.path.as_str() == path.as_str())
+                });
             if expires.is_some_and(|e| e <= at) {
                 continue;
             }
             require(self.list.len() < MAX_COOKIES)?;
             self.list.push(Cookie {
+                origin: origin.to_owned(),
                 name: name.to_owned(),
                 value: value.to_owned(),
                 path,
                 expires,
             });
+            accepted += 1;
         }
-        Ok(())
+        Ok(accepted)
     }
+}
+
+fn domain_matches(request_host: &str, domain: &str) -> bool {
+    if request_host.parse::<std::net::IpAddr>().is_ok() {
+        return request_host == domain;
+    }
+    request_host == domain
+        || (request_host.len() > domain.len()
+            && request_host.ends_with(domain)
+            && request_host.as_bytes()[request_host.len() - domain.len() - 1] == b'.')
 }
 
 fn time_now() -> Instant {
@@ -311,9 +394,11 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.bootstrap.zeroize();
-        if let Some(header) = &mut self.config.auth_header {
-            header.0.zeroize();
-            header.1.zeroize();
+        if let Some(ticket) = self.config.window_ticket.as_mut() {
+            ticket.zeroize();
+        }
+        for header in &mut self.config.custom_headers {
+            header.value.zeroize();
         }
         if let Ok(mut session) = self.session.lock() {
             let _ = session.take();
@@ -324,10 +409,201 @@ impl Drop for Inner {
     }
 }
 
+impl Inner {
+    async fn download_bytes(&self, target: &str) -> Res<Vec<u8>> {
+        require(self.config.mode == ProxyMode::Repository)?;
+        require(
+            !target.is_empty()
+                && target.starts_with('/')
+                && !target.contains(['#', '\\'])
+                && !target
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+        )?;
+        let upstream = transport::route(&self.config.auth_origin, target)?;
+        require(!excluded_hit(&self.config.excluded_bases, upstream.path()))?;
+        let active = match self.session.lock() {
+            Ok(mut session) => match session.as_mut() {
+                Some(current) if time_now() < current.expires => {
+                    current.expires = time_now() + Duration::from_secs(COOKIE_AGE);
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        require(active)?;
+        let origin = upstream.origin().ascii_serialization();
+        let cookie = match self.jar.lock() {
+            Ok(mut jar) => jar.header_for(&origin, upstream.path(), time_now()),
+            Err(_) => Err(DENY),
+        }?;
+        let mut req = self
+            .config
+            .client
+            .get(upstream.clone())
+            .timeout(Duration::from_secs(120))
+            .header("accept-encoding", "identity");
+        for header in &self.config.custom_headers {
+            req = req.header(header.name.as_str(), header.value.as_str());
+        }
+        if let Some(cookie) = cookie {
+            req = req.header("cookie", cookie.as_str());
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|err| if err.is_timeout() { TIMEOUT } else { NET })?;
+        let status = response.status();
+        require(status.is_success() && !status.is_redirection())?;
+        let set_cookies: Vec<HeaderValue> = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        let body = read_upstream(response, MAX_RESPONSE_REPOSITORY).await?;
+        if let Ok(mut jar) = self.jar.lock() {
+            if jar
+                .update(&origin, upstream.path(), &set_cookies, time_now())
+                .is_err()
+            {
+                jar.clear();
+                return Err(DENY);
+            }
+        }
+        Ok(body)
+    }
+
+    async fn preflight_forgejo(&self) -> Res<()> {
+        let result = self.preflight_forgejo_inner().await;
+        if result.is_err() {
+            if let Ok(mut jar) = self.jar.lock() {
+                jar.clear();
+            }
+        }
+        result
+    }
+
+    async fn preflight_forgejo_inner(&self) -> Res<()> {
+        const FAILED: &str = "FORGE_AUTOLOGIN_FAILED";
+        require(self.config.mode == ProxyMode::Repository).map_err(|_| FAILED)?;
+        let login_path = self
+            .config
+            .forgejo_login_path
+            .as_deref()
+            .ok_or(FAILED)?;
+        let ticket = self.config.window_ticket.as_deref().ok_or(FAILED)?;
+        let login_url = transport::route(&self.config.auth_origin, login_path).map_err(|_| FAILED)?;
+        let origin = login_url.origin().ascii_serialization();
+        require(origin == canonical_origin(&self.config.auth_origin).map_err(|_| FAILED)?)
+            .map_err(|_| FAILED)?;
+        // `Config.client` is created with redirects disabled (Policy::none) by
+        // every producer, so redirect responses reach the checks below instead
+        // of being followed by reqwest.
+        let mut request = self
+            .config
+            .client
+            .get(login_url.clone())
+            .header("accept-encoding", "identity")
+            .header("X-Forgejo-Login-Ticket", ticket)
+            .timeout(UPSTREAM_TIMEOUT);
+        for header in &self.config.custom_headers {
+            request = request.header(header.name.as_str(), header.value.as_str());
+        }
+        let response = request.send().await.map_err(|_| FAILED)?;
+        let status = response.status();
+        require(status.is_redirection()).map_err(|_| FAILED)?;
+        let headers = response.headers().clone();
+        let set_cookies: Vec<HeaderValue> = headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        require(!set_cookies.is_empty()).map_err(|_| FAILED)?;
+        {
+            let mut jar = self.jar.lock().map_err(|_| FAILED)?;
+            let accepted = jar
+                .update(&origin, login_path, &set_cookies, time_now())
+                .map_err(|_| FAILED)?;
+            require(accepted > 0).map_err(|_| FAILED)?;
+        }
+        let verify_url = transport::route(&self.config.auth_origin, "/user/settings")
+            .map_err(|_| FAILED)?;
+        let cookie = {
+            let mut jar = self.jar.lock().map_err(|_| FAILED)?;
+            jar.header_for(&origin, verify_url.path(), time_now())
+                .map_err(|_| FAILED)?
+        }
+        .ok_or(FAILED)?;
+        // Same as above: never follow redirects when reading the session
+        // identity from the configured origin.
+        let mut verify = self
+            .config
+            .client
+            .get(verify_url)
+            .header("accept-encoding", "identity")
+            .header("cookie", cookie.as_str())
+            .timeout(UPSTREAM_TIMEOUT);
+        for header in &self.config.custom_headers {
+            verify = verify.header(header.name.as_str(), header.value.as_str());
+        }
+        let response = verify.send().await.map_err(|_| FAILED)?;
+        require(response.status() == 200).map_err(|_| FAILED)?;
+        let content_type = response_header(response.headers(), "content-type")
+            .map_err(|_| FAILED)?;
+        require(
+            content_type
+                .as_deref()
+                .is_some_and(|value| value.to_ascii_lowercase().contains("text/html")),
+        )
+        .map_err(|_| FAILED)?;
+        let body = read_upstream(response, 512 * 1024)
+            .await
+            .map_err(|_| FAILED)?;
+        let text = String::from_utf8_lossy(&body);
+        require(
+            !text.contains("name=\"user_name\"") && !text.contains("name=\"password\""),
+        )
+        .map_err(|_| FAILED)?;
+        Ok(())
+    }
+}
+
 pub(super) async fn start(
     listener: TcpListener,
-    config: Config,
+    mut config: Config,
 ) -> Res<(Handle, oneshot::Receiver<Res<String>>)> {
+    let normalized_headers = transport::valid_custom_headers(&config.custom_headers)?;
+    config.custom_headers = normalized_headers;
+    if config.window_ticket.is_some() || config.forgejo_login_path.is_some() {
+        require(config.mode == ProxyMode::Repository)?;
+        require(config.window_ticket.as_deref().is_some_and(|ticket| {
+            !ticket.is_empty()
+                && ticket.len() <= 4096
+                && !ticket.chars().any(char::is_control)
+        }))?;
+        let path = config
+            .forgejo_login_path
+            .as_deref()
+            .ok_or(DENY)?;
+        require(
+            path == "/_daydream/forgejo/login",
+        )?;
+    }
+    if config.mode == ProxyMode::Repository {
+        for base in &config.excluded_bases {
+            require(
+                !base.prefix.is_empty()
+                    && base.prefix.starts_with('/')
+                    && !base.prefix.contains(['?', '#', '\\'])
+                    && !base
+                        .prefix
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace()),
+            )?;
+        }
+    }
     let local = listener.local_addr().map_err(|_| NET)?;
     require(local.ip().is_loopback() && local.port() >= 1024)?;
     let addr = local.to_string();
@@ -350,6 +626,7 @@ pub(super) async fn start(
         shutdown: shutdown.clone(),
         rewrite,
     });
+    let handle_inner = inner.clone();
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let task_inner = inner;
     let task = tokio::spawn(async move {
@@ -370,7 +647,9 @@ pub(super) async fn start(
             if !peer.ip().is_loopback() {
                 continue;
             }
-            if task_inner.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS {
+            if task_inner.config.mode == ProxyMode::Oidc
+                && task_inner.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS
+            {
                 task_inner.shutdown.send_replace(true);
                 break;
             }
@@ -401,6 +680,7 @@ pub(super) async fn start(
         entry_url,
         shutdown: shutdown.clone(),
         task,
+        inner: handle_inner,
     };
     Ok((handle, rx))
 }
@@ -447,14 +727,9 @@ impl ResponseMsg {
     }
 }
 
-fn page(status: u16, message: &str) -> ResponseMsg {
-    let title = if status == 200 {
-        "Sign-in complete"
-    } else {
-        "Sign-in unavailable"
-    };
+fn page(status: u16, title: &str, message: &str) -> ResponseMsg {
     let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><p>{message}</p></body></html>"
+        r##"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title><style>body{{margin:0;display:grid;min-height:100dvh;place-items:center;background:radial-gradient(ellipse at 20% 90%,#806eb4,transparent 58%),linear-gradient(#11183f,#4555a1);color:#f4efff;font:16px system-ui}}main{{max-width:80vw;text-align:center;padding:2rem 3rem;border-radius:32px;box-shadow:0 18px 80px #12163766;border:1px solid #ffe5b955;background:#23275099}}b{{animation:drift 2.5s ease-in-out infinite}}@keyframes drift{{50%{{transform:translateY(-6px);text-shadow:0 0 25px #ffdcaa}}}}@media(prefers-reduced-motion:reduce){{b{{animation:none}}}}b{{display:block;font-size:3rem;color:#ffebb0}}small{{letter-spacing:.18em;color:#ceb9f6}}</style></head><body><main><b>☾</b><small>DAYDREAM HOTEL</small><h1>{title}</h1><p>{message}</p></main></body></html>"##
     );
     ResponseMsg::new(
         status,
@@ -464,7 +739,7 @@ fn page(status: u16, message: &str) -> ResponseMsg {
             ("Referrer-Policy".into(), "no-referrer".into()),
             (
                 "Content-Security-Policy".into(),
-                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
                     .into(),
             ),
             ("X-Content-Type-Options".into(), "nosniff".into()),
@@ -474,15 +749,25 @@ fn page(status: u16, message: &str) -> ResponseMsg {
 }
 
 fn completion_page() -> ResponseMsg {
-    page(200, "Sign-in complete. You can close this window.")
+    page(200, "正在登录", "正在建立会话，请稍候。")
 }
 
 fn error_page(status: u16) -> ResponseMsg {
-    page(status, "Sign-in could not be completed.")
+    let (title, message) = match status {
+        400 => ("请求无效", "请求参数无效，请返回应用重试。"),
+        403 => ("访问被拒绝", "请求被拒绝或本地会话已失效，请返回应用重试。"),
+        405 => ("请求方法不允许", "当前操作不被允许，请返回应用重试。"),
+        413 => ("请求内容过大", "请求内容超出允许的大小限制。"),
+        431 => ("请求头过大", "请求头超出允许的大小限制。"),
+        500 => ("本地代理错误", "本地代理暂时无法处理该请求，请稍后重试。"),
+        502 => ("上游服务不可用", "上游服务暂时不可用或返回了不受信任的响应。"),
+        _ => ("操作未能完成", "请求无法完成，请返回应用重试。"),
+    };
+    page(status, title, message)
 }
 
 async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome {
-    let request = match read_request(&mut stream).await {
+    let request = match read_request(&mut stream, inner.config.mode).await {
         Ok(request) => request,
         Err(status) => {
             let _ = write_response(&mut stream, error_page(status)).await;
@@ -566,7 +851,24 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
         let _ = write_response(&mut stream, error_page(403)).await;
         return Outcome::Continue;
     }
-    if request.path == CALLBACK_PATH {
+    if inner.config.mode == ProxyMode::Repository {
+        let refreshed = match inner.session.lock() {
+            Ok(mut session) => {
+                if let Some(current) = session.as_mut() {
+                    current.expires = time_now() + Duration::from_secs(COOKIE_AGE);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !refreshed {
+            let _ = write_response(&mut stream, error_page(403)).await;
+            return Outcome::Continue;
+        }
+    }
+    if inner.config.mode == ProxyMode::Oidc && request.path == CALLBACK_PATH {
         if request.method != "GET" {
             let _ = write_response(&mut stream, error_page(405)).await;
             return Outcome::Continue;
@@ -584,10 +886,19 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
                 )
             });
         if !valid {
+            let denied = query.is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(key, value)| key == "error" && value == "access_denied")
+            });
             let sender = inner.reply.lock().ok().and_then(|mut r| r.take());
-            let _ = write_response(&mut stream, error_page(400)).await;
+            let response = if denied { page(200, "正在返回", "白日梦酒店") } else { error_page(400) };
+            let _ = write_response(&mut stream, response).await;
             if let Some(sender) = sender {
-                let _ = sender.send(Err(DENY));
+                let _ = sender.send(Err(if denied {
+                    "LOGIN_CANCELLED"
+                } else {
+                    "AUTH_FAILED"
+                }));
             }
             return Outcome::Finish;
         }
@@ -597,9 +908,18 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<Inner>) -> Outcome 
             let _ = write_response(&mut stream, error_page(403)).await;
             return Outcome::Finish;
         };
-        if write_response(&mut stream, completion_page()).await.is_ok() {
-            let _ = sender.send(Ok(callback_url));
-        }
+        // Completion of the browser navigation may close the child window.
+        // Publish the validated callback before that can signal cancellation.
+        let _ = sender.send(Ok(callback_url));
+        // The listener shuts down as soon as the receiver wakes. Finish only
+        // this static response independently of the listener's cancellation.
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                CONNECTION_TIMEOUT,
+                write_response(&mut stream, completion_page()),
+            )
+            .await;
+        });
         return Outcome::Finish;
     }
     match proxy_request(&inner, request).await {
@@ -652,7 +972,7 @@ fn inspect_callback(query: &str, expected_state: &str, issuer: &str, instance_id
             .is_none_or(|value| value.as_str() == instance_id)
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
+async fn read_request(stream: &mut TcpStream, mode: ProxyMode) -> Result<Request, u16> {
     let mut buf = Vec::new();
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -681,9 +1001,14 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
     if parts.next().is_some() || version != "HTTP/1.1" {
         return Err(400);
     }
-    let canon = match method {
-        "GET" => "GET",
-        "POST" => "POST",
+    let canon = match (mode, method) {
+        (_, "GET") => "GET",
+        (ProxyMode::Oidc, "POST") => "POST",
+        (ProxyMode::Repository, "POST") => "POST",
+        (ProxyMode::Repository, "HEAD") => "HEAD",
+        (ProxyMode::Repository, "PUT") => "PUT",
+        (ProxyMode::Repository, "PATCH") => "PATCH",
+        (ProxyMode::Repository, "DELETE") => "DELETE",
         _ => return Err(405),
     };
     if !target.starts_with('/')
@@ -713,9 +1038,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
         }
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         if name.is_empty()
-            || !name.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-            })
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         {
             return Err(400);
         }
@@ -736,18 +1061,32 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
         }
     }
     let mut rest = buf[header_end + 4..].to_vec();
-    let body = if canon == "POST" {
+    let max_body = match mode {
+        ProxyMode::Oidc => MAX_BODY_OIDC,
+        ProxyMode::Repository => MAX_BODY_REPOSITORY,
+    };
+    let allow_body = match mode {
+        ProxyMode::Oidc => canon == "POST",
+        ProxyMode::Repository => matches!(canon, "POST" | "PUT" | "PATCH" | "DELETE"),
+    };
+    let body = if allow_body {
         if headers.contains_key("transfer-encoding") {
             return Err(400);
         }
-        let raw_len = headers.get("content-length").ok_or(411u16)?;
-        if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(400);
-        }
-        let n = raw_len.parse::<usize>().map_err(|_| 400u16)?;
-        if n > MAX_BODY {
-            return Err(413);
-        }
+        let n = match headers.get("content-length") {
+            Some(raw_len) => {
+                if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(400);
+                }
+                let n = raw_len.parse::<usize>().map_err(|_| 400u16)?;
+                if n > max_body {
+                    return Err(413);
+                }
+                n
+            }
+            None if mode == ProxyMode::Oidc => return Err(411),
+            None => 0,
+        };
         if rest.len() > n {
             return Err(400);
         }
@@ -786,9 +1125,25 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
     })
 }
 
+fn excluded_hit(bases: &[ExcludedBase], path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    bases.iter().any(|base| {
+        let prefix = base.prefix.trim_end_matches('/');
+        if prefix.is_empty() {
+            return false;
+        }
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    })
+}
+
 async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<ResponseMsg, u16> {
     let upstream =
         transport::route(&inner.config.auth_origin, &request.target).map_err(|_| 403u16)?;
+    if inner.config.mode == ProxyMode::Repository
+        && excluded_hit(&inner.config.excluded_bases, upstream.path())
+    {
+        return Err(403);
+    }
     let mut forward: Vec<(String, String)> = Vec::new();
     for name in [
         "accept",
@@ -804,6 +1159,9 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         "x-csrf-token-auth",
         "x-xsrf-token",
         "x-requested-with",
+        "if-none-match",
+        "if-modified-since",
+        "range",
     ] {
         if let Some(value) = request.headers.get(name) {
             if value.len() > MAX_HEADER_VALUE || !valid_header_value(value) {
@@ -838,22 +1196,29 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         forward.push(("referer".into(), value));
     }
     let upstream_cookie = match inner.jar.lock() {
-        Ok(mut jar) => jar.header_for(upstream.path(), time_now()),
+        Ok(mut jar) => jar.header_for(
+            &upstream.origin().ascii_serialization(),
+            upstream.path(),
+            time_now(),
+        ),
         Err(_) => Err(DENY),
     }
     .map_err(|_| 502u16)?;
-    let is_post = request.method == "POST";
+    let method = Method::from_bytes(request.method.as_bytes()).map_err(|_| 400u16)?;
+    let send_body = match inner.config.mode {
+        ProxyMode::Oidc => request.method == "POST",
+        ProxyMode::Repository => {
+            matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        }
+    };
     let mut req = inner
         .config
         .client
-        .request(
-            if is_post { Method::POST } else { Method::GET },
-            upstream.clone(),
-        )
+        .request(method, upstream.clone())
         .timeout(UPSTREAM_TIMEOUT)
         .header("accept-encoding", "identity");
-    if let Some(header) = &inner.config.auth_header {
-        req = req.header(header.0.as_str(), header.1.as_str());
+    for header in &inner.config.custom_headers {
+        req = req.header(header.name.as_str(), header.value.as_str());
     }
     for (name, value) in forward {
         req = req.header(name.as_str(), value.as_str());
@@ -861,7 +1226,7 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     if let Some(cookie) = upstream_cookie {
         req = req.header("cookie", cookie.as_str());
     }
-    if is_post {
+    if send_body {
         req = req.body(std::mem::take(&mut request.body));
     }
     let response = req.send().await.map_err(|_| 502u16)?;
@@ -880,8 +1245,7 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     let content_language = response_header(&headers, "content-language").map_err(|_| 502u16)?;
     let csp = response_header(&headers, "content-security-policy").map_err(|_| 502u16)?;
     let frame = response_header(&headers, "x-frame-options").map_err(|_| 502u16)?;
-    let ctype_options =
-        response_header(&headers, "x-content-type-options").map_err(|_| 502u16)?;
+    let ctype_options = response_header_nosniff(&headers).map_err(|_| 502u16)?;
     let referrer = response_header(&headers, "referrer-policy").map_err(|_| 502u16)?;
     let permissions = response_header(&headers, "permissions-policy").map_err(|_| 502u16)?;
     let mut csrf_headers: Vec<(&str, String)> = Vec::new();
@@ -902,13 +1266,22 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
         .iter()
         .cloned()
         .collect();
-    let body = read_upstream(response, MAX_RESPONSE)
+    let max_response = match inner.config.mode {
+        ProxyMode::Oidc => MAX_RESPONSE_OIDC,
+        ProxyMode::Repository => MAX_RESPONSE_REPOSITORY,
+    };
+    let body = read_upstream(response, max_response)
         .await
         .map_err(|_| 502u16)?;
     match inner.jar.lock() {
         Ok(mut jar) => {
             if jar
-                .update(upstream.path(), &set_cookies, time_now())
+                .update(
+                    &upstream.origin().ascii_serialization(),
+                    upstream.path(),
+                    &set_cookies,
+                    time_now(),
+                )
                 .is_err()
             {
                 jar.clear();
@@ -923,70 +1296,41 @@ async fn proxy_request(inner: &Arc<Inner>, mut request: Request) -> Result<Respo
     };
     let mut out_headers: Vec<(String, String)> = Vec::new();
     if let Some(v) = content_type {
-        out_headers.push(("Content-Type".into(), clean_header(v, &inner.config.auth_header)));
+        out_headers.push(("Content-Type".into(), v));
     }
     if let Some(v) = content_language {
-        out_headers.push((
-            "Content-Language".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Content-Language".into(), v));
     }
     if let Some(v) = csp {
-        let rewritten = rewrite_csp(
-            &v,
-            &inner.local_origin,
-            &inner.rewrite,
-            &inner.config.auth_header,
-        );
+        let rewritten = rewrite_csp(&v, &inner.local_origin, &inner.rewrite);
         if !rewritten.is_empty() {
             out_headers.push(("Content-Security-Policy".into(), rewritten));
         }
     }
     if let Some(v) = frame {
-        out_headers.push((
-            "X-Frame-Options".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("X-Frame-Options".into(), v));
     }
     out_headers.push((
         "X-Content-Type-Options".into(),
-        ctype_options
-            .map(|v| clean_header(v, &inner.config.auth_header))
-            .unwrap_or_else(|| "nosniff".into()),
+        ctype_options.unwrap_or_else(|| "nosniff".into()),
     ));
     out_headers.push((
         "Referrer-Policy".into(),
-        referrer
-            .map(|v| clean_header(v, &inner.config.auth_header))
-            .unwrap_or_else(|| "no-referrer".into()),
+        referrer.unwrap_or_else(|| "no-referrer".into()),
     ));
     if let Some(v) = permissions {
-        out_headers.push((
-            "Permissions-Policy".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Permissions-Policy".into(), v));
     }
     for (name, v) in csrf_headers {
-        out_headers.push((
-            name.into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push((name.into(), v));
     }
     if let Some(v) = location {
-        out_headers.push((
-            "Location".into(),
-            clean_header(v, &inner.config.auth_header),
-        ));
+        out_headers.push(("Location".into(), v));
     }
     out_headers.push(("Cache-Control".into(), "no-store".into()));
     let mut body = body;
     if textual {
         body = rewrite_origins(body, inner.local_origin.as_bytes(), &inner.rewrite);
-    }
-    if let Some(header) = &inner.config.auth_header {
-        if header.1.len() >= MIN_REDACT_LEN {
-            body = replace_bytes(&body, header.1.as_bytes(), b"", false);
-        }
     }
     Ok(ResponseMsg::new(status.as_u16(), out_headers, body))
 }
@@ -1011,6 +1355,28 @@ fn response_header(
     Ok(Some(value.to_owned()))
 }
 
+fn response_header_nosniff(headers: &reqwest::header::HeaderMap) -> Res<Option<String>> {
+    let values: Vec<&HeaderValue> = headers
+        .get_all("x-content-type-options")
+        .iter()
+        .collect();
+    if values.is_empty() {
+        return Ok(None);
+    }
+    for value in values {
+        let text = value.to_str().map_err(|_| DENY)?;
+        require(
+            text.len() <= MAX_HEADER_VALUE
+                && !text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+        )?;
+        for part in text.split(',') {
+            let part = part.trim();
+            require(!part.is_empty() && part.eq_ignore_ascii_case("nosniff"))?;
+        }
+    }
+    Ok(Some("nosniff".to_owned()))
+}
+
 async fn read_upstream(mut response: Response, max: usize) -> Res<Vec<u8>> {
     require(response.content_length().unwrap_or(0) <= max as u64)?;
     let mut body = Vec::new();
@@ -1019,13 +1385,6 @@ async fn read_upstream(mut response: Response, max: usize) -> Res<Vec<u8>> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn clean_header(value: String, header: &Option<Header>) -> String {
-    match header {
-        Some(header) if header.1.len() >= MIN_REDACT_LEN => value.replace(header.1.as_str(), ""),
-        _ => value,
-    }
 }
 
 fn text_content(content_type: Option<&str>) -> bool {
@@ -1131,7 +1490,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
     let origin = resolved.origin().ascii_serialization();
     let target = path_query(&resolved)?;
     if origin == inner.local_origin {
-        if resolved.path() == CALLBACK_PATH {
+        if inner.config.mode == ProxyMode::Oidc && resolved.path() == CALLBACK_PATH {
             require(resolved.fragment().is_none())?;
             return Ok(format!("{}{}", inner.local_origin, target));
         }
@@ -1150,7 +1509,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
             .iter()
             .any(|allowed| allowed == &origin),
     )?;
-    if resolved.path() == CALLBACK_PATH {
+    if inner.config.mode == ProxyMode::Oidc && resolved.path() == CALLBACK_PATH {
         require(resolved.fragment().is_none())?;
         return Ok(format!("{}{}", inner.local_origin, target));
     }
@@ -1163,12 +1522,7 @@ fn rewrite_location(inner: &Arc<Inner>, upstream: &Url, raw: &str) -> Res<String
     Ok(out)
 }
 
-fn rewrite_csp(
-    value: &str,
-    local_origin: &str,
-    origins: &[Vec<u8>],
-    header: &Option<Header>,
-) -> String {
+fn rewrite_csp(value: &str, local_origin: &str, origins: &[Vec<u8>]) -> String {
     let rewritten = rewrite_origins(value.as_bytes().to_vec(), local_origin.as_bytes(), origins);
     let Ok(text) = String::from_utf8(rewritten) else {
         return String::new();
@@ -1178,7 +1532,7 @@ fn rewrite_csp(
         .map(str::trim)
         .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("upgrade-insecure-requests"))
         .collect();
-    clean_header(filtered.join("; "), header)
+    filtered.join("; ")
 }
 
 async fn write_response(
@@ -1216,4 +1570,127 @@ async fn write_response(
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_jar_filters_by_origin_path_and_expiry() {
+        let mut jar = CookieJar { list: Vec::new() };
+        let origin = "https://app.example.test";
+        let now = Instant::now();
+        assert_eq!(
+            jar.update(
+                origin,
+                "/user/login",
+                &[
+                    HeaderValue::from_static("forge=abc; Path=/; HttpOnly; Secure; SameSite=Lax"),
+                    HeaderValue::from_static("scoped=1; Path=/user"),
+                    HeaderValue::from_static("short=1; Path=/; Max-Age=2"),
+                ],
+                now,
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            jar.header_for(origin, "/", now).unwrap().as_deref(),
+            Some("forge=abc; short=1")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now)
+                .unwrap()
+                .as_deref(),
+            Some("forge=abc; scoped=1; short=1")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/other", now).unwrap().as_deref(),
+            Some("forge=abc; short=1")
+        );
+        assert!(jar
+            .header_for("https://other.example.test", "/", now)
+            .unwrap()
+            .is_none());
+        assert!(jar
+            .header_for("https://app.example.test:8443", "/", now)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            jar.header_for(origin, "/", now + Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("forge=abc")
+        );
+        assert_eq!(
+            jar.update(
+                origin,
+                "/",
+                &[HeaderValue::from_static("forge=gone; Path=/; Max-Age=0")],
+                now + Duration::from_secs(2),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now + Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("scoped=1")
+        );
+        assert!(jar
+            .update(
+                origin,
+                "/",
+                &[HeaderValue::from_static("not-a-cookie")],
+                now,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn cookie_jar_enforces_secure_and_same_site_rules() {
+        let mut jar = CookieJar { list: Vec::new() };
+        let origin = "http://127.0.0.1:3000";
+        let now = Instant::now();
+        assert_eq!(
+            jar.update(
+                origin,
+                "/user/login",
+                &[
+                    HeaderValue::from_static("secure=1; Secure"),
+                    HeaderValue::from_static("none=1; SameSite=None"),
+                    HeaderValue::from_static("lax=1; SameSite=Lax"),
+                    HeaderValue::from_static("lax2=2"),
+                ],
+                now,
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            jar.header_for(origin, "/user/settings", now)
+                .unwrap()
+                .as_deref(),
+            Some("lax=1; lax2=2")
+        );
+        assert_eq!(
+            jar.header_for(origin, "/other", now).unwrap().as_deref(),
+            None
+        );
+        // Secure and SameSite=None cookies offered over plain HTTP must be
+        // rejected, and the remaining cookies must stay bound to this exact
+        // scheme/host/port origin.
+        assert!(jar
+            .header_for("https://127.0.0.1:3000", "/user/settings", now)
+            .unwrap()
+            .is_none());
+        assert!(jar
+            .header_for("http://127.0.0.1:3001", "/user/settings", now)
+            .unwrap()
+            .is_none());
+        jar.clear();
+        assert!(jar.header_for(origin, "/", now).unwrap().is_none());
+    }
 }

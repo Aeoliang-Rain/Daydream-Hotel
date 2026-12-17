@@ -1,18 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DataImportSchema, ManagedDataSchema } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createApp } from "../app.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, parseDataPolicy } from "../config.js";
 import { MIGRATIONS_FOLDER, createDatabase, ensureBootstrapAdmin, first } from "../db/index.js";
 import { digest, mac, randomToken } from "../lib/auth.js";
 import { isPublicWhitelistedRoute } from "../middlewares/auth-guard.js";
+import { gateRelease, parseInput } from "../modules/miniapps/generations.js";
+import { verifyCandidate } from "../modules/miniapps/jobs.js";
+import { transform } from "../modules/miniapps/transform.js";
 import { Revocations } from "../modules/oidc/revocation.js";
 import * as proofs from "../modules/oidc/tokens.js";
 import { checkTime, introspect } from "../modules/oidc/tokens.js";
-import { StorageQuota } from "../modules/quota/index.js";
+import { StorageQuota, diskPolicy } from "../modules/quota/index.js";
 
 const url = new URL(process.env.TEST_DATABASE_URL!);
 if (url.hostname !== "127.0.0.1" || url.pathname !== "/daydream_test" || url.search)
@@ -43,6 +47,7 @@ const config = loadConfig({
 let dir: string;
 let q: StorageQuota;
 let adminId: string;
+const chatPath = (blobId: string) => join(dir, "chat", blobId);
 beforeAll(async () => {
   expect(await first(root.db, sql`show server_version_num`)).toMatchObject({
     server_version_num: "170012",
@@ -52,6 +57,7 @@ beforeAll(async () => {
   await ensureBootstrapAdmin(db, config);
   await ensureBootstrapAdmin(db, config);
   dir = await mkdtemp(join(tmpdir(), "storage-"));
+  await mkdir(join(dir, "chat"));
   q = new StorageQuota(db, dir);
   adminId = (await first<{ id: string }>(db, sql`select id from users`))!.id;
   await db.execute(
@@ -121,7 +127,7 @@ it("binds the original day, protects shared blocks and waits for a remote reader
   const blobId = randomUUID();
   const ref = { instanceId, authDomain, refKind: "chat_original" as const, refId: "one", blobId };
   const pin = { ...ref, refKind: "chat_pin" as const, refId: "pin" };
-  await writeFile(join(dir, blobId), "abc");
+  await writeFile(chatPath(blobId), "abc");
   await db.transaction((tx) =>
     q.finalizeWrite(tx, r.receiptId, r.fencingToken, {
       primaryBlob: {
@@ -138,7 +144,7 @@ it("binds the original day, protects shared blocks and waits for a remote reader
     tombstoned: false,
     protectedRefCount: 1,
   });
-  expect((await stat(join(dir, blobId))).size).toBe(3);
+  expect((await stat(chatPath(blobId))).size).toBe(3);
   const reader = await db.transaction((tx) =>
     newDay.acquireReadLease(tx, instanceId, authDomain, blobId),
   );
@@ -168,10 +174,10 @@ it("binds the original day, protects shared blocks and waits for a remote reader
   expect(
     await first(db, sql`SELECT active_readers FROM physical_blobs WHERE blob_id=${blobId}`),
   ).toEqual({ active_readers: 1 });
-  expect((await stat(join(dir, blobId))).size).toBe(3);
+  expect((await stat(chatPath(blobId))).size).toBe(3);
   await recovery.releaseReadLease(abandoned!.leaseId);
   await newDay.releaseReadLease(reader!.leaseId);
-  await expect(stat(join(dir, blobId))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(chatPath(blobId))).rejects.toMatchObject({ code: "ENOENT" });
   expect((await q.confirmPhysicalUnlinkAndRelease(blobId)).releasedBytes).toBe(0);
 });
 it("reaps a lost connection without explicit release and refunds only once, including ENOENT", async () => {
@@ -187,7 +193,7 @@ it("reaps a lost connection without explicit release and refunds only once, incl
     const r = await db.transaction((tx) =>
       q.reserveBeforeWrite(tx, { ...input(blobId), worstCaseThumbnailBytes: 0 }),
     );
-    await writeFile(join(dir, blobId), "a");
+    await writeFile(chatPath(blobId), "a");
     await db.transaction((tx) =>
       q.finalizeWrite(tx, r.receiptId, r.fencingToken, {
         primaryBlob: {
@@ -208,25 +214,35 @@ it("reaps a lost connection without explicit release and refunds only once, incl
       expect(lease).toBeTruthy();
       await db.transaction((tx) => q.unlinkReference(tx, ref));
       await q.recover(instanceId);
-      expect((await stat(join(dir, blobId))).size).toBe(1);
+      expect((await stat(chatPath(blobId))).size).toBe(1);
       expect(await first(db, sql`SELECT pending FROM global_pool`)).toEqual({ pending: "1" });
     } finally {
       await h.close();
     }
-    if (missing) await rm(join(dir, blobId));
+    if (missing) await rm(chatPath(blobId));
     const restarted = new StorageQuota(db, dir);
     await Promise.all([q.recover(instanceId), restarted.recover(instanceId)]);
     await restarted.recover(instanceId);
     expect(
       await first(db, sql`SELECT active_readers FROM physical_blobs WHERE blob_id=${blobId}`),
     ).toEqual({ active_readers: 0 });
-    await expect(stat(join(dir, blobId))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(chatPath(blobId))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await first(db, sql`SELECT pending FROM global_pool`)).toEqual({ pending: "0" });
     expect(await first(db, sql`SELECT pending FROM bucket_pool WHERE bucket='chat_media'`)).toEqual(
       { pending: "0" },
     );
     expect((await restarted.confirmPhysicalUnlinkAndRelease(blobId)).releasedBytes).toBe(0);
   }
+});
+it("keeps a positive disk floor with a bounded early warning", () => {
+  expect(diskPolicy({})).toEqual({ floor: 15n, warning: 20n });
+  expect(diskPolicy({ STORAGE_RESERVE_PERCENT: "6", STORAGE_WARNING_PERCENT: "12" })).toEqual({
+    floor: 6n,
+    warning: 12n,
+  });
+  for (const n of ["0", "-1", "NaN", "101", "1.5"])
+    expect(() => diskPolicy({ STORAGE_RESERVE_PERCENT: n })).toThrow();
+  expect(() => diskPolicy({ STORAGE_WARNING_PERCENT: "4" })).toThrow();
 });
 it("subtracts both inflight commitments at the exact physical floor", async () => {
   const disk = async () => ({
@@ -606,59 +622,165 @@ it("rejects closed registration, consumes a JTI once and rolls back failed admis
     live.mockRestore();
   }
 });
-it("checks target hint during atomic web invite redemption and prevents concurrent reuse", async () => {
+it("issues one-time member registration codes, never credentials for existing users", async () => {
   const token = randomToken();
-  const target = "invited";
   await db.execute(
-    sql`INSERT INTO invites(instance_id,token_digest,created_by,target_hint,purpose,expires_at) VALUES(${instanceId},${digest(token)},${adminId},${target},'demo',now()+interval '1 hour')`,
+    sql`INSERT INTO sessions(user_id,channel,session_epoch,token_digest,expires_at,absolute_expires_at) VALUES(${adminId},'web_cookie',0,${digest(token)},now()+interval '1 hour',now()+interval '1 hour')`,
   );
   const app = createApp({
     db,
-    config: { ...config, registrationPolicy: "invite_only", webClientSecret: randomToken() },
+    config: {
+      ...config,
+      registrationPolicy: "invite_only",
+      inviteSignupKey: `creator$${"X".repeat(64)}`,
+    },
   });
-  const meta = {
-    issuer: config.oidcIssuerUrl,
-    authorization_endpoint: "https://auth.example.test/auth/v1/oidc/authorize",
-    token_endpoint: "",
-    jwks_uri: "",
-    introspection_endpoint: `${config.oidcIssuerUrl}oidc/introspect` as const,
+  const headers = {
+    Cookie: `__Host-dh_session=${token}`,
+    Origin: config.appOrigin,
+    "X-Daydream-CSRF": mac(config.authSecret, `csrf:${token}`),
+    "Content-Type": "application/json",
   };
-  const discovery = vi.spyOn(proofs, "discover").mockResolvedValue(meta);
-  const now = Math.floor(Date.now() / 1000);
-  const claims = { sub: "other", iat: now, exp: now + 600 };
-  const verify = vi.spyOn(proofs, "verifyPair").mockResolvedValue({ id: claims, access: claims });
-  const exchange = vi
-    .spyOn(proofs, "request")
-    .mockResolvedValue({ id_token: "id", access_token: "access" });
-  const redeem = async () => {
-    const t = await app.request(`/api/v1/auth/oidc/login?invite=${token}`);
-    const state = new URL(t.headers.get("Location")!).searchParams.get("state");
-    const cookie = t.headers.get("set-cookie")!.split(";")[0]!;
-    return app.request(`/api/v1/auth/oidc/callback?state=${state}&code=valid`, {
-      headers: { cookie },
+  const grant = async (fields = {}) =>
+    app.request("/api/v1/invites", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ purpose: "guest", expiresInHours: 1, ...fields }),
     });
+  const issue = async () => {
+    const r = await grant();
+    expect(r.status).toBe(201);
+    const { data } = (await r.json()) as { data: { code: string; inviteId: string } };
+    return data;
   };
+  const email = "new@example.test";
+  const username = "NewMember";
+  const password = `${randomToken()}77@Xa`;
+  const signup = async (invite: string, extra = {}, origin = config.appOrigin) =>
+    app.request("/api/v1/auth/invite-registration", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin },
+      body: JSON.stringify({ invite, username, email, password, ...extra }),
+    });
+  const subject = randomUUID();
+  const identity = { id: subject, email, roles: [], enabled: true, email_verified: false };
+  const delivery = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => Response.json(identity));
   try {
-    expect(await (await redeem()).json()).toMatchObject({
-      error: { code: "INVITE_TARGET_MISMATCH" },
+    expect((await grant({ targetHint: "legacy" })).ok).toBe(false);
+    const revoked = await issue();
+    expect(
+      (await app.request(`/api/v1/invites/${revoked.inviteId}`, { method: "DELETE", headers })).ok,
+    ).toBe(true);
+    expect((await signup(revoked.code)).ok).toBe(false);
+    const expired = await issue();
+    await db.execute(sql`update invites set expires_at=now() where invite_id=${expired.inviteId}`);
+    expect((await signup(expired.code)).ok).toBe(false);
+    const { code } = await issue();
+    expect((await signup(code, {}, "https://other.example.test")).ok).toBe(false);
+    expect((await signup(code, { role: "admin" })).ok).toBe(false);
+    expect((await signup(code, { password: "weak" })).ok).toBe(false);
+    expect((await signup(code, { username: "subject" })).ok).toBe(false);
+    expect(delivery).not.toHaveBeenCalled();
+    delivery.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    expect((await signup(code)).ok).toBe(false);
+    expect(delivery).toHaveBeenCalledTimes(1);
+    delivery.mockClear();
+    const results = await Promise.all([signup(code), signup(code)]);
+    expect(results.filter((r) => r.status === 201)).toHaveLength(1);
+    expect((await signup(code)).ok).toBe(false);
+    expect(delivery).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(delivery.mock.calls[0]?.[1]?.body))).toEqual({
+      roles: [],
+      language: "zh",
+      email,
     });
-    claims.sub = target;
-    const attempts = await Promise.all([redeem(), redeem()]);
-    expect(attempts.filter((r) => r.status === 303)).toHaveLength(1);
-    expect(await attempts.find((r) => r.status !== 303)?.json()).toMatchObject({
-      error: { code: "INVITE_TARGET_MISMATCH" },
+    expect(JSON.parse(String(delivery.mock.calls[1]?.[1]?.body))).toMatchObject({
+      roles: [],
+      groups: [],
+      email,
+      email_verified: false,
+      password,
     });
     expect(
       await first(
         db,
-        sql`SELECT count(*)::int AS n FROM sessions s JOIN users u ON s.user_id=u.id WHERE u.oidc_subject=${target}`,
+        sql`select username,role,email_verified from users where oidc_subject=${subject}`,
       ),
-    ).toEqual({ n: 1 });
+    ).toEqual({ username, role: "member", email_verified: false });
+    expect(await (await app.request("/api/v1/invites", { headers })).text()).not.toContain(code);
+    const uncertain = await issue();
+    delivery.mockRejectedValueOnce(new Error("lost response"));
+    for (let i = 0; i < 2; i++)
+      expect((await signup(uncertain.code, { username: "Another" })).ok).toBe(false);
+    expect(delivery).toHaveBeenCalledTimes(3);
   } finally {
-    discovery.mockRestore();
-    verify.mockRestore();
-    exchange.mockRestore();
+    delivery.mockRestore();
   }
+});
+it("returns SANDBOX_RESET when a sandbox generation is stale or cleared", async () => {
+  const token = randomToken();
+  await db.execute(
+    sql`INSERT INTO sessions(user_id,channel,session_epoch,token_digest,expires_at,absolute_expires_at) VALUES(${adminId},'web_cookie',0,${digest(token)},now()+interval '1 hour',now()+interval '1 hour')`,
+  );
+  const app = createApp({ db, config });
+  const headers = {
+    Cookie: `__Host-dh_session=${token}`,
+    Origin: config.appOrigin,
+    "X-Daydream-CSRF": mac(config.authSecret, `csrf:${token}`),
+    "Content-Type": "application/json",
+  };
+  const partitionResponse = await app.request("/api/v1/sandbox/partitions/authority-sandbox", {
+    method: "POST",
+    headers,
+  });
+  expect(partitionResponse.status).toBe(200);
+  const partition = (
+    (await partitionResponse.json()) as {
+      data: { partitionKey: string; generation: number };
+    }
+  ).data;
+  expect(partition.generation).toBe(1);
+  const scopedHeaders = {
+    ...headers,
+    "X-Daydream-Caller-Scope": partition.partitionKey,
+    "X-Daydream-Sandbox-Gen": "1",
+  };
+  const kvPath = `/api/v1/storage/${partition.partitionKey}/kv/stale`;
+  const current = await app.request(kvPath, {
+    method: "PUT",
+    headers: scopedHeaders,
+    body: JSON.stringify({ value: 1 }),
+  });
+  expect(current.status).toBe(200);
+  const stale = await app.request(kvPath, {
+    method: "PUT",
+    headers: { ...scopedHeaders, "X-Daydream-Sandbox-Gen": "2" },
+    body: JSON.stringify({ value: 2 }),
+  });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ ok: false, error: { code: "SANDBOX_RESET" } });
+  const staleClear = await app.request(
+    `/api/v1/storage/sandbox/authority-sandbox?expectedGeneration=2&opId=${randomUUID()}`,
+    {
+      method: "DELETE",
+      headers: { ...scopedHeaders, "X-Daydream-Sandbox-Gen": "2" },
+    },
+  );
+  expect(staleClear.status).toBe(409);
+  expect(await staleClear.json()).toMatchObject({ ok: false, error: { code: "SANDBOX_RESET" } });
+  const cleared = await app.request(
+    `/api/v1/storage/sandbox/authority-sandbox?expectedGeneration=1&opId=${randomUUID()}`,
+    { method: "DELETE", headers: scopedHeaders },
+  );
+  expect(cleared.status).toBe(200);
+  const oldGenerationRead = await app.request(kvPath, { headers: scopedHeaders });
+  expect(oldGenerationRead.status).toBe(409);
+  expect(await oldGenerationRead.json()).toMatchObject({
+    ok: false,
+    error: { code: "SANDBOX_RESET" },
+  });
 });
 
 it("exposes only the two exact source GET routes", () => {
@@ -669,4 +791,258 @@ it("exposes only the two exact source GET routes", () => {
     for (const extra of ["/", "/other", ".json"])
       expect(isPublicWhitelistedRoute("GET", path + extra)).toBe(false);
   }
+});
+
+it("plans bounded business imports, protects private owners, and switches a frozen release atomically", async () => {
+  const appId = randomUUID();
+  const draft = randomUUID();
+  const actor = randomUUID();
+  const secret = randomToken();
+  const slug = "reading-list";
+  const book = { name: "books", access: "dataset", fields: { title: "string" } };
+  const progress = (fields: object) => ({
+    name: "progress",
+    access: "private",
+    fields: { isbn: "ref:books", ...fields },
+  });
+  const mapping = { true: "finished", false: "unfinished" };
+  const target = ManagedDataSchema.parse({
+    format: 1,
+    sourceNamespace: "legacy-library",
+    schemaVersion: 3,
+    versions: [
+      { version: 1, entities: [book, progress({ finished: "boolean" })] },
+      {
+        version: 2,
+        entities: [book, progress({ finished: "boolean", status: "string" })],
+        step: {
+          id: "expand",
+          from: 1,
+          operations: [
+            { op: "mapBoolean", target: "progress", field: "finished", into: "status", mapping },
+          ],
+        },
+      },
+      {
+        version: 3,
+        entities: [book, progress({ status: "string" })],
+        step: {
+          id: "retire",
+          from: 2,
+          operations: [
+            {
+              op: "dropAfterMatch",
+              target: "progress",
+              field: "finished",
+              check: "status",
+              mapping,
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const input = DataImportSchema.parse({
+    format: 1,
+    sourceNamespace: "legacy-library",
+    schemaVersion: 1,
+    mode: "bootstrap",
+    rows: [
+      { entity: "books", key: "B1", sourceVersion: 1, value: { title: "Test Book" } },
+      {
+        entity: "progress",
+        key: "E1",
+        sourceOwner: "reader-a",
+        sourceVersion: 1,
+        value: { isbn: "B1", finished: true },
+      },
+    ],
+  });
+  const owners = new Map([["reader-a", actor]]);
+  const preview = transform(null, target, [], input, owners, 2);
+  expect(preview.report.steps).toEqual(["expand", "retire"]);
+  expect(input.rows[1]?.value).toEqual({ isbn: "B1", finished: true });
+  expect(preview.rows[1]?.value).toEqual({ status: "finished", isbn: "B1" });
+  expect(() => transform(null, target, [], input, owners, 1)).toThrow("QUOTA_EXCEEDED");
+  expect(() => transform(null, target, [], input, new Map(), 2)).toThrow("OWNER_UNBOUND");
+  expect(() =>
+    transform(null, target, [], { ...input, rows: input.rows.slice(1) }, owners, 2),
+  ).toThrow("REFERENCE_MISSING");
+  expect(() =>
+    transform(null, target, [], { ...input, rows: input.rows.concat(input.rows) }, owners, 8),
+  ).toThrow("DUPLICATE_KEY");
+  expect(() => parseInput('{"a":1,"a":1}')).toThrow();
+  expect(() => parseInput('{"a":9007199254740993}')).toThrow();
+  const altered = structuredClone(target);
+  altered.versions[1]!.step!.id = "rewritten";
+  expect(() =>
+    transform(
+      target,
+      altered,
+      preview.rows,
+      { ...input, schemaVersion: 3, mode: "merge", rows: [] },
+      owners,
+      2,
+    ),
+  ).toThrow("HISTORY_CHANGED");
+  await db.execute(
+    sql`insert into users(id,username,display_name,email,instance_id,oidc_issuer,oidc_subject) values(${actor},'reader','Reader','reader@example.test',${instanceId},${config.oidcIssuerUrl},'reader')`,
+  );
+  await db.execute(
+    sql`insert into sessions(user_id,channel,session_epoch,token_digest,expires_at,absolute_expires_at)values(${actor},'native_rust',0,${digest(secret)},now()+interval '1 hour',now()+interval '1 hour')`,
+  );
+  await db.execute(sql`insert into forge_principals values(${instanceId},${actor},'reader',522)`);
+  await db.execute(
+    sql`insert into app_identities(local_app_uuid,instance_id,app_slug,trusted_source_id,immutable_upstream_app_id,immutable_repo_id)values(${appId},${instanceId},${slug},'self','577','577')`,
+  );
+  await db.execute(sql`insert into forge_repositories values(${instanceId},577,${appId},${slug})`);
+  await db.execute(
+    sql`insert into app_data_person_links values(${instanceId},${appId},'legacy-library','reader-a',${actor},'fixture proof',now()+interval '1 hour')`,
+  );
+  const packageDigest = digest("sample");
+  await db.execute(sql`insert into provenance_drafts(id,instance_id,immutable_repo_id,immutable_actor_id,user_id,actor_epoch,event,full_ref,resolved_commit_sha,trusted_workflow_digest,base_image_digest,bound_run_id,bound_index_in_repo,bound_job_id,bound_task_id,bound_attempt,artifact_sha256_map,total_bytes,item,manifest,blob_id,state,frozen_tier2_envelope_utf8,package_manifest_digest,package_manifest_size)
+ values(${draft},${instanceId},577,522,${actor},0,'protected_tag','refs/tags/v1.0.0','sha','workflow','base',2001,1,2,2050,1,'{}',6,'{}',${JSON.stringify({ version: "1.0.0", data: target })},${randomUUID()},'CONSUMED_SIGNING',convert_to('sample','UTF8'),${packageDigest},6)`);
+  let allowed = true;
+  const client = {
+    config,
+    repository: async () => ({ ownerId: "522" }),
+    can: async () => true,
+    canPublishData: async () => allowed,
+  };
+  const app = createApp({
+    db,
+    config,
+    forge: { client, coordinator: { client, signer: {} } } as never,
+  });
+  const call = async (path: string, body?: unknown) => {
+    const response = await app.request(`/api/v1/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: {
+        "x-daydream-client": "native-rust/2",
+        authorization: `Bearer ${secret}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    const value = (await response.json()) as {
+      data: {
+        id: string;
+        planDigest: string;
+        epoch: number;
+        state: string;
+        items: { value: unknown }[];
+      };
+      error?: { message: string };
+    };
+    return { status: response.status, ...value };
+  };
+  const base = "maintainer/repos/577/data";
+  const submit = { targetDigest: packageDigest, requestId: randomUUID(), input };
+  const planned = await call(`${base}/jobs`, submit);
+  expect(planned.status, planned.error?.message).toBe(200);
+  const { id, planDigest } = planned.data;
+  expect((await call(`${base}/jobs`, submit)).data.id).toBe(id);
+  const decision = (action: string) =>
+    call(`${base}/jobs/${id}/actions`, { action, reason: "test", planDigest });
+  allowed = false;
+  expect((await decision("review")).status).toBe(403);
+  allowed = true;
+  expect((await decision("review")).data.state).toBe("review");
+  expect((await decision("accept")).data.state).toBe("approved");
+  const activate = (maxRows = 1000, corrupt = false) =>
+    db.transaction(async (tx) => {
+      expect(
+        await gateRelease(tx, instanceId, appId, packageDigest, target, async (who, job) => {
+          expect(who).toBe(actor);
+          verifyCandidate(
+            { ...config, dataPolicy: parseDataPolicy(JSON.stringify({ maxRows })) },
+            appId,
+            corrupt ? { ...job, report: { ...job.report, contentHash: "invalid" } } : job,
+          );
+        }),
+      ).toBe(true);
+      if (!allowed) throw Error("publication failed");
+      await tx.execute(
+        sql`insert into catalog_packages(instance_id,local_app_uuid,version,draft_id,item,tier2_envelope_utf8,catalog_sequence) values(${instanceId},${appId},'1.0.0',${draft},${JSON.stringify({ packageManifestDigest: packageDigest })},convert_to('sample','UTF8'),1)`,
+      );
+    });
+  allowed = false;
+  expect(() => parseDataPolicy('{"maxPlans":0}')).toThrow();
+  await expect(activate(1)).rejects.toThrow("QUOTA_EXCEEDED");
+  await expect(activate(2, true)).rejects.toThrow("PLAN_STALE");
+  await expect(activate()).rejects.toThrow("publication failed");
+  expect((await call(`${base}/jobs`, submit)).data.state).toBe("approved");
+  allowed = true;
+  await activate();
+  expect((await decision("accept")).data.state).toBe("applied");
+  const rpc = (op: string, args: unknown) =>
+    call(`storage/${slug}/managed`, { op, appId, packageDigest, args });
+  const page = await rpc("data.list", { entity: "progress" });
+  expect(page.status, page.error?.message).toBe(200);
+  expect(page.data.items[0]?.value).toEqual({ status: "finished", isbn: "B1" });
+  const update = {
+    entity: "progress",
+    key: "E1",
+    epoch: page.data.epoch,
+    expectedRevision: 3,
+    value: { isbn: "B1", status: "reading" },
+  };
+  expect((await rpc("data.put", { ...update, entity: "books" })).status).toBe(403);
+  expect((await rpc("data.put", update)).status).toBe(200);
+  expect((await rpc("data.put", update)).status).toBe(409);
+  const merge = {
+    ...submit,
+    requestId: randomUUID(),
+    input: {
+      ...input,
+      mode: "merge",
+      schemaVersion: 3,
+      rows: [{ entity: "books", key: "B1", sourceVersion: 2, value: { title: "Revised" } }],
+    },
+  };
+  const m = await call(`${base}/jobs`, merge);
+  const change = (action: string) =>
+    call(`${base}/jobs/${m.data.id}/actions`, {
+      action,
+      reason: "test",
+      planDigest: m.data.planDigest,
+    });
+  expect((await change("review")).data.state).toBe("review");
+  expect((await rpc("data.put", { ...update, expectedRevision: 4 })).status).toBe(409);
+  expect((await change("cancel")).data.state).toBe("cancelled");
+  expect((await rpc("data.list", { entity: "books" })).data.items[0]?.value).toEqual({
+    title: "Test Book",
+  });
+  expect((await rpc("data.put", { ...update, expectedRevision: 4 })).status).toBe(409);
+  const fresh = await rpc("data.list", { entity: "progress" });
+  const stale = await call(`${base}/jobs`, { ...merge, requestId: randomUUID() });
+  expect(
+    (await rpc("data.put", { ...update, epoch: fresh.data.epoch, expectedRevision: 4 })).status,
+  ).toBe(200);
+  expect(
+    (
+      await call(`${base}/jobs/${stale.data.id}/actions`, {
+        action: "review",
+        reason: "test",
+        planDigest: stale.data.planDigest,
+      })
+    ).status,
+  ).toBe(409);
+  const abandoned = await call(`${base}/jobs`, { ...merge, requestId: randomUUID() });
+  const action = (verb: string) =>
+    call(`${base}/jobs/${abandoned.data.id}/actions`, {
+      action: verb,
+      reason: "test",
+      planDigest: abandoned.data.planDigest,
+    });
+  expect((await action("review")).status).toBe(200);
+  await db.execute(
+    sql`update app_data_jobs set expires_at=now()-interval '1 minute' where id=${abandoned.data.id}`,
+  );
+  expect((await action("accept")).status).toBe(409);
+  const resumed = await rpc("data.list", { entity: "progress" });
+  expect(resumed.data.epoch).toBeGreaterThan(fresh.data.epoch);
+  expect(
+    (await rpc("data.put", { ...update, epoch: resumed.data.epoch, expectedRevision: 5 })).status,
+  ).toBe(200);
 });
