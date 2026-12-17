@@ -171,6 +171,11 @@ export function Creator({
           {!debug && tab === "restore" && history(id)}
         </section>
       )}
+      {!debug &&
+        !project &&
+        shared.some(
+          (v) => v.dream === id && v.permissions.some((p) => p === "policy" || p === "quota"),
+        ) && <PolicyPanel key={`policy-${id}`} product="studio" dream={id} run={run} />}
       {!debug && !project && shared.some((v) => v.dream === id) && (
         <MigrationPanel key={id} hotel={hotel} dream={id} published={() => run(refresh)} />
       )}

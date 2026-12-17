@@ -237,3 +237,30 @@ async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool>
         Err(e) => Err(e),
     }
 }
+
+/// Aggregate only the effective ceiling and remaining allowance. Never send
+/// identities, raw per-layer consumption or policy rules to a guest.
+pub(super) async fn snapshot(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<Value> {
+    let sql=format!("WITH scoped AS ({BUDGET}), caps AS (
+      SELECT * FROM scoped UNION ALL SELECT 'member',m.subscriptions,m.interval_ms,m.per_minute,
+      CASE WHEN f.enabled THEN f.per_minute ELSE 0 END,1073741824 FROM managed_policy m CROSS JOIN function_policy f
+    ), budget AS (
+      SELECT c.*,
+        CASE WHEN subscriptions IS NOT NULL THEN subscriptions-(SELECT count(*) FROM managed_subscription
+          WHERE (c.scope='dream' OR actor=$1) AND (c.scope='person' OR dream=$2)
+          AND generation=(SELECT epoch FROM hotel_instance) AND touched>=statement_timestamp()-interval '5 minutes') END AS rem_subscriptions,
+        CASE WHEN records_per_minute IS NOT NULL THEN records_per_minute-(SELECT coalesce(sum(units),0) FROM managed_meter
+          WHERE (c.scope='dream' OR actor=$1) AND (c.scope='person' OR dream=$2)
+          AND minute=floor(extract(epoch from statement_timestamp())/60)::bigint) END AS rem_records,
+        CASE WHEN functions_per_minute IS NOT NULL THEN functions_per_minute-(SELECT coalesce(sum(units),0) FROM function_meter
+          WHERE (c.scope='dream' OR actor=$1) AND (c.scope='person' OR dream=$2)
+          AND operation='' AND minute=floor(extract(epoch from statement_timestamp())/60)::bigint) END AS rem_functions
+      FROM caps c)
+    SELECT jsonb_build_object(
+      'subscriptions', min(subscriptions),'remainingSubscriptions',greatest(0,min(rem_subscriptions)),
+      'recordsPerMinute',min(records_per_minute),'remainingRecordUnits',greatest(0,min(rem_records)),
+      'functionsPerMinute',min(functions_per_minute),'remainingFunctions',greatest(0,min(rem_functions)),
+      'intervalMs',max(interval_ms),'uploadBytes',min(upload_bytes)
+    ) FROM budget");
+    Ok(t.query_one(&sql, &[&user, &app]).await?.get(0))
+}

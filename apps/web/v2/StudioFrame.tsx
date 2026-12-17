@@ -1,13 +1,15 @@
 import { Button, Field, Input, Select, Switch } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   Input as Control,
   Environment,
   Program,
+  Rect,
   Snapshot,
   ViewModel,
 } from "../../../platform/sdk/src/index";
 import { surfaceFailures } from "../../../platform/sdk/src/windows";
+import { layoutFor } from "./EnvironmentPreview";
 import { labels } from "./ShelfCompatibility";
 import { type EventLog, type Options, StudioSession, explain, isolated } from "./StudioSession";
 import { environment } from "./environment";
@@ -15,6 +17,8 @@ const sizes = [240, 320, 390, 480, 540, 720, 740, 840, 940, 1024, 1280, 1440];
 const choices = {
   platform: { windows: "Windows", android: "Android", web: "Web" },
   device: { desktop: "桌面", tablet: "平板", phone: "手机" },
+  layout: { auto: "跟随容器", phone: "手机", tablet: "平板", desktop: "桌面" },
+  insets: { auto: "跟随设备", flat: "无额外边距", notch: "顶部与手势区" },
   mode: { split: "分栏", fullscreen: "全屏", window: "独立窗口" },
   input: { pointer: "键鼠", touch: "触摸", pen: "触控笔", mixed: "混合输入" },
   density: { compact: "紧凑", touch: "舒适" },
@@ -23,6 +27,8 @@ const fields = {
   platform: "宿主",
   device: "设备",
   mode: "窗口模式",
+  layout: "梦境布局",
+  insets: "安全区",
   input: "输入",
   density: "密度",
 };
@@ -45,6 +51,8 @@ export function StudioFrame({ program }: { program: Program }) {
     platform: "windows",
     device: "desktop",
     mode: "split",
+    layout: "auto",
+    insets: "auto",
     input: "pointer",
     density: "compact",
   });
@@ -69,18 +77,49 @@ export function StudioFrame({ program }: { program: Program }) {
     undefined,
   );
   const shape = config.device;
-  const capsule =
-    config.mode === "fullscreen" ? { x: width - 84, y: 8, width: 72, height: 44 } : null;
+  const notch = config.insets === "notch";
+  const gesture = notch || (config.insets === "auto" && shape === "phone");
+  const [capsule, measure] = useState<Rect | null>(null);
+  useLayoutEffect(() => {
+    const area = canvas.current;
+    const control = area?.querySelector<HTMLElement>(".studioCapsule");
+    if (!area || !control) return;
+    void width;
+    void height;
+    void notch;
+    void config.density;
+    function sync() {
+      const host = area!.getBoundingClientRect();
+      const b = control!.getBoundingClientRect();
+      const rect = {
+        x: Math.round(b.x - host.x),
+        y: Math.round(b.y - host.y),
+        width: Math.round(b.width),
+        height: Math.round(b.height),
+      };
+      measure((prev) =>
+        prev && Object.entries(rect).every(([k, v]) => prev[k as keyof Rect] === v) ? prev : rect,
+      );
+    }
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(area);
+    ro.observe(control);
+    return () => ro.disconnect();
+  }, [width, height, notch, config.density]);
   const effective: Environment = {
-    ...config,
-    layout: width < 540 ? "phone" : width < 900 ? "tablet" : "desktop",
+    device: config.device,
+    mode: config.mode,
+    density: config.density,
+    platform: config.platform,
+    layout: config.layout === "auto" ? layoutFor(width) : config.layout,
     input: config.input === "mixed" ? ["pointer", "touch", "pen"] : [config.input as Control],
     width,
     height,
     orientation: width > height ? "landscape" : "portrait",
-    safeArea: { top: capsule ? 60 : 0, left: 0, bottom: shape === "phone" ? 20 : 0, right: 0 },
+    safeArea: { top: notch ? 36 : 0, left: 0, bottom: gesture ? 20 : 0, right: 0 },
     capsule,
-    visible: true,
+    visible: running && !!actual?.visible,
     stage: "simulation",
     deviceOnline: !options.offline,
     hotelReachable: !options.offline,
@@ -91,7 +130,8 @@ export function StudioFrame({ program }: { program: Program }) {
   const geometry = JSON.stringify(effective);
   useEffect(() => {
     if (!canvas.current) return;
-    return environment(canvas.current).listen((e) => observe(e.actualEnvironment));
+    const host = canvas.current.closest<HTMLElement>(".creator") ?? canvas.current;
+    return environment(host).listen((e) => observe(e.actualEnvironment));
   }, []);
   useEffect(() => {
     if (!actual) return;
@@ -166,6 +206,8 @@ export function StudioFrame({ program }: { program: Program }) {
       const [w, h] = presets[v as Form["device"]];
       size(w);
       tall(h);
+      select({ ...config, device: v as Form["device"], mode: w > h ? "split" : "fullscreen" });
+      return;
     }
     select({ ...config, [k]: v });
   };
@@ -252,6 +294,26 @@ export function StudioFrame({ program }: { program: Program }) {
         >
           交换宽高
         </Button>
+        <Button
+          onClick={() => {
+            if (!actual) return;
+            const [w, h] = presets[actual.device];
+            size(w);
+            tall(h);
+            select({
+              device: actual.device,
+              platform: actual.platform,
+              mode: actual.device === "phone" ? "fullscreen" : actual.mode,
+              layout: "auto",
+              input: actual.input.length > 1 ? "mixed" : (actual.input[0] ?? "pointer"),
+              density: actual.density,
+              insets: "auto",
+            });
+          }}
+          disabled={!actual}
+        >
+          恢复设备预设
+        </Button>
         <Switch
           checked={options.deny}
           onChange={(_, v) => update({ ...options, deny: v.checked })}
@@ -295,49 +357,50 @@ export function StudioFrame({ program }: { program: Program }) {
           data-type={config.density}
           data-width={width}
           data-height={height}
-          data-full={!!capsule}
+          data-mode={config.mode}
+          data-notch={notch}
+          data-gesture={gesture}
         >
-          {capsule && (
-            <Button className="studioCapsule" disabled={!running} onClick={() => start(false)}>
-              退出
-            </Button>
-          )}
-          {!running ? (
-            <p>已暂停调试。</p>
-          ) : blocked ? (
-            <p>等待调整环境。</p>
-          ) : model ? (
-            <div key={source} className="stack" aria-busy={busy}>
-              <h2>{model.title}</h2>
-              <p>{model.text}</p>
-              {model.input && (
-                <Field label={model.input.label}>
-                  <Input
-                    ref={input}
-                    key={model.input.revision}
-                    readOnly={busy}
-                    maxLength={model.input.limit}
-                    autoComplete="off"
-                  />
-                </Field>
-              )}
-              <div className="row">
-                {model.actions.map((a) => (
-                  <Button
-                    key={a.id}
-                    disabled={busy}
-                    onClick={() =>
-                      void render.current?.({ id: a.id, input: input.current?.value ?? "" })
-                    }
-                  >
-                    {a.label}
-                  </Button>
-                ))}
+          <Button className="studioCapsule" disabled={!running} onClick={() => start(false)}>
+            退出
+          </Button>
+          <div className="studioBody">
+            {running && blocked && <p>等待调整环境。</p>}
+            {!running ? (
+              <p>已暂停调试。</p>
+            ) : model ? (
+              <div key={source} className="stack" hidden={blocked} aria-busy={busy}>
+                <h2>{model.title}</h2>
+                <p>{model.text}</p>
+                {model.input && (
+                  <Field label={model.input.label}>
+                    <Input
+                      ref={input}
+                      key={model.input.revision}
+                      readOnly={busy}
+                      maxLength={model.input.limit}
+                      autoComplete="off"
+                    />
+                  </Field>
+                )}
+                <div className="row">
+                  {model.actions.map((a) => (
+                    <Button
+                      key={a.id}
+                      disabled={busy}
+                      onClick={() =>
+                        void render.current?.({ id: a.id, input: input.current?.value ?? "" })
+                      }
+                    >
+                      {a.label}
+                    </Button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : busy ? (
-            <p>正在启动调试…</p>
-          ) : null}
+            ) : busy ? (
+              <p>正在启动调试…</p>
+            ) : null}
+          </div>
         </div>
       </div>
       <div className="row">

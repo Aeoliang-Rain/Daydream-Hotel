@@ -178,6 +178,7 @@ struct Pending {
     policy_revision: i64,
 }
 struct Site {
+    web_prefix: String,
     tunnel: bool,
     product: &'static str,
     modes: Vec<String>,
@@ -198,6 +199,20 @@ struct Site {
     sessions: Mutex<HashMap<String, Browser>>,
 }
 type Shared = Arc<Site>;
+// Exactly one web client may own this origin. A dedicated proxy can
+// strip this static mount before forwarding requests to the loopback site.
+pub(crate) fn valid_web_prefix(path: &str) -> bool {
+    path == "/"
+        || (path.len() <= 160
+            && path.starts_with('/')
+            && path.ends_with('/')
+            && path[1..path.len() - 1].split('/').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }))
+}
 fn url(k: &str) -> String {
     let v = required(k);
     web_url(&v).unwrap_or_else(|_| panic!("invalid {k}"));
@@ -306,6 +321,11 @@ pub async fn start(product: &'static str) {
         .ok()
         .filter(|s| !s.is_empty());
     assert!(web || native.is_some(), "client routes disabled");
+    let web_prefix = env::var("PUBLIC_PATH").unwrap_or_else(|_| "/".into());
+    assert!(
+        valid_web_prefix(&web_prefix) && (web || web_prefix == "/"),
+        "invalid PUBLIC_PATH"
+    );
     let origin = url("PUBLIC_ORIGIN");
     assert_eq!(
         web_url(&origin).unwrap().origin().ascii_serialization(),
@@ -373,6 +393,7 @@ pub async fn start(product: &'static str) {
         .build()
         .unwrap();
     let state = Arc::new(Site {
+        web_prefix,
         tunnel,
         product,
         modes,
@@ -508,7 +529,7 @@ async fn identity_tunnel(
 async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
     let (modes, rev) = active_methods(&s).await?;
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -537,7 +558,10 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             format!("http://127.0.0.1:{port}/client/callback"),
         )
     } else if !s.client.is_empty() {
-        (s.client.clone(), format!("{}/client/callback", s.origin))
+        (
+            s.client.clone(),
+            format!("{}{}client/callback", s.origin, s.web_prefix),
+        )
     } else {
         return Err(Fault(403, "WEB_DISABLED"));
     };
@@ -666,8 +690,9 @@ async fn callback(
     {
         return Err(Fault(401, "INVALID_LOGIN"));
     }
+    let home = if pending.web { &*s.web_prefix } else { "/" };
     let Some(code) = q.code else {
-        return Ok(Redirect::to("/?cancelled").into_response());
+        return Ok(Redirect::to(&format!("{home}?cancelled")).into_response());
     };
     let reply: Value = s
         .http
@@ -743,7 +768,7 @@ async fn callback(
         return Err(bad());
     }
     let guard = (!pending.web && proof.is_some()).then(secret);
-    let mut r = Redirect::to("/").into_response();
+    let mut r = Redirect::to(home).into_response();
     let mut session = Session {
         interaction: cloud_consent::Interactive::create(
             &s,

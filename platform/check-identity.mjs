@@ -9,7 +9,9 @@ import { join } from "node:path";
 
 const id = () => randomBytes(32).toString("base64url");
 const origin = "https://auth.example.test:16090";
-const redirect = "https://traveler.example.test/client/callback";
+const travelerCallback = "https://traveler.example.test/client/callback";
+const adminCallback = "https://admin.example.test/client/callback";
+let redirect = travelerCallback;
 const key = id();
 const operatorKey = id();
 const firstPageToken = "1234567890continuation";
@@ -372,6 +374,8 @@ const child = spawn(
       HOTEL_BIND: "127.0.0.1:0",
       IDENTITY_ORIGIN: origin,
       IDENTITY_KEY_TRAVELER: key,
+      IDENTITY_WEB_CALLBACK_TRAVELER: travelerCallback,
+      IDENTITY_WEB_CALLBACK_ADMIN: adminCallback,
       HOTEL_VISIT_KEY: id(),
       IDENTITY_KEY_ADMIN: operatorKey,
       IDENTITY_UPSTREAM: `http://127.0.0.1:${fixture.address().port}`,
@@ -584,6 +588,8 @@ try {
   assert.equal((await retire()).headers["x-hotel-cloud-receipt"], undefined);
   assert.equal((await get(`${ui}access.css`)).status, 403);
   const openAccount = async (admin = false, mfa = false) => {
+    redirect = admin ? adminCallback : travelerCallback;
+    q.set("redirect_uri", redirect);
     const accountTicket = (
       await call(
         "/private/grant",
@@ -729,6 +735,8 @@ try {
   assert.equal((await conversion(await attemptConversion())).json().result, "converted");
   assert.equal(conversions, 1);
   assert.equal((await conversion({ action: "view" })).status, 403);
+  redirect = adminCallback;
+  q.set("redirect_uri", redirect);
   const aTicket = (
     await call(
       "/private/grant",

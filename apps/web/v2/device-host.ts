@@ -49,7 +49,7 @@ export function operation<T>(account: Account, op: string, generation?: string, 
     }) as Promise<T>;
   if (!window.isSecureContext || typeof Worker === "undefined") throw Error("DEVICE_UNAVAILABLE");
   return new Promise<T>((resolve, reject) => {
-    const worker = new Worker("/device/worker.js", { type: "module" });
+    const worker = new Worker("./device/worker.js", { type: "module" });
     const timer = window.setTimeout(() => finish("DEVICE_UNAVAILABLE"), 15000);
     function finish(code?: string, value?: T) {
       clearTimeout(timer);

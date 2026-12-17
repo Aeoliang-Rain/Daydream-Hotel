@@ -306,7 +306,7 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     wait(true);
     fail("");
     try {
-      const res = await fetch("/client/info", { redirect: "error" });
+      const res = await fetch("./client/info", { redirect: "error" });
       const info = await res.json();
       if (!res.ok || info.product !== product) throw Error("CONNECTION");
       setMethods(methods(info.modes));

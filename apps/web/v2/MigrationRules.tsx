@@ -271,7 +271,9 @@ export function MigrationMembers({ m }: { m: Maintenance }) {
       <div className="row">
         {permissionKeys.map((k) => (
           <Checkbox
-            disabled={k === "read" || m.busy}
+            disabled={
+              k === "read" || m.busy || (!m.data.enabled && k !== "policy" && k !== "quota")
+            }
             key={k}
             checked={permissions.includes(k)}
             label={grants[k]}
@@ -281,13 +283,17 @@ export function MigrationMembers({ m }: { m: Maintenance }) {
           />
         ))}
       </div>
+      <small>梦境策略包含权限规则和角色分配。成员额度仅作用于本梦境。受托者不能再转授。</small>
       {permissions.includes("publish") && !permissions.includes("migrate") && (
         <output>还需选择“迁移结构”才能联动发布。</output>
       )}
       <Button
         appearance="primary"
         disabled={
-          m.busy || !valid || (permissions.includes("publish") && !permissions.includes("migrate"))
+          m.busy ||
+          !valid ||
+          (!m.data.enabled && !permissions.some((k) => k === "policy" || k === "quota")) ||
+          (permissions.includes("publish") && !permissions.includes("migrate"))
         }
         onClick={() => apply(actor, false)}
       >

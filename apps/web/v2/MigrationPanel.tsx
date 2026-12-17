@@ -101,7 +101,10 @@ export function MigrationPanel({
       {ctx &&
         data &&
         (!data.enabled ? (
-          <div>酒店尚未启用数据维护。请联系实例管理员配置数据密钥。</div>
+          <>
+            <div>酒店尚未启用数据维护。请联系实例管理员配置数据密钥。</div>
+            {data.owner && <MigrationMembers m={ctx} />}
+          </>
         ) : (
           <>
             {active === "tasks" && (

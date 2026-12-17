@@ -12,6 +12,7 @@ export {
   type Invocation,
   type Transition,
   checkFields,
+  limitsRequest,
   supportsProgram,
   verifyProgram,
 } from "./program.js";
@@ -81,6 +82,7 @@ export interface Snapshot {
 export type Capabilities = {
   available: string[];
   limits: Record<string, number>;
+  runtime?: Record<string, number>;
   revision?: number;
   denied?: Record<string, string>;
 };
@@ -99,6 +101,7 @@ export interface Constraint {
 }
 export function evaluate(rules: Constraint[], env: Environment, caps: Capabilities) {
   const failures = new Set<string>();
+  const limits = { ...caps.limits, ...caps.runtime };
   for (const r of rules.length ? rules : [{} as Constraint]) {
     const reasons: string[] = [];
     if (r.platforms && !r.platforms.includes(env.platform)) reasons.push("PLATFORM");
@@ -111,7 +114,10 @@ export function evaluate(rules: Constraint[], env: Environment, caps: Capabiliti
     for (const c of r.required ?? [])
       if (!caps.available.includes(c)) reasons.push(`CAPABILITY:${c}`);
     for (const [k, n] of Object.entries(r.performance ?? {}))
-      if (!Object.hasOwn(caps.limits, k) || !(Number(caps.limits[k]) >= n))
+      if (
+        !Object.hasOwn(limits, k) ||
+        !(k === "intervalMs" ? Number(limits[k]) <= n : Number(limits[k]) >= n)
+      )
         reasons.push(`LIMIT:${k}`);
     if (!reasons.length) return { compatible: true, reasons: [], preference: r.recommended };
     for (const reason of reasons) failures.add(reason);
@@ -142,7 +148,12 @@ export function dream(b: Bridge) {
     getEnvSnapshot: () => b.getEnvSnapshot(),
     subscribeEnv: (listener: (s: Snapshot) => void) => b.subscribeEnv(listener),
     capabilities: () => b.capabilities(),
-    env: { getLimits: async () => ({ ...(await b.capabilities()).limits }) },
+    env: {
+      getLimits: async () => {
+        const caps = await b.capabilities();
+        return { ...caps.limits, ...caps.runtime };
+      },
+    },
     app: {
       checkUpdate: () => b.request<Update>("check", {}),
       restart: () => b.restart(),

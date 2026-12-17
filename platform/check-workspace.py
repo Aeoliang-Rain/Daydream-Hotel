@@ -1,5 +1,6 @@
 """Smoke-test the disposable verify.mjs --preview traveler fixture from a fresh browser profile."""
 
+import json
 import os
 import re
 from urllib.parse import urlsplit
@@ -20,6 +21,7 @@ def run(t):
     for layout in ("phone", "tablet", "desktop"):
         t.locator("#layout").select_option(layout)
         f.locator(".sky[data-layout=" + layout + "]").wait_for()
+        assert t.locator("#rotate").is_disabled() == (layout == "phone")
         assert f.locator(".inspectDock").count() == 0
         assert f.locator(".rail").evaluate("n=>n.scrollWidth<=n.clientWidth+1")
         f.locator("nav.rail button").filter(has_text="梦境大厅").first.click()
@@ -112,22 +114,43 @@ def run(t):
     assert status("back")["mode"] == "split"
     t.locator("#layout").select_option("phone")
     t.locator("#input").select_option("mixed")
+    t.locator("#density").select_option("compact")
+    t.locator("#content").select_option("tablet")
     t.locator("#insets").select_option("notch")
     phone = status("notched")
     assert (
         phone["mode"] == "fullscreen"
         and phone["device"] == "phone"
+        and phone["layout"] == "tablet"
+        and phone["density"] == "compact"
+        and set(phone["input"]) == {"touch", "pointer", "pen"}
         and phone["safeArea"]["top"] == 36
+        and phone["safeArea"]["bottom"] == 20
         and phone["capsule"]["y"] >= 36
     )
-    assert frame.evaluate("stream.at(-1).actualEnvironment.device") == "desktop"
+    actual = json.loads(t.locator("#actualEnvironment").text_content())
+    assert actual == frame.evaluate("stream.at(-1).actualEnvironment")
+    assert actual["device"] == "desktop"
+    assert actual["platform"] == phone["platform"] == "web"
+    assert phone == json.loads(t.locator("#effectiveEnvironment").text_content())
+    assert t.locator("#rotate").is_enabled()
+    t.locator("#rotate").click()
+    assert status("landscape phone dream")["orientation"] == "landscape"
+    t.locator("#content").select_option("")
+    t.locator("#density").select_option("")
     t.locator("#layout").select_option("tablet")
     assert status("tablet")["mode"] == "split"
     t.locator("#rotate").click()
     assert status("portrait")["mode"] == "fullscreen"
     t.locator("#mode").select_option("window")
     assert status("simulated")["mode"] == "window"
+    assert len(t.context.pages) == 1
     t.locator("#reset").click()
+    t.wait_for_function("""() => {
+        const real = document.getElementById("actualEnvironment").textContent;
+        const shown = document.getElementById("effectiveEnvironment").textContent;
+        return real === shown && real.includes('"stage": "debug"');
+    }""")
     t.locator("#layout").select_option("desktop")
     t.wait_for_timeout(700)
 

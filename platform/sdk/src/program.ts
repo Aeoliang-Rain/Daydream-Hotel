@@ -78,6 +78,11 @@ export interface Program {
 }
 export type LocalBinding = { session: string; owner: string };
 export type Invocation = { name: string; version: number; input: Record<string, unknown> };
+/** Protocol 5 request for current authenticated limits. Returned fields are
+ * in bytes, milliseconds or counts. A missing value is not a grant. */
+export function limitsRequest(): Invocation {
+  return { name: "env.getLimits", version: 1, input: {} };
+}
 export type Transition = { state?: unknown; call?: Invocation };
 export type ViewModel = {
   input?: { label: string; limit: number; revision: number };
@@ -119,7 +124,12 @@ export async function verifyProgram(program: Program, digest: string) {
   if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
     throw Error("INVALID_PACKAGE");
   if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
-  if (program.actions.some((a) => a.name === "content.request")) throw Error("INVALID_PACKAGE");
+  if (
+    program.actions.some((a) =>
+      ["content.request", "records.request", "env.getLimits"].includes(a.name),
+    )
+  )
+    throw Error("INVALID_PACKAGE");
   const descriptors = structuredClone(program);
   for (const layer of Object.values(descriptors.layers)) {
     if (layer.role === "cloud") {

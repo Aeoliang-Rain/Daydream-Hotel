@@ -10,9 +10,18 @@ function Lab() {
       <header>
         <strong>白日梦酒店 · 多端调试</strong>
         <label>
-          布局
+          酒店布局
           <select id="layout">
             <option value="">自动</option>
+            <option value="phone">手机</option>
+            <option value="tablet">平板</option>
+            <option value="desktop">桌面</option>
+          </select>
+        </label>
+        <label>
+          梦境布局
+          <select id="content">
+            <option value="">跟随容器</option>
             <option value="phone">手机</option>
             <option value="tablet">平板</option>
             <option value="desktop">桌面</option>
@@ -71,6 +80,22 @@ function Lab() {
           打开实际应用
         </a>
         <output />
+        <details>
+          <summary>环境快照</summary>
+          <p>
+            以画布内正在显示的梦境为准。模拟只调整布局与交互，平台能力、权限和限额仍由实际宿主决定。
+          </p>
+          <div className="observed">
+            <section>
+              <strong>真实宿主</strong>
+              <pre id="actualEnvironment" />
+            </section>
+            <section>
+              <strong>生效环境</strong>
+              <pre id="effectiveEnvironment" />
+            </section>
+          </div>
+        </details>
       </header>
       <main>
         <div>

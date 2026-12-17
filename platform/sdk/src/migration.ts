@@ -2,7 +2,14 @@ import type { Transport } from "./host.js";
 
 /** Creator operations are scoped by the authenticated hotel, account and live
  * project. Never pass this transport or an export secret to a dream module. */
-export type DataPermission = "read" | "import" | "export" | "migrate" | "publish";
+export type DataPermission =
+  | "read"
+  | "import"
+  | "export"
+  | "migrate"
+  | "publish"
+  | "policy"
+  | "quota";
 export type DataProject = {
   dream: string;
   title: string;

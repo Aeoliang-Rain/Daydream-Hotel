@@ -155,7 +155,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
-  const [pendingApproval, prompt] = useState<PendingApproval>();
+  const [pendingApproval, showApproval] = useState<PendingApproval>();
   const { ui: secureUi, dialog: secureDialog } = useSecureDialog(account, entry, surface);
   const [cloudNote, say] = useState("");
   const [checked, stamp] = useState(0);
@@ -209,7 +209,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
     }
     const frontend = new ModuleChannel();
     const context = actions.current.identity;
-    prompt(undefined);
+    showApproval(undefined);
     const storage = storageBridge(actions.current.account, context, selected, secureUi);
     const data = resourceAccess(
       context,
@@ -231,7 +231,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         return result;
       },
       (v) => {
-        if (live) prompt(v);
+        if (live) showApproval(v);
       },
     );
     const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
@@ -363,7 +363,11 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         if (received.state !== undefined) state = received.state;
         return;
       }
-      if (call.name === "records.request" || call.name.startsWith("secure.")) {
+      if (
+        call.name === "env.getLimits" ||
+        call.name === "records.request" ||
+        call.name.startsWith("secure.")
+      ) {
         if (
           opening ||
           call.version !== 1 ||
@@ -374,10 +378,20 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          value =
-            call.name === "records.request"
-              ? await data.read(call.input)
-              : await sessions.invoke(call);
+          if (call.name === "env.getLimits") {
+            if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
+            const result = await rpc<{ result?: Record<string, number>; state: string }>("check", {
+              ...context,
+              limits: true,
+            });
+            if (!result.result) throw Error("OFFLINE");
+            if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
+            value = result.result;
+          } else
+            value =
+              call.name === "records.request"
+                ? await data.read(call.input)
+                : await sessions.invoke(call);
         } catch (e) {
           const code = e instanceof Error ? e.message : "";
           value = {

@@ -59,11 +59,13 @@ function Decision({
         {!result.admission && "尚未满足实例开放条件。"}
         {result.otherAllowed === false && "另一层策略也有限制。"}
       </span>
-      {layer.matched.map((x) => (
-        <span key={JSON.stringify(x.rule)}>
-          {subjectName(data, x.rule)} · {effects[x.rule.effect]} · {status[x.status]}
-        </span>
-      ))}
+      {layer.matched
+        .filter((x, i, all) => all.findIndex((y) => JSON.stringify(y) === JSON.stringify(x)) === i)
+        .map((x) => (
+          <span key={JSON.stringify(x.rule)}>
+            {subjectName(data, x.rule)} · {effects[x.rule.effect]} · {status[x.status]}
+          </span>
+        ))}
     </div>
   );
 }

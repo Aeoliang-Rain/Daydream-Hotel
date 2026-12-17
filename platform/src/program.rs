@@ -343,7 +343,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("secure.") && !matches!(&*a.name, "records.request" | "content.request")
+                    && !a.name.starts_with("secure.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)

@@ -23,6 +23,14 @@ const names: Record<Action, string> = {
   fileDelete: "移除附件",
   e2eeView: "受保护展示",
   e2eeRead: "授权读取加密正文",
+  automationAction: "工具调用已声明动作",
+  automationOpen: "工具打开梦境与传参",
+  automationRead: "工具读取公开控件",
+  automationControl: "工具操作公开控件",
+  automationVisual: "工具获取梦境画面",
+  automationPoint: "工具按画面位置操作",
+  dreamInvoke: "跨梦境委托调用",
+  backgroundMedia: "关闭窗口后继续播放",
   e2eeExport: "导出加密附件的明文副本",
   e2eeSend: "发送加密消息",
   read: "读取记录",
@@ -64,6 +72,19 @@ const groups: { name: string; actions: Action[] }[] = [
       "e2eeSend",
       "e2eeRead",
       "e2eeExport",
+      "dreamInvoke",
+      "backgroundMedia",
+    ],
+  },
+  {
+    name: "自动化",
+    actions: [
+      "automationAction",
+      "automationOpen",
+      "automationRead",
+      "automationControl",
+      "automationVisual",
+      "automationPoint",
     ],
   },
   { name: "客户端 SDK", actions: ["favorites", "review"] },
@@ -369,7 +390,7 @@ function Operation({
           </Button>
         </div>
       )}
-      {!admin && current === "approval" && !pending && (
+      {!admin && data.management?.owner !== false && current === "approval" && !pending && (
         <form
           className="row"
           onSubmit={(e) => {
@@ -414,6 +435,19 @@ function Limits({
   const record = data.quotas?.find((q) => q.scope === scope && q.target === target);
   const base = data.quotas?.find((q) => q.scope === scope && !q.target);
   const current = items.find((x) => x.id === target);
+  const used = current?.used ?? 0;
+  const reserved = current?.reserved ?? 0;
+  const quota = record ?? base;
+  const [preview, setPreview] = useState<{
+    scope: Level;
+    target: string | null;
+    revision: number;
+    bytes: number;
+  }>();
+  const after =
+    preview?.scope === scope && preview.target === target && preview.revision === data.revision
+      ? preview.bytes
+      : undefined;
   return (
     <details>
       <summary>运行与存储额度</summary>
@@ -459,13 +493,27 @@ function Limits({
           >
             <p>
               {record ? "已单独设置" : base ? "继承默认值" : "本层未限制总量"}
-              {current ? ` · 已用 ${current.used.toLocaleString()} B` : ""}
-              。只计算当前记录，历史另计。收紧额度保留已有记录，按各层剩余额度的最小值限制新增。
+              {current && (
+                <>
+                  {" "}
+                  · 已用 {Math.max(0, used - reserved).toLocaleString()} B · 在途预留{" "}
+                  {reserved.toLocaleString()} B
+                  {quota && <> · 本层剩余 {Math.max(0, quota.bytes - used).toLocaleString()} B</>}
+                </>
+              )}
+              。记录和附件按逻辑大小合计，历史另计。收紧后保留已有内容，可能取消在途上传。可新增量取各层剩余额度的最小值。
             </p>
             <div className="row">
-              <Field label="记录总量（字节）">
+              <Field label="存储总量（字节）">
                 <Input
                   name="bytes"
+                  onChange={(_, entry) =>
+                    setPreview(
+                      entry.value
+                        ? { scope, target, revision: data.revision, bytes: Number(entry.value) }
+                        : undefined,
+                    )
+                  }
                   type="number"
                   min={0}
                   max={Number.MAX_SAFE_INTEGER}
@@ -473,7 +521,7 @@ function Limits({
                   defaultValue={String(record?.bytes ?? base?.bytes ?? "")}
                 />
               </Field>
-              <Field label="单条上限（字节）">
+              <Field label="单条记录上限（字节）">
                 <Input
                   name="item"
                   type="number"
@@ -483,6 +531,12 @@ function Limits({
                   defaultValue={String(record?.item ?? base?.item ?? 65536)}
                 />
               </Field>
+              {current && after !== undefined && Number.isSafeInteger(after) && after >= 0 && (
+                <output>
+                  按当前用量，调整后本层{after >= used ? "剩余" : "超出"}{" "}
+                  {Math.abs(after - used).toLocaleString()} B
+                </output>
+              )}
               <Button type="submit">保存额度</Button>
               {record && (
                 <Button
@@ -522,17 +576,33 @@ export function PolicyPanel({
   const [busy, wait] = useState(false);
   const [done, notify] = useState(false);
   const choices = groups.filter(
-    (_, i) => admin || (product === "studio" ? i === 2 || (dream && i === 0) : i === 1),
+    (_, i) =>
+      admin ||
+      (product === "studio"
+        ? (i === 2 && data?.management?.owner !== false) || (dream && i === 0)
+        : i === 1),
   );
   const [cap, pick] = useState<Action>(choices[0]?.actions[0] ?? "open");
-  const refresh = useCallback(async () => set(await api.get()), [api]);
+  const refresh = useCallback(async () => {
+    try {
+      set(await api.get());
+    } catch (e) {
+      set(undefined);
+      throw e;
+    }
+  }, [api]);
   useEffect(() => run(refresh), [refresh, run]);
   const execute: Execute = (fn) => {
     run(async () => {
       wait(true);
       notify(false);
       try {
-        await fn();
+        try {
+          await fn();
+        } catch (e) {
+          if (e instanceof Error && e.message === "DENIED") set(undefined);
+          throw e;
+        }
         await refresh();
         notify(true);
       } finally {
@@ -555,38 +625,44 @@ export function PolicyPanel({
           disabled={busy}
           style={{ border: 0, margin: 0, padding: 0, minWidth: 0, overflowWrap: "anywhere" }}
         >
-          <Field label="业务操作">
-            <Select
-              value={cap}
-              onChange={(e) => {
-                pick(e.target.value as Action);
-                notify(false);
-              }}
-            >
-              {choices.map((g) => (
-                <optgroup key={g.name} label={g.name}>
-                  {g.actions.map((k) => (
-                    <option key={k} value={k}>
-                      {names[k]}
-                    </option>
+          {data.management?.policy !== false && (
+            <>
+              <Field label="业务操作">
+                <Select
+                  value={cap}
+                  onChange={(e) => {
+                    pick(e.target.value as Action);
+                    notify(false);
+                  }}
+                >
+                  {choices.map((g) => (
+                    <optgroup key={g.name} label={g.name}>
+                      {g.actions.map((k) => (
+                        <option key={k} value={k}>
+                          {names[k]}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
-                </optgroup>
-              ))}
-            </Select>
-          </Field>
-          <Operation
-            key={cap + data.revision}
-            api={api}
-            execute={execute}
-            cap={cap}
-            data={data}
-            admin={admin}
-            dream={dream}
-          />
+                </Select>
+              </Field>
+              <Operation
+                key={cap + data.revision}
+                api={api}
+                execute={execute}
+                cap={cap}
+                data={data}
+                admin={admin}
+                dream={dream}
+              />
+            </>
+          )}
           {(admin || dream) && (
             <>
-              <Directory api={api} execute={execute} data={data} />
-              <Limits api={api} execute={execute} data={data} admin={admin} />
+              {data.management?.policy && <Directory api={api} execute={execute} data={data} />}
+              {data.management?.quota && (
+                <Limits api={api} execute={execute} data={data} admin={admin} />
+              )}
               <Audit data={data} names={names} />
             </>
           )}

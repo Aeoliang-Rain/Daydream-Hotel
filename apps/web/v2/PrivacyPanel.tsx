@@ -125,7 +125,7 @@ export function resourceAccess(
   async function open(prompt: CloudPrompt) {
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
     if (!native) {
-      const r = await fetch("/client/info", {
+      const r = await fetch("./client/info", {
         redirect: "error",
         credentials: "same-origin",
         cache: "no-store",

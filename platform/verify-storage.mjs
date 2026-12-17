@@ -312,6 +312,8 @@ export async function verifyStorage(args) {
       });
       if (command === "filePart") {
         stoppedUpload = data.id;
+        const report = await rpc("sdkPolicy", {}, "admin");
+        assert.equal(report.dreams.find((d) => d.id === ctx.dream).reserved, 16384);
         const changed = await updateBudget({ uploadBytes: 64 });
         assert.equal(changed.stopped.cancelledUploads, 1);
       }
@@ -333,6 +335,10 @@ export async function verifyStorage(args) {
     /UPLOAD_LIMIT_EXCEEDED/,
   );
   await updateBudget(null);
+  assert.equal(
+    (await rpc("sdkPolicy", {}, "admin")).dreams.find((d) => d.id === ctx.dream).reserved,
+    0,
+  );
   await currentLogin.close();
   console.log(
     "Upload policy: in-flight cap reduction cancels reservation and blocks publication OK",

@@ -22,7 +22,9 @@ const STALE: Fault = Fault(409, "DATA_BASELINE_CHANGED");
 const DISABLED: Fault = Fault(409, "DATA_MAINTENANCE_DISABLED");
 const REVIEW: Fault = Fault(409, "REVIEW_REQUIRED");
 const CORRUPT: Fault = Fault(503, "DATA_CONTENT_DAMAGED");
-const PERMISSIONS: [&str; 5] = ["read", "import", "export", "migrate", "publish"];
+const PERMISSIONS: [&str; 7] = [
+    "read", "import", "export", "migrate", "publish", "policy", "quota",
+];
 const BLOCK: usize = 256 * 1024;
 const MAX: usize = 32 * 1024 * 1024;
 
@@ -192,12 +194,23 @@ impl Access {
         let mut permissions = BTreeSet::new();
         if hours > 0 {
             if t.query_opt(
-                "SELECT 1 FROM traveler WHERE id=$1 AND creator AND enabled FOR SHARE",
+                "SELECT 1 FROM traveler WHERE id=$1 AND creator AND enabled FOR SHARE SKIP LOCKED",
                 &[&actor],
             )
             .await?
             .is_none()
             {
+                // The recipient may be waiting to edit this project while
+                // holding their own account lock. Do not wait in reverse order.
+                if t.query_opt(
+                    "SELECT 1 FROM traveler WHERE id=$1 AND creator AND enabled",
+                    &[&actor],
+                )
+                .await?
+                .is_some()
+                {
+                    return Err(STALE);
+                }
                 return Err(DENIED);
             }
             for p in v["permissions"].as_array().ok_or(BAD)? {
@@ -310,6 +323,22 @@ pub(super) async fn execute(
     if op == "status" {
         return status(t, &a, s.data_key.is_some()).await;
     }
+    if op == "grant" {
+        // Revocation and SDK-only delegation remain available when data
+        // maintenance is disabled. No transfer rights can be added here.
+        if s.data_key.is_none() && v["hours"] != 0 {
+            let list = v["permissions"].as_array().ok_or(BAD)?;
+            if !list.iter().any(|p| p == "policy" || p == "quota")
+                || list
+                    .iter()
+                    .any(|p| !matches!(p.as_str(), Some("read" | "policy" | "quota")))
+            {
+                return Err(DISABLED);
+            }
+        }
+        a.grant(t, v).await?;
+        return status(t, &a, s.data_key.is_some()).await;
+    }
     let key = s.data_key.as_ref().ok_or(DISABLED)?;
     t.execute(
         "DELETE FROM studio_task WHERE dream=$1 AND expires<=clock_timestamp()",
@@ -317,10 +346,6 @@ pub(super) async fn execute(
     )
     .await?;
     let output = match op {
-        "grant" => {
-            a.grant(t, v).await?;
-            status(t, &a, true).await?
-        }
         "begin" => Task::begin(t, &a, v, key).await?,
         _ => {
             let task = Task::load(t, &a, v, key).await?;

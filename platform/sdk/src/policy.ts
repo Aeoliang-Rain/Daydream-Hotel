@@ -12,6 +12,14 @@ export type Action =
   | "e2eeSend"
   | "e2eeRead"
   | "e2eeExport"
+  | "automationAction"
+  | "automationOpen"
+  | "automationRead"
+  | "automationControl"
+  | "automationVisual"
+  | "automationPoint"
+  | "dreamInvoke"
+  | "backgroundMedia"
   | "read"
   | "write"
   | "favorites"
@@ -22,7 +30,7 @@ export type Action =
 export type Mode = "open" | "disabled" | "specified" | "approval";
 export type Subject = "Everyone" | { Person: string } | { Role: string } | { Group: string };
 export type Rule = { who: Subject; effect: "Allow" | "Deny" | "Block" };
-export type Entity = { id: string; name?: string; used: number };
+export type Entity = { id: string; name?: string; used?: number; reserved?: number };
 export type Level = "person" | "dream" | "member";
 export type Quota = { scope: Level; target: string | null; bytes: number; item: number };
 export type Decision = "approved" | "specified" | "rejected" | "revoked";
@@ -56,6 +64,7 @@ export type PermissionView = {
   proposed?: PermissionDecision;
 };
 export type Settings = {
+  management?: { policy: boolean; quota: boolean; owner: boolean };
   directory?: DirectoryEntry[];
   budgets?: { scope: Level; target: string | null; runtime: RuntimeBudget }[];
   targets?: { cap: Action; dream: string; rules: Rule[] }[];

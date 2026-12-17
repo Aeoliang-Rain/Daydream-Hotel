@@ -618,6 +618,38 @@ try {
     await rpc("allowProgram", { ...media, digest: "a".repeat(64) }, "traveler", 409);
     await rpc("allowProgram", media);
     assert.deepEqual((await rpc("open", local)).result, radio.pkg);
+    const admission = await rpc("check", local);
+    const probe = {
+      ...local,
+      epoch: admission.epoch,
+      delegationProbe: { cap: "automationAction", name: "music.pause", version: 1 },
+    };
+    assert.deepEqual((await rpc("check", probe)).result, {
+      allowed: true,
+      cap: "automationAction",
+    });
+    const blocked = async (name, status = 403) =>
+      rpc(
+        "check",
+        { ...probe, delegationProbe: { ...probe.delegationProbe, name } },
+        "traveler",
+        status,
+      );
+    await blocked("music.play");
+    await blocked("undeclared");
+    await rpc("check", { ...probe, epoch: admission.epoch + 1 }, "traveler", 409);
+    await rpc("check", { ...probe, delegationProbe: { cap: "unknown" } }, "traveler", 403);
+    await rpc("check", { ...probe, delegationProbe: { cap: "backgroundMedia" } });
+    let revision = (await rpc("sdkPolicy", {}, "admin")).revision;
+    for (const mode of ["disabled", "open"]) {
+      revision = (
+        await rpc("setSdkPolicy", { cap: "automationAction", rules: [], mode, revision }, "admin")
+      ).revision;
+      await blocked("music.pause", mode === "open" ? 200 : 403);
+    }
+    console.log(
+      "Automation: audience and package scope, undeclared action, stale epoch, capability revocation OK",
+    );
     const available = (await rpc("capabilities", { dream: radio.dream })).available;
     for (const cap of media.allow) assert(available.includes(cap));
     let policy = (await rpc("sdkPolicy", {}, "admin")).revision;

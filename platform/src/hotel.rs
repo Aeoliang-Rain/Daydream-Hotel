@@ -675,6 +675,32 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
                 }
             }
         }
+        if cmd=="check" && let Some(probe)=data.get("delegationProbe") {
+            if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
+            let cap=field(probe,"cap",32)?;
+            if !matches!(cap, "automationAction"|"automationOpen"|"automationRead"|"automationControl"|
+                            "automationVisual"|"automationPoint"|"dreamInvoke"|"backgroundMedia"){
+                return Err(Fault(403,"UNDECLARED_OPERATION"))
+            }
+            control::allowed(t,uid,Some(app),cap).await?;
+            if matches!(cap,"automationAction"|"dreamInvoke") {
+                let name=field(probe,"name",128)?;
+                let audience=if cap=="dreamInvoke"{"dream"}else{"ai"};
+                if !manifest["actions"].as_array().is_some_and(|actions|actions.iter().any(|a|
+                    a["name"]==name && a["version"]==probe["version"] &&
+                    a["audience"].as_array().is_some_and(|items|items.iter().any(|item|item==audience)))){
+                    return Err(Fault(403,"UNDECLARED_OPERATION"))
+                }
+            }
+            if cap=="backgroundMedia"{
+                control::allowed(t,uid,Some(app),"mediaPlayback").await?;
+                if !program::features(&manifest).contains(&"mediaPlayback"){return Err(Fault(403,"UNDECLARED_OPERATION"))}
+            }
+            value=json!({"allowed":true,"cap":cap});
+        } else if cmd=="check" && data["limits"]==true {
+            if data["epoch"] != epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"));}
+            value=control::effective_limits(t,uid,app).await?;
+        }
         if cmd == "studioContent" {
             if data["epoch"] != epoch {
                 return Err(Fault(409, "DATA_GENERATION_CHANGED"));

@@ -46,6 +46,8 @@ export const grants: Record<DataPermission, string> = {
   export: "导出内容",
   migrate: "迁移结构",
   publish: "随迁移发布签名版本",
+  policy: "管理梦境策略",
+  quota: "管理成员额度",
 };
 export const labels = (permissions: DataPermission[]) =>
   permissions.map((k) => grants[k]).join("、");

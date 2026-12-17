@@ -40,6 +40,7 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    web_callbacks: HashMap<&'static str, String>,
     visit_key: Option<ring::hmac::Key>,
     activations: approval::Activations,
     admin_key: Option<String>,
@@ -94,6 +95,13 @@ fn key(g: &Gateway, h: &HeaderMap, handle: &str) -> Res<String> {
         .ok_or_else(deny)?;
     Ok(digest(format!("{k}.{handle}").as_bytes()))
 }
+fn valid_web_callback(raw: &str) -> bool {
+    web_url(raw).is_ok_and(|cb| {
+        cb.scheme() == "https"
+            && cb.as_str() == raw
+            && cb.path().strip_suffix("client/callback").is_some_and(client::valid_web_prefix)
+    })
+}
 async fn grant(
     State(g): State<Shared>,
     h: HeaderMap,
@@ -123,7 +131,23 @@ async fn grant(
     }
     let callback = field("redirect_uri")?;
     let cb = web_url(&callback)?;
-    if cb.path() != "/client/callback" || cb.origin() == url.origin() {
+    let product = ["traveler", "studio", "admin"]
+        .into_iter()
+        .find(|product| {
+            env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
+                .is_ok_and(|value| check(&h, "x-identity-key", &value).is_ok())
+        })
+        .ok_or_else(deny)?;
+    let valid = if p.web.unwrap_or(true) {
+        g.web_callbacks.get(product) == Some(&callback)
+    } else {
+        cb.path() == "/client/callback"
+            && cb.scheme() == "http"
+            && cb.host_str() == Some("127.0.0.1")
+            && cb.port().is_some_and(|p| p >= 1024)
+            && cb.as_str() == callback
+    };
+    if !valid || cb.origin() == url.origin() {
         return Err(deny());
     }
     let mut t = g.tickets.lock().unwrap();
@@ -136,13 +160,6 @@ async fn grant(
         digest(token.as_bytes()),
         Arc::new(Login {
             request: if let (Some(_), Some(instance)) = (&g.visit_key, p.instance) {
-                let product = ["traveler", "studio", "admin"]
-                    .into_iter()
-                    .find(|product| {
-                        env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
-                            .is_ok_and(|value| check(&h, "x-identity-key", &value).is_ok())
-                    })
-                    .ok_or_else(deny)?;
                 Some((instance, product, field("nonce")?))
             } else {
                 None
@@ -561,6 +578,20 @@ pub async fn start() {
     for (i, key) in keys.iter().enumerate() {
         assert!(!keys[..i].contains(key), "identity client keys must differ");
     }
+    let mut web_callbacks = HashMap::new();
+    let mut owners = std::collections::HashSet::new();
+    for product in ["traveler", "studio", "admin"] {
+        let upper = product.to_ascii_uppercase();
+        let name = format!("IDENTITY_WEB_CALLBACK_{upper}");
+        if env::var_os(&name).is_some() {
+            let callback = required(&name);
+            assert!(valid_web_callback(&callback), "invalid {name}");
+            let target = web_url(&callback).unwrap().origin().ascii_serialization();
+            assert!(target != origin && owners.insert(target), "isolate web origins");
+            assert!(env::var_os(format!("IDENTITY_KEY_{upper}")).is_some());
+            web_callbacks.insert(product, callback);
+        }
+    }
     let mut routing = HeaderMap::new();
     if let Ok(name) = env::var("IDENTITY_ROUTE_HEADER") {
         let name = name.to_ascii_lowercase();
@@ -587,6 +618,7 @@ pub async fn start() {
         .build()
         .unwrap();
     let g = Arc::new(Gateway {
+        web_callbacks,
         visit_key: visit::configured(),
         activations: Default::default(),
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),

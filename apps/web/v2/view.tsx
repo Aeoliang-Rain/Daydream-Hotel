@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { afterFormPaint, mobileContext } from "./ArrivalLoad";
 import type { SkyPlayer } from "./scene";
 import "./Arrival.css";
 
@@ -10,6 +11,7 @@ export function Background({ night, motion }: { night: boolean; motion: string }
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas || off) return;
+    canvas.style.visibility = "hidden";
     const reduced = matchMedia("(prefers-reduced-motion:reduce)");
     const connection = (navigator as Navigator & { connection?: NetworkHints }).connection;
     let player: SkyPlayer | undefined;
@@ -17,7 +19,14 @@ export function Background({ night, motion }: { night: boolean; motion: string }
     let live = true;
     let lost = false;
     let loading = false;
+    let scheduled: (() => void) | undefined;
+    const mobile = /Android/i.test(navigator.userAgent);
+    function cancel() {
+      scheduled?.();
+      scheduled = undefined;
+    }
     function stop() {
+      cancel();
       player?.dispose();
       player = undefined;
       if (canvas) canvas.style.visibility = "hidden";
@@ -38,12 +47,33 @@ export function Background({ night, motion }: { night: boolean; motion: string }
         player.play(playing);
         return;
       }
-      if (!playing || loading || document.hidden) return;
+      if (!playing || document.hidden) {
+        cancel();
+        return;
+      }
+      if (loading || scheduled) return;
+      scheduled = afterFormPaint(mobile, load);
+    }
+    function load() {
+      scheduled = undefined;
+      if (!live || !canvas || !playing || staticOnly() || document.hidden) return;
+      let context: WebGL2RenderingContext | undefined;
+      if (mobile) {
+        try {
+          context = mobileContext(canvas) ?? undefined;
+        } catch {
+          context = undefined;
+        }
+        if (!context) {
+          fallback();
+          return;
+        }
+      }
       loading = true;
       void import("./scene")
         .then(({ sky }) => {
           if (!live || !playing || staticOnly() || document.hidden) return;
-          player = sky(canvas, night, fallback);
+          player = sky(canvas, night, fallback, context);
           player.play(true);
           if (!lost) canvas.style.visibility = "visible";
         })

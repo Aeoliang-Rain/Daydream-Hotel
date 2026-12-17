@@ -1,0 +1,30 @@
+{
+  "mode": "allowlist",
+  "directory": "https://entry.example.test:9443",
+  "sites": [
+    {
+      "hotel": "731c7a55-33a2-485e-9191-e3ee687a63ba",
+      "product": "traveler",
+      "label": "云海酒店 · 旅者",
+      "origin": "https://stay.example.test:9443",
+      "path": "/hotel/",
+      "port": 4931
+    },
+    {
+      "hotel": "731c7a55-33a2-485e-9191-e3ee687a63ba",
+      "product": "studio",
+      "label": "云海酒店 · 造梦空间",
+      "origin": "https://studio.example.test:9443",
+      "path": "/studio/",
+      "port": 4932
+    },
+    {
+      "hotel": "731c7a55-33a2-485e-9191-e3ee687a63ba",
+      "product": "admin",
+      "label": "云海酒店 · 管理",
+      "origin": "https://admin.example.test:9443",
+      "path": "/admin/",
+      "port": 4933
+    }
+  ]
+}

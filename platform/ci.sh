@@ -55,6 +55,7 @@ for channel in development stable; do
   node verify.mjs "$dir"
   node check-tunnel.mjs "$dir"
   node check-identity.mjs "$dir"
+  node transfer/check-prefix.mjs "$dir"
   node check-forge.mjs "$dir"
   if [[ "$channel" == development ]]; then
     # Each suite creates a fresh database on the disposable CI service.
@@ -76,6 +77,11 @@ for channel in development stable; do
   printf 'commit=%s\nchannel=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
   tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.2.1-candidate.tar.gz" .
 done
+deploy="$RUNNER_TEMP/deploy-tools"
+mkdir "$deploy"
+cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,routes.disabled.json,routes.example.json} "$deploy/"
+printf 'commit=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
+tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.2.1-candidate.tar.gz" .
 cd "$out"
 sha256sum ./* > SHA256SUMS
 sha256sum -c SHA256SUMS

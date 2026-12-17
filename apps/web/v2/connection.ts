@@ -54,7 +54,7 @@ export async function post(
     if (!token) throw Error("NATIVE_EXPIRED");
     headers.set("X-Native-Session", token.session);
   }
-  const response = await fetch(`/client/${path}`, {
+  const response = await fetch(`./client/${path}`, {
     method: "POST",
     headers,
     redirect: "error",

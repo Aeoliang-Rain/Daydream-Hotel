@@ -20,10 +20,10 @@
 }
 .studioCanvas {
   position: relative;
-  overflow: auto;
+  overflow: hidden;
+  isolation: isolate;
   box-sizing: border-box;
   background: var(--colorNeutralBackground1);
-  padding: 20px;
   margin-inline: auto;
 }
 .studioCanvas[data-type="touch"] button {
@@ -31,7 +31,8 @@
 }
 .studioCanvas .studioCapsule {
   position: absolute;
-  inset-block-start: 8px;
+  z-index: 3;
+  inset-block-start: 12px;
   inset-inline-end: 12px;
   border-radius: var(--borderRadiusCircular);
   width: 72px;
@@ -54,8 +55,50 @@
   border-block-end: 1px solid var(--colorNeutralStroke2);
 }
 
-.studioCanvas[data-full="true"] {
-  padding-block-start: 60px;
+.studioCanvas .studioBody {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 76px 20px 20px;
+  scroll-padding-block: 76px 20px;
+}
+.studioCanvas .studioBody [hidden] {
+  display: none;
+}
+.studioCanvas[data-type="touch"] .studioCapsule {
+  min-height: 48px;
+}
+.studioCanvas[data-notch="true"] .studioCapsule {
+  inset-block-start: 48px;
+}
+.studioCanvas[data-notch="true"] .studioBody {
+  padding-block-start: 112px;
+  scroll-padding-block-start: 112px;
+}
+.studioCanvas[data-gesture="true"] .studioBody {
+  padding-block-end: 40px;
+  scroll-padding-block-end: 40px;
+}
+.studioCanvas[data-notch="true"]:before,
+.studioCanvas[data-gesture="true"]:after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: var(--colorNeutralForeground1);
+  border-radius: var(--borderRadiusCircular);
+}
+.studioCanvas[data-notch="true"]:before {
+  top: 7px;
+  width: 84px;
+  height: 20px;
+}
+.studioCanvas[data-gesture="true"]:after {
+  bottom: 6px;
+  width: 106px;
+  height: 5px;
 }
 .studioCanvas[data-width="240"] {
   width: 240px;

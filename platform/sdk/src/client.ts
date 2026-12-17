@@ -52,7 +52,7 @@ export async function rpc<T>(
   data: unknown = {},
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch("/client/rpc", {
+  const response = await fetch("./client/rpc", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

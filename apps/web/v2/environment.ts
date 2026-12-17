@@ -1,4 +1,5 @@
 import type { Environment, Input, Rect, Snapshot } from "../../../platform/sdk/src/index";
+import { layoutFor, projection } from "./EnvironmentPreview";
 import { hotelReachable, native } from "./connection";
 
 const device = (win: Window) => {
@@ -50,7 +51,7 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
   const actual: Environment = {
     platform: native ? (/Android/i.test(navigator.userAgent) ? "android" : "windows") : "web",
     device: device(win),
-    layout: width < 540 ? "phone" : width < 900 ? "tablet" : "desktop",
+    layout: layoutFor(width),
     mode: doc !== document ? "window" : mode === "fullscreen" ? "fullscreen" : "split",
     input: inputs(win, pen || penSeen.has(doc)),
     density: win.matchMedia(density).matches ? "touch" : "compact",
@@ -64,44 +65,33 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
     visible: !doc.hidden && width > 0 && height > 0 && node.isConnected,
     stage: import.meta.env.DEV ? "debug" : "live",
   };
-  const effective = structuredClone(actual);
-  if (import.meta.env.DEV && doc === document) {
-    const params = new URLSearchParams(location.search);
-    const layout = params.get("layout");
-    const input = params.get("input");
-    const kind = params.get("density");
-    const forced = params.get("mode");
-    if (layout === "phone" || layout === "tablet" || layout === "desktop")
-      effective.device = layout;
-    if (input === "touch" || input === "pointer" || input === "pen") effective.input = [input];
-    if (input === "mixed") effective.input = ["touch", "pointer", "pen"];
-    if (kind === "touch" || kind === "compact") effective.density = kind;
-    if (forced === "split" || forced === "fullscreen" || forced === "window")
-      effective.mode = forced;
-    if (slot?.hasAttribute("data-notch"))
-      effective.safeArea = {
-        ...safeArea,
-        top: Math.max(safeArea.top, 36),
-        bottom: Math.max(safeArea.bottom, 20),
-      };
-    if (["layout", "input", "density", "mode", "insets"].some((k) => params.has(k)))
-      effective.stage = "simulation";
-  }
-  return { actualEnvironment: actual, effectiveEnvironment: effective };
+  const params =
+    import.meta.env.DEV && doc === document
+      ? new URLSearchParams(location.search)
+      : new URLSearchParams();
+  return projection(
+    actual,
+    params,
+    import.meta.env.DEV && doc === document && !!slot?.hasAttribute("data-notch"),
+  );
 }
 
 // Keep a single publisher for this running dream, even across ownerDocument changes.
 export function environment(node: HTMLElement) {
-  let cleanup: (() => void) | undefined;
   let pen = false;
-  let prior = "";
   const current = () => snapshot(node, pen);
   const listen = (send: (s: Snapshot) => void) => {
+    let cleanup: (() => void) | undefined;
+    let prior = "";
     const refresh = () => {
       const s = current();
       const next = JSON.stringify(s);
       if (next === prior) return;
       prior = next;
+      if (import.meta.env.DEV && window.self !== window.top) {
+        const slot = node.closest<HTMLElement>(".dreamSlot");
+        if (slot && slot.dataset.previewEnv !== next) slot.dataset.previewEnv = next;
+      }
       send(s);
     };
     const attach = () => {
@@ -110,6 +100,12 @@ export function environment(node: HTMLElement) {
       const win = doc.defaultView ?? window;
       const slot = node.closest<HTMLElement>(".dreamSlot");
       const observer = new ResizeObserver(refresh);
+      const mutation = new MutationObserver(refresh);
+      if (slot)
+        mutation.observe(slot, {
+          attributes: true,
+          attributeFilter: ["data-mode", "data-notch", "hidden"],
+        });
       observer.observe(slot ?? node);
       const capsule = slot?.querySelector(".capsule");
       if (capsule) observer.observe(capsule);
@@ -130,6 +126,7 @@ export function environment(node: HTMLElement) {
       window.addEventListener("hotel-connection", refresh);
       cleanup = () => {
         observer.disconnect();
+        mutation.disconnect();
         for (const q of query) q.removeEventListener("change", refresh);
         doc.removeEventListener("visibilitychange", refresh);
         doc.removeEventListener("pointerdown", pointer, true);

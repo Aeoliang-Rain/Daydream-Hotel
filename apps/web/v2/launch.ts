@@ -152,7 +152,7 @@ export async function saveShortcut(entry: Listing, me: Account) {
         : "当前系统桌面不支持添加快捷方式。";
     return result.created ? "已在桌面创建快捷方式。" : "已取消创建快捷方式。";
   }
-  const url = new URL("/", location.origin);
+  const url = new URL("./", location.href);
   url.hash = `open=${entry.id}.${await hint(me)}`;
   if (!shortcut.test(url.hash)) throw Error("INVALID_DREAM");
   const file = new Blob([`[InternetShortcut]\r\nURL=${url.href}\r\n`], {

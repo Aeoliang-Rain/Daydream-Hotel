@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID as uuid } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { cloudFunctions, functionApproval } from "./sdk/dist/functions.js";
+import { dream as client, limitsRequest } from "./sdk/dist/index.js";
 import { cloudRecords } from "./sdk/dist/records.js";
 import { signedExample } from "./verify-sessions.mjs";
 
@@ -146,7 +147,24 @@ export async function verifyPolicy(args) {
   const winner = race.findIndex((r) => r.status === "fulfilled");
   assert.notEqual(winner, -1);
   assert.equal(race[1 - winner].reason.message, "SUBSCRIPTION_LIMIT");
+  const liveLimits = async () =>
+    (await call(users[winner])("check", { ...ctx, limits: true })).result;
+  assert.equal(limitsRequest().name, "env.getLimits");
+  assert.equal((await liveLimits()).remainingSubscriptions, 0);
+  assert.equal(
+    (
+      await client({
+        capabilities: () => call(users[0])("capabilities", { dream }),
+      }).env.getLimits()
+    ).remainingSubscriptions,
+    0,
+  );
   await clients[winner].unsubscribe(race[winner].value.cursor);
+  assert.equal((await liveLimits()).remainingSubscriptions, 1);
+  await assert.rejects(
+    call(users[0])("check", { ...ctx, epoch: ctx.epoch + 1, limits: true }),
+    /DATA_GENERATION_CHANGED/,
+  );
   const policy = await rpc("functionPolicy", {}, "admin");
   const changed = await rpc("setFunctionPolicy", { ...policy, enabled: true }, "admin");
   const configs = [];
@@ -173,6 +191,86 @@ export async function verifyPolicy(args) {
   const report = await settings("studio");
   assert(report.audit.some((e) => e.action === "setQuota"));
   assert(!JSON.stringify(report.audit).includes(person));
+  // Delegates can hold either authority, both or neither. Roles,
+  // audit records and storage usage stay in their authorized scope.
+  const maintainer = accounts[1];
+  const subject = users[1];
+  await db.query("UPDATE traveler SET creator=true WHERE id=$1", [maintainer]);
+  const delegate = (cmd, data = {}, status = 200) =>
+    rpc(cmd, { dream, revision, ...data }, "studio", status, subject);
+  const grant = async (permissions) => {
+    const { authority } = await rpc("studioData", { dream, op: "status" }, "studio");
+    return rpc(
+      "studioData",
+      { dream, op: "grant", authority, maintainer, permissions, hours: permissions.length ? 1 : 0 },
+      "studio",
+    );
+  };
+  await delegate("sdkPolicy", {}, 403);
+  const another = (
+    await rpc(
+      "create",
+      {
+        slug: "policyother",
+        title: "其他项目",
+        summary: "委派隔离",
+        category: "生活",
+        source: "https://github.com/example/policyother",
+      },
+      "studio",
+    )
+  ).id;
+  await grant(["quota"]);
+  const quotaView = await delegate("sdkPolicy");
+  assert.deepEqual(quotaView.management, { owner: false, quota: true, policy: false });
+  assert.equal(quotaView.policies, undefined);
+  assert.equal(quotaView.directory, undefined);
+  assert(quotaView.people.find((p) => p.id === principal).used >= 0);
+  assert(quotaView.audit.every((e) => e.action === "setQuota"));
+  await delegate("sdkPolicy", { dream: another }, 403);
+  await delegate("sdkPolicy", { preview: { person: principal, cap } }, 403);
+  await delegate("setMembership", { person: principal, roles: [], groups: [] }, 403);
+  await delegate("setSdkPolicy", { cap, rules: [] }, 403);
+  await delegate("setQuota", { scope: "person", target: person, runtime: null }, 403);
+  const limited = { scope: "member", target: principal, runtime: { functionsPerMinute: 0 } };
+  revision = (await delegate("setQuota", limited)).revision;
+  await grant(["policy"]);
+  const policyView = await delegate("sdkPolicy");
+  assert.deepEqual(policyView.management, { owner: false, quota: false, policy: true });
+  assert.equal(policyView.quotas, undefined);
+  assert.equal(policyView.budgets, undefined);
+  assert.equal(policyView.people.find((p) => p.id === principal).used, undefined);
+  assert(
+    policyView.audit.every((e) => e.action === "setSdkPolicy" || e.action === "setMembership"),
+  );
+  await delegate("setQuota", limited, 403);
+  await delegate("requestAccess", { cap, reason: "for owner" }, 403);
+  await delegate(
+    "studioData",
+    { op: "grant", maintainer: person, permissions: ["quota"], authority: 0, hours: 1 },
+    403,
+  );
+  revision = (
+    await delegate("setSdkPolicy", { cap, rules: [{ who: { Person: principal }, effect: "Deny" }] })
+  ).revision;
+  await assert.rejects(a.list(selection), /POLICY_DENIED/);
+  await grant([], 0);
+  await delegate("setSdkPolicy", { cap, rules: [] }, 403);
+  await assert.rejects(a.list(selection), /POLICY_DENIED/);
+  await rules([], {}, "studio");
+  await budget("member", principal, null, "studio");
+  await grant(["policy", "quota"]);
+  assert((await delegate("sdkPolicy")).management.quota);
+  await db.query(
+    "UPDATE studio_delegate SET expires=clock_timestamp()-interval '1 second' WHERE dream=$1 AND actor=$2",
+    [dream, maintainer],
+  );
+  await delegate("sdkPolicy", {}, 403);
+  await delegate("setQuota", limited, 403);
+  await grant([], 0);
+  console.log(
+    "Delegation: owner-only grants, per-dream policy vs quota, filtered audit, expiry, revocation and no transitive grant OK",
+  );
   const rev = revision;
   const concurrent = await Promise.all(
     ["alpha", "beta"].map((label) =>

@@ -324,7 +324,7 @@ export function History({
     set(undefined);
     requestAnimationFrame(() => heading.current?.focus());
   };
-  async function confirm(choices: Record<string, Choice>) {
+  async function applyRecovery(choices: Record<string, Choice>) {
     if (!review) return;
     const decisions = Object.entries(choices).map(([id, d]) => ({ id, ...d }));
     if (
@@ -365,7 +365,7 @@ export function History({
           busy={busy}
           target={label(review.at)}
           review={review.value}
-          accept={(choices) => action(() => confirm(choices))}
+          accept={(choices) => action(() => applyRecovery(choices))}
           cancel={close}
         />
       ) : (

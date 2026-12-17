@@ -64,10 +64,16 @@ function release(scene: T.Scene) {
 }
 // The canvas is transparent over the bundled day/night gradient. The only input
 // from the surrounding form is its occupied rectangle, never its fields.
-export function sky(canvas: HTMLCanvasElement, night: boolean, onLost: () => void): SkyPlayer {
-  const lite = canvas.clientWidth < 820 || navigator.hardwareConcurrency <= 4;
+export function sky(
+  canvas: HTMLCanvasElement,
+  night: boolean,
+  onLost: () => void,
+  mobile?: WebGL2RenderingContext,
+): SkyPlayer {
+  const lite = !!mobile || canvas.clientWidth < 820 || navigator.hardwareConcurrency <= 4;
   const gl = new T.WebGLRenderer({
     canvas,
+    ...(mobile && { context: mobile }),
     alpha: true,
     antialias: !lite,
     powerPreference: "low-power",
@@ -154,10 +160,11 @@ export function sky(canvas: HTMLCanvasElement, night: boolean, onLost: () => voi
     const cx = span * 0.5;
     const cy = headroom * 0.51;
     camera.setViewOffset(span, safeHeight, span * 0.5 - cx, safeHeight * 0.5 - cy, width, height);
-    const budget = lite ? 600000 : 1850000;
+    const budget = mobile ? 360000 : lite ? 600000 : 1850000;
     const ratio =
       Math.min(devicePixelRatio, lite ? 1 : 1.5, Math.sqrt(budget / (width * height))) * quality;
-    gl.setDrawingBufferSize(width, height, ratio);
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio))
+      gl.setDrawingBufferSize(width, height, ratio);
     if (!playing) paint();
   }
   const resizer = new ResizeObserver(size);
@@ -166,16 +173,17 @@ export function sky(canvas: HTMLCanvasElement, night: boolean, onLost: () => voi
     if (!playing || closed || document.hidden) return;
     frame = requestAnimationFrame(draw);
     const dt = ms - prev;
-    if (prev && dt < (lite ? 1000 / 24 : 1000 / 30) - 1) return;
+    const editing = document.activeElement?.matches("input,textarea,select,[contenteditable=true]");
+    const fps = mobile ? (editing ? 8 : 20) : lite ? 24 : 30;
+    if (prev && dt < 1000 / fps - 1) return;
     // Lower resolution for sustained load rather than skipping across camera keys.
-    if (prev && dt > 67) slow++;
+    if (prev && dt > Math.max(67, 1400 / fps)) slow++;
     else slow = Math.max(0, slow - 1);
-    if (slow >= 20 && quality > 0.65) {
+    if (slow >= (mobile ? 6 : 20) && quality > 0.65) {
       quality *= 0.8;
       slow = 0;
       size();
     }
-    const editing = document.activeElement?.matches("input,textarea,select,[contenteditable=true]");
     if (prev) phase = (phase + Math.min(dt, 100) * 0.001 * (editing ? 0.25 : 1)) % 30;
     prev = ms;
     paint();

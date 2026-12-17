@@ -49,7 +49,15 @@ export async function verifyStudio({
     call("activate", { task, confirm: plan.plan, confirmDream: dream, ...p }, status);
   assert.equal((await call("projects")).length, 2);
   assert.equal((await read()).enabled, true);
-  assert.deepEqual((await read()).permissions, ["read", "import", "export", "migrate", "publish"]);
+  assert.deepEqual((await read()).permissions, [
+    "read",
+    "import",
+    "export",
+    "migrate",
+    "publish",
+    "policy",
+    "quota",
+  ]);
   await call("status", {}, 403, "alice");
   await call(
     "grant",
