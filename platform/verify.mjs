@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import { exerciseFiles } from "./check-files.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
@@ -146,10 +147,24 @@ try {
   await db.query(`SET search_path=${schema}`);
   const url = new URL(dbUrl);
   url.searchParams.set("options", `-csearch_path=${schema}`);
+  writeFileSync(join(root, "daydream.volume"), instance);
+  const useBucket = process.env.TEST_S3_ENDPOINT === "http://127.0.0.1:39614";
+  const files = useBucket
+    ? {
+        FILE_BACKEND: "s3",
+        FILE_S3_ENDPOINT: process.env.TEST_S3_ENDPOINT,
+        FILE_S3_REGION: "garage",
+        FILE_S3_BUCKET: "ddh-qa",
+        FILE_S3_PREFIX: "validation",
+        FILE_S3_ACCESS_KEY: process.env.TEST_S3_ACCESS_KEY,
+        FILE_S3_SECRET_KEY: process.env.TEST_S3_SECRET_KEY,
+      }
+    : { FILE_ROOT: root };
   await run(
     "hotel",
     hotel,
     {
+      ...files,
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
       BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
@@ -221,6 +236,14 @@ try {
   };
   await rpc("write", data, "traveler", 403);
   for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  const health = await fetch(`${hotel}/ready`).then((r) => r.json());
+  assert.deepEqual(health.protocols, [4, 3]);
+  assert.equal(health.manifestVersion, 1);
+  assert.equal(health.protocolVersion, 4);
+  assert.equal((await rpc("me")).version, "0.2.1");
+  assert.deepEqual((await rpc("catalog"))[0].protocols, [4, 3]);
+  await rpc("open", { ...data, manifestVersion: 2 }, "traveler", 409);
+  await rpc("open", { ...data, protocolVersion: 3 }, "traveler", 409);
   assert.deepEqual((await rpc("open", data)).result, manifest);
   assert.equal((await rpc("catalog"))[0].online, 1);
   await rpc("revoke", { dream, cap: "open" });
@@ -396,6 +419,8 @@ try {
   );
   await rpc("delete", { ...data, revision: prior.revision, request: uuid() });
   assert.equal((await rpc("inspect", scope, "admin")).changes, 0);
+  if (!preview)
+    await exerciseFiles({ rpc, data, root, instance, db, backend: useBucket ? "s3" : "local" });
   await db.query("update edition set revoked=true");
   await rpc("read", data, "traveler", 410);
   console.log(

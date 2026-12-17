@@ -1,5 +1,17 @@
-import type { Bridge, Capabilities, Snapshot, Update } from "./index.js";
-export type PackageIdentity = { dream: string; version: string; digest: string; sdk: 3 | 4 };
+import { type FileCommand, fileCommands } from "./files.js";
+import {
+  type Bridge,
+  type Capabilities,
+  type Snapshot,
+  type Update,
+  manifestVersion,
+} from "./index.js";
+export type PackageIdentity = {
+  dream: string;
+  version: string;
+  digest: string;
+  sdk: 1 | 2 | 3 | 4;
+};
 export type Transport = <T>(command: string, data?: unknown) => Promise<T>;
 export function bindHost(
   identity: PackageIdentity,
@@ -9,7 +21,7 @@ export function bindHost(
   restart: () => Promise<void>,
   terminate: () => void,
 ) {
-  const fixed = Object.freeze({ ...identity });
+  const fixed = Object.freeze({ ...identity, protocolVersion: identity.sdk, manifestVersion });
   const events = new Set<(s: Snapshot) => void>();
   const updates = new Set<(u: Update) => void>();
   let snapshot = structuredClone(initial);
@@ -65,9 +77,10 @@ export function bindHost(
       return structuredClone(result);
     },
     restart: renew,
-    async request<T>(cmd: "check" | "read" | "write" | "delete", args: unknown) {
+    async request<T>(cmd: FileCommand | "check" | "read" | "write" | "delete", args: unknown) {
       if (closed || blocked) throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");
-      if (!["check", "read", "write", "delete"].includes(cmd)) throw Error("DENIED");
+      if (![...fileCommands, "check", "read", "write", "delete"].includes(cmd))
+        throw Error("DENIED");
       if (epoch === undefined && cmd !== "check") await bridge.request("check", {});
       if (closed || blocked) throw Error("CLOSED");
       try {

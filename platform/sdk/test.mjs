@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bindHost } from "./dist/host.js";
-import { dream, evaluate } from "./dist/index.js";
+import {
+  dream,
+  evaluate,
+  manifestVersion,
+  protocolVersion,
+  sdkVersion,
+  supportsLibrary,
+  transferQueue,
+} from "./dist/index.js";
 test("live capability reads do not cache limits or survive close", async () => {
   let remaining = 5;
   const h = bindHost(
@@ -57,4 +65,85 @@ test("identity, subscriptions, concurrency, no replay, immediate revocation", as
   h.notify({ state: "VERSION_REVOKED" });
   await assert.rejects(d.records.read("x"), /CLOSED/);
   assert.equal(stopped, 1);
+});
+
+test("a full volume never stalls unrelated messages or retries implicitly", async () => {
+  const queue = transferQueue();
+  const log = [];
+  let full = true;
+  const first = queue.schedule("upload", async () => {
+    log.push("file");
+    if (full) throw Error("STORAGE_FULL");
+    return "ok";
+  });
+  const other = queue.schedule("text", async () => {
+    log.push("message");
+  });
+  await assert.rejects(first, /STORAGE_FULL/);
+  await other;
+  assert.deepEqual(queue.failed(), ["upload"]);
+  assert.deepEqual(log, ["file", "message"]);
+  full = false;
+  assert.equal(await queue.retry("upload"), "ok");
+  assert.deepEqual(log, ["file", "message", "file"]);
+  assert.deepEqual(queue.failed(), []);
+  await assert.rejects(queue.retry("upload"), /UNKNOWN_REQUEST/);
+});
+test("file transfer resumes with the original request and validates downloads", async () => {
+  const calls = [];
+  const payload = new Uint8Array(524289).fill(77);
+  const blob = new Blob([payload], { type: "application/octet-stream" });
+  const buffer = Buffer.from(payload);
+  const { createHash } = await import("node:crypto");
+  const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  let checksum;
+  let corrupt = false;
+  const files = dream({
+    async request(cmd, v) {
+      calls.push(cmd);
+      if (cmd === "fileBegin") {
+        checksum = v.checksum;
+        return { id: "id", received: [0], committed: false };
+      }
+      if (cmd === "filePart") {
+        assert.equal(v.request, "fixed");
+        assert.equal(v.part, 1);
+        assert.equal(v.data, "TQ==");
+        return;
+      }
+      if (cmd === "fileCommit") return;
+      if (cmd === "fileRead") {
+        const piece = buffer.subarray(v.part * 524288, (v.part + 1) * 524288);
+        return {
+          data: piece.toString("base64"),
+          sha256: corrupt ? "0".repeat(64) : hash(piece),
+          checksum,
+          bytes: buffer.length,
+        };
+      }
+      throw Error("unexpected command");
+    },
+  }).files;
+  assert.equal(await files.upload(blob, { name: "data", request: "fixed" }), "id");
+  assert.deepEqual(calls, ["fileBegin", "filePart", "fileCommit"]);
+  const content = [];
+  for await (const part of files.stream("id")) content.push(part);
+  assert.deepEqual(Buffer.concat(content), buffer);
+  corrupt = true;
+  await assert.rejects(files.stream("id").next(), /FILE_CORRUPT/);
+});
+
+test("software, SDK, protocol and manifest compatibility are independent", () => {
+  assert.equal(sdkVersion, "0.4.1");
+  assert.equal(protocolVersion, 4);
+  assert.equal(manifestVersion, 1);
+  const data = { format: "daydream.library/1", sdk: 3 };
+  assert.ok(supportsLibrary(data));
+  assert.ok(supportsLibrary({ ...data, sdk: 4 }));
+  assert.ok(!supportsLibrary({ ...data, sdk: 2 }));
+  assert.ok(supportsLibrary({ ...data, sdk: 2 }, [4, 3, 2]));
+  assert.ok(!supportsLibrary({ ...data, sdk: 5 }, [5]));
+  assert.ok(!supportsLibrary({ ...data, sdk: "0.4.1" }));
+  assert.ok(!supportsLibrary({ ...data, manifestVersion: 2 }));
+  assert.ok(!supportsLibrary({ ...data, protocolVersion: 4 }));
 });

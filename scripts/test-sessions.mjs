@@ -86,20 +86,28 @@ export async function sessions({ send, evaluate, poll }) {
       }
       const selector = `input[type=${type}][name=${type}]`;
       await poll(() => ready(`${selector}:enabled`));
-      await send("Page.bringToFront");
-      await dom(`(() => {
-        const input = document.querySelector('${selector}:enabled');
-        if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
-        input.focus();
-        input.select();
-        return document.activeElement === input;
-      })()`);
-      await send("Input.insertText", { text: value });
-      // Check input delivery without returning any credential to the test logs.
+      // A native authorization navigation may replace the first input during
+      // hydration. Never type into another origin or repeat a form submission.
       const submitted = `document.querySelector('${selector}:enabled')?.form?.querySelector("button[type=submit]:enabled")`;
-      await dom(`document.querySelector('${selector}')?.value.length === ${value.length}`);
-      await sleep(300);
-      await dom(`!!(${submitted})?.offsetWidth`);
+      const delivered = `location.origin === ${JSON.stringify(env.AUTH_ORIGIN)} &&
+        document.querySelector('${selector}:enabled')?.value.length === ${value.length}`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt && (await evaluate(delivered).catch(() => false))) break;
+        await send("Page.bringToFront");
+        await dom(`(() => {
+          if (location.origin !== ${JSON.stringify(env.AUTH_ORIGIN)}) return false;
+          const input = document.querySelector('${selector}:enabled');
+          if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
+          input.focus();
+          input.select();
+          return document.activeElement === input && document.hasFocus();
+        })()`);
+        await send("Input.insertText", { text: value });
+        // Only check delivery, never return field contents in test logs.
+        await sleep(300);
+        if (await evaluate(delivered).catch(() => false)) break;
+      }
+      await dom(`(${delivered}) && !!(${submitted})?.offsetWidth`);
       await evaluate(`(${submitted}).click()`);
     }
   }

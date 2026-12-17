@@ -15,7 +15,7 @@ PRODUCTS = {
 }
 
 
-def package(product, version, web, out, cli):
+def package(product, version, web, out, cli, *, fixture=False):
     name, identifier, binary = PRODUCTS[product]
     preview = version.endswith("-preview")
     base = version.removesuffix("-preview")
@@ -27,14 +27,14 @@ def package(product, version, web, out, cli):
         binary += "-preview"
         # Windows Installer compares only three numeric fields. The preview
         # channel has its own upgrade family and an increasing build counter.
-        run = int(os.environ["GITHUB_RUN_NUMBER"])
+        run = int(os.environ["GITHUB_RUN_NUMBER"]) - int(fixture)
         if not 1 <= run <= 65535:
             raise ValueError("Preview MSI build counter out of range")
         windows_version = f"{base}-{run}"
         msi_version = f"{base.rsplit('.', 1)[0]}.{run}"
 
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
-    stage = target / "installers" / binary
+    stage = target / ("fixture-installers" if fixture else "installers") / binary
     release = stage / "target/release"
     release.mkdir(parents=True)
     exe = release / (binary + ".exe")
@@ -79,5 +79,12 @@ def package(product, version, web, out, cli):
 
 
 if __name__ == "__main__":
-    package(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]),
-            [shutil.which("pnpm.cmd"), "dlx", "@tauri-apps/cli@2.10.0"])
+    cli = [shutil.which("pnpm.cmd"), "dlx", "@tauri-apps/cli@2.10.0"]
+    product, version, web, out = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+    if version not in ("0.2.1", "0.2.1-preview"):
+        raise ValueError("Unexpected version")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        fixtures = Path(os.environ["RUNNER_TEMP"]) / "platform-install-fixtures"
+        fixtures.mkdir(exist_ok=True)
+        package(product, version.replace("0.2.1", "0.2.0"), web, fixtures, cli, fixture=True)
+    package(product, version, web, out, cli)

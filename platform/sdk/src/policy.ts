@@ -1,6 +1,9 @@
 import type { Transport } from "./host.js";
 export type Action =
   | "open"
+  | "fileRead"
+  | "fileUpload"
+  | "fileDelete"
   | "read"
   | "write"
   | "favorites"

@@ -373,7 +373,7 @@ pub async fn start(product: &'static str) {
         app
     };
     let app=app
- .layer(axum::extract::DefaultBodyLimit::max(100*1024))
+ .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
  .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
  .with_state(state);
     serve(

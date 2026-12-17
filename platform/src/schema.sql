@@ -119,4 +119,35 @@ BEGIN
  END IF;
 END
 $$;
+-- File headers and chunks are immutable once committed. A journal entry
+-- controls visibility and reuses the record recovery checkpoint boundary.
+CREATE TABLE IF NOT EXISTS attachment(
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
+ request_id uuid NOT NULL, ledger_key text GENERATED ALWAYS AS ('@file/' || id::text) STORED,
+ bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 1073741824), kind text NOT NULL, name text NOT NULL,
+ record_key text, epoch bigint NOT NULL, expected text NOT NULL,
+ created timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL DEFAULT now()+interval '24 hours',
+ committed timestamptz, cancelled boolean NOT NULL DEFAULT false, UNIQUE(traveler_id,dream_id,request_id)
+);
+CREATE INDEX IF NOT EXISTS attachment_billing ON attachment(dream_id,traveler_id,expires) WHERE committed IS NULL AND NOT cancelled;
+CREATE UNIQUE INDEX IF NOT EXISTS attachment_by_key ON attachment(ledger_key);
+CREATE TABLE IF NOT EXISTS attachment_chunk(
+ file_id uuid REFERENCES attachment, part int NOT NULL CHECK(part BETWEEN -1 AND 2047),
+ hash text NOT NULL, object_key text NOT NULL, bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 524288),
+ PRIMARY KEY(file_id,part)
+);
+CREATE INDEX IF NOT EXISTS chunk_refs ON attachment_chunk(object_key);
+CREATE TABLE IF NOT EXISTS upload_consent(
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, request_id uuid,
+ expires timestamptz NOT NULL DEFAULT now()+interval '1 hour', PRIMARY KEY(traveler_id,dream_id,request_id)
+);
+CREATE OR REPLACE VIEW visible_attachment AS
+ SELECT a.* FROM attachment a JOIN live_record_size l ON l.traveler_id=a.traveler_id
+  AND l.dream_id=a.dream_id AND l.k=a.ledger_key WHERE a.committed IS NOT NULL;
+CREATE OR REPLACE VIEW billed_size AS
+ SELECT traveler_id,dream_id,bytes FROM live_record_size WHERE k NOT LIKE '@file/%'
+ UNION ALL SELECT traveler_id,dream_id,bytes FROM visible_attachment
+ UNION ALL SELECT traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL
+  AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance);
 COMMIT;

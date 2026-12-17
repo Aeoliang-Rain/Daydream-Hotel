@@ -1,4 +1,25 @@
-export const sdkVersion = "4.1.0";
+import { type FileCommand, attachments } from "./files.js";
+export { transferQueue, type Attachment, type UploadOptions } from "./files.js";
+export const sdkVersion = "0.4.1";
+export const protocolVersion = 4;
+export const manifestVersion = 1;
+export const defaultProtocols = Object.freeze([protocolVersion, protocolVersion - 1]);
+export function supportsLibrary(
+  m: Record<string, unknown>,
+  allowed: readonly number[] = defaultProtocols,
+) {
+  const protocol = m.sdk;
+  return (
+    m.format === `daydream.library/${manifestVersion}` &&
+    (m.manifestVersion === undefined || m.manifestVersion === manifestVersion) &&
+    (m.protocolVersion === undefined || m.protocolVersion === protocol) &&
+    typeof protocol === "number" &&
+    Number.isSafeInteger(protocol) &&
+    protocol >= 1 &&
+    protocol <= protocolVersion &&
+    allowed.includes(protocol)
+  );
+}
 export type Layout = "phone" | "tablet" | "desktop";
 export type Mode = "fullscreen" | "split" | "window";
 export type Input = "touch" | "pointer" | "pen";
@@ -73,7 +94,10 @@ export interface Bridge {
   subscribeEnv(handler: (snapshot: Snapshot) => void): () => void;
   capabilities(): Promise<Capabilities>;
   subscribeUpdates(handler: (value: Update) => void): () => void;
-  request<T>(command: "check" | "read" | "write" | "delete", payload: unknown): Promise<T>;
+  request<T>(
+    command: FileCommand | "check" | "read" | "write" | "delete",
+    payload: unknown,
+  ): Promise<T>;
   restart(): Promise<void>;
 }
 export type RecordValue<T> = { revision: number; value: T | null };
@@ -95,6 +119,7 @@ export function dream(b: Bridge) {
           if (v.state === "UPDATE_AVAILABLE") fn(v);
         }),
     },
+    files: attachments(b),
     records: {
       read: <T>(key: string) => b.request<RecordValue<T>>("read", { key }),
       write: <T>(key: string, value: T, revision: number, request: string = crypto.randomUUID()) =>

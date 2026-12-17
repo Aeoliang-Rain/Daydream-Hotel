@@ -13,23 +13,25 @@ import {
   type Snapshot,
   type Update,
   dream,
+  supportsLibrary,
 } from "../../../platform/sdk/src/index";
+import { Attachments } from "./Attachments";
 import { native, rpc } from "./connection";
 import "./runtime.css";
 interface Library {
   format: "daydream.library/1";
-  sdk: 4;
+  sdk: 1 | 2 | 3 | 4;
   version: string;
   books: { title: string; author: string }[];
 }
 export type Opened = { entry: Listing; data: Library; notes: boolean };
 export const supported = (entry: Listing) =>
-  entry.manifest?.format === "daydream.library/1" && entry.manifest.sdk === 4;
+  !!entry.manifest && supportsLibrary(entry.manifest, entry.protocols);
 const identity = (entry: Listing) => ({
   dream: entry.id,
   version: entry.version,
   digest: entry.digest,
-  sdk: 4 as const,
+  sdk: entry.manifest.sdk as Library["sdk"],
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
@@ -37,7 +39,7 @@ export async function start(entry: Listing, notes: boolean) {
   if (
     result.format !== "daydream.library/1" ||
     result.version !== entry.version ||
-    result.sdk !== 4
+    result.sdk !== entry.manifest.sdk
   )
     throw Error("INVALID_PACKAGE");
   return { entry, data: result, notes };
@@ -178,6 +180,7 @@ function LibraryView({
   const [status, tell] = useState("");
   const [pending, wait] = useState(false);
   const [update, notify] = useState<Update | null>(null);
+  const [attachments, expose] = useState<ReturnType<typeof dream>["files"]>();
   const handle = useRef<ReturnType<typeof dream> | null>(null);
   const callbacks = useRef({ quit, renew });
   callbacks.current = { quit, renew };
@@ -201,6 +204,7 @@ function LibraryView({
     );
     const sdk = dream(host.bridge);
     handle.current = sdk;
+    expose(sdk.files);
     const resize = () => host.resize(snapshot(node, node.closest("[data-full=true]") !== null));
     const observer = new ResizeObserver(resize);
     observer.observe(node);
@@ -322,6 +326,7 @@ function LibraryView({
         </>
       )}
       <output>{status}</output>
+      {attachments && <Attachments files={attachments} dreamId={value.entry.id} />}
     </article>
   );
 }

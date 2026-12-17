@@ -9,7 +9,27 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_postgres::{NoTls, Transaction};
 use uuid::Uuid;
+fn protocols(earlier: &str) -> Res<Vec<i32>> {
+    let mut versions = vec![PROTOCOL, PROTOCOL - 1];
+    if !earlier.trim().is_empty() {
+        for token in earlier.split(',') {
+            let v = token
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|v| (1..PROTOCOL - 1).contains(v))
+                .ok_or(Fault(400, "UNSUPPORTED_PROTOCOL"))?;
+            if !versions.contains(&v) {
+                versions.push(v)
+            }
+        }
+    }
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(versions)
+}
 struct Hotel {
+    protocols: Vec<i32>,
+    volume: volume::Volume,
     pool: Pool,
     trusted: Option<Vec<u8>>,
     instance: Uuid,
@@ -70,7 +90,13 @@ pub async fn start() {
     }
     let trusted = builder::trust();
     builder::start(pool.clone(), instance, trusted.as_deref());
+    let volume = volume::Volume::configure(instance)
+        .await
+        .expect("file volume");
     let state = Arc::new(Hotel {
+        protocols: protocols(&env::var("HOTEL_EARLIER_PROTOCOLS").unwrap_or_default())
+            .expect("invalid protocol setting"),
+        volume,
         trusted,
         pool,
         instance,
@@ -92,7 +118,7 @@ pub async fn start() {
         )
         .route("/ready", get(ready))
         .route("/v2", post(api))
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);
     serve(router, "127.0.0.1:4920").await;
 }
@@ -113,7 +139,7 @@ async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
         )
         .await?;
     Ok(Json(
-        json!({"id":s.instance,"sdk":[4],"modes":row.get::<_,Vec<String>>(0),"loginRevision":row.get::<_,i64>(1)}),
+        json!({"id":s.instance,"sdk":s.protocols,"protocolVersion":PROTOCOL,"protocols":s.protocols,"manifestVersion":LIBRARY_MANIFEST,"modes":row.get::<_,Vec<String>>(0),"loginRevision":row.get::<_,i64>(1)}),
     ))
 }
 pub fn id(v: &Value, k: &str) -> Res<Uuid> {
@@ -187,7 +213,7 @@ async fn api(
  result},
  "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
- let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'manifest',jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[]).await?;
+ let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
  list(items)},
  "favorites" if product=="traveler"=>{
  let ids:Vec<Uuid>=serde_json::from_value(data["ids"].clone()).map_err(|_|Fault(400,"INVALID_ID"))?;
@@ -219,7 +245,7 @@ async fn api(
  let h=field(data,"digest",64)?;
  let old:Option<String>=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
  if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
- if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk IN (3,4)",&[&dream,&h]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
+ if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk=ANY($3)",&[&dream,&h,&s.protocols]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
  builder::verify(&t,s.trusted.as_deref(),s.instance,dream,h).await?;
  if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
@@ -228,18 +254,26 @@ async fn api(
  t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
  json!({"digest":h})},
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
+ "fileStorage" if operator=>files::report(&t,&s.volume,data).await?,
  "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id",&[]).await?),
  "checkpoint" if operator=>json!({"point":history::capture(&t,false).await?}),
  "points" if operator||studio=>list(t.query("SELECT jsonb_build_object('id',id,'captured',captured,'locked',locked) FROM checkpoint ORDER BY captured DESC LIMIT 500",&[]).await?),
  "inspect"|"restore" if operator||studio=>{
  if cmd=="restore"&& v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
- history::restore(&t,uid,operator,cmd,data).await?},
+ history::restore(&s.volume,&t,uid,operator,cmd,data).await?},
+ "consentUpload" if product=="traveler"=>{
+ let app=id(data,"dream")?;
+ control::allowed(&t,uid,Some(app),"fileUpload").await?;
+ t.execute("INSERT INTO upload_consent(traveler_id,dream_id,request_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&uid,&app,&id(data,"request")?]).await?;
+ json!({"saved":true})},
  "grant"|"revoke" if product=="traveler"=>{
  let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
- if !matches!(cap,"open"|"read"|"write"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
- if cmd=="grant"{control::allowed(&t,uid,Some(app),cap).await?;t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
+ if !matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
+ if cmd=="grant"{control::allowed(&t,uid,Some(app),cap).await?;t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{if matches!(cap,"open"|"fileUpload"){
+ t.execute("DELETE FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&app]).await?;
+ }t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
+ "fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
  _=>return Err(Fault(403,"DENIED"))
@@ -273,7 +307,19 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
     if row.get::<_, Option<bool>>(3) == Some(true) {
         return Err(Fault(409, "UPDATE_REQUIRED"));
     }
-    if data["version"] != row.get::<_, String>(0) || data["sdk"] != row.get::<_, i32>(1) {
+    let protocol: i32 = row.get(1);
+    if !s.protocols.contains(&protocol)
+        || data.get("protocolVersion").is_some_and(|p| p != protocol)
+    {
+        return Err(Fault(409, "PROTOCOL_INCOMPATIBLE"));
+    }
+    if data
+        .get("manifestVersion")
+        .is_some_and(|m| m != LIBRARY_MANIFEST)
+    {
+        return Err(Fault(409, "MANIFEST_INCOMPATIBLE"));
+    }
+    if data["version"] != row.get::<_, String>(0) || data["sdk"] != protocol {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
     control::allowed(t, uid, Some(app), "open").await?;
@@ -309,12 +355,29 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
         if data["epoch"] != epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }
-        let cap = if cmd == "read" { "read" } else { "write" };
-        if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
-        control::allowed(t, uid, Some(app), cap).await?;
-        value = history::record(t, uid, app, cmd, data).await?;
+        if cmd.starts_with("file") {
+            value = files::execute(t, &s.volume, uid, app, cmd, data, epoch).await?;
+        } else {
+            let cap = if cmd == "read" { "read" } else { "write" };
+            if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
+            control::allowed(t, uid, Some(app), cap).await?;
+            value = history::record(t, uid, app, cmd, data).await?;
+        }
     }
     Ok(
         json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value}),
     )
+}
+
+#[cfg(test)]
+mod protocol_test {
+    use super::*;
+    #[test]
+    fn compatibility() {
+        assert_eq!(protocols("").unwrap(), [4, 3]);
+        assert_eq!(protocols("1, 2,1").unwrap(), [4, 3, 2, 1]);
+        for v in ["0", "3", "4", "5", "0.4.1", "-1", "1,"] {
+            assert!(protocols(v).is_err());
+        }
+    }
 }

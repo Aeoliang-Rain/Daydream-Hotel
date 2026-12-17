@@ -27,6 +27,7 @@ export interface Listing {
   uses: number;
   online: number;
   manifest: Record<string, unknown>;
+  protocols?: number[];
 }
 let generation: string | undefined;
 export function context() {

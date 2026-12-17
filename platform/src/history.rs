@@ -56,7 +56,7 @@ pub async fn record(
 ) -> Res<Value> {
     let k = data["key"]
         .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .filter(|s| !s.is_empty() && !s.starts_with("@file/") && s.len() <= 128)
         .ok_or(Fault(400, "INVALID_KEY"))?;
     let read = cmd == "read";
     if !read {
@@ -121,6 +121,7 @@ pub async fn record(
     Ok(json!({"revision":n}))
 }
 pub async fn restore(
+    volume: &volume::Volume,
     t: &Transaction<'_>,
     actor: Uuid,
     operator: bool,
@@ -174,7 +175,10 @@ pub async fn restore(
     for r in &rows {
         h.update(r.get::<_, i64>(6).to_be_bytes());
         if let Some(d) = r.get::<_, Option<String>>(3) {
-            verified(&d, r.get(4), r.get(5))?;
+            let b = verified(&d, r.get(4), r.get(5))?;
+            if r.get::<_, &str>(2).starts_with("@file/") {
+                files::check_restore(t, volume, r.get(0), r.get(1), r.get(2), &b).await?;
+            }
             h.update(d)
         }
     }

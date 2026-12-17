@@ -4,8 +4,18 @@ use crate::policy::{Principal, Rule, Subject};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 3] = ["open", "read", "write"];
-const OPS: [&str; 8] = [
+const DREAM: [&str; 6] = [
+    "open",
+    "read",
+    "write",
+    "fileRead",
+    "fileUpload",
+    "fileDelete",
+];
+const OPS: [&str; 11] = [
+    "fileRead",
+    "fileUpload",
+    "fileDelete",
     "open",
     "read",
     "write",
@@ -110,12 +120,12 @@ pub async fn manage(
         result["memberships"]=list(t.query("SELECT to_jsonb(m)-'dream' FROM sdk_membership m WHERE dream IS NOT DISTINCT FROM $1 ORDER BY person LIMIT 500",&[&scope]).await?);
         result["quotas"]=list(t.query("SELECT to_jsonb(l) FROM record_limits l WHERE ($1 AND scope<>'member') OR (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND member=l.target)) ORDER BY scope,target LIMIT 500",&[&admin,&scope]).await?);
         result["people"] = if let Some(a) = scope {
-            list(t.query("SELECT jsonb_build_object('id',member,'used',(SELECT coalesce(sum(bytes),0) FROM live_record_size WHERE traveler_id=account AND dream_id=$1)) FROM app_member WHERE dream=$1 ORDER BY member LIMIT 500",&[&a]).await?)
+            list(t.query("SELECT jsonb_build_object('id',member,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE traveler_id=account AND dream_id=$1)) FROM app_member WHERE dream=$1 ORDER BY member LIMIT 500",&[&a]).await?)
         } else {
-            list(t.query("SELECT jsonb_build_object('id',id,'name',name,'used',(SELECT coalesce(sum(bytes),0) FROM live_record_size WHERE traveler_id=u.id)) FROM traveler u ORDER BY name,id LIMIT 500",&[]).await?)
+            list(t.query("SELECT jsonb_build_object('id',id,'name',name,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE traveler_id=u.id)) FROM traveler u ORDER BY name,id LIMIT 500",&[]).await?)
         };
         if admin {
-            result["dreams"]=list(t.query("SELECT jsonb_build_object('id',id,'name',title,'used',(SELECT coalesce(sum(bytes),0) FROM live_record_size WHERE dream_id=d.id)) FROM dream d ORDER BY title,id LIMIT 500",&[]).await?)
+            result["dreams"]=list(t.query("SELECT jsonb_build_object('id',id,'name',title,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE dream_id=d.id)) FROM dream d ORDER BY title,id LIMIT 500",&[]).await?)
         }
         return Ok(result);
     }
@@ -335,6 +345,7 @@ pub async fn allowed(t: &Transaction<'_>, uid: Uuid, app: Option<Uuid>, op: &str
     Ok(())
 }
 pub struct Limit {
+    pub exceeded: bool,
     pub record: i32,
     pub bytes: Option<i64>,
     pub remaining: Option<i64>,
@@ -344,6 +355,7 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
  (scope='person' AND (target IS NULL OR target=$1)) OR (scope='dream' AND (target IS NULL OR target=$2)) OR (scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
  ORDER BY scope,target NULLS LAST",&[&uid,&app]).await?;
     let mut out = Limit {
+        exceeded: false,
         record: 65536,
         bytes: None,
         remaining: None,
@@ -362,7 +374,8 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
     for row in rows {
         let n: i64 = row.get(1);
         let level: String = row.get(0);
-        let used:i64=t.query_one("SELECT coalesce(sum(bytes),0) FROM live_record_size WHERE ($3='dream' OR traveler_id=$1) AND ($3='person' OR dream_id=$2)",&[&uid,&app,&level]).await?.get(0);
+        let used:i64=t.query_one("SELECT coalesce(sum(bytes),0) FROM billed_size WHERE ($3='dream' OR traveler_id=$1) AND ($3='person' OR dream_id=$2)",&[&uid,&app,&level]).await?.get(0);
+        out.exceeded |= used > n;
         let available = (n - used).max(0);
         out.bytes = Some(out.bytes.map_or(n, |x| x.min(n)));
         out.remaining = Some(out.remaining.map_or(available, |x| x.min(available)));
@@ -384,7 +397,7 @@ pub async fn capabilities(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Valu
             Err(Fault(403, reason)) => denied[cap] = json!(reason),
             Err(e) => return Err(e),
             Ok(())
-                if !grants.iter().any(|r| r.get::<_, String>(0) == cap)
+                if (cap != "fileRead" && !grants.iter().any(|r| r.get::<_, String>(0) == cap))
                     || (cap != "open" && !available.contains(&"open")) =>
             {
                 denied[cap] = json!("CONSENT_REQUIRED")

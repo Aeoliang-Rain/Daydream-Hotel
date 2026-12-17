@@ -13,6 +13,9 @@ import {
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
   open: "打开梦境",
+  fileRead: "读取有权访问的附件",
+  fileUpload: "上传附件",
+  fileDelete: "移除附件",
   read: "读取记录",
   write: "写入与删除记录",
   favorites: "整理收藏",
@@ -35,7 +38,7 @@ const decisions = {
   rejected: "已拒绝",
 };
 const groups: { name: string; actions: Action[] }[] = [
-  { name: "梦境 SDK", actions: ["open", "read", "write"] },
+  { name: "梦境 SDK", actions: ["open", "read", "write", "fileRead", "fileUpload", "fileDelete"] },
   { name: "客户端 SDK", actions: ["favorites", "review"] },
   { name: "开发者 SDK", actions: ["create", "queue", "publish"] },
 ];

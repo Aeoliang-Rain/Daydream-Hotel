@@ -9,7 +9,7 @@ import sys
 
 product, version, web, output, lib = sys.argv[1:]
 assert product in ("traveler", "admin")
-assert version in ("2.1.0", "2.1.0-preview")
+assert version in ("0.2.1", "0.2.1-preview")
 preview = version.endswith("-preview")
 package = "top.aeoliang.hotel" + (".admin" if product == "admin" else "") + (".preview" if preview else "")
 label = ("白日梦酒店后台" if product == "admin" else "白日梦酒店") + (" Preview" if preview else "")

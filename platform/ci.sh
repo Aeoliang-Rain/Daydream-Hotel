@@ -17,7 +17,7 @@ node --test platform/sdk/test.mjs
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
 for product in traveler studio admin; do
-  for version in 2.1.0 2.1.0-preview; do
+  for version in 0.2.1 0.2.1-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
@@ -46,9 +46,9 @@ for channel in development stable; do
   done
   node verify.mjs "$dir"
   node check-tunnel.mjs "$dir"
-  cp ../LICENSE README.md identity.md native-tunnel.conf "$dir/"
-  printf 'commit=%s\nchannel=%s\nversion=2.1.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
-  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.1.0-candidate.tar.gz" .
+  cp ../LICENSE README.md identity.md versions.md storage.md native-tunnel.conf "$dir/"
+  printf 'commit=%s\nchannel=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.2.1-candidate.tar.gz" .
 done
 cd "$out"
 sha256sum ./* > SHA256SUMS

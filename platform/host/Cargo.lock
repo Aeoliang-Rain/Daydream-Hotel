@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "daydream-native"
-version = "2.1.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

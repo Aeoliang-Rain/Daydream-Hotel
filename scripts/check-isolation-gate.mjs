@@ -51,7 +51,7 @@ const stepDigests = {
   full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
   windows: "9134e60895f8cc2d01cbe61be291a85c6cf30dd0ec607182bbf2e4731c449ce3",
   android: "389d637c99b7a60fa4c951ae018489f3247a3d97a7fc38bd8300e4abfde0da03",
-  sign: "c4c73c41b07f78e6f4744fe273bab63ecb40b3909ffad5654e481e58a4e33359",
+  sign: "0a7a613fbd89b2c8cbc5b8a6ad7252d25a00ff12e4d0b1bd9aeac0607cd5c75e",
 };
 export function checkWorkflow(data, file = "ci.yml") {
   checkEnv(data, false);

@@ -31,6 +31,8 @@ import {
   client,
 } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
+import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import { StoragePanel } from "./StoragePanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { native, post, rpc } from "./connection";
@@ -51,10 +53,10 @@ const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "�
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
 const title = labels[product];
-const version = import.meta.env.VITE_BUILD_VERSION === "2.1.0-preview" ? "2.1.0-preview" : "2.1.0";
+const version = import.meta.env.VITE_BUILD_VERSION === "0.2.1-preview" ? "0.2.1-preview" : "0.2.1";
 if (!title) throw Error("Unknown product");
 document.title = version.endsWith("preview") ? `${title} Preview` : title;
-const key = `ddh.${product}.notice.2.1.0`;
+const key = `ddh.${product}.notice.0.2.1`;
 const api = client(rpc);
 const dev = developer(rpc);
 const read = (name: string) => {
@@ -171,10 +173,15 @@ function Settings({
           <h2>{account.name}</h2>
           <Accounts me={account} />
           {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
-          <p>当前软件　{title}</p>
+          <p>
+            当前软件　{title} {version}
+          </p>
+          <p>
+            梦境 SDK　{sdkVersion} · 通信协议 {protocolVersion} · 清单格式 {manifestVersion}
+          </p>
           <p>酒店标识　{account.instance}</p>
           <p>
-            构建　{account.version} · {account.channel}
+            酒店服务　{account.version} · {account.channel}
           </p>
           <div>
             <Button onClick={logout}>退出登录</Button>
@@ -492,7 +499,8 @@ function Admin({ run }: { run: Run }) {
           }
         />
       ))}
-      <h2>系统存储</h2>
+      <StoragePanel />
+      <h3>记录历史</h3>
       <p>梦境记录逻辑字节数，含历史版本，未扣除重复数据。</p>
       {usage.map((u) => (
         <div key={u.traveler + u.dream} className="panel">

@@ -18,7 +18,7 @@ struct Book {
 struct Manifest {
     format: String,
     version: String,
-    sdk: u8,
+    sdk: i32,
     books: Vec<Book>,
 }
 fn invalid() -> Fault {
@@ -32,8 +32,8 @@ fn compile(bytes: &[u8]) -> Res<Value> {
         return Err(invalid());
     }
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if m.format != "daydream.library/1"
-        || m.sdk != 4
+    if m.format != format!("daydream.library/{LIBRARY_MANIFEST}")
+        || !(1..=PROTOCOL).contains(&m.sdk)
         || m.books.is_empty()
         || m.books.len() > 100
         || !m
@@ -199,8 +199,8 @@ async fn next(
         Ok(m) => {
             let h = digest(&serde_json::to_vec(&m).map_err(|_| invalid())?);
             let sig = key.sign(&message(instance, app, &rev, &source, &h));
-            let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,4,$4,$5,$6) ON CONFLICT DO NOTHING",
-                &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref()]).await?;
+            let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,$7,$4,$5,$6) ON CONFLICT DO NOTHING",
+                &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref(),&i32::try_from(m["sdk"].as_i64().ok_or(invalid())?).map_err(|_|invalid())?]).await?;
             if added == 1 {
                 result = Some(h);
                 "verified"
@@ -227,6 +227,16 @@ mod tests {
     fn data_only() {
         let sample = include_bytes!("../examples/library/dream.json");
         let mut m = compile(sample).unwrap();
+        m["sdk"] = json!(3);
+        assert_eq!(compile(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
+        for field in [json!(5), json!(0), json!("0.4.1")] {
+            m["sdk"] = field;
+            assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
+        }
+        m["sdk"] = json!(4);
+        m["format"] = json!("daydream.library/2");
+        assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
+        m["format"] = json!("daydream.library/1");
         m["script"] = json!("no");
         assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
         assert!(compile(&[0; 32769]).is_err());

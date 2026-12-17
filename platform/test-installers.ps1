@@ -4,9 +4,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:INSTALLER_RUNNER -ne 'github-hosted'
     throw 'Requires a GitHub-hosted Windows runner'
 }
 $dist = (Resolve-Path 'platform/host/dist').Path
-$old = Get-ChildItem -LiteralPath 'apps/desktop/packages' -Filter 'daydream*.msi'
-if (@($old).Count -ne 1) { throw 'Expected one legacy Windows build' }
-$oldPreview = $old.BaseName -eq 'daydream-preview'
+$fixtures = Join-Path $env:RUNNER_TEMP 'platform-install-fixtures'
 $products = @(
     @('traveler', 'Daydream Hotel', 'daydream-desktop'),
     @('studio', 'Daydream Studio', 'daydream-studio'),
@@ -45,8 +43,8 @@ function Get-ProductEntries([string]$Name) {
 }
 function Test-InstalledHost($item) {
     $entries = @(Get-ProductEntries $item.name)
-    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -notlike '2.*') {
-        throw "Expected exactly one 2.x installation of $($item.name)"
+    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -notlike '0.2.*') {
+        throw "Expected exactly one 0.2.x installation of $($item.name)"
     }
     $stamp = Get-Content -LiteralPath (Join-Path $item.home BUILD)
     $product = Get-Content -LiteralPath (Join-Path $item.home product.txt)
@@ -71,17 +69,22 @@ foreach ($format in 'msi', 'exe') {
                 throw "Expected a clean runner for $name"
             }
             [pscustomobject]@{
-                product = $entry[0]; name = $name; version = "2.1.0$suffix"
+                product = $entry[0]; name = $name; version = "0.2.1$suffix"
                 home = $homeDir; exe = $entry[2] + $suffix + '.exe'
-                file = Join-Path $dist "$($entry[0])-win-x64-2.1.0$suffix.$format"
-                upgrade = $entry[0] -eq 'traveler' -and $preview -eq $oldPreview
+                file = Join-Path $dist "$($entry[0])-win-x64-0.2.1$suffix.$format"
+                fixture = Join-Path $fixtures "$($entry[0])-win-x64-0.2.0$suffix.$format"
             }
         }
     }
-    $legacy = $items | Where-Object upgrade
-    Install-PackageFile ([IO.Path]::ChangeExtension($old.FullName, $format))
-    if (@(Get-ProductEntries $legacy.name | Where-Object DisplayVersion -like '1.*').Count -ne 1) {
-        throw 'The upgrade fixture did not install'
+    foreach ($item in $items) {
+        Install-PackageFile $item.fixture
+        $before = @(Get-ProductEntries $item.name)
+        if ($before.Count -ne 1 -or $before[0].DisplayVersion -notlike '0.2.*') {
+            throw "Upgrade fixture did not install for $($item.name)"
+        }
+        if ((Get-Content -LiteralPath (Join-Path $item.home BUILD))[1] -ne $item.version.Replace('0.2.1', '0.2.0')) {
+            throw "Unexpected starting payload for $($item.name)"
+        }
     }
     foreach ($item in $items) { Install-PackageFile $item.file }
     foreach ($item in $items) { Test-InstalledHost $item }
