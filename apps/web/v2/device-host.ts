@@ -37,7 +37,7 @@ export async function fingerprint(device: Identity) {
 }
 
 // Keep worker handles inside the trusted host. Never add this transport to the dream bridge.
-function operation<T>(account: Account, op: string, generation?: string, args?: unknown) {
+export function operation<T>(account: Account, op: string, generation?: string, args?: unknown) {
   assertAccount(account);
   if (native)
     return post("device", {

@@ -4,6 +4,10 @@ export type Action =
   | "fileRead"
   | "fileUpload"
   | "fileDelete"
+  | "e2eeView"
+  | "e2eeSend"
+  | "e2eeRead"
+  | "e2eeExport"
   | "read"
   | "write"
   | "favorites"
@@ -20,6 +24,15 @@ export type Quota = { scope: Level; target: string | null; bytes: number; item: 
 export type Decision = "approved" | "specified" | "rejected" | "revoked";
 export type Settings = {
   revision: number;
+  readers?: {
+    dream: string;
+    name: string;
+    version: string;
+    source: string;
+    digest: string;
+    current: boolean;
+    approved: boolean;
+  }[];
   self: string;
   modes: { cap: Action; mode: Mode }[];
   access: {
@@ -42,6 +55,8 @@ export function manage(call: Transport, dream?: string) {
     get: () => call<Settings>("sdkPolicy", { dream }),
     set: (revision: number, cap: Action, mode: Mode, rules: Rule[]) =>
       change("setSdkPolicy", revision, { cap, mode, rules }),
+    trustReader: (revision: number, target: string, digest: string, trusted: boolean) =>
+      change("trustReader", revision, { target, cap: "e2eeRead", digest, trusted }),
     request: (revision: number, cap: Action, reason: string) =>
       change("requestAccess", revision, { cap, reason }),
     decide: (revision: number, cap: Action, target: string, status: Decision) =>

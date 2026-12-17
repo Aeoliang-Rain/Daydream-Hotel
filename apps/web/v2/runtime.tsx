@@ -19,10 +19,13 @@ import {
   supportsLibrary,
 } from "../../../platform/sdk/src/index";
 import { Attachments } from "./Attachments";
+import { EncryptionDemo } from "./EncryptionDemo";
+import { useSecureDialog } from "./SecurePanel";
 import { type Detached, Surface, detach } from "./Surface";
 import { post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
 import { type Launcher, type Running, forgetTarget, requested, reserve, scopeOf } from "./launch";
+import { sealedHost } from "./secure-host";
 import "./runtime.css";
 interface Library {
   format: "daydream.library/1";
@@ -30,7 +33,7 @@ interface Library {
   version: string;
   books: { title: string; author: string }[];
 }
-export type Opened = { entry: Listing; data: Library; notes: boolean };
+export type Opened = { entry: Listing; data: Library; notes: boolean; epoch: number };
 export const supported = (entry: Listing) =>
   !!entry.manifest && supportsLibrary(entry.manifest, entry.protocols);
 const identity = (entry: Listing) => ({
@@ -44,14 +47,14 @@ const identity = (entry: Listing) => ({
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
-  const { result } = await rpc<{ result: Library }>("open", identity(entry));
+  const { result, epoch } = await rpc<{ result: Library; epoch: number }>("open", identity(entry));
   if (
     !supportsLibrary({ ...result }, entry.protocols) ||
     result.version !== entry.version ||
     result.sdk !== entry.manifest.sdk
   )
     throw Error("INVALID_PACKAGE");
-  return { entry, data: result, notes };
+  return { entry, data: result, notes, epoch };
 }
 export function Permission({
   entry,
@@ -127,11 +130,14 @@ export function Permission({
   );
 }
 function LibraryView({
+  account,
   value,
   quit,
   renew,
-}: { value: Opened; quit: () => void; renew: () => Promise<void> }) {
+}: { account: Account; value: Opened; quit: () => void; renew: () => Promise<void> }) {
   const ref = useRef<HTMLElement>(null);
+  const launchAccount = useRef(account);
+  const { ui, dialog } = useSecureDialog(account, value.entry, ref);
   const [note, edit] = useState("");
   const [revision, set] = useState<number | null>(null);
   const [status, tell] = useState("");
@@ -159,6 +165,7 @@ function LibraryView({
       () => {
         if (live && !replacing) callbacks.current.quit();
       },
+      sealedHost(launchAccount.current, identity(value.entry), value.epoch, ui),
     );
     const sdk = dream(host.bridge);
     handle.current = sdk;
@@ -216,7 +223,7 @@ function LibraryView({
       trace?.();
       clearInterval(id);
     };
-  }, [value]);
+  }, [value, ui]);
 
   async function save() {
     if (!handle.current || revision === null || pending) return;
@@ -241,7 +248,7 @@ function LibraryView({
     }
   }
   return (
-    <article className="library stack" ref={ref}>
+    <article className="library stack" ref={ref} tabIndex={-1}>
       {update && (
         <div className="panel">
           <p>
@@ -255,6 +262,10 @@ function LibraryView({
         </div>
       )}
       <h2>{value.entry.title}</h2>
+      {dialog}
+      {import.meta.env.DEV && (
+        <EncryptionDemo key={value.entry.digest} api={() => handle.current?.e2ee} />
+      )}
       {value.data.books.map((book, i) => (
         <div className="bookLine" key={String(i) + book.title}>
           <BookOpenRegular />
@@ -726,6 +737,7 @@ export function Workspace({
                   />
                 </section>
                 <LibraryView
+                  account={me}
                   value={t}
                   quit={() => show(id, null)}
                   renew={async () => {

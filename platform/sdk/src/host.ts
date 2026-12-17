@@ -1,3 +1,4 @@
+import type { SealedCommand, SecureRequest } from "./e2ee.js";
 import { type FileCommand, fileCommands } from "./files.js";
 import {
   type Bridge,
@@ -21,6 +22,7 @@ export function bindHost(
   call: Transport,
   restart: () => Promise<void>,
   terminate: () => void,
+  protectedHost?: { request: SecureRequest; dispose: () => void },
 ) {
   const fixed = Object.freeze({
     ...identity,
@@ -37,10 +39,21 @@ export function bindHost(
   let blocked = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let restarting: Promise<void> | undefined;
+  // A launch which receives decrypted material cannot then export it via
+  // ordinary records, uploads, or a different room. Retain this restriction
+  // through revocation and re-authorization until the guest is destroyed.
+  let isolated = false;
+  let disposed = false;
+  const release = () => {
+    if (disposed) return;
+    disposed = true;
+    protectedHost?.dispose();
+  };
   const close = () => {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
+    release();
     events.clear();
     updates.clear();
     terminate();
@@ -60,6 +73,7 @@ export function bindHost(
     last = u.state + u.target;
     if (u.state === "UPDATE_REQUIRED") {
       blocked = true;
+      release();
       timer = setTimeout(() => {
         void renew().catch(() => {});
       }, 30000);
@@ -67,6 +81,28 @@ export function bindHost(
     for (const fn of updates) fn(structuredClone(u));
   }
   const bridge: Bridge = {
+    async secure<T>(cmd: SealedCommand, data: unknown) {
+      if (closed || blocked) throw Error("CLOSED");
+      if (!protectedHost) throw Error("E2EE_UNAVAILABLE");
+      const payload = structuredClone(data);
+      if (
+        isolated &&
+        ![
+          "devices.status",
+          "sessions.watch",
+          "sessions.close",
+          "messages.list",
+          "messages.read",
+          "history.status",
+        ].includes(cmd)
+      )
+        throw Error("PRIVATE_SESSION");
+
+      const value = await protectedHost.request<T>(cmd, payload);
+      if (cmd === "messages.read") isolated = true;
+      if (closed || blocked) throw Error("CLOSED");
+      return structuredClone(value);
+    },
     getEnvSnapshot: () => structuredClone(snapshot),
     subscribeEnv(fn) {
       events.add(fn);
@@ -87,7 +123,9 @@ export function bindHost(
       if (closed || blocked) throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");
       if (![...fileCommands, "check", "read", "write", "delete"].includes(cmd))
         throw Error("DENIED");
+      if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
       if (epoch === undefined && cmd !== "check") await bridge.request("check", {});
+      if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
       if (closed || blocked) throw Error("CLOSED");
       try {
         const response = await call<Update & { result: T }>(cmd, {

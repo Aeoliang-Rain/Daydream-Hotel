@@ -48,7 +48,7 @@ async function unpack(reply: Reply) {
     throw Error("FILE_CORRUPT");
   return bytes;
 }
-export function attachments(b: Bridge) {
+export function attachments(b: Pick<Bridge, "request">) {
   return {
     list: (after?: string) => b.request<Attachment[]>("fileList", { after }),
     remove: (id: string, request: string = crypto.randomUUID()) =>

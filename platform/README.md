@@ -50,7 +50,7 @@ A restore review expires after two minutes. A new review supersedes the previous
 
 ## SDK 0.4.1 access and live record budgets
 
-Use the administration app to control opening dreams, reading records, changing records (including deletion), favorites, reviews, creating projects, submitting builds, publishing, reading files, uploading files and removing files. These eleven operations start open to callers who already meet the other authorization requirements. Each may be disabled, explicitly assigned, approved on request, or open. Changing the mode cancels pending requests and invalidates existing assignments for that operation. Dream operations target a dream. The remaining operations target a traveler. Studio requests build rights even when no project exists. The client exposes requests under account settings. Application owners can tighten dream rules for members of their own project. The operator and the owner use different user identifiers. Roles and groups currently use UUIDs. Assignment to people is explicit. No organization directory synchronization is provided.
+Use the administration app to control opening dreams, reading records, changing records (including deletion), favorites, reviews, creating projects, submitting builds, publishing, reading files, uploading files and removing files. These operations start open to callers who already meet the other authorization requirements. The four encryption operations have separate settings. Protected display and sending require session consent. Plaintext reading and exporting decrypted files are disabled by default. Each may be disabled, explicitly assigned, approved on request, or open. Changing the mode cancels pending requests and invalidates existing assignments for that operation. Dream operations target a dream. The remaining operations target a traveler. Studio requests build rights even when no project exists. The client exposes requests under account settings. Application owners can tighten dream rules for members of their own project. The operator and the owner use different user identifiers. Roles and groups currently use UUIDs. Assignment to people is explicit. No organization directory synchronization is provided.
 
 Use `manage(transport, dreamId?)` from `@daydream/sdk/client` or `@daydream/sdk/developer`. Read `get()` before changing settings. Mutations compare the revision, and rejected writes require reloading before review. Changes are recorded in the hotel audit log. A matching Block overrides every ordinary rule. Within each layer, individual rules take precedence, followed by roles and groups together, then the default. Deny wins ties. Both layers must allow access. Grant checks, activity and data calls recheck policy. An existing grant cannot override a current denial. Revocation, closing, limit queries and logout stay available.
 
@@ -86,3 +86,24 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 在独立的本机临时测试库启动 `node platform/verify.mjs platform/target/debug --preview traveler`，等到 TEST ISSUER 就绪。测试环境需要 Python Playwright 和 Chromium，安装了 Chrome 时也可令 `DDH_TEST_BROWSER=chrome`。另开终端运行 `python platform/check-workspace.py`。只用脚本中的模拟身份。测试会修改临时账号的梦境授权，下载并检查网址快捷方式，运行两份不同的已签名书库，核对原始输入框、端间布局、回并、滚动位置、跨标签防重和写请求数量。按回车关闭预览服务。Windows 在 `platform/host` 运行 `cargo test --locked` 还会在临时目录写入并用系统接口读回快捷方式，测试重复请求、隔离、失败释放及同名文件保护。
 
 上述流程不覆盖外部身份提供方、任意可执行梦境、实体触控设备和跨系统账号恢复。
+
+## 加密会话与附件的验收范围
+
+普通客户端按酒店、旅者、已发布梦境、包摘要、设备和会话分别核验。标准 SDK 对外提供 `sdk.e2ee`。在受信宿主里使用，当前运行包是已签名的数据型书库。调试书库提供验收入口，发行包移除此入口。没有附带聊天梦境。平台尚未通过第三方可执行代码隔离和独立安全审计，测试请使用虚拟身份和合成内容。
+
+| 操作 | 行为 |
+| --- | --- |
+| `devices.status()`、`devices.requestVerification()` | 在旅者档案核对指纹。申请核验后重新查状态。首次登记和新设备的批准是不同步骤。 |
+| `sessions.open(purpose, access)` | 默认受保护展示 `view`。`send` 和 `read` 分开申请。由旅者在宿主界面选择会话，签名确认授权，五分钟内有效。返回本次运行的临时 `ref`。 |
+| `sessions.watch(ref, callback)`、`sessions.close(ref)` | 轮询状态变化，回调只给出是否生效与是否有变化。关闭会话清除本设备在该会话的全部临时许可。 |
+| `messages.list(ref, after)`、`view.mount(ref, after)` | `after` 取上一页最后一项的序号字符串，从 `"0"` 开始，每页至多 20 条。列表不含正文。受保护窗口在本机展示，失去授权或状态复核失败时关闭。 |
+| `view.compose(ref)`、`messages.send(ref, text, id)` | 需要发送许可和逐次确认。前者由宿主接收输入，后者由梦境提供文本和请求 UUID。发送前重新核对设备名单。 |
+| `messages.retry(ref, id)`、`messages.retract(ref, id)` | 显式重试同一条待确认密文。撤回限制后续获取，已被保存的副本可能仍然存在。 |
+| `messages.read(ref, id)` | 仅返回本次会话列表中可核验的文本。明文读取默认禁用，需实例管理员开放能力、单独核准已签名发布包的摘要，并由旅者授权。授权版本可以保存已经取得的内容。宿主在交付明文后限制该次运行的普通读写、附件与额外外发操作。 |
+| `attachments.prepare(ref)` | 在受信界面选择并确认文件，设备分别加密原件和基本缩略图。加密后总大小最多 16 MiB。保留原始文件的元数据。上传时仅暂存，签名消息与文件同时生效。 |
+| `attachments.open(ref, id)` | 传入本页附件消息编号。宿主在本机展示文件信息、图片缩略图和按需生成的大图。Web 可另传 `"export"` 请求导出，须开启独立导出权限并由旅者确认，下载文件带 `.bin` 后缀。原生文件导出尚不可用。 |
+| `history.status(ref, after)` | 核对这一页在本机能解密的消息数并返回下一页游标。缓存上限为 512 条与 1 MiB 中先达到的限制。设备信任恢复不会补齐缺失的历史密钥。`history.requestRecovery()` 只介绍恢复前提，未导入恢复材料时返回未完成。 |
+
+酒店可见会话与成员标识、设备公钥、操作时间、顺序、大小和收发关系。正文与图片在设备处理。密文文件沿用现有存储、保护、额度和回档机制，普通记录及附件接口不能用来读取它们。酒店备份不包含设备私钥。网页依赖可信的同源代码交付。设备被控制、修改宿主程序或使用系统录屏均超出此隔离范围。
+
+先按本页说明构建 SDK、设备模块和服务。在独立测试库运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-reader`。此开关只在测试入口为临时书库核准读取，正常预览保留关闭状态。另开终端运行 `python platform/check-sealed-ui.py`，需安装 Playwright 与 Chromium。可以用 `DDH_TEST_BROWSER=chrome` 选择 Chrome。使用全新临时库复验。检查两台模拟设备、明文读取和展示隔离、请求内容、刷新、图片预览、后台撤权与关闭按钮。另用不带预览参数的集成测试核对签名、批准版本、成员范围、并发重试、撤回和物理清理。

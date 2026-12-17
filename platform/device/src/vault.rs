@@ -8,6 +8,8 @@ use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
+#[path = "mail.rs"]
+mod mail;
 const DOMAIN: &[u8] = b"daydream-device-store-v1\0";
 const MAX_KEYS: usize = 1024;
 const MAX_CHAINS: usize = 256;
@@ -43,6 +45,9 @@ struct Context {
     epoch: String,
     roster: String,
 }
+pub fn channel_identifier(context: &str) -> Result<String> {
+    parse::<Context>(context)?.identifier()
+}
 impl Context {
     // The entire tuple is authenticated as channelEpochId, even when two
     // local apps choose the same session and epoch labels.
@@ -77,6 +82,7 @@ struct Challenge {
 #[wasm_bindgen]
 pub struct DeviceVault {
     identity: Identity,
+    mail: mail::Mail,
     keys: OneTimeKeys,
     last_prekey: u32,
     outgoing: BTreeMap<[u8; 32], Chain>,
@@ -125,6 +131,10 @@ impl DeviceVault {
         Ok(self
             .identity
             .sign(&input(b"daydream-chat-trust-v1\0", &proof)?))
+    }
+    pub fn permit(&self, challenge: &str, approved: &str, now: i64) -> Result<String> {
+        let proof: Consent = parse(challenge)?;
+        proof.sign(&self.identity, &parse::<consent::Scope>(approved)?, now)
     }
     pub fn issue(&mut self, now: i64) -> Result<String> {
         let id = self.last_prekey.checked_add(1).ok_or(Error::Invalid)?;
@@ -232,6 +242,7 @@ impl DeviceVault {
                 put_map(&mut buf, &chain.skipped);
             }
         }
+        self.mail.store(&mut buf);
         let nonce = *random::<12>()?;
         let mut out = nonce.to_vec();
         out.extend(
@@ -294,6 +305,9 @@ impl DeviceVault {
                 require(chains.insert(idx, chain).is_none(), Error::Invalid)?;
             }
         }
+        if !r.0.is_empty() {
+            vault.mail = mail::Mail::load(&mut r)?;
+        }
         require(r.0.is_empty(), Error::Invalid)?;
         Ok(vault)
     }
@@ -302,6 +316,7 @@ impl DeviceVault {
     fn init(identity: Identity) -> Self {
         Self {
             identity,
+            mail: mail::Mail::default(),
             keys: OneTimeKeys::default(),
             last_prekey: 0,
             outgoing: BTreeMap::new(),
@@ -309,7 +324,7 @@ impl DeviceVault {
         }
     }
     fn length(&self) -> Result<usize> {
-        let mut n = 80 + 36 * self.keys.0.len();
+        let mut n = 80 + 36 * self.keys.0.len() + self.mail.size();
         for chain in self.incoming.values().chain(self.outgoing.values()) {
             n += 72 + 36 * chain.skipped.len();
         }

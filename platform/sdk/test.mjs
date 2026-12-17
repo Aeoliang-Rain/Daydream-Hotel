@@ -159,3 +159,60 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
   assert.ok(!supportsLibrary({ ...data, manifestVersion: 2 }));
   assert.ok(!supportsLibrary({ ...data, protocolVersion: 4 }));
 });
+
+test("sealed bridge denies raw RPC, detaches references and disposes pending reads on update", async () => {
+  const setup = (hooks) =>
+    bindHost(
+      { dream: "test", sdk: 4 },
+      {},
+      async () => ({}),
+      async () => {
+        throw Error("transport");
+      },
+      async () => {},
+      () => {},
+      hooks,
+    );
+  const absent = setup();
+  await assert.rejects(dream(absent.bridge).e2ee.sessions.open("example"), /E2EE_UNAVAILABLE/);
+  await assert.rejects(absent.bridge.request("sealed", {}), /DENIED/);
+  absent.close();
+  let release;
+  let disposed = 0;
+  const original = { ref: "one", access: "view", expires: 42 };
+  const h = setup({
+    request: async (cmd, args) => {
+      if (cmd === "sessions.open") {
+        assert.deepEqual(args, { purpose: "example", access: "view" });
+        return original;
+      }
+      assert.equal(cmd, "messages.read");
+      return new Promise((r) => {
+        release = r;
+      });
+    },
+    dispose() {
+      disposed++;
+    },
+  });
+  const sdk = dream(h.bridge);
+  const handle = await sdk.e2ee.sessions.open("example");
+  handle.ref = "forged";
+  assert.equal(original.ref, "one");
+  const pending = sdk.e2ee.messages.read("one", "message");
+
+  h.notify({ state: "UPDATE_REQUIRED", target: "new" });
+  release({ text: "must not be returned" });
+  await assert.rejects(pending, /CLOSED/);
+  h.close();
+  assert.equal(disposed, 1);
+  const opened = setup({ request: async () => ({ text: "approved" }), dispose() {} });
+  const readable = dream(opened.bridge);
+  assert.deepEqual(await readable.e2ee.messages.read("one", "message"), { text: "approved" });
+  await assert.rejects(readable.e2ee.messages.send("one", "text"), /PRIVATE_SESSION/);
+  await assert.rejects(readable.records.write("leak", "text", 1), /PRIVATE_SESSION/);
+  await assert.rejects(readable.files.list(), /PRIVATE_SESSION/);
+  await assert.rejects(readable.e2ee.attachments.prepare("one"), /PRIVATE_SESSION/);
+  await assert.rejects(readable.e2ee.sessions.open("body in purpose"), /PRIVATE_SESSION/);
+  opened.close();
+});

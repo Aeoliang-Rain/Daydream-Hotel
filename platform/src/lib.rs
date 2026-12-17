@@ -8,6 +8,7 @@ mod forge;
 mod protection;
 mod reclamation;
 mod seals;
+mod secure;
 #[path = "../tls_channel.rs"]
 mod tls_channel;
 mod volume;

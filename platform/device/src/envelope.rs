@@ -198,6 +198,7 @@ impl Envelope {
         roster: &str,
     ) -> Result<()> {
         self.info.matches(sender, recipient, epoch, roster)?;
+        decode::<32>(&self.enc_base64)?;
         let cipher = bounded(&self.sealed_chain_key_base64, 1024)?;
         require(
             hash(&cipher) == self.sealed_chain_key_sha256,

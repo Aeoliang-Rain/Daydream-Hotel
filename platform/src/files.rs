@@ -154,7 +154,10 @@ async fn begin(
         None
     } else {
         let k = text(&v["recordKey"], 128)?;
-        if k.starts_with("@file/") || !readable(t, user, app, k).await? {
+        if k.starts_with("@file/")
+            || k.starts_with("@sealed/")
+            || !readable(t, user, app, k).await?
+        {
             return Err(DENY);
         }
         Some(k)
@@ -361,6 +364,20 @@ pub async fn execute(
         _ => "fileUpload",
     };
     control::allowed(t, user, Some(app), cap).await?;
+    // Even regular upload/read grants cannot address an encrypted room object.
+    if cmd != "fileList" {
+        let staged = if cmd == "fileBegin" {
+            let request = id(v, "request")?;
+            t.query_opt("SELECT 1 FROM attachment a JOIN secure_media m ON a.id=m.file_id WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.request_id=$3",&[&user,&app,&request]).await?
+        } else {
+            let file = id(v, "id")?;
+            t.query_opt("SELECT 1 FROM secure_media WHERE file_id=$1", &[&file])
+                .await?
+        };
+        if staged.is_some() {
+            return Err(MISSING);
+        }
+    }
     if cmd == "fileRead" {
         return fetch(t, disk, user, app, v).await;
     }
@@ -371,7 +388,7 @@ pub async fn execute(
         } else {
             id(v, "after")?
         };
-        let rows=t.query("SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,'checksum',a.expected,'recordKey',a.record_key,'created',a.committed) FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3 AND (a.record_key IS NULL OR ($4 AND EXISTS(SELECT 1 FROM live_record_size l WHERE l.traveler_id=$1 AND l.dream_id=$2 AND l.k=a.record_key))) ORDER BY a.id LIMIT 100",&[&user,&app,&cursor,&inherit]).await?;
+        let rows=t.query("SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,'checksum',a.expected,'recordKey',a.record_key,'created',a.committed) FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3 AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id) AND (a.record_key IS NULL OR ($4 AND EXISTS(SELECT 1 FROM live_record_size l WHERE l.traveler_id=$1 AND l.dream_id=$2 AND l.k=a.record_key))) ORDER BY a.id LIMIT 100",&[&user,&app,&cursor,&inherit]).await?;
         return Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()));
     }
     let request = id(v, "request")?;
@@ -393,6 +410,18 @@ pub async fn execute(
     if cmd == "fileBegin" {
         return begin(t, disk, user, app, v, epoch).await;
     }
+    upload(t, disk, user, app, cmd, v, epoch).await
+}
+async fn upload(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    user: Uuid,
+    app: Uuid,
+    cmd: &str,
+    v: &Value,
+    epoch: i64,
+) -> Res<Value> {
+    let request = id(v, "request")?;
     let file = id(v, "id")?;
     let row=t.query_opt("SELECT id,bytes,kind,expected,epoch,committed IS NOT NULL,cancelled OR expires<=now(),record_key FROM attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3 AND request_id=$4 FOR UPDATE",&[&file,&user,&app,&request]).await?.ok_or(MISSING)?;
     if row.get::<_, i64>(4) != epoch {
@@ -436,6 +465,78 @@ pub async fn execute(
     Ok(json!({"received":part}))
 }
 
+pub struct PrivateFile<'a> {
+    pub disk: &'a Volume,
+    pub user: Uuid,
+    pub app: Uuid,
+    pub device: Uuid,
+    pub room: Uuid,
+    pub epoch: i64,
+}
+impl PrivateFile<'_> {
+    pub async fn stage(&self, t: &Transaction<'_>, cmd: &str, v: &Value) -> Res<Value> {
+        control::allowed(t, self.user, Some(self.app), "fileUpload").await?;
+        if cmd == "fileBegin" {
+            if v["kind"] != "application/ciphertext"
+                || v["name"] != "sealed.bin"
+                || !v["recordKey"].is_null()
+                || !(43..=16777216).contains(&v["bytes"].as_i64().ok_or(BAD)?)
+            {
+                return Err(BAD);
+            }
+            let request = id(v, "request")?;
+            // Never convert an existing ordinary file or reuse a different room's reservation.
+            if let Some(row)=t.query_opt("SELECT m.room,m.sender FROM attachment a LEFT JOIN secure_media m ON a.id=m.file_id
+         WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.request_id=$3 FOR UPDATE OF a",&[&self.user,&self.app,&request]).await?
+        && (row.get::<_,Option<Uuid>>(0)!=Some(self.room)||row.get::<_,Option<Uuid>>(1)!=Some(self.device)){return Err(CONFLICT)}
+            let result = begin(t, self.disk, self.user, self.app, v, self.epoch).await?;
+            let file = id(&result, "id")?;
+            t.execute("INSERT INTO secure_media(file_id,room,sender) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&file,&self.room,&self.device]).await?;
+            return Ok(result);
+        }
+        let file = id(v, "id")?;
+        let request = id(v, "request")?;
+        if t.query_opt("SELECT 1 FROM secure_media m JOIN attachment a ON a.id=m.file_id WHERE m.file_id=$1 AND m.sender=$2 AND m.room=$3 AND m.message IS NULL AND a.request_id=$4 AND a.epoch=$5 AND NOT a.cancelled AND a.expires>clock_timestamp() FOR UPDATE OF m",&[&file,&self.device,&self.room,&request,&self.epoch]).await?.is_none(){return Err(MISSING)}
+        // Publish only when the signed message commits. The client can retry until then.
+        if cmd == "fileCommit" {
+            return Ok(json!({"staged":true}));
+        }
+        if !matches!(cmd, "filePart" | "fileAbort") {
+            return Err(DENY);
+        }
+        upload(t, self.disk, self.user, self.app, cmd, v, self.epoch).await
+    }
+    pub async fn commit(&self, t: &Transaction<'_>, file: Uuid, sequence: i64) -> Res<()> {
+        control::allowed(t, self.user, Some(self.app), "fileUpload").await?;
+        let row=t.query_opt("SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key FROM secure_media m JOIN attachment a ON a.id=m.file_id WHERE m.file_id=$1 AND m.sender=$2 AND m.room=$3 AND m.message IS NULL AND a.traveler_id=$4 AND a.dream_id=$5 AND a.epoch=$6 AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp() FOR UPDATE OF m,a",&[&file,&self.device,&self.room,&self.user,&self.app,&self.epoch]).await?.ok_or(MISSING)?;
+        publish(t, self.disk, self.user, self.app, &row).await?;
+        t.execute(
+            "UPDATE secure_media SET message=$2 WHERE file_id=$1",
+            &[&file, &sequence],
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn read(&self, t: &Transaction<'_>, v: &Value, since: i64) -> Res<Value> {
+        control::allowed(t, self.user, Some(self.app), "fileRead").await?;
+        let file = id(v, "id")?;
+        let msg = id(v, "message")?;
+        let row=t.query_opt("SELECT d.traveler_id FROM secure_media f JOIN secure_message m ON m.n=f.message
+      JOIN device_identity d ON d.id=m.sender AND d.state='trusted'
+      JOIN live_record_size l ON l.traveler_id=d.traveler_id AND l.dream_id=$3 AND l.k=m.ledger_key
+      WHERE f.file_id=$1 AND m.room=$2 AND m.n>$4 AND NOT m.retracted AND m.message_id=$5
+      AND (m.sender=$6 OR EXISTS(SELECT 1 FROM secure_envelope e WHERE e.channel=m.channel AND e.sender=m.sender AND e.recipient=$6))",
+      &[&file,&self.room,&self.app,&since,&msg,&self.device]).await?.ok_or(MISSING)?;
+        fetch(
+            t,
+            self.disk,
+            row.get(0),
+            self.app,
+            &json!({"id":file,"part":index(v)?}),
+        )
+        .await
+    }
+}
 pub async fn check_restore(
     t: &Transaction<'_>,
     disk: &Volume,

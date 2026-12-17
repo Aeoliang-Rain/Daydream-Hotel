@@ -270,4 +270,60 @@ CREATE TABLE IF NOT EXISTS device_recovery(
   device_id uuid NOT NULL REFERENCES device_identity, revision bigint NOT NULL,
   requested timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL
 );
+
+-- Room membership and immutable delivery metadata are distinct from the
+-- versioned ciphertext journal. A restore must never roll back device trust,
+-- consumed one-time keys, sender counters or a withdrawn consent.
+CREATE TABLE IF NOT EXISTS secure_reader (
+ dream uuid NOT NULL, package text NOT NULL, actor uuid NOT NULL REFERENCES traveler,
+ changed timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(dream,package),
+ FOREIGN KEY(dream,package) REFERENCES edition(dream_id,digest)
+);
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeExport','disabled','[]') ON CONFLICT DO NOTHING;
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeRead','disabled','[]') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS secure_room(
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), dream uuid NOT NULL REFERENCES dream,
+ owner uuid NOT NULL REFERENCES traveler, revision bigint NOT NULL DEFAULT 1,
+ created timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS edits bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS owned_rooms ON secure_room(owner,dream);
+CREATE TABLE IF NOT EXISTS secure_member(
+ room uuid NOT NULL REFERENCES secure_room, account uuid NOT NULL REFERENCES traveler,
+ admitted boolean NOT NULL DEFAULT false, since bigint NOT NULL DEFAULT 0,
+ PRIMARY KEY(room,account)
+);
+CREATE INDEX IF NOT EXISTS secure_memberships ON secure_member(account,room);
+CREATE TABLE IF NOT EXISTS secure_consent(
+ room uuid NOT NULL REFERENCES secure_room, device uuid NOT NULL REFERENCES device_identity,
+ permission text NOT NULL CHECK(permission IN ('e2eeView','e2eeRead','e2eeSend')),
+ challenge jsonb, ticket_hash text, expires timestamptz NOT NULL,
+ package text NOT NULL, generation bigint NOT NULL, policy bigint NOT NULL,
+ PRIMARY KEY(room,device,permission), CHECK((challenge IS NULL)<>(ticket_hash IS NULL))
+);
+CREATE TABLE IF NOT EXISTS secure_prekey(
+ device uuid NOT NULL REFERENCES device_identity, number bigint NOT NULL,
+ payload jsonb NOT NULL, expires timestamptz NOT NULL,
+ PRIMARY KEY(device,number)
+);
+ALTER TABLE device_identity ADD COLUMN IF NOT EXISTS highest_prekey bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS secure_envelope(
+ room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL,
+ sender uuid NOT NULL REFERENCES device_identity, recipient uuid NOT NULL REFERENCES device_identity,
+ number bigint NOT NULL, payload jsonb NOT NULL,
+ PRIMARY KEY(channel,sender,recipient), UNIQUE(recipient,number)
+);
+CREATE TABLE IF NOT EXISTS secure_message(
+ n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL, context jsonb NOT NULL,
+ sender uuid NOT NULL REFERENCES device_identity, step bigint NOT NULL,
+ message_id uuid NOT NULL, packet_hash text NOT NULL, ledger_key text UNIQUE NOT NULL,
+ retracted boolean NOT NULL DEFAULT false, created timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(channel,sender,step), UNIQUE(sender,message_id)
+);
+CREATE TABLE IF NOT EXISTS secure_media(
+ file_id uuid PRIMARY KEY REFERENCES attachment,room uuid NOT NULL REFERENCES secure_room,
+ sender uuid NOT NULL REFERENCES device_identity, message bigint UNIQUE REFERENCES secure_message
+);
+CREATE INDEX IF NOT EXISTS secure_timeline ON secure_message(room,n);
 COMMIT;

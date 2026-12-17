@@ -93,6 +93,30 @@ function perform(device, op, args) {
   const ctx = JSON.stringify(args.context);
   const sender = JSON.stringify(args.sender);
   switch (op) {
+    case "permit":
+      return device.permit(JSON.stringify(args.challenge), JSON.stringify(args.approved), now);
+    case "prepare":
+      return JSON.parse(
+        device.prepare(
+          ctx,
+          JSON.stringify(args.recipients),
+          args.messageId,
+          args.text,
+          now,
+          args.file,
+        ),
+      );
+    case "delivery":
+      return JSON.parse(device.delivery(ctx, args.messageId, false));
+    case "settle":
+      return device.delivery(ctx, args.messageId, true);
+    case "reopen":
+      return device.reopen(
+        ctx,
+        sender,
+        JSON.stringify(args.envelope ?? null),
+        JSON.stringify(args.message),
+      );
     case "attest":
       return device.attest(
         JSON.stringify(args.challenge),

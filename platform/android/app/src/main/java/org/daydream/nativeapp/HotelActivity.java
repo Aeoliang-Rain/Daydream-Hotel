@@ -27,7 +27,7 @@ public final class HotelActivity extends Activity {
     // Only called by the Rust host via JNI. Never exposed to JavaScript.
     private static byte[] deviceSeal(String label, int action, byte[] data) {
         try {
-            if (!label.matches("[0-9a-f]{64}") || data.length > 65536) return null;
+            if (!label.matches("[0-9a-f]{64}") || data.length > 5*1024*1024) return null;
             String alias="ddh.device.v1."+label;
             KeyStore store=KeyStore.getInstance("AndroidKeyStore");
             store.load(null);

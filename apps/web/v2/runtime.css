@@ -236,3 +236,49 @@
 .hotelPane[data-width="auto"] {
   width: 100%;
 }
+
+/* Private content stays in the host document's modal top layer, including
+   when a guest is detached or an authorization expires in a background tab. */
+.privateView {
+  box-sizing: border-box;
+  margin: auto;
+  border: 1px solid var(--colorNeutralStroke2);
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+  border-radius: var(--borderRadiusXLarge);
+  box-shadow: var(--shadow64);
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  padding: clamp(16px, 5vw, 24px);
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+.privateView::backdrop {
+  background: var(--colorBackgroundOverlay);
+}
+.privateView[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.privateView h2 {
+  margin: 0;
+}
+.privateBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+}
+.privateBody p {
+  margin: 0 0 12px;
+}
+.privateActions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.privateView :is(input, textarea) {
+  user-select: text;
+}

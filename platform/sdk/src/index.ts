@@ -1,3 +1,5 @@
+import { type SecureRequest, encryption } from "./e2ee.js";
+export type { Access, Session, Summary, DeviceState, Completion, Change } from "./e2ee.js";
 import { type FileCommand, attachments } from "./files.js";
 export { transferQueue, type Attachment, type UploadOptions } from "./files.js";
 export const sdkVersion = "0.4.1";
@@ -103,6 +105,7 @@ export interface Update {
   deadline: number | null;
 }
 export interface Bridge {
+  secure?: SecureRequest;
   getEnvSnapshot(): Snapshot;
   subscribeEnv(handler: (snapshot: Snapshot) => void): () => void;
   capabilities(): Promise<Capabilities>;
@@ -132,6 +135,7 @@ export function dream(b: Bridge) {
           if (v.state === "UPDATE_AVAILABLE") fn(v);
         }),
     },
+    e2ee: encryption(b),
     files: attachments(b),
     records: {
       read: <T>(key: string) => b.request<RecordValue<T>>("read", { key }),

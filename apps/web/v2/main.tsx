@@ -1008,7 +1008,14 @@ function Hotel() {
   );
 }
 async function start() {
+  // Keep interactive controls off-screen while the bundled CJK font is still blank.
+  const typeface = document.fonts.load('400 16px "DDH Sans"', "白日梦酒店").catch(() => []);
+  const ready = Promise.race([
+    typeface,
+    new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
+  ]);
   if (native) preferences = await post("preferences").catch(() => ({}));
+  await ready;
   createRoot(document.getElementById("root")!).render(<Hotel />);
 }
 void start();

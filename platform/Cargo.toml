@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+daydream-device={path="device"}
 semver = "1"
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg","png","webp"] }

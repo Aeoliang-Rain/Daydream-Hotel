@@ -86,11 +86,13 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
         .open(path.with_extension("lock"))
         .map_err(|_| ())?;
     guard.try_lock().map_err(|_| ())?;
-    let vault = match File::open(&path) {
+    let mut vault = match File::open(&path) {
         Ok(file) => {
             let mut data = Vec::new();
-            file.take(65537).read_to_end(&mut data).map_err(|_| ())?;
-            if data.len() > 65536 {
+            file.take(5 * 1024 * 1024 + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| ())?;
+            if data.len() > 5 * 1024 * 1024 {
                 return Err(());
             }
             decode(&crypt(label, false, &data)?)?
@@ -117,31 +119,75 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
     if v["generation"] != identity["deviceId"] {
         return Err(());
     }
-    match op {
+    let args = &v["args"];
+    let text = |name: &str| args[name].as_str().ok_or(());
+    let ctx = || args["context"].to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ())?
+        .as_secs() as i64;
+    fn parse(wire: Result<String, daydream_device::Error>) -> Safe<Value> {
+        serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())
+    }
+    let result = match op {
         "attest" => {
-            let args = &v["args"];
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| ())?
-                .as_secs();
-            vault
+            return vault
                 .attest(
                     &args["challenge"].to_string(),
-                    args["action"].as_str().ok_or(())?,
+                    text("action")?,
                     &args["target"].to_string(),
-                    now as i64,
+                    now,
                 )
                 .map(Value::String)
-                .map_err(|_| ())
+                .map_err(|_| ());
         }
+        "permit" => {
+            return vault
+                .permit(
+                    &args["challenge"].to_string(),
+                    &args["approved"].to_string(),
+                    now,
+                )
+                .map(Value::String)
+                .map_err(|_| ());
+        }
+        "issue" => parse(vault.issue(now))?,
+        "prepare" => parse(vault.prepare(
+            &ctx(),
+            &args["recipients"].to_string(),
+            text("messageId")?,
+            text("text")?.to_string(),
+            now,
+            args["file"].as_str().map(str::to_owned),
+        ))?,
+        "delivery" => return parse(vault.delivery(&ctx(), text("messageId")?, false)),
+        "settle" => {
+            vault
+                .delivery(&ctx(), text("messageId")?, true)
+                .map_err(|_| ())?;
+            Value::Null
+        }
+        "reopen" => Value::String(
+            vault
+                .reopen(
+                    &ctx(),
+                    &args["sender"].to_string(),
+                    &args["envelope"].to_string(),
+                    &args["message"].to_string(),
+                )
+                .map_err(|_| ())?,
+        ),
         "clear" => {
             fs::remove_file(path).map_err(|_| ())?;
             #[cfg(target_os = "android")]
             crate::android::erase(label)?;
-            Ok(Value::Null)
+            return Ok(Value::Null);
         }
-        _ => Err(()),
-    }
+        _ => return Err(()),
+    };
+    // Advance the ratchet, consumed keys and durable outbox in a single replacement.
+    create(&path, label, &vault)?;
+    Ok(result)
 }
 
 async fn read_account(c: &Connection, cmd: &str) -> Outcome<Value> {
@@ -173,7 +219,18 @@ pub(super) async fn handle(
     if s.product != "traveler"
         || !matches!(
             v["op"].as_str(),
-            Some("create" | "status" | "clear" | "attest")
+            Some(
+                "create"
+                    | "status"
+                    | "clear"
+                    | "attest"
+                    | "permit"
+                    | "issue"
+                    | "prepare"
+                    | "delivery"
+                    | "settle"
+                    | "reopen"
+            )
         )
     {
         return Err(bad());

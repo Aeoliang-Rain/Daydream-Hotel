@@ -88,7 +88,7 @@ struct Text {
 impl Text {
     fn pad(&self) -> Result<Zeroizing<Vec<u8>>> {
         require(
-            self.kind == "text" && self.markdown.len() <= 16384,
+            matches!(self.kind.as_str(), "text" | "media") && self.markdown.len() <= 16384,
             Error::Invalid,
         )?;
         let mut plain = Zeroizing::new(Vec::with_capacity(MAX));
@@ -121,9 +121,12 @@ impl Message {
                 && self.channel_epoch_id == epoch
                 && self.sender_device_id == d.device_id
                 && label(&self.client_msg_id)
-                && self.envelope_kind == "text"
                 && self.card_local_app_uuid.is_none()
-                && self.media_ids.is_empty(),
+                && match (self.envelope_kind.as_str(), self.media_ids.as_slice()) {
+                    ("text", []) => true,
+                    ("media", [file]) => label(file),
+                    _ => false,
+                },
             Error::Untrusted,
         )?;
         Ok(json!({
@@ -155,8 +158,20 @@ impl Message {
         markdown: String,
         iv: [u8; 12],
     ) -> Result<Self> {
+        Self::seal_payload(owner, chain, epoch, id, markdown, iv, None)
+    }
+    pub(super) fn seal_payload(
+        owner: &Identity,
+        chain: &mut Chain,
+        epoch: &str,
+        id: &str,
+        markdown: String,
+        iv: [u8; 12],
+        file: Option<String>,
+    ) -> Result<Self> {
+        let kind = if file.is_some() { "media" } else { "text" };
         let plain = Text {
-            kind: "text".into(),
+            kind: kind.into(),
             markdown,
         }
         .pad()?;
@@ -165,9 +180,9 @@ impl Message {
             sender_device_id: owner.device.device_id.clone(),
             chain_step: chain.step,
             client_msg_id: id.into(),
-            envelope_kind: "text".into(),
+            envelope_kind: kind.into(),
             card_local_app_uuid: None,
-            media_ids: Vec::new(),
+            media_ids: file.into_iter().collect(),
             iv_base64: encode(iv),
             padded_ciphertext_base64: String::new(),
             ciphertext_sha256: String::new(),
@@ -190,7 +205,11 @@ impl Message {
         out.signature_base64 = owner.sign(&out.signed(&aad)?);
         Ok(out)
     }
+    pub fn verify(&self, d: &Device, epoch: &str) -> Result<()> {
+        self.verified(d, epoch).map(drop)
+    }
     fn verified(&self, d: &Device, epoch: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        decode::<12>(&self.iv_base64)?;
         let aad = self.aad(d, epoch)?;
         let cipher = bounded(&self.padded_ciphertext_base64, MAX + 16)?;
         require(
@@ -220,6 +239,7 @@ impl Message {
             .map_err(|_| Error::Integrity)?,
         );
         let mut text = Text::unpad(&bytes)?;
+        require(text.kind == self.envelope_kind, Error::Integrity)?;
         *chain = staged;
         Ok(Zeroizing::new(std::mem::take(&mut text.markdown)))
     }

@@ -79,6 +79,33 @@ pub async fn record(
     cmd: &str,
     data: &Value,
 ) -> Res<Value> {
+    if data["key"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("@sealed/"))
+    {
+        return Err(Fault(400, "INVALID_KEY"));
+    }
+    apply(t, user, app, cmd, data).await
+}
+pub(super) async fn sealed(
+    t: &Transaction<'_>,
+    user: Uuid,
+    app: Uuid,
+    cmd: &str,
+    k: &str,
+    value: &Value,
+) -> Res<Value> {
+    if !k.starts_with("@sealed/") {
+        return Err(Fault(400, "INVALID_KEY"));
+    }
+    let mut data = json!({"key":k,"value":value,"request":Uuid::new_v4(),"revision":0});
+    if cmd == "delete" {
+        let current = apply(t, user, app, "read", &data).await?;
+        data["revision"] = current["revision"].clone();
+    }
+    apply(t, user, app, cmd, &data).await
+}
+async fn apply(t: &Transaction<'_>, user: Uuid, app: Uuid, cmd: &str, data: &Value) -> Res<Value> {
     let k = data["key"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.starts_with("@file/") && s.len() <= 128)

@@ -16,6 +16,10 @@ const names: Record<Action, string> = {
   fileRead: "读取有权访问的附件",
   fileUpload: "上传附件",
   fileDelete: "移除附件",
+  e2eeView: "受保护展示",
+  e2eeRead: "授权读取加密正文",
+  e2eeExport: "导出加密附件的明文副本",
+  e2eeSend: "发送加密消息",
   read: "读取记录",
   write: "写入与删除记录",
   favorites: "整理收藏",
@@ -38,7 +42,21 @@ const decisions = {
   rejected: "已拒绝",
 };
 const groups: { name: string; actions: Action[] }[] = [
-  { name: "梦境 SDK", actions: ["open", "read", "write", "fileRead", "fileUpload", "fileDelete"] },
+  {
+    name: "梦境 SDK",
+    actions: [
+      "open",
+      "read",
+      "write",
+      "fileRead",
+      "fileUpload",
+      "fileDelete",
+      "e2eeView",
+      "e2eeSend",
+      "e2eeRead",
+      "e2eeExport",
+    ],
+  },
   { name: "客户端 SDK", actions: ["favorites", "review"] },
   { name: "开发者 SDK", actions: ["create", "queue", "publish"] },
 ];
@@ -57,6 +75,63 @@ function Choices({ items }: { items: Entity[] }) {
       {label(x)}
     </option>
   ));
+}
+function ApprovedReaders({ api, execute, data }: { api: Api; execute: Execute; data: Settings }) {
+  const [selection, pick] = useState("");
+  const [reviewed, review] = useState(false);
+  const target = data.readers?.find((x) => `${x.dream}.${x.digest}` === selection);
+  return (
+    <section className="stack">
+      <Field label="单独核准可读取正文的版本">
+        <Select
+          value={selection}
+          onChange={(_, d) => {
+            pick(d.value);
+            review(false);
+          }}
+        >
+          <option value="">选择已发布的版本</option>
+          {data.readers?.map((x) => (
+            <option key={`${x.dream}.${x.digest}`} value={`${x.dream}.${x.digest}`}>
+              {x.approved ? "已核准" : "未核准"} · {x.name} {x.version} · {x.digest.slice(0, 12)}
+              {!x.current && "（旧版）"}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      {target && (
+        <>
+          <p style={{ overflowWrap: "anywhere" }}>
+            代码来源 <bdi>{target.source}</bdi>
+            <br />
+            包摘要 <code>{target.digest}</code>
+          </p>
+          {!target.approved && (
+            <label>
+              <input
+                type="checkbox"
+                checked={reviewed}
+                onChange={(e) => review(e.target.checked)}
+              />{" "}
+              我已核验发布者、此版本源码和数据外发路径。获授权的梦境能保留已读内容。
+            </label>
+          )}
+          <div>
+            <Button
+              disabled={!target.approved && !reviewed}
+              onClick={() =>
+                execute(() =>
+                  api.trustReader(data.revision, target.dream, target.digest, !target.approved),
+                )
+              }
+            >
+              {target.approved ? "撤销此版本" : "核准此版本"}
+            </Button>
+          </div>
+        </>
+      )}
+    </section>
+  );
 }
 function FieldRules({
   items,
@@ -195,6 +270,12 @@ function Operation({
               保存{admin ? "实例" : "梦境"}规则
             </Button>
           </div>
+        </>
+      )}
+      {admin && cap === "e2eeRead" && (
+        <>
+          <p>梦境需通过版本核验，旅者还须单独授权。切换开放方式会清除全部已核准版本。</p>
+          {current !== "disabled" && <ApprovedReaders api={api} execute={execute} data={data} />}
         </>
       )}
       {admin && current === "specified" && (

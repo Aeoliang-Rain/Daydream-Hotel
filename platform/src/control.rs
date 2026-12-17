@@ -4,18 +4,26 @@ use crate::policy::{Principal, Rule, Subject};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 6] = [
+const DREAM: [&str; 10] = [
     "open",
     "read",
     "write",
     "fileRead",
     "fileUpload",
     "fileDelete",
+    "e2eeView",
+    "e2eeSend",
+    "e2eeRead",
+    "e2eeExport",
 ];
-const OPS: [&str; 11] = [
+const OPS: [&str; 15] = [
     "fileRead",
     "fileUpload",
     "fileDelete",
+    "e2eeView",
+    "e2eeSend",
+    "e2eeRead",
+    "e2eeExport",
     "open",
     "read",
     "write",
@@ -125,6 +133,9 @@ pub async fn manage(
             list(t.query("SELECT jsonb_build_object('id',id,'name',name,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE traveler_id=u.id)) FROM traveler u ORDER BY name,id LIMIT 500",&[]).await?)
         };
         if admin {
+            result["readers"]=list(t.query("SELECT jsonb_build_object('dream',d.id,'name',d.title,'version',e.version,'source',d.source,'digest',e.digest,'approved',x.package IS NOT NULL,'current',d.current_digest=e.digest)
+              FROM dream d JOIN edition e ON d.id=e.dream_id LEFT JOIN secure_reader x ON x.dream=d.id AND x.package=e.digest
+              WHERE (e.digest=d.current_digest AND NOT e.revoked) OR x.package IS NOT NULL ORDER BY x.changed DESC NULLS LAST,d.title,d.id,e.digest LIMIT 1000",&[]).await?);
             result["dreams"]=list(t.query("SELECT jsonb_build_object('id',id,'name',title,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE dream_id=d.id)) FROM dream d ORDER BY title,id LIMIT 500",&[]).await?)
         }
         return Ok(result);
@@ -138,6 +149,24 @@ pub async fn manage(
         return Err(BAD);
     }
     let audit = match cmd {
+        "trustReader" if admin && op == "e2eeRead" => {
+            let app = id(d, "target")?;
+            let package = text(d, "digest")?;
+            let trusted = d["trusted"].as_bool().ok_or(BAD)?;
+            if trusted {
+                if t.query_opt("SELECT 1 FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest
+                 WHERE d.id=$1 AND e.digest=$2 AND NOT e.revoked AND EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.status='verified')
+                 AND EXISTS(SELECT 1 FROM sdk_policy WHERE dream IS NULL AND cap='e2eeRead' AND mode<>'disabled') FOR SHARE OF d,e",&[&app,&package]).await?.is_none(){return Err(DENY)}
+                t.execute("INSERT INTO secure_reader(dream,package,actor) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&app,&package,&uid]).await?;
+            } else {
+                t.execute(
+                    "DELETE FROM secure_reader WHERE dream=$1 AND package=$2",
+                    &[&app, &package],
+                )
+                .await?;
+            }
+            json!({"dream":app,"package":package,"trusted":trusted})
+        }
         "setSdkPolicy" if admin || (studio && for_app) => {
             let mode = if admin { text(d, "mode")? } else { "open" };
             if !matches!(mode, "open" | "specified" | "disabled" | "approval") {
@@ -162,6 +191,9 @@ pub async fn manage(
                     .await?
                     .map(|row| row.get::<_, String>(0));
                 if old.as_deref() != Some(mode) {
+                    if op == "e2eeRead" {
+                        t.execute("DELETE FROM secure_reader", &[]).await?;
+                    }
                     t.execute("UPDATE sdk_access SET status='revoked',changed=now(),actor=$2 WHERE cap=$1 AND status IN ('approved','pending','specified')",&[&op,&uid]).await?;
                 }
             }
@@ -243,6 +275,10 @@ pub async fn manage(
             } else {
                 reason.to_owned()
             };
+            if op == "e2eeRead" && matches!(status, "revoked" | "rejected") {
+                t.execute("DELETE FROM secure_reader WHERE dream=$1", &[&who])
+                    .await?;
+            }
             t.execute("INSERT INTO sdk_access VALUES($1,$2,$3,$4,$5,now()) ON CONFLICT(cap,target) DO UPDATE SET status=excluded.status,reason=excluded.reason,actor=excluded.actor,changed=now()",&[&op,&who,&status,&reason,&uid]).await?;
             json!({"target":who,"status":status,"reason":reason})
         }

@@ -377,6 +377,10 @@ try {
     );
   }
 
+  if (!preview) {
+    const { verifyRooms } = await import("./check-sealed.mjs");
+    await verifyRooms({ rpc, db, instance, data });
+  }
   const r = await rpc("write", data);
   assert.deepEqual(await rpc("write", data), r);
   await rpc("write", { ...data, value: "X" }, "traveler", 409);
@@ -470,6 +474,17 @@ try {
   console.log("Worker CSP and separate web root OK");
   if (preview) {
     await db.query("update edition set revoked=false");
+    // Opt-in only on the disposable preview issuer. No changes to deployed defaults.
+    if (selected === "traveler" && process.argv[5] === "--test-reader") {
+      const cap = "e2eeRead";
+      const { revision } = await rpc("sdkPolicy", {}, "admin");
+      const change = await rpc("setSdkPolicy", { cap, revision, mode: "open", rules: [] }, "admin");
+      await rpc(
+        "trustReader",
+        { cap, target: dream, digest, trusted: true, revision: change.revision },
+        "admin",
+      );
+    }
     await rpc("revoke", { dream, cap: "open" });
     // A distinct, signed package exercises tabs, docking and independent state
     // in the same preview as the single-book fixture above.

@@ -39,3 +39,62 @@ assert.throws(() => one.send(ctx, "4", "不可发送"), /MISSING_KEY/);
 restored.free();
 one.free();
 console.log("Device WASM exchange, grant scope, tamper, protected resume and revocation OK");
+
+{
+  const first = new DeviceVault("hotel", "new", "aa");
+  const second = new DeviceVault("hotel", "new", "bb");
+  const context = JSON.stringify({ app: "sample", session: "room", epoch: "1", roster: "devices" });
+  const from = first.publicIdentity();
+  const to = second.publicIdentity();
+  const wrap = crypto.getRandomValues(new Uint8Array(32));
+  const targets = JSON.stringify([{ device: JSON.parse(to), key: JSON.parse(second.issue(time)) }]);
+  const body = "保留历史和未确认的消息";
+  const sent = first.prepare(context, targets, "unique", body, time);
+  const saved = first.protect(wrap);
+  first.free();
+  assert.ok(!sent.includes(body));
+  assert.ok(!Buffer.from(saved).includes(Buffer.from(body)));
+  const again = DeviceVault.resume(from, wrap, saved);
+  assert.equal(again.delivery(context, "unique", false), sent);
+  assert.throws(() => again.delivery(ctx, "unique", true), /UNTRUSTED/);
+  const { packet, grants } = JSON.parse(sent);
+  const item = JSON.stringify(packet);
+  assert.equal(again.reopen(context, from, "null", item), body);
+  again.delivery(context, "unique", true);
+  assert.throws(() => again.delivery(context, "unique", false), /MISSING_KEY/);
+  const envelope = JSON.stringify(grants[0]);
+  assert.equal(second.reopen(context, from, envelope, item), body);
+  const cache = second.protect(wrap);
+  second.free();
+  const loaded = DeviceVault.resume(to, wrap, cache);
+  assert.equal(loaded.reopen(context, from, envelope, item), body);
+  assert.throws(() => loaded.reopen(ctx, from, envelope, item), /UNTRUSTED/);
+  const mediaId = crypto.randomUUID();
+  const metadata = "protected-file-descriptor";
+  const file = JSON.parse(again.prepare(context, "[]", "file", metadata, time, mediaId)).packet;
+  assert.equal(file.envelopeKind, "media");
+  assert.deepEqual(file.mediaIds, [mediaId]);
+  assert.ok(!JSON.stringify(file).includes(metadata));
+  assert.throws(() =>
+    loaded.reopen(
+      context,
+      from,
+      envelope,
+      JSON.stringify({ ...file, mediaIds: [crypto.randomUUID()] }),
+    ),
+  );
+  assert.throws(() =>
+    loaded.reopen(
+      context,
+      from,
+      envelope,
+      JSON.stringify({ ...file, envelopeKind: "text", mediaIds: [] }),
+    ),
+  );
+  assert.equal(loaded.reopen(context, from, envelope, JSON.stringify(file)), metadata);
+  console.log("Encrypted media descriptor binding and substitution rejection OK");
+  loaded.free();
+  again.free();
+  wrap.fill(0);
+  console.log("Restart and verify cached messages, resend exact delivery, wipe receipt OK");
+}

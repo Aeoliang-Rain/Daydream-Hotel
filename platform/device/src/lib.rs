@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+mod consent;
+pub use consent::Consent;
 mod vault;
 pub use vault::DeviceVault;
+pub use vault::channel_identifier;
 mod envelope;
 mod message;
 
