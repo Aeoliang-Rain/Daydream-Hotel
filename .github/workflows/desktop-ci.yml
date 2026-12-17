@@ -83,6 +83,16 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: apps/desktop/packages/*
           if-no-files-found: error
+      - name: Package isolated 2.0 candidates
+        run: bash platform/native.sh windows
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-windows-${{ github.run_attempt }}
+          path: |
+            platform/host/dist/*.zip
+            platform/host/dist/*.apk
+            platform/host/dist/SHA256SUMS
+          if-no-files-found: error
       - name: Record verification receipt
         run: |
           node -e 'const e=process.env; console.log(JSON.stringify({run_id:e.GITHUB_RUN_ID,run_attempt:e.GITHUB_RUN_ATTEMPT,job:e.GITHUB_JOB,head:e.GITHUB_SHA,event:e.GITHUB_EVENT_NAME,ref:e.GITHUB_REF,workflow:e.GITHUB_WORKFLOW_REF,sha:e.GITHUB_WORKFLOW_SHA}))'
@@ -180,6 +190,16 @@ jobs:
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: apps/desktop/packages/*
+          if-no-files-found: error
+      - name: Package isolated 2.0 candidates
+        run: bash platform/native.sh android
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-android-${{ github.run_attempt }}
+          path: |
+            platform/host/dist/*.zip
+            platform/host/dist/*.apk
+            platform/host/dist/SHA256SUMS
           if-no-files-found: error
       - name: Record verification receipt
         run: |

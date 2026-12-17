@@ -12,8 +12,9 @@ import {
   StarRegular,
 } from "@fluentui/react-icons";
 import { useEffect, useState } from "react";
-import { type Account, type Listing, client, rpc } from "../../../platform/sdk/src/client";
-const api = client();
+import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
+import { rpc } from "./connection";
+const api = client(rpc);
 type Props = {
   account: Account;
   onAccount: (a: Account) => void;

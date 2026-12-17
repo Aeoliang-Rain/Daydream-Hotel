@@ -29,11 +29,13 @@ import {
 } from "@fluentui/react-icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { type Account, type Listing, client, rpc } from "../../../platform/sdk/src/client";
+import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
+import { native, post, rpc } from "./connection";
 import statement from "./legal/notice.md?raw";
+import { NativeEntry } from "./native";
 import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
@@ -44,10 +46,11 @@ const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "�
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
 const title = labels[product];
+const version = import.meta.env.VITE_BUILD_VERSION === "2.0.0-preview" ? "2.0.0-preview" : "2.0.0";
 if (!title) throw Error("Unknown product");
-document.title = title;
+document.title = version.endsWith("preview") ? `${title} Preview` : title;
 const key = `ddh.${product}.notice.2.0.0`;
-const api = client();
+const api = client(rpc);
 const dev = developer(rpc);
 const read = (name: string) => {
   try {
@@ -71,7 +74,7 @@ const button = {
 const notice = statement
   .replace(
     "{{软件信息}}",
-    `${title} 2.0.0 · Daydream Hotel 开源项目构建。发行与缺陷反馈请联系 github.com/Aeoliang-Rain/Daydream-Hotel，私密信息请勿公开提交。`,
+    `${title} ${version} · Daydream Hotel 开源项目构建。发行与缺陷反馈请联系 github.com/Aeoliang-Rain/Daydream-Hotel，私密信息请勿公开提交。`,
   )
   .replace(
     "{{客户端处理清单}}",
@@ -93,7 +96,7 @@ function guidance() {
   };
   return [
     promptBase,
-    `当前软件为${title} 2.0.0。${tail[product]}`,
+    `当前软件为${title} ${version}。${tail[product]}`,
     "当前没有授权的自动化工具，请仅提供手动操作指引。请等待我另述任务。",
   ].join("\n\n");
 }
@@ -140,15 +143,6 @@ function Prompt() {
     </section>
   );
 }
-const post = async (path: string) => {
-  const response = await fetch(`/client/${path}`, {
-    method: "POST",
-    headers: { "X-Daydream": "4" },
-    redirect: "error",
-  });
-  if (!response.ok) throw Error("服务暂时无法响应。");
-  return response.json();
-};
 function Settings({
   account,
   logout,
@@ -449,7 +443,7 @@ function Admin({ run }: { run: Run }) {
         </div>
       ))}
       <History run={run} />
-      <p>异机备份与接管不适用于网页版。</p>
+      <p>本构建不支持异机备份与接管。</p>
     </div>
   );
 }
@@ -659,6 +653,8 @@ function Hotel() {
                   </Button>
                 </div>
               </>
+            ) : native ? (
+              <NativeEntry onChange={identify} />
             ) : (
               <Auth onChange={identify} />
             )}

@@ -14,6 +14,12 @@ The hotel process owns the PostgreSQL schema, memberships, application catalog, 
 - Bind overrides use HOTEL_BIND. Default loopback ports for traveler, studio and admin are 4931, 4932 and 4933. Serve at the origin root. Do not share origins, certificates with untrusted hosts, cookies or proxy headers. Terminate TLS at the trusted proxy. Enforce rate and size limits and redact query strings. Closing a process forgets sessions. No refresh tokens are persisted.
 - For local development use VITE_PRODUCT=traveler with pnpm --filter @daydream/web exec vite --config v2/vite.config.mjs. Use the matching local origin in the authorization client configuration. The same components and /client routes handle live and development traffic. Only a development build accepts layout and input query overrides.
 
+## Native candidates
+
+The Windows archive is portable. Keep the executable, product.txt and web directory together. Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Android build output is unsigned. The user-facing build numbers are targets. These are integration candidates.
+
+Use a dedicated HTTPS entry origin per product in this build. Configure OIDC_NATIVE_CLIENT with a distinct public client registered for a loopback redirect at /client/callback and a variable port. The browser uses the authorization gateway directly for external login. Custom route headers and cookies on the native connection stay on that entry origin, so installations that require them inside the browser need the pending embedded authentication flow. No saved passwords. The current Windows shell has an ephemeral profile, so first-use acknowledgement may recur on restart. Sessions are single-account and in memory.
+
 ## Verification and limits
 
 Run bash platform/ci.sh via Compatibility for the pinned GitHub revision. It tests the packaged executables in a fresh directory and separate test schema, then produces SHA256SUMS. Verify before extracting. Retain the previous directory and matching database snapshot. Stop writes before making a consistent test copy. Never reuse credentials or run restore tests against live data.

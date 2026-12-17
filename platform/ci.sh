@@ -20,6 +20,7 @@ for product in traveler studio admin; do
   VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
+  for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
   cp apps/web/v2/art/fonts/*txt "$web/"
   cp LICENSE THIRD-PARTY-NOTICES.txt "$web/"
   cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"

@@ -205,6 +205,7 @@ try {
       PUBLIC_ORIGIN: app,
       HOTEL_ENTRY: hotel,
       OIDC_CLIENT: "demo",
+      OIDC_NATIVE_CLIENT: "desktop",
       OIDC_ISSUER: issuer,
       OIDC_AUTHORIZE: `${issuer}/auth`,
       OIDC_TOKEN: `${issuer}/token`,
@@ -219,6 +220,15 @@ try {
       body: JSON.stringify({ command: "me", subject: "bob" }),
     });
   assert.equal((await post("login", "", "https://other.invalid")).status, 403);
+  const native = async (port) =>
+    fetch(`${app}/client/login`, {
+      method: "POST",
+      headers: { origin: app, "x-daydream": "4", "x-loopback-port": port },
+    });
+  assert.equal((await native("80")).status, 400);
+  const options = new URL((await (await native("50001")).json()).authorize).searchParams;
+  assert.equal(options.get("redirect_uri"), "http://127.0.0.1:50001/client/callback");
+  assert.equal(options.get("client_id"), "desktop");
   const login = await post("login");
   auth = new URL((await login.json()).authorize).searchParams;
   const cookie = login.headers.getSetCookie()[0].split(";")[0];

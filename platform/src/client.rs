@@ -22,6 +22,8 @@ struct Session {
     auth_time: u64,
 }
 struct Pending {
+    client: String,
+    redirect: String,
     expires: u64,
     state: String,
     nonce: String,
@@ -34,6 +36,7 @@ struct Site {
     instance: Uuid,
     key: String,
     client: String,
+    native: Option<String>,
     issuer: String,
     authorize: String,
     token: String,
@@ -113,7 +116,11 @@ impl Site {
     }
 }
 pub async fn start(product: &'static str) {
-    assert_eq!(required("ENABLE_WEB"), "1", "explicit opt-in required");
+    let web = env::var("ENABLE_WEB").as_deref() == Ok("1");
+    let native = env::var("OIDC_NATIVE_CLIENT")
+        .ok()
+        .filter(|s| !s.is_empty());
+    assert!(web || native.is_some(), "client routes disabled");
     let origin = url("PUBLIC_ORIGIN");
     assert_eq!(
         web_url(&origin).unwrap().origin().ascii_serialization(),
@@ -141,7 +148,12 @@ pub async fn start(product: &'static str) {
         upstream,
         instance: required("HOTEL_ID").parse().unwrap(),
         key,
-        client: required("OIDC_CLIENT"),
+        client: if web {
+            required("OIDC_CLIENT")
+        } else {
+            String::new()
+        },
+        native,
         issuer,
         authorize,
         token: url("OIDC_TOKEN"),
@@ -150,15 +162,25 @@ pub async fn start(product: &'static str) {
         pending: Mutex::default(),
         sessions: Mutex::default(),
     });
-    let root = required("WEB_ROOT");
-    let index = std::fs::read_to_string(std::path::Path::new(&root).join("index.html"))
-        .expect("WEB_ROOT/index.html");
-    assert!(
-        index.contains(&format!("data-product=\"{product}\"")),
-        "web product mismatch"
-    );
-    let app=Router::new().route("/client/info",get(info)).route("/client/login",post(login)).route("/client/callback",get(callback)).route("/client/logout",post(logout)).route("/client/rpc",post(call))
- .fallback_service(ServeDir::new(root))
+    let app = Router::new()
+        .route("/client/info", get(info))
+        .route("/client/login", post(login))
+        .route("/client/callback", get(callback))
+        .route("/client/logout", post(logout))
+        .route("/client/rpc", post(call));
+    let app = if web {
+        let root = required("WEB_ROOT");
+        let index = std::fs::read_to_string(std::path::Path::new(&root).join("index.html"))
+            .expect("WEB_ROOT/index.html");
+        assert!(
+            index.contains(&format!("data-product=\"{product}\"")),
+            "web product mismatch"
+        );
+        app.fallback_service(ServeDir::new(root))
+    } else {
+        app
+    };
+    let app=app
  .layer(axum::extract::DefaultBodyLimit::max(100*1024))
  .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
  .with_state(state);
@@ -185,7 +207,7 @@ async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
         return Err(Fault(409, "INSTANCE_CHANGED"));
     }
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"modes":["external"],"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"modes":["external"],"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -193,8 +215,26 @@ fn id_check(v: &Value) -> Option<Uuid> {
 }
 async fn login(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     s.source(&h)?;
+    let (client, redirect) = if let Some(v) = h.get("x-loopback-port") {
+        let port = v
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|v| *v >= 1024)
+            .ok_or(Fault(400, "INVALID_PORT"))?;
+        (
+            s.native.clone().ok_or(Fault(403, "NATIVE_DISABLED"))?,
+            format!("http://127.0.0.1:{port}/client/callback"),
+        )
+    } else if !s.client.is_empty() {
+        (s.client.clone(), format!("{}/client/callback", s.origin))
+    } else {
+        return Err(Fault(403, "WEB_DISABLED"));
+    };
     let handle = secret();
     let p = Pending {
+        client,
+        redirect,
         state: secret(),
         nonce: secret(),
         verifier: secret(),
@@ -202,8 +242,8 @@ async fn login(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     };
     let mut u = web_url(&s.authorize)?;
     u.query_pairs_mut()
-        .append_pair("client_id", &s.client)
-        .append_pair("redirect_uri", &format!("{}/client/callback", s.origin))
+        .append_pair("client_id", &p.client)
+        .append_pair("redirect_uri", &p.redirect)
         .append_pair("response_type", "code")
         .append_pair("scope", "openid")
         .append_pair("state", &p.state)
@@ -254,8 +294,8 @@ async fn callback(
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", &code),
-            ("redirect_uri", &format!("{}/client/callback", s.origin)),
-            ("client_id", &s.client),
+            ("redirect_uri", &pending.redirect),
+            ("client_id", &pending.client),
             ("code_verifier", &pending.verifier),
         ])
         .send()
@@ -285,7 +325,7 @@ async fn callback(
         .ok_or_else(bad)?;
     let key = DecodingKey::from_jwk(jwk).map_err(|_| bad())?;
     let mut validation = Validation::new(header.alg);
-    validation.set_audience(&[&s.client]);
+    validation.set_audience(&[&pending.client]);
     validation.set_issuer(&[&s.issuer]);
     validation.leeway = 0;
     validation.validate_nbf = true;
@@ -305,7 +345,7 @@ async fn callback(
         || issued + 300 < now()
         || exp <= now()
         || ((claims.get("azp").is_some() || claims["aud"].as_array().is_some_and(|v| v.len() != 1))
-            && claims["azp"] != s.client)
+            && claims["azp"] != pending.client)
     {
         return Err(bad());
     }

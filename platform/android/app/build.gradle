@@ -1,0 +1,30 @@
+plugins { id 'com.android.application' version '8.9.2' }
+def product = providers.gradleProperty('product').getOrElse('traveler')
+def channel = providers.gradleProperty('channel').getOrElse('preview')
+if (!(product in ['traveler','admin']) || !(channel in ['preview','stable'])) throw new GradleException('Unsupported product/channel')
+def preview = channel == 'preview'
+def label = (product == 'admin' ? '白日梦酒店后台' : '白日梦酒店') + (preview ? ' Preview' : '')
+android {
+    namespace 'org.daydream.nativeapp'
+    compileSdk 35
+    buildFeatures { buildConfig true }
+    defaultConfig {
+        applicationId 'top.aeoliang.hotel' + (product == 'admin' ? '.admin' : '') + (preview ? '.preview' : '')
+        minSdk 29
+        targetSdk 35
+        versionCode providers.gradleProperty('buildNumber').getOrElse('1').toInteger()
+        versionName preview ? '2.0.0-preview' : '2.0.0'
+        manifestPlaceholders = [appLabel:label]
+        buildConfigField 'String','PRODUCT','"'+product+'"'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    sourceSets { main { assets.srcDirs = ["../../../apps/web/v2/dist/$product"] } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+tasks.register('verifyAssets') {
+    doLast {
+        if (!file("../../../apps/web/v2/dist/$product/index.html").isFile() || !file('src/main/jniLibs/arm64-v8a/libdaydream_native.so').isFile())
+            throw new GradleException('Missing host or web assets')
+    }
+}
+preBuild.dependsOn 'verifyAssets'

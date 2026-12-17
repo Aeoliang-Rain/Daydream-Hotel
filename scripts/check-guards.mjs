@@ -1638,7 +1638,7 @@ function inspect(file, source, policy) {
     ],
     [
       "apps/web/v2/art/stage.css",
-      "d1aa67caa014c17b150b61dcfa0da732426ddbcca653f6145fbe3e80c3734f87",
+      "d7178416fc53660eb84ad869789730c3c1c00af6067b9575f2e34867bb26065a",
     ],
   ]);
   if (approvedArtwork.has(name)) {
