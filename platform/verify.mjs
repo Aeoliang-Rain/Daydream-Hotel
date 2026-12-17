@@ -20,8 +20,15 @@ const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
 const binaries = resolve(process.argv[2]);
 const children = [];
 const preview = process.argv[3] === "--preview";
+const selected = preview ? (process.argv[4] ?? "traveler") : "traveler";
+const ports = new Map([
+  ["traveler", 4931],
+  ["studio", 4932],
+  ["admin", 4933],
+]);
+assert(ports.has(selected));
 const app = preview ? "http://127.0.0.1:5173" : "http://127.0.0.1:48543";
-const backend = preview ? "http://127.0.0.1:4931" : app;
+const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
 const hotel = "http://127.0.0.1:48541";
 const issuer = "http://127.0.0.1:48542";
@@ -229,15 +236,48 @@ try {
   await rpc("write", { ...data, revision: r.result.revision, request: uuid(), value: "B" });
   const scope = { scope: "hotel", point, confirmScope: "hotel" };
   await rpc("inspect", scope, "studio", 403);
+  const first = await rpc("inspect", scope, "admin");
+  const who = (await rpc("me")).id;
+  const scoped = { ...scope, scope: "traveler", confirmScope: "traveler", traveler: who };
+  await rpc("restore", { ...scoped, confirm: first.plan }, "admin", 409);
+  await db.query("UPDATE restore_review SET expires=now()-interval '1 second'");
+  await rpc("restore", { ...scope, confirm: first.plan }, "admin", 409);
+  const replaced = await rpc("inspect", scope, "admin");
   const plan = await rpc("inspect", scope, "admin");
+  assert.notEqual(replaced.plan, plan.plan);
+  await rpc("restore", { ...scope, confirm: replaced.plan }, "admin", 409);
   assert.equal(plan.changes, 1);
   await rpc("restore", scope, "admin", 409);
   await rpc("restore", { ...scope, confirm: plan.plan }, "admin");
+  await rpc("restore", { ...scope, confirm: plan.plan }, "admin", 409);
+  const empty = await rpc("inspect", scope, "admin");
+  await rpc("restore", { ...scope, confirm: empty.plan }, "admin", 409);
   await rpc("read", data, "traveler", 409);
   data.epoch = 2;
   const restored = (await rpc("read", data)).result;
   assert.equal(restored.value, "A");
-  await rpc("delete", { ...data, revision: restored.revision, request: uuid() });
+  const bob = { ...data, request: uuid(), value: "untouched" };
+  for (const cap of ["open", "read", "write"])
+    await rpc("grant", { dream, cap }, "traveler", 200, "bob");
+  await rpc("write", bob, "traveler", 200, "bob");
+  await rpc("write", { ...data, revision: restored.revision, request: uuid(), value: "C" });
+  const single = await rpc("inspect", scoped, "admin");
+  assert.equal(single.changes, 1);
+  await rpc("restore", { ...scoped, confirm: single.plan }, "admin");
+  data.epoch = 3;
+  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, "untouched");
+  const owned = { scope: "dream", confirmScope: "dream", dream, point };
+  const appPlan = await rpc("inspect", owned, "studio");
+  assert.equal(appPlan.changes, 1);
+  await rpc("restore", { ...owned, confirm: appPlan.plan }, "studio");
+  data.epoch = 4;
+  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, null);
+  const prior = (await rpc("read", data)).result;
+  assert.equal(prior.value, "A");
+  console.log(
+    "Recovery: scope, expiry, replacement, single-use, empty, traveler isolation and creator restoration OK",
+  );
+  await rpc("delete", { ...data, revision: prior.revision, request: uuid() });
   assert.equal((await rpc("inspect", scope, "admin")).changes, 0);
   await db.query("update edition set revoked=true");
   await rpc("read", data, "traveler", 410);
@@ -246,13 +286,13 @@ try {
   );
   oidc.listen(48542, "127.0.0.1");
   await once(oidc, "listening");
-  writeFileSync(join(root, "index.html"), '<html data-product="traveler"></html>');
+  writeFileSync(join(root, "index.html"), `<html data-product="${selected}"></html>`);
   await run(
-    "traveler",
+    selected,
     backend,
     {
       ENABLE_WEB: "1",
-      CLIENT_KEY: keys.traveler,
+      CLIENT_KEY: keys[selected],
       WEB_ROOT: root,
       PUBLIC_ORIGIN: app,
       HOTEL_ENTRY: hotel,
@@ -273,7 +313,7 @@ try {
     const { createServer } = await import("node:url").then(
       (m) => import(m.pathToFileURL(web.resolve("vite")).href),
     );
-    process.env.VITE_PRODUCT = "traveler";
+    process.env.VITE_PRODUCT = selected;
     vite = await createServer({
       configFile: resolve("apps/web/v2/vite.config.mjs"),
       server: { port: 5173, strictPort: true, host: "127.0.0.1" },

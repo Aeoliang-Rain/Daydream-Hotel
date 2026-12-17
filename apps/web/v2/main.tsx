@@ -384,7 +384,7 @@ function History({ dream, run }: { dream?: string; run: Run }) {
     }
     if (
       !(await ask(
-        `将回档 ${dream || filter || "全酒店"} 的 ${inspect.changes} 项梦境记录。此操作会建立保护点并变更数据代次，确认继续？`,
+        `将回档 ${dream || filter || "全酒店"} 的 ${inspect.changes} 项梦境记录。将创建保护点并变更数据代次。请在两分钟内确认。`,
       ))
     )
       return;
@@ -406,7 +406,7 @@ function History({ dream, run }: { dream?: string; run: Run }) {
             onClick={() =>
               run(async () => {
                 await rpc("checkpoint");
-                tell("回档已完成，已建立保护点。");
+                tell("已创建保护点，现有记录保持不变。");
                 await reload();
               })
             }
@@ -561,6 +561,7 @@ function Hotel() {
           {
             WRITE_CONFLICT: "数据已变化，请刷新后重试。",
             REAUTH_REQUIRED: "请重新认证后再进行回档。",
+            REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
             DENIED: "无权执行这项操作。",
             INVALID_SOURCE: "请填写有效的公开代码仓库。",
           } as Record<string, string>

@@ -62,4 +62,8 @@ CREATE TABLE IF NOT EXISTS activity(
   PRIMARY KEY(traveler_id,dream_id)
 );
 CREATE INDEX IF NOT EXISTS activity_by_dream ON activity(dream_id,stamp);
+CREATE TABLE IF NOT EXISTS restore_review (
+ actor uuid PRIMARY KEY REFERENCES traveler ON DELETE CASCADE,
+ token_hash text NOT NULL, plan_hash text NOT NULL, expires timestamptz NOT NULL
+);
 COMMIT;

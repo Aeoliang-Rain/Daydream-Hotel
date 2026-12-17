@@ -150,6 +150,13 @@ pub async fn restore(
     let mut h = Sha256::new();
     h.update(point.as_bytes());
     h.update(actor.as_bytes());
+    let epoch: i64 = t
+        .query_one("SELECT epoch FROM hotel_instance FOR SHARE", &[])
+        .await?
+        .get(0);
+    h.update(epoch.to_be_bytes());
+    h.update([u8::from(operator)]);
+    h.update(serde_json::to_vec(&(person, app)).unwrap());
     for r in &rows {
         h.update(r.get::<_, i64>(6).to_be_bytes());
         if let Some(d) = r.get::<_, Option<String>>(3) {
@@ -159,9 +166,28 @@ pub async fn restore(
     }
     let plan = format!("{:x}", h.finalize());
     if cmd == "inspect" {
-        return Ok(json!({"changes":rows.len(),"plan":plan}));
+        let token = secret();
+        t.execute("INSERT INTO restore_review(actor,token_hash,plan_hash,expires)
+        VALUES ($1,$2,$3,clock_timestamp()+interval '120 seconds')
+        ON CONFLICT(actor) DO UPDATE SET token_hash=excluded.token_hash, plan_hash=excluded.plan_hash, expires=excluded.expires",
+        &[&actor,&digest(token.as_bytes()),&plan]).await?;
+        return Ok(json!({"changes":rows.len(),"plan":token,"expiresIn":120}));
     }
-    if v["confirm"] != plan || v["confirmScope"] != v["scope"] {
+    if rows.is_empty() || v["confirmScope"] != v["scope"] {
+        return Err(Fault(409, "REVIEW_REQUIRED"));
+    }
+    let token = v["confirm"]
+        .as_str()
+        .filter(|t| t.len() == 43)
+        .ok_or(Fault(409, "REVIEW_REQUIRED"))?;
+    let used = t
+        .execute(
+            "UPDATE restore_review SET expires=clock_timestamp() WHERE actor=$1 AND token_hash=$2
+                AND plan_hash=$3 AND expires>clock_timestamp()",
+            &[&actor, &digest(token.as_bytes()), &plan],
+        )
+        .await?;
+    if used != 1 {
         return Err(Fault(409, "REVIEW_REQUIRED"));
     }
     let guard = capture(t, false).await?;

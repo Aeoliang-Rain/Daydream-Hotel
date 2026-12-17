@@ -48,6 +48,9 @@ export async function sessions({ send, evaluate, poll }) {
   );
   const dom = async (expr) => poll(() => evaluate(expr).catch(() => false));
   async function login(url, email = env.TEST_LOGIN_EMAIL, password = env.TEST_LOGIN) {
+    // Detach the previous form before switching between the web and native clients.
+    await send("Page.navigate", { url: "about:blank" });
+    await dom('location.href==="about:blank" && document.readyState==="complete"');
     await send("Network.clearBrowserCookies");
     await send("Page.bringToFront");
     const ready = (selector) =>
@@ -59,7 +62,7 @@ export async function sessions({ send, evaluate, poll }) {
     for (let attempt = 0; attempt < 2; attempt++) {
       await send("Page.navigate", { url });
       try {
-        await poll(() => ready("input[type=email][name=email]:enabled"), 300);
+        await poll(() => ready("input[type=email][name=email]:enabled"), 750);
         break;
       } catch (error) {
         if (attempt) throw error;
@@ -84,11 +87,20 @@ export async function sessions({ send, evaluate, poll }) {
       const selector = `input[type=${type}][name=${type}]`;
       await poll(() => ready(`${selector}:enabled`));
       await send("Page.bringToFront");
-      await evaluate(`document.querySelector('${selector}').focus()`);
+      await dom(`(() => {
+        const input = document.querySelector('${selector}:enabled');
+        if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
+        input.focus();
+        input.select();
+        return document.activeElement === input;
+      })()`);
       await send("Input.insertText", { text: value });
+      // Check input delivery without returning any credential to the test logs.
+      const submitted = `document.querySelector('${selector}:enabled')?.form?.querySelector("button[type=submit]:enabled")`;
+      await dom(`document.querySelector('${selector}')?.value.length === ${value.length}`);
       await sleep(300);
-      await dom('!!document.querySelector("button[type=submit]:enabled")');
-      await evaluate('document.querySelector("button[type=submit]").click()');
+      await dom(`!!(${submitted})?.offsetWidth`);
+      await evaluate(`(${submitted}).click()`);
     }
   }
   const metaResponse = await fetch(`${app}/api/v1/meta/source`);
