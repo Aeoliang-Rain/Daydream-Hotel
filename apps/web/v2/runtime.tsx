@@ -159,6 +159,9 @@ function snapshot(node: HTMLElement, full: boolean): Snapshot {
     if (layout === "phone" || layout === "tablet" || layout === "desktop")
       effective.layout = layout;
     if (input === "touch" || input === "pointer" || input === "pen") effective.input = [input];
+    const mode = params.get("mode");
+    if (mode === "split" || mode === "fullscreen" || mode === "window") effective.mode = mode;
+    if (input === "mixed") effective.input = ["touch", "pointer", "pen"];
     if (density === "touch" || density === "compact") effective.density = density;
     if (JSON.stringify(effective) !== JSON.stringify(actual)) effective.stage = "simulation";
   }
@@ -201,6 +204,7 @@ function LibraryView({
     const resize = () => host.resize(snapshot(node, node.closest("[data-full=true]") !== null));
     const observer = new ResizeObserver(resize);
     observer.observe(node);
+    if (import.meta.env.DEV) window.addEventListener("ddh-simulation", resize);
     document.addEventListener("visibilitychange", resize);
     sdk.app.onUpdateAvailable(notify);
     sdk.app.onUpdateRequired(notify);
@@ -242,6 +246,7 @@ function LibraryView({
       host.close();
       handle.current = null;
       observer.disconnect();
+      if (import.meta.env.DEV) window.removeEventListener("ddh-simulation", resize);
       clearInterval(id);
       document.removeEventListener("visibilitychange", resize);
     };
@@ -324,7 +329,9 @@ export function Workspace({
   children,
   layout,
   width,
+  simulation,
 }: {
+  simulation: string;
   children: (open: (id: string, v: Opened | null) => void) => ReactNode;
   layout: string;
   width: number;
@@ -335,7 +342,8 @@ export function Workspace({
   const [override, mode] = useState<boolean | null>(null);
   const active = tabs.find((t) => t.entry.id === selected) ?? tabs[0];
   const auto = layout === "phone" || width < 700 || (layout === "tablet" && width < innerHeight);
-  const full = active && (width < 560 || (override ?? auto));
+  const forced = import.meta.env.DEV && ["split", "fullscreen", "window"].includes(simulation);
+  const full = active && (forced ? simulation !== "split" : width < 560 || (override ?? auto));
   const show = (id: string, v: Opened | null, replace = false) => {
     set((prev) => {
       if (!v) return prev.filter((t) => t.entry.id !== id);
@@ -390,7 +398,7 @@ export function Workspace({
                 ))}
               </TabList>
               <div className="capsule">
-                {width >= 560 && (
+                {!forced && width >= 560 && (
                   <Button
                     appearance="subtle"
                     icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}

@@ -41,6 +41,7 @@ const builder = generateKeyPairSync("ed25519");
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const enc = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
 let auth;
+let testSubject = "alice";
 const oidc = createServer(async (req, res) => {
   if (preview && req.url.startsWith("/auth?")) {
     const params = new URL(req.url, issuer).searchParams;
@@ -74,7 +75,7 @@ const oidc = createServer(async (req, res) => {
   const head = `${enc({ alg: "RS256", kid: "test" })}.${enc({
     iss: issuer,
     aud: "demo",
-    sub: "alice",
+    sub: testSubject,
     iat: now,
     exp: now + 300,
     nonce: auth.get("nonce"),
@@ -487,7 +488,78 @@ try {
     assert.equal((await cb()).status, 401);
     const session = result.headers.getSetCookie()[0].split(";")[0];
     assert.equal((await (await post("rpc", session)).json()).name, "旅者");
-    assert.equal((await post("logout", session)).status, 200);
+    const alice = await (await post("rpc", session)).json();
+    function send(route, sid, context, data) {
+      return fetch(`${app}/client/${route}`, {
+        method: "POST",
+        headers: {
+          cookie: sid,
+          origin: app,
+          "x-daydream": "4",
+          "content-type": "application/json",
+          "x-daydream-context": context,
+        },
+        body: JSON.stringify(data),
+      });
+    }
+    const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
+    const list = async (sid) => (await send("accounts", sid, "", { action: "list" })).json();
+    const paused = await send("accounts", session, alice.context, { action: "add" });
+    assert.equal(paused.status, 200);
+    const holding = jar(paused);
+    assert.equal((await post("rpc", holding)).status, 401);
+    assert.equal((await list(holding)).others[0].id, alice.id);
+    assert.equal((await post("rpc", session)).status, 401);
+    const next = await post("login", holding);
+    assert.equal(next.status, 200);
+    auth = new URL((await next.json()).authorize).searchParams;
+    testSubject = "bob";
+    const incoming = await fetch(
+      `${app}/client/callback?state=${auth.get("state")}&code=synthetic`,
+      { redirect: "manual", headers: { cookie: jar(next) } },
+    );
+    assert.equal(incoming.status, 303);
+    const second = jar(incoming);
+    const bobAccount = await (await post("rpc", second)).json();
+    assert.equal(bobAccount.name, "Bob");
+    assert.notEqual(bobAccount.context, alice.context);
+    assert.equal(
+      (
+        await send("rpc", second, alice.context, {
+          command: "review",
+          data: { dream, score: 1, text: "stale" },
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await send("rpc", second, bobAccount.context, { command: "catalog" })).status,
+      200,
+    );
+    assert.equal((await send("logout", second, alice.context, {})).status, 409);
+    assert.equal((await post("rpc", holding)).status, 401);
+    const resumed = await send("accounts", second, bobAccount.context, {
+      action: "switch",
+      target: alice.id,
+    });
+    assert.equal(resumed.status, 200);
+    const back = jar(resumed);
+    const active = await (await post("rpc", back)).json();
+    assert.equal(active.id, alice.id);
+    assert.notEqual(active.context, alice.context);
+    assert.equal((await send("rpc", back, alice.context, { command: "catalog" })).status, 409);
+    assert.equal((await post("rpc", second)).status, 401);
+    const removed = await send("accounts", back, active.context, {
+      action: "forget",
+      target: bobAccount.id,
+    });
+    assert.equal(removed.status, 200);
+    const lastCookie = jar(removed);
+    const alone = await list(lastCookie);
+    assert.deepEqual(alone.others, []);
+    assert.equal((await send("logout", lastCookie, alone.context, {})).status, 200);
+    assert.equal((await post("rpc", lastCookie)).status, 401);
+    console.log("Web account isolation, expired cookies, stale writes, switch and forget OK");
     assert.equal((await post("rpc", session)).status, 401);
     console.log(
       "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",

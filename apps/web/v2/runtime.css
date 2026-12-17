@@ -86,7 +86,7 @@
   .desk .shell {
     grid-template-columns: 72px minmax(0, 1fr);
   }
-  .desk .rail button span {
+  [data-layout]:not([data-layout="phone"]) .desk .rail button span {
     visibility: hidden;
   }
   .desk .content {

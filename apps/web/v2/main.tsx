@@ -46,6 +46,7 @@ import { NativeEntry } from "./native";
 import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
+import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { PolicyPanel } from "./PolicyPanel";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
@@ -176,6 +177,7 @@ function Settings({
       {selected === 0 ? (
         <section className="stack">
           <h2>{account.name}</h2>
+          <Accounts me={account} />
           {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
           <p>当前软件　{title}</p>
           <p>酒店标识　{account.instance}</p>
@@ -598,6 +600,7 @@ function Hotel() {
   const [exited, exit] = useState(false);
   const [full, expand] = useState(false);
   const [me, identify] = useState<Account | null>(null);
+  useEffect(() => (seen ? syncAccount(me) : undefined), [me, seen]);
   const [page, go] = useState(0);
   const [mini, shrink] = useState(false);
   const [msg, set] = useState("");
@@ -607,7 +610,14 @@ function Hotel() {
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, []);
-  const sim = import.meta.env.DEV ? new URLSearchParams(location.search) : null;
+  const [query, setQuery] = useState(location.search);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const update = () => setQuery(location.search);
+    window.addEventListener("ddh-simulation", update);
+    return () => window.removeEventListener("ddh-simulation", update);
+  }, []);
+  const sim = import.meta.env.DEV ? new URLSearchParams(query) : null;
   const touch = sim?.get("input")
     ? sim.get("input") !== "pointer"
     : matchMedia("(pointer:coarse)").matches;
@@ -618,6 +628,10 @@ function Hotel() {
   const run: Run = useCallback((fn) => {
     set("");
     void fn().catch((e) => {
+      if (!native && ["ACCOUNT_CHANGED", "SIGNED_OUT"].includes(e.message)) {
+        location.reload();
+        return;
+      }
       if (e.message === "SIGNED_OUT") {
         identify(null);
         go(0);
@@ -696,7 +710,7 @@ function Hotel() {
       theme={night ? { ...webDarkTheme, ...theme.night } : { ...webLightTheme, ...theme.day }}
       data-ddh=""
       data-tone={night ? "night" : "day"}
-      data-type={touch ? "touch" : "compact"}
+      data-type={sim?.get("density") || (touch ? "touch" : "compact")}
       data-layout={layout}
       className="sky"
     >
@@ -755,13 +769,21 @@ function Hotel() {
             ) : native ? (
               <NativeEntry onChange={identify} />
             ) : (
-              <Auth onChange={identify} />
+              <>
+                <Auth onChange={identify} />
+                <Accounts />
+              </>
             )}
             {seen && appearance}
           </div>
         </main>
       ) : (
-        <Workspace key={me.instance + me.id} layout={layout} width={width}>
+        <Workspace
+          key={me.instance + me.id}
+          layout={layout}
+          width={width}
+          simulation={sim?.get("mode") ?? ""}
+        >
           {(show) => (
             <div className={`shell ${small ? "mini" : ""}`}>
               <nav aria-label="主导航" className="rail">
@@ -805,6 +827,7 @@ function Hotel() {
                     logout={() =>
                       run(async () => {
                         await post("logout");
+                        accountSignedOut();
                         go(0);
                         identify(null);
                       })

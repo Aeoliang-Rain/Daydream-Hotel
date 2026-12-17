@@ -21,3 +21,11 @@
   outline: 3px solid var(--colorBrandStroke1);
   outline-offset: 2px;
 }
+
+[data-layout="phone"] .inspectDock {
+  bottom: calc(84px + env(safe-area-inset-bottom));
+}
+.inspectDock[data-top="true"] {
+  top: 12px;
+  bottom: auto;
+}

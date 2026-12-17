@@ -13,6 +13,7 @@ function path(node: Element) {
   return parts.join(" > ");
 }
 export function Inspector() {
+  const [top, move] = useState(false);
   const [picking, pick] = useState(false);
   const [result, set] = useState("");
   const [message, tell] = useState("");
@@ -41,6 +42,9 @@ export function Inspector() {
           product: import.meta.env.VITE_PRODUCT,
           layout: document.querySelector(".sky")?.getAttribute("data-layout"),
           viewport: [innerWidth, innerHeight],
+          input: new URLSearchParams(location.search).get("input") ?? "auto",
+          density: document.querySelector(".sky")?.getAttribute("data-type"),
+          mode: new URLSearchParams(location.search).get("mode") ?? "auto",
           rect: [area.x, area.y, area.width, area.height].map(Math.round),
           control: path(node),
         }),
@@ -62,7 +66,10 @@ export function Inspector() {
     };
   }, [picking]);
   return (
-    <div className="inspectDock">
+    <div className="inspectDock" data-top={top}>
+      <Button appearance="subtle" onClick={() => move(!top)}>
+        {top ? "移到底部" : "移到顶部"}
+      </Button>
       <Button onClick={() => pick(!picking)}>{picking ? "取消指认" : "指认控件"}</Button>
       {result && (
         <>

@@ -16,12 +16,134 @@ use std::{
 };
 use tower_http::services::ServeDir;
 use uuid::Uuid;
+#[derive(Clone)]
 struct Session {
     subject: String,
     expires: u64,
     auth_time: u64,
 }
+// The context is a generation identifier. It cannot be used in place of the HttpOnly cookie.
+struct Account {
+    id: Uuid,
+    name: String,
+    auth: Session,
+}
+struct Browser {
+    active: Option<Account>,
+    others: Vec<Account>,
+    context: Uuid,
+    web: bool,
+}
+impl Browser {
+    fn new(web: bool) -> Self {
+        Self {
+            active: None,
+            others: Vec::new(),
+            context: Uuid::new_v4(),
+            web,
+        }
+    }
+    fn expire(&mut self) -> bool {
+        let time = now();
+        self.others.retain(|a| a.auth.expires > time);
+        if self.active.as_ref().is_some_and(|a| a.auth.expires <= time) {
+            self.active = None;
+            self.context = Uuid::new_v4();
+        }
+        self.active.is_some() || !self.others.is_empty()
+    }
+    fn guard(&self, h: &HeaderMap) -> Res<()> {
+        if self.web
+            && h.get("x-daydream-context")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<Uuid>().ok())
+                != Some(self.context)
+        {
+            return Err(Fault(409, "ACCOUNT_CHANGED"));
+        }
+        Ok(())
+    }
+    fn describe(&self) -> Value {
+        let accounts: Vec<_> = self
+            .others
+            .iter()
+            .map(|a| json!({"id":a.id,"name":a.name}))
+            .collect();
+        json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),"others":accounts})
+    }
+    fn install(mut self, s: &Site, lock: &mut HashMap<String, Browser>, r: &mut Response) {
+        self.context = Uuid::new_v4();
+        let until = self
+            .others
+            .iter()
+            .chain(self.active.iter())
+            .map(|a| a.auth.expires)
+            .max()
+            .unwrap_or(0);
+        if until <= now() {
+            s.set(r, "session", "", 0);
+            return;
+        }
+        let sid = secret();
+        s.set(r, "session", &sid, until.saturating_sub(now()));
+        lock.insert(digest(sid.as_bytes()), self);
+    }
+}
+async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Res<Response> {
+    s.source(&h)?;
+    if s.client.is_empty() {
+        return Err(Fault(403, "WEB_DISABLED"));
+    }
+    let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
+    let mut lock = s.sessions.lock().unwrap();
+    let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
+    if !b.expire() {
+        return Err(Fault(401, "SIGNED_OUT"));
+    }
+    if !b.web {
+        return Err(Fault(403, "WEB_DISABLED"));
+    }
+    if v["action"] == "list" {
+        return Ok(Json(b.describe()).into_response());
+    }
+    b.guard(&h)?;
+    match v["action"].as_str() {
+        Some("add") => {
+            if b.others.len() >= 7 {
+                return Err(Fault(409, "ACCOUNT_LIMIT"));
+            }
+            b.others
+                .push(b.active.take().ok_or(Fault(409, "ACCOUNT_CHANGED"))?);
+        }
+        Some(action @ ("switch" | "forget")) => {
+            let target = hotel::id(&v, "target")?;
+            let index = b
+                .others
+                .iter()
+                .position(|a| a.id == target)
+                .ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
+            let next = b.others.remove(index);
+            if action == "switch"
+                && let Some(old) = b.active.replace(next)
+            {
+                b.others.push(old)
+            }
+        }
+        Some("clear") => {
+            b.active = None;
+            b.others.clear();
+        }
+        _ => return Err(Fault(400, "INVALID_COMMAND")),
+    }
+    let mut r = Json(json!({"changed":true})).into_response();
+    let b = lock.remove(&id).unwrap();
+    b.install(&s, &mut lock, &mut r);
+    Ok(r)
+}
+
 struct Pending {
+    browser: Option<String>,
+    web: bool,
     client: String,
     redirect: String,
     expires: u64,
@@ -49,7 +171,7 @@ struct Site {
     jwks: String,
     http: reqwest::Client,
     pending: Mutex<HashMap<String, Pending>>,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<HashMap<String, Browser>>,
 }
 type Shared = Arc<Site>;
 fn url(k: &str) -> String {
@@ -220,6 +342,7 @@ pub async fn start(product: &'static str) {
         .route("/client/login", post(login))
         .route("/client/callback", get(callback))
         .route("/client/logout", post(logout))
+        .route("/client/accounts", post(accounts))
         .route("/client/rpc", post(call));
     let app = if web {
         let root = required("WEB_ROOT");
@@ -311,7 +434,23 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
         return Err(Fault(403, "WEB_DISABLED"));
     };
     let handle = secret();
+    let web = !h.contains_key("x-loopback-port");
+    let mut browser = None;
+    if web && let Ok(old) = cookie(&h, &s.name("session")) {
+        let id = digest(old.as_bytes());
+        let mut sessions = s.sessions.lock().unwrap();
+        if let Some(b) = sessions.get_mut(&id)
+            && b.expire()
+        {
+            if !b.web || b.active.is_some() {
+                return Err(Fault(409, "ACCOUNT_CHANGED"));
+            }
+            browser = Some(id);
+        }
+    }
     let p = Pending {
+        web,
+        browser,
         client,
         redirect,
         state: secret(),
@@ -489,56 +628,69 @@ async fn callback(
     if !check.status().is_success() {
         return Err(Fault(403, "NOT_AUTHORIZED"));
     }
-    let sid = secret();
+    let bytes = axum::body::to_bytes(check.into_body(), 128 * 1024)
+        .await
+        .map_err(|_| bad())?;
+    let me: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let id = hotel::id(&me, "id")?;
+    let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
     let mut r = Redirect::to("/").into_response();
-    s.set(
-        &mut r,
-        "session",
-        &sid,
-        session.expires.saturating_sub(now()),
-    );
-    s.set(&mut r, "pending", "", 0);
     let mut sessions = s.sessions.lock().unwrap();
-    sessions.retain(|_, p| p.expires > now());
-    if sessions.len() >= 10000 {
+    sessions.retain(|_, p| p.expire());
+    if sessions.len() >= 10000 && pending.browser.is_none() {
         return Err(Fault(429, "BUSY"));
     }
-    if let Ok(prev) = cookie(&h, &s.name("session")) {
-        sessions.remove(&digest(prev.as_bytes()));
-    }
-    sessions.insert(digest(sid.as_bytes()), session);
+    let mut b = match pending.browser {
+        Some(old) => sessions.remove(&old).ok_or(Fault(409, "ACCOUNT_CHANGED"))?,
+        None => Browser::new(pending.web),
+    };
+    b.others.retain(|a| a.id != id);
+    b.active = Some(Account {
+        id,
+        name,
+        auth: session,
+    });
+    b.install(&s, &mut sessions, &mut r);
+    s.set(&mut r, "pending", "", 0);
     Ok(r)
 }
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     s.source(&h)?;
+    let mut r = Json(json!({"signedOut":true})).into_response();
     if let Ok(sid) = cookie(&h, &s.name("session")) {
-        s.sessions.lock().unwrap().remove(&digest(sid.as_bytes()));
+        let id = digest(sid.as_bytes());
+        let mut lock = s.sessions.lock().unwrap();
+        if let Some(b) = lock.get_mut(&id)
+            && b.expire()
+            && b.active.is_some()
+        {
+            b.guard(&h)?;
+            let mut b = lock.remove(&id).unwrap();
+            b.active = None;
+            b.install(&s, &mut lock, &mut r);
+        }
     }
     if let Ok(id) = cookie(&h, &s.name("pending")) {
         s.pending.lock().unwrap().remove(&digest(id.as_bytes()));
         s.retire(&id).await;
     }
-    let mut r = Json(json!({"signedOut":true})).into_response();
-    s.set(&mut r, "session", "", 0);
     s.set(&mut r, "pending", "", 0);
     Ok(r)
 }
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Res<Response> {
     s.source(&h)?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
-    let actor = {
-        let lock = s.sessions.lock().unwrap();
-        let current = lock
-            .get(&id)
-            .filter(|a| a.expires > now())
-            .ok_or(Fault(401, "SIGNED_OUT"))?;
-        Session {
-            subject: current.subject.clone(),
-            expires: current.expires,
-            auth_time: current.auth_time,
-        }
-    };
     let cmd = v["command"].as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
+    let (actor, context) = {
+        let mut lock = s.sessions.lock().unwrap();
+        let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
+        b.expire();
+        let current = b.active.as_ref().ok_or(Fault(401, "SIGNED_OUT"))?;
+        if cmd != "me" {
+            b.guard(&h)?;
+        }
+        (current.auth.clone(), b.web.then_some(b.context))
+    };
     if cmd == "setLoginPolicy"
         && s.product == "admin"
         && !v["data"]["modes"]
@@ -547,5 +699,18 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     {
         return Err(Fault(409, "ADMIN_LOCKOUT"));
     }
-    s.rpc(&actor, cmd, v["data"].clone()).await
+    let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
+    if cmd == "me"
+        && let Some(context) = context
+        && response.status().is_success()
+    {
+        let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+        let mut me: Value =
+            serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+        me["context"] = json!(context);
+        return Ok(Json(me).into_response());
+    }
+    Ok(response)
 }
