@@ -1,4 +1,5 @@
 import { Button, Field, ProgressBar, Select } from "@fluentui/react-components";
+import { AttachRegular } from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type Attachment, type dream, transferQueue } from "../../../platform/sdk/src/index";
 import { bytes } from "./StoragePanel";
@@ -143,15 +144,21 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
   return (
     <section className="panel stack" aria-label="我的附件">
       <h3>我的附件</h3>
-      <Field label="选择本地文件">
-        <input
-          type="file"
-          onChange={(e) => {
-            select(e.target.files?.[0] ?? null);
-            e.target.value = "";
-          }}
-        />
-      </Field>
+      <Button
+        icon={<AttachRegular />}
+        onClick={(e) => e.currentTarget.parentElement?.querySelector("input")?.click()}
+      >
+        选择本地文件
+      </Button>
+      <input
+        hidden
+        aria-label="选择本地文件"
+        type="file"
+        onChange={(e) => {
+          select(e.target.files?.[0] ?? null);
+          e.target.value = "";
+        }}
+      />
       {allowed && (
         <Button
           onClick={() =>

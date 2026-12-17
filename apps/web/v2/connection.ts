@@ -1,9 +1,12 @@
 import { context, signedOut, rpc as web } from "../../../platform/sdk/src/client";
-const secret =
+const boot =
   location.hostname === "127.0.0.1"
-    ? /^#native=([a-zA-Z0-9_-]{43})$/.exec(location.hash)?.[1]
+    ? /^#native=([a-zA-Z0-9_-]{43})(?:&open=([0-9a-f-]{36}\.[0-9a-f]{64}))?$/.exec(location.hash)
     : undefined;
+const secret = boot?.[1];
+export const desktopTarget = boot?.[2];
 export const native = Boolean(secret);
+export const windowsClient = native && !/Android/i.test(navigator.userAgent);
 if (native) history.replaceState(null, "", location.pathname);
 const session = secret
   ? fetch("/client/activate", {

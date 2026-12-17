@@ -40,7 +40,7 @@ Visit http://127.0.0.1:5173/ for the test login and http://127.0.0.1:5173/lab.ht
 
 To enable the limited data-only builder in an isolated hotel, provision a separate Ed25519 signing seed outside the deployment tree. Supply its protected 32-byte raw file via BUILDER_PRIVATE_FILE and pin its raw public key as unpadded base64url in BUILDER_PUBLIC_KEY. By default no source is fetched. An instance without the public key cannot publish or open these packages. Key rotation and independent build isolation remain pending. Never use release signing keys for dream packages.
 
-A creator registers a public GitHub repository URL or an optional [Forgejo source](forgejo.md), then queues a full lower-case Git revision. A subdirectory can be selected with the path /tree/HEAD/platform/examples/library. HEAD in this notation is replaced by the immutable queued revision. The only resource fetched is dream.json at that revision, up to 32 KiB. No scripts, HTML, dependencies or build hooks are accepted. See platform/examples/library. The worker signs a binding of hotel, local dream UUID, revision, source and canonical package hash. Publication still requires an explicit creator action. Each open and record request checks the signature and effective release status. A traveler grants open access separately from notes. Release compatibility, revocation, optimistic concurrency and snapshot epochs are enforced on the server. The active count reflects contact within 90 seconds. Host tabs and notes currently work inside one hotel window.
+A creator registers a public GitHub repository URL or an optional [Forgejo source](forgejo.md), then queues a full lower-case Git revision. A subdirectory can be selected with the path /tree/HEAD/platform/examples/library. HEAD in this notation is replaced by the immutable queued revision. The only resource fetched is dream.json at that revision, up to 32 KiB. No scripts, HTML, dependencies or build hooks are accepted. See platform/examples/library. The worker signs a binding of hotel, local dream UUID, revision, source and canonical package hash. Publication still requires an explicit creator action. Each open and record request checks the signature and effective release status. A traveler grants open access separately from notes. Release compatibility, revocation, optimistic concurrency and snapshot epochs are enforced on the server. The active count reflects contact within 90 seconds. For window controls and shortcuts see the verification guide below.
 
 ## Verification and limits
 
@@ -64,8 +64,25 @@ Load `me` before using other web RPCs. The SDK retains the returned context in p
 
 ## Live UI with a test hotel
 
-Sign in at the application root in a dedicated browser profile, then open `/lab.html` at the same local Vite origin. The canvas uses the actual application and calls the selected product backend. The controls vary layout, input hints, density, window mode, dimensions and scale. Independent windows are simulated in the canvas. Input selection sets environment hints and does not synthesize hardware. Return to automatic settings before comparing with a device.
+Sign in at the application root in a dedicated browser profile, then open `/lab.html` at the same local Vite origin. The canvas uses the actual application and calls the selected product backend. The controls vary layout, input hints, density, window mode, dimensions and scale. Forced window mode simulates the surface inside the canvas. Automatic mode on desktop also supports real detached windows. Input selection sets environment hints and does not synthesize hardware. Return to automatic settings before comparing with a device.
 
 For the test issuer use the preview command above. To use a real private test Rauthy, register a separate loopback HTTPS test hostname, for example `traveler.example.test`, with the exact same port and callback as the test product backend PUBLIC_ORIGIN. Map that test name to loopback in the isolated profile. Use a trusted development certificate for this hostname. Use separate test credentials and a separate authentication origin. Keep TLS keys outside the checkout. Do not expose Vite on a public network.
 
 Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or .localhost hostname, `DDH_UI_KEY` and `DDH_UI_CERT` to certificate key and chain files, `DDH_UI_PORT` to the registered port and `DDH_CLIENT_PORT` to the local Rust client port. `DDH_UI_BIND` defaults to 127.0.0.1 and also accepts 127.0.0.2. Run `pnpm --filter @daydream/web exec vite --config v2/vite.config.mjs`. Only /client requests go to the fixed loopback backend. No secrets belong in VITE_ variables. The lab is excluded from the production entry.
+
+## 宿主窗口和快捷方式
+
+普通客户端在同一个运行实例中保留阅读笔记、滚动位置和 SDK 订阅。桌面端可以拖动分隔线、切换全屏、将两个梦境并排显示，或将标签拖出标签栏。键盘操作可使用“弹出为独立窗口”。关闭独立系统窗口或点“合并到主窗口”会将梦境放回酒店。胶囊中的“关闭梦境”会结束运行。关闭酒店会结束附属窗口，请先保存。浏览器阻止弹窗时原窗口仍可使用，浏览器和操作系统可能限制应用主动抢占焦点。
+
+手机全屏显示梦境。平板在横屏时优先分栏，竖屏时优先全屏。空间不足时保留运行状态，仍可通过右上角的胶囊退出。每个梦境按内容区的实际宽高重排。SDK 的 `getEnvSnapshot()` 和 `subscribeEnv()` 返回真实及生效环境。尺寸与胶囊坐标使用梦境容器的 CSS 像素，原点为左上角。触控笔在首次真实笔输入后识别。
+
+- 原生 Windows 端创建快捷方式需要在系统提示中确认。客户端通过 [Windows Shell](https://learn.microsoft.com/en-us/windows/win32/shell/links) 写入桌面，目录已有同名文件会中止。目标为本机安装程序所在目录里的客户端可执行文件。参数仅含梦境 UUID 与账号匹配摘要。启动通知仅请求聚焦，接收窗口用现有会话向酒店复查。
+- 网页桌面端可以下载 Windows 网址快捷方式，地址指向酒店根路径，片段中有梦境 UUID 和账号匹配摘要。文件可透露酒店地址并关联同一账号，请妥善保管。使用已登录该酒店的浏览器打开。跨标签协调使用同源 [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) 和 BroadcastChannel。浏览器配置文件之间、浏览器与原生程序之间分别运行。
+- 快捷方式不保存密码、会话、访问令牌和授权。需要重新登录时，先连接对应的酒店并核对旅者。未授权时从详情页确认。撤权、下架、签名检查失败和强制更新均不能借快捷方式绕过。Android 尚无系统快捷方式创建入口。
+- 在本机调试画布中可强制切换宿主窗口、输入、密度、布局和安全区。选择“顶部与手势区”可以复现手机顶部留白和底部手势区。模拟状态不增加权限。选择“自动”和桌面布局可测试实际弹窗。
+
+### 复验
+
+在独立的本机临时测试库启动 `node platform/verify.mjs platform/target/debug --preview traveler`，等到 TEST ISSUER 就绪。测试环境需要 Python Playwright 和 Chromium，安装了 Chrome 时也可令 `DDH_TEST_BROWSER=chrome`。另开终端运行 `python platform/check-workspace.py`。只用脚本中的模拟身份。测试会修改临时账号的梦境授权，下载并检查网址快捷方式，运行两份不同的已签名书库，核对原始输入框、端间布局、回并、滚动位置、跨标签防重和写请求数量。按回车关闭预览服务。Windows 在 `platform/host` 运行 `cargo test --locked` 还会在临时目录写入并用系统接口读回快捷方式，测试重复请求、隔离、失败释放及同名文件保护。
+
+上述流程不覆盖外部身份提供方、任意可执行梦境、实体触控设备和跨系统账号恢复。

@@ -454,6 +454,43 @@ try {
   if (preview) {
     await db.query("update edition set revoked=false");
     await rpc("revoke", { dream, cap: "open" });
+    // A distinct, signed package exercises tabs, docking and independent state
+    // in the same preview as the single-book fixture above.
+    const source = "https://github.com/example/almanac";
+    const { id: almanac } = await rpc(
+      "create",
+      {
+        slug: "almanac",
+        summary: "在不同的夜晚查阅星空",
+        category: "自然",
+        title: "星空年鉴",
+        source,
+      },
+      "studio",
+    );
+    const pages = {
+      ...manifest,
+      books: Array.from({ length: 24 }, (_, i) => ({
+        author: "云海天文台",
+        title: `星空手记 · 第 ${i + 1} 夜`,
+      })),
+    };
+    const sum = createHash("sha256").update(JSON.stringify(pages)).digest("hex");
+    const sig = sign(
+      null,
+      Buffer.from(["ddh-library-v1", instance, almanac, revision, source, sum].join("\n")),
+      builder.privateKey,
+    );
+    await rpc("queue", { dream: almanac, revision }, "studio");
+    await db.query(
+      "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
+      [almanac, sum, version, revision, pages, sig],
+    );
+    await db.query("update build_job set status='verified',digest=$1 where dream_id=$2", [
+      sum,
+      almanac,
+    ]);
+    await rpc("publish", { dream: almanac, digest: sum, policy: "compatible" }, "studio");
     const { createRequire } = await import("node:module");
     const web = createRequire(new URL("../apps/web/package.json", import.meta.url));
     const { createServer } = await import("node:url").then(

@@ -1,4 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#[cfg(windows)]
+pub mod shortcut;
 #[path = "../../tls_channel.rs"]
 mod tls_channel;
 use axum::{
@@ -17,6 +19,8 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 use url::Url;
 struct Connection {
+    #[cfg(windows)]
+    surfaces: Option<shortcut::Surfaces>,
     entry: String,
     routing: String,
     instance: String,
@@ -225,6 +229,8 @@ async fn connect(
         return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
     }
     *lock = Some(Connection {
+        #[cfg(windows)]
+        surfaces: None,
         tunnel,
         entry,
         routing,
@@ -487,11 +493,98 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     )?);
     Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
 }
+#[cfg(windows)]
+async fn focus(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let lock = s.connection.lock().await;
+    let c = lock
+        .as_ref()
+        .filter(|c| c.session.is_some() && s.product == "traveler")
+        .ok_or_else(signed_out)?;
+    let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
+    Ok(Json(
+        json!({"focus":desk.poll().into_iter().map(|x|x.to_string()).collect::<Vec<_>>()}),
+    ))
+}
+#[cfg(windows)]
+async fn shortcut_file(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let id = v["dream"]
+        .as_str()
+        .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        .ok_or_else(bad)?;
+    let (title, target) = {
+        let lock = s.connection.lock().await;
+        let c = lock
+            .as_ref()
+            .filter(|_| s.product == "traveler")
+            .ok_or_else(signed_out)?;
+        let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
+        let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+        let reply = c
+            .http
+            .post(format!("{}/client/rpc", c.entry))
+            .header(header::COOKIE, combine(&c.routing, cookie)?)
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .json(&json!({"command":"catalog","data":{}}))
+            .send()
+            .await
+            .map_err(|_| upstream())?;
+        if !reply.status().is_success() {
+            return Err(upstream());
+        }
+        let catalog = parse(reply).await?;
+        let title = catalog
+            .as_array()
+            .ok_or_else(upstream)?
+            .iter()
+            .find(|x| x["id"] == id.to_string())
+            .and_then(|x| x["title"].as_str())
+            .ok_or_else(bad)?
+            .to_owned();
+        (title, desk.target(id))
+    };
+    let created = tokio::task::spawn_blocking(move || shortcut::create(title, target))
+        .await
+        .map_err(|_| upstream())?
+        .map_err(|_| fail(StatusCode::CONFLICT, "SHORTCUT_FAILED"))?;
+    Ok(Json(json!({"created":created})))
+}
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(signed_out)?;
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+    #[cfg(windows)]
+    let admitted = if body["command"] == "open" && s.product == "traveler" {
+        let app = body["data"]["dream"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+            .ok_or_else(bad)?;
+        let surfaces = c.surfaces.as_mut().ok_or_else(signed_out)?;
+        match surfaces.reserve(app).map_err(|_| upstream())? {
+            shortcut::Reservation::OtherProcess => {
+                return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
+            }
+            guard => Some(guard),
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if body["command"] == "close"
+        && let Some(app) = body["data"]["dream"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        && let Some(surfaces) = c.surfaces.as_mut()
+    {
+        surfaces.close(app);
+    }
     let reply = c
         .http
         .post(format!("{}/client/rpc", c.entry))
@@ -500,23 +593,53 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         .header("x-daydream", "4")
         .json(&body)
         .send()
-        .await
-        .map_err(|_| upstream())?;
+        .await;
+    let reply = reply.map_err(|_| upstream())?;
     let status = reply.status();
     if status == StatusCode::UNAUTHORIZED {
         c.session = None;
+        #[cfg(windows)]
+        {
+            c.surfaces = None;
+        }
         return Err(signed_out());
     }
     if status.is_redirection() {
         return Err(upstream());
     }
     let value = parse(reply).await?;
+    // Commit only after decoding an accepted response. On failure or
+    // cancellation the pending handle drops with this request.
+    #[cfg(windows)]
+    if let Some(guard) = admitted
+        && status.is_success()
+        && let Some(surfaces) = c.surfaces.as_mut()
+    {
+        surfaces.commit(guard);
+    }
     if body["command"] == "me"
         && status.is_success()
         && (value["instance"] != c.instance || value["product"] != s.product)
     {
         c.session = None;
+        #[cfg(windows)]
+        {
+            c.surfaces = None;
+        }
         return Err(signed_out());
+    }
+    #[cfg(windows)]
+    if s.product == "traveler" && body["command"] == "me" && status.is_success() {
+        let user = value["id"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+            .ok_or_else(upstream)?;
+        if c.surfaces
+            .as_ref()
+            .is_none_or(|v| !v.matches(&c.instance, user))
+        {
+            c.surfaces = Some(shortcut::Surfaces::new(&c.instance, user));
+        }
     }
     Ok((status, Json(value)).into_response())
 }
@@ -561,7 +684,12 @@ pub async fn launch(
         born: std::time::Instant::now(),
         connection: Mutex::new(None),
     });
-    let router=Router::new().route("/client/activate",post(activate)).route("/client/connect",post(connect)).route("/client/login",post(login)).route("/client/logout",post(logout)).route("/client/callback",get(callback)).route("/client/rpc",post(call))
+    let router = Router::new();
+    #[cfg(windows)]
+    let router = router
+        .route("/client/shortcut", post(shortcut_file))
+        .route("/client/focus", post(focus));
+    let router=router.route("/client/activate",post(activate)).route("/client/connect",post(connect)).route("/client/login",post(login)).route("/client/logout",post(logout)).route("/client/callback",get(callback)).route("/client/rpc",post(call))
  .fallback_service(ServeDir::new(root))
  .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))

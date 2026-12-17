@@ -4,7 +4,26 @@ use std::{path::PathBuf, process::Command};
 async fn main() -> std::io::Result<()> {
     let dir = std::env::current_exe()?.parent().unwrap().to_owned();
     let config = std::fs::read_to_string(dir.join("product.txt"))?;
+    #[cfg(windows)]
+    let target = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [option, id]
+            if option == "--open-dream"
+                && config.trim() == "traveler"
+                && daydream_native::shortcut::valid_target(id) =>
+        {
+            if daydream_native::shortcut::focus_existing(id) {
+                return Ok(());
+            }
+            Some(id.clone())
+        }
+        args if args.iter().any(|x| x == "--open-dream") => {
+            return Err(std::io::Error::other("Invalid shortcut"));
+        }
+        _ => None,
+    };
     let (url, server) = daydream_native::launch(dir.join("web"), config.trim().to_owned()).await?;
+    #[cfg(windows)]
+    let url = target.map(|t| format!("{url}&open={t}")).unwrap_or(url);
     if std::env::args().any(|s| s == "--smoke") {
         let origin = url.split("/#").next().unwrap();
         let task = tokio::spawn(server);

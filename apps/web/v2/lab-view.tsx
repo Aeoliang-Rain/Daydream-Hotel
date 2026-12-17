@@ -46,6 +46,13 @@ function Lab() {
           </select>
         </label>
         <label>
+          安全区
+          <select id="insets">
+            <option value="">自动</option>
+            <option value="notch">顶部与手势区</option>
+          </select>
+        </label>
+        <label>
           宽<input type="number" min="320" max="3840" id="width" />
         </label>
         <label>

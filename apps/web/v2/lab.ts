@@ -5,7 +5,7 @@ export function attachCanvas() {
   const box = frame.parentElement;
   const option = (key: string) =>
     document.querySelector<HTMLInputElement | HTMLSelectElement>(`#${key}`) as HTMLInputElement;
-  const keys = ["layout", "input", "density", "mode"];
+  const keys = ["layout", "input", "density", "mode", "insets"];
   let actual = false;
   let manual = false;
   const w = option("width");

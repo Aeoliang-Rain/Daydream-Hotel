@@ -36,6 +36,7 @@ import { StoragePanel, bytes } from "./StoragePanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { native, post, rpc } from "./connection";
+import { deviceShape } from "./environment";
 import statement from "./legal/notice.md?raw";
 import { LoginMethods, methods } from "./modes";
 import { NativeEntry } from "./native";
@@ -46,6 +47,7 @@ import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { useDecision } from "./Decision";
 import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
+import { scopeOf, watch } from "./launch";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
@@ -713,13 +715,15 @@ function Hotel() {
   const [exited, exit] = useState(false);
   const [full, expand] = useState(false);
   const [me, identify] = useState<Account | null>(null);
+  const [launch, request] = useState(0);
+  useEffect(() => (product === "traveler" ? watch(() => request((v) => v + 1)) : undefined), []);
   useEffect(() => (seen ? syncAccount(me) : undefined), [me, seen]);
   const [page, go] = useState(0);
   const [mini, shrink] = useState(false);
   const [msg, set] = useState("");
-  const [width, resize] = useState(innerWidth);
+  const [{ width, height }, resize] = useState({ width: innerWidth, height: innerHeight });
   useEffect(() => {
-    const update = () => resize(innerWidth);
+    const update = () => resize({ width: innerWidth, height: innerHeight });
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, []);
@@ -734,9 +738,7 @@ function Hotel() {
   const touch = sim?.get("input")
     ? sim.get("input") !== "pointer"
     : matchMedia("(pointer:coarse)").matches;
-  const layout =
-    sim?.get("layout") ||
-    (touch && Math.min(screen.width, screen.height) < 600 ? "phone" : touch ? "tablet" : "desktop");
+  const layout = sim?.get("layout") || deviceShape();
   const small = mini || width < 760;
   const run: Run = useCallback((fn) => {
     set("");
@@ -752,6 +754,10 @@ function Hotel() {
       set(
         (
           {
+            ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",
+            LOCKS_UNAVAILABLE: "当前浏览器无法协调多个窗口，请使用支持安全连接的浏览器。",
+            CLOSE_TO_CHANGE: "此梦境正在运行。请先保存并关闭，再修改授权。",
+            SHORTCUT_FAILED: "无法写入快捷方式。请检查桌面是否已有同名文件和文件夹权限。",
             APPROVAL_REQUIRED: "这项能力需要在酒店申请。",
             STALE_POLICY: "策略已变化，请重新读取后再提交。",
             CAPABILITY_DISABLED: "酒店未向当前对象开放这项能力。",
@@ -896,12 +902,17 @@ function Hotel() {
         </main>
       ) : (
         <Workspace
-          key={me.instance + me.id}
+          key={scopeOf(me)}
+          me={me}
+          launch={launch}
+          accounts={() => go(button.length - 1)}
           layout={layout}
           width={width}
+          height={height}
+          insets={sim?.get("insets") === "notch"}
           simulation={sim?.get("mode") ?? ""}
         >
-          {(show) => (
+          {(launcher) => (
             <div className={`shell ${small ? "mini" : ""}`}>
               <nav aria-label="主导航" className="rail">
                 <button
@@ -956,7 +967,7 @@ function Hotel() {
                   <Admin run={run} />
                 ) : (
                   <Dreams
-                    show={show}
+                    launcher={launcher}
                     account={me}
                     onAccount={identify}
                     run={run}
