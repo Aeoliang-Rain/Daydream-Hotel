@@ -1,0 +1,77 @@
+name: Development
+on:
+  push:
+    branches: [dev]
+permissions: { contents: read }
+concurrency:
+  group: development-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
+  EVENT_CREATED: ${{ github.event.created }}
+  EVENT_DELETED: ${{ github.event.deleted }}
+  AFTER: ${{ github.event.after }}
+  BEFORE: ${{ github.event.before }}
+  TARGET_SHA: ${{ github.event.after }}
+jobs:
+  deleted_dev:
+    if: github.event_name == 'push' && github.event.deleted == true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check deletion event
+        run: |
+          [[ "$EVENT_CREATED" == false && "$EVENT_DELETED" == true && "$GITHUB_REF" =~ ^refs/heads/dev$ ]]
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$TARGET_SHA" =~ ^0{64}$ && "$AFTER" == "$TARGET_SHA" && "$BEFORE" =~ ^[a-f0-9]{64}$ && ! "$BEFORE" =~ ^0+$ ]]
+  dev:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch exact objects
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{64}$ && ! "$TARGET_SHA" =~ ^0+$ && "$GITHUB_SHA" == "$TARGET_SHA" ]]
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
+          refs=("+refs/heads/main:refs/remotes/origin/main")
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/dev && "$GITHUB_WORKFLOW_SHA" == "$TARGET_SHA" ]]
+          refs+=("+refs/heads/dev:refs/remotes/origin/dev")
+          config=$(mktemp "$RUNNER_TEMP/auth.XXXXXXXX")
+          cleanup() {
+            rm -f -- "$config"
+            unset GITHUB_TOKEN GH_TOKEN auth ${!GIT_CONFIG_@}
+          }
+          trap cleanup EXIT
+          chmod 0600 "$config"
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          unset GITHUB_TOKEN GH_TOKEN
+          printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic %s\n' "$auth" > "$config"
+          unset auth
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          GIT_CONFIG_GLOBAL="$config" git fetch --no-tags --prune origin "${refs[@]}"
+          cleanup
+          test ! -e "$config"
+          trap - EXIT
+          test "$(git rev-parse origin/dev)" = "$TARGET_SHA"
+          git checkout -q --detach "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the source and guard the workflow definitions
+        run: |
+          set -euo pipefail
+          node scripts/check-isolation-gate.mjs --event-only
+          corepack enable
+          pnpm --filter daydream-hotel install --frozen-lockfile --ignore-scripts
+          node scripts/check-isolation-gate.mjs --workflows
+          node scripts/check-notices.mjs
+          pnpm exec biome check apps/web/v2 platform/sdk scripts
+          git diff --exit-code -- pnpm-lock.yaml
+          test "$(git ls-remote origin refs/heads/dev | cut -f1)" = "$GITHUB_SHA"

@@ -22,6 +22,9 @@ def package(output):
         "radio": ("examples/radio", ["frontend/regular.ts", "frontend/large.ts",
                   "shared/controls.ts", "local/src/lib.rs", "local/Cargo.toml",
                   "local/Cargo.lock", "manifest.json"]),
+        "notes/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
+        "notes": ("examples/notes", ["frontend/main.ts", "local/src/lib.rs",
+                  "local/Cargo.toml", "local/Cargo.lock", "manifest.json"]),
         "manual": ("examples/manual", ["frontend/main.ts", "manifest.json"]),
         "": (".", ["README.md"]),
     }
@@ -38,9 +41,20 @@ def package(output):
 def build(archive, cli, base):
     with ZipFile(archive) as z:
         z.extractall(base)
-    root = base / "radio"
+    data = []
+    for name, output in [("radio", "cloud_radio"), ("notes", "field_notes")]:
+        data.append(compile_guest(base, name, output))
+    for project in [base/"manual", base/"radio", base/"notes"]:
+        run("node", cli, "build", project, cwd=base)
+        run("node", cli, "verify", project, cwd=base)
+        data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    return data
+
+
+def compile_guest(base, name, output):
+    root = base / name
     sdk = root / "sdk"
-    target = base / "build"
+    target = base / ("build-" + name)
     cargo = Path(os.environ.get("CARGO_HOME", Path.home()/".cargo")).resolve()
     env = {key: val for key, val in os.environ.items()
            if not key.startswith("CARGO_PROFILE_") and key != "RUSTFLAGS"}
@@ -50,14 +64,9 @@ def build(archive, cli, base):
     env.update(CARGO_TARGET_DIR=str(target), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     run("cargo", "build", "--manifest-path", root / "local/Cargo.toml", "--target",
         "wasm32-unknown-unknown", "--locked", "--release", env=env, cwd=base)
-    wasm = root / "local/radio.wasm"
-    shutil.copyfile(target / "wasm32-unknown-unknown/release/cloud_radio.wasm", wasm)
-    data = [wasm.read_bytes()]
-    for project in [base/"manual", root]:
-        run("node", cli, "build", project, cwd=base)
-        run("node", cli, "verify", project, cwd=base)
-        data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
-    return data
+    wasm = root / f"local/{name}.wasm"
+    shutil.copyfile(target / f"wasm32-unknown-unknown/release/{output}.wasm", wasm)
+    return wasm.read_bytes()
 
 
 if __name__ == "__main__":
@@ -69,9 +78,11 @@ if __name__ == "__main__":
         if a != b:
             sys.exit("Independent builds differ")
         original = Path(__file__).parent/"examples/manual/dream.lock.json"
-        if json.loads(a[2]) != json.loads(original.read_bytes()):
+        if json.loads(a[3]) != json.loads(original.read_bytes()):
             sys.exit("Manual lock differs")
         evidence = {"toolchain": subprocess.check_output(["rustc", "-Vv"], text=True),
                     "wasm": hashlib.sha256(a[0]).hexdigest(),
-                    "manual": json.loads(a[2]), "radio": json.loads(a[4])}
+                    "notesWasm": hashlib.sha256(a[1]).hexdigest(),
+                    "manual": json.loads(a[3]), "radio": json.loads(a[5]),
+                    "notes": json.loads(a[7])}
         output.with_suffix(".json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

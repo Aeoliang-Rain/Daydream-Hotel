@@ -1,5 +1,5 @@
 import type { Environment, Input, Rect, Snapshot } from "../../../platform/sdk/src/index";
-import { native } from "./connection";
+import { hotelReachable, native } from "./connection";
 
 const device = (win: Window) => {
   const mobile =
@@ -58,6 +58,8 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
     orientation: width > height ? "landscape" : "portrait",
     safeArea,
     capsule,
+    deviceOnline: win.navigator.onLine,
+    hotelReachable: hotelReachable(),
     visible: !doc.hidden && width > 0 && height > 0 && node.isConnected,
     stage: import.meta.env.DEV ? "debug" : "live",
   };
@@ -121,12 +123,18 @@ export function environment(node: HTMLElement) {
       doc.addEventListener("visibilitychange", refresh);
       doc.addEventListener("pointerdown", pointer, true);
       win.addEventListener("resize", refresh);
+      win.addEventListener("online", refresh);
+      win.addEventListener("offline", refresh);
+      window.addEventListener("hotel-connection", refresh);
       cleanup = () => {
         observer.disconnect();
         for (const q of query) q.removeEventListener("change", refresh);
         doc.removeEventListener("visibilitychange", refresh);
         doc.removeEventListener("pointerdown", pointer, true);
         win.removeEventListener("resize", refresh);
+        win.removeEventListener("online", refresh);
+        win.removeEventListener("offline", refresh);
+        window.removeEventListener("hotel-connection", refresh);
       };
       refresh();
     };

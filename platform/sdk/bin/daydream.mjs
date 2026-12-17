@@ -88,6 +88,27 @@ function describe(pkg) {
     }
   }
   const ids = new Set();
+  const { offline, localState } = pkg.requirements;
+  demand(
+    offline === undefined || ["online", "verified", "unlimited"].includes(offline),
+    "OFFLINE_POLICY",
+  );
+  if (localState !== undefined) {
+    demand(
+      typeof localState === "string" &&
+        Object.values(pkg.layers).some((layer) => layer.role === "local") &&
+        pkg.resources.some(
+          (r) =>
+            r.id === localState &&
+            r.location === "local" &&
+            r.kind === "database" &&
+            r.classification === "ordinary" &&
+            r.access === "owner" &&
+            r.encrypted === false,
+        ),
+      "INVALID_LOCAL_STATE",
+    );
+  }
   for (const r of pkg.resources) {
     demand(!ids.has(r.id), "DUPLICATE_RESOURCE");
     ids.add(r.id);

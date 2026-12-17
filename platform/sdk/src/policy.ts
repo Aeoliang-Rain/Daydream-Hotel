@@ -3,6 +3,7 @@ export type Action =
   | "open"
   | "localCompute"
   | "mediaPlayback"
+  | "localState"
   | "fileRead"
   | "fileUpload"
   | "fileDelete"

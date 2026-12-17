@@ -1,4 +1,4 @@
-import { Button, Field, Select, Spinner } from "@fluentui/react-components";
+import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import type { Listing } from "../../../platform/sdk/src/client";
 import {
@@ -84,6 +84,16 @@ function view(v: unknown): ViewModel {
     m.title.length > 140 ||
     typeof m.text !== "string" ||
     m.text.length > 16384 ||
+    (m.input !== undefined &&
+      (!m.input ||
+        typeof m.input.label !== "string" ||
+        !m.input.label.trim() ||
+        m.input.label.length > 96 ||
+        !Number.isInteger(m.input.limit) ||
+        m.input.limit < 1 ||
+        m.input.limit > 4096 ||
+        !Number.isSafeInteger(m.input.revision) ||
+        m.input.revision < 0)) ||
     !Array.isArray(m.actions) ||
     m.actions.length > 32 ||
     m.actions.some(
@@ -110,6 +120,7 @@ type Props = {
 export function ProgramView({ entry, program, identity, quit, renew, local }: Props) {
   const audio = useRef<HTMLAudioElement | undefined>(undefined);
   const [source, choose] = useState("");
+  const input = useRef<HTMLInputElement>(null);
   const pick = useRef<HTMLInputElement>(null);
   const [track, setTrack] = useState("");
   const [audioError, notify] = useState("");
@@ -210,6 +221,9 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
             "INVALID_PACKAGE",
             "UNVERIFIED_BUILD",
             "VERSION_REVOKED",
+            "OFFLINE_INTEGRITY",
+            "NOT_INSTALLED",
+            "OFFLINE_EXPIRED",
           ].includes(code)
         )
           actions.current.quit();
@@ -281,7 +295,9 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       wait(true);
       try {
         if (id) {
-          await transition(await frontend.run("interact", [id, state, info.current()]));
+          await transition(
+            await frontend.run("interact", [id, state, info.current(), input.current?.value ?? ""]),
+          );
           if (!live || blocked) return;
         }
         const model = view(await frontend.run("view", [state, info.current()]));
@@ -318,6 +334,7 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
     };
     void start().catch(fail);
     const timer = window.setInterval(check, 30000);
+    window.addEventListener("hotel-connection", check);
     return () => {
       live = false;
       active.current = undefined;
@@ -325,6 +342,7 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       detach();
       frontend.close();
       window.clearInterval(timer);
+      window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
     };
   }, [program, selected, retry, local]);
@@ -397,6 +415,17 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
         <section className={screen.size === "large" ? "stack largeDisplay" : "stack"}>
           <h2>{screen.title}</h2>
           <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{screen.text}</p>
+          {screen.input && (
+            <Field label={screen.input.label}>
+              <Input
+                key={`${selected}-${screen.input.revision}`}
+                ref={input}
+                maxLength={screen.input.limit}
+                readOnly={busy || update.startsWith("需要")}
+                autoComplete="off"
+              />
+            </Field>
+          )}
           <div className="row">
             {screen.actions.map((a) => (
               <Button

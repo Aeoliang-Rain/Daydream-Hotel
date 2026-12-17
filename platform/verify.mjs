@@ -519,29 +519,33 @@ try {
   assert.doesNotMatch(await policy("/"), /unsafe-eval/);
   assert.equal((await fetch(`${backend}/daydream.volume`)).status, 404);
   console.log("Worker CSP and separate web root OK");
-  async function installProgram(radio = false) {
+  async function installProgram(radio = false, notes = false) {
+    const folder = notes ? "notes" : radio ? "radio" : "manual";
     const read = (name) =>
-      JSON.parse(
-        readFileSync(
-          new URL(`./examples/${radio ? "radio" : "manual"}/${name}`, import.meta.url),
-          "utf8",
-        ),
-      );
+      JSON.parse(readFileSync(new URL(`./examples/${folder}/${name}`, import.meta.url), "utf8"));
     const pkg = read("dream.json");
     const sum = read("dream.lock.json").packageManifestDigest;
-    const source = radio
-      ? "https://github.com/example/radio"
-      : "https://github.com/example/standalone-manual";
-    const revision = radio
-      ? "b481363c3505c12bc1f53b532924743eb8ea9ef972392108b1803894edc5f0b9"
-      : "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
+    const source = notes
+      ? "https://github.com/example/field-notes"
+      : radio
+        ? "https://github.com/example/radio"
+        : "https://github.com/example/standalone-manual";
+    const revision = notes
+      ? "a3".repeat(32)
+      : radio
+        ? "b481363c3505c12bc1f53b532924743eb8ea9ef972392108b1803894edc5f0b9"
+        : "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
     const { id: dream } = await rpc(
       "create",
       {
-        slug: radio ? "cloud-radio" : "manual",
-        summary: radio ? "让本机的音乐随你同行。" : "通过独立项目打包的说明书",
+        slug: notes ? "field-notes" : radio ? "cloud-radio" : "manual",
+        summary: notes
+          ? "在本机收藏一小段时光。"
+          : radio
+            ? "让本机的音乐随你同行。"
+            : "通过独立项目打包的说明书",
         category: radio ? "音乐" : "阅读",
-        title: radio ? "云海随身听" : "旅者说明书",
+        title: notes ? "窗边便笺" : radio ? "云海随身听" : "旅者说明书",
         source,
       },
       "studio",
@@ -602,6 +606,42 @@ try {
     await rpc("grant", { dream: radio.dream, cap: "open" });
     await rpc("check", local, "traveler", 403);
     console.log("Per-package local and media rights, current policy and consent revocation OK");
+    const notes = await installProgram(false, true);
+    const identity = {
+      ...local,
+      dream: notes.dream,
+      version: notes.pkg.version,
+      digest: notes.sum,
+    };
+    const download = { ...identity, download: true };
+    const caps = ["localCompute", "localState"];
+    const settings = await rpc("offlinePolicy", {}, "admin");
+    assert.equal(settings.days, 7);
+    await rpc("setOfflinePolicy", { days: 0, revision: settings.revision }, "traveler", 403);
+    await rpc("allowProgram", { ...identity, allow: ["localCompute"] }, "traveler", 409);
+    await rpc("allowProgram", { ...identity, allow: caps });
+    const installed = await rpc("open", download);
+    assert.equal(installed.offline.validUntil - installed.offline.verifiedAt, 604800);
+    assert.equal(installed.offline.proof.revision, notes.revision);
+    assert.equal(installed.result.requirements.localState, notes.pkg.requirements.localState);
+    const periodic = await rpc("check", { ...identity, validationOnly: true });
+    assert.equal(
+      (await db.query("select 1 from activity where dream_id=$1", [notes.dream])).rowCount,
+      0,
+    );
+    assert.equal(periodic.offline.proof, undefined);
+    const disabled = await rpc(
+      "setOfflinePolicy",
+      { days: 0, revision: settings.revision },
+      "admin",
+    );
+    await rpc("setOfflinePolicy", { days: -1, revision: settings.revision }, "admin", 409);
+    assert.equal((await rpc("check", identity)).offline, undefined);
+    assert.equal((await rpc("open", download, "traveler", 403)).error, "OFFLINE_DISABLED");
+    await rpc("setOfflinePolicy", { days: 7, revision: disabled.revision }, "admin");
+    await rpc("revoke", { dream: notes.dream, cap: "open" });
+    await rpc("check", identity, "traveler", 403);
+    console.log("Signed offline proof, local record grants, expiry, admin races and revocation OK");
     const { dream, sum, pkg } = await installProgram();
     const ctx = {
       dream,

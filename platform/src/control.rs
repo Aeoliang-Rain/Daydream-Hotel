@@ -4,10 +4,11 @@ use crate::policy::{Principal, Rule, Subject};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 12] = [
+const DREAM: [&str; 13] = [
     "open",
     "localCompute",
     "mediaPlayback",
+    "localState",
     "read",
     "write",
     "fileRead",
@@ -18,9 +19,10 @@ const DREAM: [&str; 12] = [
     "e2eeRead",
     "e2eeExport",
 ];
-const OPS: [&str; 17] = [
+const OPS: [&str; 18] = [
     "localCompute",
     "mediaPlayback",
+    "localState",
     "fileRead",
     "fileUpload",
     "fileDelete",

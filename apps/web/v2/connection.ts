@@ -19,6 +19,15 @@ const session = secret
       )
       .catch(() => null)
   : undefined;
+let connected: boolean | undefined;
+export function hotelReachable() {
+  return connected;
+}
+function connectivity(next: boolean) {
+  if (connected === next) return;
+  connected = next;
+  window.dispatchEvent(new Event("hotel-connection"));
+}
 let nativeContext: string | undefined;
 let usedInitial = false;
 export async function initialAccount() {
@@ -53,6 +62,13 @@ export async function post(
     signal,
   });
   const v = await response.json();
+  if (
+    native &&
+    path === "rpc" &&
+    expected === nativeContext &&
+    response.headers.get("x-hotel-offline") === "1"
+  )
+    connectivity(false);
   if (!response.ok) {
     if (native && v.error === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
     throw Error(v.error ?? "REQUEST_FAILED");
@@ -65,10 +81,26 @@ export async function post(
     )
       throw Error("ACCOUNT_CHANGED");
     nativeContext = v.context;
+    connectivity(!v.disconnected);
   }
   if (native && (path === "logout" || path === "accounts") && v.boot) restart(v.boot);
   if (!native && path === "logout") signedOut();
   return v;
 }
-export const rpc: typeof web = async (command, data, signal) =>
-  native ? post("rpc", { command, data }, signal) : web(command, data, signal);
+export const rpc: typeof web = async <T>(
+  command: string,
+  data?: unknown,
+  signal?: AbortSignal,
+): Promise<T> =>
+  native
+    ? post("rpc", { command, data }, signal)
+    : web<T>(command, data, signal).then(
+        (result) => {
+          connectivity(true);
+          return result;
+        },
+        (e) => {
+          if (!signal?.aborted && e instanceof TypeError) connectivity(false);
+          throw e;
+        },
+      );

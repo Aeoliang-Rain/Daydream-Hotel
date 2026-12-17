@@ -153,11 +153,19 @@ fn includes(list: &Value, name: &str) -> bool {
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or("INVALID_INPUT")
 }
+// An implementation is scoped to one signed-in profile by the native host.
+// Never derive the storage namespace from identifiers supplied by guest code.
+pub(crate) trait Journal: Send + Sync {
+    fn read(&self, key: &str) -> Result<(u64, Value)>;
+    fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
+}
+type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
 #[derive(Clone, Default)]
-pub(crate) struct Sessions(Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>);
+pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>);
 struct Running {
     _capacity: OwnedSemaphorePermit,
     machine: Machine,
+    journal: Option<(String, Arc<dyn Journal>)>,
     completed: BTreeSet<Uuid>,
     session: String,
     owner: String,
@@ -175,7 +183,7 @@ struct Running {
     history: VecDeque<(Uuid, String, Value)>,
 }
 impl Running {
-    fn create(meta: Value, body: &Value) -> Result<Self> {
+    fn create(meta: Value, body: &Value, storage: Option<Arc<dyn Journal>>) -> Result<Self> {
         static CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
         let capacity = CAPACITY
             .get_or_init(|| Arc::new(Semaphore::new(24)))
@@ -204,6 +212,35 @@ impl Running {
         let module = id.clone();
         let hash = text(body, "digest")?.to_owned();
         let epoch = body["epoch"].as_i64().ok_or(INVALID)?;
+        let (journal, revision, state) =
+            if let Some(resource) = meta["requirements"]["localState"].as_str() {
+                let app = Uuid::parse_str(text(body, "dream")?).map_err(|_| INVALID)?;
+                let backing = storage.ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
+                if !meta["resources"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["id"] == resource
+                            && r["location"] == "local"
+                            && r["kind"] == "database"
+                            && r["access"] == "owner"
+                            && r["classification"] == "ordinary"
+                            && r["encrypted"] == false
+                    })
+                }) {
+                    return Err(DENIED);
+                }
+                let key = digest(
+                    json!(["local-db-v1", app.to_string(), resource])
+                        .to_string()
+                        .as_bytes(),
+                );
+                let (revision, state) = backing.read(&key)?;
+                if !state.is_object() || revision > 9_007_199_254_740_990 {
+                    return Err("INVALID_LOCAL_DATA");
+                }
+                (Some((key, backing)), revision, state)
+            } else {
+                (None, 0, json!({}))
+            };
         Ok(Self {
             _capacity: capacity,
             machine,
@@ -217,8 +254,9 @@ impl Running {
             hash,
             epoch,
             selected: String::new(),
-            state: json!({}),
-            revision: 0,
+            journal,
+            state,
+            revision,
             checked: Instant::now(),
             rates: BTreeMap::new(),
             history: VecDeque::new(),
@@ -364,6 +402,9 @@ impl Running {
             if !next.is_object() || serde_json::to_vec(next).map_err(|_| INVALID)?.len() > 32768 {
                 return Err("STATE_LIMIT");
             }
+            if let Some((key, journal)) = &self.journal {
+                journal.commit(key, self.revision, next)?;
+            }
             self.state = next.clone();
             self.revision += 1;
         }
@@ -378,6 +419,11 @@ impl Running {
 }
 
 impl Sessions {
+    #[cfg(any(windows, target_os = "android"))]
+    #[allow(dead_code)] // The Web service shares this file but never binds a native vault.
+    pub(crate) fn bind(&mut self, storage: Arc<dyn Journal>) {
+        self.1 = Some(storage);
+    }
     pub(crate) fn forget(&self, dream: &Value) {
         if let (Ok(mut sessions), Some(k)) = (self.0.lock(), dream.as_str()) {
             sessions.remove(k);
@@ -427,9 +473,10 @@ impl Sessions {
         context["epoch"] = response["epoch"].clone();
         let permit = slot()?;
         let package = meta.clone();
+        let storage = self.1.clone();
         let run = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Running::create(package, &context)
+            Running::create(package, &context, storage)
         })
         .await
         .map_err(|_| INVALID)??;

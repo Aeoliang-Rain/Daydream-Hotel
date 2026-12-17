@@ -60,12 +60,15 @@ export interface Program {
     required: string[];
     optional: string[];
     memoryMiB: number;
+    offline?: "online" | "verified" | "unlimited";
+    localState?: string;
   };
 }
 export type LocalBinding = { session: string; owner: string };
 export type Invocation = { name: string; version: number; input: Record<string, unknown> };
 export type Transition = { state?: unknown; call?: Invocation };
 export type ViewModel = {
+  input?: { label: string; limit: number; revision: number };
   size?: "normal" | "large";
   title: string;
   text: string;

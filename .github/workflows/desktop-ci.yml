@@ -2,11 +2,21 @@ name: Desktop
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, edited]
+    types: [ready_for_review, reopened]
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact dev commit (SHA-256)
+        required: true
+        type: string
   push:
-    branches: [main, dev]
+    branches: [main]
 permissions: { contents: read }
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
+  REQUESTED_SHA: ${{ inputs.expected_sha }}
   EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
   LINK_HOST: ${{ vars.APP_LINK_HOST }}
   SAME_REPO: ${{ github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id }}
@@ -24,8 +34,11 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == dev && "$GITHUB_BASE_REF" == main ]]
+            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/dev && "$GITHUB_SHA" == "$REQUESTED_SHA" && "$GITHUB_WORKFLOW_SHA" == "$REQUESTED_SHA" ]]
           else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(main|dev)$ ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
           fi
           git init --object-format=sha256 .
           git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
@@ -38,7 +51,7 @@ jobs:
       - name: Build local UI
         run: |
           set -euo pipefail
-          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
+          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
           corepack enable
           pnpm install --frozen-lockfile
           pnpm exec turbo run build --filter=@daydream/sdk --filter=@daydream/ui
@@ -52,7 +65,7 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
-          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
+          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
           cargo fetch --locked
@@ -112,8 +125,11 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == dev && "$GITHUB_BASE_REF" == main ]]
+            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/dev && "$GITHUB_SHA" == "$REQUESTED_SHA" && "$GITHUB_WORKFLOW_SHA" == "$REQUESTED_SHA" ]]
           else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(main|dev)$ ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
           fi
           git init --object-format=sha256 .
           git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
@@ -126,7 +142,7 @@ jobs:
       - name: Build local UI
         run: |
           set -euo pipefail
-          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
+          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
           corepack enable
           pnpm install --frozen-lockfile
           pnpm exec turbo run build --filter=@daydream/sdk --filter=@daydream/ui
@@ -157,7 +173,7 @@ jobs:
       - name: Package platform candidates
         run: bash platform/native.sh android
       - name: Keep the emulator-only test packages separate
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: platform-emulator-${{ github.run_attempt }}
@@ -175,7 +191,7 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
-          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
+          PREVIEW=0; if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/dev" ]]; then PREVIEW=1; fi
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
           cargo fetch --locked

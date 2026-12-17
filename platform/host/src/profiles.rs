@@ -1,6 +1,8 @@
 //! Persistent sign-in choices for the native hosts. Never return a saved
 //! proxy, header, routing cookie or hotel session to the renderer.
 use super::*;
+#[path = "offline.rs"]
+pub(super) mod offline;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -219,6 +221,9 @@ impl Store {
         Ok(blob)
     }
     fn unseal(&self, cipher: &[u8]) -> Outcome<Book> {
+        self.decode(cipher)
+    }
+    fn decode<T: serde::de::DeserializeOwned>(&self, cipher: &[u8]) -> Outcome<T> {
         let (blob, tag) = cipher
             .split_at_checked(cipher.len().checked_sub(32).ok_or_else(unavailable)?)
             .ok_or_else(unavailable)?;
@@ -537,7 +542,13 @@ pub(super) async fn handle(
             let Some(p) = profile else {
                 return Ok(Json(json!({})));
             };
-            let mut c = super::resolve(&s, json!(p.route)).await?;
+            let cached = (s.product == "traveler"
+                && p.policy.cache
+                && p.policy.stay
+                && (!automatic || p.policy.auto)
+                && p.session.is_some())
+            .then_some(p.instance.as_str());
+            let mut c = super::resolve_with_cache(&s, json!(p.route), cached).await?;
             if c.instance != p.instance {
                 return Err(changed());
             }

@@ -2,14 +2,21 @@ name: Compatibility
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, edited]
+    types: [ready_for_review, reopened]
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact dev commit (SHA-256)
+        required: true
+        type: string
   push:
-    branches: [main, dev]
+    branches: [main]
 permissions: { contents: read }
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
+  REQUESTED_SHA: ${{ inputs.expected_sha }}
   EXPECTED_REPO_ID: ${{ vars.EXPECTED_REPO_ID }}
   BOOTSTRAP_ROOT_SHA: ${{ vars.BOOTSTRAP_ROOT_SHA }}
   EVENT_CREATED: ${{ github.event.created }}
@@ -30,6 +37,7 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPO_ID" && "$EXPECTED_REPO_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$TARGET_SHA" =~ ^0{64}$ && "$AFTER" == "$TARGET_SHA" && "$BEFORE" =~ ^[a-f0-9]{64}$ && ! "$BEFORE" =~ ^0+$ ]]
   full:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'milestone' || github.event_name == 'push' && 'release-backend' || 'full' }}
     if: github.event_name != 'push' || github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -58,8 +66,11 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$SAME_REPO" == true && "$GITHUB_HEAD_REF" == dev && "$GITHUB_BASE_REF" == main && "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
             refs+=("+$GITHUB_REF:refs/remotes/origin/pr-merge")
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/dev && "$GITHUB_SHA" == "$REQUESTED_SHA" && "$GITHUB_WORKFLOW_SHA" == "$REQUESTED_SHA" ]]
+            refs+=("+refs/heads/dev:refs/remotes/origin/dev")
           else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/heads/(dev|main)$ ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
             refs+=("$TARGET_SHA")
           fi
           config=$(mktemp "$RUNNER_TEMP/auth.XXXXXXXX")
@@ -103,6 +114,12 @@ jobs:
         run: |
           sha256sum --check "$RUNNER_TEMP/lock.sha"
           node scripts/check-isolation-gate.mjs --workflows
+          # The protected main push produces release artifacts at its final squash SHA.
+          # The merge candidate and manual milestone already ran the monorepo suite.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            command -v nginx >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx)
+            exit 0
+          fi
           psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE startup'
           command -v nginx >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

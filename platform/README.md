@@ -67,7 +67,7 @@ A restore review expires after two minutes. A new review supersedes the previous
 
 ## 独立构建云海随身听
 
-解压 `daydream-guest-0.5.0.zip`。它包含独立项目 `manual`、`radio` 和 Rust 客户端模块开发库 `radio/sdk`。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
+解压 `daydream-guest-0.5.0.zip`。它包含独立项目 `manual`、`radio`、`notes`，两个 Rust 项目各有自己的 `sdk` 目录。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -77,9 +77,26 @@ npx --no-install daydream build radio
 npx --no-install daydream verify radio
 ```
 
-CI 从同一份源码压缩包在两个空目录中分别编译，比较 WASM、两个示例的完整包与锁文件。清单摘要、编译器版本和 Rust 工具链记录在同名 JSON 中。比较时以相同工具链、源码、路径映射和构建参数为准，跨系统构建可能产生不同字节。仓库示例的锁文件对应随仓的 WASM。
+CI 从同一份源码压缩包在两个空目录中分别编译，比较 WASM、三个示例的完整包与锁文件。清单摘要、编译器版本和 Rust 工具链记录在同名 JSON 中。比较时以相同工具链、源码、路径映射和构建参数为准，跨系统构建可能产生不同字节。仓库示例的锁文件对应随仓的 WASM。
 
 `connect`、`interact` 和 `receive` 可请求当前前端获准调用的动作。Rust 客户端后端依次复查运行身份、酒店授权、模块接口、动作和输入。媒体文件由旅者选取，前端只请求播放和暂停。切换到大字版会替换前端通道，原音频和模块状态继续使用。每次调用使用新的线性内存，仅保存通过校验的显式状态。禁止导入宿主接口和启动函数。限制包括 1 至 16 MiB 线性内存、每次 200 万燃料单位、每进程 4 个并发任务、24 个驻留模块和每账号会话 8 个模块。每条通道保留最近 32 个成功结果，超过缓存的已完成请求拒绝重放，累计 8192 个成功请求后需重连通道。该示例依赖在线策略复核，未覆盖离线授权、关闭窗口后的播放或云函数执行。
+
+## 离线运行窗边便笺
+
+在上面的源码包目录中编译本机模块，随后构建并核验完整包。
+
+```sh
+cargo build --manifest-path notes/local/Cargo.toml --locked --target wasm32-unknown-unknown --release
+cp notes/local/target/wasm32-unknown-unknown/release/field_notes.wasm notes/local/notes.wasm
+npx --no-install daydream build notes
+npx --no-install daydream verify notes
+```
+
+`requirements.localState` 引用一份普通的、仅属于旅者自己的本机数据库。它需要 `localCompute` 与 `localState` 授权。打开原生客户端，启用保留账号、本机数据和保持登录，授权梦境后在详情页下载。断网后仅显示仍在有效期内的已下载版本。便笺示例仅在本机提交记录，重新连接酒店时复验发布签名、版本与授权，不上传正文。切换至独立 Web 时不能读写本机记录。移除离线包保留本机记录，换机前另行保管数据。
+
+可执行包省略 `requirements.offline` 或设为 `online` 时需联网。`verified` 接受实例规定的定期复验期限，酒店默认七天。`unlimited` 仅在酒店允许时可以不限期。管理员可在白日梦酒店后台关闭离线授权、设置复验间隔或允许不限期。强制更新的截止时间会缩短离线期限。离线期间无法即时知晓新撤销，恢复连接时会复查。设备时间不可信时无法给出绝对过期保证，敏感操作应要求在线。
+
+宿主在环境快照中分别提供 `deviceOnline` 与 `hotelReachable`。前者来自设备的联网状态，后者表示最近一次已知的酒店连接结果，未知时省略。示例使用 `ViewModel.input` 的标签、长度限制和修订号描述输入框。点击动作后，当前输入作为第四个参数交给 `interact`。后端确认提交并更新修订后再清空。
 
 ## SDK 0.5.0 access and live record budgets
 

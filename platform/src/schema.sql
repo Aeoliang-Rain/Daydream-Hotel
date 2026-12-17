@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS hotel_instance(
  id uuid NOT NULL UNIQUE, epoch bigint NOT NULL DEFAULT 1, schema_version int NOT NULL DEFAULT 1
 );
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external','internal']::text[];
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_days integer NOT NULL DEFAULT 7 CHECK(offline_days BETWEEN -1 AND 3650);
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS traveler(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), subject text UNIQUE NOT NULL, name text NOT NULL,

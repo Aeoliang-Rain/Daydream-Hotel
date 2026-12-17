@@ -26,10 +26,11 @@ import {
 } from "../../../platform/sdk/src/program";
 import { Attachments } from "./Attachments";
 import { EncryptionDemo } from "./EncryptionDemo";
+import { OfflineDownload } from "./Offline";
 import { ProgramView } from "./ProgramView";
 import { useSecureDialog } from "./SecurePanel";
 import { type Detached, Surface, detach } from "./Surface";
-import { post, rpc, windowsClient } from "./connection";
+import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
 import { type Launcher, type Running, forgetTarget, requested, reserve, scopeOf } from "./launch";
 import { sealedHost } from "./secure-host";
@@ -81,10 +82,14 @@ export async function start(entry: Listing, notes: boolean) {
     throw Error("INVALID_PACKAGE");
   return { entry, data: result, notes, epoch };
 }
+function requirements(entry: Listing) {
+  return entry.manifest.requirements as Program["requirements"] | undefined;
+}
 function features(entry: Listing) {
   const caps: string[] = [];
   if (entry.manifest.localModule === true) caps.push("localCompute");
   if (entry.manifest.playsAudio === true) caps.push("mediaPlayback");
+  if (requirements(entry)?.localState) caps.push("localState");
   return caps;
 }
 function authorized(entry: Listing, grants: string[]) {
@@ -119,6 +124,8 @@ export function Permission({
   }, [id, entry, run]);
   if (!supported(entry))
     return <output>此梦境需要当前客户端尚未提供的运行环境。仍可收藏或评价。</output>;
+  const storage = requirements(entry)?.localState;
+  const offline = requirements(entry)?.offline;
   function update(open: boolean) {
     wait(true);
     run(async () => {
@@ -150,6 +157,13 @@ export function Permission({
       {entry.manifest.localModule === true && (
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
+      {storage && (
+        <p>
+          {native
+            ? "允许此梦境在本机保存你的记录。移除离线包后，记录仍会保留。"
+            : "该梦境需要本机存储，请使用 Windows 或 Android 客户端。"}
+        </p>
+      )}
       {entry.manifest.playsAudio === true && (
         <p>允许此版本控制你主动选择的音频播放和暂停。原文件由客户端保管。</p>
       )}
@@ -165,15 +179,28 @@ export function Permission({
         </label>
       )}
       <div className="row">
-        <Button appearance="primary" disabled={!grants || busy} onClick={() => update(true)}>
+        <Button
+          appearance="primary"
+          disabled={!grants || busy || (!!storage && !native)}
+          onClick={() => update(true)}
+        >
           {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}
         </Button>
-        {grants?.includes("open") && (
+        {grants?.includes("open") && hotelReachable() !== false && (
           <Button disabled={busy} onClick={() => update(false)}>
             撤销授权并关闭
           </Button>
         )}
       </div>
+      {native && entry.manifest.sdk === 5 && offline && offline !== "online" && grants && (
+        <OfflineDownload
+          key={id}
+          identity={identity(entry)}
+          authorized={authorized(entry, grants)}
+          busy={busy}
+          run={run}
+        />
+      )}
     </section>
   );
 }

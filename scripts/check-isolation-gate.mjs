@@ -47,17 +47,19 @@ const actions = new Set([
 // comments, early exits, altered shells and commands hidden behind conditions.
 // Recompute SHA-256(JSON.stringify(job.steps)) only after reviewing the diff.
 const stepDigests = {
+  dev: "4cdd6e804170813fad2a89b09cd198786bf2a3254b54e3e1475481dd5d83e324",
+  deleted_dev: "b6a4e5e0e271229b181c2669da4493c20ce5c8bff8b8c478b0d68a3b73b1573f",
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
-  full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
-  windows: "9134e60895f8cc2d01cbe61be291a85c6cf30dd0ec607182bbf2e4731c449ce3",
-  android: "664b68a492c9ea5178ed047509a6c84eb2c57aa3e9b2594624e25f460853acc2",
+  full: "808bfb1fdf36fa5afdb9189fe473fc4bb01630a2ae9332cf4ad9f2aa17548956",
+  windows: "bf322cc1735f6ed4c2779411d01868f951be3565515fd1841ca69b41f62a076a",
+  android: "efeb021c2d1023fecf12d1ac782ec022e7ab3162f077ae08aa1a5f26d75f71d6",
   sign: "f63269974d0ca452a03913eb3bedda4b49a2b2f10fdad8f45fa9266ee0714d3f",
 };
 export function checkWorkflow(data, file = "ci.yml") {
   checkEnv(data, false);
   const setup = "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38";
   const release = file === "desktop-release.yml";
-  assert(["ci.yml", "desktop-ci.yml", "desktop-release.yml"].includes(file));
+  assert(["ci.yml", "desktop-ci.yml", "desktop-release.yml", "dev.yml"].includes(file));
   const serialized = JSON.stringify(data);
   assert(!/pull_request_target|workflow_run\"\s*:|write-all|["']write["']/i.test(serialized));
   assert(!Object.hasOwn(data, "defaults"));
@@ -70,7 +72,8 @@ export function checkWorkflow(data, file = "ci.yml") {
     } else assert(!Object.hasOwn(job, "defaults"));
     if (name === "full")
       assert.equal(job.if, "github.event_name != 'push' || github.event.deleted != true");
-    if (name === "deleted")
+    if (name === "dev") assert.equal(job.if, "github.event.deleted != true");
+    if (name === "deleted" || name === "deleted_dev")
       assert.equal(job.if, "github.event_name == 'push' && github.event.deleted == true");
     assert(!("uses" in job || "permissions" in job || "strategy" in job || "container" in job));
     for (const [i, step] of job.steps.entries()) {
@@ -78,7 +81,10 @@ export function checkWorkflow(data, file = "ci.yml") {
       if (name === "full" && i === 7)
         assert.equal(step.if, "always() && env.LOCK_SHA_READY == '1'");
       else if (name === "android" && i === 6) {
-        assert.equal(step.if, "github.event_name == 'push' && github.ref == 'refs/heads/dev'");
+        assert.equal(
+          step.if,
+          "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'",
+        );
         assert.equal(step.with.path, "${{ runner.temp }}/ddh-emulator/*");
         assert.equal(step.with.name, "platform-emulator-${{ github.run_attempt }}");
       } else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
@@ -136,13 +142,31 @@ export function checkWorkflow(data, file = "ci.yml") {
   }
   assert(!/\bsecrets\b|release-signing|\benvironment"\s*:/i.test(serialized));
   assert.deepEqual(data.permissions, { contents: "read" });
+  if (file === "dev.yml") {
+    assert.deepEqual(data.on, { push: { branches: ["dev"] } });
+    assert.deepEqual(Object.keys(data.jobs).sort(), ["deleted_dev", "dev"]);
+    assert.equal(data.env.TARGET_SHA, "${{ github.event.after }}");
+    for (const job of Object.values(data.jobs)) {
+      assert.equal(job["runs-on"], "ubuntu-24.04");
+      assert(!Object.hasOwn(job, "name"));
+      checkEnv(job, false);
+      for (const step of job.steps) checkEnv(step, true);
+    }
+    return;
+  }
+  assert.equal(data.env.REQUESTED_SHA, "${{ inputs.expected_sha }}");
   // Match the whole trigger. Branch checks alone allow path filters or
   // missing PR activities to suppress a required run before any job starts.
   assert.deepEqual(data.on, {
-    push: { branches: ["main", "dev"] },
+    push: { branches: ["main"] },
+    workflow_dispatch: {
+      inputs: {
+        expected_sha: { description: "Exact dev commit (SHA-256)", required: true, type: "string" },
+      },
+    },
     pull_request: {
       branches: ["main"],
-      types: ["opened", "reopened", "synchronize", "edited"],
+      types: ["ready_for_review", "reopened"],
     },
   });
   const desktop = file === "desktop-ci.yml";
@@ -177,7 +201,12 @@ export function checkWorkflow(data, file = "ci.yml") {
         !Object.hasOwn(job, "uses") &&
         !Object.hasOwn(job, "strategy"),
     );
-    assert(!Object.hasOwn(job, "name") || job.name === key);
+    if (key === "full")
+      assert.equal(
+        job.name,
+        "${{ github.event_name == 'workflow_dispatch' && 'milestone' || github.event_name == 'push' && 'release-backend' || 'full' }}",
+      );
+    else assert(!Object.hasOwn(job, "name") || job.name === key);
     checkEnv(job, false);
     for (const step of job.steps) {
       checkEnv(step, true);
@@ -198,7 +227,7 @@ export function checkWorkflow(data, file = "ci.yml") {
 export async function workflows() {
   const { parse } = await import("yaml");
   const dir = ".github/workflows";
-  const files = ["ci.yml", "desktop-ci.yml", "desktop-release.yml"];
+  const files = ["ci.yml", "desktop-ci.yml", "desktop-release.yml", "dev.yml"];
   assert.deepEqual(readdirSync(dir).sort(), files);
   for (const file of files) {
     const text = readFileSync(`${dir}/${file}`, "utf8");
@@ -265,6 +294,8 @@ export async function gate(e, pr, get = query, pause = delay) {
       return "deleted";
     }
     assert(e.EVENT_DELETED === "false" && head === after);
+  } else if (event === "workflow_dispatch") {
+    assert(ref === "refs/heads/dev" && head === e.REQUESTED_SHA && e.GITHUB_WORKFLOW_SHA === head);
   } else assert(event === "pull_request");
   assert(oid(head) && head === e.GITHUB_SHA && rev("rev-parse", "HEAD") === head);
   assert(
@@ -281,6 +312,10 @@ export async function gate(e, pr, get = query, pause = delay) {
       /^100(?:644|755) blob [0-9a-f]{64}\t[a-zA-Z0-9_./-]+$/.test(f) && !f.includes("\tminiapps/"),
     );
   const diff = (b, s) => assert(rev("diff", "--no-ext-diff", "--name-only", b, s, "--"));
+  if (event === "workflow_dispatch") {
+    assert(rev("rev-parse", "refs/remotes/origin/dev") === head);
+    return "milestone";
+  }
   if (!push) {
     refs(pr, id);
     assert(
@@ -329,7 +364,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const result = await gate(e, JSON.parse(readFileSync(e.GITHUB_EVENT_PATH)).pull_request);
       const receipt = JSON.stringify({
         result,
-        job: "full",
+        job: e.GITHUB_JOB === "dev" ? "dev" : "full",
         head: rev("rev-parse", "HEAD"),
         workflow: e.GITHUB_WORKFLOW_REF,
         sha: e.GITHUB_WORKFLOW_SHA,

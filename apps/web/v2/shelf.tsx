@@ -81,6 +81,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
     save(next);
   }
   function star(x: Listing) {
+    if (account.disconnected) return null;
     const selected = ids.includes(x.id);
     return (
       <Button
@@ -129,7 +130,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
           </span>
         </button>
         {star(x)}
-        {!lobby && (
+        {!lobby && !account.disconnected && (
           <div className="row">
             {shortcut(x, true)}
             <Button
@@ -190,31 +191,33 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         <output>{notice}</output>
         {shortcut(full)}
         <Permission entry={full} launcher={launcher} run={run} />
-        <form
-          className="stack"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const data = new FormData(e.currentTarget);
-            run(async () => {
-              await api.review(full.id, String(data.get("text")), Number(data.get("score")));
-              comments(await api.reviews(full.id));
-            });
-          }}
-        >
-          <Field label="评分">
-            <Select name="score">
-              {[5, 4, 3, 2, 1].map((v) => (
-                <option key={v} value={v}>
-                  {v} 分
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="我的评论">
-            <Textarea name="text" required maxLength={500} />
-          </Field>
-          <Button type="submit">提交评价</Button>
-        </form>
+        {!account.disconnected && (
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              run(async () => {
+                await api.review(full.id, String(data.get("text")), Number(data.get("score")));
+                comments(await api.reviews(full.id));
+              });
+            }}
+          >
+            <Field label="评分">
+              <Select name="score">
+                {[5, 4, 3, 2, 1].map((v) => (
+                  <option key={v} value={v}>
+                    {v} 分
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="我的评论">
+              <Textarea name="text" required maxLength={500} />
+            </Field>
+            <Button type="submit">提交评价</Button>
+          </form>
+        )}
         {reviews.map((v, i) => (
           <article className="panel" key={String(i) + v.text}>
             {v.score} 分　{v.text}

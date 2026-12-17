@@ -53,6 +53,8 @@ export type Mode = "fullscreen" | "split" | "window";
 export type Input = "touch" | "pointer" | "pen";
 export type Rect = { x: number; y: number; width: number; height: number };
 export interface Environment {
+  deviceOnline?: boolean;
+  hotelReachable?: boolean;
   platform: "web" | "windows" | "android";
   device: Layout;
   layout: Layout;

@@ -30,6 +30,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
 struct Connection {
+    disconnected: bool,
     choices: choices::Choices,
     visit: Option<reqwest::header::HeaderValue>,
     runs: device_runtime::Sessions,
@@ -196,6 +197,9 @@ async fn connect(
     Ok(Json(out))
 }
 async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
+    resolve_with_cache(s, v, None).await
+}
+async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcome<Connection> {
     let entry = address(v["entry"].as_str().ok_or_else(bad)?)?;
     let mut headers = HeaderMap::new();
     if let Some(map) = v["headers"].as_object() {
@@ -211,7 +215,12 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
                 || headers.contains_key(&k)
                 || matches!(
                     k.as_str(),
-                    "x-daydream" | "x-hotel-key" | "x-native-session" | "x-loopback-port"
+                    "x-daydream"
+                        | "x-hotel-key"
+                        | "x-hotel-visit"
+                        | "x-hotel-cloud-receipt"
+                        | "x-native-session"
+                        | "x-loopback-port"
                 )
             {
                 return Err(bad());
@@ -241,15 +250,14 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
         builder = builder.proxy(reqwest::Proxy::all(u).map_err(|_| bad())?)
     }
     let http = builder.build().map_err(|_| bad())?;
-    let response = http
-        .get(format!("{entry}/client/info"))
-        .send()
-        .await
-        .map_err(|_| upstream())?;
-    if !response.status().is_success() {
-        return Err(upstream());
-    }
-    let info = parse(response).await?;
+    let (info, disconnected) = match http.get(format!("{entry}/client/info")).send().await {
+        Ok(response) if response.status().is_success() => (parse(response).await?, false),
+        Err(e) if cached.is_some() && (e.is_connect() || e.is_timeout()) => (
+            json!({"instance":cached,"product":"traveler","native":true,"modes":[]}),
+            true,
+        ),
+        _ => return Err(upstream()),
+    };
     if info["product"] != s.product || info["native"] != true {
         return Err(fail(StatusCode::CONFLICT, "UNSUPPORTED_PRODUCT"));
     }
@@ -274,7 +282,7 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
     if modes.is_empty() && tunnel && !cfg!(windows) {
         return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
     }
-    if modes.is_empty() {
+    if modes.is_empty() && !disconnected {
         return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
     }
     #[cfg(any(windows, target_os = "android"))]
@@ -290,6 +298,7 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
         &v,
     )?;
     Ok(Connection {
+        disconnected,
         runs: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
         binding,
@@ -631,6 +640,45 @@ async fn shortcut_file(
         .map_err(|_| fail(StatusCode::CONFLICT, "SHORTCUT_FAILED"))?;
     Ok(Json(json!({"created":created})))
 }
+fn with_connection(offline: bool, mut response: Response) -> Response {
+    if offline {
+        response
+            .headers_mut()
+            .insert("x-hotel-offline", HeaderValue::from_static("1"));
+    }
+    response
+}
+fn probe_request(c: &Connection, cookie: &str, probe: &Value) -> Outcome<reqwest::RequestBuilder> {
+    Ok(c.http
+        .post(format!("{}/client/rpc", c.entry))
+        .header(header::COOKIE, combine(&c.routing, cookie)?)
+        .header("origin", &c.entry)
+        .header("x-daydream", "4")
+        .json(&json!({"command":"check","data":probe})))
+}
+#[cfg(any(windows, target_os = "android"))]
+async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
+    for probe in profiles::offline::probes(&c.binding).await? {
+        let response = probe_request(c, cookie, &probe)?
+            .send()
+            .await
+            .map_err(|_| upstream())?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(signed_out());
+        }
+        if status.is_success() {
+            let reply = parse(response).await?;
+            profiles::offline::refresh(&c.binding, &probe, &reply).await?;
+        } else if matches!(status.as_u16(), 400 | 403 | 404 | 409 | 410) {
+            profiles::offline::denied(&c.binding, &probe).await?;
+            c.runs.forget(&probe["dream"]);
+        } else {
+            return Err(upstream());
+        }
+    }
+    Ok(())
+}
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
     let mut lock = s.connection.lock().await;
@@ -640,6 +688,18 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     #[cfg(any(windows, target_os = "android"))]
     if body["command"] != "me" || c.binding.owner.is_some() {
         c.binding.verify(&h)?;
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler"
+        && matches!(
+            body["command"].as_str(),
+            Some("offlineStatus" | "removeDownload")
+        )
+    {
+        let cmd = body["command"].as_str().ok_or_else(bad)?.to_string();
+        let data = body["data"].clone();
+        let out = profiles::offline::dispatch(&c.binding, &cmd, data).await?;
+        return Ok(Json(out).into_response());
     }
     if body["command"] == "closeLoginChoice" {
         let scope = body["data"]["scope"].as_str().ok_or_else(bad)?;
@@ -658,16 +718,35 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .probe(&body["data"])
             .map_err(|e| fail(StatusCode::FORBIDDEN, e))?
         {
-            let response = c
-                .http
-                .post(format!("{}/client/rpc", c.entry))
-                .header(header::COOKIE, combine(&c.routing, cookie)?)
-                .header("origin", &c.entry)
-                .header("x-daydream", "4")
-                .json(&json!({"command":"check","data":check}))
-                .send()
-                .await
-                .map_err(|_| upstream())?;
+            let remote = if c.disconnected {
+                None
+            } else {
+                match probe_request(c, cookie, &check)?.send().await {
+                    Ok(r) => Some(r),
+                    #[cfg(any(windows, target_os = "android"))]
+                    Err(e) if (e.is_connect() || e.is_timeout()) && c.binding.can_disconnect() => {
+                        None
+                    }
+                    Err(_) => return Err(upstream()),
+                }
+            };
+            #[cfg(any(windows, target_os = "android"))]
+            if remote.is_none() {
+                c.disconnected = true;
+                let mut local =
+                    profiles::offline::dispatch(&c.binding, "check", check.clone()).await?;
+                c.runs
+                    .accepted("check", &check, &mut local)
+                    .await
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                let answer = c
+                    .runs
+                    .call(body["data"].clone())
+                    .await
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                return Ok(with_connection(true, Json(answer).into_response()));
+            }
+            let response = remote.ok_or_else(upstream)?;
             let status = response.status();
             if status == StatusCode::UNAUTHORIZED {
                 #[cfg(any(windows, target_os = "android"))]
@@ -681,10 +760,14 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             let mut answer = parse(response).await?;
             if !status.is_success() {
                 if status.is_client_error() {
+                    #[cfg(any(windows, target_os = "android"))]
+                    profiles::offline::denied(&c.binding, &check).await?;
                     c.runs.forget(&check["dream"])
                 }
                 return Ok((status, Json(answer)).into_response());
             }
+            #[cfg(any(windows, target_os = "android"))]
+            profiles::offline::refresh(&c.binding, &check, &answer).await?;
             c.runs
                 .accepted("check", &check, &mut answer)
                 .await
@@ -698,21 +781,23 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         return Ok(Json(answer).into_response());
     }
     #[cfg(windows)]
-    let admitted = if body["command"] == "open" && s.product == "traveler" {
-        let app = body["data"]["dream"]
-            .as_str()
-            .and_then(|v| v.parse::<uuid::Uuid>().ok())
-            .ok_or_else(bad)?;
-        let surfaces = c.surfaces.as_mut().ok_or_else(signed_out)?;
-        match surfaces.reserve(app).map_err(|_| upstream())? {
-            shortcut::Reservation::OtherProcess => {
-                return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
+    let admitted =
+        if body["command"] == "open" && s.product == "traveler" && body["data"]["download"] != true
+        {
+            let app = body["data"]["dream"]
+                .as_str()
+                .and_then(|v| v.parse::<uuid::Uuid>().ok())
+                .ok_or_else(bad)?;
+            let surfaces = c.surfaces.as_mut().ok_or_else(signed_out)?;
+            match surfaces.reserve(app).map_err(|_| upstream())? {
+                shortcut::Reservation::OtherProcess => {
+                    return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
+                }
+                guard => Some(guard),
             }
-            guard => Some(guard),
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     #[cfg(windows)]
     if body["command"] == "close"
         && let Some(app) = body["data"]["dream"]
@@ -722,19 +807,43 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     {
         surfaces.close(app);
     }
+    let cmd = body["command"].as_str().ok_or_else(bad)?;
+    #[cfg(any(windows, target_os = "android"))]
+    let initial_verification = c.binding.owner.is_none();
+    let reconnect = cmd == "me" && body["data"]["reconnect"] == true;
     let mut request = c.http.post(format!("{}/client/rpc", c.entry));
     if let Some(proof) = &c.visit {
         request = request.header("x-hotel-visit", proof.clone());
     }
-    let reply = request
-        .header(header::COOKIE, combine(&c.routing, cookie)?)
-        .header("origin", &c.entry)
-        .header("x-daydream", "4")
-        .json(&body)
-        .send()
-        .await;
-    let reply = reply.map_err(|_| upstream())?;
-    let status = reply.status();
+    let reply = if c.disconnected && !reconnect {
+        None
+    } else {
+        match request
+            .header(header::COOKIE, combine(&c.routing, cookie)?)
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(reply) => Some(reply),
+            #[cfg(any(windows, target_os = "android"))]
+            Err(e)
+                if s.product == "traveler"
+                    && !reconnect
+                    && matches!(cmd, "check" | "me" | "open" | "catalog")
+                    && (e.is_connect() || e.is_timeout())
+                    && c.binding.can_disconnect() =>
+            {
+                c.disconnected = true;
+                None
+            }
+            Err(_) => return Err(upstream()),
+        }
+    };
+    let status = reply
+        .as_ref()
+        .map_or(StatusCode::OK, reqwest::Response::status);
     if status == StatusCode::UNAUTHORIZED {
         #[cfg(any(windows, target_os = "android"))]
         c.binding.expire(&s.product).await?;
@@ -744,15 +853,37 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if status.is_redirection() {
         return Err(upstream());
     }
-    let mut value = parse(reply).await?;
+    let from_server = reply.is_some();
+    let mut value = match reply {
+        Some(reply) => parse(reply).await?,
+        #[cfg(any(windows, target_os = "android"))]
+        None => profiles::offline::dispatch(&c.binding, cmd, body["data"].clone()).await?,
+        #[cfg(not(any(windows, target_os = "android")))]
+        None => return Err(upstream()),
+    };
     if s.product == "traveler" {
-        let cmd = body["command"].as_str().unwrap_or_default();
+        #[cfg(any(windows, target_os = "android"))]
+        if from_server && status.is_success() {
+            if cmd == "open" && body["data"]["download"] == true {
+                let summary =
+                    profiles::offline::download(&c.binding, body["data"].clone(), value).await?;
+                return Ok(Json(summary).into_response());
+            }
+            if cmd == "revoke" && body["data"]["cap"] == "open" {
+                profiles::offline::denied(&c.binding, &body["data"]).await?;
+            }
+            if matches!(cmd, "open" | "check") {
+                profiles::offline::refresh(&c.binding, &body["data"], &value).await?;
+            }
+        }
         if status.is_success() {
             c.runs
                 .accepted(cmd, &body["data"], &mut value)
                 .await
                 .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
         } else if matches!(cmd, "check" | "open") && status.is_client_error() {
+            #[cfg(any(windows, target_os = "android"))]
+            profiles::offline::denied(&c.binding, &body["data"]).await?;
             c.runs.forget(&body["data"]["dream"]);
         }
     }
@@ -802,12 +933,36 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     }
     if status.is_success() {
         if body["command"] == "me" {
+            if from_server {
+                #[cfg(any(windows, target_os = "android"))]
+                if s.product == "traveler"
+                    && (c.disconnected || initial_verification)
+                    && let Err(e) = revalidate(c, cookie).await
+                {
+                    if e.0 == StatusCode::UNAUTHORIZED {
+                        c.binding.expire(&s.product).await?;
+                        *lock = None;
+                    }
+                    return Err(e);
+                }
+                c.disconnected = false;
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if s.product == "traveler"
+                && let Some(vault) = c.binding.vault()
+            {
+                c.runs.bind(Arc::new(vault));
+            }
+            value["disconnected"] = json!(c.disconnected);
             choices::confirm(&s, c, &mut value);
         } else if body["command"] == "closeLoginChoice" {
             c.visit = None;
         }
     }
-    Ok((status, Json(value)).into_response())
+    Ok(with_connection(
+        c.disconnected,
+        (status, Json(value)).into_response(),
+    ))
 }
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     check(&s, &h)?;

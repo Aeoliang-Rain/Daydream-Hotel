@@ -1,0 +1,148 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "notebook": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": [
+        "notes.list",
+        "notes.append",
+        "notes.remove"
+      ]
+    },
+    "notebook": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/notes.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "notes.list",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    },
+    {
+      "name": "notes.append",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "text": "string"
+      },
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    },
+    {
+      "name": "notes.remove",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "index": "integer",
+        "revision": "integer"
+      },
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    }
+  ],
+  "resources": [
+    {
+      "id": "entries",
+      "kind": "database",
+      "label": "本机便笺",
+      "location": "local",
+      "access": "owner",
+      "classification": "ordinary",
+      "encrypted": false
+    }
+  ],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": [],
+    "offline": "verified",
+    "localState": "entries"
+  }
+}

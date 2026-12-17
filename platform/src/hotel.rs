@@ -225,6 +225,7 @@ async fn api(
             | "requestAccess"
             | "forgeMode"
             | "decideForge"
+            | "setOfflinePolicy"
     );
     control::lock(&t, editing).await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
@@ -248,6 +249,16 @@ async fn api(
    control::allowed(&t,uid,None,"publish").await?;
    forge::active(&s.forge)?.preview(&t,s.instance,uid,cmd,data,preflight.as_ref().ok_or(Fault(403,"SOURCE_DENIED"))?).await?
  },
+ "offlinePolicy" if operator=>{
+ let r=t.query_one("SELECT offline_days,offline_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
+ json!({"days":r.get::<_,i32>(0),"revision":r.get::<_,i64>(1)})},
+ "setOfflinePolicy" if operator=>{
+ let days=data["days"].as_i64().filter(|d|(-1..=3650).contains(d)).ok_or(Fault(400,"OFFLINE_POLICY"))? as i32;
+ let rev=data["revision"].as_i64().ok_or(Fault(400,"OFFLINE_POLICY"))?;
+ let row=t.query_opt("UPDATE hotel_instance SET offline_days=$2,offline_revision=offline_revision+1 WHERE id=$1 AND offline_revision=$3 RETURNING offline_revision",&[&s.instance,&days,&rev]).await?.ok_or(Fault(409,"STALE_OFFLINE_POLICY"))?;
+ let result=json!({"days":days,"revision":row.get::<_,i64>(0)});
+ t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,$2,$3)",&[&uid,&cmd,&result]).await?;
+ result},
  "loginPolicy" if operator=>{
  let row=t.query_one("SELECT login_modes,login_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
  json!({"modes":row.get::<_,Vec<String>>(0),"revision":row.get::<_,i64>(1)})},
@@ -475,6 +486,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
     };
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
+    let mut offline = None;
     if matches!(cmd, "open" | "check") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
@@ -493,6 +505,30 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
                 }
             }
         }
+        if protocol == 5
+            && let Some(mode) = manifest["requirements"]["offline"].as_str()
+        {
+            let r=t.query_one("SELECT offline_days,offline_revision,extract(epoch from statement_timestamp())::bigint FROM hotel_instance WHERE id=$1 FOR SHARE",&[&s.instance]).await?;
+            let time = r.get::<_, i64>(2);
+            let days = r.get::<_, i32>(0);
+            let deadline = row.get::<_, Option<i64>>(6);
+            if let Some(until) = offline_until(mode, days, time, deadline) {
+                let mut offer =
+                    json!({"verifiedAt":time,"validUntil":until,"revision":r.get::<_,i64>(1)});
+                if cmd == "open" && data["download"] == true {
+                    let release=t.query_one("SELECT e.revision, d.source, e.signature,d.title,d.slug,d.about,d.category,d.published FROM edition e JOIN dream d ON d.id=e.dream_id WHERE e.dream_id=$1 AND e.digest=$2",&[&app,&h]).await?;
+                    offer["proof"] = json!({"revision":release.get::<_,String>(0),"source":release.get::<_,String>(1),
+                      "signature":URL_SAFE_NO_PAD.encode(release.get::<_,Vec<u8>>(2)),
+                      "key":URL_SAFE_NO_PAD.encode(s.trusted.as_ref().ok_or(Fault(409,"UNVERIFIED_BUILD"))?),
+                      "title":release.get::<_,String>(3),"slug":release.get::<_,String>(4),
+                      "summary":release.get::<_,String>(5),"category":release.get::<_,String>(6)});
+                }
+                offline = Some(offer);
+            }
+        }
+        if data["download"] == true && offline.is_none() {
+            return Err(Fault(403, "OFFLINE_DISABLED"));
+        }
         if cmd == "open" {
             t.execute(
                 "INSERT INTO app_member(dream,account) VALUES($1,$2) ON CONFLICT DO NOTHING",
@@ -501,7 +537,12 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
             .await?;
             value = program::for_client(manifest)?;
         }
-        t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
+        // Background verification of downloaded packages is not a visit.
+        if (cmd == "open" && data["download"] != true)
+            || (cmd == "check" && data["validationOnly"] != true)
+        {
+            t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
+        }
     } else {
         if data["epoch"] != epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
@@ -526,14 +567,48 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
             value = history::record(t, uid, app, cmd, data).await?;
         }
     }
-    Ok(
-        json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value}),
-    )
+    let mut response = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value});
+    if let Some(offer) = offline {
+        response["offline"] = offer
+    }
+    Ok(response)
+}
+// An unlimited grant requires a matching declaration by both parties.
+// A pending mandatory update always caps the offline interval.
+fn offline_until(mode: &str, days: i32, time: i64, deadline: Option<i64>) -> Option<Option<i64>> {
+    let allowed = match (mode, days) {
+        ("unlimited", -1) => None,
+        ("verified", -1) => Some(time + 7 * 86400),
+        ("verified" | "unlimited", 1..=3650) => Some(time + i64::from(days) * 86400),
+        _ => return None,
+    };
+    let until = match (allowed, deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (x, y) => x.or(y),
+    };
+    if until.is_some_and(|v| v <= time) {
+        None
+    } else {
+        Some(until)
+    }
 }
 
 #[cfg(test)]
 mod protocol_test {
     use super::*;
+    #[test]
+    fn offline_permissions() {
+        assert_eq!(offline_until("verified", 7, 1, None), Some(Some(604801)));
+        assert_eq!(offline_until("verified", -1, 1, None), Some(Some(604801)));
+        assert_eq!(offline_until("online", -1, 1, None), None);
+        assert_eq!(offline_until("unlimited", 0, 1, None), None);
+        assert_eq!(offline_until("unlimited", -1, 1, None), Some(None));
+        assert_eq!(
+            offline_until("unlimited", -1, 1, Some(200)),
+            Some(Some(200))
+        );
+        assert_eq!(offline_until("verified", 7, 1, Some(0)), None);
+    }
     #[test]
     fn compatibility() {
         assert_eq!(protocols("").unwrap(), [5, 4]);

@@ -9,6 +9,7 @@ export interface LoginChoices {
   pending?: boolean;
 }
 export interface Account {
+  disconnected?: boolean;
   loginChoices?: LoginChoices;
   context?: string;
   id: string;

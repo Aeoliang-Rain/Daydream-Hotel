@@ -170,6 +170,8 @@ impl Resource {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Requirements {
+    offline: Option<String>,
+    local_state: Option<String>,
     platforms: Vec<String>,
     devices: Vec<String>,
     windows: Vec<String>,
@@ -187,7 +189,10 @@ struct Requirements {
 impl Requirements {
     fn check(&self) -> Res<()> {
         require(
-            options(&self.platforms, &["windows", "web", "android"])
+            self.offline
+                .as_ref()
+                .is_none_or(|value| matches!(value.as_str(), "online" | "verified" | "unlimited"))
+                && options(&self.platforms, &["windows", "web", "android"])
                 && options(&self.devices, &["desktop", "phone", "tablet"])
                 && options(&self.windows, &["fullscreen", "split", "window"])
                 && options(&self.orientation, &["landscape", "portrait"])
@@ -243,6 +248,19 @@ impl Package {
                     None => count("frontend") == 0,
                 },
         )?;
+        if let Some(name) = &self.requirements.local_state {
+            require(
+                count("local") == 1
+                    && self.resources.iter().any(|r| {
+                        r.id == *name
+                            && r.kind == "database"
+                            && r.location == "local"
+                            && r.classification == "ordinary"
+                            && r.access == "owner"
+                            && !r.encrypted
+                    }),
+            )?;
+        }
         for (key, layer) in &self.layers {
             require(
                 name(key)
@@ -341,6 +359,9 @@ pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
         .is_some_and(|a| a.iter().any(|v| v["permission"] == "media.control"))
     {
         result.push("mediaPlayback")
+    }
+    if manifest["requirements"]["localState"].is_string() {
+        result.push("localState");
     }
     result
 }

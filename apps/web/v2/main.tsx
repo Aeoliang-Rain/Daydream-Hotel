@@ -32,11 +32,12 @@ import {
 } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import { OfflinePolicy } from "./Offline";
 import { StoragePanel, bytes } from "./StoragePanel";
 import { VisitPanel } from "./VisitPanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
-import { native, post, rpc } from "./connection";
+import { hotelReachable, native, post, rpc } from "./connection";
 import { deviceShape } from "./environment";
 import statement from "./legal/notice.md?raw";
 import { LoginMethods, methods } from "./modes";
@@ -648,6 +649,7 @@ function Admin({ run, account }: { run: Run; account: Account }) {
   return (
     <div className="stack">
       <LoginPolicy run={run} />
+      <OfflinePolicy run={run} />
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
@@ -779,6 +781,13 @@ function Hotel() {
       set(
         (
           {
+            OFFLINE: "当前只有本机功能可用，请先重新连接酒店。",
+            OFFLINE_EXPIRED: "离线授权已过期，请联网复验。",
+            OFFLINE_INTEGRITY: "离线包未通过校验，请联网重新下载。",
+            OFFLINE_LIMIT: "本机最多保留 32 个离线包，请先移除不再使用的包。",
+            OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
+            STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
+            LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
             ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",
             LOCKS_UNAVAILABLE: "当前浏览器无法协调多个窗口，请使用支持安全连接的浏览器。",
             CLOSE_TO_CHANGE: "此梦境正在运行。请先保存并关闭，再修改授权。",
@@ -810,6 +819,38 @@ function Hotel() {
       );
     });
   }, []);
+  const [reconnecting, connect] = useState(false);
+  const offline = !!me?.disconnected;
+  const reconnect = useCallback(() => {
+    if (!offline || reconnecting) return;
+    connect(true);
+    run(async () => {
+      try {
+        identify(await rpc<Account>("me", { reconnect: true }));
+      } finally {
+        connect(false);
+      }
+    });
+  }, [offline, reconnecting, run]);
+  useEffect(() => {
+    if (!native || !me || product !== "traveler") return;
+    if (offline) {
+      window.addEventListener("online", reconnect);
+      return () => window.removeEventListener("online", reconnect);
+    }
+    const disconnect = () => {
+      if (hotelReachable() === false) {
+        identify({ ...me, disconnected: true });
+        run(async () => {
+          const account = await rpc<Account>("me");
+          identify(account);
+        });
+      }
+    };
+    disconnect();
+    window.addEventListener("hotel-connection", disconnect);
+    return () => window.removeEventListener("hotel-connection", disconnect);
+  }, [me, offline, reconnect, run]);
   const appearance = (
     <div className="row">
       {unsaved && <output>未能保存本机偏好，下次打开时可能需要重新选择。</output>}
@@ -972,6 +1013,14 @@ function Hotel() {
                 <header>
                   <h1>{button[page]}</h1>
                 </header>
+                {offline && (
+                  <div className="row">
+                    <output>酒店暂时离线，仅显示已下载的梦境。</output>
+                    <Button onClick={reconnect} disabled={reconnecting}>
+                      {reconnecting ? "正在连接" : "重新连接"}
+                    </Button>
+                  </div>
+                )}
                 {msg && <p role="alert">{msg}</p>}
                 {page === button.length - 1 ? (
                   <Settings
@@ -993,6 +1042,7 @@ function Hotel() {
                   <Admin run={run} account={me} />
                 ) : (
                   <Dreams
+                    key={offline ? "offline" : "connected"}
                     launcher={launcher}
                     account={me}
                     onAccount={identify}
