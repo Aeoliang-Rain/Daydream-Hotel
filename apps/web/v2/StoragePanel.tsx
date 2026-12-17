@@ -188,6 +188,8 @@ export function StoragePanel() {
   );
 }
 type CleanupReport = {
+  redundancy: number;
+  quarantined: number;
   reserved: number;
   pending: number;
   problems: number;
@@ -281,6 +283,10 @@ function Cleanup({
         上传预留 {bytes(report.reserved)} · 待处理 {bytes(report.pending)} · 需复核{" "}
         {report.problems} 项
       </p>
+      <p>
+        附件校验冗余 {bytes(report.redundancy)} · 已隔离 {report.quarantined} 项
+      </p>
+      <small>校验数据计入数据库用量。发现损坏时请先在恢复点中校验与修复。</small>
       <small>
         清理范围覆盖整间酒店，不受上方文件筛选影响。每批最多处理 128
         条引用，先清理已过期或取消的上传。

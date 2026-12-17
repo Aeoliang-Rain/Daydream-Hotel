@@ -102,6 +102,11 @@ async fn put(
     {
         return Err(CONFLICT);
     }
+    t.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,4))",
+        &[&k],
+    )
+    .await?;
     let current = reclamation::generation(t, k).await?;
     let k = current.as_str();
     disk.put(k, h, b).await?;
@@ -321,6 +326,7 @@ async fn publish(
     if control::limits(t, user, app, true).await?.exceeded {
         return Err(QUOTA);
     }
+    protection::protect(t, disk, user, app, file, false).await?;
     let payload =
         serde_json::to_vec(&json!({"file":file,"checksum":expected,"thumbnail":thumb})).unwrap();
     let h = digest(&payload);
@@ -437,7 +443,7 @@ pub async fn check_restore(
     app: Uuid,
     k: &str,
     b: &[u8],
-) -> Res<()> {
+) -> Res<u64> {
     let data: Value = serde_json::from_slice(b).map_err(|_| CORRUPT)?;
     let file = id(&data, "file").map_err(|_| CORRUPT)?;
     let row=t.query_opt("SELECT expected,bytes FROM attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3 AND ledger_key=$4 AND committed IS NOT NULL",&[&file,&user,&app,&k]).await?.ok_or(CORRUPT)?;
@@ -448,9 +454,7 @@ pub async fn check_restore(
     {
         return Err(CORRUPT);
     }
-    for c in chunks {
-        disk.read(c.get(2), c.get(1)).await?;
-    }
+    let repairs = protection::protect(t, disk, user, app, file, true).await?;
     if let Some(h) = data["thumbnail"].as_str() {
         let thumb = t
             .query_opt(
@@ -461,7 +465,7 @@ pub async fn check_restore(
             .ok_or(CORRUPT)?;
         disk.read(thumb.get(0), h).await?;
     }
-    Ok(())
+    Ok(repairs)
 }
 pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value> {
     let user = if v["traveler"].is_null() {

@@ -50,7 +50,7 @@ const stepDigests = {
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
   full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
   windows: "9134e60895f8cc2d01cbe61be291a85c6cf30dd0ec607182bbf2e4731c449ce3",
-  android: "389d637c99b7a60fa4c951ae018489f3247a3d97a7fc38bd8300e4abfde0da03",
+  android: "b5629ec47cfb73599de6f85259533bc356defd97a28fd6a432601a8501ec53d8",
   sign: "f63269974d0ca452a03913eb3bedda4b49a2b2f10fdad8f45fa9266ee0714d3f",
 };
 export function checkWorkflow(data, file = "ci.yml") {

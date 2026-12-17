@@ -43,6 +43,9 @@ pub async fn plan(
     disk.status().await?;
     t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
         .await?;
+    if !seals::healthy(t).await? {
+        return Err(Fault(409, "CHECKPOINT_REPAIR_REQUIRED"));
+    }
     let rows = t.query(BATCH, &[]).await?;
     let mut keys = BTreeMap::<String, (String, String, i32, i64)>::new();
     let mut h = Sha256::new();
@@ -116,6 +119,10 @@ pub async fn plan(
             return Err(STALE);
         }
     }
+    let ids = rows.iter().map(|r| r.get::<_, Uuid>(0)).collect::<Vec<_>>();
+    let stripes=t.query("DELETE FROM repair_link l WHERE file_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM attachment_chunk c WHERE c.file_id=l.file_id) RETURNING stripe",&[&ids]).await?
+       .iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
+    t.execute("DELETE FROM repair_stripe s WHERE stripe=ANY($1) AND NOT EXISTS(SELECT 1 FROM repair_link l WHERE l.stripe=s.stripe)",&[&stripes]).await?;
     for (key, (base, hash, size, left)) in keys {
         if left != 0 {
             continue;
@@ -213,6 +220,8 @@ pub async fn reserved(t: &Transaction<'_>) -> Res<u64> {
 pub async fn status(t: &Transaction<'_>) -> Res<Value> {
     let result=t.query_one("SELECT jsonb_build_object(
    'reserved',$1::bigint,
+   'redundancy',(SELECT coalesce(sum(octet_length(payload)),0) FROM repair_stripe),
+   'quarantined',(SELECT count(*) FROM quarantine)+(SELECT count(*) FROM damaged_material),
    'pending',(SELECT coalesce(sum(bytes),0) FROM chunk_retirement),
    'problems',(SELECT count(*) FROM chunk_retirement WHERE failures>0),
    'recent',coalesce((SELECT jsonb_agg(detail||jsonb_build_object('action',action,'at',at,'actor',actor) ORDER BY n DESC)

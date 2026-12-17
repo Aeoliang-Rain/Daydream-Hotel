@@ -127,6 +127,9 @@ async fn tick(s: &Hotel) -> Res<()> {
     let t = db.transaction().await?;
     history::capture(&t, true).await?;
     t.commit().await?;
+    let t = db.transaction().await?;
+    seals::periodic(&t, &s.volume).await?;
+    t.commit().await?;
     if s.volume.kind() != "offline" {
         reclamation::drain(&mut db, &s.volume, 8).await?;
     }
@@ -263,7 +266,15 @@ async fn api(
  "fileStorage" if operator=>files::report(&t,&s.volume,data).await?,
  "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id",&[]).await?),
  "checkpoint" if operator=>json!({"point":history::capture(&t,false).await?}),
- "points" if operator||studio=>list(t.query("SELECT jsonb_build_object('id',id,'captured',captured,'locked',locked) FROM checkpoint ORDER BY captured DESC LIMIT 500",&[]).await?),
+ "checkpointStatus" if operator=>seals::status(&t).await?,
+ "setPointLock" if operator=>{
+ if v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ seals::lock_point(&t,uid,data).await?},
+ "verifyPoint" if operator=>seals::verify(&t,&s.volume,Some(uid),id(data,"point")?).await?,
+ "points" if operator||studio=>list(t.query("SELECT jsonb_build_object('id',p.id,'captured',c.captured,'locked',c.locked,'automatic',c.slot IS NOT NULL,'checked',h.checked,'repaired',coalesce(h.repaired,0),'problem',CASE WHEN c.id IS NULL THEN 'MISSING_DIRECTORY' ELSE h.problem END)
+ FROM (SELECT id FROM checkpoint UNION SELECT point FROM checkpoint_seal UNION SELECT point FROM checkpoint_mirror) p
+ LEFT JOIN checkpoint c ON p.id=c.id LEFT JOIN checkpoint_health h ON p.id=h.point
+ ORDER BY captured DESC NULLS FIRST,p.id LIMIT 500",&[]).await?),
  "inspect"|"restore" if operator||studio=>{
  if cmd=="restore"&& v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  history::restore(&s.volume,&t,uid,operator,cmd,data).await?},

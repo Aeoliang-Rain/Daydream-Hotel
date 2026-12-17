@@ -186,12 +186,14 @@ jobs:
             if "$gradle" --no-daemon :app:assembleRelease "$@" 2>&1 | tee "$log"; then
               return 0
             fi
-            if ! grep -Fq 'Received status code 429 from server' "$log"; then
+            if ! grep -Fq 'Received status code 429 from server' "$log" && \
+               ! { grep -Fq 'https://repo.maven.apache.org/maven2/' "$log" && \
+                   [[ $(grep -c 'Could not find .*:.*:.*' "$log" || true) -ge 5 ]]; }; then
               return 1
             fi
-            echo "Dependency server rate limited Gradle, retrying once in 90 seconds"
+            echo "Dependency server rate limited Gradle or returned multiple missing artifacts, retrying once in 90 seconds"
             sleep 90
-            "$gradle" --no-daemon :app:assembleRelease "$@"
+            "$gradle" --no-daemon --refresh-dependencies :app:assembleRelease "$@"
           }
           if [[ "$PREVIEW" == 1 ]]; then
             cargo rustc --lib --crate-type cdylib --target aarch64-linux-android --release --features preview --locked --offline

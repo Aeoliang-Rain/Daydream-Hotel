@@ -32,7 +32,7 @@ import {
 } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
-import { StoragePanel } from "./StoragePanel";
+import { StoragePanel, bytes } from "./StoragePanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { native, post, rpc } from "./connection";
@@ -345,13 +345,36 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
     </div>
   );
 }
-type Point = { id: string; captured: string; locked: boolean };
+type Health = {
+  directoryHealthy: boolean;
+  latest: string | null;
+  gaps: number[];
+  locked: number;
+  pending: number;
+  failed: number;
+  versionBytes: number;
+  replicaBytes: number;
+  metaBytes: number;
+};
+type Point = {
+  automatic: boolean;
+  id: string;
+  captured: string | null;
+  locked: boolean | null;
+  checked: string | null;
+  repaired: number;
+  problem: string | null;
+};
 function History({ dream, run }: { dream?: string; run: Run }) {
   const { ask, dialog } = useDecision();
   const [notice, tell] = useState("");
   const [points, list] = useState<Point[]>([]);
   const [filter, change] = useState("");
-  const reload = useCallback(async () => list(await rpc<Point[]>("points")), []);
+  const [health, setStatus] = useState<Health>();
+  const reload = useCallback(async () => {
+    list(await rpc<Point[]>("points"));
+    if (!dream) setStatus(await rpc<Health>("checkpointStatus"));
+  }, [dream]);
   useEffect(() => run(reload), [run, reload]);
   async function prepare(point: string) {
     const scope = dream ? "dream" : filter ? "traveler" : "hotel";
@@ -374,6 +397,32 @@ function History({ dream, run }: { dream?: string; run: Run }) {
   return (
     <div className="stack">
       <h2>梦境记录恢复点</h2>
+      {health && !dream && (
+        <div className="panel stack">
+          <strong>
+            最近通过校验的恢复点 ·{" "}
+            {health.latest ? new Date(health.latest).toLocaleString() : "尚无"}
+          </strong>
+          <p>
+            已锁定 {health.locked} · 待校验 {health.pending} · 校验异常 {health.failed}
+          </p>
+          <p>
+            历史记录去重后 {bytes(health.versionBytes)} · 记录与附件冗余{" "}
+            {bytes(health.replicaBytes)} · 恢复点索引及清单 {bytes(health.metaBytes)}
+          </p>
+          {!health.directoryHealthy && (
+            <p role="alert">恢复点目录或数据异常，已暂停清理。请逐项校验与修复。</p>
+          )}
+          {health.gaps.length > 0 && (
+            <p role="alert">
+              最近 24 个整点内缺失的小时档（本地时间） ·{" "}
+              {health.gaps.map((t) => new Date(t * 1000).toLocaleString()).join("、")}
+            </p>
+          )}
+          <small>分档按 UTC 时间计算，列表使用本地时间。手动保护点与回档前保护点始终锁定。</small>
+          <Button onClick={() => run(reload)}>刷新恢复点</Button>
+        </div>
+      )}
       {dialog}
       <output>{notice}</output>
       {!dream && (
@@ -396,9 +445,62 @@ function History({ dream, run }: { dream?: string; run: Run }) {
       )}
       {points.map((p) => (
         <div key={p.id} className="row">
-          <time>{new Date(p.captured).toLocaleString()}</time>
-          {p.locked ? "已锁定" : "自动"}
-          <Button onClick={() => run(() => prepare(p.id))}>预演回档</Button>
+          <div>
+            {p.captured ? (
+              <time>
+                {new Date(p.captured).toLocaleString()} · {p.locked ? "已锁定" : "自动"}
+              </time>
+            ) : (
+              "恢复点目录缺失"
+            )}
+            <p>
+              {p.problem ? "暂停回档，需复核" : p.checked ? "校验通过" : "待校验"}
+              {p.checked && ` · ${new Date(p.checked).toLocaleString()}`}
+              {p.repaired > 0 && ` · 已修复 ${p.repaired} 项`}
+            </p>
+            <small>{p.id}</small>
+          </div>
+          {!dream && (
+            <Button
+              onClick={() =>
+                run(async () => {
+                  const result = await rpc<{ valid: boolean; repairs: number }>("verifyPoint", {
+                    point: p.id,
+                  });
+                  tell(
+                    result.valid
+                      ? `恢复点校验通过，本次修复 ${result.repairs} 项。`
+                      : "未通过校验。请检查存储连接或从独立备份恢复缺失材料。",
+                  );
+                  await reload();
+                })
+              }
+            >
+              校验与修复
+            </Button>
+          )}
+          {!dream && p.automatic && (
+            <Button
+              disabled={!!p.problem}
+              onClick={() =>
+                run(async () => {
+                  if (
+                    p.locked &&
+                    !(await ask("将此恢复点交还自动分档。若已超出该档保留密度，后续可能被清理。"))
+                  )
+                    return;
+                  await rpc("setPointLock", { point: p.id, locked: !p.locked });
+                  tell(p.locked ? "已恢复自动分档。" : "已锁定此恢复点。");
+                  await reload();
+                })
+              }
+            >
+              {p.locked ? "解除锁定" : "锁定此档"}
+            </Button>
+          )}
+          <Button disabled={!!p.problem} onClick={() => run(() => prepare(p.id))}>
+            预演回档
+          </Button>
         </div>
       ))}
     </div>

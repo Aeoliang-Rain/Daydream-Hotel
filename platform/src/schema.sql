@@ -190,4 +190,33 @@ CREATE OR REPLACE VIEW attachment_protection AS
    ) h JOIN checkpoint c ON h.change_id<=c.boundary AND (h.until_change IS NULL OR h.until_change>c.boundary)
    WHERE h.digest IS NOT NULL ORDER BY c.locked DESC,c.captured DESC,c.id LIMIT 1
  ) p ON a.committed IS NOT NULL AND l.k IS NULL AND j.digest IS NULL;
+
+-- A stripe protects up to eight distinct objects. Bind parity to the scope,
+-- lengths and hashes. Data is never read from this table by clients.
+CREATE TABLE IF NOT EXISTS repair_stripe (
+  stripe text PRIMARY KEY, checksum text NOT NULL, payload bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repair_link (
+  file_id uuid REFERENCES attachment, stripe text REFERENCES repair_stripe,
+  PRIMARY KEY(file_id,stripe)
+);
+CREATE INDEX IF NOT EXISTS stripe_references ON repair_link(stripe);
+CREATE TABLE IF NOT EXISTS quarantine (
+  old_object text PRIMARY KEY, created timestamptz NOT NULL DEFAULT clock_timestamp(),
+  file_id uuid REFERENCES attachment, checksum text NOT NULL, replacement text NOT NULL
+);
+-- Restore the directory from either independent seal, never from a corrupt pointer.
+CREATE TABLE IF NOT EXISTS checkpoint_seal (
+  point uuid PRIMARY KEY, document jsonb NOT NULL, checksum text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoint_mirror (LIKE checkpoint_seal INCLUDING ALL);
+CREATE TABLE IF NOT EXISTS checkpoint_health (
+  point uuid PRIMARY KEY, checked timestamptz NOT NULL DEFAULT clock_timestamp(),
+  problem text, repaired bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS damaged_material (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  found timestamptz NOT NULL DEFAULT clock_timestamp(),
+  source text NOT NULL, label text NOT NULL, content bytea NOT NULL
+);
 COMMIT;

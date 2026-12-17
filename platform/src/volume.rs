@@ -32,12 +32,16 @@ pub struct Disk {
 }
 fn io(e: std::io::Error) -> Fault {
     match e.kind() {
+        std::io::ErrorKind::NotFound => Fault(503, "CHUNK_MISSING"),
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => FULL,
         _ => OFF,
     }
 }
 fn remote(e: object_store::Error) -> Fault {
     // Do not send endpoint details, object names or signed headers to the caller.
+    if matches!(e, object_store::Error::NotFound { .. }) {
+        return Fault(503, "CHUNK_MISSING");
+    }
     let text = e.to_string();
     if [
         "507 Insufficient Storage",
@@ -79,7 +83,7 @@ impl Disk {
             return Err(OFF);
         }
         let file = self.root.join("daydream.volume");
-        regular(&file)?;
+        regular(&file).map_err(|_| OFF)?;
         let mut data = String::new();
         std::fs::File::open(file)
             .map_err(io)?

@@ -19,15 +19,40 @@ pub fn bucket(at: i64, now: i64) -> (i64, i64) {
     }
 }
 pub async fn capture(t: &Transaction<'_>, auto: bool) -> Res<Option<Uuid>> {
+    let slot = auto.then(|| (now() / 3600) as i64);
+    if let Some(hour) = slot
+        && t.query_opt("SELECT 1 FROM checkpoint WHERE slot=$1", &[&hour])
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
     t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
         .await?;
-    let slot = auto.then(|| (now() / 3600) as i64);
+    if let Some(hour)=slot
+        && t.query_opt("SELECT 1 FROM (SELECT document FROM checkpoint_seal UNION ALL SELECT document FROM checkpoint_mirror) s
+          WHERE document->>'slot'=$1 LIMIT 1",&[&hour.to_string()]).await?.is_some(){
+        return Ok(None)
+    }
     let point=t.query_opt("INSERT INTO checkpoint(boundary,slot,locked) SELECT coalesce(max(change_id),0),$1,$2 FROM journal ON CONFLICT DO NOTHING RETURNING id",&[&slot,&(!auto)]).await?;
-    if auto && point.is_some() {
-        let rows=t.query("SELECT id,floor(extract(epoch from captured))::bigint FROM checkpoint WHERE NOT locked ORDER BY captured DESC",&[]).await?;
+    if let Some(r) = &point {
+        seals::create(t, r.get(0)).await?
+    }
+    if auto && point.is_some() && seals::healthy(t).await? {
+        let rows=t.query("SELECT c.id,floor(extract(epoch from c.captured))::bigint,h.checked IS NOT NULL AND h.problem IS NULL FROM checkpoint c LEFT JOIN checkpoint_health h ON h.point=c.id WHERE NOT locked ORDER BY captured DESC,c.id",&[]).await?;
         let mut seen = HashSet::new();
         for r in rows {
+            if !r.get::<_, bool>(2) {
+                continue;
+            }
             if !seen.insert(bucket(r.get(1), now() as i64)) {
+                let id: Uuid = r.get(0);
+                t.execute("DELETE FROM checkpoint_seal WHERE point=$1", &[&id])
+                    .await?;
+                t.execute("DELETE FROM checkpoint_mirror WHERE point=$1", &[&id])
+                    .await?;
+                t.execute("DELETE FROM checkpoint_health WHERE point=$1", &[&id])
+                    .await?;
                 t.execute(
                     "DELETE FROM checkpoint WHERE id=$1 AND NOT locked",
                     &[&r.get::<_, Uuid>(0)],
@@ -150,14 +175,7 @@ pub async fn restore(
     };
     t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
         .await?;
-    let cutoff: i64 = t
-        .query_opt(
-            "SELECT boundary FROM checkpoint WHERE id=$1 FOR SHARE",
-            &[&point],
-        )
-        .await?
-        .ok_or(Fault(404, "POINT_MISSING"))?
-        .get(0);
+    let (cutoff, _) = seals::inspect(t, volume, point, person, app).await?;
     let rows=t.query("WITH originals AS (SELECT DISTINCT ON (j.traveler_id,j.dream_id,j.k) j.traveler_id,j.dream_id,j.k,j.digest FROM journal j LEFT JOIN erase_barrier e USING(traveler_id,dream_id,k) WHERE j.change_id<=$1 AND j.change_id>coalesce(e.through_id,0) AND ($2::uuid IS NULL OR j.traveler_id=$2) AND ($3::uuid IS NULL OR j.dream_id=$3) ORDER BY j.traveler_id,j.dream_id,j.k,j.change_id DESC), current_records AS (SELECT DISTINCT ON (traveler_id,dream_id,k) * FROM journal WHERE ($2 IS NULL OR traveler_id=$2) AND ($3 IS NULL OR dream_id=$3) ORDER BY traveler_id,dream_id,k,change_id DESC) SELECT c.traveler_id,c.dream_id,c.k,o.digest,b.payload,b.replica,c.change_id FROM current_records c LEFT JOIN originals o USING(traveler_id,dream_id,k) LEFT JOIN record_blob b ON b.digest=o.digest WHERE o.digest IS DISTINCT FROM c.digest ORDER BY c.traveler_id,c.dream_id,c.k LIMIT 10001",&[&cutoff,&person,&app]).await?;
     if rows.len() > 10000 {
         return Err(Fault(413, "RESTORE_BATCH_LIMIT"));
@@ -175,10 +193,7 @@ pub async fn restore(
     for r in &rows {
         h.update(r.get::<_, i64>(6).to_be_bytes());
         if let Some(d) = r.get::<_, Option<String>>(3) {
-            let b = verified(&d, r.get(4), r.get(5))?;
-            if r.get::<_, &str>(2).starts_with("@file/") {
-                files::check_restore(t, volume, r.get(0), r.get(1), r.get(2), &b).await?;
-            }
+            verified(&d, r.get(4), r.get(5))?;
             h.update(d)
         }
     }
