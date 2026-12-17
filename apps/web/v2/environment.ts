@@ -11,6 +11,7 @@ const device = (win: Window) => {
 export const deviceShape = () => device(window);
 const coarse = "(any-pointer:coarse)";
 const precise = "(any-pointer:fine)";
+const penSeen = new WeakSet<Document>();
 const density = "(pointer:coarse)";
 function inputs(win: Window, pen: boolean): Input[] {
   const inputs: Input[] = [];
@@ -51,7 +52,7 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
     device: device(win),
     layout: width < 540 ? "phone" : width < 900 ? "tablet" : "desktop",
     mode: doc !== document ? "window" : mode === "fullscreen" ? "fullscreen" : "split",
-    input: inputs(win, pen),
+    input: inputs(win, pen || penSeen.has(doc)),
     density: win.matchMedia(density).matches ? "touch" : "compact",
     width,
     height,
@@ -115,6 +116,7 @@ export function environment(node: HTMLElement) {
       const query = [coarse, precise, density].map((q) => win.matchMedia(q));
       const pointer = (e: PointerEvent) => {
         if (!pen && e.isTrusted && e.pointerType === "pen") {
+          penSeen.add(doc);
           pen = true;
           refresh();
         }

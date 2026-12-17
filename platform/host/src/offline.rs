@@ -89,6 +89,154 @@ fn verify(instance: &str, dream: &str, reply: &Value) -> Result<String> {
     Ok(hash)
 }
 
+// Each vault already binds one hotel, traveler and connection. No local
+// labels, authorizations, or database records enter the hotel transport.
+fn local_scope(request: &Value) -> Result<String> {
+    let item = &request["resource"];
+    let declaration = &item["privacy"];
+    let contents = declaration["contents"].as_array().ok_or(INVALID)?;
+    if item["classification"] != "private"
+        || item["location"] != "local"
+        || item["access"] != "owner"
+        || !matches!(item["kind"].as_str(), Some("database" | "folder"))
+        || declaration["revision"].as_u64().unwrap_or_default() == 0
+        || !declaration["purpose"]
+            .as_str()
+            .is_some_and(|s| s.trim().chars().count() >= 3)
+        || contents.is_empty()
+        || contents.len() > 16
+        || contents.iter().any(|s| {
+            !s.as_str().is_some_and(|v| {
+                v.trim().chars().count() >= 2
+                    && !matches!(v.trim(), "个人信息" | "隐私数据" | "用于优化体验")
+            })
+        })
+    {
+        return Err("PRIVACY_DESCRIPTION_REQUIRED");
+    }
+    let material = json!([
+        "local-choice-v1",
+        request["dream"],
+        item["kind"],
+        item["id"],
+        declaration["revision"],
+        declaration["purpose"],
+        contents,
+        request["epoch"]
+    ]);
+    Ok(digest(&material))
+}
+fn trust(request: &Value) -> String {
+    digest(&json!([
+        request["frontend"],
+        request["frontendDigest"],
+        request["local"],
+        request["localDigest"]
+    ]))
+}
+fn clean(v: &Value) -> String {
+    v.as_str().unwrap_or("来源未核实").chars().filter(|c|!c.is_control()&&!matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')).collect()
+}
+fn summary(request: &Value, changed: bool) -> Result<String> {
+    let item = &request["resource"];
+    let details = &item["privacy"];
+    let items = details["contents"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(clean)
+        .collect::<Vec<_>>()
+        .join("、");
+    let name = if request["interfaceLabel"].is_string() {
+        clean(&request["interfaceLabel"])
+    } else {
+        clean(&request["frontend"])
+    };
+    let note = if changed {
+        "接收数据的界面或本地模块已变化，请重新确认。\n"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{note}请确认你信任下列梦境本地后端和前端。\n梦境　{}\n本地{}　{}\n用途（造梦者声明）　{}\n包含内容（造梦者声明）　{}\n前端　{}（{}）\n梦境本地后端　{}\n负责提醒　白日梦酒店本地客户端\n关闭可取消。选择不再问后，可在旅者档案中清除。",
+        clean(&request["dream"]),
+        if item["kind"] == "folder" {
+            "文件夹"
+        } else {
+            "数据库"
+        },
+        clean(&item["label"]),
+        clean(&details["purpose"]),
+        items,
+        name,
+        clean(&request["frontend"]),
+        clean(&request["local"])
+    ))
+}
+impl Vault {
+    fn preferences(&self) -> Result<serde_json::Map<String, Value>> {
+        self.load("privacy-local")?
+            .unwrap_or_else(|| json!({}))
+            .as_object()
+            .cloned()
+            .ok_or(INVALID)
+    }
+    fn read_decision(&self, request: &Value, ask: impl FnOnce(&str) -> i32) -> Result<i32> {
+        let key = local_scope(request)?;
+        let remembered = self.preferences()?;
+        if remembered
+            .get(&key)
+            .is_some_and(|entry| entry["trust"] == trust(request))
+        {
+            return Ok(1);
+        }
+        let message = summary(request, remembered.contains_key(&key))?;
+        match ask(&message) {
+            code @ 1..=3 => Ok(code),
+            _ => Err("LOCAL_PRIVACY_CANCELLED"),
+        }
+    }
+    pub(crate) fn remember_read(&self, request: &Value) -> Result<()> {
+        let key = local_scope(request)?;
+        let _guard = self.db.lock("privacy.lock", false).map_err(|_| STORAGE)?;
+        let mut choices = self.preferences()?;
+        let r = &request["resource"];
+        choices.retain(|_, v| {
+            v["dream"] != request["dream"] || v["resource"] != r["id"] || v["kind"] != r["kind"]
+        });
+        choices.insert(key.clone(),json!({
+    "object": key,"dream":request["dream"],"resource":r["id"],"kind":r["kind"],"label":r["label"],
+    "declaration":r["privacy"],"updated":now(),"trust":trust(request)
+   }));
+        self.save("privacy-local", Value::Object(choices))
+    }
+    pub(crate) fn manage_read(&self, cmd: &str, request: &Value) -> Result<Value> {
+        let _guard = self.db.lock("privacy.lock", false).map_err(|_| STORAGE)?;
+        let mut choices = self.preferences()?;
+        if cmd == "localPrivacyPreferences" {
+            for item in choices.values_mut() {
+                item.as_object_mut().ok_or(INVALID)?.remove("trust");
+            }
+            return Ok(Value::Array(choices.into_values().collect()));
+        }
+        if cmd != "forgetLocalPrivacy" {
+            return Err(INVALID);
+        }
+        let object = field(request, "object")?;
+        let cleared = choices.remove(object).is_some();
+        if cleared {
+            self.save("privacy-local", Value::Object(choices))?
+        }
+        Ok(json!({"cleared":cleared}))
+    }
+}
+pub(crate) async fn confirm(vault: Vault, request: Value) -> Outcome<i32> {
+    tokio::task::spawn_blocking(move || vault.read_decision(&request, crate::choices::private))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|e| fail(StatusCode::FORBIDDEN, e))
+}
+
 #[derive(Clone)]
 pub(crate) struct Vault {
     db: Store,
@@ -497,6 +645,9 @@ mod tests {
         Uuid::new_v4().to_string()
     }
     fn fixture() -> (Vault, Value, Value) {
+        make_fixture(false)
+    }
+    fn make_fixture(private: bool) -> (Vault, Value, Value) {
         let user = key();
         let instance = key();
         let dream = key();
@@ -514,11 +665,23 @@ mod tests {
                 .as_ref(),
         )
         .unwrap();
-        let manifest: Value =
+        let mut manifest: Value =
             serde_json::from_slice(include_bytes!("../../examples/notes/dream.json")).unwrap();
+        if private {
+            manifest["resources"][0]["classification"] = json!("private");
+            manifest["resources"][0]["privacy"] =
+                json!({"purpose":"编写私人日记","contents":["日记正文","记录日期"],"revision":1});
+        }
         let report: Value =
             serde_json::from_slice(include_bytes!("../../examples/notes/dream.lock.json")).unwrap();
-        let hash = report["packageManifestDigest"].as_str().unwrap();
+        let mut package = manifest.clone();
+        for layer in package["layers"].as_object_mut().unwrap().values_mut() {
+            layer.as_object_mut().unwrap().remove("body");
+        }
+        let hash = digest(&package);
+        if !private {
+            assert_eq!(json!(hash), report["packageManifestDigest"])
+        }
         let revision = "4".repeat(64);
         let src = "https://example.invalid/notes";
         let message = format!("ddh-program-v1\n{instance}\n{dream}\n{revision}\n{src}\n{hash}");
@@ -569,6 +732,119 @@ mod tests {
         let mut check = vault.offline("check", &probe).unwrap();
         runs.accepted("check", &probe, &mut check).await.unwrap();
         runs.call(body).await.unwrap()
+    }
+    #[tokio::test]
+    async fn signed_private_notes_are_gated_by_native_read_and_frontend_lifetime() {
+        let (vault, r, data) = make_fixture(true);
+        vault.download(&r, &data).unwrap();
+        let mut runs = device_runtime::Sessions::default();
+        runs.bind(Arc::new(vault.clone()));
+        let mut reply = vault.offline("open", &r).unwrap();
+        runs.accepted("open", &r, &mut reply).await.unwrap();
+        let mut attach = r.clone();
+        attach["method"] = json!("attach");
+        attach["frontend"] = json!("main");
+        attach["session"] = reply["local"]["session"].clone();
+        attach["owner"] = reply["local"]["owner"].clone();
+        attach["epoch"] = reply["epoch"].clone();
+        let mut body = attach.clone();
+        body["channel"] = runs.call(attach.clone()).await.unwrap()["channel"].clone();
+        body["method"] = json!("invoke");
+        body["name"] = json!("notes.append");
+        body["input"] = json!({"text":"不会发往酒店"});
+        body["request"] = json!(key());
+        body["version"] = json!(1);
+        body["allow"] = json!(true);
+        body["privacy"] = json!("remember");
+        let scope = runs.disclosure(&body).unwrap().unwrap();
+        assert!(!scope.to_string().contains("不会发往酒店"));
+        assert!(
+            !runs
+                .probe(&body)
+                .unwrap()
+                .unwrap()
+                .to_string()
+                .contains("不会发往酒店")
+        );
+        assert_eq!(
+            runs.call(body.clone()).await.unwrap_err(),
+            "LOCAL_PRIVACY_REQUIRED"
+        );
+        assert_eq!(
+            vault
+                .read_decision(&scope, |msg| {
+                    assert!(msg.contains("日记正文"));
+                    0
+                })
+                .unwrap_err(),
+            "LOCAL_PRIVACY_CANCELLED"
+        );
+        assert_eq!(vault.read_decision(&scope, |_| 1), Ok(1));
+        let answer = runs
+            .call_approved(body.clone(), Some((scope.clone(), false)))
+            .await
+            .unwrap();
+        assert_eq!(answer["revision"], 1);
+        assert!(runs.disclosure(&body).unwrap().is_none());
+        assert_eq!(runs.call(body.clone()).await.unwrap()["replayed"], true);
+        body["request"] = json!(key());
+        body["name"] = json!("notes.list");
+        body["input"] = json!({});
+        let next = runs.disclosure(&body).unwrap().unwrap();
+        assert_eq!(
+            runs.call_approved(body.clone(), Some((scope.clone(), true)))
+                .await
+                .unwrap_err(),
+            "OPERATION_DENIED"
+        );
+        let answer = runs
+            .call_approved(body.clone(), Some((next.clone(), true)))
+            .await
+            .unwrap();
+        assert_eq!(answer["value"]["lines"], json!(["不会发往酒店"]));
+        assert!(vault.preferences().unwrap().is_empty());
+        body["request"] = json!(key());
+        assert!(runs.disclosure(&body).unwrap().is_none());
+        runs.call(body.clone()).await.unwrap();
+        body["channel"] = runs.call(attach).await.unwrap()["channel"].clone();
+        let renewed = runs.disclosure(&body).unwrap().unwrap();
+        assert_ne!(renewed["channel"], scope["channel"]);
+        assert_eq!(vault.read_decision(&renewed, |_| 3), Ok(3));
+        vault.remember_read(&renewed).unwrap();
+        let fresh = vault.clone();
+        assert_eq!(
+            fresh.read_decision(&scope, |_| panic!("already trusted")),
+            Ok(1)
+        );
+        let mut different = renewed.clone();
+        different["frontendDigest"] = json!("unrelated");
+        assert_eq!(
+            fresh.read_decision(&different, |msg| {
+                assert!(msg.contains("已变化"));
+                1
+            }),
+            Ok(1)
+        );
+        for path in ["/resource/id", "/dream", "/resource/privacy/contents/0"] {
+            let mut other = renewed.clone();
+            *other.pointer_mut(path).unwrap() = json!("另一份资料");
+            assert!(fresh.read_decision(&other, |_| 0).is_err());
+        }
+        let other = fixture().0;
+        assert!(other.read_decision(&scope, |_| 0).is_err());
+        let entries = fresh
+            .manage_read("localPrivacyPreferences", &json!({}))
+            .unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert!(!entries.to_string().contains("不会发往酒店"));
+        assert_eq!(
+            fresh
+                .manage_read("forgetLocalPrivacy", &entries[0])
+                .unwrap()["cleared"],
+            true
+        );
+        assert!(fresh.read_decision(&scope, |_| 0).is_err());
+        fs::remove_dir_all(vault.db.dir).unwrap();
     }
     #[tokio::test]
     async fn signed_offline_notes_survive_restart_and_authorization_changes() {

@@ -12,11 +12,14 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { bindHost } from "../../../platform/sdk/src/host";
 import {
+  type Environment,
+  type Mode,
   type Update,
   dream,
   manifestVersion,
   sdkVersion,
   supportsLibrary,
+  windowPolicy,
 } from "../../../platform/sdk/src/index";
 import {
   type LocalBinding,
@@ -29,6 +32,7 @@ import { EncryptionDemo } from "./EncryptionDemo";
 import { OfflineDownload } from "./Offline";
 import { ProgramView } from "./ProgramView";
 import { useSecureDialog } from "./SecurePanel";
+import { assess, spaces } from "./ShelfCompatibility";
 import { type Detached, Surface, detach } from "./Surface";
 import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
@@ -408,11 +412,23 @@ export function Workspace({
   insets: boolean;
 }) {
   const [tabs, set] = useState<Opened[]>([]);
+  const desk = useRef<HTMLDivElement>(null);
+  const [surface, measure] = useState<Environment>();
+  useLayoutEffect(() => {
+    if (desk.current)
+      return environment(desk.current).listen(({ effectiveEnvironment }) =>
+        measure(effectiveEnvironment),
+      );
+  }, []);
+  function permits(entry: Listing, mode: Mode) {
+    const r = requirements(entry);
+    return !r || !surface || windowPolicy(r, surface).allowed.includes(mode);
+  }
   const [selected, choose] = useState("");
   const [percent, ratio] = useState(49);
   const [parallel, pair] = useState("");
   const [overrides, assignMode] = useState<Record<string, boolean>>({});
-  const scope = `${layout}-${width < height ? "portrait" : "landscape"}`;
+  const scope = `${selected}-${layout}-${width < height ? "portrait" : "landscape"}`;
   const override = overrides[scope];
   const mode = (full: boolean) => assignMode((prev) => ({ ...prev, [scope]: full }));
   const [notice, tell] = useState("");
@@ -433,20 +449,52 @@ export function Workspace({
   const active = docked.find((t) => t.entry.id === selected) ?? docked[0];
   const canSplit = layout !== "phone" && width >= 560;
   const auto = width < 700 || (layout === "tablet" && width < height);
-  const full = !!active && (forced ? simulation !== "split" : !canSplit || (override ?? auto));
+  const projected =
+    active &&
+    surface &&
+    assess(
+      active.entry,
+      surface,
+      percent,
+      override === undefined ? undefined : override ? "fullscreen" : "split",
+    );
+  const dock =
+    projected?.mode === "window"
+      ? projected.available?.find((m) => m !== "window")
+      : projected?.mode;
+  const full =
+    !!active &&
+    (forced
+      ? simulation !== "split"
+      : dock
+        ? dock === "fullscreen"
+        : !canSplit ||
+          !permits(active.entry, "split") ||
+          (permits(active.entry, "fullscreen") && (override ?? auto)));
   const mocked = forced && simulation === "window";
   const showTabs = desktop && !mocked;
+  const pairable = docked.filter((t) => permits(t.entry, "split"));
   const canPair =
-    showTabs && docked.length > 1 && (full ? width : width * (1 - percent / 100)) >= 580;
-  const second = canPair && docked.find((t) => t.entry.id === parallel && t !== active);
+    showTabs &&
+    active &&
+    pairable.includes(active) &&
+    pairable.length > 1 &&
+    (full ? width : width * (1 - percent / 100)) >= 580;
+  const second = canPair && pairable.find((t) => t.entry.id === parallel && t !== active);
   function select(id: string) {
     if (id === parallel) pair(active?.entry.id ?? "");
     choose(id);
   }
   function pop(id: string) {
     const tab = tabs.find((t) => t.entry.id === id);
-    if (!tab || !desktop || forced || outside.current.has(id)) return;
-    const handle = detach(tab.entry.title, () => merge(id));
+    if (!tab || !desktop || forced || outside.current.has(id) || !permits(tab.entry, "window"))
+      return;
+    const r = requirements(tab.entry);
+    const handle = detach(
+      tab.entry.title,
+      () => merge(id),
+      surface && r ? spaces(surface, r, percent).window : undefined,
+    );
     if (!handle) {
       tell("窗口未能打开。请允许此站点弹出窗口，再试一次。");
       return;
@@ -532,34 +580,69 @@ export function Workspace({
       focus();
       return;
     }
-    const lease = await reserve(scopeOf(me), id, () => {
-      void rpc("check", identity(entry))
-        .then(focus)
-        .catch(() => {});
-    });
-    if (!lease) throw Error("ALREADY_RUNNING");
+    if (!desk.current) throw Error("SDK_INCOMPATIBLE");
+    const env = environment(desk.current).current().effectiveEnvironment;
+    const fit = assess(entry, env, percent);
+    if (fit.blocked || (forced && fit.available && !fit.available.includes(env.mode)))
+      throw Error("SDK_INCOMPATIBLE");
+    const r = requirements(entry);
+    const popup =
+      !forced && fit.mode === "window" && r
+        ? detach(entry.title, () => merge(id), spaces(env, r, percent).window)
+        : null;
+    if (!forced && fit.mode === "window" && !popup && !fit.available?.some((m) => m !== "window"))
+      throw Error("WINDOW_REQUIRED");
+    let adopted = false;
     try {
-      if (!live.current) return;
-      owners.current.set(id, lease);
-      if (grants) {
-        if (entry.manifest.sdk === 5) {
-          if (!authorized(entry, grants))
-            await rpc("allowProgram", { dream: id, digest: entry.digest, allow: features(entry) });
-        } else
-          for (const cap of ["open", "read", "write"]) {
-            const want = cap === "open" || notes;
-            if (want !== grants.includes(cap))
-              await rpc(want ? "grant" : "revoke", { dream: id, cap });
+      const lease = await reserve(scopeOf(me), id, () => {
+        void rpc("check", identity(entry))
+          .then(focus)
+          .catch(() => {});
+      });
+      if (!lease) throw Error("ALREADY_RUNNING");
+      try {
+        if (!live.current) return;
+        owners.current.set(id, lease);
+        if (grants) {
+          if (entry.manifest.sdk === 5) {
+            if (!authorized(entry, grants))
+              await rpc("allowProgram", {
+                dream: id,
+                digest: entry.digest,
+                allow: features(entry),
+              });
+          } else
+            for (const cap of ["open", "read", "write"]) {
+              const want = cap === "open" || notes;
+              if (want !== grants.includes(cap))
+                await rpc(want ? "grant" : "revoke", { dream: id, cap });
+            }
+        }
+        const ready = await start(entry, notes);
+        if (live.current && owners.current.get(id) === lease) {
+          if (popup && !popup.win.closed) {
+            outside.current.set(id, popup);
+            adopted = true;
+            update((n) => n + 1);
+          } else if (
+            fit.mode === "window" &&
+            !forced &&
+            !fit.available?.some((m) => m !== "window")
+          ) {
+            await rpc("close", { dream: id }).catch(() => {});
+            throw Error("WINDOW_REQUIRED");
           }
+          show(id, ready);
+        }
+      } catch (error) {
+        if (owners.current.get(id) === lease) owners.current.delete(id);
+        lease.release();
+        throw error;
+      } finally {
+        if (!live.current) lease.release();
       }
-      const ready = await start(entry, notes);
-      if (live.current && owners.current.get(id) === lease) show(id, ready);
-    } catch (error) {
-      if (owners.current.get(id) === lease) owners.current.delete(id);
-      lease.release();
-      throw error;
     } finally {
-      if (!live.current) lease.release();
+      if (!adopted) popup?.dispose();
     }
   };
   const latest = useRef({ open, me, launch });
@@ -622,7 +705,11 @@ export function Workspace({
         report(
           error.message === "ALREADY_RUNNING"
             ? "梦境已在其他窗口打开，请查看原窗口。"
-            : "快捷方式未能打开，请核对账号、权限和最新版本。",
+            : error.message === "WINDOW_REQUIRED"
+              ? "此梦境需要独立窗口，请在详情页中打开并允许弹窗。"
+              : error.message === "SDK_INCOMPATIBLE"
+                ? "此梦境与当前设备或窗口不兼容，请在详情页核对运行要求。"
+                : "快捷方式未能打开，请核对账号、权限和最新版本。",
         );
     });
     return () => {
@@ -632,7 +719,7 @@ export function Workspace({
   const launcher = { open, close: (id: string) => show(id, null) };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, n)));
   return (
-    <div className="desk" data-full={full}>
+    <div className="desk" ref={desk} data-full={full}>
       <div
         className="hotelPane"
         data-width={active ? Math.round((percent * width) / 100) : "auto"}
@@ -669,14 +756,16 @@ export function Workspace({
                   >
                     {entry.title}
                   </Button>
-                  <Button
-                    size="small"
-                    appearance="subtle"
-                    icon={<ArrowEnterLeftRegular />}
-                    aria-label={`合并 ${entry.title}`}
-                    title="合并到主窗口"
-                    onClick={() => merge(entry.id)}
-                  />
+                  {(permits(entry, "split") || permits(entry, "fullscreen")) && (
+                    <Button
+                      size="small"
+                      appearance="subtle"
+                      icon={<ArrowEnterLeftRegular />}
+                      aria-label={`合并 ${entry.title}`}
+                      title="合并到主窗口"
+                      onClick={() => merge(entry.id)}
+                    />
+                  )}
                 </div>
               ))}
           </section>
@@ -760,7 +849,7 @@ export function Workspace({
                 aria-label={second ? "取消并排" : "并排显示"}
                 aria-pressed={!!second}
                 onClick={() =>
-                  pair(second ? "" : (docked.find((t) => t !== active)?.entry.id ?? ""))
+                  pair(second ? "" : (pairable.find((t) => t !== active)?.entry.id ?? ""))
                 }
               />
             )}
@@ -782,39 +871,43 @@ export function Workspace({
               >
                 <div className="hostInsets" aria-hidden="true" />
                 <section className="capsule" aria-label={`${t.entry.title} 窗口操作`}>
-                  {out ? (
-                    <Button
-                      icon={<ArrowEnterLeftRegular />}
-                      appearance="subtle"
-                      title="合并到主窗口"
-                      aria-label="合并到主窗口"
-                      onClick={() => merge(id)}
-                    />
-                  ) : (
+                  {out
+                    ? (permits(t.entry, "split") || permits(t.entry, "fullscreen")) && (
+                        <Button
+                          icon={<ArrowEnterLeftRegular />}
+                          appearance="subtle"
+                          title="合并到主窗口"
+                          aria-label="合并到主窗口"
+                          onClick={() => merge(id)}
+                        />
+                      )
+                    : !forced &&
+                      desktop &&
+                      permits(t.entry, "window") && (
+                        <Button
+                          appearance="subtle"
+                          icon={<OpenRegular />}
+                          aria-label="弹出为独立窗口"
+                          title="弹出为独立窗口"
+                          onClick={() => pop(id)}
+                        />
+                      )}
+                  {!out &&
                     !forced &&
-                    desktop && (
+                    canSplit &&
+                    permits(t.entry, full ? "split" : "fullscreen") && (
                       <Button
                         appearance="subtle"
-                        icon={<OpenRegular />}
-                        aria-label="弹出为独立窗口"
-                        title="弹出为独立窗口"
-                        onClick={() => pop(id)}
+                        icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}
+                        aria-label={full ? "返回分栏" : "梦境全屏"}
+                        title={full ? "返回分栏" : "梦境全屏"}
+                        onClick={() => {
+                          choose(id);
+                          pair("");
+                          mode(!full);
+                        }}
                       />
-                    )
-                  )}
-                  {!out && !forced && canSplit && (
-                    <Button
-                      appearance="subtle"
-                      icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}
-                      aria-label={full ? "返回分栏" : "梦境全屏"}
-                      title={full ? "返回分栏" : "梦境全屏"}
-                      onClick={() => {
-                        choose(id);
-                        pair("");
-                        mode(!full);
-                      }}
-                    />
-                  )}
+                    )}
                   <Button
                     appearance="subtle"
                     icon={<DismissRegular />}

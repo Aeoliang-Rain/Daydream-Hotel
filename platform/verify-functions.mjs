@@ -1,8 +1,156 @@
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { cloudFunctions, functionAdministration, functionApproval } from "./sdk/dist/functions.js";
+import {
+  cloudFunctions,
+  connectorAdministration,
+  functionAdministration,
+  functionApproval,
+} from "./sdk/dist/functions.js";
 import { verifyProgram } from "./sdk/dist/program.js";
+
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:https";
+import { join } from "node:path";
+
+export async function prepareConnectors(root) {
+  const tmp = mkdtempSync(join(root, "test-connector-"));
+  const file = (name) => join(tmp, name);
+  const credentials = Object.fromEntries(
+    ["traveler", "instance", "creator"].map((n) => [n, randomBytes(32).toString("hex")]),
+  );
+  const attempts = [];
+  const receipts = new Map();
+  let server;
+  function close() {
+    if (server) {
+      server.closeAllConnections();
+      server.close();
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  try {
+    const openssl = (...args) =>
+      execFileSync("openssl", args, { cwd: tmp, windowsHide: true, stdio: "ignore" });
+    writeFileSync(file("openssl.cnf"), "[req]\ndistinguished_name=subject\n[subject]\n");
+    const keygen = ["req", "-config", "openssl.cnf", "-nodes", "-newkey", "rsa:2048"];
+    openssl(
+      ...keygen,
+      "-x509",
+      "-days",
+      "2",
+      "-subj",
+      "/CN=Daydream Test CA",
+      "-keyout",
+      "ca.key",
+      "-out",
+      "ca.crt",
+      "-addext",
+      "basicConstraints=critical,CA:TRUE",
+      "-addext",
+      "keyUsage=critical,keyCertSign,cRLSign",
+    );
+    openssl(
+      ...keygen,
+      "-new",
+      "-keyout",
+      "server.key",
+      "-out",
+      "server.req",
+      "-subj",
+      "/CN=connector.test",
+    );
+    writeFileSync(
+      file("ext"),
+      "subjectAltName=DNS:connector.test\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n",
+    );
+    openssl(
+      "x509",
+      "-req",
+      "-in",
+      "server.req",
+      "-CA",
+      "ca.crt",
+      "-CAkey",
+      "ca.key",
+      "-set_serial",
+      "2",
+      "-days",
+      "2",
+      "-extfile",
+      "ext",
+      "-out",
+      "server.crt",
+    );
+    server = createServer(
+      { cert: readFileSync(file("server.crt")), key: readFileSync(file("server.key")) },
+      async (req, res) => {
+        const id = req.headers["idempotency-key"];
+        const payer = Object.keys(credentials).find(
+          (k) => req.headers.authorization === `Bearer ${credentials[k]}`,
+        );
+        attempts.push({ method: req.method, url: req.url, id, payer });
+        if (!payer || req.url !== "/charges") return res.writeHead(403).end();
+        if (req.method === "POST") {
+          let text = "";
+          for await (const b of req) text += b;
+          const { input, ceiling } = JSON.parse(text);
+          if (ceiling !== 10 || receipts.has(id)) return res.writeHead(409).end();
+          if (input.test === "redirect") return res.writeHead(307, { Location: "/other" }).end();
+          receipts.set(id, { id, state: "charged", cost: 10 });
+          // Keep the HTTP response open past the transport timeout after booking the charge.
+          if (input.test === "lost") return;
+        }
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(receipts.get(id) ?? { id, state: "pending", cost: 0 }));
+      },
+    );
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const endpoint = `https://connector.test:${server.address().port}/charges`;
+    const relayCa = readFileSync(file("ca.crt"), "utf8");
+    writeFileSync(
+      file("services.json"),
+      JSON.stringify([
+        { id: "test", endpoint, relayCa, address: "127.0.0.1", maxCost: 10, whitelist: true },
+      ]),
+    );
+    writeFileSync(file("master"), randomBytes(32), { mode: 0o600 });
+    return {
+      env: {
+        FUNCTION_CONNECTORS_FILE: file("services.json"),
+        FUNCTION_MASTER_FILE: file("master"),
+      },
+      credentials,
+      attempts,
+      receipts,
+      endpoint,
+      close,
+    };
+  } catch (e) {
+    close();
+    throw e;
+  }
+}
+
+// A tiny signed Wasm test guest with the same ddh_input/ddh_invoke ABI as
+// the Rust example. It accepts the proposed operation without seeing keys.
+function checkModule() {
+  const value = Buffer.from('{"value":{"accepted":true}}');
+  const head = Buffer.from(
+    "0061736d01000000010a0260017f017f6000017e03030200010503010001072303066d656d6f72790200096464685f696e70757400000a6464685f696e766f6b6500010a0c0205004180010b040042",
+    "hex",
+  );
+  return Buffer.concat([
+    head,
+    Buffer.from([value.length, 11, 11, value.length + 6, 1, 0, 65, 0, 11, value.length]),
+    value,
+  ]);
+}
 
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);
@@ -23,7 +171,207 @@ function digest(pkg) {
     .digest("hex");
 }
 
-export async function verifyFunctions({ rpc, db, builder, instance }) {
+async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
+  const { attempts, receipts, endpoint, credentials } = fixture;
+  const service = structuredClone(pkg);
+  service.version = "0.2.0";
+  const action = service.actions[0];
+  const name = "service.charge";
+  const wasm = checkModule();
+  assert(WebAssembly.validate(wasm));
+  service.layers.issuer.body = wasm.toString("base64url");
+  service.layers.issuer.sha256 = createHash("sha256").update(wasm).digest("hex");
+  service.layers.main.allow = [name];
+  service.resources = [];
+  Object.assign(action, {
+    name,
+    permission: name,
+    sideEffect: "payment",
+    risk: "high",
+    input: { test: "string" },
+    output: { accepted: "boolean" },
+    cloud: {
+      operation: "connector",
+      service: "test",
+      target: endpoint,
+      method: "POST",
+      purpose: "确认单次服务调用",
+      categories: ["业务编号"],
+      payers: ["creator", "traveler", "instance"],
+      estimated: 100,
+      ceiling: 10,
+    },
+  });
+  const ctx = await publish(service, "4f".repeat(32), base);
+  const dream = ctx.dream;
+  const target = { dream, digest: ctx.digest, name, actionVersion: 1 };
+  const actor = { ...ctx, ...target, source: "main" };
+  const settings = await admin.settings();
+  let policy = await admin.save({ ...settings, enabled: true });
+  const mode = async (network) => {
+    policy = await admin.save({ ...policy, network });
+  };
+  const select = (payer, test = "ordinary") => ({ request: uuid(), input: { test }, payer });
+  const approved = functionApproval(rpc, ctx, "main");
+  const allow = (selection) => approved(name, 1, true, selection);
+  const invoke = (s, status = 200, subject = "alice") =>
+    rpc("callFunction", { ...actor, ...s }, "traveler", status, subject);
+  const transport = (product) => (name, data) => rpc(name, data, product);
+  const caller = cloudFunctions(rpc, ctx);
+  const lookup = async (product, subject = "alice") =>
+    rpc("listConnectors", { dream }, product, 200, subject);
+  for (const product of ["admin", "studio", "traveler"]) {
+    const visible = await lookup(product);
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].digest, ctx.digest);
+    assert.equal(visible[0].active, true);
+    assert.equal(visible[0].declared.ceiling, 10);
+    assert.deepEqual(visible[0].uses, service.actions[0].cloud.payers);
+    assert(!("operation" in visible[0].declared));
+  }
+  await rpc("listConnectors", { dream }, "studio", 403, "bob");
+  const creator = connectorAdministration(transport("studio"), target);
+  const hotel = connectorAdministration(transport("admin"), target);
+  const traveler = connectorAdministration(rpc, target);
+  assert.equal((await caller.access(name, 1)).confirmEach, true);
+  assert.equal((await invoke(select("creator"), 403)).error, "EGRESS_DENIED");
+  await mode("approval");
+  const application = await creator.apply(0);
+  await rpc(
+    "reviewConnector",
+    { ...target, decision: "approved", revision: application.revision, limit: 60 },
+    "studio",
+    403,
+  );
+  assert.equal((await invoke(select("creator"), 403)).error, "EGRESS_DENIED");
+  const review = await hotel.decide(application.revision, "approved", 60);
+  assert.equal((await creator.status()).limit, 60);
+  assert.equal((await invoke(select("instance"), 403)).error, "SERVICE_KEY_REQUIRED");
+  await rpc(
+    "setServiceKey",
+    { ...target, payer: "creator", credential: credentials.creator, budget: 100 },
+    "traveler",
+    403,
+  );
+  const first = await creator.grant("creator", 10, credentials.creator);
+  const member = await traveler.grant("traveler", 30, credentials.traveler);
+  const shared = await hotel.grant("instance", 30, credentials.instance);
+  const once = select("creator");
+  assert.equal((await invoke(once, 403)).error, "PAYMENT_CONFIRMATION_REQUIRED");
+  await allow(once);
+  await invoke({ ...once, input: { test: "changed" } }, 403);
+  await invoke({ ...once, target: "https://example.test/" }, 400);
+  await invoke({ ...once, payer: "instance" }, 403);
+  assert.equal(attempts.length, 0);
+  const reply = await caller.charge(name, 1, once);
+  assert.equal(reply.billing.payer, "creator");
+  assert.equal(reply.billing.cost, 10);
+  assert.equal((await invoke(once)).replay, true);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].payer, "creator");
+  assert.equal((await creator.charges("creator")).accounts[0].spent, 10);
+  await creator.revoke("creator", first.key);
+  await invoke(once, 403);
+  await invoke(select("creator"), 403);
+  assert.equal(attempts.length, 1);
+  await mode("whitelist");
+  const personal = select("traveler");
+  await allow(personal);
+  await invoke(personal, 403, "bob");
+  await invoke(personal);
+  assert.equal((await traveler.charges("traveler")).accounts[0].spent, 10);
+  assert.equal(attempts.at(-1).payer, "traveler");
+  await traveler.revoke("traveler", member.key);
+  await invoke(personal, 403);
+  assert.equal(attempts.length, 2);
+  await mode("declared");
+  const lost = select("instance", "lost");
+  await allow(lost);
+  assert.equal((await invoke(lost, 503)).error, "CHARGE_PENDING");
+  assert.equal((await hotel.charges("instance")).accounts[0].held, 10);
+  const resolved = await invoke(lost);
+  assert.equal(resolved.billing.state, "charged");
+  assert.equal(resolved.replay, true);
+  assert.deepEqual(
+    attempts.slice(-2).map((r) => r.method),
+    ["POST", "GET"],
+  );
+  assert.equal(attempts.at(-1).payer, "instance");
+  assert.equal((await hotel.charges("instance")).accounts[0].held, 0);
+  assert.equal((await hotel.charges("instance")).accounts[0].spent, 10);
+  await hotel.revoke("instance", shared.key);
+  const budget = await hotel.grant("instance", 30, credentials.instance);
+  const batch = Array.from({ length: 10 }, () => select("instance"));
+  const subject = (i) => (i % 2 ? "bob" : "alice");
+  for (const [i, op] of batch.entries())
+    await rpc("allowFunction", { ...actor, ...op, allow: true }, "traveler", 200, subject(i));
+  const responses = await Promise.all(batch.map((op, i) => invoke(op, [200, 409], subject(i))));
+  assert.equal(responses.filter((r) => r.billing?.state === "charged").length, 3);
+  assert.equal(responses.filter((r) => r.error === "BUDGET_EXCEEDED").length, 7);
+  assert.equal(receipts.size, 6);
+  const ledger = await hotel.charges("instance");
+  assert.equal(ledger.accounts[0].spent, 30);
+  assert.equal(ledger.accounts[0].held, 0);
+  assert.equal(ledger.accounts[0].id, budget.key);
+  await rpc("connectorCharges", { ...target, payer: "instance" }, "traveler", 403);
+  await mode("approval");
+  const pending = select("instance");
+  await allow(pending);
+  await hotel.decide(review.revision, "revoked");
+  await invoke(pending, 403);
+  await invoke(select("instance"), 403);
+  const before = attempts.length;
+  await mode("whitelist");
+  const relay = await creator.grant("creator", 10, credentials.creator);
+  const redirect = select("creator", "redirect");
+  await allow(redirect);
+  assert.equal((await invoke(redirect, 503)).error, "CHARGE_PENDING");
+  assert.equal(attempts.length, before + 1);
+  assert(attempts.every((v) => v.url === "/charges"));
+  const swapped = structuredClone(service);
+  swapped.version = "0.2.1";
+  swapped.actions[0].cloud.target = endpoint.replace("connector.test", "unapproved.test");
+  const changed = await publish(swapped, "50".repeat(32), ctx.digest);
+  assert.deepEqual(
+    (await lookup("traveler")).map((x) => [x.digest, x.active]),
+    [
+      [changed.digest, true],
+      [ctx.digest, false],
+    ],
+  );
+  assert.deepEqual(
+    (await lookup("traveler", "bob")).map((x) => x.digest),
+    [changed.digest],
+  );
+  assert.equal((await lookup("studio")).length, 2);
+  assert.equal((await lookup("admin")).length, 2);
+  console.log("Connector directory excludes other owners and retains scoped historical statements");
+  await rpc(
+    "allowFunction",
+    { ...actor, ...changed, ...select("instance"), allow: true },
+    "traveler",
+    403,
+  );
+  await creator.revoke("creator", relay.key);
+  assert.equal(attempts.length, before + 1);
+  const scan = JSON.stringify([
+    ledger,
+    reply,
+    resolved,
+    await creator.status(),
+    await traveler.charges("traveler"),
+    (await db.query("SELECT detail FROM event_log WHERE detail->>'dream'=$1", [dream])).rows,
+    (await db.query("SELECT encode(sealed,'escape') FROM connector_key WHERE dream=$1", [dream]))
+      .rows,
+  ]);
+  for (const value of Object.values(credentials)) assert(!scan.includes(value));
+  await admin.save({ ...settings, revision: policy.revision });
+  console.log(
+    "Connectors: four egress modes, pinned TLS, no redirects, one-shot consent, three independent key owners, two travelers sharing 3 of 10 reservations, timeout followed by GET, upgraded target rejected, credential scan",
+  );
+}
+
+export async function verifyFunctions({ rpc, db, builder, instance, connectors }) {
   const admin = functionAdministration((name, data = {}) => rpc(name, data, "admin"));
   const settings = await admin.settings();
   assert.equal(settings.enabled, false);
@@ -96,6 +444,8 @@ export async function verifyFunctions({ rpc, db, builder, instance }) {
     );
   const access = cloudFunctions(rpc, ctx);
   const consent = functionApproval(rpc, ctx, "main");
+  const caps = () => rpc("capabilities", { dream });
+  assert(!(await caps()).available.includes("cloudCompute"));
   assert.equal((await access.access(name, 1)).enabled, false);
   assert.equal((await operate({}, 403)).error, "FUNCTION_DISABLED");
   await rpc("allowFunction", { ...target, allow: true }, "traveler", 403);
@@ -106,6 +456,10 @@ export async function verifyFunctions({ rpc, db, builder, instance }) {
   assert.equal((await operate({}, 403)).error, "FUNCTION_CONSENT_REQUIRED");
   await consent(name, 1, true);
   assert.equal((await access.access(name, 1)).allowed, true);
+  assert((await caps()).available.includes("cloudCompute"));
+  assert.deepEqual((await caps()).functions, [
+    { package: ctx.digest, source: "main", name, version: 1 },
+  ]);
   assert.equal((await operate({}, 403, "bob")).error, "FUNCTION_CONSENT_REQUIRED");
   for (const extra of [
     { actor: uuid() },
@@ -177,6 +531,7 @@ export async function verifyFunctions({ rpc, db, builder, instance }) {
   assert.equal((await operate({ request })).replay, true);
   enabled = await admin.save({ ...enabled, perMinute: 60 });
   await consent(name, 1, false);
+  assert.deepEqual((await caps()).functions, []);
   await operate({ request }, 403);
   await consent(name, 1, true);
   const replacement = structuredClone(pkg);
@@ -186,6 +541,7 @@ export async function verifyFunctions({ rpc, db, builder, instance }) {
   const next = await publish(replacement, "4e".repeat(32), ctx.digest);
   const changed = { ...next, actionVersion: 2 };
   await operate(changed, 403);
+  assert(!(await caps()).available.includes("cloudCompute"));
   await rpc(
     "allowFunction",
     { ...target, ...changed, source: "viewer", allow: true },
@@ -219,6 +575,8 @@ export async function verifyFunctions({ rpc, db, builder, instance }) {
       .n,
     0,
   );
+  if (connectors)
+    await verifyCharges({ rpc, db, admin, publish, fixture: connectors, base: next.digest, pkg });
   console.log(
     "Functions: signed hotel Wasm, default denial, package and frontend scope, two actors, concurrent daily claims, replay, grant revocation, generation, quota rollback and fuel audit",
   );

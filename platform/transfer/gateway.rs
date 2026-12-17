@@ -3,6 +3,7 @@
 use super::*;
 use axum::{
     Router,
+    body::{Body, to_bytes},
     extract::{OriginalUri, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -25,16 +26,37 @@ struct Config {
     ticket_hash: String,
     port: u16,
     hotel_schema: String,
+    operation: Option<PathBuf>,
+    action: Option<String>,
+}
+
+struct Inventory {
+    index: archive::Index,
+    raw: Vec<u8>,
+    blocks: PathBuf,
+}
+enum Job {
+    Waiting,
+    Working,
+    Finished(Result<Value>),
+}
+struct Progress {
+    job: Job,
+    catalog: Option<Inventory>,
+    acknowledged: bool,
 }
 struct Endpoint {
     gate: Gate,
-    index: archive::Index,
-    raw: Vec<u8>,
+    package: Uuid,
+    instance: Uuid,
+    operation: Option<service::Config>,
+    authority: [u8; 32],
+    status: Mutex<Progress>,
     root: PathBuf,
     key: [u8; 32],
     ticket_hash: String,
     seen: Mutex<BTreeMap<Uuid, u64>>,
-    db: database::Source,
+    db: Option<database::Source>,
 }
 fn field<'a>(headers: &'a HeaderMap, k: &str) -> Result<&'a str> {
     require(headers.get_all(k).iter().count() == 1, FORBIDDEN)?;
@@ -46,9 +68,10 @@ fn field<'a>(headers: &'a HeaderMap, k: &str) -> Result<&'a str> {
 impl Endpoint {
     async fn allowed(&self) -> Result<()> {
         self.gate.check()?;
+        let Some(db) = &self.db else { return Ok(()) };
         database::live_operator(
-            std::slice::from_ref(&self.db),
-            self.index.instance,
+            std::slice::from_ref(db),
+            self.instance,
             self.gate.permit.actor,
         )
         .await
@@ -82,7 +105,7 @@ impl Endpoint {
         let payload = format!(
             "daydream/transfer/request/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.gate.permit.generation,
-            self.index.package,
+            self.package,
             method,
             path,
             nonce,
@@ -101,31 +124,208 @@ impl Endpoint {
         seen.insert(nonce, timestamp);
         Ok(())
     }
-    async fn content(&self, method: &Method, path: &str, headers: &HeaderMap) -> Result<Response> {
+
+    fn inventory(&self, raw: Vec<u8>) -> Result<Inventory> {
+        let index = archive::Signed::parse(&raw, &self.authority)?.index;
+        require(
+            index.instance == self.instance && index.package == self.package,
+            CONFIG,
+        )?;
+        Ok(Inventory {
+            index,
+            raw,
+            blocks: self.root.join("blocks"),
+        })
+    }
+    fn load(&self) -> Result<Inventory> {
+        let mut inventory = self.inventory(read_file(
+            &self.root.join("index.json"),
+            archive::LIMIT,
+            false,
+        )?)?;
+        inventory.blocks = directory(&inventory.blocks)?;
+        Ok(inventory)
+    }
+    fn restore(&self) -> bool {
+        self.gate.permit.scope == "restore"
+    }
+    fn start(self: &Arc<Self>) -> Result<()> {
+        let op = self.operation.as_ref().ok_or(CONFIG)?;
+        let mut status = self.status.lock().map_err(|_| IO)?;
+        if !matches!(status.job, Job::Waiting) {
+            return Ok(());
+        }
+        if self.restore() {
+            let i = status.catalog.as_ref().ok_or(CONFIG)?;
+            require(
+                i.index.blocks.iter().all(|(id, n)| {
+                    check_file(&i.blocks.join(id), false).is_ok_and(|s| s.len() == *n as u64)
+                }),
+                "INCOMPLETE",
+            )?;
+            sync_dir(&i.blocks)?;
+            save(&self.root.join("index.json"), &i.raw)?;
+            sync_dir(&self.root)?;
+        }
+        status.job = Job::Working;
+        let endpoint = Arc::clone(self);
+        let op = op.clone();
+        // Archive IO is blocking and the COPY stream borrows the writer. Keep
+        // it on a dedicated thread so /cancel and policy checks remain live.
+        let runtime = tokio::runtime::Handle::current();
+        let work = std::thread::Builder::new()
+            .name("transfer".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let summary = runtime.block_on(service::run(&op, &endpoint.gate))?;
+                    let next = if endpoint.restore() {
+                        None
+                    } else {
+                        Some(endpoint.load()?)
+                    };
+                    endpoint.gate.check()?;
+                    Ok((summary, next))
+                }))
+                .unwrap_or(Err("WORKER_FAILED"));
+                if let Ok(mut state) = endpoint.status.lock() {
+                    let result = outcome.map(|(summary, catalog)| {
+                        if let Some(c) = catalog {
+                            state.catalog = Some(c);
+                        }
+                        summary
+                    });
+                    state.job = Job::Finished(result);
+                }
+            });
+        if work.is_err() {
+            status.job = Job::Finished(Err("WORKER_FAILED"));
+            return Err(IO);
+        }
+        Ok(())
+    }
+    fn progress(&self) -> Result<Value> {
+        let state = self.status.lock().map_err(|_| IO)?;
+        let phase = match &state.job {
+            Job::Waiting => "waiting",
+            Job::Working => "working",
+            Job::Finished(Ok(_)) => "complete",
+            Job::Finished(Err(_)) => "failed",
+        };
+        let result = match &state.job {
+            Job::Finished(r) => Some(r),
+            _ => None,
+        };
+        Ok(
+            json!({"phase":phase,"instance":self.instance,"package":self.package,"generation":self.gate.permit.generation,
+           "actor":self.gate.permit.actor,"action":self.gate.permit.scope,"target":self.gate.permit.target,
+           "result":result.and_then(|v|v.as_ref().ok()),"error":result.and_then(|v|v.as_ref().err())}),
+        )
+    }
+    fn put(&self, path: &str, data: &[u8]) -> Result<Value> {
+        self.gate.check()?;
+        let mut state = self.status.lock().map_err(|_| IO)?;
+        require(
+            self.restore() && matches!(state.job, Job::Waiting),
+            FORBIDDEN,
+        )?;
+        if path == "/v1/index" {
+            if let Some(i) = &state.catalog {
+                require(i.raw == data, BAD)?;
+            } else {
+                let i = self.inventory(data.to_vec())?;
+                require(
+                    i.index.revision == BUILD
+                        && i.index.channel == CHANNEL
+                        && i.index.version == VERSION,
+                    "VERSION_MISMATCH",
+                )?;
+                let needed = i.index.blocks.values().map(|n| *n as u64).sum::<u64>();
+                require(
+                    fs2::available_space(self.root.parent().ok_or(IO)?).map_err(|_| IO)?
+                        > needed + data.len() as u64,
+                    "INSUFFICIENT_SPACE",
+                )?;
+                create_dir(&self.root)?;
+                create_dir(&i.blocks)?;
+                state.catalog = Some(i);
+            }
+            let i = state.catalog.as_ref().ok_or(BAD)?;
+            let mut received = Vec::new();
+            for (id, n) in &i.index.blocks {
+                if check_file(&i.blocks.join(id), false).is_ok_and(|m| m.len() == *n as u64) {
+                    received.push(id);
+                }
+            }
+            return Ok(json!({"received":received}));
+        }
+        let id = path.strip_prefix("/v1/blocks/").ok_or(BAD)?;
+        let i = state.catalog.as_ref().ok_or(BAD)?;
+        require(
+            i.index.blocks.get(id) == Some(&data.len()) && digest(data) == id,
+            INTEGRITY,
+        )?;
+        let p = i.blocks.join(id);
+        if !p.try_exists().map_err(|_| IO)? {
+            save(&p, data)?;
+        }
+        archive::ciphertext(&i.blocks, &i.index, id)?;
+        Ok(json!({"received":true}))
+    }
+    async fn content(
+        self: &Arc<Self>,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Result<Response> {
         self.authorize(method, path, headers)?;
         self.allowed().await?;
-        if method == Method::POST && path == "/v1/cancel" {
+        let reply = if method == Method::POST && path == "/v1/cancel" {
             self.gate.revoke()?;
             return Ok(StatusCode::NO_CONTENT.into_response());
-        }
-        require(method == Method::GET, FORBIDDEN)?;
-        let (kind, data) = if path == "/v1/index" {
-            ("application/json", self.raw.clone())
+        } else if method == Method::GET && path == "/v1/status" {
+            axum::Json(self.progress()?).into_response()
+        } else if method == Method::POST && path == "/v1/finish" {
+            let mut state = self.status.lock().map_err(|_| IO)?;
+            require(matches!(state.job, Job::Finished(Ok(_))), FORBIDDEN)?;
+            state.acknowledged = true;
+            StatusCode::NO_CONTENT.into_response()
+        } else if method == Method::POST && path == "/v1/start" && self.operation.is_some() {
+            self.start()?;
+            axum::Json(self.progress()?).into_response()
+        } else if method == Method::PUT && self.restore() {
+            let limit = if path == "/v1/index" {
+                archive::LIMIT
+            } else {
+                1024 * 1024 + 33
+            };
+            let b = tokio::time::timeout(Duration::from_secs(60), to_bytes(body, limit))
+                .await
+                .map_err(|_| IO)?
+                .map_err(|_| BAD)?;
+            axum::Json(self.put(path, &b)?).into_response()
         } else {
-            let id = path.strip_prefix("/v1/blocks/").ok_or(FORBIDDEN)?;
-            (
-                "application/octet-stream",
-                archive::ciphertext(&self.root, &self.index, id)?,
-            )
+            require(method == Method::GET && !self.restore(), FORBIDDEN)?;
+            let state = self.status.lock().map_err(|_| IO)?;
+            let i = state.catalog.as_ref().ok_or(FORBIDDEN)?;
+            let (kind, data) = if path == "/v1/index" {
+                ("application/json", i.raw.clone())
+            } else {
+                let id = path.strip_prefix("/v1/blocks/").ok_or(FORBIDDEN)?;
+                (
+                    "application/octet-stream",
+                    archive::ciphertext(&i.blocks, &i.index, id)?,
+                )
+            };
+            ([("content-type", kind)], data).into_response()
         };
         self.gate.check()?;
         Ok((
             [
-                ("content-type", kind),
                 ("cache-control", "no-store"),
                 ("x-content-type-options", "nosniff"),
             ],
-            data,
+            reply,
         )
             .into_response())
     }
@@ -135,63 +335,113 @@ async fn route(
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
     if uri.query().is_some() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match e.content(&method, uri.path(), &headers).await {
+    match e.content(&method, uri.path(), &headers, body).await {
         Ok(r) => r,
         Err(FORBIDDEN) => StatusCode::FORBIDDEN.into_response(),
+        Err("INSUFFICIENT_SPACE") => StatusCode::INSUFFICIENT_STORAGE.into_response(),
+        Err(BAD | INTEGRITY | CONFIG | "VERSION_MISMATCH" | "INCOMPLETE") => {
+            StatusCode::UNPROCESSABLE_ENTITY.into_response()
+        }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 pub async fn serve(path: PathBuf) -> Result<Value> {
     let cfg: Config = decode(&read_file(&path, 65536, true)?)?;
-    let gate = Gate::open(&cfg.permit, "serve", cfg.instance)?;
-    let root = directory(&cfg.package)?;
-    let raw = read_file(&root.join("index.json"), archive::LIMIT, false)?;
+    let action = cfg.action.as_deref().unwrap_or("serve");
+    let gate = Gate::open(&cfg.permit, action, cfg.instance)?;
+    gate.remote()?;
     let authority = key_file(&cfg.authority)?;
-    let index = archive::Signed::parse(&raw, &authority)?.index;
     let key = key_file(&cfg.device_key)?;
+    let package = gate.permit.package.ok_or(CONFIG)?;
     require(
         cfg.port >= 1024
-            && index.instance == cfg.instance
-            && gate.permit.package == Some(index.package)
+            && !package.is_nil()
+            && cfg.package.is_absolute()
             && key != authority
             && valid_hash(&cfg.ticket_hash)
             && gate.permit.device_hash.as_deref() == Some(&digest(&key))
             && gate.permit.ticket_hash.as_deref() == Some(&cfg.ticket_hash),
         CONFIG,
     )?;
-    let db = database::operator_source(cfg.hotel_schema).await?;
-    let state = Arc::new(Endpoint {
+    let operation = cfg
+        .operation
+        .as_deref()
+        .map(service::Config::open)
+        .transpose()?;
+    if let Some(op) = &operation {
+        op.accepts(
+            &gate,
+            &authority,
+            cfg.instance,
+            &cfg.package,
+            &cfg.hotel_schema,
+        )?;
+        require(!cfg.package.try_exists().map_err(|_| IO)?, CONFIG)?;
+    } else {
+        require(action == "serve", CONFIG)?;
+    }
+    let db = if action == "restore" {
+        None
+    } else {
+        Some(database::operator_source(cfg.hotel_schema).await?)
+    };
+    let mut endpoint = Endpoint {
         gate,
-        index,
-        raw,
-        root: directory(&root.join("blocks"))?,
+        instance: cfg.instance,
+        package,
+        root: cfg.package,
+        authority,
         key,
+        operation,
         ticket_hash: cfg.ticket_hash,
         seen: Mutex::new(BTreeMap::new()),
         db,
-    });
+        status: Mutex::new(Progress {
+            job: Job::Waiting,
+            catalog: None,
+            acknowledged: false,
+        }),
+    };
+    if action == "serve" {
+        endpoint.root = directory(&endpoint.root)?;
+        let i = endpoint.load()?;
+        endpoint.status = Mutex::new(Progress {
+            job: Job::Finished(Ok(i.index.summary())),
+            catalog: Some(i),
+            acknowledged: false,
+        });
+    }
+    let state = Arc::new(endpoint);
     state.allowed().await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
         .await
         .map_err(|_| IO)?;
     state.gate.claim()?;
     let app = Router::new()
-        .route("/v1/index", get(route))
-        .route("/v1/blocks/{id}", get(route))
+        .route("/v1/status", get(route))
+        .route("/v1/start", post(route))
+        .route("/v1/finish", post(route))
+        .route("/v1/index", get(route).put(route))
+        .route("/v1/blocks/{id}", get(route).put(route))
         .route("/v1/cancel", post(route))
         .with_state(state.clone());
     let server = axum::serve(listener, app).into_future();
     tokio::pin!(server);
     let result = loop {
         tokio::select! {
-           done=&mut server=>break done.map(|_|json!({"closed":true})).map_err(|_|IO),
-           _=tokio::time::sleep(Duration::from_millis(250))=>{
-             if state.gate.check().is_err(){break Err(FORBIDDEN);}
-           }
+            done=&mut server=>break done.map(|_|json!({"closed":true})).map_err(|_|IO),
+            _=tokio::time::sleep(Duration::from_millis(250))=>{
+                let progress=state.status.lock().map_err(|_|IO)?;
+                if !matches!(progress.job,Job::Working){
+                    if state.gate.check().is_err(){break Err(FORBIDDEN);}
+                    if progress.acknowledged && let Job::Finished(r)=&progress.job {break r.clone();}
+                }
+            }
         }
     };
     state.gate.audit(&result)?;

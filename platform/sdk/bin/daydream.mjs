@@ -88,7 +88,38 @@ function describe(pkg) {
     }
   }
   const ids = new Set();
-  const { offline, localState } = pkg.requirements;
+  const { offline, localState, windowRules = [], platforms, devices, windows } = pkg.requirements;
+  const shapes = new Set();
+  demand(Array.isArray(windowRules) && windowRules.length <= 9, "WINDOW_RULES");
+  for (const rule of windowRules) {
+    demand(
+      rule &&
+        Object.keys(rule).every((k) => ["device", "platform", "windows", "preferred"].includes(k)),
+      "WINDOW_RULES",
+    );
+    const { platform, device, windows: modes, preferred } = rule;
+    const key = [platform, device].join("/");
+    demand(
+      !shapes.has(key) &&
+        ["android", "windows", "web"].includes(platform) &&
+        ["phone", "tablet", "desktop"].includes(device) &&
+        platforms.includes(platform) &&
+        devices.includes(device) &&
+        Array.isArray(modes) &&
+        modes.length > 0 &&
+        modes.length === new Set(modes).size &&
+        modes.every(
+          (mode) =>
+            windows.includes(mode) &&
+            (mode === "fullscreen" ||
+              (mode === "window" && device === "desktop") ||
+              (mode === "split" && device !== "phone")),
+        ) &&
+        (preferred === undefined || modes.includes(preferred)),
+      "WINDOW_RULES",
+    );
+    shapes.add(key);
+  }
   demand(
     offline === undefined || ["online", "verified", "unlimited"].includes(offline),
     "OFFLINE_POLICY",
@@ -102,7 +133,7 @@ function describe(pkg) {
             r.id === localState &&
             r.location === "local" &&
             r.kind === "database" &&
-            r.classification === "ordinary" &&
+            ["ordinary", "private"].includes(r.classification) &&
             r.access === "owner" &&
             r.encrypted === false,
         ),

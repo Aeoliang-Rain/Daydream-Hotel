@@ -47,11 +47,12 @@ import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
-import { FunctionSettings } from "./CloudPanel";
+import { ConnectorSettings, FunctionSettings } from "./CloudPanel";
 import { useDecision } from "./Decision";
 import { DeviceRecovery, Devices } from "./Devices";
 import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
+import { TransferPanel } from "./TransferPanel";
 import { scopeOf, watch } from "./launch";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
@@ -195,6 +196,9 @@ function Settings({
           <h2>{account.name}</h2>
           <Accounts me={account} />
           <VisitPanel key={account.id} account={account} />
+          {account.product === "traveler" && (
+            <ConnectorSettings key={account.id} payer="traveler" />
+          )}
           {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
           <p>
             当前软件　{title} {version}
@@ -416,6 +420,7 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
             ))}
         </>
       )}
+      {!debug && id && <ConnectorSettings key={id} dream={id} payer="creator" />}
       {!debug && <PolicyPanel product="studio" key={id} dream={id || undefined} run={run} />}
       {!debug && id && <History dream={id} run={run} />}
     </div>
@@ -663,6 +668,8 @@ function Admin({ run, account }: { run: Run; account: Account }) {
       <LoginPolicy run={run} />
       <OfflinePolicy run={run} />
       <FunctionSettings run={run} />
+      <ConnectorSettings payer="instance" />
+      <TransferPanel />
       <Reports admin run={run} />
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
@@ -807,6 +814,8 @@ function Hotel() {
             OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
             STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
             LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
+            SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
+            WINDOW_REQUIRED: "此梦境需要独立窗口，请允许弹出窗口并重试。",
             ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",
             LOCKS_UNAVAILABLE: "当前浏览器无法协调多个窗口，请使用支持安全连接的浏览器。",
             CLOSE_TO_CHANGE: "此梦境正在运行。请先保存并关闭，再修改授权。",
@@ -983,6 +992,7 @@ function Hotel() {
                 <Accounts />
               </>
             )}
+            {seen && product === "admin" && native && <TransferPanel offline />}
             {seen && appearance}
           </div>
         </main>

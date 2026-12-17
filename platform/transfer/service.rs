@@ -16,7 +16,7 @@ struct Switch {
     epoch: Uuid,
     instance: Uuid,
     scopes: BTreeSet<String>,
-    target: Option<Uuid>,
+    pub target: Option<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -25,12 +25,12 @@ pub struct Permit {
     enabled: bool,
     pub generation: Uuid,
     pub actor: Uuid,
-    scope: String,
+    pub scope: String,
     instance: Uuid,
     issued_at: u64,
     expires_at: u64,
     #[serde(default)]
-    target: Option<Uuid>,
+    pub target: Option<Uuid>,
     pub package: Option<Uuid>,
     pub device_hash: Option<String>,
     pub ticket_hash: Option<String>,
@@ -42,6 +42,7 @@ pub struct Gate {
     path: PathBuf,
     raw: Vec<u8>,
     switch: Vec<u8>,
+    policy_path: PathBuf,
     deadline: Instant,
     receipt: PathBuf,
     revoked: PathBuf,
@@ -49,11 +50,19 @@ pub struct Gate {
 impl Gate {
     pub fn open(path: &Path, scope: &str, instance: Uuid) -> Result<Self> {
         require(path.is_absolute(), CONFIG)?;
-        let switch = read_file(&path.with_file_name("transfer-policy.json"), 8192, true)
-            .map_err(|_| FORBIDDEN)?;
-        let policy: Switch = decode(&switch)?;
         let raw = read_file(path, 8192, true)?;
-        let permit: Permit = decode(&raw)?;
+        let gate = Self::validate(path, scope, instance, &raw)?;
+        gate.check()?;
+        Ok(gate)
+    }
+    pub fn validate(path: &Path, scope: &str, instance: Uuid, raw: &[u8]) -> Result<Self> {
+        let policy_path = env::var_os("TRANSFER_POLICY_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.with_file_name("transfer-policy.json"));
+        require(policy_path.is_absolute(), FORBIDDEN)?;
+        let switch = read_file(&policy_path, 8192, true).map_err(|_| FORBIDDEN)?;
+        let policy: Switch = decode(&switch)?;
+        let permit: Permit = decode(raw)?;
         let t = now();
         require(
             policy.enabled
@@ -81,14 +90,18 @@ impl Gate {
         let gate = Self {
             permit,
             path: path.to_path_buf(),
-            raw,
+            raw: raw.to_vec(),
             switch,
+            policy_path,
             deadline,
             receipt,
             revoked,
         };
-        gate.check()?;
         Ok(gate)
+    }
+    pub fn remote(&self) -> Result<()> {
+        let policy: Switch = decode(&self.switch)?;
+        require(policy.scopes.contains("serve"), FORBIDDEN)
     }
     pub fn claim(&self) -> Result<()> {
         self.check()?;
@@ -105,13 +118,7 @@ impl Gate {
         require(
             Instant::now() < self.deadline
                 && now() < self.permit.expires_at
-                && read_file(
-                    &self.path.with_file_name("transfer-policy.json"),
-                    8192,
-                    true,
-                )
-                .map_err(|_| FORBIDDEN)?
-                    == self.switch
+                && read_file(&self.policy_path, 8192, true).map_err(|_| FORBIDDEN)? == self.switch
                 && !self.revoked.try_exists().map_err(|_| FORBIDDEN)?
                 && read_file(&self.path, 8192, true).map_err(|_| FORBIDDEN)? == self.raw,
             FORBIDDEN,
@@ -129,9 +136,9 @@ impl Gate {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Config {
+pub struct Config {
     instance: Uuid,
     permit: PathBuf,
     package: PathBuf,
@@ -145,7 +152,7 @@ struct Config {
     forge_hook: Option<PathBuf>,
     witness: Option<PathBuf>,
     witness_key: Option<PathBuf>,
-    target: Option<Uuid>,
+    pub target: Option<Uuid>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -181,6 +188,10 @@ async fn hook(bin: &Path, command: &str, id: Uuid) -> Result<()> {
         .arg(id.to_string())
         .env_clear()
         .kill_on_drop(true);
+    #[cfg(windows)]
+    process
+        .env("SystemRoot", env::var_os("SystemRoot").ok_or(CONFIG)?)
+        .creation_flags(0x08000000);
     process
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -237,9 +248,32 @@ fn files(out: &mut Writer<'_>, root: &Path, dir: &Path, depth: usize) -> Result<
     }
     Ok(())
 }
-fn assets(out: &mut Writer<'_>, root: &Path, forge: bool) -> Result<Vec<u8>> {
+fn assets(out: &mut Writer<'_>, root: &Path, layout: &BTreeMap<String, Schema>) -> Result<Vec<u8>> {
+    let forge = layout.contains_key("forgejo");
+    let has_profile = |name: &str| layout.get(name).is_some_and(|s| s.profile.is_some());
     let root = directory(root)?;
     let mut scopes = BTreeSet::from(["runtime", "templates", "legal", "keys"]);
+    for service in ["rauthy", "forgejo"] {
+        if has_profile(service) {
+            scopes.insert(service);
+            for file in [
+                format!("runtime/{service}"),
+                format!("templates/{service}.sql"),
+            ] {
+                require(
+                    check_file(&root.join(file), false)?.len() > 0,
+                    "ASSET_MISSING",
+                )?;
+            }
+            if service == "rauthy" {
+                directory(&root.join("rauthy/pictures"))?;
+            } else {
+                for dir in ["avatars", "repo-avatars", "packages"] {
+                    directory(&root.join("forgejo").join(dir))?;
+                }
+            }
+        }
+    }
     if forge {
         scopes.insert("forgejo");
     }
@@ -382,12 +416,16 @@ async fn backup(cfg: &Config, gate: &Gate, witness: bool) -> Result<Value> {
         return Ok(json!({"receiptSha256":digest(&proof),"revision":job}));
     }
     let mut out = archive.take().ok_or(CONFIG)?;
+    if let Some(package) = gate.permit.package {
+        require(!package.is_nil(), CONFIG)?;
+        out.index.package = package;
+    }
     let path = cfg.assets.as_ref().ok_or(CONFIG)?;
     require(
         !directory(&cfg.package)?.starts_with(directory(path)?),
         CONFIG,
     )?;
-    let public = assets(&mut out, path, forge)?;
+    let public = assets(&mut out, path, &cfg.databases)?;
     let (count, oldest, newest) = database::inspect(hotel, cfg.instance, &public).await?;
     out.index.checkpoints = count;
     out.index.oldest = oldest;
@@ -567,6 +605,19 @@ async fn restore(cfg: &Config, g: &Gate, p: &Package, meta: Meta) -> Result<Valu
     {
         p.restore_asset(name, &root, &check)?;
     }
+    for (name, folders) in [
+        ("rauthy", ["pictures"].as_slice()),
+        (
+            "forgejo",
+            ["avatars", "repo-avatars", "packages"].as_slice(),
+        ),
+    ] {
+        if cfg.databases.get(name).is_some_and(|s| s.profile.is_some()) {
+            for folder in folders {
+                fs::create_dir_all(root.join(name).join(folder)).map_err(|_| IO)?;
+            }
+        }
+    }
     if meta.databases.contains_key("forgejo") {
         for dir in ["repositories", "lfs", "attachments"] {
             fs::create_dir_all(root.join("forgejo").join(dir)).map_err(|_| IO)?;
@@ -584,8 +635,37 @@ async fn restore(cfg: &Config, g: &Gate, p: &Package, meta: Meta) -> Result<Valu
     sync_dir(&root)?;
     Ok(summary)
 }
-pub async fn execute(scope: &str, path: &Path) -> Result<Value> {
-    let cfg: Config = decode(&read_file(path, 1024 * 1024, true)?)?;
+impl Config {
+    pub fn open(path: &Path) -> Result<Self> {
+        require(path.is_absolute(), CONFIG)?;
+        decode(&read_file(path, 1024 * 1024, true)?)
+    }
+    pub fn accepts(
+        &self,
+        gate: &Gate,
+        authority: &[u8],
+        instance: Uuid,
+        package: &Path,
+        schema: &str,
+    ) -> Result<()> {
+        let actor = &gate.permit;
+        require(
+            self.permit == gate.path
+                && self.instance == instance
+                && self.package == package
+                && self.target == actor.target
+                && self
+                    .databases
+                    .get("hotel")
+                    .is_some_and(|v| v.schema == schema)
+                && key_file(self.authority.as_ref().ok_or(CONFIG)?)? == authority
+                && matches!(actor.scope.as_str(), "backup" | "restore"),
+            CONFIG,
+        )
+    }
+}
+pub async fn run(cfg: &Config, gate: &Gate) -> Result<Value> {
+    let scope = gate.permit.scope.as_str();
     if matches!(scope, "backup" | "restore") && env::var("FILE_BACKEND").as_deref() == Ok("s3") {
         for key in [
             "FILE_S3_ENDPOINT",
@@ -602,27 +682,28 @@ pub async fn execute(scope: &str, path: &Path) -> Result<Value> {
         }
     }
     require(cfg.package.is_absolute(), CONFIG)?;
+    if matches!(scope, "backup" | "witness") {
+        return backup(cfg, gate, scope == "witness").await;
+    }
+    let (key, authority) = keys(cfg)?;
+    let p = Package::open(&cfg.package, cfg.instance, &authority, &key)?;
+    p.verify_all(&|| gate.check())?;
+    let meta: Meta = serde_json::from_value(p.manifest.metadata.clone()).map_err(|_| BAD)?;
+    if scope == "verify" {
+        gate.check()?;
+        return Ok(p.index.summary());
+    }
+    require(
+        p.index.revision == BUILD && p.index.channel == CHANNEL && p.index.version == VERSION,
+        "VERSION_MISMATCH",
+    )?;
+    restore(cfg, gate, &p, meta).await
+}
+pub async fn execute(scope: &str, path: &Path) -> Result<Value> {
+    let cfg = Config::open(path)?;
     let gate = Gate::open(&cfg.permit, scope, cfg.instance)?;
     gate.claim()?;
-    let result = async {
-        if matches!(scope, "backup" | "witness") {
-            return backup(&cfg, &gate, scope == "witness").await;
-        }
-        let (key, authority) = keys(&cfg)?;
-        let p = Package::open(&cfg.package, cfg.instance, &authority, &key)?;
-        p.verify_all(&|| gate.check())?;
-        let meta: Meta = serde_json::from_value(p.manifest.metadata.clone()).map_err(|_| BAD)?;
-        if scope == "verify" {
-            gate.check()?;
-            return Ok(p.index.summary());
-        }
-        require(
-            p.index.revision == BUILD && p.index.channel == CHANNEL && p.index.version == VERSION,
-            "VERSION_MISMATCH",
-        )?;
-        restore(&cfg, &gate, &p, meta).await
-    }
-    .await;
+    let result = run(&cfg, &gate).await;
     gate.audit(&result)?;
     result
 }

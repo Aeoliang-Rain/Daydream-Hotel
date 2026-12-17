@@ -175,7 +175,17 @@ impl Resource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WindowRule {
+    platform: String,
+    device: String,
+    windows: Vec<String>,
+    preferred: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Requirements {
+    #[serde(default)]
+    window_rules: Vec<WindowRule>,
     offline: Option<String>,
     local_state: Option<String>,
     platforms: Vec<String>,
@@ -194,6 +204,24 @@ struct Requirements {
 }
 impl Requirements {
     fn check(&self) -> Res<()> {
+        let mut seen = BTreeSet::new();
+        for rule in &self.window_rules {
+            require(
+                self.platforms.contains(&rule.platform)
+                    && self.devices.contains(&rule.device)
+                    && seen.insert((&rule.platform, &rule.device))
+                    && options(&rule.windows, &["fullscreen", "split", "window"])
+                    && rule.windows.iter().all(|w| {
+                        self.windows.contains(w)
+                            && (w != "window" || rule.device == "desktop")
+                            && (w != "split" || rule.device != "phone")
+                    })
+                    && rule
+                        .preferred
+                        .as_ref()
+                        .is_none_or(|p| rule.windows.contains(p)),
+            )?;
+        }
         require(
             self.offline
                 .as_ref()
@@ -261,7 +289,6 @@ impl Package {
                         r.id == *name
                             && r.kind == "database"
                             && r.location == "local"
-                            && r.classification == "ordinary"
                             && r.access == "owner"
                             && !r.encrypted
                     }),
@@ -370,12 +397,11 @@ pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
     if manifest["requirements"]["localState"].is_string() {
         result.push("localState");
     }
-    if manifest["resources"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|r| {
-            r["schema"].is_object() && r["access"] == "owner" && r["classification"] == "ordinary"
-        }))
-    {
+    if manifest["resources"].as_array().is_some_and(|items| {
+        items.iter().any(|r| {
+            r["schema"].is_object() && r["access"] == "owner"
+        })
+    }) {
         result.extend(["read", "write"]);
     }
     result
@@ -424,6 +450,25 @@ mod tests {
     }
     fn check(m: &Value) -> Res<Value> {
         compile(&serde_json::to_vec(m).unwrap())
+    }
+    #[test]
+    fn window_rules_are_restrictions_by_host_and_shape() {
+        let mut m = example();
+        let phone = json!({"platform":"android","device":"phone","windows":["fullscreen"]});
+        let desk = json!({"platform":"windows","device":"desktop","windows":["window","split"],"preferred":"split"});
+        m["requirements"]["windowRules"] = json!([phone, desk]);
+        check(&m).unwrap();
+        for invalid in [
+            json!([phone, phone]),
+            json!([{ "device":"tablet","platform":"web","windows":["window"]}]),
+            json!([{"device":"phone","platform":"android","windows":["fullscreen"],"preferred":"split"}]),
+        ] {
+            m["requirements"]["windowRules"] = invalid;
+            assert!(check(&m).is_err());
+        }
+        m["requirements"]["windowRules"] = json!([desk]);
+        m["requirements"]["windows"] = json!(["fullscreen"]);
+        assert!(check(&m).is_err());
     }
     #[test]
     fn verified_bytes_and_layer_boundary() {

@@ -78,6 +78,9 @@ pub async fn start() {
     db.batch_execute(include_str!("functions/schema.sql"))
         .await
         .expect("cloud function migration");
+    db.batch_execute(include_str!("privacy/schema.sql"))
+        .await
+        .expect("privacy migration");
     let instance: Uuid = required("HOTEL_ID").parse().expect("HOTEL_ID");
     db.execute(
         "INSERT INTO hotel_instance(id) VALUES ($1) ON CONFLICT DO NOTHING",
@@ -136,6 +139,7 @@ pub async fn start() {
         )
         .route("/ready", get(ready))
         .route("/v2", post(api))
+        .route("/private/cloud-approval", post(privacy_approval))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);
     serve(router, "127.0.0.1:4920").await;
@@ -180,6 +184,21 @@ fn field<'a>(v: &'a Value, k: &str, max: usize) -> Res<&'a str> {
 fn hash(raw: &str) -> bool {
     raw.bytes()
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+async fn privacy_approval(
+    State(s): State<Arc<Hotel>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Res<Json<Value>> {
+    let signature = headers
+        .get(privacy::PRIVATE)
+        .and_then(|s| s.to_str().ok())
+        .ok_or(Fault(403, "DENIED"))?;
+    let mut db = s.db().await?;
+    let t = db.transaction().await?;
+    let result = privacy::gateway(&t, &body, signature).await?;
+    t.commit().await?;
+    Ok(Json(result))
 }
 async fn api(
     State(s): State<Arc<Hotel>>,
@@ -239,16 +258,29 @@ async fn api(
             | "setOfflinePolicy"
             | "setRecordPolicy"
             | "setFunctionPolicy"
+            | "offerConnector"
+            | "reviewConnector"
+            | "setServiceKey"
+            | "revokeServiceKey"
     );
     control::lock(&t, editing).await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
         control::allowed(&t, uid, None, cmd).await?;
     }
+    if cmd == "me"
+        && product == "traveler"
+        && v["interactive"] == true
+        && v["privacySession"].is_object()
+    {
+        privacy::establish(&t, s.instance, uid, &v).await?;
+    }
     let result=match cmd{
+ "endCloudLogin" if product=="traveler"=>privacy::end(&t,uid,&v).await?,
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
- "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?).await?,
+ "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data).await?,
+ "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?,s.protocols.contains(&5).then_some((s.instance,s.trusted.as_deref()))).await?,
  "forgeState" if studio||operator=>match &s.forge{
    Some(f)=> f.state(&t,s.instance,if studio{Some(uid)}else{None}).await?,
    None=>json!({"enabled":false,"requests":[]})
@@ -265,6 +297,11 @@ async fn api(
  "recordPolicy" if studio||operator=>{
    if !operator && data.get("modes").is_some(){return Err(Fault(403,"DENIED"))}
    records::policy(&t,uid,cmd,data).await?},
+ "listConnectors" if operator||studio||product=="traveler"=>functions::directory(&t,(s.instance,uid,product),data).await?,
+ "connectorAccess"|"offerConnector"|"reviewConnector"|"setServiceKey"|"revokeServiceKey"|"connectorCharges"=>{
+ if !s.protocols.contains(&5){return Err(Fault(409,"PROTOCOL_INCOMPATIBLE"))}
+ if matches!(cmd,"reviewConnector"|"setServiceKey"|"revokeServiceKey")&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ functions::manage(&t,(s.instance,uid,product),s.trusted.as_deref(),cmd,data).await?},
  "functionPolicy"|"setFunctionPolicy" if operator=>functions::policy(&t,uid,cmd,data).await?,
  "setRecordPolicy" if operator=>records::policy(&t,uid,cmd,data).await?,
  "offlinePolicy" if operator=>{
@@ -307,7 +344,7 @@ async fn api(
  "moderateListing" if operator=>listing::decide(&t,uid,data).await?,
  "catalog"=>{
  let items=t.query("SELECT jsonb_build_object('detailsAvailable',true,'group',l.category_group,'icon',l.icon,'id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion','requirements',e.manifest->'requirements',
- 'managedRecords',jsonb_path_exists(e.manifest,'$.resources[*] ? (@.access == \"owner\" && @.classification == \"ordinary\").schema'),
+ 'managedRecords',jsonb_path_exists(e.manifest,'$.resources[*] ? (@.access == \"owner\").schema'),
  'localModule',jsonb_path_exists(e.manifest,'$.layers.* ? (@.role == \"local\")'),
  'playsAudio',jsonb_path_exists(e.manifest,'$.actions[*] ? (@.permission == \"media.control\")'))),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id AND NOT hidden),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest LEFT JOIN listing_details l ON l.dream=d.id WHERE NOT revoked AND NOT d.unlisted ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
  list(items)},
@@ -356,7 +393,7 @@ async fn api(
  if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
  if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk=ANY($3)",&[&dream,&h,&s.protocols]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
  let manifest=builder::verify(&t,s.trusted.as_deref(),s.instance,dream,h).await?;
- if manifest["sdk"]==5 {records::publish(&t,dream,&manifest).await?;}
+ if manifest["sdk"]==5 {privacy::publish(&t,dream,&manifest).await?; records::publish(&t,dream,&manifest).await?;}
  if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
  t.execute("UPDATE edition SET until_time=to_timestamp($3::bigint::double precision),revoked=revoked OR $4 WHERE dream_id=$1 AND digest=$2",&[&dream,&old,&until,&(data["policy"]=="revoke")]).await?;
@@ -365,6 +402,7 @@ async fn api(
    let entry=preflight.as_ref().filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
    forge::active(&s.forge)?.publish(&t,s.instance,uid,dream,h,entry).await?;
  }
+ t.execute("UPDATE build_job SET published=true WHERE dream_id=$1 AND digest=$2 AND status='verified'",&[&dream,&h]).await?;
  t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
  json!({"digest":h})},
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
@@ -414,6 +452,8 @@ async fn api(
  }
  if matches!(cap,"open"|"read"|"write"){
  t.execute("DELETE FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;
+ t.execute("DELETE FROM cloud_run WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
+ t.execute("DELETE FROM connector_consent WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM function_grant WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  }
@@ -421,9 +461,13 @@ async fn api(
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
+ "sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
- "close" if product=="traveler"=>{t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
+ "close" if product=="traveler"=>{
+ if let Some(operation)=v["privacySession"]["operation"].as_str(){
+ t.execute("DELETE FROM cloud_run WHERE actor=$1 AND dream=$2 AND operation=$3",&[&uid,&id(data,"dream")?,&operation]).await?;
+ }
+ t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
  _=>return Err(Fault(403,"DENIED"))
  };
     if matches!(
@@ -448,6 +492,17 @@ async fn api(
         .await?;
     }
     t.commit().await?;
+    if cmd == "callFunction" {
+        return Ok(Json(
+            functions::settle(
+                &mut db,
+                (s.instance, uid, s.trusted.as_deref()),
+                data,
+                result,
+            )
+            .await?,
+        ));
+    }
     if cmd == "cleanStorage" {
         let mut result = result;
         // Retire only after committing the metadata fence, even on cancellation.
@@ -462,7 +517,12 @@ async fn api(
 fn list(rows: Vec<tokio_postgres::Row>) -> Value {
     Value::Array(rows.into_iter().map(|r| r.get(0)).collect())
 }
-async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Value> {
+async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
+    let data = &envelope["data"];
+    let cloud = matches!(
+        cmd,
+        "startPrivacyRun" | "endPrivacyRun" | "privacyRead" | "cancelPrivacy"
+    );
     let app = id(data, "dream")?;
     let h = field(data, "digest", 64)?;
     t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
@@ -482,7 +542,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
     }
     let protocol: i32 = row.get(1);
     let function = matches!(cmd, "functionAccess" | "allowFunction" | "callFunction");
-    if (cmd == "records" || function) && protocol != 5 {
+    if (cmd == "records" || function || cloud) && protocol != 5 {
         return Err(Fault(403, "UNDECLARED_OPERATION"));
     }
     if protocol == 5 {
@@ -494,7 +554,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
         }
         // A fifth-generation program cannot inherit direct access to an
         // earlier library's private data by reusing its local app UUID.
-        if !function && !matches!(cmd, "open" | "check" | "records") {
+        if !function && !cloud && !matches!(cmd, "open" | "check" | "records") {
             return Err(Fault(403, "UNDECLARED_OPERATION"));
         }
     }
@@ -523,7 +583,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
     let mut offline = None;
-    if function || matches!(cmd, "open" | "check" | "records") {
+    if function || cloud || matches!(cmd, "open" | "check" | "records") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
             &[&uid, &app],
@@ -540,6 +600,17 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
                     return Err(Fault(403,"CONSENT_REQUIRED"))
                 }
             }
+        }
+        if cloud {
+            return privacy::run(
+                t,
+                (s.instance, uid, app, epoch),
+                &s.volume,
+                &manifest,
+                envelope,
+                s.visits.cloud(envelope, uid, "traveler", false),
+            )
+            .await;
         }
         if function {
             return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data).await;

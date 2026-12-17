@@ -37,6 +37,7 @@ const app = programTest
     : "http://127.0.0.1:48543";
 const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
+let connectors;
 const hotel = "http://127.0.0.1:48541";
 const issuer = "http://127.0.0.1:48542";
 const db = new pg.Client({ connectionString: dbUrl });
@@ -206,11 +207,16 @@ try {
     : // A disposable test directory can be on a nearly full shared runner disk.
       // Keep the absolute reserve and test pressure separately on an isolated volume.
       { FILE_ROOT: root, FILE_RESERVE_PERCENT: "0" };
+  if (!preview) {
+    const { prepareConnectors } = await import("./verify-functions.mjs");
+    connectors = await prepareConnectors(root);
+  }
   await run(
     "hotel",
     hotel,
     {
       ...files,
+      ...connectors?.env,
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
       HOTEL_VISIT_KEY: visitKey.toString("base64url"),
@@ -581,7 +587,9 @@ try {
     const { verifyRecords } = await import("./verify-records.mjs");
     await verifyRecords({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
-    await verifyFunctions({ rpc, db, builder, instance });
+    await verifyFunctions({ rpc, db, builder, instance, connectors });
+    const { verifyPrivacy } = await import("./verify-privacy.mjs");
+    await verifyPrivacy({ rpc, db, builder, instance, hotel, keys, visitKey, binaries });
     const radio = await installProgram(true);
     const local = {
       dream: radio.dream,
@@ -986,6 +994,7 @@ try {
     );
   }
 } finally {
+  connectors?.close();
   if (vite) await vite.close();
   for (const child of children.reverse())
     if (child.exitCode === null) {

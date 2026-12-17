@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
+mod connector;
 mod engine;
+pub(crate) use connector::{directory, manage, settle};
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +21,7 @@ const LIMIT: Fault = Fault(429, "FUNCTION_RATE_LIMIT");
 enum Operation {
     Daily { resource: String, amount: i64 },
     Compute {},
+    Connector(Box<connector::Spec>),
 }
 
 fn operation(m: &Value, a: &Value) -> Res<Operation> {
@@ -35,6 +38,7 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
     let op: Operation = serde_json::from_value(a["cloud"].clone()).map_err(|_| BAD)?;
     match &op {
         Operation::Compute {} if a["sideEffect"] == "none" => {}
+        Operation::Connector(spec) => spec.validate(a)?,
         Operation::Daily { resource, amount }
             if (1..=1_000_000).contains(amount)
                 && a["sideEffect"] == "write"
@@ -113,11 +117,17 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Val
         return Err(BAD);
     }
     p.enabled = data["enabled"].as_bool().ok_or(BAD)?;
-    if let Some(network) = data.get("network")
-        && network != "off"
-    {
-        return Err(BAD);
+    if let Some(network) = data.get("network") {
+        let value = network.as_str().ok_or(BAD)?;
+        if !matches!(value, "off" | "whitelist" | "declared" | "approval") {
+            return Err(BAD);
+        }
+        p.network = value.to_owned();
     }
+    if !p.enabled {
+        p.network = "off".to_owned();
+    }
+    t.execute("DELETE FROM connector_consent", &[]).await?;
     if let Some(n) = data.get("perMinute") {
         p.per_minute = n.as_i64().filter(|n| (0..=600).contains(n)).ok_or(BAD)? as i32;
     }
@@ -146,6 +156,7 @@ fn declared<'a>(m: &'a Value, cmd: &str, data: &Value) -> Res<&'a Value> {
             | "sdk" | "protocolVersion" | "source" | "name" | "actionVersion" => {}
             "allow" if cmd == "allowFunction" => {}
             "request" | "input" if cmd == "callFunction" => {}
+            "payer" | "request" | "input" if matches!(cmd, "callFunction" | "allowFunction") => {}
             _ => return Err(BAD),
         }
     }
@@ -169,6 +180,13 @@ fn declared<'a>(m: &'a Value, cmd: &str, data: &Value) -> Res<&'a Value> {
         || !a["cloud"].is_object()
     {
         return Err(DENIED);
+    }
+    if a["cloud"]["operation"] != "connector"
+        && (data.get("payer").is_some()
+            || (cmd == "allowFunction"
+                && (data.get("input").is_some() || data.get("request").is_some())))
+    {
+        return Err(BAD);
     }
     Ok(a)
 }
@@ -212,6 +230,11 @@ pub(crate) async fn run(
     let key: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
         &[&uid, &app, &package, &source, &name, &version];
     if cmd == "allowFunction" && data["allow"] == false {
+        t.execute(
+            "DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND package=$3",
+            &[&uid, &app, &package],
+        )
+        .await?;
         t.execute("DELETE FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",key).await?;
         audit(t,uid,"allowFunction",json!({"dream":app,"package":package,"source":source,"name":name,"version":version,"allow":false})).await?;
         return Ok(json!({"enabled":p.enabled,"allowed":false}));
@@ -224,6 +247,17 @@ pub(crate) async fn run(
         };
     }
     control::allowed(t, uid, Some(app), "cloudCompute").await?;
+    if let Operation::Connector(ref spec) = op {
+        return connector::invoke(
+            t,
+            (instance, uid, app, epoch, member),
+            (m, a, spec),
+            cmd,
+            data,
+            &p,
+        )
+        .await;
+    }
     if let Operation::Daily { ref resource, .. } = op {
         control::allowed(t, uid, Some(app), "read").await?;
         control::allowed(t, uid, Some(app), "write").await?;
@@ -275,6 +309,15 @@ pub(crate) async fn run(
         let mut out:Value=row.get(1);out["replay"]=json!(true);
         return Ok(out);
     }
+    if t.query_opt(
+        "SELECT 1 FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",
+        &[&uid, &app, &request],
+    )
+    .await?
+    .is_some()
+    {
+        return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+    }
     meter(t, uid, app, "", p.per_minute).await?;
     meter(t, uid, app, name, a["maxCalls"].as_i64().ok_or(BAD)? as i32).await?;
     let day: String = t
@@ -323,6 +366,58 @@ pub(crate) async fn run(
     t.execute("INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",&[&uid,&app,&request,&fingerprint,&out]).await?;
     audit(t,uid,"callFunction",json!({"dream":app,"package":package,"name":name,"version":version,"source":source,"request":request,"fuel":fuel,"network":"off"})).await?;
     Ok(out)
+}
+
+// Resolve only active declarations with effective grants. A pending paid
+// confirmation is never advertised as a general capability.
+pub(crate) async fn authorized(
+    t: &Transaction<'_>,
+    instance: Uuid,
+    trusted: Option<&[u8]>,
+    uid: Uuid,
+    app: Uuid,
+) -> Res<Vec<Value>> {
+    let p = settings(t).await?;
+    if !p.enabled || p.per_minute == 0 {
+        return Ok(Vec::new());
+    }
+    let rows=t.query("SELECT g.package,g.frontend,g.operation,g.version FROM function_grant g
+        JOIN dream d ON d.id=g.dream AND d.current_digest=g.package
+        JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest
+        WHERE g.actor=$1 AND g.dream=$2 AND NOT e.revoked AND e.sdk=5 AND (e.until_time IS NULL OR e.until_time>clock_timestamp())
+        ORDER BY g.operation,g.frontend FOR SHARE OF d,e,g",&[&uid,&app]).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let package: String = rows[0].get(0);
+    let m = crate::builder::verify(t, trusted, instance, app, &package).await?;
+    for cap in crate::program::features(&m) {
+        if !permitted(t,uid,app,cap).await? || t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Ok(Vec::new());}
+    }
+    let access = permitted(t, uid, app, "read").await? && permitted(t, uid, app, "write").await?;
+    let mut functions = Vec::new();
+    for row in rows {
+        let source: String = row.get(1);
+        let name: String = row.get(2);
+        let version: i64 = row.get(3);
+        let input = json!({"name":name,"source":source,"actionVersion":version});
+        let a = declared(&m, "functionAccess", &input)?;
+        match operation(&m, a)? {
+            Operation::Daily { .. } if !access => continue,
+            Operation::Connector(_) => continue,
+            _ => functions
+                .push(json!({"name":name,"version":version,"source":source,"package":package})),
+        }
+    }
+    Ok(functions)
+}
+
+async fn permitted(t: &Transaction<'_>, uid: Uuid, app: Uuid, cap: &str) -> Res<bool> {
+    match control::allowed(t, uid, Some(app), cap).await {
+        Ok(()) => Ok(true),
+        Err(Fault(403, _)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn audit(t: &Transaction<'_>, actor: Uuid, cmd: &str, detail: Value) -> Res<()> {

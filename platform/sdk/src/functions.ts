@@ -1,16 +1,105 @@
 import type { Transport } from "./host.js";
 import type { RecordContext } from "./records.js";
 
+export type ServicePayer = "creator" | "traveler" | "instance";
+export type ConnectorSpec = {
+  operation: "connector";
+  service: string;
+  target: string;
+  method: "POST";
+  purpose: string;
+  categories: string[];
+  payers: ServicePayer[];
+  estimated: number;
+  ceiling: number;
+};
+export type ChargeSelection = {
+  request: string;
+  payer: ServicePayer;
+  input: Record<string, unknown>;
+};
+export type ServiceResult = {
+  accepted: boolean;
+};
+export type ServiceAction = { dream: string; digest: string; name: string; actionVersion: number };
+export type ConnectorListing = ServiceAction & {
+  title: string;
+  version: string;
+  active: boolean;
+  uses: ServicePayer[];
+  declared: Omit<ConnectorSpec, "operation">;
+};
+/** Returns the accessible active declarations and historical billing scopes for this identity. */
+export function listConnectors(call: Transport, dream?: string) {
+  return call<ConnectorListing[]>("listConnectors", dream ? { dream } : {});
+}
+export interface ServiceBill {
+  id: string;
+  payer: ServicePayer;
+  ceiling: number;
+  cost: number;
+  state: "charged" | "declined";
+}
+export interface ServiceAccounts {
+  accounts: { id: string; active: boolean; held: number; spent: number; budget: number }[];
+  charges: {
+    id: string;
+    state: "charged" | "declined" | "pending";
+    cost: number | null;
+    ceiling: number;
+    key: string;
+  }[];
+}
+export type ReviewDecision = "approved" | "denied" | "revoked" | "returned";
+type Review = {
+  revision: number;
+  decision: ReviewDecision | "pending" | null;
+  limit: number | null;
+};
+export function connectorAdministration(call: Transport, target: ServiceAction) {
+  const { dream, digest, name, actionVersion } = target;
+  const action = { dream, digest, name, actionVersion };
+  return {
+    status: () =>
+      call<Review & { scope: string; declared: Omit<ConnectorSpec, "operation"> }>(
+        "connectorAccess",
+        action,
+      ),
+    apply: (revision: number) => call<Review>("offerConnector", { ...action, revision }),
+    decide: (revision: number, decision: ReviewDecision, limit?: number) =>
+      call<Review>("reviewConnector", { ...action, revision, decision, limit }),
+    grant: (payer: ServicePayer, budget: number, credential: string) =>
+      call<{ key: string; active: true; budget: number }>("setServiceKey", {
+        ...action,
+        payer,
+        budget,
+        credential,
+      }),
+    revoke: (payer: ServicePayer, key: string) =>
+      call<{ key: string; active: false }>("revokeServiceKey", { ...action, payer, key }),
+    charges: (payer: ServicePayer) =>
+      call<ServiceAccounts>("connectorCharges", { ...action, payer }),
+  };
+}
+
 export type FunctionDefinition =
+  | ConnectorSpec
   | { operation: "daily"; resource: string; amount: number }
   | { operation: "compute" };
 export interface FunctionPolicy {
   revision: number;
   enabled: boolean;
-  network: "off";
+  network: "off" | "whitelist" | "declared" | "approval";
   perMinute: number;
 }
-export type FunctionAccess = { enabled: boolean; allowed: boolean; reason?: string };
+export type FunctionAccess = {
+  enabled: boolean;
+  allowed: boolean;
+  reason?: string;
+  confirmEach?: true;
+  connector?: Omit<ConnectorSpec, "operation">;
+  network?: FunctionPolicy["network"];
+};
 export type FunctionReceipt<T> = {
   name: string;
   version: number;
@@ -49,6 +138,15 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
   return {
     access: (name: string, version: number) =>
       call<FunctionAccess>("functionAccess", target(name, version)),
+    charge: (name: string, version: number, selection: ChargeSelection) => {
+      const { request, payer, input } = selection;
+      return call<FunctionReceipt<ServiceResult> & { billing: ServiceBill }>("callFunction", {
+        ...target(name, version),
+        request,
+        payer,
+        input,
+      });
+    },
     invoke: <T = unknown>(
       name: string,
       version: number,
@@ -61,7 +159,7 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
 /** Only expose this method to the trusted host's consent renderer. */
 export function functionApproval(call: Transport, context: RecordContext, source: string) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
-  return (name: string, actionVersion: number, allow: boolean) =>
+  return (name: string, actionVersion: number, allow: boolean, selection?: ChargeSelection) =>
     call<FunctionAccess>("allowFunction", {
       dream,
       digest,
@@ -72,6 +170,9 @@ export function functionApproval(call: Transport, context: RecordContext, source
       name,
       actionVersion,
       allow,
+      ...(selection
+        ? { request: selection.request, payer: selection.payer, input: selection.input }
+        : {}),
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,

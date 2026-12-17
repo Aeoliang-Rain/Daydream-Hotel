@@ -50,6 +50,12 @@ export interface Program {
   actions: Action[];
   resources: Resource[];
   requirements: {
+    windowRules?: {
+      platform: "windows" | "android" | "web";
+      device: "phone" | "tablet" | "desktop";
+      windows: ("fullscreen" | "split" | "window")[];
+      preferred?: "fullscreen" | "split" | "window";
+    }[];
     platforms: string[];
     devices: string[];
     windows: string[];

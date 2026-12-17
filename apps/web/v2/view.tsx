@@ -1,40 +1,83 @@
 import { useEffect, useRef } from "react";
+import type { SkyPlayer } from "./scene";
+import "./Arrival.css";
+
+type NetworkHints = EventTarget & { saveData?: boolean };
 export function Background({ night, motion }: { night: boolean; motion: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const sync = useRef<((playing: boolean) => void) | undefined>(undefined);
+  const off = motion === "off";
   useEffect(() => {
-    const canvas = ref.current!;
+    const canvas = ref.current;
+    if (!canvas || off) return;
     const reduced = matchMedia("(prefers-reduced-motion:reduce)");
-    let dispose: (() => void) | undefined;
+    const connection = (navigator as Navigator & { connection?: NetworkHints }).connection;
+    let player: SkyPlayer | undefined;
+    let playing = false;
     let live = true;
-    const stop = () => {
-      dispose?.();
-      dispose = undefined;
-      canvas.style.visibility = "hidden";
-    };
-    const start = () => {
+    let lost = false;
+    let loading = false;
+    function stop() {
+      player?.dispose();
+      player = undefined;
+      if (canvas) canvas.style.visibility = "hidden";
+    }
+    function fallback() {
+      if (!live) return;
+      lost = true;
       stop();
-      if (
-        motion !== "play" ||
-        reduced.matches ||
-        (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData
-      )
+    }
+    const staticOnly = () => reduced.matches || connection?.saveData === true || lost;
+    function update() {
+      if (!live || !canvas) return;
+      if (staticOnly()) {
+        stop();
         return;
+      }
+      if (player) {
+        player.play(playing);
+        return;
+      }
+      if (!playing || loading || document.hidden) return;
+      loading = true;
       void import("./scene")
         .then(({ sky }) => {
-          if (!live || reduced.matches || dispose) return;
-          canvas.style.visibility = "visible";
-          dispose = sky(canvas, night, stop);
+          if (!live || !playing || staticOnly() || document.hidden) return;
+          player = sky(canvas, night, fallback);
+          player.play(true);
+          if (!lost) canvas.style.visibility = "visible";
         })
-        .catch(stop);
+        .catch(fallback)
+        .finally(() => {
+          loading = false;
+        });
+    }
+    function restore() {
+      lost = false;
+      update();
+    }
+    sync.current = (next) => {
+      playing = next;
+      update();
     };
-    start();
-    reduced.addEventListener("change", start);
+    canvas.addEventListener("webglcontextrestored", restore);
+    reduced.addEventListener("change", update);
+    connection?.addEventListener("change", update);
+    document.addEventListener("visibilitychange", update);
     return () => {
       live = false;
+      sync.current = undefined;
+      canvas.removeEventListener("webglcontextrestored", restore);
+      reduced.removeEventListener("change", update);
+      connection?.removeEventListener("change", update);
+      document.removeEventListener("visibilitychange", update);
       stop();
-      reduced.removeEventListener("change", start);
     };
-  }, [night, motion]);
+  }, [night, off]);
+  useEffect(() => {
+    void night;
+    sync.current?.(motion === "play");
+  }, [motion, night]);
   return (
     <div className={`backdrop ${motion}`} aria-hidden="true">
       <canvas ref={ref} />

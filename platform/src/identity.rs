@@ -21,10 +21,14 @@ use std::{
 const COOKIE: &str = "__Host-ddh-identity";
 const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
+mod approval;
 mod independent_ui;
 struct Login {
     request: Option<(uuid::Uuid, &'static str, String)>,
     verified: Mutex<Option<String>>,
+    interaction: Mutex<Option<String>>,
+    mode: String,
+    web: bool,
     admin_client: bool,
     screen: tokio::sync::Mutex<independent_ui::Screen>,
     tunnel: Option<tls_channel::Window>,
@@ -37,6 +41,7 @@ struct Login {
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
     visit_key: Option<ring::hmac::Key>,
+    activations: approval::Activations,
     admin_key: Option<String>,
     hotel_ui: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
@@ -55,6 +60,8 @@ struct Permit {
     tunnel: bool,
     handle: String,
     authorize: Option<String>,
+    mode: Option<String>,
+    web: Option<bool>,
 }
 fn opaque(v: &str) -> bool {
     v.len() == 43
@@ -141,6 +148,9 @@ async fn grant(
                 None
             },
             verified: Mutex::default(),
+            interaction: Mutex::default(),
+            mode: p.mode.unwrap_or_else(|| "external".into()),
+            web: p.web.unwrap_or(true),
             admin_client: g
                 .admin_key
                 .as_ref()
@@ -169,6 +179,15 @@ async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) ->
         let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
         v.set_sensitive(true);
         response.headers_mut().insert(visit::HEADER, v);
+    }
+    if let Some(l) = a
+        .values()
+        .find(|l| l.account_key == account && l.expires > now())
+        && let Some(proof) = l.interaction.lock().unwrap().take()
+    {
+        let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
+        v.set_sensitive(true);
+        response.headers_mut().insert(privacy::ATTEST, v);
     }
     for list in [&mut *t, &mut *a] {
         list.retain(|_, v| v.account_key != account && v.expires > now());
@@ -569,6 +588,7 @@ pub async fn start() {
         .unwrap();
     let g = Arc::new(Gateway {
         visit_key: visit::configured(),
+        activations: Default::default(),
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
         hotel_ui: match env::var("IDENTITY_UI").as_deref() {
             Err(env::VarError::NotPresent) | Ok("hotel") => true,
@@ -600,6 +620,9 @@ pub async fn start() {
         }
     });
     let app = public_routes()
+        .merge(approval::routes())
+        .route("/private/privacy-tunnel", get(approval::tunnel))
+        .route("/private/privacy-activate", post(approval::activate))
         .route("/private/grant", post(grant))
         .route("/private/finish", post(finish))
         .route("/private/tunnel", get(tunnel))

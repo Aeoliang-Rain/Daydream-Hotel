@@ -91,11 +91,31 @@ public final class HotelActivity extends Activity {
 
     private static volatile HotelActivity owner;
     private volatile boolean foreground;
+    // JNI only. The activation is never passed through the business WebView.
+    private static boolean openApproval(String url,String token) {
+        HotelActivity activity=owner;
+        if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
+            url==null||token==null||!ApprovalActivity.valid(Uri.parse(url)))return false;
+        try {
+            Intent target;
+            if(token.isEmpty()){
+                target=new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE);
+            } else {
+                if(!token.matches("[A-Za-z0-9_-]{43}"))return false;
+                target=new Intent(activity,ApprovalActivity.class)
+                    .putExtra("target",url).putExtra("activation",token);
+            }
+            activity.startActivity(target);
+            return true;
+        } catch (RuntimeException rejected){ return false; }
+    }
     private android.app.AlertDialog scopeDialog;
 
     // Called by a Rust worker after the hotel confirmed the traveler identity.
     // No JavaScript interface, account token, saved instance state or preference.
-    private static int chooseForLogin(String summary) {
+    private static int chooseForLogin(String summary){return ask(summary,false);}
+    private static int chooseForRead(String summary){return ask(summary,true);}
+    private static int ask(String summary,boolean privacy) {
         HotelActivity activity = owner;
         if (activity == null || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return 0;
         long until = android.os.SystemClock.elapsedRealtime() + 110000;
@@ -119,6 +139,38 @@ public final class HotelActivity extends Activity {
                 TextView scope = new TextView(activity);
                 scope.setText(summary);
                 layout.addView(scope);
+                if(privacy){
+                    String[] names={"单次","本次运行（前端）","不再问（后端）"};
+                    for(int i=0;i<names.length;i++){
+                        int choice=i+1;
+                        android.widget.Button button=new android.widget.Button(activity);
+                        button.setText(names[i]);
+                        button.setFilterTouchesWhenObscured(true);
+                        button.setOnClickListener(v->{
+                           android.app.AlertDialog current=activity.scopeDialog;
+                           if(activity==owner && activity.foreground && current!=null && current.isShowing()
+                             && v.getRootView()==current.getWindow().getDecorView()
+                             && android.os.SystemClock.elapsedRealtime()<until){
+                                result.set(choice);
+                                current.dismiss();
+                           }
+                        });
+                        layout.addView(button);
+                    }
+                    android.widget.ScrollView content=new android.widget.ScrollView(activity);
+                    content.addView(layout);
+                    android.app.AlertDialog prompt=new android.app.AlertDialog.Builder(activity)
+                      .setTitle("即将读取本地隐私数据").setView(content).create();
+                    prompt.setOnDismissListener(d->{
+                        if(activity.scopeDialog==d)activity.scopeDialog=null;
+                        done.countDown();
+                    });
+                    activity.scopeDialog=prompt;
+                    prompt.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+                    prompt.show();
+                    layout.postDelayed(()->{if(activity.scopeDialog==prompt)prompt.dismiss();},Math.max(0,until-android.os.SystemClock.elapsedRealtime()));
+                    return;
+                }
                 android.widget.CheckBox local = new android.widget.CheckBox(activity);
                 android.widget.CheckBox device = new android.widget.CheckBox(activity);
                 local.setText("自动允许本地隐私数据读取");

@@ -103,7 +103,12 @@ export function recordAdministration(call: Transport) {
 
 /** The host supplies this transport only to a verified program. Guest
  * arguments cannot overwrite the bound package or data generation. */
-export function cloudRecords(call: Transport, context: RecordContext, resource: string) {
+export function cloudRecords(
+  call: Transport,
+  context: RecordContext,
+  resource: string,
+  authorized?: <T>(operation: unknown) => Promise<T>,
+) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
   const fixed = {
     dream,
@@ -116,7 +121,8 @@ export function cloudRecords(call: Transport, context: RecordContext, resource: 
     protocolVersion: 5,
     manifestVersion: 1,
   };
-  const invoke = <T>(operation: unknown) => call<T>("records", { ...fixed, operation });
+  const invoke = <T>(operation: unknown) =>
+    authorized ? authorized<T>(operation) : call<T>("records", { ...fixed, operation });
   const commit = (actions: RecordChange[], request = crypto.randomUUID() as string) =>
     invoke<RecordResult>({ kind: "commit", request, actions });
   const subscribe = (selection: RecordSelection) =>

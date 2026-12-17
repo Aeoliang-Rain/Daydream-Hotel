@@ -473,7 +473,15 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
             <dt>设备</dt>
             <dd>{labels(req.devices)}</dd>
             <dt>窗口</dt>
-            <dd>{labels(req.windows)}</dd>
+            <dd>
+              {labels(req.windows)}
+              {req.windowRules?.map((rule) => (
+                <div key={`${rule.platform}-${rule.device}`}>
+                  {labels([rule.platform, rule.device])} · {labels(rule.windows)}
+                  {rule.preferred && `（推荐${labels([rule.preferred])}）`}
+                </div>
+              ))}
+            </dd>
             <dt>可用输入</dt>
             <dd>{labels(req.inputAny)}</dd>
             <dt>方向</dt>

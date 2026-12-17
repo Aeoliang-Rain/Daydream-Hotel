@@ -5,8 +5,8 @@ use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 const DREAM: [&str; 14] = [
-    "cloudCompute",
     "open",
+    "cloudCompute",
     "localCompute",
     "mediaPlayback",
     "localState",
@@ -427,7 +427,12 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
     }
     Ok(out)
 }
-pub async fn capabilities(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Value> {
+pub async fn capabilities(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    cloud: Option<(Uuid, Option<&[u8]>)>,
+) -> Res<Value> {
     let grants = t
         .query(
             "SELECT cap FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",
@@ -436,10 +441,23 @@ pub async fn capabilities(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Valu
         .await?;
     let mut available = Vec::new();
     let mut denied = json!({});
+    let mut functions = Vec::new();
     for cap in DREAM {
         match allowed(t, uid, Some(app), cap).await {
             Err(Fault(403, reason)) => denied[cap] = json!(reason),
             Err(e) => return Err(e),
+            Ok(()) if cap == "cloudCompute" => {
+                if let Some((instance, trusted)) = cloud
+                    && available.contains(&"open")
+                {
+                    functions = crate::functions::authorized(t, instance, trusted, uid, app).await?;
+                }
+                if functions.is_empty() {
+                    denied[cap] = json!("FUNCTION_CONSENT_REQUIRED");
+                } else {
+                    available.push(cap);
+                }
+            }
             Ok(())
                 if (cap != "fileRead" && !grants.iter().any(|r| r.get::<_, String>(0) == cap))
                     || (cap != "open" && !available.contains(&"open")) =>
@@ -459,5 +477,5 @@ pub async fn capabilities(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Valu
         .query_one("SELECT policy_revision FROM hotel_instance", &[])
         .await?
         .get(0);
-    Ok(json!({"revision":rev,"available":available,"denied":denied,"limits":limits}))
+    Ok(json!({"revision":rev,"available":available,"denied":denied,"limits":limits,"functions":functions}))
 }

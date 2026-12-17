@@ -33,10 +33,18 @@ function copyStyles(into: Document) {
 
 // Only the host can create a blank, same-origin surface. No credentials,
 // authorization parameters or guest-supplied URL are passed to window.open.
-export function detach(title: string, merge: () => void): Detached | null {
+export function detach(
+  title: string,
+  merge: () => void,
+  size?: { width: number; height: number },
+): Detached | null {
   const provider = document.querySelector<HTMLElement>(".sky");
   if (!provider) return null;
-  const win = window.open("about:blank", "_blank", "popup,width=790,height=820,resizable=yes");
+  const win = window.open(
+    "about:blank",
+    "_blank",
+    `popup,width=${size?.width ?? 790},height=${size?.height ?? 820},resizable=yes`,
+  );
   if (!win) return null;
   let closed = false;
   const mirror = new MutationObserver(() => sync());

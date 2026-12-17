@@ -1,0 +1,59 @@
+.transfer {
+  min-width: 0;
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  overflow-wrap: anywhere;
+}
+.transfer > summary {
+  padding: 14px 16px;
+  cursor: pointer;
+  color: var(--colorBrandForeground1);
+  font-weight: var(--fontWeightSemibold);
+}
+.transfer-body,
+.transfer-body section,
+.transfer-coverage,
+.transfer-state {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.transfer-body {
+  padding: 0 16px 16px;
+}
+.transfer-body section {
+  padding-top: 16px;
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+.transfer-body h3 {
+  font-size: var(--fontSizeBase300);
+  margin: 0;
+}
+.transfer .fui-Input {
+  min-width: 0;
+  max-width: 100%;
+}
+.transfer-body .row {
+  align-items: end;
+}
+.transfer-state {
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+  padding: 12px;
+}
+.transfer-coverage {
+  font-size: var(--fontSizeBase200);
+  gap: 4px;
+}
+.transfer-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.transfer-item .transfer-coverage {
+  flex: 1 1 220px;
+}

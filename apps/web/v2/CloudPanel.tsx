@@ -1,4 +1,4 @@
-import { Button, Field, Input, Switch } from "@fluentui/react-components";
+import { Button, Field, Input, Select, Switch } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import {
   type FunctionAccess,
@@ -9,7 +9,10 @@ import {
 } from "../../../platform/sdk/src/functions";
 import type { Action, Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
+import { useDecision } from "./Decision";
 import { rpc } from "./connection";
+export { useConnectorConsent } from "./ConnectorConsent";
+export { ConnectorSettings } from "./ConnectorSettings";
 
 export function cloudActions(program: Program, source?: string) {
   const ui = source && program.layers[source];
@@ -18,7 +21,9 @@ export function cloudActions(program: Program, source?: string) {
     const target = program.layers[a.layer];
     return (
       target?.role === "cloud" &&
-      (a.cloud?.operation === "daily" || a.cloud?.operation === "compute") &&
+      (a.cloud?.operation === "daily" ||
+        a.cloud?.operation === "compute" ||
+        (a.cloud?.operation === "connector" && a.sideEffect === "payment")) &&
       ui.requires[a.layer] === target.interface &&
       ui.allow?.includes(a.name) &&
       a.audience.includes("ui")
@@ -42,6 +47,7 @@ export function FunctionConsent({
   useEffect(() => {
     void refresh;
     void attempt;
+    if (spec.cloud?.operation === "connector") return;
     let live = true;
     const check = () =>
       cloudFunctions(rpc, { dream, digest, version, epoch, hostSdkVersion }, source)
@@ -66,6 +72,7 @@ export function FunctionConsent({
     };
   }, [
     source,
+    spec.cloud?.operation,
     dream,
     digest,
     version,
@@ -77,6 +84,8 @@ export function FunctionConsent({
     refresh,
     attempt,
   ]);
+  if (spec.cloud?.operation === "connector")
+    return <small>外部服务 · {spec.cloud.service} · 每次操作都需本人确认外发与付费。</small>;
   async function decide(allow: boolean) {
     wait(true);
     try {
@@ -118,19 +127,37 @@ const admin = functionAdministration(rpc);
 export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) => void }) {
   const [value, show] = useState<FunctionPolicy>();
   const [count, set] = useState("");
+  const [mode, choose] = useState<FunctionPolicy["network"]>("off");
+  const { ask, dialog } = useDecision();
   const [busy, wait] = useState(false);
   const [message, report] = useState("");
   function display(v: FunctionPolicy) {
     show(v);
     set(String(v.perMinute));
+    choose(v.network);
   }
   const valid = /^(0|[1-9][0-9]{0,2})$/.test(count) && Number(count) <= 600;
-  function save(enabled: boolean) {
-    if (!value || !valid || busy) return;
+  function save(enabled: boolean, setting: "availability" | "rate" | "network" = "availability") {
+    if (!value || busy || (setting === "rate" && !valid)) return;
+    const network = setting === "network" ? mode : value.network;
+    const perMinute = setting === "rate" ? Number(count) : value.perMinute;
     wait(true);
     run(async () => {
       try {
-        display(await admin.save({ ...value, enabled, perMinute: Number(count) }));
+        if (
+          enabled &&
+          network !== value.network &&
+          network !== "off" &&
+          !(await ask(
+            "应用新的联网策略？这会改变已发布梦境可调用的服务范围。每次付费仍需旅者本人确认。",
+          ))
+        )
+          return;
+        const next = await admin.save({ ...value, enabled, network, perMinute });
+        // The independent save buttons must never apply a draft from the other field.
+        show(next);
+        if (setting === "rate") set(String(next.perMinute));
+        if (setting !== "rate") choose(next.network);
         report(enabled ? "已更新。每项云函数仍需旅者单独授权。" : "已停用并清除原有授权。");
       } catch {
         report("未能更新，请重新读取策略并核对修订。");
@@ -161,7 +188,7 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
           <Switch
             label="开放酒店云函数"
             checked={value.enabled}
-            disabled={busy || !valid}
+            disabled={busy}
             onChange={(_, d) => save(d.checked)}
           />
           <Field
@@ -176,10 +203,28 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
               disabled={busy}
             />
           </Field>
+          <Field label="云函数联网策略" hint="所有模式均受酒店的服务路由和单次付款确认限制。">
+            <Select
+              disabled={busy || !value.enabled}
+              value={mode}
+              onChange={(_, v) => choose(v.value as FunctionPolicy["network"])}
+            >
+              <option value="off">禁止联网</option>
+              <option value="whitelist">仅允许白名单</option>
+              <option value="declared">允许清单声明的服务</option>
+              <option value="approval">造梦者申请，管理员审批</option>
+            </Select>
+          </Field>
           <div className="row">
             <Button
+              disabled={busy || mode === value.network || !value.enabled}
+              onClick={() => save(value.enabled, "network")}
+            >
+              保存联网策略
+            </Button>
+            <Button
               disabled={!valid || busy || Number(count) === value.perMinute}
-              onClick={() => save(value.enabled)}
+              onClick={() => save(value.enabled, "rate")}
             >
               保存调用上限
             </Button>
@@ -188,6 +233,7 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
         </>
       )}
       <output>{message}</output>
+      {dialog}
     </section>
   );
 }

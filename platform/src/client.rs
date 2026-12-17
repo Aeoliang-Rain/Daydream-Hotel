@@ -15,8 +15,11 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+#[path = "privacy/client.rs"]
+mod cloud_consent;
 #[derive(Clone)]
 struct Session {
+    interaction: Option<cloud_consent::Interactive>,
     operation: Option<String>,
     native_guard: Option<String>,
     subject: String,
@@ -112,6 +115,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
         return Ok(Json(b.describe()).into_response());
     }
     b.guard(&h)?;
+    let prior = b.active.as_ref().map(|a| a.auth.clone());
     match v["action"].as_str() {
         Some("add") => {
             if b.others.len() >= 7 {
@@ -119,6 +123,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
             }
             let mut old = b.active.take().ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
             old.auth.operation = None;
+            old.auth.interaction = None;
             b.others.push(old);
         }
         Some(action @ ("switch" | "forget")) => {
@@ -133,6 +138,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
                 && let Some(mut old) = b.active.replace(next)
             {
                 old.auth.operation = None;
+                old.auth.interaction = None;
                 b.others.push(old)
             }
         }
@@ -141,6 +147,15 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
             b.others.clear();
         }
         _ => return Err(Fault(400, "INVALID_COMMAND")),
+    }
+    if v["action"] != "forget"
+        && let Some(prior) = prior
+        && prior.interaction.is_some()
+    {
+        let site = s.clone();
+        tokio::spawn(async move {
+            let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
+        });
     }
     let mut r = Json(json!({"changed":true})).into_response();
     let b = lock.remove(&id).unwrap();
@@ -204,7 +219,7 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
     Ok(value)
 }
 impl Site {
-    async fn retire(&self, handle: &str) -> Option<String> {
+    async fn retire(&self, handle: &str) -> Option<(Option<String>, Option<String>)> {
         let base = self.identity.as_ref()?;
         let res = self
             .http
@@ -217,12 +232,14 @@ impl Site {
         if res.status() != StatusCode::NO_CONTENT {
             return None;
         }
-        res.headers()
-            .get(visit::HEADER)?
-            .to_str()
-            .ok()
-            .filter(|s| s.len() < 120)
-            .map(str::to_owned)
+        let proof = |name| {
+            res.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| s.len() < 120)
+                .map(str::to_owned)
+        };
+        Some((proof(visit::HEADER), proof(privacy::ATTEST)))
     }
     fn name(&self, kind: &str) -> String {
         format!(
@@ -256,7 +273,7 @@ impl Site {
         check(h, "x-daydream", "4")
     }
     async fn rpc(&self, session: &Session, command: &str, data: Value) -> Res<Response> {
-        self.send(session, command, data, None).await
+        self.send(session, command, data, None, false).await
     }
     async fn send(
         &self,
@@ -264,9 +281,10 @@ impl Site {
         command: &str,
         data: Value,
         proof: Option<String>,
+        interactive: bool,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires});
+           "visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -381,6 +399,8 @@ pub async fn start(product: &'static str) {
     let app = Router::new()
         .route("/client/info", get(info))
         .route("/client/identity-tunnel", get(identity_tunnel))
+        .route("/client/privacy-tunnel", get(cloud_consent::tunnel))
+        .route("/client/privacy-activate", post(cloud_consent::activate))
         .route("/client/login", post(login))
         .route("/client/callback", get(callback))
         .route("/client/logout", post(logout))
@@ -574,7 +594,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             .http
             .post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance}))
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web}))
             .send()
             .await?
             .error_for_status()?
@@ -633,10 +653,10 @@ async fn callback(
         .unwrap()
         .remove(&digest(handle.as_bytes()))
         .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-    let proof = if pending.gated {
-        s.retire(&handle).await
+    let (proof, interaction) = if pending.gated {
+        s.retire(&handle).await.unwrap_or_default()
     } else {
-        None
+        (None, None)
     };
     let (modes, rev) = active_methods(&s).await?;
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
@@ -723,7 +743,17 @@ async fn callback(
         return Err(bad());
     }
     let guard = (!pending.web && proof.is_some()).then(secret);
+    let mut r = Redirect::to("/").into_response();
     let mut session = Session {
+        interaction: cloud_consent::Interactive::create(
+            &s,
+            &pending,
+            &h,
+            &code,
+            exp,
+            interaction,
+            &mut r,
+        )?,
         operation: proof
             .as_ref()
             .map(|_| visit::operation(s.instance, s.product, &pending.nonce, &code)),
@@ -732,7 +762,7 @@ async fn callback(
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
-    let check = s.send(&session, "me", Value::Null, proof).await?;
+    let check = s.send(&session, "me", Value::Null, proof, true).await?;
     if !check.status().is_success() {
         return Err(Fault(403, "NOT_AUTHORIZED"));
     }
@@ -742,7 +772,6 @@ async fn callback(
     let me: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
-    let mut r = Redirect::to("/").into_response();
     if me["loginChoices"]["cloudPrivacy"] != true {
         session.operation = None;
     } else if let Some(key) = guard {
@@ -772,6 +801,7 @@ async fn callback(
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     s.source(&h)?;
     let mut r = Json(json!({"signedOut":true})).into_response();
+    let mut prior = None;
     if let Ok(sid) = cookie(&h, &s.name("session")) {
         let id = digest(sid.as_bytes());
         let mut lock = s.sessions.lock().unwrap();
@@ -781,9 +811,14 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
         {
             b.guard(&h)?;
             let mut b = lock.remove(&id).unwrap();
-            b.active = None;
+            prior = b.active.take().map(|a| a.auth);
             b.install(&s, &mut lock, &mut r);
         }
+    }
+    if let Some(prior) = prior
+        && prior.interaction.is_some()
+    {
+        let _ = s.rpc(&prior, "endCloudLogin", Value::Null).await;
     }
     if let Ok(id) = cookie(&h, &s.name("pending")) {
         s.pending.lock().unwrap().remove(&digest(id.as_bytes()));
@@ -796,6 +831,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     s.source(&h)?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let cmd = v["command"].as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
+    if cmd == "endCloudLogin" {
+        return Err(Fault(403, "OPERATION_DENIED"));
+    }
     let (actor, context, runs) = {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
@@ -805,6 +843,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         }
         let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
         let mut auth = current.auth.clone();
+        if auth
+            .interaction
+            .as_ref()
+            .is_some_and(|i| !i.authenticated(&h))
+        {
+            auth.interaction = None;
+        }
         // A persisted native profile only stores the login cookie. A new
         // process never receives the in-memory proof from this interaction.
         if let Some(guard) = &auth.native_guard
@@ -868,6 +913,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         return Ok(Json(result).into_response());
     }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
+    if matches!(
+        cmd,
+        "privacyRead" | "startPrivacyRun" | "endPrivacyRun" | "cancelPrivacy"
+    ) {
+        still_active()?;
+    }
     if local && matches!(cmd, "open" | "check" | "revoke" | "close") {
         let status = response.status();
         if status.is_success() {

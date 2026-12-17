@@ -170,6 +170,8 @@ struct Running {
     session: String,
     owner: String,
     channel: String,
+    protected: Option<Value>,
+    running: bool,
     package: Value,
     module: String,
     host_sdk: String,
@@ -212,28 +214,50 @@ impl Running {
         let module = id.clone();
         let hash = text(body, "digest")?.to_owned();
         let epoch = body["epoch"].as_i64().ok_or(INVALID)?;
+        let mut protected = None;
         let (journal, revision, state) =
             if let Some(resource) = meta["requirements"]["localState"].as_str() {
                 let app = Uuid::parse_str(text(body, "dream")?).map_err(|_| INVALID)?;
                 let backing = storage.ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
-                if !meta["resources"].as_array().is_some_and(|rows| {
-                    rows.iter().any(|r| {
-                        r["id"] == resource
-                            && r["location"] == "local"
-                            && r["kind"] == "database"
-                            && r["access"] == "owner"
-                            && r["classification"] == "ordinary"
-                            && r["encrypted"] == false
+                let declared = meta["resources"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter().find(|r| {
+                            r["id"] == resource
+                                && r["location"] == "local"
+                                && r["kind"] == "database"
+                                && r["access"] == "owner"
+                                && r["encrypted"] == false
+                        })
                     })
-                }) {
+                    .ok_or(DENIED)?;
+                let namespace = if declared["classification"] == "private" {
+                    if !declared["privacy"]["contents"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty() && a.len() <= 16)
+                        || !declared["privacy"]["purpose"].is_string()
+                        || !declared["privacy"]["revision"].is_u64()
+                    {
+                        return Err(DENIED);
+                    }
+                    protected = Some(declared.clone());
+                    "private-db-v1"
+                } else if declared["classification"] == "ordinary" {
+                    "local-db-v1"
+                } else {
                     return Err(DENIED);
-                }
+                };
                 let key = digest(
-                    json!(["local-db-v1", app.to_string(), resource])
+                    json!([namespace, app.to_string(), resource])
                         .to_string()
                         .as_bytes(),
                 );
-                let (revision, state) = backing.read(&key)?;
+                // Never open a private database during initialization or attachment.
+                let (revision, state) = if protected.is_some() {
+                    (0, json!({}))
+                } else {
+                    backing.read(&key)?
+                };
                 if !state.is_object() || revision > 9_007_199_254_740_990 {
                     return Err("INVALID_LOCAL_DATA");
                 }
@@ -255,6 +279,8 @@ impl Running {
             epoch,
             selected: String::new(),
             journal,
+            protected,
+            running: false,
             state,
             revision,
             checked: Instant::now(),
@@ -299,7 +325,42 @@ impl Running {
         }
         Ok(())
     }
-    fn handle(&mut self, v: &Value) -> Result<Value> {
+    fn request(&self, v: &Value) -> Result<Option<Value>> {
+        let Some(resource) = &self.protected else {
+            return Ok(None);
+        };
+        if v["method"] != "invoke" {
+            return Ok(None);
+        }
+        self.identity(v)?;
+        if v["channel"] != self.channel || self.selected.is_empty() {
+            return Err(DENIED);
+        }
+        let action = self
+            .actions()
+            .find(|a| a["name"] == v["name"] && a["version"] == v["version"])
+            .ok_or(DENIED)?;
+        let id = Uuid::parse_str(text(v, "request")?).map_err(|_| DENIED)?;
+        if !matches(&action["input"], &v["input"]) {
+            return Err(DENIED);
+        }
+        // A byte-identical replay uses the existing result, never another DB read.
+        if self.completed.contains(&id) {
+            return Ok(None);
+        }
+        if self.running {
+            return Ok(None);
+        }
+        let ui = &self.package["layers"][&self.selected];
+        let module = &self.package["layers"][&self.module];
+        Ok(Some(json!({
+            "resource":resource,"dream":v["dream"],"epoch":self.epoch,
+            "frontend":self.selected,"local":self.module,"interfaceLabel":ui["label"],
+            "frontendDigest":ui["sha256"],"localDigest":module["sha256"],
+            "channel":self.channel,"session":self.session,"request":id.to_string()
+        })))
+    }
+    fn handle(&mut self, v: &Value, permit: Option<(Value, bool)>) -> Result<Value> {
         self.check(v)?;
         match text(v, "method")? {
             "attach" if v["owner"] == self.owner => {
@@ -309,6 +370,7 @@ impl Running {
                 }
                 self.channel = key();
                 self.selected = id.into();
+                self.running = false;
                 self.completed.clear();
                 self.history.clear();
                 Ok(
@@ -318,11 +380,25 @@ impl Running {
             "detach" if v["channel"] == self.channel => {
                 self.channel = key();
                 self.selected.clear();
+                self.running = false;
                 self.completed.clear();
                 self.history.clear();
                 Ok(json!({}))
             }
-            "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => self.invoke(v),
+            "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => {
+                if let Some(scope) = self.request(v)? {
+                    let (approved, running) = permit.ok_or("LOCAL_PRIVACY_REQUIRED")?;
+                    if approved != scope {
+                        return Err(DENIED);
+                    }
+                    self.running = running;
+                }
+                let result = self.invoke(v);
+                if self.protected.is_some() {
+                    self.state = json!({})
+                }
+                result
+            }
             _ => Err(DENIED),
         }
     }
@@ -373,6 +449,15 @@ impl Running {
                 return Err("RATE_LIMIT");
             }
             rate.1 += 1;
+        }
+        if self.protected.is_some() {
+            let (key, store) = self.journal.as_ref().ok_or(DENIED)?;
+            let (revision, state) = store.read(key)?;
+            if !state.is_object() || revision > 9_007_199_254_740_990 {
+                return Err("INVALID_LOCAL_DATA");
+            }
+            self.revision = revision;
+            self.state = state;
         }
         let (result,used)=self.machine.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
         if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
@@ -508,7 +593,26 @@ impl Sessions {
             "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk}),
         ))
     }
+    #[allow(dead_code)]
+    pub(crate) fn disclosure(&self, v: &Value) -> Result<Option<Value>> {
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(text(v, "dream")?)
+            .cloned()
+            .ok_or(CLOSED)?;
+        run.lock().map_err(|_| CLOSED)?.request(v)
+    }
+    #[allow(dead_code)]
     pub(crate) async fn call(&self, v: Value) -> Result<Value> {
+        self.call_approved(v, None).await
+    }
+    pub(crate) async fn call_approved(
+        &self,
+        v: Value,
+        permit: Option<(Value, bool)>,
+    ) -> Result<Value> {
         let id = text(&v, "dream")?;
         let run = {
             let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
@@ -523,11 +627,11 @@ impl Sessions {
             }
             run
         };
-        let permit = slot()?;
+        let capacity = slot()?;
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let answer = run.lock().map_err(|_| CLOSED)?.handle(&v)?;
+            let _permit = capacity;
+            let answer = run.lock().map_err(|_| CLOSED)?.handle(&v, permit)?;
             if !registry
                 .0
                 .lock()

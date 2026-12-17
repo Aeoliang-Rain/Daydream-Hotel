@@ -1,6 +1,8 @@
 //! Read a cluster of related PostgreSQL databases through simultaneous
 //! repeatable-read views. Only the short view-creation phase blocks writers.
 use super::*;
+#[path = "identity.rs"]
+mod identity;
 use archive::{Package, Stream, Writer};
 use daydream_platform::volume::Volume;
 use futures_util::{SinkExt, TryStreamExt, pin_mut};
@@ -50,6 +52,7 @@ const WRONG: &str = "DATABASE_LAYOUT_MISMATCH";
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Schema {
     pub schema: String,
+    pub profile: Option<String>,
     // Foreign tables are opt-in. Classify every table in a reviewed release.
     #[serde(default)]
     pub persistent: BTreeSet<String>,
@@ -68,6 +71,8 @@ struct Table {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Database {
+    #[serde(default)]
+    profile: Option<String>,
     tables: BTreeMap<String, Table>,
     sequences: BTreeMap<String, (i64, bool)>,
     owner_grants: Value,
@@ -130,6 +135,7 @@ pub async fn connections(layout: &BTreeMap<String, Schema>, target: bool) -> Res
             matches!(key.as_str(), "hotel" | "rauthy" | "forgejo"),
             CONFIG,
         )?;
+        let s = identity::configure(key, s)?;
         ident(&s.schema)?;
         require(
             !s.schema.starts_with("pg_") && s.schema != "information_schema",
@@ -152,7 +158,7 @@ pub async fn connections(layout: &BTreeMap<String, Schema>, target: bool) -> Res
         let db = connect(key).await?;
         list.push(Source {
             name: key.clone(),
-            schema: s.clone(),
+            schema: s,
             db,
         });
     }
@@ -165,6 +171,7 @@ pub async fn operator_source(schema: String) -> Result<Source> {
         name: "hotel".to_string(),
         schema: Schema {
             schema,
+            profile: None,
             persistent: BTreeSet::new(),
             transient: BTreeSet::new(),
         },
@@ -227,9 +234,30 @@ async fn freeze<'a>(dbs: &'a mut [Source], guards: &mut [Source]) -> Result<Vec<
             .iter()
             .map(|n| ident(n).map(|t| format!("{schema}.{t}")))
             .collect::<Result<Vec<_>>>()?;
-        pg(tx
-            .batch_execute(&format!("LOCK TABLE {} IN SHARE MODE", names.join(",")))
-            .await)?;
+        // Writers can lock these tables in the opposite order. Never wait
+        // while holding a partial set and force a business transaction to abort.
+        let sql = format!("LOCK TABLE {} IN SHARE MODE NOWAIT", names.join(","));
+        let start = Instant::now();
+        loop {
+            pg(tx.batch_execute("SAVEPOINT attempt").await)?;
+            match tx.batch_execute(&sql).await {
+                Ok(()) => {
+                    pg(tx.batch_execute("RELEASE SAVEPOINT attempt").await)?;
+                    break;
+                }
+                Err(error)
+                    if error.code()
+                        == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                        && start.elapsed() < Duration::from_secs(4) =>
+                {
+                    pg(tx
+                        .batch_execute("ROLLBACK TO SAVEPOINT attempt; RELEASE SAVEPOINT attempt")
+                        .await)?;
+                    tokio::time::sleep(Duration::from_millis(13)).await;
+                }
+                Err(error) => return pg(Err(error)),
+            }
+        }
         locks.push((tx, list));
     }
     let mut views = Vec::new();
@@ -290,6 +318,10 @@ fn classify(name: &str, schema: &Schema, table: &str) -> Result<bool> {
     }
     if name != "hotel" && schema.transient.contains(table) {
         return Ok(false);
+    }
+    if schema.profile.is_some() {
+        require(schema.persistent.contains(table), "SERVICE_SCHEMA_CHANGED")?;
+        return Ok(true);
     }
     let lower = table.to_ascii_lowercase();
     require(
@@ -392,13 +424,16 @@ async fn describe(v: &View<'_>) -> Result<Database> {
     (SELECT jsonb_agg(jsonb_build_array(c.relname,pg_get_userbyid(c.relowner),c.relacl::text) ORDER BY c.relname) FROM pg_class c
      JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=$1 AND c.relkind IN ('r','S','v'))",&[schema]).await)?;
     require(!map.is_empty(), WRONG)?;
-    Ok(Database {
+    let db = Database {
+        profile: v.schema.profile.clone(),
         tables: map,
         sequences,
         extensions: info.get(1),
         owner_grants: info.get(2),
         major: info.get(0),
-    })
+    };
+    identity::verify(v, &db).await?;
+    Ok(db)
 }
 
 pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
@@ -406,6 +441,10 @@ pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
     h.update(b"daydream/transfer/restrictions/1");
     for v in views {
         h.update(v.name.as_bytes());
+        if let Some(profile) = &v.schema.profile {
+            describe(v).await?;
+            h.update(profile.as_bytes());
+        }
         for name in tables(&v.tx, &v.schema.schema).await? {
             if !classify(&v.name, &v.schema, &name)? {
                 continue;
@@ -421,11 +460,18 @@ pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
             {
                 continue;
             }
-            let projection = match (v.name.as_str(), name.as_str()) {
-                ("hotel", "traveler") => "id,subject,enabled,operator,creator,trust_revision",
-                ("hotel", "edition") => "dream_id,digest,revoked,until_time",
-                ("hotel", "secure_message") => "message_id,retracted",
-                _ => "*",
+            let projection = if let Some(profile) = &v.schema.profile {
+                let Some(columns) = identity::protected(profile, &name) else {
+                    continue;
+                };
+                columns
+            } else {
+                match (v.name.as_str(), name.as_str()) {
+                    ("hotel", "traveler") => "id,subject,enabled,operator,creator,trust_revision",
+                    ("hotel", "edition") => "dream_id,digest,revoked,until_time",
+                    ("hotel", "secure_message") => "message_id,retracted",
+                    _ => "*",
+                }
             };
             h.update(name.as_bytes());
             h.update([0]);
@@ -449,7 +495,11 @@ pub async fn export(v: &View<'_>, out: &mut Writer<'_>) -> Result<Database> {
         if !t.keep {
             continue;
         }
-        let stmt = format!("COPY {} ({}) TO STDOUT", ident(name)?, t.columns);
+        let stmt = if v.schema.profile.is_some() {
+            format!("COPY ({}) TO STDOUT", identity::select(&v.schema, name, t)?)
+        } else {
+            format!("COPY {} ({}) TO STDOUT", ident(name)?, t.columns)
+        };
         let data = pg(v.tx.copy_out(&*stmt).await)?;
         pin_mut!(data);
         let mut entry = Stream::new();
@@ -650,7 +700,8 @@ pub async fn restore(
 ) -> Result<()> {
     let actual = describe(v).await?;
     require(
-        actual.major == expected.major
+        actual.profile == expected.profile
+            && actual.major == expected.major
             && actual.extensions == expected.extensions
             && actual.owner_grants == expected.owner_grants
             && actual.tables.len() == expected.tables.len()
@@ -716,6 +767,7 @@ pub async fn restore(
       UPDATE attachment SET cancelled=true WHERE committed IS NULL;
       UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
     }
+    identity::invalidate(v).await?;
     pg(tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await)?;
     for (name, t) in &expected.tables {
         let actual: i64 = pg(tx

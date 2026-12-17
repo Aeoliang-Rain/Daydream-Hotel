@@ -356,6 +356,58 @@ pub async fn execute(
     v: &Value,
     epoch: i64,
 ) -> Res<Value> {
+    scoped(t, disk, (user, app, epoch), cmd, v, None).await
+}
+pub(crate) async fn folder(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    scope: (Uuid, Uuid, i64),
+    object: Uuid,
+    encrypted: bool,
+    op: &Value,
+) -> Res<Value> {
+    let (user, app, epoch) = scope;
+    let cmd = op["command"].as_str().ok_or(BAD)?;
+    if !op["recordKey"].is_null()
+        || (cmd == "fileBegin" && (op["kind"] == "application/ciphertext") != encrypted)
+        || (encrypted
+            && cmd == "fileRead"
+            && op["variant"].as_str().unwrap_or("original") != "original")
+    {
+        return Err(DENY);
+    }
+    scoped(t, disk, (user, app, epoch), cmd, op, Some(object)).await
+}
+async fn scoped(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    scope: (Uuid, Uuid, i64),
+    cmd: &str,
+    v: &Value,
+    folder: Option<Uuid>,
+) -> Res<Value> {
+    let (user, app, epoch) = scope;
+    if cmd != "fileList" {
+        // Check both request replay and direct UUID lookups. Even an old
+        // protocol-4 edition of the same dream cannot enumerate these files.
+        let (query, target) = if cmd == "fileBegin" {
+            (
+                "SELECT f.object_id FROM attachment a LEFT JOIN cloud_folder f ON f.file_id=a.id WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.request_id=$3",
+                id(v, "request")?,
+            )
+        } else {
+            (
+                "SELECT f.object_id FROM attachment a LEFT JOIN cloud_folder f ON f.file_id=a.id WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id=$3",
+                id(v, "id")?,
+            )
+        };
+        if let Some(row) = t.query_opt(query, &[&user, &app, &target]).await?
+            && row.get::<_, Option<Uuid>>(0) != folder
+        {
+            return Err(MISSING);
+        }
+    }
+
     if !grant(t, user, app, "open").await? {
         return Err(DENY);
     }
@@ -389,7 +441,7 @@ pub async fn execute(
         } else {
             id(v, "after")?
         };
-        let rows=t.query("SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,'checksum',a.expected,'recordKey',a.record_key,'created',a.committed) FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3 AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id) AND (a.record_key IS NULL OR ($4 AND EXISTS(SELECT 1 FROM live_record_size l WHERE l.traveler_id=$1 AND l.dream_id=$2 AND l.k=a.record_key))) ORDER BY a.id LIMIT 100",&[&user,&app,&cursor,&inherit]).await?;
+        let rows=t.query("SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,'checksum',a.expected,'recordKey',a.record_key,'created',a.committed) FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3 AND (SELECT f.object_id FROM cloud_folder f WHERE f.file_id=a.id) IS NOT DISTINCT FROM $5::uuid AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id) AND (a.record_key IS NULL OR ($4 AND EXISTS(SELECT 1 FROM live_record_size l WHERE l.traveler_id=$1 AND l.dream_id=$2 AND l.k=a.record_key))) ORDER BY a.id LIMIT 100",&[&user,&app,&cursor,&inherit,&folder]).await?;
         return Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()));
     }
     let request = id(v, "request")?;
@@ -409,7 +461,16 @@ pub async fn execute(
     }
     if !grant(t,user,app,cap).await?&&t.query_opt("SELECT 1 FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3 AND expires>now() FOR SHARE",&[&user,&app,&request]).await?.is_none(){return Err(DENY)}
     if cmd == "fileBegin" {
-        return begin(t, disk, user, app, v, epoch).await;
+        let reply = begin(t, disk, user, app, v, epoch).await?;
+        if let Some(object) = folder {
+            let file = id(&reply, "id")?;
+            t.execute(
+                "INSERT INTO cloud_folder(file_id,object_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                &[&file, &object],
+            )
+            .await?;
+        }
+        return Ok(reply);
     }
     upload(t, disk, user, app, cmd, v, epoch).await
 }

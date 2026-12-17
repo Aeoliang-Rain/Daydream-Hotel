@@ -129,6 +129,40 @@ def run(b):
         p.get_by_text("已暂停 · 共播放 1 次",exact=True).wait_for()
         assert p.evaluate("trackStatus()")[0]["paused"]
         print("One track, two independent frontend modules and one Rust session",first,second)
+        btn("返回").click()
+        p.locator(".dream:visible button:visible").filter(has_text="旅者说明书").first.click()
+        btn("打开梦境").click()
+        btn("入住之后").click()
+        btn("并排显示").click()
+        p.get_by_text("在梦境大厅按类型查找梦境。",exact=True).wait_for()
+        p.get_by_text("已暂停 · 共播放 1 次",exact=True).wait_for()
+        assert p.locator(".dreamSlot:visible").count()==2
+        shot("two-surfaces")
+        btn("取消并排").click()
+        btn("梦境全屏").click()
+        p.locator('.dreamSlot[data-mode="fullscreen"]:visible').wait_for()
+        p.set_viewport_size({"width":660,"height":244})
+        p.get_by_text("当前内容已保留。",exact=False).wait_for()
+        assert btn("回到目录").is_disabled()
+        p.set_viewport_size({"width":1360,"height":900})
+        btn("返回分栏").click()
+        p.locator('.dreamSlot[data-mode="split"]:visible').wait_for()
+        p.get_by_text("在梦境大厅按类型查找梦境。",exact=True).wait_for()
+        with p.expect_popup() as pop:
+            btn("弹出为独立窗口").click()
+        win=pop.value
+        win.get_by_text("在梦境大厅按类型查找梦境。",exact=True).wait_for()
+        win.get_by_role("button",name="合并到主窗口",exact=True).click()
+        p.get_by_text("在梦境大厅按类型查找梦境。",exact=True).wait_for()
+        btn("关闭梦境").click()
+        p.get_by_text("已暂停 · 共播放 1 次",exact=True).wait_for()
+        btn("播放").click()
+        p.get_by_text("正在播放 · 共播放 2 次",exact=True).wait_for()
+        assert calls[-1][1]["session"]==first_binding[1]["session"]
+        assert len(p.evaluate("trackStatus()"))==1
+        btn("暂停").click()
+        p.get_by_text("已暂停 · 共播放 2 次",exact=True).wait_for()
+        print("Parallel apps, live resize refusal and recovery, popup rejoin, original session OK")
         btn("关闭梦境").click()
         btn("返回").click()
         p.locator(".dream:visible button:visible").filter(has_text="晨光积分").first.click()
@@ -138,10 +172,50 @@ def run(b):
         p.get_by_text("请先在上方允许此云函数。",exact=True).wait_for()
         btn("允许此云函数").click()
         btn("撤销云函数授权").wait_for()
-        btn("领取今日积分").click()
-        p.get_by_text("今天收到 10 积分。",exact=False).wait_for()
-        p.get_by_text("当前余额 10 积分。",exact=False).wait_for()
-        shot("points-credit")
+        # A different browser profile signs into the same traveler through the issuer.
+        # Hold the first call until both verified frontend instances have submitted.
+        q=b.new_page(locale="zh-CN",viewport={"width":1032,"height":764},reduced_motion="reduce")
+        q.set_default_timeout(15000)
+        def second_btn(label):return q.get_by_role("button",name=label,exact=True).first
+        try:
+            q.goto("http://127.0.0.1:4931/",wait_until="domcontentloaded",timeout=60000)
+            second_btn("我已知悉，继续").click()
+            # The non-production issuer listens only on loopback HTTP. Use the real
+            # login endpoint directly so the production HTTPS-only UI stays intact.
+            q.evaluate("""async()=>{
+              const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:'{}'});
+              if(!r.ok)throw Error("login");
+              const u=new URL((await r.json()).authorize);
+              if(u.origin!=='http://127.0.0.1:48542')throw Error("issuer");
+              location.href=u.href;
+            }""")
+            second_btn("梦境大厅").click()
+            q.locator(".dream:visible button:visible").filter(has_text="晨光积分").first.click()
+            second_btn("打开梦境").click()
+            second_btn("撤销云函数授权").wait_for()
+            assert p.context.cookies()!=q.context.cookies()
+            requests=[]
+            def join(route):
+                if route.request.post_data_json.get("command")!="callFunction":
+                    return route.continue_()
+                requests.append(route)
+                if len(requests)==2:
+                    for req in requests:req.continue_()
+                if len(requests)>2:route.continue_()
+            for page in (p,q):page.route("**/client/rpc",join)
+            btn("领取今日积分").click()
+            second_btn("领取今日积分").click()
+            for page in (p,q):
+                page.get_by_text("当前余额 10 积分。",exact=False).wait_for()
+                page.unroute("**/client/rpc",join)
+            assert len(requests)==2
+            assert sum(page.get_by_text("今天收到 10 积分。").count() for page in (p,q))==1
+            assert sum(page.get_by_text("今天已领取。").count() for page in (p,q))==1
+            shot("points-credit")
+            if os.getenv("DDH_SCREEN_DIR"):
+                q.screenshot(path=str(Path(os.environ["DDH_SCREEN_DIR"])/"points-second.png"))
+            print("Two independent browser sessions, two calls released together, one award, balances 10/10")
+        finally:q.close()
         btn("领取今日积分").click()
         p.get_by_text("今天已领取。",exact=False).wait_for()
         p.get_by_text("当前余额 10 积分。",exact=False).wait_for()

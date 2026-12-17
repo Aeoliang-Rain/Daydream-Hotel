@@ -13,7 +13,9 @@ import {
   checkFields,
 } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
-import { FunctionConsent, cloudActions } from "./CloudPanel";
+import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
+import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
+import { labels } from "./ShelfCompatibility";
 import { rpc } from "./connection";
 import { environment } from "./environment";
 
@@ -146,10 +148,12 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
   }, [source]);
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
+  const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
   const [cloudNote, say] = useState("");
   const [checked, stamp] = useState(0);
   const [screen, show] = useState<ViewModel>();
   const [error, report] = useState("");
+  const [incompatible, explain] = useState("");
   const [busy, wait] = useState(true);
   const [update, offer] = useState("");
   const [retry, reset] = useState(0);
@@ -174,6 +178,27 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
     const eligible = cloudActions(program, selected);
     const remote = cloudFunctions(rpc, actions.current.identity, selected);
     void retry;
+    function fits() {
+      const env = info.current().effectiveEnvironment;
+      if (!env.visible) return false;
+      const r = program.requirements;
+      const reasons = surfaceFailures(r, env);
+      const hint = reasons.includes("PLATFORM")
+        ? `需要${labels(r.platforms)}`
+        : reasons.includes("DEVICE")
+          ? `需要${labels(r.devices)}`
+          : reasons.includes("MODE")
+            ? `请切换到${labels(windowPolicy(r, env).allowed)}`
+            : reasons.includes("INPUT")
+              ? `请连接或使用${labels(r.inputAny)}`
+              : reasons.includes("ORIENTATION")
+                ? `请调整至${labels(r.orientation)}`
+                : reasons.includes("SIZE")
+                  ? `请将窗口扩大到 ${r.minWidth} × ${r.minHeight} 或以上`
+                  : "";
+      explain(hint ? `${hint}。当前内容已保留。` : "");
+      return !reasons.length;
+    }
     const frontend = new ModuleChannel();
     const context = actions.current.identity;
     let link: { channel: string; actions: Action[] } | undefined;
@@ -242,20 +267,34 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
       const { call, state: next } = reply as Transition;
       if (next !== undefined) state = next;
-      if (!call) return;
+      if (!call || (!opening && !fits())) return;
       const action = eligible.find((a) => a.name === call.name && a.version === call.version);
       if (action) {
         if (opening || !checkFields(action.input, call.input)) throw Error("OPERATION_DENIED");
         say("");
         let reply: Awaited<ReturnType<typeof remote.invoke>>;
         try {
-          const consent = await remote.access(action.name, action.version);
-          if (!live || blocked) return;
-          if (!consent.enabled || !consent.allowed) {
-            say(consent.enabled ? "请先在上方允许此云函数。" : "酒店尚未开放这项能力。");
-            return;
+          if (action.cloud?.operation === "connector") {
+            if (!selected || action.sideEffect !== "payment") throw Error("OPERATION_DENIED");
+            const paid = await chargeOnce({
+              identity: actions.current.identity,
+              source: selected,
+              spec: action,
+              input: call.input,
+              valid: () => live && !blocked && fits(),
+            });
+            if (!paid) return;
+            reply = paid;
+          } else {
+            const consent = await remote.access(action.name, action.version);
+            if (!live || blocked) return;
+            if (!fits()) return;
+            if (!consent.enabled || !consent.allowed) {
+              say(consent.enabled ? "请先在上方允许此云函数。" : "酒店尚未开放这项能力。");
+              return;
+            }
+            reply = await remote.invoke(action.name, action.version, call.input);
           }
-          reply = await remote.invoke(action.name, action.version, call.input);
         } catch (e) {
           if (live && !blocked) {
             const code = e instanceof Error ? e.message : "";
@@ -338,10 +377,12 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
     }
     async function draw(id?: string) {
       if (!live || blocked) return;
+      if (id && !fits()) return;
       if (running) {
         if (!id) dirty = true;
         return;
       }
+      const trigger = id ? node?.ownerDocument.activeElement : null;
       running = true;
       wait(true);
       try {
@@ -358,6 +399,22 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       } finally {
         running = false;
         if (live) wait(false);
+        if (live && trigger && node?.contains(trigger)) {
+          const doc = node.ownerDocument;
+          doc.defaultView?.requestAnimationFrame(() => {
+            if (
+              live &&
+              !blocked &&
+              trigger.isConnected &&
+              doc.activeElement === doc.body &&
+              doc.hasFocus() &&
+              fits() &&
+              "focus" in trigger
+            ) {
+              (trigger as HTMLElement).focus({ preventScroll: true });
+            }
+          });
+        }
         if (live && dirty) {
           dirty = false;
           void draw();
@@ -383,7 +440,10 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
         if (!live) return;
       }
       active.current = draw;
-      stop = info.listen(() => void draw());
+      stop = info.listen(() => {
+        fits();
+        void draw();
+      });
       await draw();
     };
     void start().catch(fail);
@@ -399,12 +459,13 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
     };
-  }, [program, selected, retry, local]);
+  }, [program, selected, retry, local, chargeOnce]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
       <small>
         {entry.title} · {entry.version}
       </small>
+      {incompatible && <output className="windowNotice">{incompatible}</output>}
       {choices.length > 1 && (
         <Field label="界面">
           <Select
@@ -427,10 +488,11 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
             source={selected}
             spec={a}
             identity={identity}
-            locked={busy || update.startsWith("需要")}
+            locked={!!incompatible || busy || update.startsWith("需要")}
             refresh={checked}
           />
         ))}
+      {connectorDialog}
       {cloudNote && <output>{cloudNote}</output>}
       {media && (
         <div className="stack">
@@ -484,6 +546,7 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
           {screen.input && (
             <Field label={screen.input.label}>
               <Input
+                disabled={!!incompatible}
                 key={`${selected}-${screen.input.revision}`}
                 ref={input}
                 maxLength={screen.input.limit}
@@ -496,7 +559,7 @@ export function ProgramView({ entry, program, identity, quit, renew, local }: Pr
             {screen.actions.map((a) => (
               <Button
                 key={a.id}
-                disabled={busy || update.startsWith("需要")}
+                disabled={!!incompatible || busy || update.startsWith("需要")}
                 onClick={() => void active.current?.(a.id)}
               >
                 {a.label}

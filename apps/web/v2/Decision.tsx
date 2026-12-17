@@ -16,26 +16,44 @@ export function useDecision() {
     question?.done(yes);
     setQuestion(null);
   };
-  const ask = (text: string) => new Promise<boolean>((done) => setQuestion({ text, done }));
-  const dialog = question && (
+  const ask = (text: string) => {
+    const trigger = document.activeElement;
+    return new Promise<boolean>((resolve) =>
+      setQuestion({
+        text,
+        done: (yes) => {
+          resolve(yes);
+          if (trigger instanceof HTMLElement)
+            requestAnimationFrame(() => {
+              if (trigger.isConnected && document.activeElement === document.body)
+                trigger.focus({ preventScroll: true });
+            });
+        },
+      }),
+    );
+  };
+  const dialog = (
     <Dialog
       modalType="alert"
-      open
+      inertTrapFocus
+      open={!!question}
       onOpenChange={(_, state) => {
         if (!state.open) answer(false);
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>核对本次操作</DialogTitle>
-          <DialogContent>{question.text}</DialogContent>
-          <DialogActions>
-            <Button onClick={() => answer(false)}>取消</Button>
-            <Button appearance="primary" onClick={() => answer(true)}>
-              确认继续
-            </Button>
-          </DialogActions>
-        </DialogBody>
+        {question && (
+          <DialogBody>
+            <DialogTitle>核对本次操作</DialogTitle>
+            <DialogContent>{question.text}</DialogContent>
+            <DialogActions>
+              <Button onClick={() => answer(false)}>取消</Button>
+              <Button appearance="primary" onClick={() => answer(true)}>
+                确认继续
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        )}
       </DialogSurface>
     </Dialog>
   );

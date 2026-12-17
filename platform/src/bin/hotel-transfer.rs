@@ -6,6 +6,8 @@ mod archive;
 mod database;
 #[path = "../../transfer/gateway.rs"]
 mod gateway;
+#[path = "../../transfer/issue.rs"]
+mod issue;
 #[path = "../../transfer/service.rs"]
 mod service;
 
@@ -164,9 +166,10 @@ async fn main() {
         match command.as_str() {
             "keygen" => new_keys(&path),
             "serve" => gateway::serve(path).await,
+            "issue" => issue::issue(&path).await,
             "backup" | "verify" | "restore" | "witness" => service::execute(&command, &path).await,
             _ => Err(
-                "USAGE: hotel-transfer keygen|backup|verify|witness|restore|serve ABSOLUTE_PATH",
+                "USAGE: hotel-transfer keygen|issue|backup|verify|witness|restore|serve ABSOLUTE_PATH",
             ),
         }
     };

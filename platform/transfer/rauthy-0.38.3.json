@@ -1,0 +1,681 @@
+{
+  "profile": "rauthy-0.38.3",
+  "transient": [
+    "api_keys",
+    "clients_dyn",
+    "clients_scim",
+    "devices",
+    "email_jobs",
+    "failed_backchannel_logouts",
+    "failed_scim_tasks",
+    "issued_tokens",
+    "jwks",
+    "kv_access",
+    "magic_links",
+    "pwd_exp_mails",
+    "refresh_tokens",
+    "refresh_tokens_devices",
+    "sessions",
+    "user_login_states",
+    "user_revoke"
+  ],
+  "tables": {
+    "api_keys": [
+      ["name", "character varying", true, "", ""],
+      ["secret", "bytea", true, "", ""],
+      ["created", "bigint", true, "", ""],
+      ["expires", "bigint", false, "", ""],
+      ["enc_key_id", "character varying", true, "", ""],
+      ["access", "bytea", true, "", ""]
+    ],
+    "auth_provider_logos": [
+      ["auth_provider_id", "character varying", true, "", ""],
+      ["res", "character varying", true, "", ""],
+      ["content_type", "character varying", true, "", ""],
+      ["data", "bytea", true, "", ""],
+      ["updated", "bigint", true, "", ""]
+    ],
+    "auth_providers": [
+      ["id", "character varying", true, "", ""],
+      ["enabled", "boolean", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["typ", "character varying", true, "", ""],
+      ["issuer", "character varying", true, "", ""],
+      ["authorization_endpoint", "character varying", true, "", ""],
+      ["token_endpoint", "character varying", true, "", ""],
+      ["userinfo_endpoint", "character varying", true, "", ""],
+      ["client_id", "character varying", true, "", ""],
+      ["secret", "bytea", false, "", ""],
+      ["scope", "character varying", true, "", ""],
+      ["admin_claim_path", "character varying", false, "", ""],
+      ["admin_claim_value", "character varying", false, "", ""],
+      ["mfa_claim_path", "character varying", false, "", ""],
+      ["mfa_claim_value", "character varying", false, "", ""],
+      ["use_pkce", "boolean", true, "", ""],
+      ["client_secret_basic", "boolean", true, "", ""],
+      ["client_secret_post", "boolean", true, "", ""],
+      ["jwks_endpoint", "character varying", false, "", ""],
+      ["auto_onboarding", "boolean", true, "", ""],
+      ["auto_link", "boolean", true, "", ""],
+      ["claim_mappings", "character varying", false, "", ""],
+      ["hide_login", "boolean", true, "", ""]
+    ],
+    "client_logos": [
+      ["client_id", "character varying", true, "", ""],
+      ["res", "character varying", true, "", ""],
+      ["content_type", "character varying", true, "", ""],
+      ["data", "bytea", true, "", ""],
+      ["updated", "bigint", true, "", ""]
+    ],
+    "clients": [
+      ["id", "character varying", true, "", ""],
+      ["name", "character varying", false, "", ""],
+      ["enabled", "boolean", true, "", ""],
+      ["confidential", "boolean", true, "", ""],
+      ["secret", "bytea", false, "", ""],
+      ["secret_kid", "character varying", false, "", ""],
+      ["redirect_uris", "character varying", true, "", ""],
+      ["post_logout_redirect_uris", "character varying", false, "", ""],
+      ["allowed_origins", "character varying", false, "", ""],
+      ["flows_enabled", "character varying", true, "", ""],
+      ["access_token_alg", "character varying", true, "", ""],
+      ["id_token_alg", "character varying", true, "", ""],
+      ["auth_code_lifetime", "integer", true, "", ""],
+      ["access_token_lifetime", "integer", true, "", ""],
+      ["scopes", "character varying", true, "", ""],
+      ["default_scopes", "character varying", true, "", ""],
+      ["challenge", "character varying", false, "", ""],
+      ["force_mfa", "boolean", true, "", ""],
+      ["client_uri", "character varying", false, "", ""],
+      ["contacts", "character varying", false, "", ""],
+      ["backchannel_logout_uri", "character varying", false, "", ""],
+      ["restrict_group_prefix", "character varying", false, "", ""],
+      ["claims", "bytea", false, "", ""],
+      ["claims_at_root", "boolean", true, "", ""],
+      ["allowed_resources", "character varying", false, "", ""],
+      ["default_aud", "character varying", false, "", ""],
+      ["created_micros", "bigint", false, "", ""],
+      ["consent", "character varying", false, "", ""],
+      ["actor_same_client", "boolean", true, "", ""]
+    ],
+    "clients_dyn": [
+      ["id", "character varying", true, "", ""],
+      ["created", "bigint", true, "", ""],
+      ["last_used", "bigint", false, "", ""],
+      ["registration_token", "bytea", true, "", ""],
+      ["token_endpoint_auth_method", "character varying", true, "", ""]
+    ],
+    "clients_scim": [
+      ["client_id", "character varying", true, "", ""],
+      ["bearer_token", "bytea", true, "", ""],
+      ["base_endpoint", "character varying", true, "", ""],
+      ["sync_groups", "boolean", true, "", ""],
+      ["group_sync_prefix", "character varying", false, "", ""]
+    ],
+    "config": [["id", "character varying", true, "", ""], ["data", "bytea", false, "", ""]],
+    "devices": [
+      ["id", "character varying", true, "", ""],
+      ["client_id", "character varying", true, "", ""],
+      ["user_id", "character varying", false, "", ""],
+      ["created", "bigint", true, "", ""],
+      ["access_exp", "bigint", true, "", ""],
+      ["refresh_exp", "bigint", false, "", ""],
+      ["peer_ip", "character varying", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["client_created_micros", "bigint", false, "", ""]
+    ],
+    "email_jobs": [
+      ["id", "bigint", true, "", ""],
+      ["scheduled", "bigint", false, "", ""],
+      ["status", "smallint", true, "", ""],
+      ["updated", "bigint", true, "", ""],
+      ["last_user_ts", "character varying", false, "", ""],
+      ["filter", "character varying", false, "", ""],
+      ["content_type", "character varying", true, "", ""],
+      ["subject", "character varying", true, "", ""],
+      ["body", "character varying", true, "", ""]
+    ],
+    "events": [
+      ["id", "character varying", true, "", ""],
+      ["timestamp", "bigint", true, "", ""],
+      ["typ", "smallint", true, "", ""],
+      ["level", "smallint", true, "", ""],
+      ["ip", "character varying", false, "", ""],
+      ["data", "bigint", false, "", ""],
+      ["text", "character varying", false, "", ""]
+    ],
+    "failed_backchannel_logouts": [
+      ["client_id", "character varying", true, "", ""],
+      ["sub", "character varying", true, "", ""],
+      ["sid", "character varying", true, "", ""],
+      ["retry_count", "integer", true, "", ""]
+    ],
+    "failed_scim_tasks": [
+      ["client_id", "character varying", true, "", ""],
+      ["action", "character varying", true, "", ""],
+      ["retry_count", "integer", true, "", ""]
+    ],
+    "fido_mds_certs": [["hash", "bytea", true, "", ""], ["cert_der", "bytea", true, "", ""]],
+    "fido_mds_entries": [
+      ["aaguid", "bytea", true, "", ""],
+      ["description", "character varying", true, "", ""],
+      ["key_protection", "bigint", true, "", ""],
+      ["attachment_hint", "bigint", true, "", ""],
+      ["attestation_types", "bigint", true, "", ""],
+      ["cert_level", "smallint", true, "", ""]
+    ],
+    "fido_mds_entry_certs": [
+      ["aaguid", "bytea", true, "", ""],
+      ["cert_hash", "bytea", true, "", ""]
+    ],
+    "fido_mds_metadata": [
+      ["current_blob_no", "bigint", true, "", ""],
+      ["next_update", "bigint", true, "", ""]
+    ],
+    "groups": [
+      ["id", "character varying", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["meta", "bytea", false, "", ""]
+    ],
+    "issued_tokens": [
+      ["jti", "character varying", true, "", ""],
+      ["user_id", "character varying", false, "", ""],
+      ["did", "character varying", false, "", ""],
+      ["sid", "character varying", false, "", ""],
+      ["exp", "bigint", true, "", ""],
+      ["revoked", "boolean", false, "", ""]
+    ],
+    "jwks": [
+      ["kid", "character varying", true, "", ""],
+      ["created_at", "bigint", true, "", ""],
+      ["signature", "character varying", true, "", ""],
+      ["enc_key_id", "character varying", true, "", ""],
+      ["jwk", "bytea", true, "", ""]
+    ],
+    "kv_access": [
+      ["id", "character varying", true, "", ""],
+      ["ns", "character varying", true, "", ""],
+      ["secret", "bytea", true, "", ""],
+      ["enabled", "boolean", true, "", ""],
+      ["name", "character varying", false, "", ""]
+    ],
+    "kv_ns": [["ns", "character varying", true, "", ""], ["public", "boolean", false, "", ""]],
+    "kv_values": [
+      ["ns", "character varying", true, "", ""],
+      ["key", "character varying", true, "", ""],
+      ["encrypted", "boolean", false, "", ""],
+      ["value", "bytea", true, "", ""]
+    ],
+    "login_locations": [
+      ["user_id", "character varying", true, "", ""],
+      ["browser_id", "character varying", true, "", ""],
+      ["ip", "character varying", true, "", ""],
+      ["last_seen", "bigint", true, "", ""],
+      ["user_agent", "character varying", true, "", ""],
+      ["location", "character varying", false, "", ""]
+    ],
+    "magic_links": [
+      ["id", "character varying", true, "", ""],
+      ["user_id", "character varying", true, "", ""],
+      ["csrf_token", "character varying", true, "", ""],
+      ["cookie", "character varying", false, "", ""],
+      ["exp", "bigint", true, "", ""],
+      ["used", "boolean", true, "", ""],
+      ["usage", "character varying", true, "", ""]
+    ],
+    "one_time_password": [
+      ["id", "character varying", true, "", ""],
+      ["user_id", "character varying", true, "", ""],
+      ["name", "character varying", false, "", ""],
+      ["secret", "bytea", true, "", ""],
+      ["last_used", "bigint", true, "", ""],
+      ["kind", "character varying", true, "", ""],
+      ["is_active", "boolean", true, "", ""]
+    ],
+    "pam_groups": [
+      ["id", "bigint", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["typ", "character varying", true, "", ""]
+    ],
+    "pam_hosts": [
+      ["id", "character varying", true, "", ""],
+      ["hostname", "character varying", true, "", ""],
+      ["gid", "bigint", true, "", ""],
+      ["secret", "bytea", true, "", ""],
+      ["force_mfa", "boolean", true, "", ""],
+      ["local_password_only", "boolean", true, "", ""],
+      ["notes", "character varying", false, "", ""]
+    ],
+    "pam_hosts_aliases": [
+      ["host_id", "character varying", true, "", ""],
+      ["alias", "character varying", true, "", ""]
+    ],
+    "pam_hosts_ips": [
+      ["host_id", "character varying", true, "", ""],
+      ["ip", "character varying", true, "", ""]
+    ],
+    "pam_rel_groups_users": [
+      ["gid", "bigint", true, "", ""],
+      ["uid", "bigint", true, "", ""],
+      ["wheel", "boolean", true, "", ""]
+    ],
+    "pam_users": [
+      ["id", "bigint", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["gid", "bigint", true, "", ""],
+      ["email", "character varying", true, "", ""],
+      ["shell", "character varying", true, "", ""],
+      ["home_dir", "character varying", false, "", ""]
+    ],
+    "passkeys": [
+      ["user_id", "character varying", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["passkey_user_id", "character varying", true, "", ""],
+      ["passkey", "character varying", true, "", ""],
+      ["credential_id", "bytea", true, "", ""],
+      ["registered", "bigint", true, "", ""],
+      ["last_used", "bigint", true, "", ""],
+      ["user_verified", "boolean", false, "", ""],
+      ["resident_key", "boolean", false, "", ""],
+      ["aaguid", "bytea", false, "", ""]
+    ],
+    "pictures": [
+      ["id", "character varying", true, "", ""],
+      ["content_type", "character varying", true, "", ""],
+      ["storage", "character varying", true, "", ""],
+      ["data", "bytea", false, "", ""]
+    ],
+    "pwd_exp_mails": [
+      ["user_id", "character varying", true, "", ""],
+      ["mail_sent_ts", "bigint", true, "", ""]
+    ],
+    "recent_passwords": [
+      ["user_id", "character varying", true, "", ""],
+      ["passwords", "character varying", true, "", ""]
+    ],
+    "refinery_schema_history": [
+      ["version", "integer", true, "", ""],
+      ["name", "character varying(255)", false, "", ""],
+      ["applied_on", "character varying(255)", false, "", ""],
+      ["checksum", "character varying(255)", false, "", ""]
+    ],
+    "refresh_tokens": [
+      ["id", "character varying", true, "", ""],
+      ["user_id", "character varying", true, "", ""],
+      ["nbf", "bigint", true, "", ""],
+      ["exp", "bigint", true, "", ""],
+      ["scope", "character varying", false, "", ""],
+      ["is_mfa", "boolean", true, "", ""],
+      ["session_id", "character varying", false, "", ""],
+      ["access_token_jti", "character varying", false, "", ""],
+      ["client_id", "character varying", false, "", ""],
+      ["client_created_micros", "bigint", false, "", ""]
+    ],
+    "refresh_tokens_devices": [
+      ["id", "character varying", true, "", ""],
+      ["device_id", "character varying", true, "", ""],
+      ["user_id", "character varying", true, "", ""],
+      ["nbf", "bigint", true, "", ""],
+      ["exp", "bigint", true, "", ""],
+      ["scope", "character varying", false, "", ""],
+      ["access_token_jti", "character varying", false, "", ""]
+    ],
+    "roles": [
+      ["id", "character varying", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["meta", "bytea", false, "", ""]
+    ],
+    "scopes": [
+      ["id", "character varying", true, "", ""],
+      ["name", "character varying", true, "", ""],
+      ["attr_include_access", "character varying", false, "", ""],
+      ["attr_include_id", "character varying", false, "", ""],
+      ["claims_at_root", "boolean", true, "", ""]
+    ],
+    "sessions": [
+      ["id", "character varying", true, "", ""],
+      ["csrf_token", "character varying", true, "", ""],
+      ["user_id", "character varying", false, "", ""],
+      ["roles", "character varying", false, "", ""],
+      ["groups", "character varying", false, "", ""],
+      ["is_mfa", "boolean", true, "", ""],
+      ["state", "character varying", true, "", ""],
+      ["exp", "bigint", true, "", ""],
+      ["last_seen", "bigint", true, "", ""],
+      ["remote_ip", "character varying", false, "", ""]
+    ],
+    "ssh_auth_keys": [
+      ["pam_uid", "bigint", true, "", ""],
+      ["ts_added", "bigint", true, "", ""],
+      ["expires", "bigint", false, "", ""],
+      ["typ", "character varying", true, "", ""],
+      ["data", "character varying", true, "", ""],
+      ["comment", "character varying", true, "", ""]
+    ],
+    "ssh_auth_keys_used": [
+      ["used_key_hash", "character varying", true, "", ""],
+      ["ts_added", "bigint", true, "", ""]
+    ],
+    "themes": [
+      ["client_id", "character varying", true, "", ""],
+      ["last_update", "bigint", true, "", ""],
+      ["version", "integer", true, "", ""],
+      ["light", "bytea", true, "", ""],
+      ["dark", "bytea", true, "", ""],
+      ["border_radius", "character varying", true, "", ""]
+    ],
+    "tos": [
+      ["ts", "bigint", true, "", ""],
+      ["author", "character varying", true, "", ""],
+      ["is_html", "boolean", true, "", ""],
+      ["opt_until", "bigint", false, "", ""],
+      ["content", "character varying", true, "", ""]
+    ],
+    "tos_user_accept": [
+      ["user_id", "character varying", true, "", ""],
+      ["tos_ts", "bigint", true, "", ""],
+      ["accept_ts", "bigint", true, "", ""],
+      ["location", "character varying", true, "", ""]
+    ],
+    "user_attr_config": [
+      ["name", "character varying", true, "", ""],
+      ["desc", "character varying", false, "", ""],
+      ["default_value", "bytea", false, "", ""],
+      ["typ", "character varying", false, "", ""],
+      ["user_editable", "boolean", true, "", ""]
+    ],
+    "user_attr_values": [
+      ["user_id", "character varying", true, "", ""],
+      ["key", "character varying", true, "", ""],
+      ["value", "bytea", true, "", ""]
+    ],
+    "user_consents": [
+      ["user_id", "character varying", true, "", ""],
+      ["client_id", "character varying", true, "", ""],
+      ["resource", "character varying", true, "", ""],
+      ["scopes", "character varying", true, "", ""],
+      ["content_hash", "character varying", false, "", ""],
+      ["created", "bigint", true, "", ""],
+      ["updated", "bigint", true, "", ""],
+      ["ip", "character varying", true, "", ""],
+      ["user_agent", "character varying", false, "", ""]
+    ],
+    "user_login_states": [
+      ["timestamp", "bigint", true, "", ""],
+      ["user_id", "character varying", true, "", ""],
+      ["client_id", "character varying", true, "", ""],
+      ["session_id", "character varying", false, "", ""]
+    ],
+    "user_revoke": [
+      ["user_id", "character varying", true, "", ""],
+      ["code", "character varying", true, "", ""]
+    ],
+    "users": [
+      ["id", "character varying", true, "", ""],
+      ["email", "character varying", true, "", ""],
+      ["given_name", "character varying", true, "", ""],
+      ["family_name", "character varying", false, "", ""],
+      ["password", "character varying", false, "", ""],
+      ["roles", "character varying", true, "", ""],
+      ["groups", "character varying", false, "", ""],
+      ["enabled", "boolean", true, "", ""],
+      ["email_verified", "boolean", true, "", ""],
+      ["password_expires", "bigint", false, "", ""],
+      ["created_at", "bigint", true, "", ""],
+      ["last_login", "bigint", false, "", ""],
+      ["last_failed_login", "bigint", false, "", ""],
+      ["failed_login_attempts", "bigint", false, "", ""],
+      ["language", "character varying", false, "", ""],
+      ["webauthn_user_id", "character varying", false, "", ""],
+      ["user_expires", "bigint", false, "", ""],
+      ["auth_provider_id", "character varying", false, "", ""],
+      ["federation_uid", "character varying", false, "", ""],
+      ["picture_id", "character varying", false, "", ""]
+    ],
+    "users_values": [
+      ["id", "character varying", true, "", ""],
+      ["birthdate", "character varying", false, "", ""],
+      ["phone", "character varying", false, "", ""],
+      ["street", "character varying", false, "", ""],
+      ["zip", "character varying", false, "", ""],
+      ["city", "character varying", false, "", ""],
+      ["country", "character varying", false, "", ""],
+      ["preferred_username", "character varying", false, "", ""],
+      ["tz", "character varying", false, "", ""]
+    ],
+    "webids": [
+      ["user_id", "character varying", true, "", ""],
+      ["custom_triples", "character varying", false, "", ""],
+      ["expose_email", "boolean", true, "", ""]
+    ]
+  },
+  "sequences": ["pam_groups_id_seq", "pam_users_id_seq"],
+  "constraints": [
+    ["api_keys", "p", "PRIMARY KEY (name)"],
+    [
+      "auth_provider_logos",
+      "f",
+      "FOREIGN KEY (auth_provider_id) REFERENCES auth_providers(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["auth_provider_logos", "p", "PRIMARY KEY (auth_provider_id, res)"],
+    ["auth_providers", "p", "PRIMARY KEY (id)"],
+    [
+      "client_logos",
+      "f",
+      "FOREIGN KEY (client_id) REFERENCES clients(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["client_logos", "p", "PRIMARY KEY (client_id, res)"],
+    ["clients", "p", "PRIMARY KEY (id)"],
+    [
+      "clients_dyn",
+      "f",
+      "FOREIGN KEY (id) REFERENCES clients(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["clients_dyn", "p", "PRIMARY KEY (id)"],
+    [
+      "clients_scim",
+      "f",
+      "FOREIGN KEY (client_id) REFERENCES clients(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["clients_scim", "p", "PRIMARY KEY (client_id)"],
+    ["config", "p", "PRIMARY KEY (id)"],
+    [
+      "devices",
+      "f",
+      "FOREIGN KEY (client_id) REFERENCES clients(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["devices", "p", "PRIMARY KEY (id)"],
+    [
+      "devices",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["email_jobs", "p", "PRIMARY KEY (id)"],
+    ["events", "p", "PRIMARY KEY (id, \"timestamp\")"],
+    [
+      "failed_backchannel_logouts",
+      "f",
+      "FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE"
+    ],
+    ["failed_backchannel_logouts", "p", "PRIMARY KEY (client_id, sub, sid)"],
+    ["failed_scim_tasks", "f", "FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE"],
+    ["failed_scim_tasks", "p", "PRIMARY KEY (client_id, action)"],
+    ["fido_mds_certs", "p", "PRIMARY KEY (hash)"],
+    ["fido_mds_entries", "p", "PRIMARY KEY (aaguid)"],
+    [
+      "fido_mds_entry_certs",
+      "f",
+      "FOREIGN KEY (cert_hash) REFERENCES fido_mds_certs(hash) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "fido_mds_entry_certs",
+      "f",
+      "FOREIGN KEY (aaguid) REFERENCES fido_mds_entries(aaguid) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["fido_mds_entry_certs", "p", "PRIMARY KEY (aaguid, cert_hash)"],
+    ["fido_mds_metadata", "p", "PRIMARY KEY (current_blob_no)"],
+    ["groups", "p", "PRIMARY KEY (id)"],
+    ["issued_tokens", "p", "PRIMARY KEY (jti)"],
+    ["jwks", "p", "PRIMARY KEY (kid)"],
+    ["kv_access", "f", "FOREIGN KEY (ns) REFERENCES kv_ns(ns) ON UPDATE CASCADE ON DELETE CASCADE"],
+    ["kv_access", "p", "PRIMARY KEY (id)"],
+    ["kv_ns", "p", "PRIMARY KEY (ns)"],
+    ["kv_values", "f", "FOREIGN KEY (ns) REFERENCES kv_ns(ns) ON UPDATE CASCADE ON DELETE CASCADE"],
+    ["kv_values", "p", "PRIMARY KEY (ns, key)"],
+    ["login_locations", "p", "PRIMARY KEY (user_id, ip, browser_id)"],
+    [
+      "login_locations",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["magic_links", "p", "PRIMARY KEY (id)"],
+    [
+      "magic_links",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["one_time_password", "p", "PRIMARY KEY (id)"],
+    ["one_time_password", "f", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"],
+    ["pam_groups", "p", "PRIMARY KEY (id)"],
+    ["pam_hosts", "f", "FOREIGN KEY (gid) REFERENCES pam_groups(id)"],
+    ["pam_hosts", "p", "PRIMARY KEY (id)"],
+    ["pam_hosts_aliases", "f", "FOREIGN KEY (host_id) REFERENCES pam_hosts(id) ON DELETE CASCADE"],
+    ["pam_hosts_aliases", "p", "PRIMARY KEY (host_id, alias)"],
+    ["pam_hosts_ips", "f", "FOREIGN KEY (host_id) REFERENCES pam_hosts(id) ON DELETE CASCADE"],
+    ["pam_hosts_ips", "p", "PRIMARY KEY (host_id, ip)"],
+    ["pam_rel_groups_users", "f", "FOREIGN KEY (gid) REFERENCES pam_groups(id) ON DELETE CASCADE"],
+    ["pam_rel_groups_users", "f", "FOREIGN KEY (uid) REFERENCES pam_users(id) ON DELETE CASCADE"],
+    ["pam_rel_groups_users", "p", "PRIMARY KEY (gid, uid)"],
+    ["pam_users", "f", "FOREIGN KEY (gid) REFERENCES pam_groups(id)"],
+    ["pam_users", "p", "PRIMARY KEY (id)"],
+    [
+      "pam_users",
+      "f",
+      "FOREIGN KEY (email) REFERENCES users(email) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "passkeys",
+      "f",
+      "FOREIGN KEY (aaguid) REFERENCES fido_mds_entries(aaguid) ON UPDATE CASCADE ON DELETE SET NULL"
+    ],
+    ["passkeys", "p", "PRIMARY KEY (user_id, name)"],
+    [
+      "passkeys",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "passkeys",
+      "f",
+      "FOREIGN KEY (passkey_user_id) REFERENCES users(webauthn_user_id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["pictures", "p", "PRIMARY KEY (id)"],
+    ["pwd_exp_mails", "p", "PRIMARY KEY (user_id)"],
+    ["pwd_exp_mails", "f", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"],
+    ["recent_passwords", "p", "PRIMARY KEY (user_id)"],
+    [
+      "recent_passwords",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["refinery_schema_history", "p", "PRIMARY KEY (version)"],
+    ["refresh_tokens", "p", "PRIMARY KEY (id)"],
+    [
+      "refresh_tokens",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "refresh_tokens_devices",
+      "f",
+      "FOREIGN KEY (device_id) REFERENCES devices(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["refresh_tokens_devices", "p", "PRIMARY KEY (id)"],
+    [
+      "refresh_tokens_devices",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["roles", "p", "PRIMARY KEY (id)"],
+    ["scopes", "p", "PRIMARY KEY (id)"],
+    ["sessions", "p", "PRIMARY KEY (id)"],
+    [
+      "sessions",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "ssh_auth_keys",
+      "f",
+      "FOREIGN KEY (pam_uid) REFERENCES pam_users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["ssh_auth_keys", "p", "PRIMARY KEY (pam_uid, ts_added)"],
+    ["ssh_auth_keys_used", "p", "PRIMARY KEY (used_key_hash)"],
+    [
+      "themes",
+      "f",
+      "FOREIGN KEY (client_id) REFERENCES clients(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["themes", "p", "PRIMARY KEY (client_id)"],
+    ["tos", "p", "PRIMARY KEY (ts)"],
+    ["tos_user_accept", "p", "PRIMARY KEY (user_id, tos_ts)"],
+    [
+      "tos_user_accept",
+      "f",
+      "FOREIGN KEY (tos_ts) REFERENCES tos(ts) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "tos_user_accept",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["user_attr_config", "p", "PRIMARY KEY (name)"],
+    [
+      "user_attr_values",
+      "f",
+      "FOREIGN KEY (key) REFERENCES user_attr_config(name) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["user_attr_values", "p", "PRIMARY KEY (user_id, key)"],
+    [
+      "user_attr_values",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["user_consents", "p", "PRIMARY KEY (user_id, client_id, resource)"],
+    [
+      "user_consents",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["user_login_states", "f", "FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE RESTRICT"],
+    ["user_login_states", "p", "PRIMARY KEY (\"timestamp\", user_id)"],
+    ["user_login_states", "f", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT"],
+    ["user_revoke", "p", "PRIMARY KEY (user_id)"],
+    [
+      "user_revoke",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    [
+      "users",
+      "f",
+      "FOREIGN KEY (auth_provider_id) REFERENCES auth_providers(id) ON UPDATE CASCADE ON DELETE SET NULL"
+    ],
+    ["users", "u", "UNIQUE (email)"],
+    ["users", "u", "UNIQUE (auth_provider_id, federation_uid)"],
+    ["users", "p", "PRIMARY KEY (id)"],
+    ["users", "u", "UNIQUE (webauthn_user_id)"],
+    ["users_values", "p", "PRIMARY KEY (id)"],
+    [
+      "users_values",
+      "f",
+      "FOREIGN KEY (id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ],
+    ["webids", "p", "PRIMARY KEY (user_id)"],
+    [
+      "webids",
+      "f",
+      "FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE"
+    ]
+  ]
+}

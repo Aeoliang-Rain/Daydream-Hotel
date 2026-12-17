@@ -92,6 +92,33 @@ pub(crate) async fn function_contract(t: &Transaction<'_>, app: Uuid, db: &Value
     registered(t, app, db["id"].as_str().ok_or(BAD)?, &shape).await
 }
 
+pub(crate) async fn advance_private(
+    t: &Transaction<'_>,
+    app: Uuid,
+    db: &Value,
+    old: Option<i64>,
+) -> Res<()> {
+    if !db["schema"].is_object() {
+        return Ok(());
+    }
+    let mut previous = db.clone();
+    if let Some(prior) = old {
+        previous["privacy"]["revision"] = json!(prior);
+    } else {
+        previous["classification"] = json!("ordinary");
+        previous["privacy"] = Value::Null;
+    }
+    let previous_shape = contract(&previous)?.0;
+    let new_shape = contract(db)?.0;
+    let name = db["id"].as_str().ok_or(BAD)?;
+    t.execute(
+        "UPDATE managed_contract SET shape=$3 WHERE dream=$1 AND resource=$2 AND shape=$4",
+        &[&app, &name, &new_shape, &previous_shape],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn registered(t: &Transaction<'_>, app: Uuid, db: &str, shape: &str) -> Res<()> {
     t.query_opt(
         "SELECT 1 FROM managed_contract WHERE dream=$1 AND resource=$2 AND shape=$3 FOR SHARE",
@@ -244,6 +271,24 @@ pub(crate) async fn run(
     m: &Value,
     data: &Value,
 ) -> Res<Value> {
+    let db = data["resource"].as_str().ok_or(BAD)?;
+    let resource = m["resources"]
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["id"] == db && r["schema"].is_object()))
+        .ok_or(DENY)?;
+    direct_access(resource)?;
+    authorized(t, uid, app, epoch, m, data).await
+}
+
+// Private object reads reach this function only through the hotel gate.
+pub(crate) async fn authorized(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    epoch: i64,
+    m: &Value,
+    data: &Value,
+) -> Res<Value> {
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
@@ -255,7 +300,9 @@ pub(crate) async fn run(
         .as_array()
         .and_then(|a| a.iter().find(|r| r["id"] == db && r["schema"].is_object()))
         .ok_or(DENY)?;
-    direct_access(resource)?;
+    if resource["access"] != "owner" {
+        return Err(DENY);
+    }
     let (shape, schema) = contract(resource)?;
     registered(t, app, db, &shape).await?;
     let member: Uuid = t

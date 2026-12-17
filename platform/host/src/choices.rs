@@ -53,9 +53,27 @@ impl Choices {
             self.pending = None;
         }
     }
+    pub(super) fn allows_private(&self) -> bool {
+        self.privacy
+    }
     pub(super) fn status(&self, cloud: bool) -> Value {
         json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.device,
           "pending":self.pending.is_some_and(|(_,until)|until>Instant::now())})
+    }
+}
+pub(super) fn private(summary: &str) -> i32 {
+    #[cfg(windows)]
+    {
+        dialog::private(summary)
+    }
+    #[cfg(target_os = "android")]
+    {
+        super::android::private(summary).unwrap_or_default()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        let _ = summary;
+        0
     }
 }
 pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut Value) {
@@ -151,7 +169,11 @@ mod dialog {
             }
             self.word(id);
             self.word(0xffff);
-            self.word(if id == 100 { 0x82 } else { 0x80 });
+            self.word(match id {
+                100 => 0x82,
+                105 => 0x81,
+                _ => 0x80,
+            });
             self.text(title);
             self.word(0);
         }
@@ -224,6 +246,97 @@ mod dialog {
             }
         }
         1
+    }
+    unsafe extern "system" fn private_event(
+        window: HWND,
+        msg: u32,
+        param: WPARAM,
+        _: LPARAM,
+    ) -> isize {
+        // SAFETY: only the native dialog's own controls may complete a read.
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    if SetTimer(Some(window), 1, 110000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                    }
+                    return 1;
+                }
+                WM_CLOSE | WM_TIMER => {
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND => {
+                    let id = param.0 & 0xffff;
+                    if id == 2 {
+                        let _ = EndDialog(window, 0);
+                    } else if (201..=203).contains(&id) {
+                        let _ = EndDialog(window, (id - 200) as isize);
+                    } else {
+                        return 0;
+                    }
+                }
+                _ => return 0,
+            }
+        }
+        1
+    }
+    pub(super) fn private(summary: &str) -> i32 {
+        present(summary, Some(private_event), 0)
+    }
+    fn present(summary: &str, handler: DLGPROC, init: isize) -> i32 {
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [4, 0, 0, 338, 226, 0, 0] {
+            t.word(n)
+        }
+        t.text("白日梦酒店 · 即将读取本地隐私数据");
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(
+            105,
+            [12, 10, 314, 165],
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            &summary.replace('\n', "\r\n"),
+        );
+        for (i, title) in ["单次", "本次运行（前端）", "不再问（后端）"]
+            .into_iter()
+            .enumerate()
+        {
+            t.control(
+                201 + i as u16,
+                [12 + 107 * i as u16, 186, 100, 26],
+                WS_TABSTOP.0,
+                title,
+            );
+        }
+        // SAFETY: aligned template, valid until the synchronous dialog exits.
+        let choice = unsafe {
+            DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(init))
+        };
+        if (1..=3).contains(&choice) {
+            choice as i32
+        } else {
+            0
+        }
+    }
+    #[test]
+    fn local_privacy_has_no_automatic_affirmative_default() {
+        unsafe extern "system" fn verify(w: HWND, m: u32, p: WPARAM, l: LPARAM) -> isize {
+            // SAFETY: test closes the just-created dialog before display.
+            unsafe {
+                if m == WM_INITDIALOG {
+                    return private_event(w, WM_COMMAND, WPARAM(l.0 as usize), LPARAM(0));
+                }
+                private_event(w, m, p, l)
+            }
+        }
+        for id in [2, 201, 202, 203] {
+            assert_eq!(
+                present("样例", Some(verify), id),
+                if id == 2 { 0 } else { id as i32 - 200 }
+            );
+        }
     }
     pub(super) fn show(summary: &str) -> i32 {
         open(summary, Some(events), 0)

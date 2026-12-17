@@ -21,7 +21,9 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
+import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
 
 const { TRANSFER_TEST_URL: base, TRANSFER_TEST_DISPOSABLE } = process.env;
 assert.equal(TRANSFER_TEST_DISPOSABLE, "isolated");
@@ -60,6 +62,12 @@ const input = {
   hotel: { schema: "public" },
   rauthy: { schema: "public", persistent: ["people"], transient: ["sessions"] },
 };
+const services = process.env.TRANSFER_SERVICE_PROFILES === "1";
+if (services) {
+  for (const [name, profile] of Object.entries(profiles))
+    input[name] = { schema: "public", profile };
+}
+const forgeHook = services ? process.execPath : undefined;
 const common = {
   permit,
   instance,
@@ -90,9 +98,10 @@ function approve(scope, extra = {}) {
   save(permit, p);
   return p;
 }
-function run(scope, env, expected = "") {
-  const result = spawnSync(root, [scope, scope === "keygen" ? key : config], {
+function run(scope, env, expected = "", path = config) {
+  const result = spawnSync(root, [scope, scope === "keygen" ? key : path], {
     env,
+    cwd: work,
     encoding: "utf8",
     timeout: 120000,
     windowsHide: true,
@@ -125,7 +134,7 @@ const using = async (baseUrl, name, empty) => {
   save(join(env.FILE_ROOT, "daydream.volume"), instance);
   const clients = {};
   const conn = await pgClient(baseUrl);
-  for (const scope of ["hotel", "rauthy"]) {
+  for (const scope of Object.keys(input)) {
     const dbname = `${prefix}_${name}_${scope}`;
     await conn.query(`CREATE DATABASE ${dbname}`);
     const url = new URL(baseUrl);
@@ -139,6 +148,8 @@ const using = async (baseUrl, name, empty) => {
         await db.query(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"));
       }
       if (empty) await db.query("DELETE FROM sdk_policy; DELETE FROM managed_policy");
+    } else if (services) {
+      await tables(db, scope, empty);
     } else {
       await db.query(
         "CREATE TABLE people(id serial PRIMARY KEY, username text NOT NULL);CREATE TABLE sessions(id text PRIMARY KEY)",
@@ -162,6 +173,7 @@ function fixtures() {
   save(join(assets, "legal/versions.json"), { terms: "0.2.1" });
   save(join(assets, "templates/deployment.json"), { channel });
   save(join(assets, "keys/rauthy.key"), randomBytes(32));
+  if (services) assetsForProfiles(work, assets, save);
   const builder = generateKeyPairSync("ed25519").privateKey;
   save(
     join(assets, "keys/builder.seed"),
@@ -296,6 +308,11 @@ async function pressure(src, backup, blob) {
     await src.hotel.query("ROLLBACK");
   }
   await src.hotel.query("BEGIN; LOCK TABLE attachment IN ROW EXCLUSIVE MODE NOWAIT; ROLLBACK");
+  if (services) {
+    await src.rauthy.query("ALTER TABLE users ADD COLUMN unclassified text");
+    await denied("column-drift", "SERVICE_SCHEMA_CHANGED");
+    await src.rauthy.query("ALTER TABLE users DROP COLUMN unclassified");
+  }
   const signing = join(assets, "keys/builder.seed");
   renameSync(signing, `${signing}.off`);
   try {
@@ -316,6 +333,7 @@ async function pressure(src, backup, blob) {
   save(config, backup);
   approve("backup");
   const job = spawn(root, ["backup", config], {
+    cwd: work,
     env: src.env,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -348,14 +366,22 @@ async function pressure(src, backup, blob) {
   console.log("Concurrent transactions", writes);
   return JSON.parse(output);
 }
-async function gateway(env, id, disable = false) {
+async function gateway(env, id, disable = false, operation = null) {
   const ticket = randomBytes(32).toString("base64url");
   const ticketHash = hash(ticket);
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const device = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
   const deviceKey = join(work, "device.pub");
   save(deviceKey, device);
-  const { generation } = approve("serve", { package: id, ticketHash, deviceHash: hash(device) });
+  const action = operation?.target ? "restore" : operation ? "backup" : "serve";
+  const transport = operation ? join(work, "service.json") : null;
+  const { generation } = approve(action, {
+    package: id,
+    ticketHash,
+    deviceHash: hash(device),
+    ...(operation?.target ? { target, restrictionsHash: hash(readFileSync(witness)) } : {}),
+  });
+  if (operation) save(transport, operation);
   const tmp = createServer();
   await new Promise((ok) => tmp.listen(0, "127.0.0.1", ok));
   const port = tmp.address().port;
@@ -363,15 +389,19 @@ async function gateway(env, id, disable = false) {
   save(config, {
     permit,
     instance,
-    package: archive,
+    package: operation?.package ?? archive,
+    ...(operation ? { action, operation: transport } : {}),
     authority: common.authority,
     deviceKey,
     ticketHash,
     port,
-    hotelSchema: "public",
+    hotelSchema: operation?.databases.hotel.schema ?? "public",
   });
+  const centralPolicy = join(work, "master-transfer-policy.json");
+  save(centralPolicy, policy);
   const proc = spawn(root, ["serve", config], {
-    env,
+    cwd: work,
+    env: { ...env, TRANSFER_POLICY_PATH: centralPolicy },
     windowsHide: true,
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -394,7 +424,7 @@ async function gateway(env, id, disable = false) {
       }
     }
     assert(ready, `gateway startup ${failure}`);
-    function request(path, method = "GET", nonce = uuid()) {
+    function request(path, method = "GET", nonce = uuid(), body = undefined) {
       const ts = now();
       const payload = [
         "daydream/transfer/request/1",
@@ -409,6 +439,7 @@ async function gateway(env, id, disable = false) {
       const signature = sign(null, Buffer.from(payload), privateKey).toString("base64url");
       return fetch(url + path, {
         method,
+        body,
         headers: {
           Authorization: `Bearer ${ticket}`,
           "X-Transfer-Nonce": nonce,
@@ -416,6 +447,98 @@ async function gateway(env, id, disable = false) {
           "X-Transfer-Signature": signature,
         },
       });
+    }
+    if (operation && process.env.TRANSFER_WINDOWS_TEST) {
+      assert.equal(process.platform, "win32");
+      save(join(work, "device-test.pk8"), privateKey.export({ type: "pkcs8", format: "der" }));
+      save(join(work, "device-test.json"), {
+        action,
+        instance,
+        actor,
+        package: id,
+        generation,
+        gateway: port,
+        ticket,
+        device: device.toString("base64url"),
+        target: operation.target,
+        authority: readFileSync(common.authority).toString("base64url"),
+        expiresAt: read(permit).expiresAt,
+      });
+      const result = spawnSync(
+        "python",
+        ["-I", fileURLToPath(new URL("./ssh-fixture.py", import.meta.url)), work],
+        {
+          windowsHide: true,
+          encoding: "utf8",
+          timeout: 170000,
+          env: process.env,
+        },
+      );
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, /1 passed/);
+      for (let i = 0; i < 80 && proc.exitCode === null; i++) await pause(50);
+      assert.equal(proc.exitCode, 0, failure);
+      const receipt = read(join(work, `${generation}.receipt`));
+      assert.equal(receipt.success, true);
+      console.log("Windows OpenSSH tunnel, wrong key denied, reconnect, receipt OK", action);
+      return receipt.summary;
+    }
+    if (operation) {
+      const query = async () => {
+        const response = await request("/v1/status");
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const before = await query();
+      assert.equal(before.phase, "waiting");
+      assert.equal(before.actor, actor);
+      assert.equal(before.action, action);
+      assert.equal(before.package, id);
+      assert.equal((await request(index)).status, 403);
+      if (action === "restore") {
+        const raw = readFileSync(join(archive, "index.json"));
+        const send = () => request(index, "PUT", uuid(), raw);
+        const incoming = (await (await send()).json()).received;
+        assert.equal(incoming.length, 0);
+        assert.equal((await request("/v1/start", "POST")).status, 422);
+        const ids = Object.keys(JSON.parse(raw).index.blocks);
+        const replayed = ids[0];
+        const put = (key, body) => request(`/v1/blocks/${key}`, "PUT", uuid(), body);
+        assert.equal((await put(replayed, Buffer.alloc(1))).status, 422);
+        for (const block of ids) {
+          const r = await put(block, readFileSync(join(archive, "blocks", block)));
+          assert.equal(r.status, 200);
+          if (block === replayed) {
+            assert.deepEqual((await (await send()).json()).received, [replayed]);
+          }
+        }
+        assert.equal((await (await send()).json()).received.length, ids.length);
+      }
+      assert.equal((await request("/v1/start", "POST")).status, 200);
+      let state;
+      for (let i = 0; i < 900; i++) {
+        state = await query();
+        if (state.phase !== "working") break;
+        await pause(100);
+      }
+      assert.equal(state.phase, "complete", state.error ?? failure);
+      assert.equal(state.result.package, id);
+      assert.equal(state.result.checkpoints, 5);
+      assert.equal((await request("/v1/start", "POST")).status, 200);
+      if (action === "backup") {
+        const output = await request(index);
+        assert.equal(output.status, 200);
+        const raw = await output.json();
+        for (const block of Object.keys(raw.index.blocks)) {
+          const r = await request(`/v1/blocks/${block}`);
+          assert.equal(hash(Buffer.from(await r.arrayBuffer())), block);
+        }
+      }
+      assert.equal((await request("/v1/finish", "POST")).status, 204);
+      for (let i = 0; i < 80 && proc.exitCode === null; i++) await pause(50);
+      assert.equal(proc.exitCode, 0, failure);
+      console.log("Approved remote", action, "verified plus idempotent restart, complete receipt");
+      return state.result;
     }
     const nonce = uuid();
     const res = await request(index, "GET", nonce);
@@ -427,7 +550,8 @@ async function gateway(env, id, disable = false) {
       assert.equal(hash(Buffer.from(await b.arrayBuffer())), id);
     }
     if (disable) {
-      save(policyFile, { ...policy, enabled: false });
+      save(centralPolicy, { ...policy, enabled: false });
+      assert.equal(read(policyFile).enabled, true);
     } else {
       assert.equal((await request("/v1/cancel", "POST")).status, 204);
     }
@@ -438,7 +562,8 @@ async function gateway(env, id, disable = false) {
     if (disable) {
       policy.epoch = uuid();
       save(policyFile, policy);
-      run("serve", env, "TRANSFER_DISABLED");
+      save(centralPolicy, policy);
+      run("serve", { ...env, TRANSFER_POLICY_PATH: centralPolicy }, "TRANSFER_DISABLED");
       console.log("Disable rejects in-flight ticket and old epoch after re-enable");
     } else console.log("Gateway ticket, device, replay, block digests and cancellation OK");
   } finally {
@@ -478,7 +603,13 @@ try {
   await storageSide(src, "source-s3");
   await storageSide(dest, "target-s3");
   console.log("Cross-backend", src.env.FILE_BACKEND, "to", dest.env.FILE_BACKEND);
-  const backup = { ...common, databases: input, assets, signing: join(key, "source.pk8") };
+  const backup = {
+    ...common,
+    databases: input,
+    assets,
+    forgeHook,
+    signing: join(key, "source.pk8"),
+  };
   save(config, backup);
   approve("backup");
   run("backup", src.env, "TRANSFER_DISABLED");
@@ -498,11 +629,61 @@ try {
     exported.freezeMs,
     "ms",
   );
+  const sshBlob = () =>
+    Buffer.concat([
+      Buffer.from("0000000b7373682d6564323535313900000020", "hex"),
+      randomBytes(32),
+    ]).toString("base64");
+  const paired = join(work, "pairing");
+  mkdirSync(paired);
+  const approveJob = join(paired, "job.json");
+  const destPermit = join(paired, "permit.json");
+  const outputDir = join(paired, "unused");
+  const devicePair = generateKeyPairSync("ed25519");
+  const approvedDevice = devicePair.publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+  save(approveJob, { ...backup, permit: destPermit, package: outputDir });
+  const approvalRequest = {
+    action: "backup",
+    instance,
+    actor,
+    epoch: policy.epoch,
+    expiresAt: now() + 90,
+    package: outputDir,
+    authority: common.authority,
+    operation: approveJob,
+    hotelSchema: "public",
+    host: "lab.example",
+    port: 22,
+    user: "backup",
+    gateway: 9029,
+    hostKey: sshBlob(),
+    identity: sshBlob(),
+    device: approvedDevice.toString("base64url"),
+  };
+  save(join(paired, "approval.json"), approvalRequest);
+  run("issue", src.env, "TRANSFER_DISABLED", join(paired, "approval.json"));
+  assert.equal(existsSync(destPermit), false);
+  save(join(paired, "transfer-policy.json"), policy);
+  save(join(paired, "approval.json"), { ...approvalRequest, actor: uuid() });
+  run("issue", src.env, "OPERATOR_REQUIRED", join(paired, "approval.json"));
+  save(join(paired, "approval.json"), approvalRequest);
+  const issued = run("issue", src.env, "", join(paired, "approval.json"));
+  const issuedPermit = read(destPermit);
+  const windows = read(join(paired, "windows.json"));
+  assert.equal(windows.generation, issued.generation);
+  assert.equal(windows.package, issued.package);
+  assert.equal(hash(windows.ticket), issuedPermit.ticketHash);
+  assert.equal(hash(approvedDevice), issuedPermit.deviceHash);
+  assert.equal(read(join(paired, "serve.json")).ticketHash, issuedPermit.ticketHash);
+  run("issue", src.env, "FILESYSTEM_ERROR", join(paired, "approval.json"));
+  console.log("Manual issuance denied by default, operator, device, no replacement OK");
   await gateway(src.env, exported.package);
   await gateway(src.env, exported.package, true);
-  save(config, { ...backup, package: secondary, previous: archive });
-  approve("backup");
-  const incremental = run("backup", src.env);
+  const incremental = await gateway(src.env, uuid(), false, {
+    ...backup,
+    package: secondary,
+    previous: archive,
+  });
   assert(incremental.reusedBytes > 0);
   console.log("Reused ciphertext bytes", incremental.reusedBytes);
   const index = read(join(archive, "index.json"));
@@ -532,6 +713,7 @@ try {
     instance,
     permit,
     package: witness,
+    forgeHook,
     signing: join(key, "restrictions.pk8"),
     databases: input,
   });
@@ -548,7 +730,9 @@ try {
     ...common,
     witness,
     witnessKey: join(key, "restrictions.pub"),
-    databases: { hotel: { schema }, rauthy: { ...input.rauthy, schema } },
+    databases: Object.fromEntries(
+      Object.entries(input).map(([name, cfg]) => [name, { ...cfg, schema }]),
+    ),
     target,
     assets: quarantine,
   };
@@ -576,14 +760,16 @@ try {
   renameSync(secondary, `${secondary}-disconnected`);
   // Explicitly disable the source databases and close our own query handles.
   const maintenance = await pgClient(base);
-  for (const db of [src.hotel, src.rauthy]) {
+  for (const db of Object.keys(input).map((name) => src[name])) {
     const name = (await db.query("SELECT current_database() AS name")).rows[0].name;
     assert(name.startsWith(`${prefix}_source_`));
     await maintenance.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS false`);
     await db.end();
   }
-  approve("restore", approval);
-  const restored = run("restore", dest.env);
+  const restored = await gateway(dest.env, exported.package, false, {
+    ...restore,
+    package: join(work, "staged"),
+  });
   assert.equal(restored.quarantined, true);
   assert.equal(restored.checkpoints, 5);
   for (const o of [original, thumb])
@@ -593,7 +779,8 @@ try {
   assert.equal((await dest.hotel.query("SELECT * FROM device_challenge")).rowCount, 0);
   assert.equal((await dest.hotel.query("SELECT * FROM restore_review")).rowCount, 0);
   assert.equal((await dest.rauthy.query("SELECT * FROM sessions")).rowCount, 0);
-  assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);
+  if (services) await verifyProfiles(work, dest, quarantine);
+  else assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);
   assert(existsSync(join(quarantine, "RESTORED-QUARANTINED.json")));
   approve("restore", approval);
   save(config, { ...restore, assets: join(work, "retry") });

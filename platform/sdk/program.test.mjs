@@ -7,10 +7,46 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { compileProject, verifyProject } from "./bin/daydream.mjs";
 import { verifyProgram } from "./dist/program.js";
+import { selectSurface, surfaceFailures, windowPolicy } from "./dist/windows.js";
 
 const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
 const sample = fileURLToPath(new URL("../examples/manual/", import.meta.url));
 const read = (name) => JSON.parse(readFileSync(sample + name, "utf8"));
+
+test("window policy matches shape and platform independently of width, retains fallbacks", () => {
+  const r = {
+    ...read("manifest.json").requirements,
+    windowRules: [
+      { platform: "windows", device: "desktop", windows: ["split", "window"], preferred: "window" },
+      { platform: "web", device: "desktop", windows: ["fullscreen"] },
+    ],
+  };
+  const full = { width: 1040, height: 800 };
+  const env = {
+    ...full,
+    platform: "windows",
+    device: "desktop",
+    mode: "split",
+    input: ["pointer"],
+  };
+  const spaces = { split: { width: 400, height: 500 }, fullscreen: full, window: full };
+  assert.equal(selectSurface(r, env, spaces).mode, "window");
+  assert.equal(selectSurface(r, env, spaces, "split").mode, "split");
+  assert.equal(selectSurface(r, env, { ...spaces, window: undefined }).mode, "split");
+  assert.equal(selectSurface(r, { ...env, platform: "web" }, spaces).mode, "fullscreen");
+  assert.equal(selectSurface(r, { ...env, device: "phone" }, spaces).mode, "fullscreen");
+  assert.equal(selectSurface(r, { ...env, device: "tablet" }, spaces).mode, "split");
+  assert.equal(
+    selectSurface(r, { ...env, device: "tablet", height: 1100 }, spaces).mode,
+    "fullscreen",
+  );
+  assert.equal(selectSurface({ ...r, inputAny: ["touch", "pen"] }, env, spaces).mode, undefined);
+  assert.deepEqual(
+    surfaceFailures({ ...r, inputAny: ["touch", "pen"] }, { ...env, input: ["pen"], width: 150 }),
+    ["SIZE"],
+  );
+  assert.deepEqual(windowPolicy(r, { ...env, device: "phone" }).allowed, ["fullscreen"]);
+});
 
 test("compile the standalone project, verify the whole combination and reject substitutions", async () => {
   const { pkg, report } = await compileProject(sample, web("esbuild"));
@@ -57,6 +93,23 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   put("shared/view.ts", "export {readFile as view} from 'node:fs'");
   await assert.rejects(build(), /UNDECLARED_IMPORT/);
   put("shared/view.ts", "export function view(){return 42}");
+  const rule = {
+    platform: "windows",
+    device: "desktop",
+    windows: ["window", "split"],
+    preferred: "split",
+  };
+  for (const windowRules of [
+    [rule, rule],
+    [{ ...rule, preferred: "fullscreen" }],
+    [{ ...rule, device: "phone" }],
+    [{ ...rule, platform: "other" }],
+  ]) {
+    put("manifest.json", { ...m, requirements: { ...m.requirements, windowRules } });
+    await assert.rejects(build(), /WINDOW_RULES/);
+  }
+  put("manifest.json", { ...m, requirements: { ...m.requirements, windowRules: [rule] } });
+  assert.deepEqual((await build()).pkg.requirements.windowRules, [rule]);
   m.resources.push({
     id: "private",
     classification: "private",

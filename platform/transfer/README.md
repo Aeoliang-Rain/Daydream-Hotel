@@ -7,7 +7,7 @@
 1. 在受控离线环境运行 `hotel-transfer keygen /absolute/new-directory`。将 `recovery.key` 另存到独立保管处，导出和校验期间按需挂载。`source.pk8` 仅供源端签名。`restrictions.pk8` 由独立限制证明签发流程持有。分别把 `source.pub` 和 `restrictions.pub` 的可信副本交给目标管理员，核对指纹。前两种公钥均为 32 字节原始值。不要从待恢复包读取可信公钥。
 2. 为操作准备独占目录、绝对路径、只允许所有者访问的配置、票据、密钥和公钥。Linux 用 `0700` 目录与 `0600` 文件。密钥、连接串和票据不放在命令行或日志中。用服务管理器注入 `MIGRATE_HOTEL_DATABASE_URL`、`MIGRATE_RAUTHY_DATABASE_URL` 和启用时的 `MIGRATE_FORGEJO_DATABASE_URL`。只接受服务器本机 PostgreSQL 回环地址或 Unix 套接字。禁止环境间共享写入凭据。
 3. 本地存储配置 `FILE_BACKEND=local` 与绝对 `FILE_ROOT`，卷根的 `daydream.volume` 内容为实例 UUID。S3 设置 `FILE_BACKEND=s3` 与 `FILE_S3_ENDPOINT`、`FILE_S3_BUCKET`、`FILE_S3_PREFIX`、`FILE_S3_REGION`、`FILE_S3_ACCESS_KEY`、`FILE_S3_SECRET_KEY`。每次恢复使用全新隔离目录或前缀。禁止让目标凭据访问源存储，工具还会拒绝同一存储指纹。
-4. 为对应发布版审核 `databases` 映射。`hotel` 只填 `schema`。`rauthy` 和可选 `forgejo` 各填 `schema` 与两份完整的表名数组 `persistent`、`transient`。逐表确认用户、凭据绑定、权限、许可、社区内容及撤销记录，划出会话、令牌、密钥缓存、队列和临时确认。混放长期和短期秘密的表需先提供经过脱敏验证的适配。缺表、未分类、新表、分区表、外部表或循环依赖等不受支持的情况会拒绝操作。测试中的 people 和 sessions 是合成样本，不能当真实 Rauthy 清单。数据库账号需要读表、锁表和核查权限的能力，目标另需写隔离表及设置序列的权限。
+4. 为对应发布版审核 `databases` 映射。`hotel` 只填 `schema`。Rauthy 与可选 Forgejo 优先用下文对应版本的 `profile`。其他实现需单独评审并填写 `schema` 及两份完整的表名数组 `persistent`、`transient`。逐表确认用户、凭据绑定、权限、许可、社区内容及撤销记录，划出会话、令牌、密钥缓存、队列和临时确认。混放长期和短期秘密的表需先提供经过脱敏验证的适配。缺表、未分类、新表、分区表、外部表或循环依赖等不受支持的情况会拒绝操作。测试中的 people 和 sessions 是合成样本，不能当真实 Rauthy 清单。数据库账号需要读表、锁表和核查权限的能力，目标另需写隔离表及设置序列的权限。
 5. 在独立只读资产目录内准备以下内容。不要用开发目录、整机配置、运行中可写的仓库目录或符号链接。检查模板及附带文件的内容，文件名检查无法识别随意命名的秘密。
 
 | 路径 | 内容 |
@@ -18,11 +18,11 @@
 | `keys/` | 原始 32 字节 builder.seed、必要的 rauthy.key，启用时附 forgejo.key。按需附 data-keys.json 保存数据加密密钥版本。禁止导出终端私钥、备份签名和恢复材料。 |
 | `forgejo/` | 仅启用 Forgejo 时提供 repositories、lfs、attachments，同一时点的完整仓库及对象。 |
 
-启用 Forgejo 时配置受信的绝对路径 `forgeHook`，工具以空环境、无标准输入调用 `pause <generation>` 和 `resume <generation>`。前者排空任务、暂停写入并挂载只读文件系统快照，后者恢复写入并保留挂载到导出结束。每次调用须在 3 秒内完成。部署方应实现幂等和独立的 30 秒超时解锁，即使导出进程崩溃也能解冻。上线前用实际版本演练，不满足即保持关闭。
+启用 Forgejo 时配置受信的绝对路径 `forgeHook`，工具清空环境变量并关闭标准输入（Windows 仅保留系统目录变量），然后调用 `pause <generation>` 和 `resume <generation>`。前者排空任务、暂停写入并挂载只读文件系统快照，后者恢复写入并保留挂载到导出结束。每次调用须在 3 秒内完成。部署方应实现幂等和独立的 30 秒超时解锁，即使导出进程崩溃也能解冻。上线前用实际版本演练，不满足即保持关闭。
 
 ## 授权与审计
 
-在 `permit` 同目录创建 `transfer-policy.json`。下方仅示意字段，UUID 每次重新生成。
+生产服务管理器为同一酒店的所有操作固定设置 `TRANSFER_POLICY_PATH`，指向同一受保护策略文件的绝对路径。统一停用该策略并轮换 epoch 可阻断全实例所有在途及新任务。本地单目录演练未设置该变量时才使用 `permit` 同目录的 `transfer-policy.json`。下方仅示意字段，UUID 每次重新生成。
 
 ```json
 {
@@ -56,3 +56,63 @@
 ## 专项演练
 
 在独立测试机准备全新可丢弃的本机 PostgreSQL、已安装依赖的工作区和仅用于此次测试的临时目录。设置 `TRANSFER_TEST_DISPOSABLE=isolated` 与 `TRANSFER_TEST_URL` 指向回环地址上的测试集群 postgres 库，账号须能创建数据库。运行 `node platform/transfer/check.mjs <hotel-transfer 绝对路径>`。分别设置 `TRANSFER_STORAGE=source-s3` 与 `target-s3`，覆盖本地和 S3 两个方向。CI 产物须传同构建的 `HOTEL_REVISION` 与 `HOTEL_CHANNEL`。结束后销毁专属集群与测试目录。样本使用合成身份表与回环 S3 接口，实际 Rauthy、Forgejo、对象存储权限、百 GiB 千兆网络接管和再切流须另行演练。
+
+## Windows 后台实际操作
+
+1. 仅 Windows 原生白日梦酒店后台提供此入口。备份时先登录对应酒店的管理员账号。源酒店已离线时，在后台登录前展开「异机备份与接管」，只能使用目标机独立恢复授权和本地验包。Android 与普通浏览器不提供传输端点。
+2. 在 Windows 后台查看设备公钥，交给管理员独立核对。私钥由 Windows 当前用户的 DPAPI 保护，稳定版与预览版分开。Windows 须安装系统 OpenSSH 客户端，提前将专用 SSH 身份加入该用户的 ssh-agent。将相应公钥授权给服务器上仅限转发的专用账号。SSH 登录公钥、服务器公钥和应用设备公钥用途各自独立。
+3. 服务器管理员在可信环境重新验证身份，为每次动作创建受保护的新目录，放入 `approval.json`。生产环境沿用统一策略文件，单目录演练同时放入 `transfer-policy.json`。手动发起新导出或隔离恢复时另备 `job.json`，对应上文 backup 或 restore 配置。`job.json` 中的 `permit` 须指向本目录尚未创建的 `permit.json`，`package` 与下方同一绝对路径。策略必须同时允许 `serve` 和本次动作，源端再次核验酒店管理员身份。
+4. 在服务器本机执行 `hotel-transfer issue /srv/approval/current/approval.json`。检查返回的授权编号、包编号、SSH 与源签名指纹，另行传递指纹。工具独占创建 `device.pub`、`permit.json`、`serve.json` 和含短期秘密的 `windows.json`。只有最后一份通过受控渠道交给接收人，禁止发给 AI 或粘贴到聊天。不要把这些文件放入资产目录。部分失败时撤销该目录的授权或停用策略，改用全新审批目录。
+5. 运行 `hotel-transfer serve /srv/approval/current/serve.json`。Windows 后台选择「添加服务器授权」，用原生选择器打开 `windows.json`，粘贴从独立渠道核对的 SSH 指纹，选择本机保存目录或待恢复的副本目录。再在原生确认框核对来源、目标、操作人、签名指纹和路径。连接使用 `ssh -W 127.0.0.1:端口`，没有本机监听端口，固定指定的 Ed25519 主机密钥并仅允许已指定的登录身份。SSH 不能替代设备签名、源包签名或独立审批。
+6. 传输中可暂停，导出或还原等服务器操作可能继续。手动续传会重建 SSH 连接并查询同一 generation，不会再次生成快照或重复执行恢复。断线重开后台时重新选择同一有效票据和原目录。已下载分块逐一复核，上传方向由目标返回已收块。取消会向服务端请求撤销。收不到确认时必须另行在服务器本地撤销。禁用、过期、服务端进程异常退出或关机后需重新审批。已生成的完整源包可用 serve 新授权再次接收。半成品不记入成功历史。
+7. 每代都独立保存。保留记录显示已签名的覆盖时点、恢复点数量和范围。可逐份校验密文，复制到独立离线介质另行保管。保留数量用于区分优先保留及可归档的旧副本，下载账号不具有删除历史的功能。在隔离机上解密演练前不能将密文校验视作业务恢复成功。
+
+### 本机审批字段
+
+示例仅展示结构。时间替换为未来两小时内的 Unix 秒。`device` 为后台显示的无填充 Base64URL。`hostKey` 与 `identity` 分别取 OpenSSH Ed25519 主机公钥和授权登录公钥的第二列 Base64，均不含首列类型和尾部注释。
+
+```json
+{
+  "action": "backup",
+  "instance": "<酒店 UUID>",
+  "epoch": "<本次启用批次 UUID>",
+  "actor": "<管理员 UUID>",
+  "expiresAt": 0,
+  "package": "/srv/encrypted/new-export",
+  "authority": "/srv/trusted/source.pub",
+  "operation": "/srv/approval/current/job.json",
+  "hotelSchema": "public",
+  "host": "backup.example",
+  "port": 22,
+  "user": "backup",
+  "gateway": 9046,
+  "hostKey": "<SSH 主机公钥正文>",
+  "identity": "<SSH 受限登录公钥正文>",
+  "device": "<接收端设备公钥>"
+}
+```
+
+- `backup` 自动分配包 UUID。`serve` 仅下载已生成包，删除 `operation` 并指定 `packageId`。`restore` 指定 `packageId`、`target` 与 `restrictionsHash`。目标策略也须声明 `target`，`hotelSchema` 填新机独占隔离 schema，`package` 为尚不存在的接收目录，`job.json` 还需填写独立恢复材料。
+- 所有网络操作须携带前文设备签名。客户端先核对 `GET /v1/status` 返回的操作者、实例、包、任务、动作和目标。导出与恢复通过 `POST /v1/start` 幂等启动。恢复先 `PUT /v1/index` 核对签名和已收块，再按需 `PUT /v1/blocks/<摘要>`。两端校验通过后 `POST /v1/finish` 确认。目标机只接收指定签名包，外部不能指定服务器路径、数据库连接或命令。
+- 在 Windows 演练时可将 `TRANSFER_WINDOWS_TEST` 设为 `cargo test --lib --no-run` 构建的 daydream_native 测试可执行文件绝对路径。需 Python 的 AsyncSSH 和 Windows OpenSSH。`check.mjs` 将启动仅在回环监听的临时 SSH 服务器，用一次性测试身份验证错误主机密钥、重连、原生下载、上传和真实隔离恢复。该测试不接触用户的 SSH 私钥，不弹出原生选择器，不替代人工界面及真实服务器验收。
+
+## 经结构核对的 PostgreSQL 身份与代码服务
+
+内置清单来自 Rauthy 0.38.3 和 Forgejo 15.0.13 的 PostgreSQL 17 元数据。配置示例如下，没有启用 Forgejo 时删除对应项及 `forgeHook`。源、目标与限制证明使用相同 profile。目标更换为各自的 `restore_` 隔离 schema。
+
+```json
+{
+  "databases": {
+    "hotel": { "schema": "public" },
+    "rauthy": { "schema": "public", "profile": "rauthy-0.38.3" },
+    "forgejo": { "schema": "public", "profile": "forgejo-15.0.13" }
+  }
+}
+```
+
+- 工具内置 [身份表清单](rauthy-0.38.3.json) 和 [代码服务表清单](forgejo-15.0.13.json)。数组逐列记录名称、PostgreSQL 类型、非空、标识列与生成列表记。导出及恢复核对所有表、列、序列名、主键、唯一约束和外键。结构漂移将阻断操作，不能自行把新表当普通内容加入。清单仅含结构和分类，无生产行数据、连接串、默认值、用户密码或密钥。升级时需重新核对敏感字段、队列语义、迁移版本与真实启动。
+- 每个 profile 还要求 `runtime/rauthy` 或 `runtime/forgejo` 对应的可验证产物，以及 `templates/rauthy.sql` 或 `templates/forgejo.sql` 对应的同版部署模板。目标从可信发布材料独立准备空库。模板须包括正确的默认值、索引、扩展与角色授权，不能拿测试脚本生成的结构代用。工具不会从迁移包执行 SQL 或运行程序。以同一时点的只读备份准备 `rauthy/pictures`、`forgejo/avatars`、`forgejo/repo-avatars` 和 `forgejo/packages`，未使用的目录也预先创建为空。恢复时另行审核 Git 钩子和外部连接。
+- Rauthy 共 55 表，跳过 17 表。保留用户、登录绑定、已激活多因素验证、通行密钥、角色与用户组、同意记录、静态客户端和必要配置。只迁移已启用的 OTP 绑定。动态客户端禁用并清除原秘密。审计事件保留结构化字段，清除自由文本。拒绝带回会话、刷新票据、登录链接、临时撤销码、旧令牌签名私钥、API 密钥、邮件队列和 SCIM 任务。切流前重新生成令牌签名密钥，确认旧签名与会话失效，按需重发机器身份、同步凭据和动态客户端。独立保管并检查原数据加密密钥各版本。
+- Forgejo 共 128 表，跳过 33 表。保留身份映射、仓库与可见性、成员权限、社区、议题及长期身份凭据。外部登录绑定排除原始授权载荷、访问和刷新令牌。二次验证保留已绑定秘密，丢弃应急代码摘要和上次使用代码。按用户重新生成链接随机值，清除可能带凭据的原始仓库 URL，禁用登录源自动同步。排除旧会话、令牌、临时授权、Actions 任务与秘密、队列、待执行自动合并、镜像和 Webhook。目标机单独重新配置和授权必要集成，旧任务不补跑。Forgejo 服务 ID 与仓库 ID 绑定规则见[代码来源说明](../forgejo.md)。
+- 另在隔离目录对 Forgejo 15.0.13 新建的 SQLite 与 PostgreSQL 比较，128 表名和列名顺序相同。此工具的服务 profile 仅接收 PostgreSQL。SQLite 站点应先独立完成受验证的数据库转换与应用验收，不可仅凭列名相同将数据库文件改名、替换驱动或直接接管。
+- 在前述专用集群中增设 `TRANSFER_SERVICE_PROFILES=1` 执行 `check.mjs`，可组合 Windows OpenSSH 演练。测试覆盖两份结构清单、约束与序列、未评审新增列拒绝、活跃和未激活认证绑定、私有仓库权限、外部身份去令牌、50 张排除表、钩子调用与独立还原。数据行、服务运行文件及冻结钩子为测试样本。真实身份登录、签名轮换、仓库克隆推送和文件系统冻结仍须用对应服务在隔离机另行验收。

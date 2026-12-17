@@ -16,6 +16,8 @@ export {
   verifyProgram,
 } from "./program.js";
 export * from "./records.js";
+export * from "./privacy.js";
+export * from "./windows.js";
 export * from "./functions.js";
 export const sdkVersion = "0.5.0";
 export const protocolVersion = 5;
