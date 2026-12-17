@@ -45,6 +45,9 @@ test("identity, subscriptions, concurrency, no replay, immediate revocation", as
     () => ({}),
     async (cmd, v) => {
       assert.equal(v.dream, "id");
+      assert.equal(v.hostSdkVersion, sdkVersion);
+      assert.equal(v.protocolVersion, 4);
+      assert.equal(v.manifestVersion, 1);
       if (cmd === "write") {
         writes++;
         throw Error("UPDATE_REQUIRED");
@@ -58,7 +61,12 @@ test("identity, subscriptions, concurrency, no replay, immediate revocation", as
   await d.app.checkUpdate();
   d.app.onUpdateRequired(() => events++);
   await Promise.allSettled([
-    h.bridge.request("write", { dream: "fake" }),
+    h.bridge.request("write", {
+      dream: "fake",
+      hostSdkVersion: "99.0.0",
+      manifestVersion: 7,
+      protocolVersion: 1,
+    }),
     d.records.write("x", 1, 0),
   ]);
   assert.deepEqual([events, writes], [1, 2]);
@@ -139,6 +147,10 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
   assert.equal(manifestVersion, 1);
   const data = { format: "daydream.library/1", sdk: 3 };
   assert.ok(supportsLibrary(data));
+  for (const sdkVersion of ["0.4.1", "1.0.0", "7.2.0-alpha.1+test"])
+    assert.ok(supportsLibrary({ ...data, sdkVersion }));
+  for (const sdkVersion of [null, 4, "1.0", "01.0.0", "1.2.3-01", "1.0.0+", "1.2.3+..", "1.2.3\n"])
+    assert.ok(!supportsLibrary({ ...data, sdkVersion }));
   assert.ok(supportsLibrary({ ...data, sdk: 4 }));
   assert.ok(!supportsLibrary({ ...data, sdk: 2 }));
   assert.ok(supportsLibrary({ ...data, sdk: 2 }, [4, 3, 2]));

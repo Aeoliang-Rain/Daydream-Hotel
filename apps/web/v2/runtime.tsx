@@ -13,6 +13,8 @@ import {
   type Snapshot,
   type Update,
   dream,
+  manifestVersion,
+  sdkVersion,
   supportsLibrary,
 } from "../../../platform/sdk/src/index";
 import { Attachments } from "./Attachments";
@@ -32,12 +34,15 @@ const identity = (entry: Listing) => ({
   version: entry.version,
   digest: entry.digest,
   sdk: entry.manifest.sdk as Library["sdk"],
+  hostSdkVersion: sdkVersion,
+  protocolVersion: entry.manifest.sdk,
+  manifestVersion,
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
   const { result } = await rpc<{ result: Library }>("open", identity(entry));
   if (
-    result.format !== "daydream.library/1" ||
+    !supportsLibrary({ ...result }, entry.protocols) ||
     result.version !== entry.version ||
     result.sdk !== entry.manifest.sdk
   )

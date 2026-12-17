@@ -19,7 +19,34 @@ struct Manifest {
     format: String,
     version: String,
     sdk: i32,
+    #[serde(
+        rename = "protocolVersion",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    protocol: Option<i32>,
+    #[serde(
+        rename = "manifestVersion",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    manifest: Option<i32>,
+    #[serde(
+        rename = "sdkVersion",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    developer_sdk: Option<String>,
     books: Vec<Book>,
+}
+// Optional declarations may be absent but never null or coerced.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 fn invalid() -> Fault {
     Fault(400, "INVALID_PACKAGE")
@@ -33,6 +60,11 @@ fn compile(bytes: &[u8]) -> Res<Value> {
     }
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if m.format != format!("daydream.library/{LIBRARY_MANIFEST}")
+        || m.manifest.is_some_and(|v| v != LIBRARY_MANIFEST)
+        || m.protocol.is_some_and(|v| v != m.sdk)
+        || m.developer_sdk
+            .as_deref()
+            .is_some_and(|v| v.len() > 128 || semver::Version::parse(v).is_err())
         || !(1..=PROTOCOL).contains(&m.sdk)
         || m.books.is_empty()
         || m.books.len() > 100
@@ -227,6 +259,28 @@ mod tests {
     fn data_only() {
         let sample = include_bytes!("../examples/library/dream.json");
         let mut m = compile(sample).unwrap();
+        let mut explicit = m.clone();
+        explicit["manifestVersion"] = json!(1);
+        explicit["protocolVersion"] = json!(4);
+        // A package API change by itself does not choose another wire protocol.
+        for version in ["0.4.1", "1.0.0", "7.2.0-alpha.1+test"] {
+            explicit["sdkVersion"] = json!(version);
+            assert_eq!(
+                compile(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+                explicit
+            );
+        }
+        for (field, bad) in [
+            ("protocolVersion", json!(5)),
+            ("manifestVersion", json!(4)),
+            ("manifestVersion", Value::Null),
+            ("sdkVersion", json!(4)),
+            ("sdkVersion", json!("1.0")),
+        ] {
+            let mut invalid = explicit.clone();
+            invalid[field] = bad;
+            assert!(compile(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
         m["sdk"] = json!(3);
         assert_eq!(compile(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
         for field in [json!(5), json!(0), json!("0.4.1")] {

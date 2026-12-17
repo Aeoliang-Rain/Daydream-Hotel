@@ -1,7 +1,7 @@
 {
   "name": "@daydream/sdk",
   "version": "0.4.1",
-  "description": "Daydream Hotel 4 · Dream, client and creator interfaces",
+  "description": "Daydream Hotel · Dream, client and creator interfaces",
   "type": "module",
   "license": "MIT",
   "files": [

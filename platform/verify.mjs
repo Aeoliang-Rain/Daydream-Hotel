@@ -244,6 +244,8 @@ try {
   assert.equal(health.protocolVersion, 4);
   assert.equal((await rpc("me")).version, "0.2.1");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [4, 3]);
+  await rpc("open", { ...data, hostSdkVersion: 4 }, "traveler", 400);
+  await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 4, manifestVersion: 1 });
   await rpc("open", { ...data, manifestVersion: 2 }, "traveler", 409);
   await rpc("open", { ...data, protocolVersion: 3 }, "traveler", 409);
   assert.deepEqual((await rpc("open", data)).result, manifest);

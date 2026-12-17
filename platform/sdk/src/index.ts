@@ -4,6 +4,18 @@ export const sdkVersion = "0.4.1";
 export const protocolVersion = 4;
 export const manifestVersion = 1;
 export const defaultProtocols = Object.freeze([protocolVersion, protocolVersion - 1]);
+// Validate package metadata separately. A valid SemVer does not select a protocol.
+function packageVersion(value: unknown) {
+  if (typeof value !== "string" || value.length > 128 || /[^0-9A-Za-z.+-]/.test(value))
+    return false;
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(value);
+  if (!parts) return false;
+  for (const part of parts.slice(1, 4)) {
+    if (/^0\d/.test(part) || BigInt(part) > 18446744073709551615n) return false;
+  }
+  if (parts[4]?.split(".").some((p) => !p || /^0\d+$/.test(p))) return false;
+  return !parts[5]?.split(".").some((p) => !p);
+}
 export function supportsLibrary(
   m: Record<string, unknown>,
   allowed: readonly number[] = defaultProtocols,
@@ -11,6 +23,7 @@ export function supportsLibrary(
   const protocol = m.sdk;
   return (
     m.format === `daydream.library/${manifestVersion}` &&
+    (m.sdkVersion === undefined || packageVersion(m.sdkVersion)) &&
     (m.manifestVersion === undefined || m.manifestVersion === manifestVersion) &&
     (m.protocolVersion === undefined || m.protocolVersion === protocol) &&
     typeof protocol === "number" &&

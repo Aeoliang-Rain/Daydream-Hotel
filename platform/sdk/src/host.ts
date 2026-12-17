@@ -5,6 +5,7 @@ import {
   type Snapshot,
   type Update,
   manifestVersion,
+  sdkVersion,
 } from "./index.js";
 export type PackageIdentity = {
   dream: string;
@@ -21,7 +22,12 @@ export function bindHost(
   restart: () => Promise<void>,
   terminate: () => void,
 ) {
-  const fixed = Object.freeze({ ...identity, protocolVersion: identity.sdk, manifestVersion });
+  const fixed = Object.freeze({
+    ...identity,
+    protocolVersion: identity.sdk,
+    manifestVersion,
+    hostSdkVersion: sdkVersion,
+  });
   const events = new Set<(s: Snapshot) => void>();
   const updates = new Set<(u: Update) => void>();
   let snapshot = structuredClone(initial);
