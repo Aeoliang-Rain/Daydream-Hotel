@@ -279,3 +279,46 @@ input::placeholder {
 #digits {
   letter-spacing: .2em;
 }
+
+#account {
+  overflow-wrap: anywhere;
+}
+#account h2 {
+  font-size: 16px;
+  margin: 20px 0 6px;
+}
+#account .row {
+  min-height: 42px;
+  gap: 12px;
+}
+#accountStatus {
+  min-height: 24px;
+  color: var(--error);
+}
+#accountStatus.done {
+  color: var(--action);
+}
+#account .more {
+  margin-top: 12px;
+}
+#manage {
+  margin-left: 14px;
+}
+[hidden] {
+  display: none !important;
+}
+
+#grantList > div,
+#grantTarget {
+  overflow-wrap: anywhere;
+  padding-block: 12px;
+  line-height: 1.6;
+  font-size: 14px;
+}
+#grantList > div + div {
+  border-top: 1px solid currentColor;
+}
+#grants p,
+#impact {
+  font-size: 14px;
+}

@@ -69,6 +69,8 @@ async function proof() {
   });
 }
 function cleanup() {
+  activeCredential?.abort();
+  for (const input of byId("account").querySelectorAll("input")) input.value = "";
   clearSecrets();
   forget();
   worker?.terminate();
@@ -123,7 +125,14 @@ function change(mode) {
   byId("link").required = confirm;
   byId("welcome").textContent = actions[mode][0];
   byId("hint").textContent = actions[mode][2];
-  byId("hint").hidden = signingIn;
+  byId("hint").hidden = signingIn && !accountMode;
+  byId("manage").hidden = !signingIn;
+  byId("more").hidden = accountMode;
+  if (accountMode) {
+    byId("join").hidden = true;
+    byId("verify").hidden = true;
+    byId("forgot").hidden = true;
+  } else byId("forgot").hidden = false;
   document.title = `${byId("welcome").textContent} · 白日梦酒店`;
   submit.textContent = actionText();
   message("");
@@ -137,8 +146,9 @@ fetch("/auth/v1/hotel/registration", {
 })
   .then((r) => r.json())
   .then((v) => {
+    if (v.result === "account") return openAccount();
     registrationOpen = v.result === "open";
-    byId("join").hidden = !(registrationOpen && view === "login" && !consent);
+    byId("join").hidden = !(registrationOpen && view === "login" && !consent && !accountMode);
   })
   .catch(() => {});
 byId("verify").onclick = () => change("confirm");
@@ -285,6 +295,7 @@ async function begin(item) {
     const assertion = await requestKey(data.options, data.remaining);
     const finish = await verify("finish", data.id, { assertion });
     const out = await finish.json();
+    if (out.result === "account") return openAccount();
     if (finish.status === 202 && out.result === "return") {
       follow(out);
       return;
@@ -344,6 +355,7 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       const pow = await proof();
       const data = { email: email.value.trim(), pow };
       if (view === "login") {
+        if (accountMode) data.manage = true;
         data.password = password.value;
         if (consent && byId("accept").checked) data.consent = consent;
       }
@@ -367,6 +379,8 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     if (response.status === 202 && out.result === "return") {
       follow(out);
       leaving = true;
+    } else if (out.result === "account") {
+      await openAccount();
     } else if (out.result === "consent") {
       lock(false);
       promptConsent(out);
@@ -439,4 +453,290 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     }
   }
 });
+let accountMode = false;
+let reader;
+let edit;
+let accountLocked = false;
+let timeout;
+const accountMessage = (text, good = false) => {
+  const status = byId("accountStatus");
+  status.textContent = text;
+  status.className = good ? "done" : "";
+};
+const accountView = (name) => {
+  for (const section of ["overview", "changeAction", "challenge", "grants", "review"]) {
+    byId(section).hidden = section !== name;
+  }
+  for (const input of byId("account").querySelectorAll("input")) input.value = "";
+};
+const finishAccount = () => {
+  clearTimeout(timeout);
+  reader = undefined;
+  edit = undefined;
+  accountView("");
+  for (const field of [
+    "verified",
+    "holder",
+    "credentials",
+    "grantList",
+    "grantTarget",
+    "changeTitle",
+    "accountStatus",
+  ]) {
+    byId(field).replaceChildren();
+  }
+  byId("otpTask").onclick = null;
+  byId("account").hidden = true;
+  byId("regular").hidden = true;
+  byId("welcome").textContent = "账号管理已结束";
+  byId("hint").hidden = false;
+  byId("hint").textContent = "请关闭此窗口并返回客户端。使用酒店服务需要重新登录。";
+};
+async function accountRequest(payload) {
+  const r = await send("hotel/account", payload);
+  if (!r.ok) throw Error(String(r.status));
+  return await r.json();
+}
+async function refreshAccount(notice = "") {
+  const data = await accountRequest({ action: "view" });
+  if (data.result !== "profile") throw Error();
+  reader = data;
+  edit = undefined;
+  const who = [data.family, data.given].filter(Boolean).join("");
+  byId("holder").textContent = who || "旅者";
+  byId("verified").textContent = `${data.email} · ${data.verified ? "已验证" : "未验证"}`;
+  byId("otpDescription").textContent = data.otp
+    ? "已启用"
+    : data.otpAvailable
+      ? "未启用"
+      : "酒店未开放";
+  byId("otpTask").hidden = !data.otpAvailable;
+  byId("otpTask").textContent = data.otp ? "移除邮箱验证" : "绑定邮箱验证";
+  byId("otpTask").onclick = () =>
+    prepare(data.otp ? "removeEmail" : "email", byId("otpTask").textContent);
+  const keys = byId("credentials");
+  keys.replaceChildren();
+  if (!data.keys.length) keys.textContent = "尚未添加通行密钥";
+  for (const name of data.keys) {
+    const div = document.createElement("div");
+    const title = document.createElement("bdi");
+    const remove = document.createElement("button");
+    div.className = "row";
+    remove.className = "link";
+    remove.type = "button";
+    remove.textContent = "移除";
+    title.textContent = name;
+    remove.setAttribute("aria-label", `移除通行密钥 ${name}`);
+    remove.onclick = () => prepare("removeKey", `移除通行密钥“${name}”`, name);
+    div.append(title, remove);
+    keys.append(div);
+  }
+  accountView("overview");
+  accountMessage(notice, true);
+  clearTimeout(timeout);
+  timeout = setTimeout(finishAccount, data.remaining * 1000);
+}
+async function inAccount(work) {
+  if (accountLocked) return;
+  accountLocked = true;
+  accountMessage("正在核验…", true);
+  for (const btn of byId("account").querySelectorAll("button,input")) btn.disabled = true;
+  try {
+    await work();
+  } catch (e) {
+    edit = undefined;
+    accountView(reader ? "overview" : "");
+    accountMessage(
+      e.message === "429"
+        ? "操作频繁，请稍后重试。"
+        : "未能确认操作。请刷新核对账号状态，必要时重新登录。",
+    );
+  } finally {
+    accountLocked = false;
+    for (const btn of byId("account").querySelectorAll("button,input")) btn.disabled = false;
+  }
+}
+async function openAccount() {
+  lock(false);
+  clearSecrets();
+  forget();
+  email.value = "";
+  byId("regular").hidden = true;
+  byId("account").hidden = false;
+  byId("welcome").textContent = "账号与验证方式";
+  byId("hint").hidden = false;
+  byId("hint").textContent = "本次仅管理登录身份。验证窗口到期后请重新登录。";
+  document.title = "账号与验证方式 · 白日梦酒店";
+  await inAccount(() => refreshAccount());
+}
+const needsPassword = () => !reader.keys.length && !reader.otp;
+function prepare(task, label, name) {
+  if (accountLocked) return;
+  edit = { task, name };
+  accountView("changeAction");
+  byId("changeTitle").textContent = label;
+  byId("nameField").hidden = task !== "passkey";
+  byId("checkField").hidden = !needsPassword();
+  byId("authorizeChange").textContent = task.startsWith("remove") ? "验证并移除" : "验证并添加";
+  byId("consequence").textContent = task.startsWith("remove")
+    ? "移除后将不能再用它登录。请确认仍有其他可用的登录方式。"
+    : "为保护账号，需要再次确认是你本人。";
+  accountMessage("");
+  if (task === "passkey") byId("labelKey").focus();
+  else if (needsPassword()) byId("checkPassword").focus();
+}
+async function enrollKey(options) {
+  if (!window.isSecureContext || !navigator.credentials) throw Error();
+  const publicKey = {
+    ...options,
+    challenge: bytesOf(options.challenge),
+    user: { ...options.user, id: bytesOf(options.user.id) },
+  };
+  if (options.excludeCredentials)
+    publicKey.excludeCredentials = options.excludeCredentials.map((v) => ({
+      ...v,
+      id: bytesOf(v.id),
+    }));
+  activeCredential = new AbortController();
+  const key = await navigator.credentials.create({ publicKey, signal: activeCredential.signal });
+  if (!key || key.type !== "public-key") throw Error();
+  return {
+    id: key.id,
+    rawId: encoded(key.rawId),
+    type: key.type,
+    extensions: key.getClientExtensionResults(),
+    response: {
+      clientDataJSON: encoded(key.response.clientDataJSON),
+      attestationObject: encoded(key.response.attestationObject),
+    },
+  };
+}
+async function nextStep(res) {
+  if (["removed", "attached"].includes(res.result)) {
+    await refreshAccount(res.result === "removed" ? "验证方式已移除。" : "验证方式已添加。");
+    return;
+  }
+  if (["registerEmail", "confirmEmail"].includes(res.result)) {
+    edit = { id: res.id };
+    accountView("challenge");
+    accountMessage(
+      res.result === "confirmEmail"
+        ? "请用邮箱验证码确认操作。"
+        : "请查收邮件，输入验证码完成绑定。",
+      true,
+    );
+    return;
+  }
+  if (!["registerKey", "confirmKey"].includes(res.result)) throw Error();
+  accountMessage("请在系统窗口中确认。", true);
+  const assertion =
+    res.result === "registerKey" ? await enrollKey(res.options) : await requestKey(res.options, 90);
+  const result = await accountRequest({ action: "continue", id: res.id, assertion });
+  if (result.result === "confirmKey") throw Error();
+  await nextStep(result);
+}
+byId("keyTask").onclick = () => prepare("passkey", "添加通行密钥");
+byId("authorizeChange").onclick = () => {
+  const name = edit.task === "passkey" ? byId("labelKey").value.trim() : edit.name;
+  if (edit.task === "passkey" && !name) {
+    accountMessage("请输入通行密钥名称。");
+    return;
+  }
+  const password = needsPassword() ? byId("checkPassword").value : undefined;
+  byId("checkPassword").value = "";
+  if (needsPassword() && !password) {
+    accountMessage("请再次输入账号密码。");
+    return;
+  }
+  void inAccount(async () =>
+    nextStep(await accountRequest({ action: "begin", name, task: edit.task, password })),
+  );
+};
+byId("confirmEmail").onclick = () => {
+  const otp = byId("checkCode").value.replace(/\s/g, "");
+  byId("checkCode").value = "";
+  if (!/^\d{6,8}$/.test(otp)) {
+    accountMessage("请输入完整的邮箱验证码。");
+    return;
+  }
+  void inAccount(async () =>
+    nextStep(await accountRequest({ action: "continue", id: edit.id, otp })),
+  );
+};
+function describeGrant(item) {
+  const line = document.createElement("div");
+  const device = item.kind === "device";
+  const title = document.createElement("strong");
+  title.textContent = `${device ? "登录设备" : "应用授权"} · ${item.name || item.client}`;
+  line.append(title);
+  const details = [item.client];
+  if (item.resource) details.push(`资源 ${item.resource}`);
+  if (item.scopes?.length) details.push(`授权范围 ${item.scopes.join("、")}`);
+  const date = device ? item.created : item.updated;
+  if (date)
+    details.push(`${device ? "登记" : "更新"}于 ${new Date(date * 1000).toLocaleString("zh-CN")}`);
+  for (const detail of details) {
+    const field = document.createElement("div");
+    field.textContent = detail;
+    line.append(field);
+  }
+  return line;
+}
+async function showGrants() {
+  const data = await accountRequest({ action: "access" });
+  if (data.result !== "access") throw Error();
+  edit = undefined;
+  const list = byId("grantList");
+  list.replaceChildren();
+  if (!data.items.length) list.textContent = "尚无应用授权和登录设备。";
+  for (const item of data.items) {
+    const row = describeGrant(item);
+    const select = document.createElement("button");
+    select.className = "link";
+    select.type = "button";
+    select.textContent = item.kind === "device" ? "撤销设备续期" : "撤销授权";
+    select.setAttribute("aria-label", `${select.textContent} ${item.name || item.client}`);
+    select.onclick = () => {
+      if (accountLocked) return;
+      accountView("review");
+      accountMessage("");
+      edit = { id: item.id };
+      byId("grantTarget").replaceChildren(describeGrant(item));
+      byId("impact").textContent =
+        item.kind === "device"
+          ? "撤销后，此设备无法再用现有刷新令牌续期。已签发的访问令牌可能持续有效至到期。"
+          : "撤销后，相关应用需要重新取得授权。已签发的访问令牌可能持续有效至到期。";
+      byId("impact").textContent += " 撤销成功后，本次账号管理将结束。";
+      byId("cancelRevoke").focus();
+    };
+    row.append(select);
+    list.append(row);
+  }
+  accountView("grants");
+  accountMessage("", true);
+}
+byId("openGrants").onclick = () => inAccount(() => showGrants());
+byId("cancelRevoke").onclick = () => inAccount(() => showGrants());
+byId("revoke").onclick = () =>
+  inAccount(async () => {
+    const answer = await accountRequest({ action: "revoke", id: edit.id });
+    if (answer.result !== "revoked") throw Error();
+    finishAccount();
+    byId("hint").textContent = "撤销成功。本次账号管理已结束，请关闭此窗口。";
+  });
+byId("refreshAccount").onclick = () => inAccount(() => refreshAccount());
+byId("endAccount").onclick = () =>
+  inAccount(async () => {
+    await accountRequest({ action: "end" });
+    finishAccount();
+  });
+byId("manage").onclick = () => {
+  accountMode = !accountMode;
+  byId("manage").textContent = accountMode ? "返回旅者登录" : "账号与验证方式";
+  actions.login = accountMode
+    ? ["管理登录身份", "验证身份", "只管理账号，本次不会登录客户端。"]
+    : ["欢迎回来，旅者", "登录", ""];
+  change("login");
+};
+
 submit.disabled = false;

@@ -12,6 +12,7 @@ const origin = "https://auth.example.test:16090";
 const redirect = "https://traveler.example.test/client/callback";
 const key = id();
 const antiForgery = id();
+const formPassword = id();
 const resetToken = id();
 const user = "u".repeat(24);
 const code = "a".repeat(64);
@@ -27,6 +28,15 @@ const transaction = id();
 const address = id();
 const hash = id();
 let scenario = "";
+let subject = user;
+let enrolled = false;
+const grantClient = "hotel/code?x&y";
+const resource = "https://auth.example.test/app?r=34&n=74";
+const device = id();
+let changed = 1;
+let revocations = 0;
+const fresh = id();
+const mod = id();
 const fixture = createServer(async (req, res) => {
   assert.equal(req.headers.host, new URL(origin).host);
   assert.equal(req.headers["x-identity-key"], undefined);
@@ -67,6 +77,87 @@ const fixture = createServer(async (req, res) => {
     assert.equal(data.magic_link_id, code);
     consumed = true;
     res.statusCode = 202;
+    return res.end();
+  }
+  if (path === "oidc/sessioninfo/xsrf") {
+    assert.equal(req.method, "GET");
+    return res.end(JSON.stringify({ user_id: subject, csrf_token: fresh }));
+  }
+  if (path.startsWith(`users/${user}`)) {
+    assert.equal(req.headers["x-csrf-token"], fresh);
+    if (path === `users/${user}/consents`) {
+      if (req.method === "GET")
+        return res.end(
+          JSON.stringify([
+            {
+              client_id: grantClient,
+              client_name: "Demo",
+              resource,
+              scopes: ["openid"],
+              updated: changed,
+              user_agent: mod,
+            },
+          ]),
+        );
+      assert.equal(req.method, "DELETE");
+      const q = new URL(req.url, origin).searchParams;
+      assert.deepEqual(
+        [...q],
+        [
+          ["client_id", grantClient],
+          ["resource", resource],
+        ],
+      );
+      revocations++;
+      return res.end(JSON.stringify({ consent_deleted: true }));
+    }
+    if (path === `users/${user}/devices`) {
+      if (req.method === "GET")
+        return res.end(
+          JSON.stringify([
+            {
+              client_id: "personal",
+              user_id: user,
+              id: device,
+              peer_ip: "10.1.2.3",
+              name: "Laptop",
+            },
+          ]),
+        );
+      assert.equal(req.method, "DELETE");
+      assert.deepEqual(data, { device_id: device });
+      revocations++;
+      return res.end();
+    }
+    if (path === `users/${user}`) {
+      return res.end(
+        JSON.stringify({
+          id: user,
+          enabled: true,
+          email: "test@example.test",
+          email_verified: true,
+          roles: ["private-role"],
+        }),
+      );
+    }
+    if (path === `users/${user}/webauthn`) return res.end("[]");
+    if (path === `users/${user}/mfa_token`) {
+      assert.equal(req.method, "POST");
+      assert.deepEqual(data, { password: formPassword });
+      return res.end(JSON.stringify({ id: mod }));
+    }
+    assert.equal(path, `users/${user}/otp`);
+    if (req.method === "GET") {
+      return res.end(
+        JSON.stringify(enrolled ? [{ kind: "email", is_active: true, id: address }] : []),
+      );
+    }
+    assert.equal(data.mfa_mod_token_id, mod);
+    if (req.method === "POST") return res.end(JSON.stringify({ id: address }));
+    assert.equal(req.method, "PUT");
+    assert.equal(data.otp_id, address);
+    assert.equal(data.otp_code, "123456");
+    enrolled = true;
     return res.end();
   }
   assert.equal(req.headers["x-csrf-token"], antiForgery);
@@ -191,7 +282,17 @@ try {
           const buf = [];
           for await (const chunk of res) buf.push(chunk);
           const text = Buffer.concat(buf).toString();
-          for (const v of [antiForgery, resetToken, "__Host-only", key]) assert(!text.includes(v));
+          for (const v of [
+            antiForgery,
+            resetToken,
+            "__Host-only",
+            key,
+            fresh,
+            mod,
+            formPassword,
+            "private-role",
+          ])
+            assert(!text.includes(v));
           resolve({
             status: res.statusCode,
             text,
@@ -306,6 +407,87 @@ try {
   assert.equal((await post(auth, form)).status, 403);
   assert.equal((await call("/private/finish", "POST", { handle }, privateHeaders)).status, 204);
   assert.equal((await get(`${ui}access.css`)).status, 403);
+  const openAccount = async () => {
+    const accountTicket = (
+      await call(
+        "/private/grant",
+        "POST",
+        { handle: id(), authorize: `${origin + auth}?${q}` },
+        privateHeaders,
+      )
+    ).json().ticket;
+    const portal = await call(`/_ddh/start/${accountTicket}`);
+    const headers = { ...h, cookie: portal.headers["set-cookie"][0].split(";")[0] };
+    const manage = (v) => call(`${ui}account`, "POST", v, headers);
+    assert.equal((await call(`${auth}?${q}`, "GET", undefined, headers)).status, 200);
+    assert.equal((await manage({ action: "view" })).status, 403);
+    const login = await call(auth, "POST", { ...form, manage: true }, headers);
+    assert.deepEqual(login.json(), { result: "account" });
+    assert.equal(login.headers.location, undefined);
+    return { headers, manage };
+  };
+  const { headers, manage } = await openAccount();
+  assert.equal((await call(auth, "POST", form, headers)).status, 403);
+  assert.equal((await call(`${ui}provider`, "POST", {}, headers)).status, 403);
+  assert.equal(
+    (await call(`${ui}registration`, "GET", undefined, headers)).json().result,
+    "account",
+  );
+  assert.equal((await manage({ action: "view", user_id: id() })).status, 403);
+  assert.equal((await manage({ action: "deleteUser" })).status, 403);
+  const me = await manage({ action: "view" });
+  assert.equal(me.json().email, registration.email);
+  assert(!me.text.includes(user));
+  subject = "other";
+  assert.equal((await manage({ action: "view" })).status, 403);
+  subject = user;
+  assert.equal((await manage({ action: "begin", task: "email" })).status, 403);
+  const step = await manage({ action: "begin", task: "email", password: formPassword });
+  assert(!step.text.includes(address));
+  assert.equal(step.json().result, "registerEmail");
+  const proof = { action: "continue", id: step.json().id, otp: "123456" };
+  const results = await Promise.all([manage(proof), manage(proof)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  assert.equal((await manage({ action: "view" })).json().otp, true);
+  assert.equal(
+    (await manage({ action: "begin", task: "removeEmail", password: formPassword })).status,
+    409,
+  );
+  const grants = async () => {
+    const r = await manage({ action: "access" });
+    for (const hidden of [device, user, "10.1.2.3"]) assert(!r.text.includes(hidden));
+    const rows = r.json().items;
+    assert.deepEqual(
+      rows.map((v) => v.kind),
+      ["consent", "device"],
+    );
+    return rows;
+  };
+  const revoke = (id) => manage({ action: "revoke", id });
+  const first = await grants();
+  changed++;
+  assert.equal((await revoke(first[0].id)).status, 409);
+  assert.equal((await revoke(first[1].id)).status, 409);
+  await grants();
+  assert.equal((await revoke(device)).status, 409);
+  assert.equal(revocations, 0);
+  const item = (await grants())[0];
+  const done = await revoke(item.id);
+  assert.equal(done.json().result, "revoked");
+  assert.match(done.headers["set-cookie"][0], /Max-Age=0/);
+  assert.equal((await revoke(item.id)).status, 403);
+  const devicePortal = await openAccount();
+  const deviceItem = (await devicePortal.manage({ action: "access" })).json().items[1];
+  assert.equal(
+    (await devicePortal.manage({ action: "revoke", id: deviceItem.id })).json().result,
+    "revoked",
+  );
+  assert.equal((await devicePortal.manage({ action: "view" })).status, 403);
+  assert.equal(revocations, 2);
+  const other = await openAccount();
+  assert.equal((await other.manage({ action: "end" })).json().result, "closed");
+  assert.equal((await other.manage({ action: "view" })).status, 403);
+  console.log("Account UI: callback suppression, subject binding, proof and closure OK");
   console.log(
     "Identity UI: binding, consent, OTP, passkeys, replay, private session, mail and reset, cancellation OK",
   );

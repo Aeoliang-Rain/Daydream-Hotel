@@ -16,7 +16,7 @@
 <h1 id="welcome">欢迎回来，旅者</h1>
 <p class="origin"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 8v-3l6-3 6 3v4c0 4-2 7-6 9-4-2-6-5-6-9ZM7 10l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg><bdi id="domain"></bdi></p>
 <p id="hint" hidden></p>
-<form method="post">
+<div id="regular"><form method="post">
 <div id="address"><label for="email">邮箱</label>
 <input id="email" type="email" inputmode="email" autocomplete="username" maxlength="320" placeholder="name@example.com" autocapitalize="none" spellcheck="false" required></div>
 <div id="verification" hidden>
@@ -55,6 +55,45 @@
 <div id="join" class="register" hidden>初次来访？<button type="button" class="link" id="register">注册旅者账号</button></div>
 <button type="button" class="link" id="verify">已有验证邮件</button>
 <button type="button" class="link" id="back" hidden>返回登录</button>
+<button id="manage" type="button" class="link">账号与验证方式</button>
+</div>
+<div id="account" hidden>
+<div id="overview" hidden>
+<strong id="holder"></strong>
+<p id="verified"></p>
+<h2>邮箱验证码</h2>
+<div class="row"><span id="otpDescription"></span><button type="button" id="otpTask" class="link"></button></div>
+<h2>通行密钥</h2>
+<div id="credentials"></div>
+<button type="button" id="keyTask" class="more">添加通行密钥</button>
+<button type="button" id="openGrants" class="more">应用授权与登录设备</button>
+</div>
+<div id="grants" hidden>
+<h2>应用授权与登录设备</h2>
+<p>由身份服务记录。梦境授权与酒店的可信设备请在旅者档案中单独管理。</p>
+<div id="grantList"></div>
+</div>
+<div id="review" hidden>
+<h2>确认撤销</h2>
+<div id="grantTarget"></div>
+<p id="impact"></p>
+<button type="button" class="primary" id="revoke">确认撤销</button>
+<button type="button" class="link" id="cancelRevoke">取消</button>
+</div>
+<div id="changeAction" hidden>
+<h2 id="changeTitle"></h2>
+<p id="consequence"></p>
+<div id="nameField" hidden><label for="labelKey">通行密钥名称</label><input id="labelKey" type="text" maxlength="32" autocomplete="off" placeholder="例如 随身电脑"></div>
+<div id="checkField" hidden><label for="checkPassword">再次输入密码</label><input type="password" id="checkPassword" autocomplete="current-password" maxlength="1024"></div>
+<button type="button" id="authorizeChange" class="primary">确认身份</button>
+</div>
+<div id="challenge" hidden>
+<label for="checkCode">邮箱验证码</label><input id="checkCode" inputmode="numeric" autocomplete="one-time-code" maxlength="20">
+<button type="button" id="confirmEmail" class="primary">确认验证码</button>
+</div>
+<p id="accountStatus" role="status" aria-live="polite"></p>
+<div class="row"><button type="button" class="link" id="refreshAccount">返回账号概览</button><button type="button" id="endAccount" class="link">结束管理</button></div>
+</div>
 </section>
 </main>
 <footer>独立认证窗口 · 由 Rauthy 验证身份</footer>

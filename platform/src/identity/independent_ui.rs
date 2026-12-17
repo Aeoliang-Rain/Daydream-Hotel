@@ -3,6 +3,8 @@
 use super::*;
 #[path = "factor.rs"]
 mod factor;
+#[path = "security.rs"]
+mod security;
 pub(super) const ROOT: &str = "/auth/v1/hotel/";
 const PROVIDER: &str = "/auth/v1/hotel/provider";
 const POW: &str = "/auth/v1/pow";
@@ -13,7 +15,7 @@ const SET_PASSWORD: &str = "/auth/v1/hotel/password";
 pub(super) fn action(path: &str) -> bool {
     matches!(
         path,
-        PROVIDER | REGISTRATION | RESET | CONFIRM | SET_PASSWORD | factor::FACTOR
+        PROVIDER | REGISTRATION | RESET | CONFIRM | SET_PASSWORD | factor::FACTOR | security::PATH
     )
 }
 const SESSION: &str = "/auth/v1/oidc/session";
@@ -23,6 +25,9 @@ const WORKER_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-
 pub(super) struct Screen {
     provider: bool,
     factor: factor::Stage,
+    closed: bool,
+    manage: bool,
+    account: Option<security::Account>,
     reset: Option<Reset>,
     csrf: Option<HeaderValue>,
 }
@@ -67,6 +72,7 @@ struct Credentials {
     password: String,
     pow: String,
     consent: Option<String>,
+    manage: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +345,35 @@ pub(super) async fn handle(
     if l.expires <= now() {
         return Err(deny());
     }
+    if ui.closed {
+        return Err(deny());
+    }
+    if ui.account.is_some() {
+        if path == security::PATH
+            && method == Method::POST
+            && url.query().is_none()
+            && body.len() <= 65536
+        {
+            check(h, "x-hotel-identity", "1")?;
+            check(h, "content-type", "application/json")?;
+            return security::run(g, l, h, &mut ui, body).await;
+        }
+        if path == AUTH && method == Method::GET {
+            return serve_asset(
+                "text/html; charset=utf-8",
+                include_bytes!("../../identity/access.html"),
+                false,
+            );
+        }
+        if path == REGISTRATION && method == Method::GET {
+            check(h, "x-hotel-identity", "1")?;
+            return Ok(answer(StatusCode::OK, "account"));
+        }
+        return Err(deny());
+    }
+    if path == security::PATH {
+        return Err(deny());
+    }
     if ui.provider {
         return Ok(None);
     }
@@ -482,6 +517,7 @@ pub(super) async fn handle(
     }
     check(h, "content-type", "application/json")?;
     let input: Credentials = serde_json::from_slice(body).map_err(|_| deny())?;
+    ui.manage = input.manage.unwrap_or(false);
     if input.email.len() > 320
         || input.email.is_empty()
         || input.password.is_empty()

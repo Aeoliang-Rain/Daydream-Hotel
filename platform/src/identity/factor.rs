@@ -144,6 +144,10 @@ pub(super) fn complete(
     callback(&allowed_url(g, &l.authorize)?, &l.callback, dest)?;
     ui.factor = Stage::default();
     ui.csrf = None;
+    if ui.manage {
+        ui.account = Some(security::Account::default());
+        return Ok(result(json!({"result":"account"})));
+    }
     Ok(Some(
         (
             StatusCode::ACCEPTED,
