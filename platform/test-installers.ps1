@@ -26,9 +26,21 @@ function Install-PackageFile([string]$File) {
     }
 }
 function Get-ProductEntries([string]$Name) {
-    foreach ($hive in 'HKCU:', 'HKLM:') {
-        Get-ItemProperty "$hive\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" |
-            Where-Object { $_.DisplayName -eq $Name }
+    # A clean profile has no per-user Uninstall key until its first installation.
+    foreach ($hive in [Microsoft.Win32.Registry]::CurrentUser, [Microsoft.Win32.Registry]::LocalMachine) {
+        $root = $hive.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall')
+        if ($null -eq $root) { continue }
+        try {
+            foreach ($id in $root.GetSubKeyNames()) {
+                $key = $root.OpenSubKey($id)
+                if ($null -eq $key) { continue }
+                try {
+                    if ($key.GetValue('DisplayName') -eq $Name) {
+                        [pscustomobject]@{ DisplayVersion = $key.GetValue('DisplayVersion') }
+                    }
+                } finally { $key.Dispose() }
+            }
+        } finally { $root.Dispose() }
     }
 }
 function Test-InstalledHost($item) {
