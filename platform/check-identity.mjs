@@ -28,6 +28,7 @@ const ui = `${base}hotel/`;
 const state = id();
 const auth = `${base}oidc/authorize`;
 let open = false;
+let requiredPhone = false;
 let consumed = false;
 let attempts = 0;
 const mfa = id();
@@ -36,6 +37,9 @@ const address = id();
 const hash = id();
 let scenario = "";
 let subject = user;
+const personal = { city: "London", tz: "Europe/London", phone: "+123456789" };
+let edits = 0;
+const nextPassword = id();
 let enrolled = false;
 const grantClient = "hotel/code?x&y";
 const resource = "https://auth.example.test/app?r=34&n=74";
@@ -63,6 +67,23 @@ const fixture = createServer(async (req, res) => {
   if (path === "oidc/authorize" && req.method === "GET") {
     assert.equal(new URL(origin + req.url).searchParams.get("state"), state);
     return res.end("provider");
+  }
+  if (path === "users/values_config") {
+    assert(open);
+    return res.end(
+      JSON.stringify({
+        given_name: "optional",
+        family_name: "optional",
+        phone: requiredPhone ? "required" : "optional",
+        birthdate: "hidden",
+        city: "optional",
+        country: "hidden",
+        street: "hidden",
+        zip: "hidden",
+        tz: "optional",
+        preferred_username: { preferred_username: "optional", blacklist: ["private-role"] },
+      }),
+    );
   }
   if (path === "users/register" && req.method === "GET") {
     res.statusCode = open ? 200 : 404;
@@ -136,6 +157,22 @@ const fixture = createServer(async (req, res) => {
       revocations++;
       return res.end();
     }
+    if (path === `users/${user}/self`) {
+      assert.equal(req.method, "PUT");
+      const expected = {
+        language: "en",
+        given_name: edits === 0 ? "Sky" : "Jane",
+        family_name: "Doe",
+        user_values: personal,
+      };
+      if (edits === 1)
+        Object.assign(expected, { password_current: formPassword, password_new: nextPassword });
+      assert.deepEqual(data, expected);
+      edits++;
+      return res.end(
+        JSON.stringify({ id: user, email: "test@example.test", roles: ["private-role"] }),
+      );
+    }
     if (path === `users/${user}`) {
       return res.end(
         JSON.stringify({
@@ -143,6 +180,11 @@ const fixture = createServer(async (req, res) => {
           enabled: true,
           email: "test@example.test",
           email_verified: true,
+          given_name: "Jane",
+          family_name: "Doe",
+          account_type: "password",
+          language: "en",
+          user_values: { ...personal, preferred_username: "my-name" },
           roles: identityRole ? ["private-role", "rauthy_admin"] : ["private-role"],
         }),
       );
@@ -199,6 +241,8 @@ const fixture = createServer(async (req, res) => {
   if (path === "pow") return res.end("test-proof");
   if (path === "users/request_reset" || path === "users/register") {
     assert.equal(data.redirect_uri, undefined);
+    if (requiredPhone && path === "users/register")
+      assert.deepEqual(data.user_values, { phone: "+123456789" });
     res.statusCode = open || path === "users/request_reset" ? 202 : 403;
     return res.end();
   }
@@ -388,6 +432,26 @@ try {
   assert.equal((await get(`${ui}registration`)).json().result, "open");
   assert.equal((await post(`${ui}registration`, registration)).json().result, "letter");
   assert.equal((await post(`${ui}reset`, registration)).json().result, "letter");
+  requiredPhone = true;
+  assert.equal((await post(`${ui}registration`, registration)).status, 400);
+  assert.equal(
+    (await post(`${ui}registration`, { ...registration, extra: { role: "test" } })).status,
+    403,
+  );
+  assert.equal(
+    (await post(`${ui}registration`, { ...registration, extra: { birthdate: "2020-01-01" } }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (await post(`${ui}registration`, { ...registration, extra: { phone: "+123456789" } })).status,
+    202,
+  );
+  assert.equal(
+    (await post(`${ui}reset`, { ...registration, extra: { phone: "+123456789" } })).status,
+    403,
+  );
+  requiredPhone = false;
   const link = `${origin + base}users/${user}/reset/${code}?type=new_user`;
   assert.equal((await post(`${ui}confirm`, { link: `${link}#other` })).status, 403);
   assert.equal((await post(`${ui}confirm`, { link })).json().policy.length_min, 12);
@@ -543,6 +607,28 @@ try {
   const other = await openAccount();
   assert.equal((await other.manage({ action: "end" })).json().result, "closed");
   assert.equal((await other.manage({ action: "view" })).status, 403);
+  const person = await openAccount();
+  const edit = async (password = false) =>
+    (await person.manage({ action: "edit", password })).json();
+  const change = async (id, options) => person.manage({ action: "save", id, ...options });
+  const update = { names: { given: "Sky", family: "Doe" } };
+  const staleProfile = await edit();
+  assert(!JSON.stringify(staleProfile).includes(personal.phone));
+  personal.city = "Bath";
+  assert.equal((await change(staleProfile.id, update)).status, 409);
+  const modified = await edit();
+  assert.equal((await change(modified.id, { ...update, enabled: true })).status, 403);
+  assert.equal(edits, 0);
+  assert.equal((await change(modified.id, update)).json().result, "saved");
+  assert.equal((await change(modified.id, update)).status, 409);
+  const setPassword = { password: { current: formPassword, new: nextPassword } };
+  assert.equal((await change((await edit()).id, setPassword)).status, 409);
+  assert.equal((await change((await edit(true)).id, setPassword)).json().result, "passwordChanged");
+  assert.equal((await person.manage({ action: "view" })).status, 403);
+  assert.equal(edits, 2);
+  console.log(
+    "Profile UI: unchanged fields, password scope, optimistic revision, replay and closure OK",
+  );
   const users = { action: "directory", section: "users" };
   const admin = await openAccount(true, true);
   assert.equal((await admin.manage(users)).status, 403);

@@ -20,6 +20,47 @@ const send = (path, data) =>
 let busy = false;
 let view = "login";
 let registrationOpen = false;
+let signupFields = {};
+const signupEntries = [
+  ["family_name", "family", "姓氏", "family-name"],
+  ["given_name", "given", "名字", "given-name"],
+  ["preferred_username", "alias", "首选用户名", "nickname"],
+  ["birthdate", "birthdate", "出生日期", "bday", "date"],
+  ["phone", "phone", "联系电话", "tel", "tel"],
+  ["street", "street", "街道地址", "street-address"],
+  ["zip", "zip", "邮政编码", "postal-code"],
+  ["city", "city", "城市", "address-level2"],
+  ["country", "country", "国家或地区", "country-name"],
+  ["tz", "tz", "时区", "off"],
+];
+function signupForm(joining) {
+  const names = byId("names");
+  names.replaceChildren();
+  if (!joining) return;
+  const optional = document.createElement("details");
+  const heading = document.createElement("summary");
+  heading.textContent = "补充资料（选填）";
+  for (const [field, id, label, complete, type] of signupEntries) {
+    const rule = signupFields[field];
+    if (!rule) continue;
+    const input = document.createElement("input");
+    input.id = id;
+    input.autocomplete = complete;
+    input.type = type || "text";
+    input.required = rule === "required";
+    if (field === "tz") input.placeholder = "例如 Asia/Shanghai";
+    if (field === "phone") input.placeholder = "例如 +8613800000000";
+    const title = document.createElement("label");
+    title.htmlFor = id;
+    title.textContent = label + (input.required ? "（必填）" : "（选填）");
+    const target = input.required || field.endsWith("_name") ? names : optional;
+    target.append(title, input);
+  }
+  if (optional.childElementCount) {
+    optional.prepend(heading);
+    names.append(optional);
+  }
+}
 const actions = {
   choice: ["确认是你", "继续", "请选择酒店为本次登录提供的验证方式。"],
   code: ["验证旅者身份", "确认验证码", "请输入本次登录收到的邮箱验证码。"],
@@ -112,6 +153,7 @@ function change(mode) {
   byId("join").hidden = !(signingIn && registrationOpen);
   byId("back").hidden = signingIn;
   byId("names").hidden = !joining;
+  signupForm(joining);
   const confirm = mode === "confirm";
   const setting = mode === "password";
   email.required = !(confirm || setting || challenge);
@@ -148,6 +190,7 @@ fetch("/auth/v1/hotel/registration", {
   .then((v) => {
     if (v.result === "account") return openAccount();
     registrationOpen = v.result === "open";
+    signupFields = v.fields || {};
     byId("join").hidden = !(registrationOpen && view === "login" && !consent && !accountMode);
   })
   .catch(() => {});
@@ -360,8 +403,16 @@ document.querySelector("form").addEventListener("submit", async (e) => {
         if (consent && byId("accept").checked) data.consent = consent;
       }
       if (view === "register") {
-        data.given_name = byId("given").value.trim();
-        data.family_name = byId("family").value.trim();
+        for (const [field, id] of signupEntries) {
+          const value = byId(id)?.value.trim();
+          if (!value) continue;
+          if (["given_name", "family_name", "preferred_username"].includes(field)) {
+            data[field] = value;
+          } else {
+            data.extra ??= {};
+            data.extra[field] = field === "phone" ? value.replaceAll(" ", "") : value;
+          }
+        }
       }
       result = send(
         view === "login"
@@ -472,6 +523,7 @@ const accountView = (name) => {
   for (const section of [
     "directory",
     "adminReview",
+    "editProfile",
     "overview",
     "changeAction",
     "challenge",
@@ -521,6 +573,7 @@ async function refreshAccount(notice = "") {
   edit = undefined;
   const who = [data.family, data.given].filter(Boolean).join("");
   byId("holder").textContent = who || "旅者";
+  byId("editSecret").hidden = !data.canChangePassword;
   byId("verified").textContent = `${data.email} · ${data.verified ? "已验证" : "未验证"}`;
   byId("otpDescription").textContent = data.otp
     ? "已启用"
@@ -586,6 +639,78 @@ async function openAccount() {
   document.title = "账号与验证方式 · 白日梦酒店";
   await inAccount(() => refreshAccount());
 }
+async function editProfile(password) {
+  const state = await accountRequest({ action: "edit", password });
+  if (state.result !== "edit") throw Error();
+  accountView("editProfile");
+  edit = { id: state.id, password };
+  byId("profileNames").hidden = password;
+  byId("profilePassword").hidden = !password;
+  byId("profileTitle").textContent = password ? "修改密码" : "编辑姓名";
+  byId("profileCommit").textContent = password ? "确认修改密码" : "保存姓名";
+  if (!password) {
+    byId("identityFamily").value = state.family || "";
+    byId("identityGiven").value = state.given || "";
+  }
+  accountMessage("请在两分钟内完成。", true);
+  byId(password ? "profileCurrent" : "identityFamily").focus();
+}
+byId("editIdentity").onclick = () => inAccount(() => editProfile(false));
+byId("editSecret").onclick = () => inAccount(() => editProfile(true));
+byId("profileCommit").onclick = () => {
+  const payload = { action: "save", id: edit.id };
+  if (edit.password) {
+    const current = byId("profileCurrent").value;
+    const next = byId("profileNew").value;
+    if (!current || !next || current === next) {
+      accountMessage("请输入当前密码和不同的新密码。");
+      return;
+    }
+    if (next !== byId("profileAgain").value) {
+      accountMessage("两次输入的新密码不一致。");
+      return;
+    }
+    payload.password = { current, new: next };
+    for (const field of byId("profilePassword").querySelectorAll("input")) field.value = "";
+  } else {
+    const given = byId("identityGiven").value.trim();
+    const family = byId("identityFamily").value.trim();
+    if ([given, family].some((v) => Array.from(v).length > 32)) {
+      accountMessage("姓氏和名字分别最多 32 个字符。");
+      return;
+    }
+    payload.names = { given, family };
+  }
+  void inAccount(async () => {
+    let r;
+    try {
+      r = await accountRequest(payload);
+    } catch (e) {
+      accountView("overview");
+      accountMessage(
+        e.message === "429"
+          ? "操作频繁，请稍后重新核对。"
+          : payload.password
+            ? "未确认密码修改成功。请核对当前密码、酒店密码规则及会话状态，再重新登录。"
+            : "请刷新并核对姓名和酒店要求，资料可能已变更。",
+      );
+      edit = undefined;
+      return;
+    }
+    if (r.result === "passwordChanged") {
+      finishAccount();
+      byId("hint").textContent = "密码已修改。请关闭此窗口，下次登录时使用新密码。";
+      return;
+    }
+    if (r.result !== "saved") throw Error();
+    try {
+      await refreshAccount("姓名已更新。");
+    } catch {
+      finishAccount();
+      byId("hint").textContent = "姓名已更新。请关闭此窗口，重新登录后核对。";
+    }
+  });
+};
 const needsPassword = () => !reader.keys.length && !reader.otp;
 function prepare(task, label, name) {
   if (accountLocked) return;

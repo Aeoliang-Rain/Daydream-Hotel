@@ -3,6 +3,8 @@
 use super::*;
 #[path = "factor.rs"]
 mod factor;
+#[path = "registration.rs"]
+mod registration;
 #[path = "security.rs"]
 mod security;
 pub(super) const ROOT: &str = "/auth/v1/hotel/";
@@ -82,6 +84,8 @@ struct LetterRequest {
     pow: String,
     given_name: Option<String>,
     family_name: Option<String>,
+    preferred_username: Option<String>,
+    extra: Option<HashMap<String, String>>,
 }
 
 fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
@@ -417,13 +421,12 @@ pub(super) async fn handle(
     if path == REGISTRATION && method == Method::GET && url.query().is_none() {
         check(h, "x-hotel-identity", "1")?;
         let r = send(g, l, Method::GET, "/auth/v1/users/register", h, None, None).await?;
-        return Ok(answer(
-            StatusCode::OK,
-            if r.status() == StatusCode::OK {
-                "open"
-            } else {
-                "closed"
-            },
+        if r.status() != StatusCode::OK {
+            return Ok(answer(StatusCode::OK, "closed"));
+        }
+        let fields = registration::policy(g, l, h).await?;
+        return Ok(Some(
+            Json(json!({"result":"open","fields":fields})).into_response(),
         ));
     }
     if method != Method::POST || url.query().is_some() || body.len() > 16384 || l.expires <= now() {
@@ -479,20 +482,27 @@ pub(super) async fn handle(
         }
         let mut request = json!({"email":v.email,"pow":v.pow});
         let endpoint = if path == REGISTRATION {
-            for (field, value) in [("given_name", v.given_name), ("family_name", v.family_name)] {
-                if let Some(name) = value {
-                    let name = name.trim();
-                    if name.chars().count() > 64 {
-                        return Err(deny());
-                    }
-                    if !name.is_empty() {
-                        request[field] = json!(name);
-                    }
-                }
+            let status = send(g, l, Method::GET, "/auth/v1/users/register", h, None, None)
+                .await?
+                .status();
+            if status != StatusCode::OK {
+                return Ok(answer(StatusCode::FORBIDDEN, "closed"));
+            }
+            let fields = registration::policy(g, l, h).await?;
+            if let Err(e) = registration::apply(&fields, &mut request, v) {
+                return if e.0 == 400 {
+                    Ok(answer(StatusCode::BAD_REQUEST, "requirements"))
+                } else {
+                    Err(e)
+                };
             }
             "/auth/v1/users/register"
         } else {
-            if v.given_name.is_some() || v.family_name.is_some() {
+            if v.given_name.is_some()
+                || v.family_name.is_some()
+                || v.preferred_username.is_some()
+                || v.extra.is_some()
+            {
                 return Err(deny());
             }
             "/auth/v1/users/request_reset"

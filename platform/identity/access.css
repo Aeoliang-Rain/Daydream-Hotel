@@ -425,3 +425,16 @@ section:has(#directory:not([hidden])) {
     min-height: 44px;
   }
 }
+
+#names summary {
+  cursor: pointer;
+  color: var(--action);
+  min-height: 44px;
+  padding-block: 10px;
+  font-weight: 600;
+}
+#names summary:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+  border-radius: 4px;
+}

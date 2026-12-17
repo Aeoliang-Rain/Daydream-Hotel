@@ -29,10 +29,7 @@
 <label for="again">确认新密码</label>
 <input id="again" type="password" autocomplete="new-password" maxlength="1024">
 </div>
-<div id="names" hidden>
-<label for="family">姓氏</label><input id="family" autocomplete="family-name" maxlength="64">
-<label for="given">名字</label><input id="given" autocomplete="given-name" maxlength="64">
-</div>
+<div id="names" hidden></div>
 <div id="pass">
 <div class="row"><label for="password">密码</label><button type="button" class="link" id="forgot">忘记密码</button></div>
 <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
@@ -61,6 +58,10 @@
 <div id="overview" hidden>
 <strong id="holder"></strong>
 <p id="verified"></p>
+<div class="row">
+<button type="button" class="link" id="editIdentity">编辑姓名</button>
+<button type="button" class="link" id="editSecret" hidden>修改密码</button>
+</div>
 <h2>邮箱验证码</h2>
 <div class="row"><span id="otpDescription"></span><button type="button" id="otpTask" class="link"></button></div>
 <h2>通行密钥</h2>
@@ -97,6 +98,26 @@
 <p id="impact"></p>
 <button type="button" class="primary" id="revoke">确认撤销</button>
 <button type="button" class="link" id="cancelRevoke">取消</button>
+</div>
+<div id="editProfile" hidden>
+<h2 id="profileTitle"></h2>
+<div id="profileNames">
+<label for="identityFamily">姓氏</label>
+<input id="identityFamily" maxlength="64" autocomplete="family-name">
+<label for="identityGiven">名字</label>
+<input id="identityGiven" maxlength="64" autocomplete="given-name">
+<p>更改的是酒店登录身份的姓名。这里不修改邮箱或酒店内的昵称。</p>
+</div>
+<div id="profilePassword">
+<label for="profileCurrent">当前密码</label>
+<input type="password" id="profileCurrent" maxlength="1024" autocomplete="current-password">
+<label for="profileNew">新密码</label>
+<input type="password" id="profileNew" maxlength="1024" autocomplete="new-password">
+<label for="profileAgain">再输入一次新密码</label>
+<input type="password" id="profileAgain" maxlength="1024" autocomplete="new-password">
+<p>修改成功后会结束本次账号管理。需要再次登录时请使用新密码。</p>
+</div>
+<button id="profileCommit" class="primary" type="button">确认保存</button>
 </div>
 <div id="changeAction" hidden>
 <h2 id="changeTitle"></h2>

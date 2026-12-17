@@ -6,6 +6,8 @@ use serde_json::Value;
 mod account_access;
 #[path = "directory.rs"]
 mod directory;
+#[path = "profile.rs"]
+mod profile;
 impl Account {
     pub(super) fn new(second_factor: bool) -> Self {
         let mut state = Self::default();
@@ -19,6 +21,7 @@ pub(super) struct Account {
     subject: Option<String>,
     access: account_access::Review,
     admin: directory::Admin,
+    profile: Option<profile::Review>,
     pending: Option<Pending>,
 }
 struct Pending {
@@ -41,6 +44,14 @@ enum Task {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
     View {},
+    Edit {
+        password: bool,
+    },
+    Save {
+        id: String,
+        names: Option<profile::Names>,
+        password: Option<profile::PasswordChange>,
+    },
     Directory {
         section: directory::Section,
     },
@@ -351,6 +362,7 @@ pub(super) async fn run(
     }
     let caller = Caller::identity(g, l, h, account).await?;
     let pending_action = account.pending.take();
+    let profile = account.profile.take();
     let access = std::mem::take(&mut account.access);
     if matches!(
         action,
@@ -364,6 +376,20 @@ pub(super) async fn run(
     }
     account.admin.clear();
     match action {
+        Action::Edit { password } => return caller.review_profile(account, password).await,
+        Action::Save {
+            id,
+            names,
+            password,
+        } => {
+            let changed_password = password.is_some();
+            caller.update_profile(profile, id, names, password).await?;
+            return if changed_password {
+                Ok(close(g, l, ui, "passwordChanged"))
+            } else {
+                Ok(out(json!({"result":"saved"})))
+            };
+        }
         Action::Access {} => return account.access.list(&caller).await,
         Action::Revoke { id } => {
             access.revoke(&caller, id).await?;
@@ -455,7 +481,7 @@ pub(super) async fn run(
     }
     let names: Vec<_> = keys.iter().filter_map(|v| v["name"].as_str()).collect();
     Ok(out(
-        json!({"result":"profile","operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
+        json!({"result":"profile","canChangePassword":profile::password_account(&me),"operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
        "given":me["given_name"].as_str(),"family":me["family_name"].as_str(),"created":me["created_at"].as_i64(),
        "otpAvailable":available,"otp":email.is_some(),"keys":names,"remaining":l.expires.saturating_sub(now())}),
     ))
