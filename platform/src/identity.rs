@@ -21,7 +21,9 @@ use std::{
 const COOKIE: &str = "__Host-ddh-identity";
 const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
+mod independent_ui;
 struct Login {
+    screen: tokio::sync::Mutex<independent_ui::Screen>,
     tunnel: Option<tls_channel::Window>,
     account_key: String,
     expires: u64,
@@ -31,6 +33,7 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    hotel_ui: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
     origin: String,
     private: String,
@@ -119,6 +122,7 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            screen: Default::default(),
             tunnel: p.tunnel.then(tls_channel::Window::new),
             account_key,
             expires: now() + 300,
@@ -196,6 +200,9 @@ fn target(path: &str) -> bool {
     let name = path.trim_start_matches(BASE);
     let group = name.split('/').next().unwrap_or_default();
     // Only the interactive session. The code exchange and key discovery are back-channel.
+    if group == "hotel" {
+        return independent_ui::asset_path(path) || independent_ui::action(path);
+    }
     if group == "oidc" {
         return matches!(
             name,
@@ -278,6 +285,14 @@ async fn forward(
         return Err(deny());
     }
     if method == Method::GET && uri.path() == AUTH && public.as_str() != l.authorize {
+        return Err(deny());
+    }
+    if g.hotel_ui
+        && let Some(result) = independent_ui::handle(&g, &l, &method, &public, &h, &body).await?
+    {
+        return Ok(result);
+    }
+    if uri.path().starts_with(independent_ui::ROOT) {
         return Err(deny());
     }
     let mut req = g
@@ -504,6 +519,11 @@ pub async fn start() {
         .build()
         .unwrap();
     let g = Arc::new(Gateway {
+        hotel_ui: match env::var("IDENTITY_UI").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("hotel") => true,
+            Ok("provider") => false,
+            _ => panic!("invalid IDENTITY_UI"),
+        },
         tls: tls_settings(),
         origin,
         private,

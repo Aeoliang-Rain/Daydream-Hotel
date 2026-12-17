@@ -160,6 +160,7 @@ async function main() {
   await once(fixture, "listening");
   const upstream = `http://${ip}:${fixture.address().port}`;
   gate = await start("identity", {
+    IDENTITY_UI: "provider",
     IDENTITY_UPSTREAM: upstream,
     IDENTITY_ORIGIN: origin,
     IDENTITY_KEY_TRAVELER: key,

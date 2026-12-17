@@ -46,7 +46,11 @@ for channel in development stable; do
   done
   node verify.mjs "$dir"
   node check-tunnel.mjs "$dir"
+  node check-identity.mjs "$dir"
   cp ../LICENSE README.md identity.md versions.md storage.md native-tunnel.conf "$dir/"
+  cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
+  cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
+  cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"
   printf 'commit=%s\nchannel=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
   tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.2.1-candidate.tar.gz" .
 done

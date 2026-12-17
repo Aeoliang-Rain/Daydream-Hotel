@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>旅者登录 · 白日梦酒店</title>
+<link rel="icon" href="/auth/v1/hotel/cloud.svg">
+<link rel="stylesheet" href="/auth/v1/hotel/access.css">
+<script type="module" src="/auth/v1/hotel/access.js"></script>
+</head>
+<body>
+<header><img width="44" height="44" alt="" src="/auth/v1/hotel/cloud.svg"><span>白日梦酒店</span></header>
+<main>
+<section aria-labelledby="welcome">
+<h1 id="welcome">欢迎回来，旅者</h1>
+<p class="origin"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 8v-3l6-3 6 3v4c0 4-2 7-6 9-4-2-6-5-6-9ZM7 10l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg><bdi id="domain"></bdi></p>
+<p id="hint" hidden></p>
+<form method="post">
+<div id="address"><label for="email">邮箱</label>
+<input id="email" type="email" inputmode="email" autocomplete="username" maxlength="320" placeholder="name@example.com" autocapitalize="none" spellcheck="false" required></div>
+<div id="verification" hidden>
+<label for="link">邮件中的完整链接</label>
+<input type="password" autocomplete="off" id="link" maxlength="2048" spellcheck="false">
+</div>
+<div id="set" hidden>
+<label for="new">新密码</label>
+<input id="new" type="password" autocomplete="new-password" maxlength="1024">
+<label for="again">确认新密码</label>
+<input id="again" type="password" autocomplete="new-password" maxlength="1024">
+</div>
+<div id="names" hidden>
+<label for="family">姓氏</label><input id="family" autocomplete="family-name" maxlength="64">
+<label for="given">名字</label><input id="given" autocomplete="given-name" maxlength="64">
+</div>
+<div id="pass">
+<div class="row"><label for="password">密码</label><button type="button" class="link" id="forgot">忘记密码</button></div>
+<input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
+</div>
+<button id="submit" class="primary" disabled>登录</button>
+<p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
+<noscript>请启用 JavaScript，以便在独立窗口完成登录。</noscript>
+</form>
+<button type="button" id="more" class="more">其他验证方式</button>
+<div id="join" class="register" hidden>初次来访？<button type="button" class="link" id="register">注册旅者账号</button></div>
+<button type="button" class="link" id="verify">已有验证邮件</button>
+<button type="button" class="link" id="back" hidden>返回登录</button>
+</section>
+</main>
+<footer>独立认证窗口 · 由 Rauthy 验证身份</footer>
+</body></html>
