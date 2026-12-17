@@ -13,14 +13,21 @@ rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 out="$RUNNER_TEMP/platform-artifacts"
 mkdir "$out"
 pnpm exec tsc -p platform/sdk
-node --test platform/sdk/test.mjs
+node --test platform/sdk/test.mjs platform/sdk/program.test.mjs
+bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
+sdk="$RUNNER_TEMP/project-sdk"
+mkdir -p "$sdk"
+npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.5.0.tgz"
+python3 platform/guest-kit.py "$out/daydream-guest-0.5.0.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 for product in traveler studio admin; do
-  for version in 2.0.0 2.0.0-preview; do
+  for version in 0.2.1 0.2.1-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
+  for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
+  test -s "$web/device/program.worker.js"
   for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
   cp apps/web/v2/art/fonts/*txt "$web/"
   cp LICENSE THIRD-PARTY-NOTICES.txt "$web/"
@@ -38,16 +45,22 @@ for channel in development stable; do
   cargo build --release --locked --offline --bins
   dir="$RUNNER_TEMP/daydream-$channel"
   mkdir "$dir"
-  for bin in hotel traveler studio admin; do
+  for bin in hotel traveler studio admin identity; do
     install -m755 "$CARGO_TARGET_DIR/release/$bin" "$dir/$bin"
     if grep -aFq "$GITHUB_WORKSPACE/" "$dir/$bin"; then exit 1; fi
     ldd "$dir/$bin" | grep -v 'linux-vdso' > "$out/$channel-$bin.ldd"
     if grep -q "not found" "$out/$channel-$bin.ldd"; then exit 1; fi
   done
   node verify.mjs "$dir"
-  cp ../LICENSE README.md "$dir/"
-  printf 'commit=%s\nchannel=%s\nversion=2.0.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
-  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.0.0-candidate.tar.gz" .
+  node check-tunnel.mjs "$dir"
+  node check-identity.mjs "$dir"
+  node check-forge.mjs "$dir"
+  cp ../LICENSE release.json README.md identity.md forgejo.md versions.md storage.md native-tunnel.conf "$dir/"
+  cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
+  cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
+  cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"
+  printf 'commit=%s\nchannel=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.2.1-candidate.tar.gz" .
 done
 cd "$out"
 sha256sum ./* > SHA256SUMS

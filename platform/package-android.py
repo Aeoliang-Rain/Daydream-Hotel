@@ -7,12 +7,19 @@ from subprocess import run
 import os
 import sys
 
-product, version, web, output, lib = sys.argv[1:]
+product, version, web, output, lib, *options = sys.argv[1:]
+assert options in ([], ["--emulator"])
+emulator = bool(options)
+abi = "x86_64" if emulator else "arm64-v8a"
 assert product in ("traveler", "admin")
-assert version in ("2.0.0", "2.0.0-preview")
+assert version in ("0.2.1", "0.2.1-preview")
 preview = version.endswith("-preview")
 package = "top.aeoliang.hotel" + (".admin" if product == "admin" else "") + (".preview" if preview else "")
 label = ("白日梦酒店后台" if product == "admin" else "白日梦酒店") + (" Preview" if preview else "")
+if emulator:
+    assert preview and "emulator" in Path(output).name
+    package += ".emulator"
+    label += " · 模拟验收"
 number = int(os.environ["GITHUB_RUN_NUMBER"])
 assert 0 < number < 2_100_000_000
 android = Path(os.environ["ANDROID_HOME"])
@@ -56,7 +63,7 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         for info in source_zip.infolist():
             archive.writestr(info.filename, source_zip.read(info), compress_type=info.compress_type)
         archive.write(tmp / "classes.dex", "classes.dex")
-        archive.write(lib, "lib/arm64-v8a/libdaydream_native.so")
+        archive.write(lib, f"lib/{abi}/libdaydream_native.so")
     execute(align, "-P", "16", "4", packed, output)
     execute(align, "-c", "-P", "16", "4", output)
     info = run([tools / "aapt", "dump", "badging", output], check=True, capture_output=True).stdout
@@ -65,4 +72,10 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     with ZipFile(output) as archive:
         assert archive.testzip() is None
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()
-    print(f"Verified {package} {version} ARM64 {number}")
+        for asset in ("device/worker.js", "device/device.js", "device/device_bg.wasm"):
+            assert archive.read("assets/" + asset) == (Path(web) / asset).read_bytes()
+        libraries = [name for name in archive.namelist() if name.startswith("lib/")]
+        assert libraries == [f"lib/{abi}/libdaydream_native.so"]
+        elf = archive.read(libraries[0])[:20]
+        assert elf[:6] == b"\x7fELF\x02\x01" and int.from_bytes(elf[18:20], "little") == (62 if emulator else 183)
+    print(f"Verified {package} {version} {abi} {number}")

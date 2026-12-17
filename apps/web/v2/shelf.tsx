@@ -1,6 +1,7 @@
 import { Button, Field, Input, Select, Tab, TabList, Textarea } from "@fluentui/react-components";
 import {
   ArrowDownRegular,
+  ArrowDownloadRegular,
   ArrowLeftRegular,
   ArrowRightRegular,
   ArrowUpRegular,
@@ -13,18 +14,19 @@ import {
 } from "@fluentui/react-icons";
 import { useEffect, useState } from "react";
 import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
-import { rpc } from "./connection";
-import { type Opened, Permission, supported } from "./runtime";
+import { rpc, windowsClient } from "./connection";
+import { type Launcher, canSave, saveShortcut } from "./launch";
+import { Permission, supported } from "./runtime";
 const api = client(rpc);
 type Props = {
-  show: (id: string, value: Opened | null) => void;
+  launcher: Launcher;
   account: Account;
   onAccount: (a: Account) => void;
   run: (f: () => Promise<unknown>) => void;
   lobby: boolean;
   visit: () => void;
 };
-export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
+export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Props) {
   const [items, set] = useState<Listing[]>([]);
   const [filter, search] = useState("");
   const [cat, choose] = useState("");
@@ -90,6 +92,24 @@ export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
       />
     );
   }
+  function shortcut(x: Listing, compact = false) {
+    if (!canSave()) return compact ? null : <p>当前环境暂不支持创建系统快捷方式。</p>;
+    return (
+      <Button
+        icon={<ArrowDownloadRegular />}
+        appearance={compact ? "subtle" : "secondary"}
+        aria-label={`创建快捷方式 ${x.title}`}
+        title={windowsClient ? "在桌面创建快捷方式" : "下载 Windows 网址快捷方式"}
+        onClick={() =>
+          run(async () => {
+            tell(await saveShortcut(x, account));
+          })
+        }
+      >
+        {compact ? undefined : "创建快捷方式"}
+      </Button>
+    );
+  }
   function card(x: Listing) {
     const i = ids.indexOf(x.id);
     return (
@@ -111,6 +131,7 @@ export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
         {star(x)}
         {!lobby && (
           <div className="row">
+            {shortcut(x, true)}
             <Button
               icon={<ArrowUpRegular />}
               appearance="subtle"
@@ -167,7 +188,8 @@ export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
           复制梦境链接
         </Button>
         <output>{notice}</output>
-        <Permission entry={full} show={(v) => show(full.id, v)} run={run} />
+        {shortcut(full)}
+        <Permission entry={full} launcher={launcher} run={run} />
         <form
           className="stack"
           onSubmit={(e) => {
@@ -249,6 +271,7 @@ export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
         </>
       ) : !lobby ? (
         <>
+          <output>{notice}</output>
           {pinned.length ? (
             <>
               <div className="cards front">{pinned.slice(0, 3).map(card)}</div>

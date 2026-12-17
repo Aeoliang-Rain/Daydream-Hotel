@@ -1,4 +1,53 @@
-export const sdkVersion = "4.0.0";
+import { type SecureRequest, encryption } from "./e2ee.js";
+export type { Access, Session, Summary, DeviceState, Completion, Change } from "./e2ee.js";
+import { type FileCommand, attachments } from "./files.js";
+export { transferQueue, type Attachment, type UploadOptions } from "./files.js";
+export {
+  type Program,
+  type Layer,
+  type Action,
+  type Resource,
+  type Fields,
+  type ViewModel,
+  type Invocation,
+  type Transition,
+  checkFields,
+  supportsProgram,
+  verifyProgram,
+} from "./program.js";
+export const sdkVersion = "0.5.0";
+export const protocolVersion = 5;
+export const manifestVersion = 1;
+export const libraryProtocols = Object.freeze([4, 3, 2, 1]);
+export const defaultProtocols = Object.freeze([protocolVersion, protocolVersion - 1]);
+// Validate package metadata separately. A valid SemVer does not select a protocol.
+function packageVersion(value: unknown) {
+  if (typeof value !== "string" || value.length > 128 || /[^0-9A-Za-z.+-]/.test(value))
+    return false;
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(value);
+  if (!parts) return false;
+  for (const part of parts.slice(1, 4)) {
+    if (/^0\d/.test(part) || BigInt(part) > 18446744073709551615n) return false;
+  }
+  if (parts[4]?.split(".").some((p) => !p || /^0\d+$/.test(p))) return false;
+  return !parts[5]?.split(".").some((p) => !p);
+}
+export function supportsLibrary(
+  m: Record<string, unknown>,
+  allowed: readonly number[] = defaultProtocols,
+) {
+  const protocol = m.sdk;
+  return (
+    m.format === `daydream.library/${manifestVersion}` &&
+    (m.sdkVersion === undefined || packageVersion(m.sdkVersion)) &&
+    (m.manifestVersion === undefined || m.manifestVersion === manifestVersion) &&
+    (m.protocolVersion === undefined || m.protocolVersion === protocol) &&
+    typeof protocol === "number" &&
+    Number.isSafeInteger(protocol) &&
+    libraryProtocols.includes(protocol) &&
+    allowed.includes(protocol)
+  );
+}
 export type Layout = "phone" | "tablet" | "desktop";
 export type Mode = "fullscreen" | "split" | "window";
 export type Input = "touch" | "pointer" | "pen";
@@ -22,7 +71,12 @@ export interface Snapshot {
   actualEnvironment: Environment;
   effectiveEnvironment: Environment;
 }
-export type Capabilities = { available: string[]; limits: Record<string, number> };
+export type Capabilities = {
+  available: string[];
+  limits: Record<string, number>;
+  revision?: number;
+  denied?: Record<string, string>;
+};
 export interface Constraint {
   platforms?: Environment["platform"][];
   devices?: Layout[];
@@ -64,11 +118,15 @@ export interface Update {
   deadline: number | null;
 }
 export interface Bridge {
+  secure?: SecureRequest;
   getEnvSnapshot(): Snapshot;
   subscribeEnv(handler: (snapshot: Snapshot) => void): () => void;
   capabilities(): Promise<Capabilities>;
   subscribeUpdates(handler: (value: Update) => void): () => void;
-  request<T>(command: "check" | "read" | "write" | "delete", payload: unknown): Promise<T>;
+  request<T>(
+    command: FileCommand | "check" | "read" | "write" | "delete",
+    payload: unknown,
+  ): Promise<T>;
   restart(): Promise<void>;
 }
 export type RecordValue<T> = { revision: number; value: T | null };
@@ -77,6 +135,7 @@ export function dream(b: Bridge) {
     getEnvSnapshot: () => b.getEnvSnapshot(),
     subscribeEnv: (listener: (s: Snapshot) => void) => b.subscribeEnv(listener),
     capabilities: () => b.capabilities(),
+    env: { getLimits: async () => ({ ...(await b.capabilities()).limits }) },
     app: {
       checkUpdate: () => b.request<Update>("check", {}),
       restart: () => b.restart(),
@@ -89,6 +148,8 @@ export function dream(b: Bridge) {
           if (v.state === "UPDATE_AVAILABLE") fn(v);
         }),
     },
+    e2ee: encryption(b),
+    files: attachments(b),
     records: {
       read: <T>(key: string) => b.request<RecordValue<T>>("read", { key }),
       write: <T>(key: string, value: T, revision: number, request: string = crypto.randomUUID()) =>

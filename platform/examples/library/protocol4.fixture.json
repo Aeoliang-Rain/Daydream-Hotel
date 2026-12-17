@@ -1,0 +1,28 @@
+{
+  "dream": "bb85ad17-6c61-4471-8a2d-eb28752ed0a9",
+  "revision": "88eb406a1fa6fd9057b0312ac34ed994920d8e30c4ae15dfb479650eb8cc08a3",
+  "digest": "02a61573bb421b5c8a87ac811112ec51c39cb6e242c98ca5086dbea85f9dd176",
+  "source": "https://github.com/Aeoliang-Rain/Daydream-Hotel/tree/HEAD/platform/examples/library",
+  "signature": "e4b50571192d9f033335515fbb5e2fabd396f900375b07c4a7470c010d29081015486a117a8b11567f72c07bfffc05e427bbf67f4eef7e706f8cc17d04f2b800",
+  "manifest": {
+    "sdk": 4,
+    "books": [
+      {
+        "title": "海底两万里",
+        "author": "儒勒·凡尔纳"
+      },
+      {
+        "title": "银河铁道之夜",
+        "author": "宫泽贤治"
+      },
+      {
+        "title": "小王子",
+        "author": "安托万·德·圣埃克苏佩里"
+      }
+    ],
+    "format": "daydream.library/1",
+    "version": "1.0.0"
+  },
+  "instance": "8634772b-e02e-4d81-80fa-164304b42951",
+  "publicKey": "B1mOoFr4biDdlR_hDasmVBANmCPwPYBc9xyRYE9ipEU"
+}

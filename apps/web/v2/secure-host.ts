@@ -1,0 +1,503 @@
+import type { Account } from "../../../platform/sdk/src/client";
+import type { Access, SealedCommand, Session, Summary } from "../../../platform/sdk/src/e2ee";
+import { attachments } from "../../../platform/sdk/src/files";
+import type { PackageIdentity } from "../../../platform/sdk/src/host";
+import { manifestVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import { native, rpc } from "./connection";
+import { type Current, type Identity, assertAccount, operation, status } from "./device-host";
+import { type PrivateFile, previewFile, sealFile } from "./secure-media";
+
+type Room = { session: string; owner: boolean; joined: boolean };
+type Context = { app: string; session: string; epoch: string; roster: string };
+type State = { context: Context; latest: string; spare: number; devices: Identity[] };
+type Ticket = { permission: string; session: string; ticket: string };
+type Handle = { auth: Ticket; grant: Session; seen?: string; known: Map<string, string> };
+type Item = Summary & {
+  message: string;
+  context: Context;
+  packet?: { envelopeKind: string; mediaIds: string[] };
+  envelope: unknown;
+  sender: Identity;
+};
+type Delivery = { grants: unknown[]; context: Context; packet: { clientMsgId: string } };
+export type Prompt =
+  | { kind: "authorize"; purpose: string; rooms: Room[]; access: Access }
+  | { kind: "show"; lines: { id: string; body: string }[]; session: string }
+  | { kind: "compose"; session: string; recipients: number }
+  | { kind: "send"; body: string; session: string; recipients: number }
+  | { kind: "retry" | "retract"; id: string; session: string }
+  | { kind: "pick"; session: string; recipients: number; select: (f: File) => void }
+  | { kind: "preview" | "export"; session: string; file: PrivateFile }
+  | { kind: "verify" | "recovery" };
+export type Dialogs = {
+  prompt: (p: Prompt) => Promise<string | null>;
+  dismiss: () => void;
+};
+const permissions = { view: "e2eeView", read: "e2eeRead", send: "e2eeSend" };
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const bad = () => Error("INVALID_SEALED_REQUEST");
+const denied = () => Error("ROOM_ACCESS_DENIED");
+const cancelled = () => Error("CANCELLED");
+const now = () => Math.floor(Date.now() / 1000);
+
+export function sealedHost(
+  account: Account,
+  identity: PackageIdentity,
+  generation: number,
+  ui: Dialogs,
+) {
+  const handles = new Map<string, Handle>();
+  const fixed = {
+    ...identity,
+    epoch: generation,
+    hostSdkVersion: sdkVersion,
+    protocolVersion: identity.sdk,
+    manifestVersion,
+  };
+  let ended = false;
+  let current: Current | undefined;
+  const check = () => {
+    assertAccount(account);
+    if (ended) throw Error("CLOSED");
+  };
+  async function deviceState() {
+    check();
+    const here = await status(account);
+    check();
+    if (!here) return { state: "unregistered" };
+    if (current && here.generation !== current.generation) throw Error("DEVICE_CHANGED");
+    const response = await rpc<{ devices: { device: Identity; state: string }[] }>("devices");
+    check();
+    current = here;
+    const match = response.devices.find((r) => r.device.deviceId === here.device.deviceId);
+    if (
+      match &&
+      (match.device.identitySignPubKeyBase64 !== here.device.identitySignPubKeyBase64 ||
+        match.device.identityDhPubKeyBase64 !== here.device.identityDhPubKeyBase64)
+    )
+      throw Error("DEVICE_CHANGED");
+    return { state: match?.state ?? "revoked" };
+  }
+  async function local<T>(op: string, args: unknown): Promise<T> {
+    check();
+    if (!current) throw denied();
+    const result = await operation<T>(account, op, current.generation, args);
+    check();
+    return result;
+  }
+  async function hotel<T>(action: string, params: object = {}): Promise<T> {
+    check();
+    if (!current) throw denied();
+    const response = await rpc<{ result: T; epoch: number }>("sealed", {
+      ...fixed,
+      sealed: { ...params, action, device: current.device.deviceId },
+    });
+    check();
+    if (response.epoch !== generation) throw Error("DATA_GENERATION_CHANGED");
+    return response.result;
+  }
+  function invalidate(room: string) {
+    for (const [k, h] of handles) if (h.auth.session === room) handles.delete(k);
+  }
+  function authorize(h: Handle) {
+    check();
+    if (handles.get(h.grant.ref) !== h || h.grant.expires <= now()) throw Error("CONSENT_EXPIRED");
+  }
+  async function live<T>(h: Handle, action: string, params: object = {}) {
+    authorize(h);
+    try {
+      const value = await hotel<T>(action, { ...params, ...h.auth });
+      authorize(h);
+      return value;
+    } catch (e) {
+      if (
+        e instanceof Error &&
+        [
+          "CONSENT_EXPIRED",
+          "ROOM_ACCESS_DENIED",
+          "DEVICE_NOT_AUTHORIZED",
+          "SIGNED_OUT",
+          "UPDATE_REQUIRED",
+          "VERSION_REVOKED",
+          "CAPABILITY_DISABLED",
+          "POLICY_DENIED",
+          "READER_NOT_APPROVED",
+          "APPROVAL_REQUIRED",
+          "DATA_GENERATION_CHANGED",
+        ].includes(e.message)
+      ) {
+        invalidate(h.auth.session);
+        ui.dismiss();
+      }
+      throw e;
+    }
+  }
+  function describe(h: Handle) {
+    return live<State>(h, "status");
+  }
+  async function open(purpose: string, access: Access) {
+    if (
+      typeof purpose !== "string" ||
+      !purpose.trim() ||
+      new TextEncoder().encode(purpose).length > 256 ||
+      /[\p{Cc}\p{Cf}]/u.test(purpose) ||
+      typeof access !== "string" ||
+      !Object.hasOwn(permissions, access)
+    )
+      throw bad();
+    const { state } = await deviceState();
+    if (state !== "trusted" || !current) throw Error("DEVICE_NOT_AUTHORIZED");
+    const permission = permissions[access];
+    const rooms = await hotel<Room[]>("rooms", { permission });
+    let session = await ui.prompt({ kind: "authorize", purpose, rooms, access });
+    if (!session) throw cancelled();
+    if (session === "create") session = (await hotel<{ session: string }>("create")).session;
+    else if (!rooms.some((r) => r.session === session)) throw denied();
+    const proof = await hotel<{ scope: Record<string, string> }>("begin", {
+      session,
+      permission,
+      purpose,
+    });
+    const approved = {
+      instance: account.instance,
+      user: account.id,
+      device: current.device.deviceId,
+      app: fixed.dream,
+      package: fixed.digest,
+      session,
+      permission,
+      purpose,
+      policy: proof.scope.policy,
+      generation: String(generation),
+    };
+    const signature = await local<string>("permit", { challenge: proof, approved });
+    const { ticket, expires } = await hotel<{ ticket: string; expires: number }>("confirm", {
+      session,
+      signature,
+      permission,
+    });
+    const grant = { ref: crypto.randomUUID(), access, expires };
+    const h: Handle = { grant, auth: { session, permission, ticket }, known: new Map() };
+    for (const [k, other] of handles)
+      if (other.auth.session === session && other.auth.permission === permission) handles.delete(k);
+    handles.set(grant.ref, h);
+    if (access !== "send") {
+      const { spare } = await describe(h);
+      for (let i = spare; i < 3; i++) {
+        const request = crypto.randomUUID();
+        const key = await local("issue", { request });
+        await live(h, "prekey", { key });
+        if (!native) await local("ack", { kind: "issue", request });
+      }
+    }
+    return { ...grant };
+  }
+  async function list(h: Handle, after = "0") {
+    if (h.grant.access === "send") throw denied();
+    if (typeof after !== "string" || !/^\d{1,19}$/.test(after)) throw bad();
+    const page = await live<{ items: Item[] }>(h, "list", { after });
+    for (const item of page.items) {
+      if (h.known.size >= 1024) h.known.delete(h.known.keys().next().value ?? "");
+      h.known.set(item.message, after);
+    }
+    return page.items;
+  }
+  async function read(h: Handle, item: Item) {
+    if (
+      item.state !== "SEALED" ||
+      item.context.app !== fixed.dream ||
+      item.context.session !== h.auth.session
+    )
+      throw Error("MISSING_KEY");
+    const text = await local<string>("reopen", {
+      context: item.context,
+      message: item.packet,
+      envelope: item.envelope,
+      sender: item.sender,
+    });
+    authorize(h);
+    return text;
+  }
+  async function send(h: Handle, id: string, text?: string, reviewed?: State, file?: string) {
+    if (h.grant.access !== "send" || !uuid.test(id)) throw denied();
+    const state = await live<State & { recipients: unknown[] }>(
+      h,
+      text === undefined ? "status" : "prepare",
+    );
+    const { context } = state;
+    if (text !== undefined && reviewed?.context.roster !== context.roster)
+      throw Error("ROSTER_CHANGED");
+    if (
+      context.app !== fixed.dream ||
+      context.session !== h.auth.session ||
+      context.epoch !== String(generation)
+    )
+      throw denied();
+    const args = { context, messageId: id };
+    const delivery =
+      text === undefined
+        ? await local<Delivery>("delivery", args)
+        : await local<Delivery>("prepare", { ...args, text, file, recipients: state.recipients });
+    if (delivery.packet.clientMsgId !== id) throw denied();
+    const saved = await live<{ sequence: string }>(h, "send", delivery);
+    await local("settle", args);
+    return { id, sequence: saved.sequence };
+  }
+
+  function files(h: Handle, message?: string) {
+    return attachments({
+      request: <T>(cmd: string, value: unknown) => {
+        if (!cmd.startsWith("file")) throw denied();
+        return live<T>(h, cmd, { ...(value as object), message });
+      },
+    });
+  }
+  // A background tab or a network outage must not leave an expired grant on screen.
+  async function display(h: Handle, prompt: Prompt, items: Item[] = [], after = "0") {
+    const baseline = await describe(h);
+    let stopped = false;
+    let checking = false;
+    const checkVisible = async () => {
+      const latest = await list(h, after);
+      if (items.some((i) => !latest.some((j) => i.message === j.message && i.state === j.state)))
+        throw denied();
+    };
+    if (items.length) await checkVisible();
+    const expire = setTimeout(() => ui.dismiss(), Math.max(0, h.grant.expires * 1000 - Date.now()));
+    const monitor = setInterval(async () => {
+      if (checking) {
+        ui.dismiss();
+        return;
+      }
+      checking = true;
+      try {
+        const snapshot = await describe(h);
+        if (stopped) return;
+        if (snapshot.context.roster !== baseline.context.roster) throw denied();
+        if (items.length && snapshot.latest !== baseline.latest) await checkVisible();
+      } catch {
+        if (!stopped) ui.dismiss();
+      } finally {
+        checking = false;
+      }
+    }, 3000);
+    try {
+      const output = await ui.prompt(prompt);
+      authorize(h);
+      return output;
+    } finally {
+      stopped = true;
+      clearInterval(monitor);
+      clearTimeout(expire);
+    }
+  }
+  async function showFile(h: Handle, id: string, action: string) {
+    if (
+      h.grant.access === "send" ||
+      !uuid.test(id) ||
+      !h.known.has(id) ||
+      (action !== "preview" && action !== "export")
+    )
+      throw denied();
+    const after = h.known.get(id) ?? "0";
+    const item = (await list(h, after)).find((x) => x.message === id);
+    const fileId = item?.packet?.mediaIds[0];
+    if (!item || item.packet?.envelopeKind !== "media" || !fileId || !uuid.test(fileId))
+      throw denied();
+    if (action === "export" && native) throw Error("EXPORT_UNAVAILABLE");
+    const descriptor = await read(h, item);
+    const file = await previewFile(files(h, id).stream(fileId), fileId, descriptor);
+    try {
+      const ok = await display(h, { kind: action, session: h.auth.session, file }, [item], after);
+      if (!ok) return { completed: false };
+      if (action === "export") {
+        const bytes = await file.original();
+        try {
+          await live(h, "fileExport", { id: fileId, message: id, part: 0 });
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+          link.download = `${file.name}.bin`;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 20000);
+        } finally {
+          bytes.fill(0);
+        }
+      }
+      return { completed: true };
+    } finally {
+      file.dispose();
+    }
+  }
+  async function request(command: SealedCommand, data: unknown): Promise<unknown> {
+    check();
+    if (!data || typeof data !== "object") throw bad();
+    const p = data as Record<string, string>;
+    if (command === "devices.status") return deviceState();
+    if (command === "devices.requestVerification" || command === "history.requestRecovery") {
+      const result = await ui.prompt({
+        kind: command === "devices.requestVerification" ? "verify" : "recovery",
+      });
+      return {
+        completed:
+          command === "devices.requestVerification" &&
+          result !== null &&
+          (await deviceState()).state === "trusted",
+      };
+    }
+    if (command === "sessions.open") return open(p.purpose ?? "", p.access as Access);
+    const h = handles.get(p.ref ?? "");
+    if (!h) throw denied();
+    const { session } = h.auth;
+    if (command === "sessions.close") {
+      invalidate(session);
+      ui.dismiss();
+      await hotel("close", { session });
+      return;
+    }
+    authorize(h);
+    const mode = h.grant.access;
+    if (command === "sessions.watch") {
+      const state = await describe(h);
+      const next = state.latest + state.context.roster;
+      const changed = next !== h.seen;
+      h.seen = next;
+      return { changed, active: true };
+    }
+    if (command === "messages.list") {
+      const items = await list(h, p.after);
+      return items.map(
+        ({ message, own, state, sequence, packet }): Summary => ({
+          id: message,
+          own,
+          state,
+          sequence,
+          ...(packet?.envelopeKind === "media" ? { attachment: true } : {}),
+        }),
+      );
+    }
+    if (command === "history.status") {
+      const items = await list(h, p.after);
+      let accessible = 0;
+      for (const item of items)
+        if (item.state === "SEALED") {
+          try {
+            await read(h, item);
+            accessible++;
+          } catch {
+            authorize(h);
+          }
+        }
+      await describe(h);
+      return {
+        accessible,
+        unavailable: items.length - accessible,
+        next: items.length === 20 ? items.at(-1)?.sequence : null,
+      };
+    }
+    if (mode === "view" && command === "view.mount") {
+      const items = await list(h, p.after);
+      const lines: { id: string; body: string }[] = [];
+      for (const item of items) {
+        if (item.state === "SEALED") {
+          try {
+            const text = await read(h, item);
+            lines.push({
+              id: item.message,
+              body: item.packet?.envelopeKind === "media" ? "加密附件，需单独打开。" : text,
+            });
+          } catch {
+            authorize(h);
+            lines.push({ id: item.message, body: "此设备无法核验或解密这条内容。" });
+          }
+        } else
+          lines.push({
+            id: item.message,
+            body: item.state === "RETRACTED" ? "已撤回" : "缺少密钥或设备信任已撤销。",
+          });
+      }
+      return {
+        completed: (await display(h, { kind: "show", session, lines }, items, p.after)) !== null,
+      };
+    }
+    const id = p.id ?? "";
+    if (command === "attachments.open") return showFile(h, id, p.action ?? "");
+    if (mode === "read" && command === "messages.read") {
+      if (!uuid.test(id) || !h.known.has(id)) throw denied();
+      const item = (await list(h, h.known.get(id))).find((x) => x.message === id);
+      if (!item || item.packet?.envelopeKind !== "text") throw denied();
+      const text = await read(h, item);
+      // Revocation or retraction while the local device was working wins.
+      const recheck = (await list(h, h.known.get(id))).find((x) => x.message === id);
+      if (recheck?.state !== "SEALED") throw denied();
+      return { text };
+    }
+    if (mode !== "send") throw denied();
+    if (command === "attachments.prepare") {
+      const reviewed = await describe(h);
+      let selected: File | undefined;
+      const ok = await display(h, {
+        kind: "pick",
+        session,
+        recipients: reviewed.devices.length,
+        select: (f) => {
+          selected = f;
+        },
+      });
+      if (!ok || !selected) return null;
+      const encrypted = await sealFile(selected);
+      const file = await files(h).upload(encrypted.body, {
+        name: "sealed.bin",
+        request: crypto.randomUUID(),
+      });
+      return send(h, crypto.randomUUID(), encrypted.describe(file), reviewed, file);
+    }
+    if (command === "view.compose") {
+      const reviewed = await describe(h);
+      const value = await display(h, {
+        kind: "compose",
+        session,
+        recipients: reviewed.devices.length,
+      });
+      if (!value) return { completed: false };
+      await send(h, crypto.randomUUID(), value, reviewed);
+      return { completed: true };
+    }
+    if (typeof id !== "string" || !uuid.test(id)) throw bad();
+    if (command === "messages.send") {
+      if (typeof p.text !== "string" || !p.text.trim() || p.text.length > 8000) throw bad();
+      const reviewed = await describe(h);
+      if (
+        !(await display(h, {
+          kind: "send",
+          body: p.text,
+          session,
+          recipients: reviewed.devices.length,
+        }))
+      )
+        throw cancelled();
+      return send(h, id, p.text, reviewed);
+    }
+    if (command === "messages.retry") {
+      if (!(await ui.prompt({ kind: "retry", session, id }))) throw cancelled();
+      return send(h, id);
+    }
+    if (command === "messages.retract") {
+      if (!(await ui.prompt({ kind: "retract", session, id }))) return { completed: false };
+      await live(h, "retract", { message: id });
+      return { completed: true };
+    }
+    throw denied();
+  }
+  return {
+    request: async <T>(command: SealedCommand, data: unknown) =>
+      (await request(command, data)) as T,
+    dispose() {
+      if (ended) return;
+      const rooms = new Set(Array.from(handles.values(), (x) => x.auth.session));
+      for (const session of rooms) void hotel("close", { session }).catch(() => {});
+      ended = true;
+      handles.clear();
+      ui.dismiss();
+    },
+  };
+}

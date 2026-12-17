@@ -1,4 +1,21 @@
 #![forbid(unsafe_code)]
+mod channel_server;
+#[path = "../device_runtime.rs"]
+mod device_runtime;
+#[path = "../device_worker.rs"]
+mod device_worker;
+pub mod devices;
+mod files;
+mod forge;
+mod program;
+mod protection;
+mod reclamation;
+mod seals;
+mod secure;
+#[path = "../tls_channel.rs"]
+mod tls_channel;
+mod visit;
+mod volume;
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
@@ -13,9 +30,15 @@ use std::{
 };
 pub mod builder;
 pub mod client;
+mod control;
 pub mod history;
 pub mod hotel;
+pub mod identity;
 pub mod policy;
+// Never infer wire compatibility from the software version or the SDK package.
+pub const PROTOCOL: i32 = 5;
+pub const LIBRARY_PROTOCOLS: &[i32] = &[4, 3, 2, 1];
+pub const LIBRARY_MANIFEST: i32 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD: &str = match option_env!("HOTEL_REVISION") {
     Some(v) => v,

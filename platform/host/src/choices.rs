@@ -1,0 +1,307 @@
+//! Local and device choices never go into the account vault or an RPC to the hotel.
+//! Only a fresh interactive callback can schedule the native confirmation.
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Choices {
+    pending: Option<(uuid::Uuid, Instant)>,
+    shown: bool,
+    privacy: bool,
+    device: bool,
+    denied: [bool; 2],
+}
+impl Choices {
+    pub(super) fn interactive() -> Self {
+        Self {
+            pending: Some((
+                uuid::Uuid::new_v4(),
+                Instant::now() + Duration::from_secs(120),
+            )),
+            ..Self::default()
+        }
+    }
+    fn begin(&mut self) -> Option<uuid::Uuid> {
+        let (id, until) = self.pending?;
+        if self.shown || until <= Instant::now() {
+            return None;
+        }
+        self.shown = true;
+        Some(id)
+    }
+    fn finish(&mut self, id: uuid::Uuid, result: i32) {
+        if !self.shown || !self.pending.is_some_and(|(op, _)| op == id) {
+            return;
+        }
+        let (_, until) = self.pending.take().unwrap();
+        if until <= Instant::now() || !(0..=3).contains(&result) {
+            return;
+        }
+        self.privacy = result & 1 == 1 && !self.denied[0];
+        self.device = result & 2 == 2 && !self.denied[1];
+    }
+    pub(super) fn close(&mut self, scope: &str) {
+        if matches!(scope, "all" | "localPrivacy") {
+            self.privacy = false;
+            self.denied[0] = true;
+        }
+        if matches!(scope, "all" | "device") {
+            self.device = false;
+            self.denied[1] = true;
+        }
+        if self.denied == [true, true] {
+            self.pending = None;
+        }
+    }
+    pub(super) fn status(&self, cloud: bool) -> Value {
+        json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.device,
+          "pending":self.pending.is_some_and(|(_,until)|until>Instant::now())})
+    }
+}
+pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut Value) {
+    // Never render untrusted multiline strings as part of a system prompt.
+    let label = |v: &str| {
+        v.chars()
+            .filter(|ch| {
+                !ch.is_control()
+                    && !matches!(*ch,
+            '\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'&')
+            })
+            .take(40)
+            .collect::<String>()
+    };
+    if let Some(id) = c.choices.begin() {
+        let product = match s.product.as_str() {
+            "admin" => "白日梦酒店后台",
+            "studio" => "造梦空间",
+            _ => "白日梦酒店",
+        };
+        let origin = url::Url::parse(&c.entry)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let name = label(reply["name"].as_str().unwrap_or_default());
+        let user = label(reply["id"].as_str().unwrap_or_default());
+        let summary = format!(
+            "{product} · {origin}\n旅者 {name} · {user}\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认，不包含 AI。"
+        );
+        let s = std::sync::Arc::downgrade(s);
+        tokio::spawn(async move {
+            let answer = tokio::task::spawn_blocking(move || ask(&summary))
+                .await
+                .unwrap_or_default();
+            if let Some(s) = s.upgrade()
+                && let Some(current) = s.connection.lock().await.as_mut()
+            {
+                current.choices.finish(id, answer)
+            }
+        });
+    }
+    reply["loginChoices"] = c
+        .choices
+        .status(c.visit.is_some() && reply["loginChoices"]["cloudPrivacy"] == true);
+}
+#[cfg(target_os = "android")]
+fn ask(summary: &str) -> i32 {
+    super::android::choose(summary).unwrap_or_default()
+}
+#[cfg(not(any(windows, target_os = "android")))]
+fn ask(_: &str) -> i32 {
+    0
+}
+#[cfg(windows)]
+fn ask(summary: &str) -> i32 {
+    dialog::show(summary)
+}
+#[cfg(windows)]
+mod dialog {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    // Standard Win32 dialog resource in DWORD-aligned storage. Native
+    // buttons stay outside the browser and cannot receive DOM events.
+    struct Template(Vec<u32>, usize);
+    impl Template {
+        fn word(&mut self, n: u16) {
+            if self.1.is_multiple_of(2) {
+                self.0.push(n as u32)
+            } else {
+                *self.0.last_mut().unwrap() |= (n as u32) << 16
+            }
+            self.1 += 1;
+        }
+        fn long(&mut self, n: u32) {
+            self.word(n as u16);
+            self.word((n >> 16) as u16);
+        }
+        fn text(&mut self, s: &str) {
+            for c in s.encode_utf16() {
+                self.word(c)
+            }
+            self.word(0)
+        }
+        fn control(&mut self, id: u16, box_: [u16; 4], style: u32, title: &str) {
+            if self.1 % 2 == 1 {
+                self.word(0);
+            }
+            self.long(WS_CHILD.0 | WS_VISIBLE.0 | style);
+            self.long(0);
+            for n in box_ {
+                self.word(n)
+            }
+            self.word(id);
+            self.word(0xffff);
+            self.word(if id == 100 { 0x82 } else { 0x80 });
+            self.text(title);
+            self.word(0);
+        }
+    }
+    #[test]
+    fn native_dialog_starts_empty_and_maps_both_checkboxes() {
+        // The dialog closes synchronously during initialization, before display.
+        unsafe extern "system" fn exercise(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            l: LPARAM,
+        ) -> isize {
+            // SAFETY: only test-owned controls of this thread's new dialog.
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    for (id, mask) in [(101, 1), (102, 2)] {
+                        if SendDlgItemMessageW(window, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0
+                        {
+                            let _ = EndDialog(window, 0);
+                            return 1;
+                        }
+                        if l.0 & mask != 0 {
+                            SendDlgItemMessageW(window, id, BM_SETCHECK, WPARAM(1), LPARAM(0));
+                        }
+                    }
+                    return events(
+                        window,
+                        WM_COMMAND,
+                        WPARAM(if l.0 == 7 { 2 } else { 1 }),
+                        LPARAM(0),
+                    );
+                }
+                events(window, msg, param, l)
+            }
+        }
+        for value in [0, 1, 2, 3, 7] {
+            assert_eq!(
+                open("本机权限测试", Some(exercise), value),
+                if value == 7 { 0 } else { value as i32 }
+            );
+        }
+    }
+    unsafe extern "system" fn events(window: HWND, msg: u32, param: WPARAM, _: LPARAM) -> isize {
+        // SAFETY: the system supplies a live handle on the owning UI thread.
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    if SetTimer(Some(window), 1, 110000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                    }
+                    return 1;
+                }
+                WM_CLOSE | WM_TIMER => {
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND if param.0 & 0xffff == 2 => {
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND if param.0 & 0xffff == 1 => {
+                    let checked = |id| {
+                        isize::from(
+                            SendDlgItemMessageW(window, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                                == 1,
+                        )
+                    };
+                    let _ = EndDialog(window, checked(101) + 2 * checked(102));
+                }
+                _ => return 0,
+            }
+        }
+        1
+    }
+    pub(super) fn show(summary: &str) -> i32 {
+        open(summary, Some(events), 0)
+    }
+    fn open(summary: &str, handler: DLGPROC, init: isize) -> i32 {
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [5, 0, 0, 306, 193, 0, 0] {
+            t.word(n)
+        }
+        t.text("本次登录的本机权限");
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(100, [14, 12, 278, 78], 0x80, summary);
+        let checkbox = WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
+        t.control(101, [14, 93, 278, 21], checkbox, "自动允许本地隐私数据读取");
+        t.control(102, [14, 117, 278, 21], checkbox, "自动允许设备权限");
+        t.control(2, [112, 153, 88, 25], WS_TABSTOP.0, "保持关闭");
+        t.control(
+            1,
+            [207, 153, 85, 25],
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            "继续",
+        );
+        // SAFETY: aligned, complete DLGTEMPLATE and five items, with
+        // NUL-terminated UTF-16 strings. The Vec outlives the modal loop.
+        let result = unsafe {
+            DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(init))
+        };
+        if (0..=3).contains(&result) {
+            result as i32
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn eight_states_revoke_independently_and_never_restore() {
+        for cloud in [false, true] {
+            for bits in 0..4 {
+                let mut c = Choices::interactive();
+                let id = c.begin().unwrap();
+                assert!(c.begin().is_none());
+                c.finish(id, bits);
+                assert_eq!(
+                    c.status(cloud),
+                    json!({"cloudPrivacy":cloud,"localPrivacy":bits&1==1,"device":bits&2==2,"pending":false})
+                );
+                c.close("device");
+                c.finish(id, 3);
+                assert!(!c.device);
+                assert_eq!(c.privacy, bits & 1 == 1);
+                c.close("all");
+                assert!(!c.privacy && !c.device);
+                assert!(Choices::default().begin().is_none());
+            }
+        }
+    }
+    #[test]
+    fn revoke_while_pending_and_ignore_late_or_unrelated_answers() {
+        let mut a = Choices::interactive();
+        let mut b = Choices::interactive();
+        let id = a.begin().unwrap();
+        b.begin();
+        b.finish(id, 3);
+        assert!(!b.privacy && !b.device);
+        a.close("localPrivacy");
+        a.finish(id, 3);
+        assert!(!a.privacy && a.device);
+        let mut c = Choices::interactive();
+        let id = c.begin().unwrap();
+        c.pending = Some((id, Instant::now()));
+        c.finish(id, 3);
+        assert!(!c.device && !c.privacy);
+    }
+}

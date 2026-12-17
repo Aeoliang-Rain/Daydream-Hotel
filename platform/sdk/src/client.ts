@@ -1,5 +1,16 @@
+export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
+export type LoginMethod = "internal" | "external";
+export type LoginPolicy = { modes: LoginMethod[]; revision: number };
+export interface LoginChoices {
+  cloudPrivacy: boolean;
+  localPrivacy: boolean;
+  device: boolean;
+  pending?: boolean;
+}
 export interface Account {
+  loginChoices?: LoginChoices;
+  context?: string;
   id: string;
   name: string;
   revision: number;
@@ -23,6 +34,14 @@ export interface Listing {
   uses: number;
   online: number;
   manifest: Record<string, unknown>;
+  protocols?: number[];
+}
+let generation: string | undefined;
+export function context() {
+  return generation;
+}
+export function signedOut() {
+  generation = undefined;
 }
 export async function rpc<T>(
   command: string,
@@ -31,7 +50,11 @@ export async function rpc<T>(
 ): Promise<T> {
   const response = await fetch("/client/rpc", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Daydream": "4" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Daydream": "4",
+      ...(generation ? { "X-Daydream-Context": generation } : {}),
+    },
     body: JSON.stringify({ command, data }),
     signal,
     redirect: "error",
@@ -39,10 +62,16 @@ export async function rpc<T>(
   });
   const result = await response.json();
   if (!response.ok) throw Error(result.error ?? "REQUEST_FAILED");
+  if (command === "me" && typeof result.context === "string") {
+    if (generation && generation !== result.context) throw Error("ACCOUNT_CHANGED");
+    generation = result.context;
+  }
   return result;
 }
 export function client(call: Transport = rpc) {
   return {
+    loginPolicy: () => call<LoginPolicy>("loginPolicy"),
+    setLoginPolicy: (policy: LoginPolicy) => call<LoginPolicy>("setLoginPolicy", policy),
     account: () => call<Account>("me"),
     catalog: () => call<Listing[]>("catalog"),
     favorites: (ids: string[], revision: number) =>

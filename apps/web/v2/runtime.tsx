@@ -1,54 +1,102 @@
 import { Button, Field, Tab, TabList, Textarea } from "@fluentui/react-components";
 import {
+  ArrowEnterLeftRegular,
   ArrowMaximizeRegular,
   ArrowMinimizeRegular,
   BookOpenRegular,
   DismissRegular,
+  OpenRegular,
+  SplitHorizontalRegular,
 } from "@fluentui/react-icons";
-import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { Listing } from "../../../platform/sdk/src/client";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { bindHost } from "../../../platform/sdk/src/host";
 import {
-  type Environment,
-  type Snapshot,
   type Update,
   dream,
+  manifestVersion,
+  sdkVersion,
+  supportsLibrary,
 } from "../../../platform/sdk/src/index";
-import { native, rpc } from "./connection";
+import {
+  type LocalBinding,
+  type Program,
+  supportsProgram,
+  verifyProgram,
+} from "../../../platform/sdk/src/program";
+import { Attachments } from "./Attachments";
+import { EncryptionDemo } from "./EncryptionDemo";
+import { ProgramView } from "./ProgramView";
+import { useSecureDialog } from "./SecurePanel";
+import { type Detached, Surface, detach } from "./Surface";
+import { post, rpc, windowsClient } from "./connection";
+import { environment } from "./environment";
+import { type Launcher, type Running, forgetTarget, requested, reserve, scopeOf } from "./launch";
+import { sealedHost } from "./secure-host";
 import "./runtime.css";
 interface Library {
   format: "daydream.library/1";
-  sdk: 4;
+  sdk: 1 | 2 | 3 | 4;
   version: string;
   books: { title: string; author: string }[];
 }
-export type Opened = { entry: Listing; data: Library; notes: boolean };
+export type Opened = {
+  local?: LocalBinding;
+  entry: Listing;
+  data: Library | Program;
+  notes: boolean;
+  epoch: number;
+};
 export const supported = (entry: Listing) =>
-  entry.manifest?.format === "daydream.library/1" && entry.manifest.sdk === 4;
+  !!entry.manifest &&
+  (supportsLibrary(entry.manifest, entry.protocols) ||
+    supportsProgram(entry.manifest, entry.protocols));
 const identity = (entry: Listing) => ({
   dream: entry.id,
   version: entry.version,
   digest: entry.digest,
-  sdk: 4 as const,
+  sdk: entry.manifest.sdk as Library["sdk"],
+  hostSdkVersion: sdkVersion,
+  protocolVersion: entry.manifest.sdk,
+  manifestVersion,
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
-  const { result } = await rpc<{ result: Library }>("open", identity(entry));
+  const { result, epoch, local } = await rpc<{
+    result: Library | Program;
+    epoch: number;
+    local?: LocalBinding;
+  }>("open", identity(entry));
+  if (result.format === "daydream.dream/1") {
+    if (result.version !== entry.version || result.sdk !== entry.manifest.sdk)
+      throw Error("INVALID_PACKAGE");
+    await verifyProgram(result, entry.digest);
+    return { entry, data: result, notes: false, epoch, local };
+  }
   if (
-    result.format !== "daydream.library/1" ||
+    !supportsLibrary({ ...result }, entry.protocols) ||
     result.version !== entry.version ||
-    result.sdk !== 4
+    result.sdk !== entry.manifest.sdk
   )
     throw Error("INVALID_PACKAGE");
-  return { entry, data: result, notes };
+  return { entry, data: result, notes, epoch };
+}
+function features(entry: Listing) {
+  const caps: string[] = [];
+  if (entry.manifest.localModule === true) caps.push("localCompute");
+  if (entry.manifest.playsAudio === true) caps.push("mediaPlayback");
+  return caps;
+}
+function authorized(entry: Listing, grants: string[]) {
+  return grants.includes("open") && features(entry).every((k) => grants.includes(k));
 }
 export function Permission({
   entry,
-  show,
+  launcher,
   run,
 }: {
   entry: Listing;
-  show: (v: Opened | null) => void;
+  launcher: Launcher;
   run: (fn: () => Promise<unknown>) => void;
 }) {
   const [grants, set] = useState<string[] | null>(null);
@@ -77,19 +125,19 @@ export function Permission({
       try {
         if (!open) {
           await rpc("revoke", { dream: id, cap: "open" });
-          show(null);
+          launcher.close(id);
           set([]);
           change(false);
           return;
         }
-        const current = grants ?? [];
-        for (const cap of ["open", "read", "write"]) {
-          const want = cap === "open" || notes;
-          if (want !== current.includes(cap))
-            await rpc(want ? "grant" : "revoke", { dream: id, cap });
-        }
-        set(notes ? ["open", "read", "write"] : ["open"]);
-        show(await start(entry, notes));
+        await launcher.open(entry, notes, grants ?? []);
+        set(
+          entry.manifest.sdk === 5
+            ? ["open", ...features(entry)]
+            : notes
+              ? ["open", "read", "write"]
+              : ["open"],
+        );
       } finally {
         wait(false);
       }
@@ -97,20 +145,28 @@ export function Permission({
   }
   return (
     <section className="stack panel">
-      <h2>书库梦境</h2>
+      <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
-      <label>
-        <input
-          type="checkbox"
-          checked={notes}
-          disabled={!grants || busy}
-          onChange={(e) => change(e.target.checked)}
-        />{" "}
-        允许读写我在此梦境的阅读笔记
-      </label>
+      {entry.manifest.localModule === true && (
+        <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
+      )}
+      {entry.manifest.playsAudio === true && (
+        <p>允许此版本控制你主动选择的音频播放和暂停。原文件由客户端保管。</p>
+      )}
+      {entry.manifest.sdk !== 5 && (
+        <label>
+          <input
+            type="checkbox"
+            checked={notes}
+            disabled={!grants || busy}
+            onChange={(e) => change(e.target.checked)}
+          />{" "}
+          允许读写我在此梦境的阅读笔记
+        </label>
+      )}
       <div className="row">
         <Button appearance="primary" disabled={!grants || busy} onClick={() => update(true)}>
-          {grants?.includes("open") ? "打开梦境" : "授权并打开"}
+          {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}
         </Button>
         {grants?.includes("open") && (
           <Button disabled={busy} onClick={() => update(false)}>
@@ -121,60 +177,21 @@ export function Permission({
     </section>
   );
 }
-function snapshot(node: HTMLElement, full: boolean): Snapshot {
-  const rect = node.getBoundingClientRect();
-  const width = Math.round(rect.width);
-  const height = Math.round(rect.height);
-  const touch = matchMedia("(any-pointer:coarse)").matches;
-  const device = touch
-    ? Math.min(screen.width, screen.height) < 600
-      ? "phone"
-      : "tablet"
-    : "desktop";
-  const actual: Environment = {
-    platform: native ? (/Android/i.test(navigator.userAgent) ? "android" : "windows") : "web",
-    device,
-    layout: width < 540 ? "phone" : width < 900 ? "tablet" : "desktop",
-    mode: full ? "fullscreen" : "split",
-    input: touch
-      ? matchMedia("(any-pointer:fine)").matches
-        ? ["touch", "pointer"]
-        : ["touch"]
-      : ["pointer"],
-    density: touch ? "touch" : "compact",
-    width,
-    height,
-    orientation: width > height ? "landscape" : "portrait",
-    safeArea: { left: 0, top: 0, right: 0, bottom: 0 },
-    capsule: null,
-    visible: !document.hidden && width > 0 && height > 0,
-    stage: import.meta.env.DEV ? "debug" : "live",
-  };
-  const effective = structuredClone(actual);
-  if (import.meta.env.DEV) {
-    const params = new URLSearchParams(location.search);
-    const layout = params.get("layout");
-    const input = params.get("input");
-    const density = params.get("density");
-    if (layout === "phone" || layout === "tablet" || layout === "desktop")
-      effective.layout = layout;
-    if (input === "touch" || input === "pointer" || input === "pen") effective.input = [input];
-    if (density === "touch" || density === "compact") effective.density = density;
-    if (JSON.stringify(effective) !== JSON.stringify(actual)) effective.stage = "simulation";
-  }
-  return { actualEnvironment: actual, effectiveEnvironment: effective };
-}
 function LibraryView({
+  account,
   value,
   quit,
   renew,
-}: { value: Opened; quit: () => void; renew: () => Promise<void> }) {
+}: { account: Account; value: Opened; quit: () => void; renew: () => Promise<void> }) {
   const ref = useRef<HTMLElement>(null);
+  const launchAccount = useRef(account);
+  const { ui, dialog } = useSecureDialog(account, value.entry, ref);
   const [note, edit] = useState("");
   const [revision, set] = useState<number | null>(null);
   const [status, tell] = useState("");
   const [pending, wait] = useState(false);
   const [update, notify] = useState<Update | null>(null);
+  const [attachments, expose] = useState<ReturnType<typeof dream>["files"]>();
   const handle = useRef<ReturnType<typeof dream> | null>(null);
   const callbacks = useRef({ quit, renew });
   callbacks.current = { quit, renew };
@@ -183,13 +200,11 @@ function LibraryView({
     if (!node) return;
     let live = true;
     let replacing = false;
+    const info = environment(node);
     const host = bindHost(
       identity(value.entry),
-      snapshot(node, node.closest("[data-full=true]") !== null),
-      async () => ({
-        available: value.notes ? ["read", "write"] : [],
-        limits: { recordBytes: 65536 },
-      }),
+      info.current(),
+      () => rpc("capabilities", { dream: value.entry.id }),
       rpc,
       async () => {
         await callbacks.current.renew();
@@ -198,19 +213,37 @@ function LibraryView({
       () => {
         if (live && !replacing) callbacks.current.quit();
       },
+      sealedHost(launchAccount.current, identity(value.entry), value.epoch, ui),
     );
     const sdk = dream(host.bridge);
     handle.current = sdk;
-    const resize = () => host.resize(snapshot(node, node.closest("[data-full=true]") !== null));
-    const observer = new ResizeObserver(resize);
-    observer.observe(node);
-    document.addEventListener("visibilitychange", resize);
+    expose(sdk.files);
+    const stop = info.listen(host.resize);
+    const trace = import.meta.env.DEV
+      ? sdk.subscribeEnv((next) => {
+          node.dispatchEvent(new CustomEvent("ddh-environment", { detail: next, bubbles: true }));
+        })
+      : undefined;
+    if (import.meta.env.DEV)
+      node.dispatchEvent(
+        new CustomEvent("ddh-environment", { detail: sdk.getEnvSnapshot(), bubbles: true }),
+      );
     sdk.app.onUpdateAvailable(notify);
     sdk.app.onUpdateRequired(notify);
     const check = () =>
       sdk.app.checkUpdate().catch((e) => {
         if (!live) return;
-        if (["DENIED", "SIGNED_OUT", "INVALID_PACKAGE", "UNVERIFIED_BUILD"].includes(e.message))
+        if (
+          [
+            "DENIED",
+            "CAPABILITY_DISABLED",
+            "APPROVAL_REQUIRED",
+            "POLICY_DENIED",
+            "SIGNED_OUT",
+            "INVALID_PACKAGE",
+            "UNVERIFIED_BUILD",
+          ].includes(e.message)
+        )
           host.close();
         else if (e.message === "DATA_GENERATION_CHANGED") {
           set(null);
@@ -234,11 +267,11 @@ function LibraryView({
       live = false;
       host.close();
       handle.current = null;
-      observer.disconnect();
+      stop();
+      trace?.();
       clearInterval(id);
-      document.removeEventListener("visibilitychange", resize);
     };
-  }, [value]);
+  }, [value, ui]);
 
   async function save() {
     if (!handle.current || revision === null || pending) return;
@@ -263,7 +296,7 @@ function LibraryView({
     }
   }
   return (
-    <article className="library stack" ref={ref}>
+    <article className="library stack" ref={ref} tabIndex={-1}>
       {update && (
         <div className="panel">
           <p>
@@ -277,15 +310,20 @@ function LibraryView({
         </div>
       )}
       <h2>{value.entry.title}</h2>
-      {value.data.books.map((book, i) => (
-        <div className="bookLine" key={String(i) + book.title}>
-          <BookOpenRegular />
-          <span>
-            <strong>{book.title}</strong>
-            <small>{book.author}</small>
-          </span>
-        </div>
-      ))}
+      {dialog}
+      {import.meta.env.DEV && (
+        <EncryptionDemo key={value.entry.digest} api={() => handle.current?.e2ee} />
+      )}
+      {value.data.format === "daydream.library/1" &&
+        value.data.books.map((book, i) => (
+          <div className="bookLine" key={String(i) + book.title}>
+            <BookOpenRegular />
+            <span>
+              <strong>{book.title}</strong>
+              <small>{book.author}</small>
+            </span>
+          </div>
+        ))}
       {value.notes && (
         <>
           <Field label="阅读笔记">
@@ -310,114 +348,480 @@ function LibraryView({
         </>
       )}
       <output>{status}</output>
+      {attachments && <Attachments files={attachments} dreamId={value.entry.id} />}
     </article>
   );
 }
 export function Workspace({
   children,
+  me,
+  launch,
+  accounts,
   layout,
   width,
+  height,
+  simulation,
+  insets,
 }: {
-  children: (open: (id: string, v: Opened | null) => void) => ReactNode;
+  simulation: string;
+  children: (launcher: Launcher) => ReactNode;
+  me: Account;
+  accounts: () => void;
+  launch: number;
   layout: string;
   width: number;
+  height: number;
+  insets: boolean;
 }) {
   const [tabs, set] = useState<Opened[]>([]);
   const [selected, choose] = useState("");
   const [percent, ratio] = useState(49);
-  const [override, mode] = useState<boolean | null>(null);
-  const active = tabs.find((t) => t.entry.id === selected) ?? tabs[0];
-  const auto = layout === "phone" || width < 700 || (layout === "tablet" && width < innerHeight);
-  const full = active && (width < 560 || (override ?? auto));
-  const show = (id: string, v: Opened | null, replace = false) => {
+  const [parallel, pair] = useState("");
+  const [overrides, assignMode] = useState<Record<string, boolean>>({});
+  const scope = `${layout}-${width < height ? "portrait" : "landscape"}`;
+  const override = overrides[scope];
+  const mode = (full: boolean) => assignMode((prev) => ({ ...prev, [scope]: full }));
+  const [notice, tell] = useState("");
+  const owners = useRef(new Map<string, Running>());
+  const [requestNotice, report] = useState("");
+  const [wrongAccount, mismatch] = useState(false);
+  const live = useRef(true);
+  const outside = useRef(new Map<string, Detached>());
+  const [generation, update] = useState(0);
+  const closing = useRef<Detached[]>([]);
+  useLayoutEffect(() => {
+    for (const handle of closing.current.splice(0)) handle.dispose();
+  });
+  const drag = useRef<{ id: string; x: number; y: number } | null>(null);
+  const desktop = layout === "desktop";
+  const forced = import.meta.env.DEV && ["split", "fullscreen", "window"].includes(simulation);
+  const docked = tabs.filter((t) => !outside.current.has(t.entry.id));
+  const active = docked.find((t) => t.entry.id === selected) ?? docked[0];
+  const canSplit = layout !== "phone" && width >= 560;
+  const auto = width < 700 || (layout === "tablet" && width < height);
+  const full = !!active && (forced ? simulation !== "split" : !canSplit || (override ?? auto));
+  const mocked = forced && simulation === "window";
+  const showTabs = desktop && !mocked;
+  const canPair =
+    showTabs && docked.length > 1 && (full ? width : width * (1 - percent / 100)) >= 580;
+  const second = canPair && docked.find((t) => t.entry.id === parallel && t !== active);
+  function select(id: string) {
+    if (id === parallel) pair(active?.entry.id ?? "");
+    choose(id);
+  }
+  function pop(id: string) {
+    const tab = tabs.find((t) => t.entry.id === id);
+    if (!tab || !desktop || forced || outside.current.has(id)) return;
+    const handle = detach(tab.entry.title, () => merge(id));
+    if (!handle) {
+      tell("窗口未能打开。请允许此站点弹出窗口，再试一次。");
+      return;
+    }
+    outside.current.set(id, handle);
+    tell("");
+    update((n) => n + 1);
+    pair("");
+  }
+  const merge = useCallback((id: string) => {
+    const handle = outside.current.get(id);
+    if (!handle) return;
+    outside.current.delete(id);
+    choose(id);
+    pair("");
+    update((n) => n + 1);
+    // Move the existing document nodes before closing the secondary window.
+    closing.current.push(handle);
+  }, []);
+  useEffect(() => {
+    live.current = true;
+    const leases = owners.current;
+    const list = outside.current;
+    const pending = closing.current;
+    return () => {
+      live.current = false;
+      for (const lease of leases.values()) lease.release();
+      leases.clear();
+      for (const h of list.values()) h.dispose();
+      list.clear();
+      for (const item of pending.splice(0)) item.dispose();
+    };
+  }, []);
+  useEffect(() => {
+    if (!generation || !outside.current.size) return;
+    const timer = window.setInterval(() => {
+      for (const [id, h] of outside.current) {
+        if (h.win.closed) merge(id);
+      }
+    }, 700);
+    return () => clearInterval(timer);
+  }, [generation, merge]);
+  const show = (id: string, v: Opened | null) => {
+    if (!v) {
+      owners.current.get(id)?.release();
+      owners.current.delete(id);
+    }
+    const handle = outside.current.get(id);
+    if (!v && handle) {
+      outside.current.delete(id);
+      handle.dispose();
+      update((n) => n + 1);
+    }
     set((prev) => {
       if (!v) return prev.filter((t) => t.entry.id !== id);
       if (!prev.some((t) => t.entry.id === id)) return [...prev, v];
-      return prev.map((t) => (t.entry.id === id && (replace || t.notes !== v.notes) ? v : t));
+      return prev.map((t) => (t.entry.id === id && t.notes !== v.notes ? v : t));
     });
-    if (v) choose(id);
-    else void rpc("close", { dream: id }).catch(() => {});
+    if (v && handle) handle.win.focus();
+    else if (v) select(id);
+    else {
+      if (id === parallel) pair("");
+      void rpc("close", { dream: id }).catch(() => {});
+    }
   };
+  const open: Launcher["open"] = async (entry, notes, grants) => {
+    const id = entry.id;
+    if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
+    const running = tabs.find((t) => t.entry.id === id);
+    if (grants && running && notes !== running.notes) throw Error("CLOSE_TO_CHANGE");
+    const focus = () => {
+      if (!live.current) return;
+      const out = outside.current.get(id);
+      if (out) out.win.focus();
+      else {
+        choose(id);
+        pair("");
+        window.focus();
+      }
+    };
+    if (running) {
+      await rpc("check", identity(running.entry));
+      focus();
+      return;
+    }
+    const lease = await reserve(scopeOf(me), id, () => {
+      void rpc("check", identity(entry))
+        .then(focus)
+        .catch(() => {});
+    });
+    if (!lease) throw Error("ALREADY_RUNNING");
+    try {
+      if (!live.current) return;
+      owners.current.set(id, lease);
+      if (grants) {
+        if (entry.manifest.sdk === 5) {
+          if (!authorized(entry, grants))
+            await rpc("allowProgram", { dream: id, digest: entry.digest, allow: features(entry) });
+        } else
+          for (const cap of ["open", "read", "write"]) {
+            const want = cap === "open" || notes;
+            if (want !== grants.includes(cap))
+              await rpc(want ? "grant" : "revoke", { dream: id, cap });
+          }
+      }
+      const ready = await start(entry, notes);
+      if (live.current && owners.current.get(id) === lease) show(id, ready);
+    } catch (error) {
+      if (owners.current.get(id) === lease) owners.current.delete(id);
+      lease.release();
+      throw error;
+    } finally {
+      if (!live.current) lease.release();
+    }
+  };
+  const latest = useRef({ open, me, launch });
+  latest.current = { open, me, launch };
+  const running = tabs.length > 0;
+  useEffect(() => {
+    if (!windowsClient || !running) return;
+    const abort = new AbortController();
+    let timer: number | undefined;
+    async function poll() {
+      try {
+        const result: { focus: string[] } = await post("focus", {}, abort.signal);
+        for (const id of result.focus) {
+          const target = tabs.find((t) => t.entry.id === id);
+          if (target && !abort.signal.aborted)
+            await latest.current.open(target.entry, target.notes);
+        }
+      } catch {
+        // The SDK heartbeat handles authorization loss. Never start a new
+        // instance just because another process asked for focus.
+      } finally {
+        if (!abort.signal.aborted) timer = window.setTimeout(poll, 900);
+      }
+    }
+    void poll();
+    return () => {
+      abort.abort();
+      window.clearTimeout(timer);
+    };
+  }, [running, tabs]);
+  useEffect(() => {
+    let cancelled = false;
+    if (latest.current.me.product !== "traveler") return;
+    async function visit() {
+      const target = await requested(latest.current.me);
+      if (cancelled || !target || latest.current.launch !== launch) return;
+      report("");
+      mismatch(!!target.mismatch);
+      if (target.mismatch) {
+        report("这个快捷方式属于另一个酒店或旅者，请先核对并选择账号。");
+        return;
+      }
+      forgetTarget();
+      const items = await rpc<Listing[]>("catalog");
+      const item = items.find((x) => x.id === target.id);
+      if (!item || !supported(item)) {
+        if (!cancelled) report("梦境已下架或当前环境不兼容，请在梦境大厅查看。");
+        return;
+      }
+      const grants = await rpc<string[]>("permissions", { dream: item.id });
+      if (cancelled) return;
+      if (!authorized(item, grants)) {
+        report("快捷方式不能代替授权，请先在梦境详情页确认。");
+        return;
+      }
+      await latest.current.open(item, grants.includes("read") && grants.includes("write"));
+    }
+    void visit().catch((error) => {
+      if (!cancelled)
+        report(
+          error.message === "ALREADY_RUNNING"
+            ? "梦境已在其他窗口打开，请查看原窗口。"
+            : "快捷方式未能打开，请核对账号、权限和最新版本。",
+        );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [launch]);
+  const launcher = { open, close: (id: string) => show(id, null) };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, n)));
   return (
-    <div className="desk" data-full={Boolean(full)}>
+    <div className="desk" data-full={full}>
       <div
         className="hotelPane"
         data-width={active ? Math.round((percent * width) / 100) : "auto"}
-        hidden={Boolean(full)}
+        hidden={full}
       >
-        {children(show)}
-      </div>
-      {active && (
-        <>
-          {!full && (
-            <input
-              type="range"
-              className="splitGrip"
-              aria-label="酒店宽度"
-              min={35}
-              max={68}
-              value={percent}
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.currentTarget.setPointerCapture(e.pointerId);
+        {requestNotice && (
+          <div className="row windowNotice">
+            <output>{requestNotice}</output>
+            {wrongAccount && <Button onClick={accounts}>选择账号</Button>}
+            <Button
+              appearance="subtle"
+              onClick={() => {
+                forgetTarget();
+                report("");
               }}
-              onPointerMove={(e) => {
-                if (e.currentTarget.hasPointerCapture(e.pointerId))
-                  resize((100 * e.clientX) / innerWidth);
-              }}
-              onChange={(e) => resize(Number(e.target.value))}
-            />
-          )}
-          <aside className="dreamPane">
-            <div className="hostBar">
-              <TabList
-                aria-label="运行中的梦境"
-                selectedValue={active.entry.id}
-                onTabSelect={(_, d) => choose(String(d.value))}
-              >
-                {tabs.map(({ entry }) => (
-                  <Tab key={entry.id} value={entry.id}>
-                    {entry.title}
-                  </Tab>
-                ))}
-              </TabList>
-              <div className="capsule">
-                {width >= 560 && (
+            >
+              关闭提示
+            </Button>
+          </div>
+        )}
+        {children(launcher)}
+        {outside.current.size > 0 && (
+          <section aria-label="独立运行的梦境" className="satellites">
+            {tabs
+              .filter((t) => outside.current.has(t.entry.id))
+              .map(({ entry }) => (
+                <div key={entry.id}>
                   <Button
                     appearance="subtle"
-                    icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}
-                    aria-label={full ? "返回分栏" : "梦境全屏"}
-                    onClick={() => mode(!full)}
+                    size="small"
+                    icon={<OpenRegular />}
+                    aria-label={`聚焦独立窗口 ${entry.title}`}
+                    onClick={() => outside.current.get(entry.id)?.win.focus()}
+                  >
+                    {entry.title}
+                  </Button>
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    icon={<ArrowEnterLeftRegular />}
+                    aria-label={`合并 ${entry.title}`}
+                    title="合并到主窗口"
+                    onClick={() => merge(entry.id)}
+                  />
+                </div>
+              ))}
+          </section>
+        )}
+      </div>
+      {active && !full && (
+        <input
+          type="range"
+          className="splitGrip"
+          aria-label="酒店宽度"
+          min={35}
+          max={68}
+          value={percent}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+              if (rect) resize((100 * (e.clientX - rect.left)) / rect.width);
+            }
+          }}
+          onChange={(e) => resize(Number(e.target.value))}
+        />
+      )}
+      <aside
+        className="dreamPane"
+        hidden={!active}
+        data-mock={mocked || undefined}
+        aria-label="梦境窗口"
+      >
+        {active && showTabs && (
+          <div className="hostBar">
+            <TabList
+              aria-label="运行中的梦境"
+              selectedValue={active.entry.id}
+              onTabSelect={(_, d) => select(String(d.value))}
+            >
+              {docked.map(({ entry }) => (
+                <Tab
+                  key={entry.id}
+                  value={entry.id}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || forced || e.pointerType !== "mouse") return;
+                    drag.current = { id: entry.id, x: e.clientX, y: e.clientY };
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }}
+                  onPointerCancel={() => {
+                    drag.current = null;
+                  }}
+                  onPointerUp={(e) => {
+                    const d = drag.current;
+                    drag.current = null;
+                    if (
+                      !d ||
+                      d.id !== entry.id ||
+                      Math.hypot(e.clientX - d.x, e.clientY - d.y) < 32
+                    )
+                      return;
+                    const bounds = e.currentTarget.closest(".hostBar")?.getBoundingClientRect();
+                    if (
+                      bounds &&
+                      (e.clientY < bounds.top ||
+                        e.clientY > bounds.bottom ||
+                        e.clientX < bounds.left ||
+                        e.clientX > bounds.right)
+                    )
+                      pop(entry.id);
+                  }}
+                >
+                  {entry.title}
+                </Tab>
+              ))}
+            </TabList>
+            {canPair && (
+              <Button
+                icon={<SplitHorizontalRegular />}
+                appearance="subtle"
+                title={second ? "取消并排" : "并排显示"}
+                aria-label={second ? "取消并排" : "并排显示"}
+                aria-pressed={!!second}
+                onClick={() =>
+                  pair(second ? "" : (docked.find((t) => t !== active)?.entry.id ?? ""))
+                }
+              />
+            )}
+          </div>
+        )}
+        {notice && active && <output className="windowNotice">{notice}</output>}
+        <div className="paneGroup">
+          {tabs.map((t) => {
+            const id = t.entry.id;
+            const out = outside.current.get(id);
+            const surfaceMode = out || mocked ? "window" : full ? "fullscreen" : "split";
+            return (
+              <Surface
+                key={id}
+                to={out?.mount ?? null}
+                mode={surfaceMode}
+                insets={insets && !out}
+                visible={!!out || t === active || t === second}
+              >
+                <div className="hostInsets" aria-hidden="true" />
+                <section className="capsule" aria-label={`${t.entry.title} 窗口操作`}>
+                  {out ? (
+                    <Button
+                      icon={<ArrowEnterLeftRegular />}
+                      appearance="subtle"
+                      title="合并到主窗口"
+                      aria-label="合并到主窗口"
+                      onClick={() => merge(id)}
+                    />
+                  ) : (
+                    !forced &&
+                    desktop && (
+                      <Button
+                        appearance="subtle"
+                        icon={<OpenRegular />}
+                        aria-label="弹出为独立窗口"
+                        title="弹出为独立窗口"
+                        onClick={() => pop(id)}
+                      />
+                    )
+                  )}
+                  {!out && !forced && canSplit && (
+                    <Button
+                      appearance="subtle"
+                      icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}
+                      aria-label={full ? "返回分栏" : "梦境全屏"}
+                      title={full ? "返回分栏" : "梦境全屏"}
+                      onClick={() => {
+                        choose(id);
+                        pair("");
+                        mode(!full);
+                      }}
+                    />
+                  )}
+                  <Button
+                    appearance="subtle"
+                    icon={<DismissRegular />}
+                    aria-label="关闭梦境"
+                    title="关闭梦境"
+                    onClick={() => show(id, null)}
+                  />
+                </section>
+                {t.data.format === "daydream.dream/1" ? (
+                  <ProgramView
+                    key={t.entry.digest}
+                    entry={t.entry}
+                    program={t.data}
+                    local={t.local}
+                    identity={{ ...identity(t.entry), epoch: t.epoch }}
+                    quit={() => show(id, null)}
+                    renew={async () => {
+                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+                      if (!entry) throw Error("UNAVAILABLE");
+                      const next = await start(entry, false);
+                      set((prev) => prev.map((item) => (item === t ? next : item)));
+                    }}
+                  />
+                ) : (
+                  <LibraryView
+                    account={me}
+                    value={t}
+                    quit={() => show(id, null)}
+                    renew={async () => {
+                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+                      if (!entry) throw Error("UNAVAILABLE");
+                      const next = await start(entry, t.notes);
+                      set((prev) => prev.map((item) => (item === t ? next : item)));
+                    }}
                   />
                 )}
-                <Button
-                  appearance="subtle"
-                  icon={<DismissRegular />}
-                  aria-label="关闭梦境"
-                  onClick={() => show(active.entry.id, null)}
-                />
-              </div>
-            </div>
-            {tabs.map((t) => (
-              <div className="dreamSlot" key={t.entry.id} hidden={t !== active}>
-                <LibraryView
-                  value={t}
-                  quit={() => show(t.entry.id, null)}
-                  renew={async () => {
-                    const entry = (await rpc<Listing[]>("catalog")).find(
-                      (a) => a.id === t.entry.id,
-                    );
-                    if (!entry) throw Error("UNAVAILABLE");
-                    const next = await start(entry, t.notes);
-                    set((prev) => prev.map((item) => (item === t ? next : item)));
-                  }}
-                />
-              </div>
-            ))}
-          </aside>
-        </>
-      )}
+              </Surface>
+            );
+          })}
+        </div>
+      </aside>
     </div>
   );
 }

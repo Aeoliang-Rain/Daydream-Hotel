@@ -17,6 +17,8 @@ export function testDesktopSteps(check) {
             ["contents: read", "contents: write"],
             ["windows:", "full:"],
             ["android:", "extra:"],
+            ["github.ref == 'refs/heads/dev'", "github.ref == 'refs/heads/main'"],
+            ["ddh-emulator/*", "platform-artifacts/*"],
             ["cargo test --locked --offline", "echo skipped"],
             ["vars.APP_LINK_HOST", "secrets.PASSWORD"],
             ["assembleRelease", "echo success"],

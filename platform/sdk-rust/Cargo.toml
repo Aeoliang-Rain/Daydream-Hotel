@@ -1,0 +1,9 @@
+[package]
+name = "daydream-guest"
+version = "0.5.0"
+edition = "2024"
+license = "MIT"
+description = "JSON call interface for Daydream Hotel protocol 5 modules"
+
+[dependencies]
+serde_json = "1"

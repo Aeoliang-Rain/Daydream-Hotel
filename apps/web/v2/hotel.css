@@ -212,7 +212,6 @@ body,
   padding: 0 clamp(16px, 4vw, 62px) 70px;
   background: var(--colorNeutralBackground1);
   scrollbar-gutter: stable;
-  container-type: inline-size;
 }
 .content header {
   display: flex;
@@ -349,7 +348,8 @@ body,
   width: 24px;
   height: 24px;
 }
-@container (width < 585px) {
+/* The outer hotel pane owns sizing, including during grid/flex transitions. */
+@container (width <= 720px) {
   .preferences {
     grid-template-columns: 1fr;
     gap: 18px;
@@ -394,4 +394,34 @@ body,
   .sky * {
     transition: none !important;
   }
+}
+
+.visitOptions {
+  display: grid;
+  gap: 8px;
+}
+.visitOptions h3,
+.visitOptions p {
+  margin: 0;
+}
+.visitOptions p {
+  font-size: var(--fontSizeBase300);
+  color: var(--colorNeutralForeground2);
+}
+.visitOption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.visitOption span:first-child {
+  margin-inline-end: auto;
+}
+.visitOption span:nth-child(2) {
+  font-size: var(--fontSizeBase300);
+}
+.visitOption button {
+  min-height: 36px;
 }

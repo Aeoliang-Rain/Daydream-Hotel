@@ -1,3 +1,6 @@
+import { forge } from "./forge.js";
+export * from "./forge.js";
+export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type Project = {
   id: string;
@@ -15,6 +18,7 @@ export type Build = {
 };
 export function developer(call: Transport) {
   return {
+    forge: forge(call),
     projects: () => call<Project[]>("projects"),
     create: (data: {
       title: string;

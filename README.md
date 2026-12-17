@@ -1,5 +1,9 @@
 # Daydream Hotel
 
+当前开发目标为软件 **0.2.1**、预览 **0.2.1-preview** 和 SDK **0.4.1**。当前实现与限制见 [平台说明](platform/README.md) 和 [版本对照](platform/versions.md)。跨编号安装请先备份本地数据，再手动卸载旧版。历史发布保留原始安装包与校验文件。
+
+## 旧版架构与兼容测试
+
 Daydream Hotel 是可自托管的跨平台创意小程序平台。部署者运行独立的 Web 宿主、API 和 PostgreSQL 数据库。成员可使用通用存储、文件和互动接口。新安装的大堂为空，可在本地创建和预览小程序。
 
 本分支通过 OIDC 登录，支持关闭、受邀和公开注册。管理员可在设置中管理邀请及设备恢复。参考[运行与恢复指南](docs/operations.md)和[小程序开发指南](docs/03-miniapp-developer-guide.md)。

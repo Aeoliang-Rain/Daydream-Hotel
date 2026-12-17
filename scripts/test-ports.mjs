@@ -12,8 +12,9 @@ export function testPort(offset) {
 
 // 10–14 are reserved for the identity stack, 20–29 for startup probes,
 // 30–39 for the gateway. Browser HTTP probes share 50–59 (even slots only).
+// Native OIDC callback pairs bind before deriving the redirect at 100–109 and 400–409.
 export async function listenProbe(server, offset) {
-  assert([20, 21, 30, 31, 50, 52].includes(offset));
+  assert([20, 21, 30, 31, 50, 52, 100, 400].includes(offset));
   const end = offset - (offset % 10) + 10;
   for (let slot = offset; ; slot += 2) {
     const requested = testPort(slot);

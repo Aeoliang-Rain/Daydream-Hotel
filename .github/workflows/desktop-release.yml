@@ -52,9 +52,12 @@ jobs:
           }
           $artifacts = Read-GitHub "actions/runs/$($run.id)/artifacts?per_page=100"
           if ($artifacts.total_count -ne $artifacts.artifacts.Count) { throw 'Incomplete artifacts' }
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release number' }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if (@($a.files.psobject.Properties).Count -ne 16) { throw 'Incomplete approval' }
           New-Item -ItemType Directory -Path packages | Out-Null
           foreach ($platform in 'windows','android') {
-            $items = @($artifacts.artifacts | Where-Object name -CEQ "$platform-unsigned-$($run.run_attempt)")
+            $items = @($artifacts.artifacts | Where-Object name -CEQ "platform-$platform-$($run.run_attempt)")
             $item = $items[0]
             $expected = $a.artifacts.$platform
             if ($items.Count -ne 1 -or $item.expired -or $item.id -ne $expected.id -or
@@ -64,13 +67,29 @@ jobs:
             if ((Get-FileHash "$platform.zip").Hash -ne $expected.sha256) { throw 'Archive changed' }
             $zip = [IO.Compression.ZipFile]::OpenRead("$pwd/$platform.zip")
             try {
-              $names = if ($platform -eq 'windows') { @('daydream.exe','daydream.msi') } else { @('daydream.apk') }
-              if ($zip.Entries.Count -ne @($names).Count) { throw 'Unexpected files' }
+              $names = foreach ($suffix in '', '-preview') {
+                if ($platform -eq 'windows') {
+                  foreach ($product in 'traveler','studio','admin') {
+                    "$product-win-x64-$version$suffix.exe"
+                    "$product-win-x64-$version$suffix.msi"
+                  }
+                } else {
+                  foreach ($product in 'traveler','admin') { "$product-arm64-$version$suffix-unsigned.apk" }
+                }
+              }
+              $manifest = $zip.GetEntry('SHA256SUMS')
+              if (!$manifest -or $manifest.Length -gt 8KB -or $zip.Entries.Count -ne ($names.Count + 1)) { throw 'Unexpected files' }
+              $reader = [IO.StreamReader]::new($manifest.Open())
+              try { $lines = @($reader.ReadToEnd().Trim() -split '\r?\n') } finally { $reader.Dispose() }
+              if ($lines.Count -ne $names.Count) { throw 'Incomplete checksum manifest' }
               foreach ($name in $names) {
                 $entry = $zip.GetEntry($name)
                 if (!$entry -or $entry.Length -gt 512MB) { throw 'Invalid package' }
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,"$pwd/packages/$name")
-                if ((Get-FileHash "packages/$name").Hash -ne $a.files.$name) { throw 'Package changed' }
+                $hash = (Get-FileHash "packages/$name").Hash.ToLowerInvariant()
+                if ($hash -ne $a.files.$name -or ($lines -cnotcontains "$hash  $name" -and $lines -cnotcontains "$hash *$name")) { throw 'Package changed' }
+                # Preview APKs have their own existing certificate and are signed separately.
+                if ($name.EndsWith('-preview-unsigned.apk')) { Remove-Item -LiteralPath "packages/$name" }
               }
             } finally { $zip.Dispose() }
           }
@@ -92,15 +111,27 @@ jobs:
           $store = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
           try {
             $approved = $env:APPROVAL | ConvertFrom-Json
-            foreach ($file in 'daydream.exe','daydream.msi') {
-              if ((Get-FileHash "packages/$file").Hash -ne $approved.files.$file) { throw 'Windows package changed' }
+            $inputs = @(Get-ChildItem -LiteralPath packages -File)
+            $apks = @($inputs | Where-Object Extension -CEQ '.apk')
+            if ($inputs.Count -ne 14 -or $apks.Count -ne 2 -or @($apks | Where-Object Name -like '*-preview-*').Count) { throw 'Incomplete packages' }
+            foreach ($file in $inputs) {
+              $name = $file.Name
+              if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $approved.files.$name) { throw 'Android or Windows package changed' }
             }
             [IO.File]::WriteAllBytes($store,[Convert]::FromBase64String($env:ANDROID_KEYSTORE))
             $signer = Join-Path $env:ANDROID_HOME 'build-tools/35.0.0/apksigner.bat'
-            & $signer sign --ks $store --ks-key-alias $env:KEY_ALIAS --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --v4-signing-enabled false packages/daydream.apk
-            $evidence = & $signer verify --print-certs packages/daydream.apk
-            if ($LASTEXITCODE -ne 0 -or ($evidence -match '^Signer #2 certificate')) { throw 'APK verification failed' }
-            if ($env:CERT_SHA256 -notmatch '^[0-9a-f]{64}$' -or !($evidence -contains "Signer #1 certificate SHA-256 digest: $env:CERT_SHA256")) { throw 'Unexpected signer' }
+            foreach ($apk in $apks) {
+              $output = Join-Path $apk.DirectoryName ($apk.Name.Replace('-unsigned.apk','.apk'))
+              & $signer sign --ks $store --ks-key-alias $env:KEY_ALIAS --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --v4-signing-enabled false --out $output $apk.FullName
+              $evidence = & $signer verify --print-certs $output
+              if ($LASTEXITCODE -ne 0 -or ($evidence -match '^Signer #2 certificate')) { throw 'APK verification failed' }
+              if ($env:CERT_SHA256 -notmatch '^[0-9a-f]{64}$' -or !($evidence -contains "Signer #1 certificate SHA-256 digest: $env:CERT_SHA256")) { throw 'Unexpected signer' }
+              Remove-Item -LiteralPath $apk.FullName
+            }
+            $outputs = @(Get-ChildItem -LiteralPath packages -File | Sort-Object Name)
+            if ($outputs.Count -ne 14 -or @($outputs | Where-Object Name -like '*-unsigned.apk').Count) { throw 'Incomplete signing' }
+            $outputs | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name } |
+              Set-Content -LiteralPath packages/SHA256SUMS -Encoding ascii
           } finally {
             if (Test-Path -LiteralPath $store) { Remove-Item -LiteralPath $store }
           }
@@ -108,7 +139,8 @@ jobs:
         with:
           name: desktop-signed-${{ github.run_id }}
           path: |
-            packages/daydream.exe
-            packages/daydream.msi
-            packages/daydream.apk
+            packages/*.exe
+            packages/*.msi
+            packages/*.apk
+            packages/SHA256SUMS
           if-no-files-found: error
