@@ -31,6 +31,9 @@ const fixture = createServer(async (req, res) => {
   const data = JSON.parse(Buffer.concat(body).toString() || "{}");
   res.setHeader("Content-Type", "application/json");
   if (path === "oidc/session") {
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers["content-length"], "0");
+    assert.equal(req.headers["transfer-encoding"], undefined);
     res.writeHead(201, { "Set-Cookie": "__Host-only=private; Path=/; HttpOnly; Secure" });
     return res.end(JSON.stringify({ csrf_token: antiForgery, id: id() }));
   }

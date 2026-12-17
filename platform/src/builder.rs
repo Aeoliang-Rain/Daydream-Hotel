@@ -54,7 +54,7 @@ fn invalid() -> Fault {
 fn text(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
-fn compile(bytes: &[u8]) -> Res<Value> {
+pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     if bytes.len() > 32768 {
         return Err(invalid());
     }
@@ -116,7 +116,7 @@ fn origin(source: &str, rev: &str) -> Res<String> {
 pub fn validate_source(s: &str) -> Res<()> {
     origin(s, &"0".repeat(40)).map(|_| ())
 }
-async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<Value> {
+async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<(Value, Vec<u8>)> {
     let mut response = http.get(origin(source, revision)?).send().await?;
     if response.status() != 200 {
         return Err(Fault(502, "SOURCE_NOT_AVAILABLE"));
@@ -128,7 +128,7 @@ async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<Valu
         }
         buf.extend_from_slice(&chunk)
     }
-    compile(&buf)
+    Ok((compile(&buf)?, buf))
 }
 fn message(instance: Uuid, app: Uuid, revision: &str, source: &str, hash: &str) -> Vec<u8> {
     format!("ddh-library-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}").into_bytes()
@@ -176,7 +176,7 @@ pub async fn verify(
     )?;
     Ok(m)
 }
-pub fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>) {
+pub(crate) fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>, forge: Option<forge::Forge>) {
     let Some(path) = env::var_os("BUILDER_PRIVATE_FILE") else {
         return;
     };
@@ -196,7 +196,7 @@ pub fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>) {
         .unwrap();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = next(&pool, instance, &key, &http).await {
+            if let Err(e) = next(&pool, instance, &key, &http, &forge).await {
                 eprintln!("Build queue: {}", e.1)
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -208,11 +208,12 @@ async fn next(
     instance: Uuid,
     key: &Ed25519KeyPair,
     http: &reqwest::Client,
+    forge: &Option<forge::Forge>,
 ) -> Res<()> {
     let db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let Some(row)=db.query_opt("UPDATE build_job SET status='building',claimed=now()
         WHERE id=(SELECT id FROM build_job WHERE status='queued' OR (status='building' AND claimed<now()-interval '2 minutes')
-        ORDER BY created LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,dream_id,revision,extract(epoch from claimed)::text",&[]).await? else {return Ok(())};
+        ORDER BY created LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,dream_id,revision,extract(epoch from claimed)::text,source_guard",&[]).await? else {return Ok(())};
     let job: Uuid = row.get(0);
     let app: Uuid = row.get(1);
     let rev: String = row.get(2);
@@ -222,18 +223,69 @@ async fn next(
         .await?
         .get(0);
     drop(db);
-    let fetched = fetch(http, &source, &rev).await;
+    let guard: Option<forge::Guard> = row
+        .get::<_, Option<Value>>(4)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| invalid())?;
+    let mut fetched = if source.starts_with("forgejo:") {
+        match (forge, &guard) {
+            (Some(f), Some(g)) => f.fetch(pool, instance, app, g).await,
+            _ => Err(Fault(403, "FORGE_DISABLED")),
+        }
+    } else {
+        fetch(http, &source, &rev).await
+    };
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
+    // The RPC path locks the traveler before policy, dream and job. Take
+    // those locks in the same order and check the lease again before signing.
+    if fetched.is_ok() {
+        let owner: Uuid = t
+            .query_one("SELECT owner_id FROM dream WHERE id=$1", &[&app])
+            .await?
+            .get(0);
+        if t.query_opt(
+            "SELECT 1 FROM traveler WHERE id=$1 AND enabled AND creator FOR SHARE",
+            &[&owner],
+        )
+        .await?
+        .is_none()
+        {
+            fetched = Err(Fault(403, "DENIED"));
+        } else {
+            control::lock(&t, false).await?;
+            if let Err(e) = control::allowed(&t, owner, None, "queue").await {
+                fetched = Err(e);
+            } else if t
+                .query_opt(
+                    "SELECT 1 FROM dream WHERE id=$1 AND owner_id=$2 AND source=$3 FOR SHARE",
+                    &[&app, &owner, &source],
+                )
+                .await?
+                .is_none()
+            {
+                fetched = Err(Fault(403, "DENIED"));
+            } else if let (Some(f), Some(g)) = (forge, &guard)
+                && let Err(e) = f.check(&t, instance, app, g).await
+            {
+                fetched = Err(e);
+            }
+        }
+    }
     if t.query_opt("SELECT 1 FROM build_job WHERE id=$1 AND status='building' AND extract(epoch from claimed)::text=$2 FOR UPDATE",&[&job,&claim]).await?.is_none(){return Ok(())}
     let mut result = None::<String>;
     let status = match fetched {
-        Ok(m) => {
+        Ok((m, raw)) => {
             let h = digest(&serde_json::to_vec(&m).map_err(|_| invalid())?);
             let sig = key.sign(&message(instance, app, &rev, &source, &h));
             let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,$7,$4,$5,$6) ON CONFLICT DO NOTHING",
                 &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref(),&i32::try_from(m["sdk"].as_i64().ok_or(invalid())?).map_err(|_|invalid())?]).await?;
-            if added == 1 {
+            // Re-authorizing a private job may reuse an identical, unpublished,
+            // signed package from this exact revision. Never change a live edition.
+            let rechecked=added==0 && guard.is_some() && t.query_opt("SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND revision=$3 AND signature=$4 AND NOT revoked AND NOT EXISTS (SELECT 1 FROM dream WHERE id=$1 AND current_digest=$2)", &[&app,&h,&rev,&sig.as_ref()]).await?.is_some();
+            if added == 1 || rechecked {
+                t.execute("INSERT INTO build_source(job,hash,content) VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE SET hash=excluded.hash,content=excluded.content",&[&job,&digest(&raw),&raw]).await?;
                 result = Some(h);
                 "verified"
             } else {
@@ -241,6 +293,7 @@ async fn next(
             }
         }
         Err(Fault(400, _)) => "invalid",
+        Err(Fault(403 | 409, _)) => "blocked",
         Err(_) => "unavailable",
     };
     t.execute(

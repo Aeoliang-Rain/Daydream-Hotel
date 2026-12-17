@@ -44,6 +44,7 @@ import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { useDecision } from "./Decision";
+import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
@@ -206,10 +207,13 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
   const [projects, set] = useState<Project[]>([]);
   const [jobs, list] = useState<Build[]>([]);
   const [id, pick] = useState("");
+  const [revision, changeRevision] = useState("");
+  const [forge, enableForge] = useState(false);
   const [policy, choose] = useState("compatible");
   const [deadline, until] = useState("");
   const refresh = useCallback(async () => {
-    const [p, b] = await Promise.all([dev.projects(), dev.jobs()]);
+    const [p, b, state] = await Promise.all([dev.projects(), dev.jobs(), dev.forge.state()]);
+    enableForge(state.enabled);
     set(p);
     list(b);
     pick((v) => v || p[0]?.id || "");
@@ -221,7 +225,13 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
       {dialog}
       <div className="row">
         <Field label="当前项目">
-          <Select value={id} onChange={(e) => pick(e.target.value)}>
+          <Select
+            value={id}
+            onChange={(e) => {
+              pick(e.target.value);
+              changeRevision("");
+            }}
+          >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.title}
@@ -243,6 +253,7 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
               run(async () => {
                 const x = await dev.create(data as Parameters<typeof dev.create>[0]);
                 pick(x.id);
+                changeRevision("");
                 f.reset();
                 await refresh();
               });
@@ -253,10 +264,17 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
               slug: "路由短名",
               summary: "简介",
               category: "类型",
-              source: "公开 GitHub 仓库地址",
+              source: forge ? "源码仓库" : "公开 GitHub 仓库地址",
             }).map(([k, v]) => (
               <Field key={k} label={v}>
-                <Input name={k} required type={k === "source" ? "url" : "text"} />
+                <Input
+                  name={k}
+                  required
+                  type={k === "source" && !forge ? "url" : "text"}
+                  placeholder={
+                    k === "source" && forge ? "公开 GitHub 地址或 forgejo:作者/仓库名" : undefined
+                  }
+                />
               </Field>
             ))}
             <Button type="submit" appearance="primary">
@@ -267,7 +285,11 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
       )}
       {project && (
         <>
-          <p>{project.source}</p>
+          <p>
+            {project.source.startsWith("forgejo:")
+              ? `Forgejo · ${project.source.split(":").at(-1)}`
+              : project.source}
+          </p>
           <form
             className="row"
             onSubmit={(e) => {
@@ -280,10 +302,19 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
             }}
           >
             <Field label="固定提交摘要">
-              <Input required name="revision" pattern="([a-f0-9]{40}|[a-f0-9]{64})" />
+              <Input
+                required
+                name="revision"
+                value={revision}
+                onChange={(e) => changeRevision(e.target.value.trim())}
+                pattern="([a-f0-9]{40}|[a-f0-9]{64})"
+              />
             </Field>
             <Button type="submit">提交构建</Button>
           </form>
+          {project.source.startsWith("forgejo:") && (
+            <ForgePanel key={id} dream={id} revision={revision} run={run} />
+          )}
           <h2>构建记录</h2>
           {!debug && (
             <Field label="更新策略">
@@ -585,6 +616,7 @@ function Admin({ run }: { run: Run }) {
   return (
     <div className="stack">
       <LoginPolicy run={run} />
+      <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
       <h2>精选梦境</h2>
       {!apps.length && <p>暂无已上架的梦境。</p>}
@@ -720,7 +752,16 @@ function Hotel() {
             ADMIN_LOCKOUT: "请保留至少一种后台已部署的认证方式。",
             REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
             DENIED: "无权执行这项操作。",
-            INVALID_SOURCE: "请填写有效的公开代码仓库。",
+            INVALID_SOURCE: "请核对仓库来源和项目资料。",
+            INVALID_COMMIT: "请提供完整的小写提交摘要。",
+            FORGE_DISABLED: "酒店尚未启用 Forgejo。",
+            FORGE_UNAVAILABLE: "暂时无法读取 Forgejo，请稍后再试。",
+            SOURCE_DENIED: "无法核实仓库身份或读取权限，请联系酒店管理员。",
+            PRIVATE_APPROVAL_REQUIRED: "请先获得此梦境的私库发布许可。",
+            PRIVATE_PUBLICATION_DENIED: "当前策略不允许此私库操作，请刷新许可。",
+            STALE_FORGE_POLICY: "策略或源码快照有变，请刷新许可并重新核对构建。",
+            REQUEST_PENDING: "此提交已有待审申请。",
+            FORGE_DECISION_CONFLICT: "审批记录已有变动，请刷新许可。",
           } as Record<string, string>
         )[e.message] ?? "操作未完成，请检查连接、输入和权限。",
       );

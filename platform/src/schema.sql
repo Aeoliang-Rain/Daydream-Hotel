@@ -219,4 +219,35 @@ CREATE TABLE IF NOT EXISTS damaged_material (
   found timestamptz NOT NULL DEFAULT clock_timestamp(),
   source text NOT NULL, label text NOT NULL, content bytea NOT NULL
 );
+-- Policy changes fence pending, building and unpublished private revisions.
+CREATE TABLE IF NOT EXISTS forge_policy(
+  instance uuid NOT NULL REFERENCES hotel_instance(id),
+  service uuid NOT NULL,
+  mode text NOT NULL DEFAULT 'request' CHECK(mode IN ('allow','deny','request')),
+  generation bigint NOT NULL DEFAULT 1,
+  PRIMARY KEY(instance,service)
+);
+CREATE TABLE IF NOT EXISTS forge_permission(
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance uuid NOT NULL, service uuid NOT NULL, generation bigint NOT NULL,
+  repository bigint NOT NULL CHECK(repository>0), dream uuid NOT NULL REFERENCES dream,
+  requested_by uuid NOT NULL REFERENCES traveler, requested timestamptz NOT NULL DEFAULT now(),
+  revision text NOT NULL, version text NOT NULL, snapshot text NOT NULL,
+  scope text CHECK(scope IN ('once','until','ongoing')),
+  expires timestamptz, decided_by uuid REFERENCES traveler, decided timestamptz,
+  status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','revoked','used')),
+  used_digest text, used_at timestamptz,
+  FOREIGN KEY (instance,service) REFERENCES forge_policy(instance,service),
+  CHECK ((scope IS NOT DISTINCT FROM 'until') = (expires IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS forge_pending ON forge_permission(instance,service,generation,dream,repository,revision) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS forge_lookup ON forge_permission(instance,service,generation,dream,repository,status,requested DESC);
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS source_guard jsonb;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS published boolean NOT NULL DEFAULT false;
+-- Only the data manifest is an input to this builder. Preserve its exact bytes
+-- separately from the normalized public book package. Never return this via RPC.
+CREATE TABLE IF NOT EXISTS build_source(
+  job uuid PRIMARY KEY REFERENCES build_job, hash text NOT NULL,
+  content bytea NOT NULL CHECK(octet_length(content)<=32768)
+);
 COMMIT;

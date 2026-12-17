@@ -28,6 +28,7 @@ fn protocols(earlier: &str) -> Res<Vec<i32>> {
     Ok(versions)
 }
 struct Hotel {
+    forge: Option<forge::Forge>,
     protocols: Vec<i32>,
     volume: volume::Volume,
     pool: Pool,
@@ -82,6 +83,9 @@ pub async fn start() {
         .is_some(),
         "instance mismatch"
     );
+    let forge = forge::Forge::configure(&db, instance)
+        .await
+        .expect("invalid private Forgejo configuration");
     drop(db);
     let keys = APPS.map(|app| env::var(format!("KEY_{}", app.to_uppercase())).unwrap_or_default());
     assert!(keys.iter().any(|s| s.len() >= 32));
@@ -89,11 +93,12 @@ pub async fn start() {
         assert!(key.is_empty() || (key.len() >= 32 && !keys[..i].contains(key)))
     }
     let trusted = builder::trust();
-    builder::start(pool.clone(), instance, trusted.as_deref());
+    builder::start(pool.clone(), instance, trusted.as_deref(), forge.clone());
     let volume = volume::Volume::configure(instance)
         .await
         .expect("file volume");
     let state = Arc::new(Hotel {
+        forge,
         protocols: protocols(&env::var("HOTEL_EARLIER_PROTOCOLS").unwrap_or_default())
             .expect("invalid protocol setting"),
         volume,
@@ -182,6 +187,22 @@ async fn api(
     let subject = field(&v, "subject", 512)?;
     let cmd = field(&v, "command", 32)?;
     let data = &v["data"];
+    let preflight = if product == "studio"
+        && matches!(
+            cmd,
+            "create" | "previewForge" | "askForge" | "queue" | "publish"
+        )
+        && let Some(forge) = &s.forge
+    {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            forge.preflight(&s.pool, s.instance, subject, cmd, data),
+        )
+        .await
+        .map_err(|_| Fault(503, "FORGE_UNAVAILABLE"))??
+    } else {
+        None
+    };
     let mut db = s.db().await?;
     let t = db.transaction().await?;
     let actor=t.query_opt("SELECT id,name,operator,creator,revision,favorites FROM traveler WHERE subject=$1 AND enabled FOR UPDATE",&[&subject]).await?.ok_or(Fault(403,"NOT_MEMBER"))?;
@@ -195,7 +216,13 @@ async fn api(
     let studio = creator && product == "studio";
     let editing = matches!(
         cmd,
-        "setSdkPolicy" | "setQuota" | "setMembership" | "decideAccess" | "requestAccess"
+        "setSdkPolicy"
+            | "setQuota"
+            | "setMembership"
+            | "decideAccess"
+            | "requestAccess"
+            | "forgeMode"
+            | "decideForge"
     );
     control::lock(&t, editing).await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
@@ -204,6 +231,19 @@ async fn api(
     let result=match cmd{
  "sdkPolicy"|"setSdkPolicy"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?).await?,
+ "forgeState" if studio||operator=>match &s.forge{
+   Some(f)=> f.state(&t,s.instance,if studio{Some(uid)}else{None}).await?,
+   None=>json!({"enabled":false,"requests":[]})
+ },
+ "forgeMode"|"decideForge" if operator=>{
+   let at=v["authenticated"].as_u64().ok_or(Fault(403,"REAUTH_REQUIRED"))?;
+   if at>now()+5||now().saturating_sub(at)>120{return Err(Fault(403,"REAUTH_REQUIRED"))}
+   forge::active(&s.forge)?.change(&t,s.instance,uid,cmd,data).await?
+ },
+ "previewForge"|"askForge" if studio=>{
+   control::allowed(&t,uid,None,"publish").await?;
+   forge::active(&s.forge)?.preview(&t,s.instance,uid,cmd,data,preflight.as_ref().ok_or(Fault(403,"SOURCE_DENIED"))?).await?
+ },
  "loginPolicy" if operator=>{
  let row=t.query_one("SELECT login_modes,login_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
  json!({"modes":row.get::<_,Vec<String>>(0),"revision":row.get::<_,i64>(1)})},
@@ -235,7 +275,11 @@ async fn api(
  "reviews"=>list(t.query("SELECT jsonb_build_object('text',body,'score',score) FROM review WHERE dream_id=$1 ORDER BY traveler_id LIMIT 100",&[&id(data,"dream")?]).await?),
  "projects" if studio=>list(t.query("SELECT to_jsonb(d) FROM dream d WHERE owner_id=$1 ORDER BY created DESC",&[&uid]).await?),
  "create" if studio=>{
- let slug=field(data,"slug",50)?;let repo=field(data,"source",512)?;builder::validate_source(repo)?;
+ let slug=field(data,"slug",50)?;let raw=field(data,"source",512)?;
+ let repo=if raw.starts_with("forgejo:"){
+   forge::active(&s.forge)?;
+   preflight.as_ref().filter(|e|e.view.owner==uid).map(|e|e.view.source.as_str()).ok_or(Fault(403,"SOURCE_DENIED"))?
+ }else{builder::validate_source(raw)?;raw};
  if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'){return Err(Fault(400,"INVALID_SOURCE"))}
  let row=t.query_one("INSERT INTO dream(owner_id,slug,title,about,category,source) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",&[&uid,&slug,&field(data,"title",90)?,&field(data,"summary",500)?,&field(data,"category",48)?,&repo]).await?;
  json!({"id":row.get::<_,Uuid>(0)})},
@@ -243,13 +287,25 @@ async fn api(
  let revision=field(data,"revision",64)?;
  if !matches!(revision.len(),40|64)||!hash(revision){return Err(Fault(400,"INVALID_COMMIT"))}
  if t.query_one("SELECT count(*) FROM build_job j JOIN dream d ON d.id=j.dream_id WHERE d.owner_id=$1 AND j.status IN ('queued','building')",&[&uid]).await?.get::<_,i64>(0)>=10{return Err(Fault(429,"QUEUE_LIMIT"))}
- let row=t.query_opt("INSERT INTO build_job(dream_id,revision) SELECT id,$2 FROM dream WHERE id=$1 AND owner_id=$3 ON CONFLICT(dream_id,revision) DO UPDATE SET status='queued',created=now() WHERE build_job.status='unavailable' RETURNING id",&[&id(data,"dream")?,&revision,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
+ let dream=id(data,"dream")?;
+ let source:String=t.query_opt("SELECT source FROM dream WHERE id=$1 AND owner_id=$2 FOR SHARE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
+ let guard=if source.starts_with("forgejo:"){
+   let entry=preflight.as_ref().filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
+   Some(json!(forge::active(&s.forge)?.authorize(&t,s.instance,dream,uid,entry).await?))
+ }else{None};
+ let row=t.query_opt("INSERT INTO build_job(dream_id,revision,source_guard) VALUES($1,$2,$3)
+ ON CONFLICT(dream_id,revision) DO UPDATE SET status='queued',created=now(),claimed=NULL,digest=NULL,source_guard=excluded.source_guard
+ WHERE NOT build_job.published AND (build_job.status IN ('unavailable','blocked')
+ OR (build_job.source_guard IS NOT NULL AND build_job.source_guard IS DISTINCT FROM excluded.source_guard)) RETURNING id",
+ &[&dream,&revision,&guard]).await?.ok_or(Fault(403,"DENIED"))?;
  json!({"id":row.get::<_,Uuid>(0)})},
  "jobs" if studio=>list(t.query("SELECT to_jsonb(j) FROM build_job j JOIN dream d ON j.dream_id=d.id WHERE owner_id=$1 ORDER BY j.created DESC LIMIT 100",&[&uid]).await?),
  "publish" if studio=>{
  let dream=id(data,"dream")?;
  let h=field(data,"digest",64)?;
- let old:Option<String>=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
+ let target=t.query_opt("SELECT current_digest,source FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
+ let old:Option<String>=target.get(0);
+ let source:String=target.get(1);
  if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
  if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk=ANY($3)",&[&dream,&h,&s.protocols]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
  builder::verify(&t,s.trusted.as_deref(),s.instance,dream,h).await?;
@@ -257,6 +313,10 @@ async fn api(
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
  t.execute("UPDATE edition SET until_time=to_timestamp($3::bigint::double precision),revoked=revoked OR $4 WHERE dream_id=$1 AND digest=$2",&[&dream,&old,&until,&(data["policy"]=="revoke")]).await?;
  t.execute("UPDATE edition SET until_time=NULL WHERE dream_id=$1 AND digest=$2",&[&dream,&h]).await?;
+ if source.starts_with("forgejo:"){
+   let entry=preflight.as_ref().filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
+   forge::active(&s.forge)?.publish(&t,s.instance,uid,dream,h,entry).await?;
+ }
  t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
  json!({"digest":h})},
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},

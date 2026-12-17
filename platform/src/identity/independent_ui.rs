@@ -137,6 +137,8 @@ async fn send(
     csrf: Option<&HeaderValue>,
 ) -> Res<reqwest::Response> {
     let url = url::Url::parse(&format!("{}{path}", g.origin)).map_err(|_| deny())?;
+    // Some HTTP/1.0 reverse proxies need explicit framing on empty POSTs.
+    let empty_post = method == Method::POST && data.is_none();
     let mut req = g
         .http
         .request(method, format!("{}{path}", g.private))
@@ -163,6 +165,9 @@ async fn send(
             },
             v,
         );
+    }
+    if empty_post {
+        req = req.header(header::CONTENT_LENGTH, "0");
     }
     if let Some(v) = data {
         req = req.json(&v);

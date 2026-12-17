@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod channel_server;
 mod files;
+mod forge;
 mod protection;
 mod reclamation;
 mod seals;
