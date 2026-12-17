@@ -250,4 +250,24 @@ CREATE TABLE IF NOT EXISTS build_source(
   job uuid PRIMARY KEY REFERENCES build_job, hash text NOT NULL,
   content bytea NOT NULL CHECK(octet_length(content)<=32768)
 );
+-- Security state is not part of a rewindable dream or traveler journal.
+ALTER TABLE traveler ADD COLUMN IF NOT EXISTS trust_revision bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS device_identity(
+  id uuid PRIMARY KEY, traveler_id uuid NOT NULL REFERENCES traveler,
+  signing bytea NOT NULL UNIQUE CHECK(octet_length(signing)=32),
+  exchange bytea NOT NULL UNIQUE CHECK(octet_length(exchange)=32),
+  state text NOT NULL CHECK(state IN ('pending','trusted','revoked')),
+  created timestamptz NOT NULL DEFAULT now(), changed timestamptz NOT NULL DEFAULT now(),
+  CHECK(signing<>exchange)
+);
+CREATE INDEX IF NOT EXISTS device_roster ON device_identity(traveler_id,state,created);
+CREATE TABLE IF NOT EXISTS device_challenge(
+  traveler_id uuid PRIMARY KEY REFERENCES traveler, nonce uuid UNIQUE NOT NULL,
+  body jsonb NOT NULL, revision bigint NOT NULL, expires timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_recovery(
+  id uuid PRIMARY KEY, traveler_id uuid NOT NULL UNIQUE REFERENCES traveler,
+  device_id uuid NOT NULL REFERENCES device_identity, revision bigint NOT NULL,
+  requested timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL
+);
 COMMIT;

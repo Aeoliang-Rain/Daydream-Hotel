@@ -93,6 +93,13 @@ function perform(device, op, args) {
   const ctx = JSON.stringify(args.context);
   const sender = JSON.stringify(args.sender);
   switch (op) {
+    case "attest":
+      return device.attest(
+        JSON.stringify(args.challenge),
+        args.action,
+        JSON.stringify(args.target),
+        now,
+      );
     case "issue":
       return JSON.parse(device.issue(now));
     case "grant":

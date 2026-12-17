@@ -45,6 +45,7 @@ import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { useDecision } from "./Decision";
+import { DeviceRecovery, Devices } from "./Devices";
 import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { scopeOf, watch } from "./launch";
@@ -88,7 +89,7 @@ const notice = statement
   )
   .replace(
     "{{客户端处理清单}}",
-    "本设备保留声明版本及外观偏好，可清除站点数据删除。连接后，网站服务端在内存中暂存登录会话，退出、过期或服务重启时失效。登录凭据由酒店的认证服务处理。此构建不含第三方统计。",
+    "本设备保留声明版本及外观偏好。主动登记设备后，浏览器还会保留设备密钥和加密状态，酒店会记录公钥和信任变更。清除站点数据可能导致不可恢复的密钥丢失。连接后，网站服务端在内存中暂存登录会话，退出、过期或服务重启时失效。登录凭据由酒店的认证服务处理。此构建不含第三方统计。",
   )
   .replaceAll("**", "")
   .replace(/^#+ /gm, "")
@@ -160,6 +161,7 @@ function Settings({
   appearance,
 }: { run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
   const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
+  if (account.product === "traveler") cats.push("设备与加密");
   const [selected, select] = useState(0);
   return (
     <div className="preferences">
@@ -197,6 +199,8 @@ function Settings({
         </section>
       ) : selected === 2 ? (
         <Prompt />
+      ) : selected === 4 && account.product === "traveler" ? (
+        <Devices key={account.id} account={account} />
       ) : (
         <article className="legal">{notice}</article>
       )}
@@ -619,7 +623,7 @@ function LoginPolicy({ run }: { run: Run }) {
     </section>
   );
 }
-function Admin({ run }: { run: Run }) {
+function Admin({ run, account }: { run: Run; account: Account }) {
   const [apps, list] = useState<Listing[]>([]);
   const [usage, report] = useState<{ traveler: string; dream: string; bytes: number }[]>([]);
   const refresh = useCallback(async () => {
@@ -630,6 +634,7 @@ function Admin({ run }: { run: Run }) {
   return (
     <div className="stack">
       <LoginPolicy run={run} />
+      <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
       <h2>精选梦境</h2>
@@ -964,7 +969,7 @@ function Hotel() {
                 ) : product === "studio" ? (
                   <Creator debug={page === 1} run={run} />
                 ) : product === "admin" ? (
-                  <Admin run={run} />
+                  <Admin run={run} account={me} />
                 ) : (
                   <Dreams
                     launcher={launcher}

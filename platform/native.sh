@@ -51,6 +51,21 @@ for product in "${products[@]}"; do
     fi
   done
 done
+# The emulator build has a separate package identity and never enters the release directory.
+if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
+  rustup target add x86_64-linux-android
+  export CC_x86_64_linux_android=x86_64-linux-android29-clang AR_x86_64_linux_android=llvm-ar
+  export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=x86_64-linux-android29-clang
+  export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+  cargo build --manifest-path platform/host/Cargo.toml --target x86_64-linux-android --lib --locked --release --offline
+  testdir="$RUNNER_TEMP/ddh-emulator"
+  mkdir "$testdir"
+  for product in traveler admin; do
+    python3 platform/package-android.py "$product" 0.2.1-preview "apps/web/v2/dist/$product" \
+        "$testdir/$product-emulator-unsigned.apk" "$CARGO_TARGET_DIR/x86_64-linux-android/release/libdaydream_native.so" --emulator
+  done
+  (cd "$testdir" && sha256sum *.apk > SHA256SUMS)
+fi
 cd "$out"
 if [[ "$target" == windows ]]; then
   sha256sum *.exe *.msi > SHA256SUMS

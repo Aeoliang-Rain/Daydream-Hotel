@@ -2,6 +2,7 @@
 mod channel_server;
 #[path = "../device_worker.rs"]
 mod device_worker;
+pub mod devices;
 mod files;
 mod forge;
 mod protection;

@@ -229,6 +229,8 @@ async fn api(
         control::allowed(&t, uid, None, cmd).await?;
     }
     let result=match cmd{
+ "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
+ "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?).await?,
  "forgeState" if studio||operator=>match &s.forge{

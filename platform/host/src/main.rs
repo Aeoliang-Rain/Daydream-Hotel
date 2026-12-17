@@ -28,7 +28,28 @@ async fn main() -> std::io::Result<()> {
         let origin = url.split("/#").next().unwrap();
         let task = tokio::spawn(server);
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        assert!(http.get(origin).send().await.unwrap().status().is_success());
+        let page = http.get(origin).send().await.unwrap();
+        assert!(page.status().is_success());
+        assert!(
+            !page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("unsafe-eval")
+        );
+        for file in ["worker.js", "device.js", "device_bg.wasm"] {
+            let asset = http
+                .get(format!("{origin}/device/{file}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(asset.status().is_success());
+            let policy = asset.headers()["content-security-policy"].to_str().unwrap();
+            assert_eq!(policy.contains("'wasm-unsafe-eval'"), file == "worker.js");
+            if file == "device_bg.wasm" {
+                assert_eq!(asset.headers()["content-type"], "application/wasm");
+            }
+            assert!(!asset.bytes().await.unwrap().is_empty());
+        }
         assert_eq!(
             http.post(format!("{origin}/client/logout"))
                 .send()

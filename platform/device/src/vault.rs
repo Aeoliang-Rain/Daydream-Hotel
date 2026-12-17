@@ -64,6 +64,16 @@ impl Context {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge {
+    action: String,
+    signer: String,
+    target: Device,
+    nonce: String,
+    revision: String,
+    expires: i64,
+}
 #[wasm_bindgen]
 pub struct DeviceVault {
     identity: Identity,
@@ -84,6 +94,38 @@ impl DeviceVault {
         wire(&self.identity.device)
     }
 
+    // No arbitrary signing API. Reconstruct the fixed hotel trust statement here,
+    // binding the exact target and action reviewed by the host.
+    pub fn attest(&self, challenge: &str, action: &str, target: &str, now: i64) -> Result<String> {
+        let proof: Challenge = parse(challenge)?;
+        let approved: Device = parse(target)?;
+        let owner = &self.identity.device;
+        approved.active()?;
+        require(
+            proof.action == action
+                && proof.signer == owner.device_id
+                && proof.target == approved
+                && approved.instance_id == owner.instance_id
+                && approved.user_id == owner.user_id
+                && proof.expires >= now
+                && proof.expires <= now.saturating_add(125)
+                && label(&proof.nonce)
+                && label(&proof.revision),
+            Error::Untrusted,
+        )?;
+        require(
+            match action {
+                "enroll" | "requestRecovery" => approved == *owner,
+                "approve" => approved.device_id != owner.device_id,
+                "revoke" => true,
+                _ => false,
+            },
+            Error::Untrusted,
+        )?;
+        Ok(self
+            .identity
+            .sign(&input(b"daydream-chat-trust-v1\0", &proof)?))
+    }
     pub fn issue(&mut self, now: i64) -> Result<String> {
         let id = self.last_prekey.checked_add(1).ok_or(Error::Invalid)?;
         let pk = self.keys.issue(&self.identity, id, now)?;

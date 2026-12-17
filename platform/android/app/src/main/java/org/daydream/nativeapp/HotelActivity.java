@@ -46,6 +46,7 @@ public final class HotelActivity extends Activity {
                 if (!root.isDirectory() && !root.mkdirs()) throw new IOException();
                 extract("index.html",root);
                 extract("assets",root);
+                extract("device",root);
                 runOnUiThread(()->{
                     if (isDestroyed()||isFinishing()) return;
                     String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT);

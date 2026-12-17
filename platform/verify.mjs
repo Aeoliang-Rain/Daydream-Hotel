@@ -8,7 +8,7 @@ import {
   randomUUID as uuid,
 } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -181,6 +181,10 @@ try {
   await rpc("me", {}, "admin", 403, "bob");
   await rpc("me", {}, "admin", 403, "alice", keys.traveler);
   await rpc("storage", {}, "traveler", 403);
+  if (!preview) {
+    const { verifyTrust } = await import("./check-devices.mjs");
+    await verifyTrust({ rpc, db, instance, binaries, database: url.href });
+  }
   const { id: dream } = await rpc(
     "create",
     {
@@ -432,14 +436,17 @@ try {
   );
   oidc.listen(48542, "127.0.0.1");
   await once(oidc, "listening");
-  writeFileSync(join(root, "index.html"), `<html data-product="${selected}"></html>`);
+  const site = join(root, "web");
+  mkdirSync(join(site, "device"), { recursive: true });
+  writeFileSync(join(site, "device/worker.js"), "// device");
+  writeFileSync(join(site, "index.html"), `<html data-product="${selected}"></html>`);
   await run(
     selected,
     backend,
     {
       ENABLE_WEB: "1",
       CLIENT_KEY: keys[selected],
-      WEB_ROOT: root,
+      WEB_ROOT: site,
       PUBLIC_ORIGIN: app,
       HOTEL_ENTRY: hotel,
       OIDC_CLIENT: "demo",
@@ -451,6 +458,16 @@ try {
     },
     "/client/info",
   );
+  const policy = async (file) => {
+    const response = await fetch(backend + file);
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+    return response.headers.get("content-security-policy") ?? "";
+  };
+  assert.match(await policy("/device/worker.js"), /'wasm-unsafe-eval'/);
+  assert.doesNotMatch(await policy("/"), /unsafe-eval/);
+  assert.equal((await fetch(`${backend}/daydream.volume`)).status, 404);
+  console.log("Worker CSP and separate web root OK");
   if (preview) {
     await db.query("update edition set revoked=false");
     await rpc("revoke", { dream, cap: "open" });
