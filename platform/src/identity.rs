@@ -22,6 +22,7 @@ const COOKIE: &str = "__Host-ddh-identity";
 const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
 struct Login {
+    tunnel: Option<tls_channel::Window>,
     account_key: String,
     expires: u64,
     authorize: String,
@@ -30,6 +31,7 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    tls: Option<tokio_rustls::TlsAcceptor>,
     origin: String,
     private: String,
     http: reqwest::Client,
@@ -40,6 +42,8 @@ struct Gateway {
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
 struct Permit {
+    #[serde(default)]
+    tunnel: bool,
     handle: String,
     authorize: Option<String>,
 }
@@ -63,8 +67,8 @@ fn allowed_url(g: &Gateway, s: &str) -> Res<url::Url> {
     }
     Ok(u)
 }
-fn key(g: &Gateway, h: &HeaderMap, p: &Permit) -> Res<String> {
-    if !opaque(&p.handle) {
+fn key(g: &Gateway, h: &HeaderMap, handle: &str) -> Res<String> {
+    if !opaque(handle) {
         return Err(deny());
     }
     let k = g
@@ -72,14 +76,17 @@ fn key(g: &Gateway, h: &HeaderMap, p: &Permit) -> Res<String> {
         .iter()
         .find(|k| check(h, "x-identity-key", k).is_ok())
         .ok_or_else(deny)?;
-    Ok(digest(format!("{k}.{}", p.handle).as_bytes()))
+    Ok(digest(format!("{k}.{handle}").as_bytes()))
 }
 async fn grant(
     State(g): State<Shared>,
     h: HeaderMap,
     Json(p): Json<Permit>,
 ) -> Res<Json<serde_json::Value>> {
-    let account_key = key(&g, &h, &p)?;
+    let account_key = key(&g, &h, &p.handle)?;
+    if p.tunnel && g.tls.is_none() {
+        return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
+    }
     let authorize = p.authorize.ok_or_else(deny)?;
     let url = allowed_url(&g, &authorize)?;
     let field = |name: &str| -> Res<String> {
@@ -112,6 +119,7 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            tunnel: p.tunnel.then(tls_channel::Window::new),
             account_key,
             expires: now() + 300,
             authorize,
@@ -119,10 +127,10 @@ async fn grant(
             jar: Jar::default(),
         }),
     );
-    Ok(Json(json!({"ticket":token})))
+    Ok(Json(json!({"ticket":token,"tunnel":p.tunnel})))
 }
 async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) -> Res<StatusCode> {
-    let account = key(&g, &h, &p)?;
+    let account = key(&g, &h, &p.handle)?;
     let mut t = g.tickets.lock().unwrap();
     let mut a = g.active.lock().unwrap();
     for list in [&mut *t, &mut *a] {
@@ -141,16 +149,25 @@ fn check_host(g: &Gateway, h: &HeaderMap) -> Res<()> {
     }
     Ok(())
 }
-async fn launch(State(g): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Res<Response> {
+async fn launch(
+    State(g): State<Shared>,
+    scope: Option<axum::Extension<Bound>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Res<Response> {
     check_host(&g, &h)?;
     if !opaque(&id) {
         return Err(deny());
     }
     let mut t = g.tickets.lock().unwrap();
-    let l = t
-        .remove(&digest(id.as_bytes()))
-        .filter(|v| v.expires > now())
-        .ok_or_else(deny)?;
+    let hash = digest(id.as_bytes());
+    if !t
+        .get(&hash)
+        .is_some_and(|v| v.expires > now() && matches_scope(v, scope.as_ref()))
+    {
+        return Err(deny());
+    }
+    let l = t.remove(&hash).ok_or_else(deny)?;
     let mut a = g.active.lock().unwrap();
     a.retain(|_, v| v.expires > now());
     if a.len() >= 1024 {
@@ -218,6 +235,7 @@ fn target(path: &str) -> bool {
 }
 async fn forward(
     State(g): State<Shared>,
+    scope: Option<axum::Extension<Bound>>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     h: HeaderMap,
@@ -251,7 +269,7 @@ async fn forward(
         .lock()
         .unwrap()
         .get(&digest(token.as_bytes()))
-        .filter(|l| l.expires > now())
+        .filter(|l| l.expires > now() && matches_scope(l, scope.as_ref()))
         .cloned()
         .ok_or_else(deny)?;
     let path = uri.path_and_query().ok_or_else(deny)?.as_str();
@@ -324,6 +342,120 @@ async fn forward(
     out.body(Body::from_stream(response.bytes_stream()))
         .map_err(|_| deny())
 }
+// This rustls endpoint lives only inside an authenticated protocol upgrade.
+// Its router exposes neither the product API nor the gateway control plane.
+#[derive(Clone)]
+struct Bound(String);
+fn matches_scope(l: &Login, scope: Option<&axum::Extension<Bound>>) -> bool {
+    match (&l.tunnel, scope) {
+        (None, None) => true,
+        (Some(_), Some(axum::Extension(Bound(k)))) => l.account_key == *k,
+        _ => false,
+    }
+}
+fn tls_settings() -> Option<tokio_rustls::TlsAcceptor> {
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    if env::var_os("IDENTITY_TLS_CHAIN").is_none() && env::var_os("IDENTITY_TLS_KEY").is_none() {
+        return None;
+    }
+    let cert = CertificateDer::pem_file_iter(required("IDENTITY_TLS_CHAIN"))
+        .expect("read identity chain")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("identity certificate");
+    let key = PrivateKeyDer::from_pem_file(required("IDENTITY_TLS_KEY")).expect("identity TLS key");
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(cert, key)
+    .expect("identity certificate/key mismatch");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) -> Res<Response> {
+    if !channel_server::requested(&request) {
+        return Err(deny());
+    }
+    let tls = g.tls.clone().ok_or_else(deny)?;
+    let h = request.headers();
+    let handle = h
+        .get("x-identity-handle")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(deny)?;
+    let account_key = key(&g, h, handle)?;
+    // A single grant can span several browser connections, even across the
+    // atomic switch from one-use ticket to authenticated window cookie.
+    let lease = {
+        let t = g.tickets.lock().unwrap();
+        let a = g.active.lock().unwrap();
+        let login = t
+            .values()
+            .chain(a.values())
+            .find(|l| l.account_key == account_key && l.expires > now())
+            .ok_or_else(deny)?;
+        login
+            .tunnel
+            .as_ref()
+            .ok_or_else(deny)?
+            .acquire(Duration::from_secs(login.expires.saturating_sub(now())))
+            .ok_or(Fault(429, "LOGIN_LIMIT"))?
+    };
+    let up = hyper::upgrade::on(&mut request);
+    tokio::spawn(lease.run(async move {
+        use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+        let Ok(raw) = up.await else { return };
+        let Ok(Ok(tls)) =
+            tokio::time::timeout(Duration::from_secs(12), tls.accept(TokioIo::new(raw))).await
+        else {
+            return;
+        };
+        let app = public_routes()
+            .layer(axum::Extension(Bound(account_key)))
+            .with_state::<()>(g);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .max_buf_size(65536)
+            .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
+            .await;
+    }));
+    Ok(channel_server::switching())
+}
+fn public_routes() -> Router<Shared> {
+    use tower_http::set_header::SetResponseHeaderLayer;
+    Router::new()
+        .route("/_ddh/start/{id}", get(launch))
+        .route("/auth/v1/{*path}", any(forward))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(25),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        ))
+}
+
 pub async fn start() {
     let origin = required("IDENTITY_ORIGIN");
     let private = required("IDENTITY_UPSTREAM");
@@ -372,6 +504,7 @@ pub async fn start() {
         .build()
         .unwrap();
     let g = Arc::new(Gateway {
+        tls: tls_settings(),
         origin,
         private,
         http,
@@ -395,21 +528,11 @@ pub async fn start() {
                 .retain(|_, l| l.expires > now());
         }
     });
-    use tower_http::set_header::SetResponseHeaderLayer;
-    let app = Router::new()
+    let app = public_routes()
         .route("/private/grant", post(grant))
         .route("/private/finish", post(finish))
-        .route("/_ddh/start/{id}", get(launch))
-        .route("/auth/v1/{*path}", any(forward))
+        .route("/private/tunnel", get(tunnel))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::HeaderName::from_static("cross-origin-opener-policy"),
-            HeaderValue::from_static("same-origin"),
-        ))
         .with_state(g);
     serve(app, "127.0.0.1:4935").await
 }

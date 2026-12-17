@@ -180,12 +180,25 @@ jobs:
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           export CC_aarch64_linux_android=aarch64-linux-android29-clang AR_aarch64_linux_android=llvm-ar
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android29-clang
+          assemble_legacy_android() {
+            local log="$RUNNER_TEMP/gradle-legacy.log"
+            local gradle="$RUNNER_TEMP/gradle-8.11.1/bin/gradle"
+            if "$gradle" --no-daemon :app:assembleRelease "$@" 2>&1 | tee "$log"; then
+              return 0
+            fi
+            if ! grep -Fq 'Received status code 429 from server' "$log"; then
+              return 1
+            fi
+            echo "Dependency server rate limited Gradle, retrying once in 90 seconds"
+            sleep 90
+            "$gradle" --no-daemon :app:assembleRelease "$@"
+          }
           if [[ "$PREVIEW" == 1 ]]; then
             cargo rustc --lib --crate-type cdylib --target aarch64-linux-android --release --features preview --locked --offline
             cd ../android
             mkdir -p app/src/main/jniLibs/arm64-v8a ../packages
             cp ../src-tauri/target/aarch64-linux-android/release/libdaydream_desktop.so app/src/main/jniLibs/arm64-v8a/
-            "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" --no-daemon :app:assembleRelease -Pchannel=preview -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
+            assemble_legacy_android -Pchannel=preview -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
             cp app/build/outputs/apk/release/app-release-unsigned.apk ../packages/daydream-preview-unsigned.apk
             echo "ARTIFACT_NAME=android-preview-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           else
@@ -194,7 +207,7 @@ jobs:
             cd ../android
             mkdir -p app/src/main/jniLibs/arm64-v8a ../packages
             cp ../src-tauri/target/aarch64-linux-android/release/libdaydream_desktop.so app/src/main/jniLibs/arm64-v8a/
-            "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" --no-daemon :app:assembleRelease -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
+            assemble_legacy_android -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
             cp app/build/outputs/apk/release/app-release-unsigned.apk ../packages/daydream.apk
             echo "ARTIFACT_NAME=android-unsigned-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           fi

@@ -31,6 +31,12 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           const info = await post("connect", { entry, proxy: values.get("proxy"), headers });
           set(methods(info.modes));
         } catch (e) {
+          if (e instanceof Error && e.message === "IDENTITY_TRANSPORT_UNAVAILABLE") {
+            fail(
+              "这家酒店要求通过专用通道登录。当前设备不支持该通道，请使用 Windows 客户端或联系酒店管理员。",
+            );
+            return;
+          }
           fail(
             e instanceof SyntaxError
               ? "请检查请求头的 JSON 格式。"

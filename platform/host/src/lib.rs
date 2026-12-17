@@ -1,4 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#[path = "../../tls_channel.rs"]
+mod tls_channel;
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -19,7 +21,8 @@ struct Connection {
     routing: String,
     instance: String,
     http: reqwest::Client,
-    pending: Option<(String, String)>,
+    pending: Option<Pending>,
+    tunnel: bool,
     session: Option<String>,
     modes: Vec<String>,
 }
@@ -143,6 +146,9 @@ async fn connect(
             let k = k.to_ascii_lowercase();
             if !(k.starts_with("x-") || k == "cookie")
                 || k.starts_with("x-forwarded")
+                || k.starts_with("x-identity-")
+                || k.starts_with("x-daydream-")
+                || headers.contains_key(&k)
                 || matches!(
                     k.as_str(),
                     "x-daydream" | "x-hotel-key" | "x-native-session" | "x-loopback-port"
@@ -162,6 +168,7 @@ async fn connect(
     }
     let routing = routing_cookie(&headers)?;
     let mut builder = reqwest::Client::builder()
+        .http1_only()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -198,18 +205,27 @@ async fn connect(
     {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
+    let tunnel = match &info["nativeIdentityTransport"] {
+        v if v.is_null() || v == "direct" => false,
+        v if v == "tunnel" => true,
+        _ => return Err(fail(StatusCode::CONFLICT, "UNKNOWN_IDENTITY_TRANSPORT")),
+    };
     let modes = info["modes"]
         .as_array()
         .ok_or_else(upstream)?
         .iter()
         .filter_map(Value::as_str)
-        .filter(|m| matches!(*m, "external" | "internal"))
+        .filter(|m| *m == "external" || (*m == "internal" && (!tunnel || cfg!(windows))))
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    if modes.is_empty() && tunnel && !cfg!(windows) {
+        return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
+    }
     if modes.is_empty() {
         return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
     }
     *lock = Some(Connection {
+        tunnel,
         entry,
         routing,
         instance: instance.clone(),
@@ -222,6 +238,138 @@ async fn connect(
         json!({"instance":instance,"product":s.product,"modes":modes}),
     ))
 }
+struct Pending {
+    state: String,
+    credential: String,
+    expires: tokio::time::Instant,
+    channel: Option<BrowserChannel>,
+}
+
+struct BrowserChannel {
+    authority: String,
+    streams: tls_channel::Window,
+}
+impl BrowserChannel {
+    fn new(url: &Url) -> Option<Self> {
+        let authority = format!("{}:{}", url.host()?, url.port_or_known_default()?);
+        Some(Self {
+            authority,
+            streams: tls_channel::Window::new(),
+        })
+    }
+    fn accepts(&self, r: &axum::extract::Request) -> bool {
+        r.method() == axum::http::Method::CONNECT
+            && r.version() == axum::http::Version::HTTP_11
+            && r.uri().scheme().is_none()
+            && r.uri().path_and_query().is_none()
+            && r.uri()
+                .authority()
+                .is_some_and(|target| target.as_str().eq_ignore_ascii_case(&self.authority))
+            && r.headers().get_all(header::HOST).iter().count() == 1
+            && r.headers()
+                .get(header::HOST)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(self.authority.as_bytes()))
+            && ![
+                header::ORIGIN,
+                header::CONTENT_LENGTH,
+                header::TRANSFER_ENCODING,
+                header::UPGRADE,
+            ]
+            .iter()
+            .any(|k| r.headers().contains_key(k))
+    }
+}
+// CONNECT is accepted only on the existing application listener. Never use
+// the request URI as an outbound URL. The browser terminates TLS with the
+// remote identity gateway, even if the account itself needs a forward proxy.
+async fn browser_channel(
+    State(s): State<Shared>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Outcome<Response> {
+    if req.method() != axum::http::Method::CONNECT {
+        if req.uri().authority().is_some() {
+            return Err(bad());
+        }
+        return Ok(next.run(req).await);
+    }
+    let (request, lease) = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        let p = c.pending.as_ref().ok_or_else(signed_out)?;
+        let remain = p
+            .expires
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(signed_out)?;
+        let tunnel = p
+            .channel
+            .as_ref()
+            .filter(|t| t.accepts(&req))
+            .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_TARGET_DENIED"))?;
+        let lease = tunnel
+            .streams
+            .acquire(remain)
+            .ok_or_else(|| fail(StatusCode::TOO_MANY_REQUESTS, "AUTH_STREAM_LIMIT"))?;
+        let r = c
+            .http
+            .get(format!("{}/client/identity-tunnel", c.entry))
+            .header(header::ORIGIN, &c.entry)
+            .header("x-daydream", "4")
+            .header(header::COOKIE, combine(&c.routing, &p.credential)?);
+        (r, lease)
+    };
+    let out = tls_channel::open(request).await.ok_or_else(upstream)?;
+    tls_channel::relay(lease, hyper::upgrade::on(&mut req), out);
+    Ok(StatusCode::OK.into_response())
+}
+
+#[cfg(windows)]
+fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<()> {
+    let profile = std::env::temp_dir().join(format!("ddh-auth-{}", uuid::Uuid::new_v4()));
+    let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|v| PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
+        .find(|v| v.is_file())
+        .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+    let mut cmd = std::process::Command::new(edge);
+    cmd.args([
+        "--inprivate",
+        "--new-window",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+    ])
+    .arg(format!("--user-data-dir={}", profile.display()));
+    if tunnel {
+        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+            .arg(format!(
+                "--proxy-bypass-list=<-loopback>;http://127.0.0.1:{port}"
+            ))
+            .arg("--disable-quic");
+    }
+    let mut agent = cmd
+        .arg(url.as_str())
+        .spawn()
+        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+    std::thread::spawn(move || {
+        let _ = agent.wait();
+        if profile.parent() == Some(std::env::temp_dir().as_path())
+            && profile
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
+            && profile
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        {
+            let _ = std::fs::remove_dir_all(profile);
+        }
+    });
+    Ok(())
+}
+
 async fn login(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -237,16 +385,18 @@ async fn login(
     if c.pending.is_some() || c.session.is_some() {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
-    let reply = c
+    let tunnel = c.tunnel && mode == "internal";
+    let mut start = c
         .http
         .post(format!("{}/client/login", c.entry))
         .query(&[("mode", mode)])
         .header("origin", &c.entry)
         .header("x-daydream", "4")
-        .header("x-loopback-port", s.port)
-        .send()
-        .await
-        .map_err(|_| upstream())?;
+        .header("x-loopback-port", s.port);
+    if tunnel {
+        start = start.header("x-identity-transport", "tunnel")
+    }
+    let reply = start.send().await.map_err(|_| upstream())?;
     if !reply.status().is_success() {
         return Err(upstream());
     }
@@ -268,6 +418,7 @@ async fn login(
         || state.len() != 43
         || url.fragment().is_some()
         || value["mode"] != mode
+        || (value["nativeIdentityTransport"] == "tunnel") != tunnel
         || (mode == "internal" && gated.is_none())
         || (gated.is_some()
             && (url.query().is_some()
@@ -283,36 +434,20 @@ async fn login(
     {
         return Err(upstream());
     }
-    c.pending = Some((state, pending));
+    let channel = if tunnel {
+        Some(BrowserChannel::new(&url).ok_or_else(upstream)?)
+    } else {
+        None
+    };
+    c.pending = Some(Pending {
+        state,
+        credential: pending,
+        channel,
+        expires: tokio::time::Instant::now() + Duration::from_secs(300),
+    });
     #[cfg(windows)]
     if mode == "internal" {
-        let profile = std::env::temp_dir().join(format!("ddh-auth-{}", uuid::Uuid::new_v4()));
-        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|v| PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
-            .find(|v| v.is_file())
-            .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
-        let mut agent = std::process::Command::new(edge)
-            .arg("--inprivate")
-            .arg("--new-window")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-extensions")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(url.as_str())
-            .spawn()
-            .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
-        std::thread::spawn(move || {
-            let _ = agent.wait();
-            if profile.parent() == Some(std::env::temp_dir().as_path())
-                && profile
-                    .file_name()
-                    .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
-            {
-                let _ = std::fs::remove_dir_all(profile);
-            }
-        });
+        open_isolated(&url, tunnel, s.port)?;
         return Ok(Json(json!({"opened":true,"mode":mode})));
     }
     Ok(Json(json!({"authorize":url.as_str(),"mode":mode})))
@@ -330,11 +465,11 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         || !c
             .pending
             .as_ref()
-            .is_some_and(|(state, _)| state == &states[0].1)
+            .is_some_and(|p| p.expires > tokio::time::Instant::now() && p.state == states[0].1)
     {
         return Err(signed_out());
     }
-    let (_, pending) = c.pending.take().unwrap();
+    let pending = c.pending.take().unwrap().credential;
     let res = c
         .http
         .get(format!("{}/client/callback", c.entry))
@@ -360,7 +495,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     let reply = c
         .http
         .post(format!("{}/client/rpc", c.entry))
-        .header(header::COOKIE, combine(&c.routing, &cookie)?)
+        .header(header::COOKIE, combine(&c.routing, cookie)?)
         .header("origin", &c.entry)
         .header("x-daydream", "4")
         .json(&body)
@@ -388,7 +523,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     if let Some(c) = s.connection.lock().await.take()
-        && let Some(cookie) = c.session.or_else(|| c.pending.map(|v| v.1))
+        && let Some(cookie) = c.session.or_else(|| c.pending.map(|v| v.credential))
     {
         let _ = c
             .http
@@ -427,7 +562,9 @@ pub async fn launch(
         connection: Mutex::new(None),
     });
     let router=Router::new().route("/client/activate",post(activate)).route("/client/connect",post(connect)).route("/client/login",post(login)).route("/client/logout",post(logout)).route("/client/callback",get(callback)).route("/client/rpc",post(call))
- .fallback_service(ServeDir::new(root)).layer(axum::extract::DefaultBodyLimit::max(100*1024))
+ .fallback_service(ServeDir::new(root))
+ .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
+ .layer(axum::extract::DefaultBodyLimit::max(100*1024))
  .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
  .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state);
@@ -472,6 +609,74 @@ mod tests {
         assert_eq!(h, "route=1; __Host-ddh-admin-session=abc");
         assert!(h.is_sensitive());
     }
+    #[test]
+    fn exact_browser_destination() {
+        use axum::{body::Body, extract::Request};
+        let endpoint = Url::parse("https://login.example.test:16090/_ddh/start/test").unwrap();
+        let channel = BrowserChannel::new(&endpoint).unwrap();
+        let request = |target: &str| {
+            Request::builder()
+                .method("CONNECT")
+                .uri(target)
+                .header("Host", "login.example.test:16090")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(channel.accepts(&request("login.example.test:16090")));
+        for dst in [
+            "login.example.test:443",
+            "login.example.test:80",
+            "127.0.0.1:16090",
+            "other.example.test:16090",
+            "https://login.example.test:16090/path",
+        ] {
+            assert!(!channel.accepts(&request(dst)), "{dst}");
+        }
+        for (k, v) in [
+            ("host", "second.example.test:16090"),
+            ("origin", "https://untrusted.invalid"),
+            ("upgrade", "websocket"),
+            ("content-length", "6"),
+        ] {
+            let mut r = request("login.example.test:16090");
+            r.headers_mut().append(k, HeaderValue::from_static(v));
+            assert!(!channel.accepts(&r))
+        }
+        assert_eq!(
+            BrowserChannel::new(&Url::parse("https://login.example.test").unwrap())
+                .unwrap()
+                .authority,
+            "login.example.test:443"
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_refuses_connect_outside_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("ddh-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), r#"<body data-product="traveler">"#).unwrap();
+        let (url, srv) = launch(dir.clone(), "traveler".into()).await.unwrap();
+        let task = tokio::spawn(srv);
+        let mut conn = tokio::net::TcpStream::connect((
+            "127.0.0.1",
+            Url::parse(&url).unwrap().port().unwrap(),
+        ))
+        .await
+        .unwrap();
+        conn.write_all(b"CONNECT login.example.test:443 HTTP/1.1\r\nHost: login.example.test:443\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = vec![0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        std::fs::remove_file(dir.join("index.html")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(response[..n].starts_with(b"HTTP/1.1 401 "));
+    }
+
     #[test]
     fn endpoints() {
         for url in [

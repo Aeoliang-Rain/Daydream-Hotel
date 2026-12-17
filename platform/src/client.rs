@@ -142,6 +142,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
 }
 
 struct Pending {
+    tunnel: Option<tls_channel::Window>,
     browser: Option<String>,
     web: bool,
     client: String,
@@ -155,6 +156,7 @@ struct Pending {
     policy_revision: i64,
 }
 struct Site {
+    tunnel: bool,
     product: &'static str,
     modes: Vec<String>,
     identity: Option<String>,
@@ -284,6 +286,18 @@ pub async fn start(product: &'static str) {
             && (modes.len() == 1 || modes[0] != modes[1]),
         "invalid AUTH_METHODS"
     );
+    let tunnel = match env::var("NATIVE_IDENTITY_TRANSPORT").as_deref() {
+        Ok("direct") | Err(env::VarError::NotPresent) => false,
+        Ok("tunnel") => true,
+        _ => panic!("invalid NATIVE_IDENTITY_TRANSPORT"),
+    };
+    assert!(
+        !tunnel
+            || (native.is_some()
+                && modes.iter().any(|m| m == "internal")
+                && origin.starts_with("https://")),
+        "identity tunnel requires a native HTTPS product with internal sign-in"
+    );
     let identity = env::var("IDENTITY_GATEWAY").ok();
     let identity_key = if identity.is_some() {
         let secret = required("IDENTITY_KEY");
@@ -315,6 +329,7 @@ pub async fn start(product: &'static str) {
         .build()
         .unwrap();
     let state = Arc::new(Site {
+        tunnel,
         product,
         modes,
         identity,
@@ -339,6 +354,7 @@ pub async fn start(product: &'static str) {
     });
     let app = Router::new()
         .route("/client/info", get(info))
+        .route("/client/identity-tunnel", get(identity_tunnel))
         .route("/client/login", post(login))
         .route("/client/callback", get(callback))
         .route("/client/logout", post(logout))
@@ -397,10 +413,56 @@ async fn active_methods(s: &Site) -> Res<(Vec<String>, i64)> {
         rev,
     ))
 }
+/// This route carries a second TLS connection. Never derive its destination
+/// from browser input. The product only knows its configured private gateway.
+async fn identity_tunnel(
+    State(s): State<Shared>,
+    mut request: axum::extract::Request,
+) -> Res<Response> {
+    if !s.tunnel || !channel_server::requested(&request) {
+        return Err(Fault(403, "TUNNEL_DISABLED"));
+    }
+    let h = request.headers();
+    s.source(h)?;
+    let handle = cookie(h, &s.name("pending"))?;
+    let (lease, revision) = {
+        let pending = s.pending.lock().unwrap();
+        let p = pending
+            .get(&digest(handle.as_bytes()))
+            .filter(|p| !p.web && p.gated && p.method == "internal" && p.expires > now())
+            .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
+        let lease = p
+            .tunnel
+            .as_ref()
+            .ok_or(Fault(403, "TUNNEL_DISABLED"))?
+            .acquire(Duration::from_secs(p.expires.saturating_sub(now())))
+            .ok_or(Fault(429, "LOGIN_LIMIT"))?;
+        (lease, p.policy_revision)
+    };
+    let (allowed, rev) = active_methods(&s).await?;
+    if rev != revision || !allowed.iter().any(|v| v == "internal") {
+        return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
+    }
+    let base = s
+        .identity
+        .as_deref()
+        .ok_or(Fault(503, "GATEWAY_REQUIRED"))?;
+    let out = tls_channel::open(
+        s.http
+            .get(format!("{base}/private/tunnel"))
+            .header("x-identity-key", &s.identity_key)
+            .header("x-identity-handle", handle),
+    )
+    .await
+    .ok_or(Fault(502, "GATEWAY_UNAVAILABLE"))?;
+    tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
+    Ok(channel_server::switching())
+}
+
 async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
     let (modes, rev) = active_methods(&s).await?;
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"modes":modes,"loginRevision":rev,"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -448,7 +510,14 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             browser = Some(id);
         }
     }
+    let tunnel = s.tunnel && !web && mode == "internal";
+    if tunnel {
+        check(&h, "x-identity-transport", "tunnel")?
+    } else if h.contains_key("x-identity-transport") {
+        return Err(Fault(409, "TRANSPORT_CHANGED"));
+    }
     let p = Pending {
+        tunnel: tunnel.then(tls_channel::Window::new),
         web,
         browser,
         client,
@@ -479,12 +548,15 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             .http
             .post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str()}))
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel}))
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
+        if tunnel && v["tunnel"] != true {
+            return Err(Fault(502, "GATEWAY_TRANSPORT"));
+        }
         let id = v["ticket"]
             .as_str()
             .filter(|v| {
@@ -503,6 +575,9 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
     let mut value = json!({"authorize":gate.as_deref().unwrap_or(u.as_str()),"mode":mode});
     if gate.is_some() && h.contains_key("x-loopback-port") {
         value["nativeState"] = json!(p.state);
+        if tunnel {
+            value["nativeIdentityTransport"] = json!("tunnel");
+        }
     }
     let mut pending = s.pending.lock().unwrap();
     pending.retain(|_, p| p.expires > now());

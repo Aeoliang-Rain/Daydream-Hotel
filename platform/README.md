@@ -6,6 +6,8 @@ These binaries are for isolated testing. Both channels are built and tested from
 
 The hotel process owns the PostgreSQL schema, memberships, application catalog, publication checks, reviews, revisioned records and recovery points. Each client backend serves one product. See [identity gateway and login methods](identity.md) for the isolated authorization window, single-domain routing and deployment checks. The automated compatibility test uses a synthetic signing issuer. Use an isolated origin per product. All services bind to loopback. Only a trusted TLS proxy may reach a web process. Keep the hotel RPC and identity services private. Do not distribute CLIENT_KEY to a browser, native client or user. Its holder is a trusted authentication service for that product.
 
+Windows native clients can use an account-specific proxy, routing headers and cookies even when the identity origin is unreachable from an ordinary browser. Set `NATIVE_IDENTITY_TRANSPORT=tunnel` on the product service and configure the identity service certificate as described in [identity.md](identity.md). Keep the direct transport for Web and Android. The gateway accepts TLS inside the verified login session. No generic proxy or additional local login page is required. [Example configuration](native-tunnel.conf) for a Windows-only test entry.
+
 ## Test configuration
 
 - Use an empty PostgreSQL 17 test database bound to 127.0.0.1. Set DATABASE_URL and a new HOTEL_ID UUID, plus distinct randomly generated KEY_TRAVELER, KEY_STUDIO and KEY_ADMIN values of at least 32 random bytes each. Omit unused keys. Start hotel. The default address is 127.0.0.1:4920. Read /health and /ready before starting the product processes. The schema is embedded. Restart with the same instance ID.

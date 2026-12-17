@@ -45,7 +45,8 @@ for channel in development stable; do
     if grep -q "not found" "$out/$channel-$bin.ldd"; then exit 1; fi
   done
   node verify.mjs "$dir"
-  cp ../LICENSE README.md identity.md "$dir/"
+  node check-tunnel.mjs "$dir"
+  cp ../LICENSE README.md identity.md native-tunnel.conf "$dir/"
   printf 'commit=%s\nchannel=%s\nversion=2.1.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
   tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-2.1.0-candidate.tar.gz" .
 done

@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+mod channel_server;
+#[path = "../tls_channel.rs"]
+mod tls_channel;
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
