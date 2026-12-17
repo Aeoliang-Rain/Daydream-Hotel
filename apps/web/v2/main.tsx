@@ -204,6 +204,8 @@ function Settings({
 type Run = (fn: () => Promise<unknown>) => void;
 function Creator({ debug, run }: { debug: boolean; run: Run }) {
   const { ask, dialog } = useDecision();
+  const [loaded, setLoaded] = useState(false);
+  const [creating, create] = useState<boolean>();
   const [projects, set] = useState<Project[]>([]);
   const [jobs, list] = useState<Build[]>([]);
   const [id, pick] = useState("");
@@ -215,6 +217,8 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
     const [p, b, state] = await Promise.all([dev.projects(), dev.jobs(), dev.forge.state()]);
     enableForge(state.enabled);
     set(p);
+    create((prev) => prev ?? !p.length);
+    setLoaded(true);
     list(b);
     pick((v) => v || p[0]?.id || "");
   }, []);
@@ -241,47 +245,55 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
         </Field>
         <Button onClick={() => run(refresh)}>刷新</Button>
       </div>
-      {!debug && (
-        <details open={!projects.length}>
-          <summary>创建梦境</summary>
-          <form
-            className="stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const f = e.currentTarget;
-              const data = Object.fromEntries(new FormData(f));
-              run(async () => {
-                const x = await dev.create(data as Parameters<typeof dev.create>[0]);
-                pick(x.id);
-                changeRevision("");
-                f.reset();
-                await refresh();
-              });
-            }}
-          >
-            {Object.entries({
-              title: "名称",
-              slug: "路由短名",
-              summary: "简介",
-              category: "类型",
-              source: forge ? "源码仓库" : "公开 GitHub 仓库地址",
-            }).map(([k, v]) => (
-              <Field key={k} label={v}>
-                <Input
-                  name={k}
-                  required
-                  type={k === "source" && !forge ? "url" : "text"}
-                  placeholder={
-                    k === "source" && forge ? "公开 GitHub 地址或 forgejo:作者/仓库名" : undefined
-                  }
-                />
-              </Field>
-            ))}
-            <Button type="submit" appearance="primary">
-              创建项目
+      {!debug && !loaded && <output>正在读取项目清单…</output>}
+      {!debug && loaded && (
+        <div className="stack">
+          <div>
+            <Button aria-expanded={creating} onClick={() => create(!creating)}>
+              {creating ? "收起创建表单" : "创建梦境"}
             </Button>
-          </form>
-        </details>
+          </div>
+          {creating && (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const f = e.currentTarget;
+                const data = Object.fromEntries(new FormData(f));
+                run(async () => {
+                  const x = await dev.create(data as Parameters<typeof dev.create>[0]);
+                  pick(x.id);
+                  create(false);
+                  changeRevision("");
+                  f.reset();
+                  await refresh();
+                });
+              }}
+            >
+              {Object.entries({
+                title: "名称",
+                slug: "路由短名",
+                summary: "简介",
+                category: "类型",
+                source: forge ? "源码仓库" : "公开 GitHub 仓库地址",
+              }).map(([k, v]) => (
+                <Field key={k} label={v}>
+                  <Input
+                    name={k}
+                    required
+                    type="text"
+                    placeholder={
+                      k === "source" && forge ? "公开 GitHub 地址或 forgejo:作者/仓库名" : undefined
+                    }
+                  />
+                </Field>
+              ))}
+              <Button type="submit" appearance="primary">
+                创建项目
+              </Button>
+            </form>
+          )}
+        </div>
       )}
       {project && (
         <>

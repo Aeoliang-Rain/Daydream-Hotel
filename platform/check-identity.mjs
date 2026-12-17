@@ -22,6 +22,11 @@ const auth = `${base}oidc/authorize`;
 let open = false;
 let consumed = false;
 let attempts = 0;
+const mfa = id();
+const transaction = id();
+const address = id();
+const hash = id();
+let scenario = "";
 const fixture = createServer(async (req, res) => {
   assert.equal(req.headers.host, new URL(origin).host);
   assert.equal(req.headers["x-identity-key"], undefined);
@@ -71,10 +76,63 @@ const fixture = createServer(async (req, res) => {
     res.statusCode = open || path === "users/request_reset" ? 202 : 403;
     return res.end();
   }
+  if (path === "users/otp_start") {
+    assert.deepEqual(data, { purpose: { Login: mfa }, otp_id: address });
+    return res.end(
+      JSON.stringify({
+        code: transaction,
+        exp: Math.floor(Date.now() / 1000) + (scenario === "expired" ? -2 : 100),
+      }),
+    );
+  }
+  if (path === "users/otp_finish") {
+    assert.deepEqual(data, { code: transaction, otp_code: "123456" });
+    res.statusCode = 202;
+    return res.end(JSON.stringify({ loc: `${redirect}?code=ok&state=wrong` }));
+  }
+  if (path === "users/webauthn_start") {
+    assert.deepEqual(data, { purpose: { Login: mfa } });
+    return res.end(
+      JSON.stringify({ code: transaction, rcr: { publicKey: { challenge: id() } }, exp: 90 }),
+    );
+  }
+  if (path === "users/webauthn_finish") {
+    assert.equal(data.code, transaction);
+    assert.equal(data.data.type, "public-key");
+    res.statusCode = 403;
+    return res.end();
+  }
   assert.equal(path, "oidc/authorize");
   assert.equal(data.state, state);
   assert.equal(data.redirect_uri, redirect);
   assert.equal(data.code_challenge_method, "S256");
+  if (scenario === "ask") {
+    res.statusCode = 400;
+    return res.end(
+      JSON.stringify({
+        error: "consent_required",
+        message: JSON.stringify({
+          content_hash: hash,
+          source: "local",
+          default_scopes: ["openid"],
+          scopes: [{ name: "openid" }],
+        }),
+      }),
+    );
+  }
+  if (scenario === "accepted") {
+    assert.deepEqual(data.consent, { accepted_scopes: ["openid"], content_hash: hash });
+    res.statusCode = 400;
+    return res.end();
+  }
+  if (scenario) {
+    return res.end(
+      JSON.stringify([
+        { code: mfa, active_otps: [{ otp_id: address, otp_kind: "email" }] },
+        { code: mfa, exp: 90 },
+      ]),
+    );
+  }
   attempts++;
   if (attempts === 1) res.statusCode = 400;
   if (attempts === 2) res.statusCode = 200;
@@ -202,6 +260,45 @@ try {
     403,
   );
   assert.equal((await post(auth, { ...form, redirect_uri: redirect })).status, 403);
+  const factor = (action, id, extra) => post(`${ui}factor`, { action, id, ...extra });
+  scenario = "ask";
+  const consent = (await post(auth, form)).json();
+  assert.equal(consent.result, "consent");
+  assert(!JSON.stringify(consent).includes(hash));
+  assert.equal(
+    (await post(auth, { ...form, email: "other@example.test", consent: consent.id })).status,
+    409,
+  );
+  const accepted = (await post(auth, form)).json().id;
+  scenario = "accepted";
+  assert.equal((await post(auth, { ...form, consent: accepted })).json().result, "rejected");
+  assert.equal((await post(auth, { ...form, consent: accepted })).status, 409);
+  for (const mode of ["expired", "cancel", "email", "passkey"]) {
+    scenario = mode;
+    const offered = await post(auth, form);
+    assert(![address, transaction, mfa, user].some((s) => offered.text.includes(s)));
+    const [email, passkey] = offered.json().options;
+    assert.equal((await factor("start", address)).status, 409);
+    if (mode === "cancel") {
+      await factor("cancel", email.id);
+      assert.equal((await factor("start", email.id)).status, 409);
+      continue;
+    }
+    const start = await factor("start", mode === "passkey" ? passkey.id : email.id);
+    if (mode === "expired") {
+      assert.equal(start.status, 409);
+      continue;
+    }
+    assert.equal((await factor("start", email.id)).status, 409);
+    assert(!start.text.includes(transaction));
+    const attempt = start.json().id;
+    if (mode === "email") assert.equal((await factor("resend", attempt)).status, 429);
+    const input =
+      mode === "email" ? { otp: "123456" } : { assertion: { type: "public-key", response: {} } };
+    assert.equal((await factor("finish", attempt, input)).status, 403);
+    assert.equal((await factor("finish", attempt, input)).status, 409);
+  }
+  scenario = "";
   assert.equal((await post(auth, form)).json().result, "rejected");
   assert.equal((await post(auth, form)).json().result, "provider");
   assert.equal((await post(auth, form)).status, 403);
@@ -210,7 +307,7 @@ try {
   assert.equal((await call("/private/finish", "POST", { handle }, privateHeaders)).status, 204);
   assert.equal((await get(`${ui}access.css`)).status, 403);
   console.log(
-    "Identity UI: binding, consent boundary, private session, mail and reset, cancellation OK",
+    "Identity UI: binding, consent, OTP, passkeys, replay, private session, mail and reset, cancellation OK",
   );
 } finally {
   clearTimeout(watchdog);

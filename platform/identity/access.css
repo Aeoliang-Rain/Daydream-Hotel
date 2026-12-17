@@ -252,3 +252,30 @@ input::placeholder {
   color: var(--second);
   opacity: 1;
 }
+
+#terms {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10rem;
+  overflow: auto;
+}
+.agreement {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+#accept {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  margin: 0;
+}
+#choices .more {
+  display: block;
+  margin-top: 12px;
+}
+#digits {
+  letter-spacing: .2em;
+}

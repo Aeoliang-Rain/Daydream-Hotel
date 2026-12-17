@@ -1,6 +1,8 @@
 //! Private authentication origin. Nothing on this origin is served to the
 //! business application. Session identifiers and CSRF values stay in Rust.
 use super::*;
+#[path = "factor.rs"]
+mod factor;
 pub(super) const ROOT: &str = "/auth/v1/hotel/";
 const PROVIDER: &str = "/auth/v1/hotel/provider";
 const POW: &str = "/auth/v1/pow";
@@ -11,7 +13,7 @@ const SET_PASSWORD: &str = "/auth/v1/hotel/password";
 pub(super) fn action(path: &str) -> bool {
     matches!(
         path,
-        PROVIDER | REGISTRATION | RESET | CONFIRM | SET_PASSWORD
+        PROVIDER | REGISTRATION | RESET | CONFIRM | SET_PASSWORD | factor::FACTOR
     )
 }
 const SESSION: &str = "/auth/v1/oidc/session";
@@ -20,6 +22,7 @@ const WORKER_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-
 #[derive(Default)]
 pub(super) struct Screen {
     provider: bool,
+    factor: factor::Stage,
     reset: Option<Reset>,
     csrf: Option<HeaderValue>,
 }
@@ -63,6 +66,7 @@ struct Credentials {
     email: String,
     password: String,
     pow: String,
+    consent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -394,13 +398,19 @@ pub(super) async fn handle(
     if path == PROVIDER {
         ui.reset = None;
         ui.provider = true;
+        ui.factor = factor::Stage::default();
         ui.csrf = None;
         return Ok(answer(StatusCode::OK, "provider"));
     }
     if ui.csrf.is_none() {
         return Err(deny());
     }
+    if path == factor::FACTOR {
+        check(h, "content-type", "application/json")?;
+        return factor::run(g, l, h, &mut ui, body).await;
+    }
     if matches!(path, CONFIRM | SET_PASSWORD) {
+        ui.factor = factor::Stage::default();
         check(h, "content-type", "application/json")?;
         return if path == CONFIRM {
             verify_link(g, l, h, body, &mut ui).await
@@ -409,12 +419,12 @@ pub(super) async fn handle(
         };
     }
     ui.reset = None;
-    let token = ui.csrf.as_ref().ok_or_else(deny)?;
+    let token = ui.csrf.clone().ok_or_else(deny)?;
     if path == POW {
         if !body.is_empty() {
             return Err(deny());
         }
-        let r = send(g, l, Method::POST, POW, h, None, Some(token)).await?;
+        let r = send(g, l, Method::POST, POW, h, None, Some(&token)).await?;
         if r.status() == StatusCode::TOO_MANY_REQUESTS {
             return Ok(answer(r.status(), "limited"));
         }
@@ -452,7 +462,7 @@ pub(super) async fn handle(
             }
             "/auth/v1/users/request_reset"
         };
-        let r = send(g, l, Method::POST, endpoint, h, Some(request), Some(token)).await?;
+        let r = send(g, l, Method::POST, endpoint, h, Some(request), Some(&token)).await?;
         return Ok(match r.status() {
             StatusCode::TOO_MANY_REQUESTS => answer(StatusCode::TOO_MANY_REQUESTS, "limited"),
             StatusCode::FORBIDDEN | StatusCode::NOT_FOUND if path == REGISTRATION => {
@@ -484,6 +494,8 @@ pub(super) async fn handle(
     let original = allowed_url(g, &l.authorize)?;
     let mut payload =
         json!({"email":input.email,"password":input.password,"pow":input.pow,"scopes":["openid"]});
+    ui.factor
+        .attach(&mut payload, &input.email, input.consent.as_deref())?;
     for (k, v) in original.query_pairs() {
         match k.as_ref() {
             "state"
@@ -497,7 +509,7 @@ pub(super) async fn handle(
             _ => return Err(deny()),
         }
     }
-    let r = send(g, l, Method::POST, AUTH, h, Some(payload), Some(token)).await?;
+    let r = send(g, l, Method::POST, AUTH, h, Some(payload), Some(&token)).await?;
     let status = r.status();
     if l.expires <= now() {
         return Err(deny());
@@ -509,31 +521,33 @@ pub(super) async fn handle(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(deny)?;
-            callback(&original, &l.callback, dest)?;
-            ui.csrf = None;
-            Ok(Some(
-                (status, Json(json!({"result":"return","callback":dest}))).into_response(),
-            ))
+            factor::complete(l, g, &mut ui, dest)
+        }
+        StatusCode::OK => {
+            let data = limited(r, 65536).await?;
+            if let Ok(v) = serde_json::from_slice(&data) {
+                ui.factor.offer(&v)
+            } else {
+                Ok(answer(StatusCode::CONFLICT, "provider"))
+            }
         }
         StatusCode::TOO_MANY_REQUESTS => Ok(answer(status, "limited")),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(answer(status, "rejected")),
         StatusCode::BAD_REQUEST => {
             let data = limited(r, 65536).await?;
-            let consent = serde_json::from_slice::<serde_json::Value>(&data)
-                .ok()
-                .is_some_and(|v| {
-                    v.get("error").and_then(|e| e.as_str()) == Some("ConsentRequired")
-                });
-            if consent {
-                Ok(answer(StatusCode::CONFLICT, "provider"))
+            let parsed = serde_json::from_slice::<serde_json::Value>(&data).unwrap_or_default();
+            if matches!(
+                parsed["error"].as_str(),
+                Some("ConsentRequired" | "consent_required")
+            ) {
+                ui.factor.consent(&parsed, input.email)
             } else {
                 Ok(answer(StatusCode::BAD_REQUEST, "rejected"))
             }
         }
-        StatusCode::OK
-        | StatusCode::RESET_CONTENT
-        | StatusCode::PARTIAL_CONTENT
-        | StatusCode::NOT_ACCEPTABLE => Ok(answer(StatusCode::CONFLICT, "provider")),
+        StatusCode::RESET_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_ACCEPTABLE => {
+            Ok(answer(StatusCode::CONFLICT, "provider"))
+        }
         _ => Err(unavailable()),
     }
 }

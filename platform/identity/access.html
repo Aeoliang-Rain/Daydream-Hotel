@@ -37,6 +37,16 @@
 <div class="row"><label for="password">密码</label><button type="button" class="link" id="forgot">忘记密码</button></div>
 <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
 </div>
+<div id="choices" hidden></div>
+<div id="code" hidden>
+<label for="digits">邮箱验证码</label>
+<input id="digits" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="20" pattern="[0-9]{6,8}" spellcheck="false">
+<button class="link" type="button" id="resend" hidden>重新发送</button>
+</div>
+<div id="consent" hidden>
+<p id="terms"></p>
+<label class="agreement"><input type="checkbox" id="accept">我同意授予上述权限</label>
+</div>
 <button id="submit" class="primary" disabled>登录</button>
 <p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
 <noscript>请启用 JavaScript，以便在独立窗口完成登录。</noscript>
