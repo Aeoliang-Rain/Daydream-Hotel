@@ -14,15 +14,17 @@ import {
 import { useEffect, useState } from "react";
 import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
 import { rpc } from "./connection";
+import { type Opened, Permission, supported } from "./runtime";
 const api = client(rpc);
 type Props = {
+  show: (id: string, value: Opened | null) => void;
   account: Account;
   onAccount: (a: Account) => void;
   run: (f: () => Promise<unknown>) => void;
   lobby: boolean;
   visit: () => void;
 };
-export function Dreams({ account, onAccount, run, lobby, visit }: Props) {
+export function Dreams({ show, account, onAccount, run, lobby, visit }: Props) {
   const [items, set] = useState<Listing[]>([]);
   const [filter, search] = useState("");
   const [cat, choose] = useState("");
@@ -99,6 +101,8 @@ export function Dreams({ account, onAccount, run, lobby, visit }: Props) {
           <span>
             <strong>{x.title}</strong>
             <small>{x.summary}</small>
+            {!supported(x) && <small>当前设备暂不支持打开</small>}
+            {lobby && rank === "在线榜" && x.online > 0 && <small>{x.online} 人在线</small>}
             <small>
               {x.category} · {x.rating ? `${x.rating} 分` : "暂无评分"}
             </small>
@@ -129,7 +133,7 @@ export function Dreams({ account, onAccount, run, lobby, visit }: Props) {
   const categories = Array.from(new Set(items.map((x) => x.category))).sort();
   const ranked =
     rank === "在线榜"
-      ? []
+      ? visible.filter((x) => x.online > 0).sort((a, b) => b.online - a.online)
       : visible
           .filter((x) => (rank === "使用榜" ? x.uses : x.rating))
           .sort((a, b) =>
@@ -163,7 +167,7 @@ export function Dreams({ account, onAccount, run, lobby, visit }: Props) {
           复制梦境链接
         </Button>
         <output>{notice}</output>
-        <p>此版本仅支持查看详情、收藏和评论，尚未接入受信任的梦境运行环境。</p>
+        <Permission entry={full} show={(v) => show(full.id, v)} run={run} />
         <form
           className="stack"
           onSubmit={(e) => {
@@ -290,7 +294,7 @@ export function Dreams({ account, onAccount, run, lobby, visit }: Props) {
           </TabList>
           <div className="cards">{ranked.slice(0, 3).map(card)}</div>
           {!ranked.length && (
-            <small>{rank === "在线榜" ? "暂未接入实时在线数据。" : "暂无排名。"}</small>
+            <small>{rank === "在线榜" ? "最近 90 秒暂无在线旅者。" : "暂无排名。"}</small>
           )}
           <h2>新梦境</h2>
           <div className="cards">{visible.map(card)}</div>

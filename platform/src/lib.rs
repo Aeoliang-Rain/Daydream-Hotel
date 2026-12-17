@@ -11,6 +11,7 @@ use std::{
     env,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub mod builder;
 pub mod client;
 pub mod history;
 pub mod hotel;

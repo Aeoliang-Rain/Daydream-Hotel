@@ -27,7 +27,7 @@ import {
   WeatherMoonRegular,
   WeatherSunnyRegular,
 } from "@fluentui/react-icons";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { type Account, type Listing, client } from "../../../platform/sdk/src/client";
 import { type Build, type Project, developer } from "../../../platform/sdk/src/developer";
@@ -39,9 +39,13 @@ import { NativeEntry } from "./native";
 import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
+import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
 
+const Inspector = import.meta.env.DEV
+  ? lazy(() => import("./inspect").then((m) => ({ default: m.Inspector })))
+  : null;
 const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "白日梦酒店后台" };
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
@@ -225,6 +229,7 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
   const [jobs, list] = useState<Build[]>([]);
   const [id, pick] = useState("");
   const [policy, choose] = useState("compatible");
+  const [deadline, until] = useState("");
   const refresh = useCallback(async () => {
     const [p, b] = await Promise.all([dev.projects(), dev.jobs()]);
     set(p);
@@ -306,9 +311,19 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
             <Field label="更新策略">
               <Select value={policy} onChange={(e) => choose(e.target.value)}>
                 <option value="compatible">兼容更新</option>
+                <option value="deadline">限期更新</option>
                 <option value="force">强制更新</option>
                 <option value="revoke">紧急撤销当前版本</option>
               </Select>
+            </Field>
+          )}
+          {!debug && policy === "deadline" && (
+            <Field label="请在此时间前更新（本地时间）">
+              <Input
+                type="datetime-local"
+                value={deadline}
+                onChange={(e) => until(e.target.value)}
+              />
             </Field>
           )}
           {jobs
@@ -319,6 +334,7 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
                 <p>{j.status}</p>
                 {j.status === "verified" && j.digest && !debug && (
                   <Button
+                    disabled={policy === "deadline" && !(Date.parse(deadline) > Date.now())}
                     onClick={async () => {
                       if (
                         await ask(
@@ -330,7 +346,10 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
                             id,
                             j.digest!,
                             project.current_digest,
-                            policy as "compatible" | "force" | "revoke",
+                            policy as "compatible" | "force" | "revoke" | "deadline",
+                            policy === "deadline"
+                              ? Math.floor(Date.parse(deadline) / 1000)
+                              : undefined,
                           );
                           await refresh();
                         });
@@ -606,6 +625,11 @@ function Hotel() {
       data-layout={layout}
       className="sky"
     >
+      {Inspector && sim?.get("inspect") === "1" && (
+        <Suspense>
+          <Inspector />
+        </Suspense>
+      )}
       {!me ? (
         <main className="arrival">
           <Background night={night} motion={!seen ? "pause" : motion} />
@@ -662,67 +686,72 @@ function Hotel() {
           </div>
         </main>
       ) : (
-        <div className={`shell ${small ? "mini" : ""}`}>
-          <nav aria-label="主导航" className="rail">
-            <button
-              className="mark"
-              type="button"
-              aria-label="星轨云鲸，收放侧栏"
-              aria-expanded={!small}
-              onClick={() => shrink(!mini)}
-            >
-              <img src={logo} alt="" />
-              <span>{title}</span>
-            </button>
-            {button.map((v, i) => (
-              <button
-                type="button"
-                key={v}
-                aria-label={v}
-                title={v}
-                aria-current={page === i ? "page" : undefined}
-                onClick={() => {
-                  set("");
-                  go(i);
-                }}
-              >
-                {icons[i]}
-                <span>{v}</span>
-              </button>
-            ))}
-          </nav>
-          <main key={page} className="content">
-            <header>
-              <h1>{button[page]}</h1>
-            </header>
-            {msg && <p role="alert">{msg}</p>}
-            {page === button.length - 1 ? (
-              <Settings
-                account={me}
-                appearance={appearance}
-                logout={() =>
-                  run(async () => {
-                    await post("logout");
-                    go(0);
-                    identify(null);
-                  })
-                }
-              />
-            ) : product === "studio" ? (
-              <Creator debug={page === 1} run={run} />
-            ) : product === "admin" ? (
-              <Admin run={run} />
-            ) : (
-              <Dreams
-                account={me}
-                onAccount={identify}
-                run={run}
-                lobby={page === 1}
-                visit={() => go(1)}
-              />
-            )}
-          </main>
-        </div>
+        <Workspace key={me.instance + me.id} layout={layout} width={width}>
+          {(show) => (
+            <div className={`shell ${small ? "mini" : ""}`}>
+              <nav aria-label="主导航" className="rail">
+                <button
+                  className="mark"
+                  type="button"
+                  aria-label="星轨云鲸，收放侧栏"
+                  aria-expanded={!small}
+                  onClick={() => shrink(!mini)}
+                >
+                  <img src={logo} alt="" />
+                  <span>{title}</span>
+                </button>
+                {button.map((v, i) => (
+                  <button
+                    type="button"
+                    key={v}
+                    aria-label={v}
+                    title={v}
+                    aria-current={page === i ? "page" : undefined}
+                    onClick={() => {
+                      set("");
+                      go(i);
+                    }}
+                  >
+                    {icons[i]}
+                    <span>{v}</span>
+                  </button>
+                ))}
+              </nav>
+              <main key={page} className="content">
+                <header>
+                  <h1>{button[page]}</h1>
+                </header>
+                {msg && <p role="alert">{msg}</p>}
+                {page === button.length - 1 ? (
+                  <Settings
+                    account={me}
+                    appearance={appearance}
+                    logout={() =>
+                      run(async () => {
+                        await post("logout");
+                        go(0);
+                        identify(null);
+                      })
+                    }
+                  />
+                ) : product === "studio" ? (
+                  <Creator debug={page === 1} run={run} />
+                ) : product === "admin" ? (
+                  <Admin run={run} />
+                ) : (
+                  <Dreams
+                    show={show}
+                    account={me}
+                    onAccount={identify}
+                    run={run}
+                    lobby={page === 1}
+                    visit={() => go(1)}
+                  />
+                )}
+              </main>
+            </div>
+          )}
+        </Workspace>
       )}
     </FluentProvider>
   );

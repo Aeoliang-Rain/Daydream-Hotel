@@ -11,6 +11,7 @@ use tokio_postgres::{NoTls, Transaction};
 use uuid::Uuid;
 struct Hotel {
     pool: Pool,
+    trusted: Option<Vec<u8>>,
     instance: Uuid,
     keys: [String; 3],
 }
@@ -67,7 +68,10 @@ pub async fn start() {
     for (i, key) in keys.iter().enumerate() {
         assert!(key.is_empty() || (key.len() >= 32 && !keys[..i].contains(key)))
     }
+    let trusted = builder::trust();
+    builder::start(pool.clone(), instance, trusted.as_deref());
     let state = Arc::new(Hotel {
+        trusted,
         pool,
         instance,
         keys,
@@ -151,7 +155,7 @@ async fn api(
     let result=match cmd{
  "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
- let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'manifest',e.manifest,'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM grants_v2 WHERE dream_id=d.id AND cap='open')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[]).await?;
+ let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'manifest',jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[]).await?;
  list(items)},
  "favorites" if product=="traveler"=>{
  let ids:Vec<Uuid>=serde_json::from_value(data["ids"].clone()).map_err(|_|Fault(400,"INVALID_ID"))?;
@@ -167,14 +171,15 @@ async fn api(
  "reviews"=>list(t.query("SELECT jsonb_build_object('text',body,'score',score) FROM review WHERE dream_id=$1 ORDER BY traveler_id LIMIT 100",&[&id(data,"dream")?]).await?),
  "projects" if studio=>list(t.query("SELECT to_jsonb(d) FROM dream d WHERE owner_id=$1 ORDER BY created DESC",&[&uid]).await?),
  "create" if studio=>{
- let slug=field(data,"slug",50)?;let repo=field(data,"source",512)?;let u=web_url(repo)?;
- if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')||u.scheme()!="https"||u.host_str()!=Some("github.com")||u.port().is_some()||u.path().trim_matches('/').split('/').count()!=2{return Err(Fault(400,"INVALID_SOURCE"))}
+ let slug=field(data,"slug",50)?;let repo=field(data,"source",512)?;builder::validate_source(repo)?;
+ if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'){return Err(Fault(400,"INVALID_SOURCE"))}
  let row=t.query_one("INSERT INTO dream(owner_id,slug,title,about,category,source) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",&[&uid,&slug,&field(data,"title",90)?,&field(data,"summary",500)?,&field(data,"category",48)?,&repo]).await?;
  json!({"id":row.get::<_,Uuid>(0)})},
  "queue" if studio=>{
  let revision=field(data,"revision",64)?;
  if !matches!(revision.len(),40|64)||!hash(revision){return Err(Fault(400,"INVALID_COMMIT"))}
- let row=t.query_opt("INSERT INTO build_job(dream_id,revision) SELECT id,$2 FROM dream WHERE id=$1 AND owner_id=$3 RETURNING id",&[&id(data,"dream")?,&revision,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
+ if t.query_one("SELECT count(*) FROM build_job j JOIN dream d ON d.id=j.dream_id WHERE d.owner_id=$1 AND j.status IN ('queued','building')",&[&uid]).await?.get::<_,i64>(0)>=10{return Err(Fault(429,"QUEUE_LIMIT"))}
+ let row=t.query_opt("INSERT INTO build_job(dream_id,revision) SELECT id,$2 FROM dream WHERE id=$1 AND owner_id=$3 ON CONFLICT(dream_id,revision) DO UPDATE SET status='queued',created=now() WHERE build_job.status='unavailable' RETURNING id",&[&id(data,"dream")?,&revision,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
  json!({"id":row.get::<_,Uuid>(0)})},
  "jobs" if studio=>list(t.query("SELECT to_jsonb(j) FROM build_job j JOIN dream d ON j.dream_id=d.id WHERE owner_id=$1 ORDER BY j.created DESC LIMIT 100",&[&uid]).await?),
  "publish" if studio=>{
@@ -183,6 +188,7 @@ async fn api(
  let old:Option<String>=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
  if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
  if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk IN (3,4)",&[&dream,&h]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
+ builder::verify(&t,s.trusted.as_deref(),s.instance,dream,h).await?;
  if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
  t.execute("UPDATE edition SET until_time=to_timestamp($3::bigint::double precision),revoked=revoked OR $4 WHERE dream_id=$1 AND digest=$2",&[&dream,&old,&until,&(data["policy"]=="revoke")]).await?;
@@ -201,7 +207,9 @@ async fn api(
  if !matches!(cap,"open"|"read"|"write"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
  if cmd=="grant"{t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "read"|"write"|"delete"|"check" if product=="traveler"=>run(&t,uid,cmd,data).await?,
+ "open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
+ "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
+ "close" if product=="traveler"=>{t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
  _=>return Err(Fault(403,"DENIED"))
  };
     if matches!(
@@ -221,7 +229,7 @@ async fn api(
 fn list(rows: Vec<tokio_postgres::Row>) -> Value {
     Value::Array(rows.into_iter().map(|r| r.get(0)).collect())
 }
-async fn run(t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Value> {
+async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Value> {
     let app = id(data, "dream")?;
     let h = field(data, "digest", 64)?;
     t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
@@ -236,6 +244,7 @@ async fn run(t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Val
     if data["version"] != row.get::<_, String>(0) || data["sdk"] != row.get::<_, i32>(1) {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
+    let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
     let current: String = row.get(4);
     let state = if current == h {
         "CURRENT"
@@ -244,7 +253,21 @@ async fn run(t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value) -> Res<Val
     };
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
-    if cmd != "check" {
+    if matches!(cmd, "open" | "check") {
+        if t.query_opt(
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
+            &[&uid, &app],
+        )
+        .await?
+        .is_none()
+        {
+            return Err(Fault(403, "DENIED"));
+        }
+        if cmd == "open" {
+            value = manifest;
+        }
+        t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
+    } else {
         if data["epoch"] != epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }

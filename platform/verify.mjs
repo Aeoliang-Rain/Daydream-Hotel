@@ -19,7 +19,10 @@ assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl)
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
 const binaries = resolve(process.argv[2]);
 const children = [];
-const app = "http://127.0.0.1:48543";
+const preview = process.argv[3] === "--preview";
+const app = preview ? "http://127.0.0.1:5173" : "http://127.0.0.1:48543";
+const backend = preview ? "http://127.0.0.1:4931" : app;
+let vite;
 const hotel = "http://127.0.0.1:48541";
 const issuer = "http://127.0.0.1:48542";
 const db = new pg.Client({ connectionString: dbUrl });
@@ -27,10 +30,24 @@ const instance = uuid();
 const keys = Object.fromEntries(
   ["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
 );
+const builder = generateKeyPairSync("ed25519");
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const enc = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
 let auth;
 const oidc = createServer(async (req, res) => {
+  if (preview && req.url.startsWith("/auth?")) {
+    const params = new URL(req.url, issuer).searchParams;
+    if (
+      params.get("redirect_uri") !== `${app}/client/callback` ||
+      params.get("client_id") !== "demo"
+    )
+      return res.writeHead(400).end();
+    auth = params;
+    const back = new URL("/client/callback", app);
+    back.searchParams.set("state", auth.get("state"));
+    back.searchParams.set("code", "synthetic");
+    return res.writeHead(303, { location: back.href }).end();
+  }
   if (req.url === "/jwks")
     return res.end(
       JSON.stringify({
@@ -65,7 +82,15 @@ const oidc = createServer(async (req, res) => {
 async function run(name, bind, env, health) {
   const child = spawn(join(binaries, name + (process.platform === "win32" ? ".exe" : "")), [], {
     cwd: root,
-    env: { ...process.env, HOTEL_ID: instance, HOTEL_BIND: bind.slice(7), ...env },
+    env: {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TMP: root,
+      TEMP: root,
+      HOTEL_ID: instance,
+      HOTEL_BIND: bind.slice(7),
+      ...env,
+    },
     stdio: "inherit",
     windowsHide: true,
   });
@@ -119,6 +144,7 @@ try {
     {
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
+      BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
       KEY_STUDIO: keys.studio,
       KEY_TRAVELER: keys.traveler,
     },
@@ -141,16 +167,33 @@ try {
     },
     "studio",
   );
-  const digest = "f".repeat(64);
+  const manifest = {
+    books: [{ author: "作者", title: "书" }],
+    format: "daydream.library/1",
+    sdk: 4,
+    version: "1.0.0",
+  };
+  const digest = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
   const revision = "a".repeat(40);
   const version = "1.0.0";
   await rpc("queue", { dream, revision }, "studio");
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
   await db.query(
-    "insert into edition(dream_id,digest,version,revision,sdk,manifest) values($1,$2,$3,$4,4,'{}')",
-    [dream, digest, version, revision],
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
+    [dream, digest, version, revision, manifest, Buffer.alloc(64)],
   );
   await db.query("update build_job set status='verified',digest=$1", [digest]);
+  await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
+  const signature = sign(
+    null,
+    Buffer.from(
+      ["ddh-library-v1", instance, dream, revision, "https://github.com/example/book", digest].join(
+        "\n",
+      ),
+    ),
+    builder.privateKey,
+  );
+  await db.query("update edition set signature=$1 where dream_id=$2", [signature, dream]);
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
   assert.equal((await rpc("catalog")).length, 1);
   await rpc("favorites", { ids: [dream], revision: 0 });
@@ -170,6 +213,15 @@ try {
   };
   await rpc("write", data, "traveler", 403);
   for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  assert.deepEqual((await rpc("open", data)).result, manifest);
+  assert.equal((await rpc("catalog"))[0].online, 1);
+  await rpc("revoke", { dream, cap: "open" });
+  await rpc("open", data, "traveler", 403);
+  await rpc("read", data, "traveler", 403);
+  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  await db.query("update edition set manifest='{}'");
+  await rpc("read", data, "traveler", 400);
+  await db.query("update edition set manifest=$1", [manifest]);
   const r = await rpc("write", data);
   assert.deepEqual(await rpc("write", data), r);
   await rpc("write", { ...data, value: "X" }, "traveler", 409);
@@ -197,7 +249,7 @@ try {
   writeFileSync(join(root, "index.html"), '<html data-product="traveler"></html>');
   await run(
     "traveler",
-    app,
+    backend,
     {
       ENABLE_WEB: "1",
       CLIENT_KEY: keys.traveler,
@@ -213,41 +265,63 @@ try {
     },
     "/client/info",
   );
-  const post = (cmd, cookie = "", origin = app) =>
-    fetch(`${app}/client/${cmd}`, {
-      method: "POST",
-      headers: { cookie, origin, "x-daydream": "4", "content-type": "application/json" },
-      body: JSON.stringify({ command: "me", subject: "bob" }),
+  if (preview) {
+    await db.query("update edition set revoked=false");
+    await rpc("revoke", { dream, cap: "open" });
+    const { createRequire } = await import("node:module");
+    const web = createRequire(new URL("../apps/web/package.json", import.meta.url));
+    const { createServer } = await import("node:url").then(
+      (m) => import(m.pathToFileURL(web.resolve("vite")).href),
+    );
+    process.env.VITE_PRODUCT = "traveler";
+    vite = await createServer({
+      configFile: resolve("apps/web/v2/vite.config.mjs"),
+      server: { port: 5173, strictPort: true, host: "127.0.0.1" },
     });
-  assert.equal((await post("login", "", "https://other.invalid")).status, 403);
-  const native = async (port) =>
-    fetch(`${app}/client/login`, {
-      method: "POST",
-      headers: { origin: app, "x-daydream": "4", "x-loopback-port": port },
-    });
-  assert.equal((await native("80")).status, 400);
-  const options = new URL((await (await native("50001")).json()).authorize).searchParams;
-  assert.equal(options.get("redirect_uri"), "http://127.0.0.1:50001/client/callback");
-  assert.equal(options.get("client_id"), "desktop");
-  const login = await post("login");
-  auth = new URL((await login.json()).authorize).searchParams;
-  const cookie = login.headers.getSetCookie()[0].split(";")[0];
-  const cb = () =>
-    fetch(`${app}/client/callback?state=${auth.get("state")}&code=synthetic`, {
-      redirect: "manual",
-      headers: { cookie },
-    });
-  const result = await cb();
-  assert.equal(result.status, 303);
-  assert.equal((await cb()).status, 401);
-  const session = result.headers.getSetCookie()[0].split(";")[0];
-  assert.equal((await (await post("rpc", session)).json()).name, "旅者");
-  assert.equal((await post("logout", session)).status, 200);
-  assert.equal((await post("rpc", session)).status, 401);
-  console.log(
-    "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",
-  );
+    await vite.listen();
+    console.log(
+      "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/?inspect=1 · press Enter to stop",
+    );
+    await once(process.stdin, "data");
+    process.stdin.destroy();
+  } else {
+    const post = (cmd, cookie = "", origin = app) =>
+      fetch(`${app}/client/${cmd}`, {
+        method: "POST",
+        headers: { cookie, origin, "x-daydream": "4", "content-type": "application/json" },
+        body: JSON.stringify({ command: "me", subject: "bob" }),
+      });
+    assert.equal((await post("login", "", "https://other.invalid")).status, 403);
+    const native = async (port) =>
+      fetch(`${app}/client/login`, {
+        method: "POST",
+        headers: { origin: app, "x-daydream": "4", "x-loopback-port": port },
+      });
+    assert.equal((await native("80")).status, 400);
+    const options = new URL((await (await native("50001")).json()).authorize).searchParams;
+    assert.equal(options.get("redirect_uri"), "http://127.0.0.1:50001/client/callback");
+    assert.equal(options.get("client_id"), "desktop");
+    const login = await post("login");
+    auth = new URL((await login.json()).authorize).searchParams;
+    const cookie = login.headers.getSetCookie()[0].split(";")[0];
+    const cb = () =>
+      fetch(`${app}/client/callback?state=${auth.get("state")}&code=synthetic`, {
+        redirect: "manual",
+        headers: { cookie },
+      });
+    const result = await cb();
+    assert.equal(result.status, 303);
+    assert.equal((await cb()).status, 401);
+    const session = result.headers.getSetCookie()[0].split(";")[0];
+    assert.equal((await (await post("rpc", session)).json()).name, "旅者");
+    assert.equal((await post("logout", session)).status, 200);
+    assert.equal((await post("rpc", session)).status, 401);
+    console.log(
+      "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",
+    );
+  }
 } finally {
+  if (vite) await vite.close();
   for (const child of children.reverse())
     if (child.exitCode === null) {
       child.kill();

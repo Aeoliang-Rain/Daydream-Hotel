@@ -1,0 +1,10 @@
+{
+  "format": "daydream.library/1",
+  "version": "1.0.0",
+  "sdk": 4,
+  "books": [
+    { "title": "海底两万里", "author": "儒勒·凡尔纳" },
+    { "title": "银河铁道之夜", "author": "宫泽贤治" },
+    { "title": "小王子", "author": "安托万·德·圣埃克苏佩里" }
+  ]
+}

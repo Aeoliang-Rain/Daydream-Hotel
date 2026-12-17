@@ -151,6 +151,16 @@ jobs:
           curl --proto '=https' -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
           echo "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6  $RUNNER_TEMP/gradle.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+      - name: Package isolated 2.0 candidates
+        run: bash platform/native.sh android
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-android-${{ github.run_attempt }}
+          path: |
+            platform/host/dist/*.zip
+            platform/host/dist/*.apk
+            platform/host/dist/SHA256SUMS
+          if-no-files-found: error
       - name: Test locked host and build unsigned packages
         working-directory: apps/desktop/src-tauri
         run: |
@@ -190,16 +200,6 @@ jobs:
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: apps/desktop/packages/*
-          if-no-files-found: error
-      - name: Package isolated 2.0 candidates
-        run: bash platform/native.sh android
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: platform-android-${{ github.run_attempt }}
-          path: |
-            platform/host/dist/*.zip
-            platform/host/dist/*.apk
-            platform/host/dist/SHA256SUMS
           if-no-files-found: error
       - name: Record verification receipt
         run: |

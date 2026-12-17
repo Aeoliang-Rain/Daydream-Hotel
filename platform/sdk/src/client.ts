@@ -21,6 +21,7 @@ export interface Listing {
   published: string;
   rating: number | null;
   uses: number;
+  online: number;
   manifest: Record<string, unknown>;
 }
 export async function rpc<T>(

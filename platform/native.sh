@@ -4,6 +4,8 @@ set -euo pipefail
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 target="$1"
 export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+if [[ "$target" == android ]]; then rustup target add aarch64-linux-android; fi
 export HOTEL_REVISION="$GITHUB_SHA"
 export CARGO_TARGET_DIR="$PWD/platform/host/target"
 if [[ "$target" == windows ]]; then export CARGO_TARGET_DIR="$(pwd -W)/platform/host/target"; fi
@@ -25,8 +27,9 @@ case "$target" in
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android29-clang
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
     cargo build --manifest-path platform/host/Cargo.toml --target aarch64-linux-android --lib --locked --release --offline
-    mkdir -p platform/android/app/src/main/jniLibs/arm64-v8a
-    cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libdaydream_native.so" platform/android/app/src/main/jniLibs/arm64-v8a/
+    shared="$CARGO_TARGET_DIR/aarch64-linux-android/release/libdaydream_native.so"
+    llvm-readelf --wide --dyn-symbols "$shared" > "$RUNNER_TEMP/android-exports"
+    for method in start stop; do grep -Fq "Java_org_daydream_nativeapp_HotelActivity_$method" "$RUNNER_TEMP/android-exports"; done
     ;;
   *) exit 2;;
 esac
@@ -50,8 +53,7 @@ for product in "${products[@]}"; do
       "$folder/$product.exe" --smoke
       (cd "$folder" && 7z a -tzip -mx=5 "../$name.zip" .)
     else
-      (cd platform/android && "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" --no-daemon :app:assembleRelease -Pproduct="$product" -Pchannel="$channel" -PbuildNumber="$GITHUB_RUN_NUMBER")
-      cp platform/android/app/build/outputs/apk/release/app-release-unsigned.apk "$out/$product-arm64-$version-unsigned.apk"
+      python3 platform/package-android.py "$product" "$version" "$web" "$out/$product-arm64-$version-unsigned.apk" "$shared"
     fi
   done
 done

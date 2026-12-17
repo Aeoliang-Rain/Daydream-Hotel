@@ -17,14 +17,17 @@ node --test platform/sdk/test.mjs
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
 for product in traveler studio admin; do
-  VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
+  for version in 2.0.0 2.0.0-preview; do
+  VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
   for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
   cp apps/web/v2/art/fonts/*txt "$web/"
   cp LICENSE THIRD-PARTY-NOTICES.txt "$web/"
   cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"
-  tar -C "$web" -czf "$out/$product-web-2.0.0-candidate.tar.gz" .
+  printf 'revision=%s\nproduct=%s\nversion=%s\nstatus=candidate\n' "$GITHUB_SHA" "$product" "$version" > "$web/BUILD"
+  tar -C "$web" -czf "$out/$product-web-$version-candidate.tar.gz" .
+  done
 done
 cd platform
 cargo fetch --locked

@@ -1,0 +1,23 @@
+.inspectDock {
+  position: fixed;
+  bottom: 12px;
+  right: 12px;
+  z-index: 1000;
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow8);
+  display: flex;
+  align-items: center;
+  padding: 6px;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 24px);
+  border-radius: var(--borderRadiusLarge);
+}
+.inspectDock input {
+  min-width: 0;
+  max-width: 14rem;
+}
+[data-picked] {
+  outline: 3px solid var(--colorBrandStroke1);
+  outline-offset: 2px;
+}
