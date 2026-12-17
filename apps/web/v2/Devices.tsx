@@ -21,7 +21,7 @@ import "./devices.css";
 
 function errorText(e: unknown) {
   const messages: Record<string, string> = {
-    DEVICE_UNAVAILABLE: "当前环境无法安全保存设备身份。请使用受信任的浏览器和安全连接。",
+    DEVICE_UNAVAILABLE: "无法安全读写设备身份。请检查本机安全存储、剩余空间和连接。",
     DEVICE_CHANGED: "当前旅者或本机身份已发生变化。请刷新后再操作。",
     STALE_DEVICE_STATE: "本次确认已失效。请刷新，重新核对设备。",
     LAST_TRUSTED_DEVICE: "请先批准另一台设备，才能撤销最后一台可信设备。",
@@ -70,7 +70,7 @@ export function Devices({ account }: { account: Account }) {
   const refresh = useCallback(async () => {
     assertAccount(account);
     const { devices } = await rpc<{ devices: Entry[] }>("devices");
-    const here = native ? null : await status(account);
+    const here = await status(account);
     const hash = here ? await fingerprint(here.device) : "";
     for (const row of devices) {
       if ((await fingerprint(row.device)) !== row.fingerprint) throw Error("DEVICE_CHANGED");
@@ -116,105 +116,105 @@ export function Devices({ account }: { account: Account }) {
         </Button>
       </div>
       <p>设备身份用于端到端加密，与登录验证方式分开管理。核对时请在两台设备上逐组比对完整指纹。</p>
-      {native ? (
-        <p>本机安全存储接入前仅可查看设备。请在已登记的浏览器中核验。</p>
-      ) : (
-        loaded && (
-          <div className="deviceEntry">
-            <h3>
-              {trusted
-                ? "本机已受信任"
-                : local
-                  ? "本机等待核验"
-                  : current
-                    ? "本机尚未获得信任"
+      {loaded && (
+        <div className="deviceEntry">
+          <h3>
+            {trusted
+              ? "本机已受信任"
+              : local
+                ? "本机等待核验"
+                : current
+                  ? "本机尚未获得信任"
+                  : native
+                    ? "登记当前设备"
                     : "登记当前浏览器"}
-            </h3>
-            {localHash && <Print value={localHash} />}
-            {trusted && local && (
-              <div className="row">
-                <Button
-                  disabled={busy || only}
-                  onClick={() =>
-                    mutate(
-                      "revoke",
-                      "撤销本机的信任？撤销后本机不能继续收取新密钥。其他可信设备仍可使用。",
-                      local.device,
-                    )
-                  }
-                >
-                  撤销设备
-                </Button>
-                {only && <small>最后一台可信设备不能撤销</small>}
-              </div>
-            )}
-            {local && !trusted && recovery && (
-              <div>
-                <p>供服务器所有者核对的恢复申请</p>
-                <p>申请编号 {recovery}</p>
-                <p>酒店 {account.instance}</p>
-                <p>旅者 {account.id}</p>
-              </div>
-            )}
-            {!local && (
-              <>
-                <p>
-                  密钥留在这个浏览器中。清除站点数据、使用隐私窗口或更换浏览器可能导致密钥丢失。
-                </p>
-                <Button
-                  appearance="primary"
-                  disabled={busy}
-                  icon={<ShieldCheckmarkRegular />}
-                  onClick={() =>
-                    mutate(
-                      "enroll",
-                      "为当前旅者在此浏览器登记长期设备身份？服务端仅接收设备标识、公钥和登记证明。首次登记将建立信任，新增设备需要单独批准。",
-                    )
-                  }
-                >
-                  登记本机
-                </Button>
-              </>
-            )}
-            {local && !trusted && (
-              <>
-                <p>请在可信设备上打开同一旅者的设备列表，核对指纹后批准，再在此处刷新。</p>
-                <Button
-                  disabled={busy}
-                  onClick={() =>
-                    mutate(
-                      "requestRecovery",
-                      "仅在全部可信设备丢失时申请恢复。审批后原设备将全部撤销。此操作无法找回已删除的密钥或未备份的历史。",
-                    )
-                  }
-                >
-                  所有可信设备均已丢失
-                </Button>
-              </>
-            )}
-            {current && !local && (
+          </h3>
+          {localHash && <Print value={localHash} />}
+          {trusted && local && (
+            <div className="row">
+              <Button
+                disabled={busy || only}
+                onClick={() =>
+                  mutate(
+                    "revoke",
+                    "撤销本机的信任？撤销后本机不能继续收取新密钥。其他可信设备仍可使用。",
+                    local.device,
+                  )
+                }
+              >
+                撤销设备
+              </Button>
+              {only && <small>最后一台可信设备不能撤销</small>}
+            </div>
+          )}
+          {local && !trusted && recovery && (
+            <div>
+              <p>供服务器所有者核对的恢复申请</p>
+              <p>申请编号 {recovery}</p>
+              <p>酒店 {account.instance}</p>
+              <p>旅者 {account.id}</p>
+            </div>
+          )}
+          {!local && (
+            <>
+              <p>
+                {native
+                  ? "设备密钥受本机系统保护。删除应用数据、重置系统或卸载应用可能导致密钥丢失。"
+                  : "密钥留在这个浏览器中。清除站点数据、使用隐私窗口或更换浏览器可能导致密钥丢失。"}
+              </p>
+              <Button
+                appearance="primary"
+                disabled={busy}
+                icon={<ShieldCheckmarkRegular />}
+                onClick={() =>
+                  mutate(
+                    "enroll",
+                    "为当前旅者在本机登记长期设备身份？服务端仅接收设备标识、公钥和登记证明。首次登记将建立信任，新增设备需要单独批准。",
+                  )
+                }
+              >
+                登记本机
+              </Button>
+            </>
+          )}
+          {local && !trusted && (
+            <>
+              <p>请在可信设备上打开同一旅者的设备列表，核对指纹后批准，再在此处刷新。</p>
               <Button
                 disabled={busy}
                 onClick={() =>
-                  run(async () => {
-                    if (
-                      !current ||
-                      !(await ask(
-                        "永久删除此浏览器内该旅者的设备密钥、会话状态和未确认的密文？未备份的数据可能永远无法再读。",
-                      ))
-                    )
-                      return;
-                    await clearIdentity(account, current);
-                    await refresh();
-                    return "已清除本机密钥。";
-                  })
+                  mutate(
+                    "requestRecovery",
+                    "仅在全部可信设备丢失时申请恢复。审批后原设备将全部撤销。此操作无法找回已删除的密钥或未备份的历史。",
+                  )
                 }
               >
-                清除本机密钥
+                所有可信设备均已丢失
               </Button>
-            )}
-          </div>
-        )
+            </>
+          )}
+          {current && !local && (
+            <Button
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  if (
+                    !current ||
+                    !(await ask(
+                      "永久删除本机此客户端内该旅者的设备密钥、会话状态和未确认的密文？未备份的数据可能永远无法再读。",
+                    ))
+                  )
+                    return;
+                  await clearIdentity(account, current);
+                  await refresh();
+                  return "已清除本机密钥。";
+                })
+              }
+            >
+              清除本机密钥
+            </Button>
+          )}
+        </div>
       )}
       {notice && <output>{notice}</output>}
       {loaded && others.length > 0 && <h3>{current ? "其他设备" : "此旅者的设备"}</h3>}

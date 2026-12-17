@@ -1,5 +1,5 @@
 import { type Account, context } from "../../../platform/sdk/src/client";
-import { native, rpc } from "./connection";
+import { native, post, rpc } from "./connection";
 
 export interface Identity {
   instanceId: string;
@@ -39,8 +39,15 @@ export async function fingerprint(device: Identity) {
 // Keep worker handles inside the trusted host. Never add this transport to the dream bridge.
 function operation<T>(account: Account, op: string, generation?: string, args?: unknown) {
   assertAccount(account);
-  if (native || !window.isSecureContext || typeof Worker === "undefined")
-    throw Error("DEVICE_UNAVAILABLE");
+  if (native)
+    return post("device", {
+      instance: account.instance,
+      user: account.id,
+      op,
+      generation,
+      args,
+    }) as Promise<T>;
+  if (!window.isSecureContext || typeof Worker === "undefined") throw Error("DEVICE_UNAVAILABLE");
   return new Promise<T>((resolve, reject) => {
     const worker = new Worker("/device/worker.js", { type: "module" });
     const timer = window.setTimeout(() => finish("DEVICE_UNAVAILABLE"), 15000);

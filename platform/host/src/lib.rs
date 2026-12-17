@@ -1,6 +1,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#[cfg(any(windows, target_os = "android"))]
+mod custody;
 #[path = "../../device_worker.rs"]
 mod device_worker;
+#[cfg(any(windows, target_os = "android"))]
+mod preferences;
 #[cfg(windows)]
 pub mod shortcut;
 #[path = "../../tls_channel.rs"]
@@ -691,6 +695,10 @@ pub async fn launch(
     let router = router
         .route("/client/shortcut", post(shortcut_file))
         .route("/client/focus", post(focus));
+    #[cfg(any(windows, target_os = "android"))]
+    let router = router
+        .route("/client/device", post(custody::handle))
+        .route("/client/preferences", post(preferences::handle));
     let router = router
         .route("/client/activate", post(activate))
         .route("/client/connect", post(connect))

@@ -63,7 +63,10 @@ document.title = version.endsWith("preview") ? `${title} Preview` : title;
 const key = `ddh.${product}.notice.0.2.1`;
 const api = client(rpc);
 const dev = developer(rpc);
+let preferences: Record<string, string> = {};
+let saved = Promise.resolve();
 const read = (name: string) => {
+  if (native) return preferences[name] ?? null;
   try {
     return localStorage.getItem(name);
   } catch {
@@ -71,6 +74,15 @@ const read = (name: string) => {
   }
 };
 const save = (name: string, value: string) => {
+  if (native) {
+    preferences[name] = value;
+    saved = saved
+      .then(() => post("preferences", { name, value }))
+      .catch(() => {
+        window.dispatchEvent(new Event("ddh-preference-error"));
+      });
+    return;
+  }
   try {
     localStorage.setItem(name, value);
   } catch {
@@ -89,7 +101,7 @@ const notice = statement
   )
   .replace(
     "{{客户端处理清单}}",
-    "本设备保留声明版本及外观偏好。主动登记设备后，浏览器还会保留设备密钥和加密状态，酒店会记录公钥和信任变更。清除站点数据可能导致不可恢复的密钥丢失。连接后，网站服务端在内存中暂存登录会话，退出、过期或服务重启时失效。登录凭据由酒店的认证服务处理。此构建不含第三方统计。",
+    "本设备保留声明版本及外观偏好。主动登记设备后，客户端还会在本机保留设备密钥和加密状态，酒店会记录公钥和信任变更。清除应用或站点数据可能导致不可恢复的密钥丢失。连接后，客户端后端在内存中暂存登录会话，退出、过期或服务重启时失效。登录凭据由酒店的认证服务处理。此构建不含第三方统计。",
   )
   .replaceAll("**", "")
   .replace(/^#+ /gm, "")
@@ -716,6 +728,12 @@ function Hotel() {
       : matchMedia("(prefers-color-scheme:dark)").matches,
   );
   const [motion, animate] = useState(() => read("ddh.motion") ?? "play");
+  const [unsaved, warn] = useState(false);
+  useEffect(() => {
+    const failed = () => warn(true);
+    window.addEventListener("ddh-preference-error", failed);
+    return () => window.removeEventListener("ddh-preference-error", failed);
+  }, []);
   const [seen, accept] = useState(() => read(key) === "yes");
   const [exited, exit] = useState(false);
   const [full, expand] = useState(false);
@@ -792,6 +810,7 @@ function Hotel() {
   }, []);
   const appearance = (
     <div className="row">
+      {unsaved && <output>未能保存本机偏好，下次打开时可能需要重新选择。</output>}
       <Button
         appearance="subtle"
         icon={
@@ -988,4 +1007,8 @@ function Hotel() {
     </FluentProvider>
   );
 }
-createRoot(document.getElementById("root")!).render(<Hotel />);
+async function start() {
+  if (native) preferences = await post("preferences").catch(() => ({}));
+  createRoot(document.getElementById("root")!).render(<Hotel />);
+}
+void start();

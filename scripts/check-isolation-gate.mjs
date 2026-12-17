@@ -50,7 +50,7 @@ const stepDigests = {
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
   full: "77d69cefd52b12dd43a44faeebf97a0fafb02ec918f302f809266e671d44b67f",
   windows: "9134e60895f8cc2d01cbe61be291a85c6cf30dd0ec607182bbf2e4731c449ce3",
-  android: "b5629ec47cfb73599de6f85259533bc356defd97a28fd6a432601a8501ec53d8",
+  android: "664b68a492c9ea5178ed047509a6c84eb2c57aa3e9b2594624e25f460853acc2",
   sign: "f63269974d0ca452a03913eb3bedda4b49a2b2f10fdad8f45fa9266ee0714d3f",
 };
 export function checkWorkflow(data, file = "ci.yml") {
@@ -77,7 +77,11 @@ export function checkWorkflow(data, file = "ci.yml") {
       assert(!Object.hasOwn(step, "continue-on-error"));
       if (name === "full" && i === 7)
         assert.equal(step.if, "always() && env.LOCK_SHA_READY == '1'");
-      else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
+      else if (name === "android" && i === 6) {
+        assert.equal(step.if, "github.event_name == 'push' && github.ref == 'refs/heads/dev'");
+        assert.equal(step.with.path, "${{ runner.temp }}/ddh-emulator/*");
+        assert.equal(step.with.name, "platform-emulator-${{ github.run_attempt }}");
+      } else assert(!Object.hasOwn(step, "if"), `${name} step ${i} must be unconditional`);
       if ("uses" in step) assert(actions.has(step.uses));
     }
     assert.equal(
@@ -153,7 +157,7 @@ export function checkWorkflow(data, file = "ci.yml") {
     ]) {
       const job = data.jobs[name];
       assert.equal(job["runs-on"], runner);
-      assert(!job.if && job.steps.every((step) => !step.if));
+      assert(!job.if && job.steps.every((step, i) => !step.if || (name === "android" && i === 6)));
       const text = job.steps.map((s) => s.run ?? "").join("\n");
       for (const check of [
         "node scripts/test-sdk.mjs",

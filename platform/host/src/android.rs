@@ -9,7 +9,7 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     mut env: JNIEnv<'_>,
-    _: JClass<'_>,
+    class: JClass<'_>,
     path: JString<'_>,
     product: JString<'_>,
 ) -> jstring {
@@ -19,7 +19,17 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     let Ok(name) = env.get_string(&product).map(String::from) else {
         return std::ptr::null_mut();
     };
+    if init(&env, class, &root).is_err() {
+        return std::ptr::null_mut();
+    }
     let rt = RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("runtime"));
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    if !matches!(
+        rt.block_on(async { tokio::task::spawn_blocking(super::custody::emulator_check).await }),
+        Ok(Ok(()))
+    ) {
+        return std::ptr::null_mut();
+    }
     let Ok((url, server)) = rt.block_on(super::launch(root.into(), name)) else {
         return std::ptr::null_mut();
     };
@@ -39,4 +49,79 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
     if let Some(old) = ACTIVE.lock().unwrap().take() {
         old.abort()
     }
+}
+
+use jni::{
+    JavaVM,
+    objects::{GlobalRef, JByteArray, JValue},
+};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+struct Application {
+    vm: JavaVM,
+    activity_class: GlobalRef,
+    data: PathBuf,
+}
+static APP: OnceLock<Application> = OnceLock::new();
+
+fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<(), ()> {
+    let data = std::path::Path::new(root).parent().ok_or(())?.to_owned();
+    if !data.is_absolute() {
+        return Err(());
+    }
+    let vm = env.get_java_vm().map_err(|_| ())?;
+    let activity_class = env.new_global_ref(class).map_err(|_| ())?;
+    let current = APP.get_or_init(|| Application {
+        vm,
+        activity_class,
+        data: data.clone(),
+    });
+    if current.data != data {
+        return Err(());
+    }
+    Ok(())
+}
+pub(super) fn storage_root() -> Result<PathBuf, ()> {
+    Ok(APP.get().ok_or(())?.data.clone())
+}
+pub(super) fn crypt(label: &str, seal: bool, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
+    operate(label, if seal { 1 } else { 2 }, data)
+}
+pub(super) fn erase(label: &str) -> Result<(), ()> {
+    operate(label, 3, &[]).map(drop)
+}
+fn operate(label: &str, action: i32, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<_> = env.with_local_frame(8, |env| {
+        let name = env.new_string(label)?;
+        let input = env.byte_array_from_slice(data)?;
+        let output = env
+            .call_static_method(
+                class,
+                "deviceSeal",
+                "(Ljava/lang/String;I[B)[B",
+                &[
+                    JValue::Object(&name),
+                    JValue::Int(action),
+                    JValue::Object(&input),
+                ],
+            )?
+            .l()?;
+        if output.is_null() {
+            return Ok(None);
+        }
+        let result = JByteArray::from(output);
+        let copy = Zeroizing::new(env.convert_byte_array(&result)?);
+        if action == 2 {
+            env.set_byte_array_region(&result, 0, &vec![0; copy.len()])?;
+        }
+        Ok(Some(copy))
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())?.ok_or(())
 }
