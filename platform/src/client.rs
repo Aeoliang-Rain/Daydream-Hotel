@@ -28,6 +28,7 @@ struct Account {
     auth: Session,
 }
 struct Browser {
+    runs: device_runtime::Sessions,
     active: Option<Account>,
     others: Vec<Account>,
     context: Uuid,
@@ -36,6 +37,7 @@ struct Browser {
 impl Browser {
     fn new(web: bool) -> Self {
         Self {
+            runs: Default::default(),
             active: None,
             others: Vec::new(),
             context: Uuid::new_v4(),
@@ -47,6 +49,7 @@ impl Browser {
         self.others.retain(|a| a.auth.expires > time);
         if self.active.as_ref().is_some_and(|a| a.auth.expires <= time) {
             self.active = None;
+            self.runs = Default::default();
             self.context = Uuid::new_v4();
         }
         self.active.is_some() || !self.others.is_empty()
@@ -71,6 +74,7 @@ impl Browser {
         json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),"others":accounts})
     }
     fn install(mut self, s: &Site, lock: &mut HashMap<String, Browser>, r: &mut Response) {
+        self.runs = Default::default();
         self.context = Uuid::new_v4();
         let until = self
             .others
@@ -373,7 +377,7 @@ pub async fn start(product: &'static str) {
     };
     let app=app
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
+ .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
  .with_state(state);
     serve(
         app,
@@ -755,7 +759,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     s.source(&h)?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let cmd = v["command"].as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
-    let (actor, context) = {
+    let (actor, context, runs) = {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
@@ -763,7 +767,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         if cmd != "me" {
             b.guard(&h)?;
         }
-        (current.auth.clone(), b.web.then_some(b.context))
+        (
+            current.auth.clone(),
+            b.web.then_some(b.context),
+            b.runs.clone(),
+        )
     };
     if cmd == "setLoginPolicy"
         && s.product == "admin"
@@ -773,7 +781,62 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     {
         return Err(Fault(409, "ADMIN_LOCKOUT"));
     }
+    let local = context.is_some() && s.product == "traveler";
+    let still_active = || -> Res<()> {
+        let mut lock = s.sessions.lock().unwrap();
+        let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
+        b.expire();
+        if b.active.is_none() || Some(b.context) != context {
+            return Err(Fault(409, "ACCOUNT_CHANGED"));
+        }
+        Ok(())
+    };
+    let failure = |e| Fault(403, e);
+    if cmd == "local" {
+        if !local {
+            return Err(Fault(403, "OPERATION_DENIED"));
+        }
+        if let Some(check) = runs.probe(&v["data"]).map_err(failure)? {
+            let response = s.rpc(&actor, "check", check.clone()).await?;
+            still_active()?;
+            if !response.status().is_success() {
+                if response.status().is_client_error() {
+                    runs.forget(&check["dream"])
+                }
+                return Ok(response);
+            }
+            let body = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            let mut answer: Value =
+                serde_json::from_slice(&body).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            runs.accepted("check", &check, &mut answer)
+                .await
+                .map_err(failure)?;
+        }
+        let result = runs.call(v["data"].clone()).await.map_err(failure)?;
+        still_active()?;
+        return Ok(Json(result).into_response());
+    }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
+    if local && matches!(cmd, "open" | "check" | "revoke" | "close") {
+        let status = response.status();
+        if status.is_success() {
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            let mut value: Value =
+                serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            runs.accepted(cmd, &v["data"], &mut value)
+                .await
+                .map_err(failure)?;
+            still_active()?;
+            return Ok((status, Json(value)).into_response());
+        }
+        if status.is_client_error() && matches!(cmd, "check" | "open") {
+            runs.forget(&v["data"]["dream"])
+        }
+    }
     if cmd == "me"
         && let Some(context) = context
         && response.status().is_success()

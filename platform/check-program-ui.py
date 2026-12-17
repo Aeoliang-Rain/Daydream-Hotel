@@ -5,7 +5,25 @@ from playwright.sync_api import sync_playwright
 
 
 def run(b):
-    p = b.new_page(locale="zh-CN", viewport={"width":1360,"height":900}, reduced_motion="reduce")
+    video_dir=os.getenv("DDH_VIDEO_DIR")
+    p = b.new_page(locale="zh-CN", viewport={"width":1360,"height":900}, reduced_motion="reduce", **({"record_video_dir":video_dir,"record_video_size":{"width":1360,"height":900}} if video_dir else {}))
+    calls=[]
+    def observe(req):
+        if req.url=="http://127.0.0.1:4931/client/rpc" and req.method=="POST":
+            data=req.post_data_json
+            if data.get("command")=="local" and data["data"].get("method")=="invoke":
+                calls.append((req.headers["x-daydream-context"],data["data"]))
+    p.on("request",observe)
+    def reject(binding, operation):
+        from uuid import uuid4
+        context,body=binding
+        candidate=dict(body,name=operation,request=str(uuid4()))
+        status=p.evaluate("""async ([context,candidate])=>{
+            const res=await fetch('/client/rpc',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json','X-Daydream-Context':context},body:JSON.stringify({command:'local',data:candidate})});
+            return [res.status,(await res.json()).error];
+        }""",[context,candidate])
+        assert status==[403,"OPERATION_DENIED"],status
+        print("Private or superseded channel rejected",operation,status)
     p.set_default_timeout(15000)
     errors=[]
     p.on("pageerror",lambda e: errors.append(type(e).__name__))
@@ -15,6 +33,12 @@ def run(b):
             p.screenshot(path=str(Path(os.environ["DDH_SCREEN_DIR"])/(name+".png")))
     def btn(label):return p.get_by_role("button",name=label,exact=True).first
     try:
+        p.add_init_script("""{
+          const Original = window.Audio;
+          const tracks = [];
+          window.Audio = class extends Original {constructor(src){super(src);tracks.push(this)}};
+          window.trackStatus=()=>tracks.map(a=>({paused:a.paused,cursor:a.currentTime}));
+        }""")
         p.goto("http://127.0.0.1:4931/",wait_until="domcontentloaded",timeout=60000)
         btn("我已知悉，继续").click()
         # The non-production issuer listens only on loopback HTTP. Use the real
@@ -58,6 +82,53 @@ def run(b):
         assert tests[0]["result"]==["undefined"]*10
         assert tests[1]["error"]=="EXECUTION_TIMEOUT"
         assert tests[2]["error"]=="RESULT_LIMIT"
+        btn("关闭梦境").click()
+        btn("返回").click()
+        p.locator(".dream:visible button:visible").filter(has_text="云海随身听").first.click()
+        btn("授权并打开").click()
+        p.get_by_text("已暂停 · 共播放 0 次",exact=True).wait_for()
+        import io, wave, math, struct
+        sound=io.BytesIO()
+        with wave.open(sound,"wb") as f:
+            f.setparams((1,2,8000,0,"NONE",""))
+            f.writeframes(b"".join(struct.pack("<h",int(400*math.sin(n*0.23))) for n in range(8000*45)))
+        p.locator("input[type=file][accept='audio/*']").set_input_files({"name":"tone.wav","mimeType":"audio/wav","buffer":sound.getvalue()})
+        btn("播放").click()
+        p.get_by_text("正在播放 · 共播放 1 次",exact=True).wait_for()
+        for _ in range(50):
+            if p.evaluate("trackStatus()[0]?.cursor>0.2"):
+                break
+            p.wait_for_timeout(100)
+        else:
+            raise AssertionError("audio timeline did not advance")
+        first=p.evaluate("trackStatus()")
+        shot("radio-regular")
+        first_binding=calls[-1]
+        reject(first_binding,"music.export")
+        box=p.get_by_role("combobox",name="界面",exact=True)
+        box.select_option("large")
+        p.get_by_text("播放次数 1",exact=True).wait_for()
+        p.get_by_role("heading",name="正在播放",exact=True).wait_for()
+        second_binding=calls[-1]
+        assert second_binding[1]["channel"]!=first_binding[1]["channel"]
+        assert second_binding[1]["session"]==first_binding[1]["session"]
+        reject(first_binding,"music.pause")
+        shot("radio-large")
+        box.select_option("regular")
+        p.get_by_text("正在播放 · 共播放 1 次",exact=True).wait_for()
+        third_binding=calls[-1]
+        assert len({x[1]["channel"] for x in [first_binding,second_binding,third_binding]})==3
+        assert third_binding[1]["session"]==first_binding[1]["session"]
+        import hashlib
+        print("Session fingerprint",hashlib.sha256(first_binding[1]["session"].encode()).hexdigest()[:16])
+        reject(second_binding,"music.pause")
+        second=p.evaluate("trackStatus()")
+        assert len(first)==len(second)==1
+        assert not second[0]["paused"] and second[0]["cursor"]>first[0]["cursor"]
+        btn("暂停").click()
+        p.get_by_text("已暂停 · 共播放 1 次",exact=True).wait_for()
+        assert p.evaluate("trackStatus()")[0]["paused"]
+        print("One track, two independent frontend modules and one Rust session",first,second)
         btn("关闭梦境").click()
         assert not errors,errors
         print("No ambient browser or server APIs, runaway CPU stopped, oversized result rejected")

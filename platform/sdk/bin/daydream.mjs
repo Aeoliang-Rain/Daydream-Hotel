@@ -152,6 +152,17 @@ export async function compileProject(project, compiler) {
     if (kind === "wasm") {
       bytes = read(entry);
       demand(meta.role !== "frontend" && WebAssembly.validate(bytes), "INVALID_WASM");
+      const module = new WebAssembly.Module(bytes);
+      demand(WebAssembly.Module.imports(module).length === 0, "IMPORT_DENIED");
+      const types = new Map(
+        WebAssembly.Module.exports(module).map(({ name, kind }) => [name, kind]),
+      );
+      demand(
+        types.get("memory") === "memory" &&
+          types.get("ddh_input") === "function" &&
+          types.get("ddh_invoke") === "function",
+        "INVALID_MODULE",
+      );
     } else {
       const output = await compiler.build({
         absWorkingDir: root,

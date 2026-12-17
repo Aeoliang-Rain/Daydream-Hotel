@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 mod channel_server;
+#[path = "../device_runtime.rs"]
+mod device_runtime;
 #[path = "../device_worker.rs"]
 mod device_worker;
 pub mod devices;

@@ -4,8 +4,10 @@ use crate::policy::{Principal, Rule, Subject};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 10] = [
+const DREAM: [&str; 12] = [
     "open",
+    "localCompute",
+    "mediaPlayback",
     "read",
     "write",
     "fileRead",
@@ -16,7 +18,9 @@ const DREAM: [&str; 10] = [
     "e2eeRead",
     "e2eeExport",
 ];
-const OPS: [&str; 15] = [
+const OPS: [&str; 17] = [
+    "localCompute",
+    "mediaPlayback",
     "fileRead",
     "fileUpload",
     "fileDelete",
@@ -422,7 +426,9 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
 pub async fn capabilities(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Value> {
     let grants = t
         .query(
-            "SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",
+            "SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2
+            UNION SELECT cap FROM program_grant g JOIN dream d ON d.id=g.dream_id AND d.current_digest=g.package
+            WHERE g.traveler_id=$1 AND g.dream_id=$2",
             &[&uid, &app],
         )
         .await?;

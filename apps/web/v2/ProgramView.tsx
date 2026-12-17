@@ -1,7 +1,16 @@
 import { Button, Field, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import type { Listing } from "../../../platform/sdk/src/client";
-import { type Layer, type Program, type ViewModel, bytes } from "../../../platform/sdk/src/program";
+import {
+  type Action,
+  type Layer,
+  type LocalBinding,
+  type Program,
+  type Transition,
+  type ViewModel,
+  bytes,
+  checkFields,
+} from "../../../platform/sdk/src/program";
 import { rpc } from "./connection";
 import { environment } from "./environment";
 
@@ -93,11 +102,34 @@ function view(v: unknown): ViewModel {
 type Props = {
   entry: Listing;
   program: Program;
+  local?: LocalBinding;
   identity: Record<string, unknown>;
   quit: () => void;
   renew: () => Promise<void>;
 };
-export function ProgramView({ entry, program, identity, quit, renew }: Props) {
+export function ProgramView({ entry, program, identity, quit, renew, local }: Props) {
+  const audio = useRef<HTMLAudioElement | undefined>(undefined);
+  const [source, choose] = useState("");
+  const pick = useRef<HTMLInputElement>(null);
+  const [track, setTrack] = useState("");
+  const [audioError, notify] = useState("");
+  const media =
+    !!local &&
+    program.actions.some((a) => a.permission === "media.control" && a.audience.includes("ui"));
+  useEffect(() => {
+    if (!source) return;
+    const player = new Audio(source);
+    player.loop = true;
+    player.preload = "metadata";
+    audio.current = player;
+    return () => {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      URL.revokeObjectURL(source);
+      audio.current = undefined;
+    };
+  }, [source]);
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const [screen, show] = useState<ViewModel>();
@@ -124,6 +156,16 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
     const info = environment(node);
     void retry;
     const frontend = new ModuleChannel();
+    const context = actions.current.identity;
+    let link: { channel: string; actions: Action[] } | undefined;
+    function detach() {
+      if (!local || !link) return;
+      const channel = link.channel;
+      link = undefined;
+      void rpc("local", { ...context, method: "detach", session: local.session, channel }).catch(
+        () => {},
+      );
+    }
     let state: unknown = {};
     let blocked = false;
     let running = false;
@@ -131,6 +173,7 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
     let forced: number | undefined;
     function fail(e: unknown) {
       if (!live) return;
+      detach();
       frontend.close();
       report(
         e instanceof Error && e.message === "EXECUTION_TIMEOUT"
@@ -172,6 +215,62 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
           actions.current.quit();
       }
     }
+    async function transition(reply: unknown, opening = false) {
+      if (!live || blocked) return;
+      if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
+      const { call, state: next } = reply as Transition;
+      if (next !== undefined) state = next;
+      if (!call) return;
+      const spec = link?.actions.find((a) => a.name === call.name && a.version === call.version);
+      if (
+        !local ||
+        !link ||
+        !spec ||
+        !checkFields(spec.input, call.input) ||
+        (opening && spec.sideEffect !== "none")
+      )
+        throw Error("OPERATION_DENIED");
+      if (spec.permission === "media.control" && !audio.current) {
+        notify("请先选择本机音频。");
+        return;
+      }
+      const result = await rpc<{
+        media?: "play" | "pause";
+        value: unknown;
+        revision: number;
+        error?: string;
+      }>("local", {
+        ...context,
+        session: local.session,
+        channel: link.channel,
+        method: "invoke",
+        request: crypto.randomUUID(),
+        name: spec.name,
+        version: spec.version,
+        input: call.input,
+      });
+      if (!live || blocked) return;
+      if (result.error || !checkFields(spec.output, result.value)) throw Error("INVALID_OUTPUT");
+      if (result.media && audio.current) {
+        const player = audio.current;
+        if (result.media === "play") {
+          try {
+            await player.play();
+            notify("");
+          } catch {
+            notify("无法播放，请重新选择可用的音频。");
+          }
+        } else player.pause();
+      }
+      if (!live || blocked) return;
+      const received = (await frontend.run("receive", [
+        { name: spec.name, value: result.value, revision: result.revision },
+        state,
+        info.current(),
+      ])) as Transition;
+      if (!received || received.call) throw Error("INVALID_OUTPUT");
+      if (received.state !== undefined) state = received.state;
+    }
     async function draw(id?: string) {
       if (!live || blocked) return;
       if (running) {
@@ -182,12 +281,8 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
       wait(true);
       try {
         if (id) {
-          const response = (await frontend.run("interact", [id, state, info.current()])) as {
-            state?: unknown;
-          };
+          await transition(await frontend.run("interact", [id, state, info.current()]));
           if (!live || blocked) return;
-          if (!response || typeof response !== "object") throw Error("INVALID_OUTPUT");
-          if ("state" in response) state = response.state;
         }
         const model = view(await frontend.run("view", [state, info.current()]));
         if (live && !blocked) show(model);
@@ -206,6 +301,17 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
     const start = async () => {
       await frontend.load(layer);
       if (!live) return;
+      if (local) {
+        link = await rpc("local", { ...context, ...local, method: "attach", frontend: selected });
+        if (!live) {
+          detach();
+          return;
+        }
+        if (layer?.allow?.length) {
+          await transition(await frontend.run("connect", [link?.actions, info.current()]), true);
+          if (!live) return;
+        }
+      }
       active.current = draw;
       stop = info.listen(() => void draw());
       await draw();
@@ -216,27 +322,64 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
       live = false;
       active.current = undefined;
       stop?.();
+      detach();
       frontend.close();
       window.clearInterval(timer);
       window.clearTimeout(forced);
     };
-  }, [program, selected, retry]);
+  }, [program, selected, retry, local]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
       <small>
         {entry.title} · {entry.version}
       </small>
       {choices.length > 1 && (
-        <Field label="使用的前端">
-          <Select value={selected} onChange={(e) => select(e.target.value)}>
-            {choices.map(([id]) => (
+        <Field label="界面">
+          <Select
+            disabled={busy || update.startsWith("需要")}
+            value={selected}
+            onChange={(e) => select(e.target.value)}
+          >
+            {choices.map(([id, option]) => (
               <option key={id} value={id}>
-                {id}
+                {option.label ?? id}
               </option>
             ))}
           </Select>
         </Field>
       )}
+      {media && (
+        <div className="stack">
+          <div className="row">
+            <Button onClick={() => pick.current?.click()}>
+              {source ? "更换音频" : "选择本机音频"}
+            </Button>
+            <span className="localTrack" title={track}>
+              {track}
+            </span>
+          </div>
+          <small>由酒店在本机播放，梦境无法读取原文件。</small>
+          <input
+            ref={pick}
+            hidden
+            aria-label="本机音频"
+            type="file"
+            accept="audio/*"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              if (!file) return;
+              if (!file.type.startsWith("audio/")) {
+                notify("请选择音频文件。");
+                return;
+              }
+              setTrack(file.name);
+              choose(URL.createObjectURL(file));
+              notify("");
+            }}
+          />
+        </div>
+      )}
+      {audioError && <output>{audioError}</output>}
       {update && (
         <div className="row">
           <output>{update}</output>
@@ -251,7 +394,7 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
           <Button onClick={() => reset(retry + 1)}>重试</Button>
         </>
       ) : screen ? (
-        <>
+        <section className={screen.size === "large" ? "stack largeDisplay" : "stack"}>
           <h2>{screen.title}</h2>
           <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{screen.text}</p>
           <div className="row">
@@ -265,7 +408,7 @@ export function ProgramView({ entry, program, identity, quit, renew }: Props) {
               </Button>
             ))}
           </div>
-        </>
+        </section>
       ) : (
         <Spinner label="正在打开梦境" />
       )}

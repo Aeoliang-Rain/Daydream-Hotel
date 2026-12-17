@@ -282,3 +282,24 @@
 .privateView :is(input, textarea) {
   user-select: text;
 }
+
+.largeDisplay h2 {
+  font-size: var(--fontSizeHero800);
+  line-height: var(--lineHeightHero800);
+}
+.largeDisplay p,
+.largeDisplay button {
+  font-size: var(--fontSizeBase500);
+  line-height: var(--lineHeightBase500);
+}
+.largeDisplay button {
+  min-height: 56px;
+  padding-inline: 20px;
+}
+
+.localTrack {
+  max-width: min(60%, 28em);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}

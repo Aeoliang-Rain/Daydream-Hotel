@@ -18,7 +18,12 @@ import {
   sdkVersion,
   supportsLibrary,
 } from "../../../platform/sdk/src/index";
-import { type Program, supportsProgram, verifyProgram } from "../../../platform/sdk/src/program";
+import {
+  type LocalBinding,
+  type Program,
+  supportsProgram,
+  verifyProgram,
+} from "../../../platform/sdk/src/program";
 import { Attachments } from "./Attachments";
 import { EncryptionDemo } from "./EncryptionDemo";
 import { ProgramView } from "./ProgramView";
@@ -35,7 +40,13 @@ interface Library {
   version: string;
   books: { title: string; author: string }[];
 }
-export type Opened = { entry: Listing; data: Library | Program; notes: boolean; epoch: number };
+export type Opened = {
+  local?: LocalBinding;
+  entry: Listing;
+  data: Library | Program;
+  notes: boolean;
+  epoch: number;
+};
 export const supported = (entry: Listing) =>
   !!entry.manifest &&
   (supportsLibrary(entry.manifest, entry.protocols) ||
@@ -51,15 +62,16 @@ const identity = (entry: Listing) => ({
 });
 export async function start(entry: Listing, notes: boolean) {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
-  const { result, epoch } = await rpc<{ result: Library | Program; epoch: number }>(
-    "open",
-    identity(entry),
-  );
+  const { result, epoch, local } = await rpc<{
+    result: Library | Program;
+    epoch: number;
+    local?: LocalBinding;
+  }>("open", identity(entry));
   if (result.format === "daydream.dream/1") {
     if (result.version !== entry.version || result.sdk !== entry.manifest.sdk)
       throw Error("INVALID_PACKAGE");
     await verifyProgram(result, entry.digest);
-    return { entry, data: result, notes: false, epoch };
+    return { entry, data: result, notes: false, epoch, local };
   }
   if (
     !supportsLibrary({ ...result }, entry.protocols) ||
@@ -68,6 +80,15 @@ export async function start(entry: Listing, notes: boolean) {
   )
     throw Error("INVALID_PACKAGE");
   return { entry, data: result, notes, epoch };
+}
+function features(entry: Listing) {
+  const caps: string[] = [];
+  if (entry.manifest.localModule === true) caps.push("localCompute");
+  if (entry.manifest.playsAudio === true) caps.push("mediaPlayback");
+  return caps;
+}
+function authorized(entry: Listing, grants: string[]) {
+  return grants.includes("open") && features(entry).every((k) => grants.includes(k));
 }
 export function Permission({
   entry,
@@ -110,7 +131,13 @@ export function Permission({
           return;
         }
         await launcher.open(entry, notes, grants ?? []);
-        set(notes ? ["open", "read", "write"] : ["open"]);
+        set(
+          entry.manifest.sdk === 5
+            ? ["open", ...features(entry)]
+            : notes
+              ? ["open", "read", "write"]
+              : ["open"],
+        );
       } finally {
         wait(false);
       }
@@ -120,6 +147,12 @@ export function Permission({
     <section className="stack panel">
       <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
+      {entry.manifest.localModule === true && (
+        <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
+      )}
+      {entry.manifest.playsAudio === true && (
+        <p>允许此版本控制你主动选择的音频播放和暂停。原文件由客户端保管。</p>
+      )}
       {entry.manifest.sdk !== 5 && (
         <label>
           <input
@@ -133,7 +166,7 @@ export function Permission({
       )}
       <div className="row">
         <Button appearance="primary" disabled={!grants || busy} onClick={() => update(true)}>
-          {grants?.includes("open") ? "打开梦境" : "授权并打开"}
+          {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}
         </Button>
         {grants?.includes("open") && (
           <Button disabled={busy} onClick={() => update(false)}>
@@ -475,11 +508,15 @@ export function Workspace({
       if (!live.current) return;
       owners.current.set(id, lease);
       if (grants) {
-        for (const cap of entry.manifest.sdk === 5 ? ["open"] : ["open", "read", "write"]) {
-          const want = cap === "open" || notes;
-          if (want !== grants.includes(cap))
-            await rpc(want ? "grant" : "revoke", { dream: id, cap });
-        }
+        if (entry.manifest.sdk === 5) {
+          if (!authorized(entry, grants))
+            await rpc("allowProgram", { dream: id, digest: entry.digest, allow: features(entry) });
+        } else
+          for (const cap of ["open", "read", "write"]) {
+            const want = cap === "open" || notes;
+            if (want !== grants.includes(cap))
+              await rpc(want ? "grant" : "revoke", { dream: id, cap });
+          }
       }
       const ready = await start(entry, notes);
       if (live.current && owners.current.get(id) === lease) show(id, ready);
@@ -540,7 +577,7 @@ export function Workspace({
       }
       const grants = await rpc<string[]>("permissions", { dream: item.id });
       if (cancelled) return;
-      if (!grants.includes("open")) {
+      if (!authorized(item, grants)) {
         report("快捷方式不能代替授权，请先在梦境详情页确认。");
         return;
       }
@@ -757,6 +794,7 @@ export function Workspace({
                     key={t.entry.digest}
                     entry={t.entry}
                     program={t.data}
+                    local={t.local}
                     identity={{ ...identity(t.entry), epoch: t.epoch }}
                     quit={() => show(id, null)}
                     renew={async () => {

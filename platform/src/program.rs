@@ -44,6 +44,10 @@ struct Layer {
     sha256: String,
     interface: u32,
     requires: BTreeMap<String, u32>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -243,6 +247,7 @@ impl Package {
             require(
                 name(key)
                     && matches!(layer.role.as_str(), "frontend" | "local" | "cloud")
+                    && layer.label.as_deref().is_none_or(|s| label(s, 96))
                     && layer.interface > 0
                     && layer.version.len() <= 48
                     && semver::Version::parse(&layer.version).is_ok()
@@ -300,6 +305,21 @@ impl Package {
                     && (1..=100000).contains(&a.max_calls),
             )?;
         }
+        for layer in self.layers.values() {
+            require(unique(&layer.allow, 64))?;
+            for operation in &layer.allow {
+                let action = self
+                    .actions
+                    .iter()
+                    .find(|a| &a.name == operation)
+                    .ok_or(MISSING)?;
+                require(
+                    layer.role == "frontend"
+                        && action.audience.iter().any(|n| n == "ui")
+                        && layer.requires.contains_key(&action.layer),
+                )?;
+            }
+        }
         let mut ids = BTreeSet::new();
         for r in &self.resources {
             require(ids.insert(&r.id))?;
@@ -307,6 +327,22 @@ impl Package {
         }
         Ok(())
     }
+}
+pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
+    let mut result = Vec::new();
+    if manifest["layers"]
+        .as_object()
+        .is_some_and(|o| o.values().any(|l| l["role"] == "local"))
+    {
+        result.push("localCompute")
+    }
+    if manifest["actions"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v["permission"] == "media.control"))
+    {
+        result.push("mediaPlayback")
+    }
+    result
 }
 pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     require(bytes.len() <= MAX)?;

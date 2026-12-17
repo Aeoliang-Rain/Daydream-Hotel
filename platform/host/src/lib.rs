@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #[cfg(any(windows, target_os = "android"))]
 mod custody;
+#[path = "../../device_runtime.rs"]
+mod device_runtime;
 #[path = "../../device_worker.rs"]
 mod device_worker;
 #[cfg(any(windows, target_os = "android"))]
@@ -27,6 +29,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
 struct Connection {
+    runs: device_runtime::Sessions,
     #[cfg(any(windows, target_os = "android"))]
     binding: profiles::Binding,
     #[cfg(windows)]
@@ -284,6 +287,7 @@ async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
         &v,
     )?;
     Ok(Connection {
+        runs: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
         binding,
         #[cfg(windows)]
@@ -622,6 +626,51 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if body["command"] != "me" || c.binding.owner.is_some() {
         c.binding.verify(&h)?;
     }
+    if body["command"] == "local" && s.product == "traveler" {
+        if let Some(check) = c
+            .runs
+            .probe(&body["data"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?
+        {
+            let response = c
+                .http
+                .post(format!("{}/client/rpc", c.entry))
+                .header(header::COOKIE, combine(&c.routing, cookie)?)
+                .header("origin", &c.entry)
+                .header("x-daydream", "4")
+                .json(&json!({"command":"check","data":check}))
+                .send()
+                .await
+                .map_err(|_| upstream())?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED {
+                #[cfg(any(windows, target_os = "android"))]
+                c.binding.expire(&s.product).await?;
+                *lock = None;
+                return Err(signed_out());
+            }
+            if status.is_redirection() {
+                return Err(upstream());
+            }
+            let mut answer = parse(response).await?;
+            if !status.is_success() {
+                if status.is_client_error() {
+                    c.runs.forget(&check["dream"])
+                }
+                return Ok((status, Json(answer)).into_response());
+            }
+            c.runs
+                .accepted("check", &check, &mut answer)
+                .await
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        }
+        let answer = c
+            .runs
+            .call(body["data"].clone())
+            .await
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        return Ok(Json(answer).into_response());
+    }
     #[cfg(windows)]
     let admitted = if body["command"] == "open" && s.product == "traveler" {
         let app = body["data"]["dream"]
@@ -667,9 +716,18 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if status.is_redirection() {
         return Err(upstream());
     }
-    let value = parse(reply).await?;
-    #[cfg(any(windows, target_os = "android"))]
-    let mut value = value;
+    let mut value = parse(reply).await?;
+    if s.product == "traveler" {
+        let cmd = body["command"].as_str().unwrap_or_default();
+        if status.is_success() {
+            c.runs
+                .accepted(cmd, &body["data"], &mut value)
+                .await
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        } else if matches!(cmd, "check" | "open") && status.is_client_error() {
+            c.runs.forget(&body["data"]["dream"]);
+        }
+    }
     // Commit only after decoding an accepted response. On failure or
     // cancellation the pending handle drops with this request.
     #[cfg(windows)]
@@ -794,7 +852,7 @@ pub async fn launch(
     let router=device_worker::assets(router,root)
  .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
+ .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
  .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state);
     Ok((url, async move { axum::serve(listener, router).await }))

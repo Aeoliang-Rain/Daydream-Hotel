@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["std","validate","stable","extra-checks","portable-dispatch"] }
 daydream-device={path="device"}
 semver = "1"
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }

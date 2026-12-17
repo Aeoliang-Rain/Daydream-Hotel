@@ -49,7 +49,7 @@ npx --no-install daydream verify MyDream
 ```
 
 - `manifest.json` 列出入口、依赖的接口版本、运行要求、动作和资源。源文件只可静态导入同层或 `shared` 下的相对路径。工具不执行项目脚本。`dream.json` 保存各层模块和描述，`dream.lock.json` 记录编译器、逐项哈希与组合摘要。`verify` 对照本地锁文件，分发前需单独核实签名和受信任的来源。
-- 此阶段可运行纯前端 JS/TS。`view(state, environment)` 返回标题、正文和动作按钮。`interact(id, state, environment)` 返回含 `state` 的对象。每份前端位于独立的 QuickJS 工作线程。限制为 8 MiB 运行时堆、256 KiB 栈、每次调用 150 ms 中断检查和外层超时。单层至多 384 KiB，组合包至多 768 KiB。前端无 DOM、网络、系统文件接口或插件加载权限。
+- 前端支持 JS/TS。`view(state, environment)` 返回标题、正文和动作按钮。`interact(id, state, environment)` 返回含 `state` 的对象。每份前端位于独立的 QuickJS 工作线程。限制为 8 MiB 运行时堆、256 KiB 栈、每次调用 150 ms 中断检查和外层超时。单层至多 384 KiB，组合包至多 768 KiB。前端无 DOM、网络、系统文件接口或插件加载权限。
 - 协议 5 以 `daydream.dream/1` 为格式。宿主 SDK 包版本、协议代次与清单版本分别校验。云模块只下发描述和摘要。设备模块与云函数的执行、隐私授权、替换界面与后台运行须按各自测试记录确认。协议 4 的书库兼容测试不覆盖这些功能。
 - 在测试库编译普通客户端与设备模块后，运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-program`，另开终端执行 `python platform/check-program-ui.py`。测试只用临时签名与模拟身份，检查目录跳转、运行时接口隔离、超时和输出上限。
 
@@ -64,6 +64,22 @@ A creator registers a public GitHub repository URL or an optional [Forgejo sourc
 Run bash platform/ci.sh via Compatibility for the pinned GitHub revision. It tests the packaged executables in a fresh directory and separate test schema, then produces SHA256SUMS. Verify before extracting. Retain the previous directory and matching database snapshot. Stop writes before making a consistent test copy. Never reuse credentials or run restore tests against live data.
 
 A restore review expires after two minutes. A new review supersedes the previous review by that operator. The server checks scope, record revisions, operator and generation under the restore lock. An empty change set is rejected. Checkpoints cover dream records and their journaled file references. Save both the database and its volume. They do not back up all hotel data. Revisions share two checked copies of each payload within one database. This does not protect against loss of the database. Explicit record erasure prevents restoration of older values. Removing a file reference can be reversed at an authorized checkpoint. Test data only. General executable packages, independent worker isolation, native isolation, all SDK capabilities, instance migration and independent production qualification remain outstanding.
+
+## 独立构建云海随身听
+
+解压 `daydream-guest-0.5.0.zip`。它包含独立项目 `manual`、`radio` 和 Rust 客户端模块开发库 `radio/sdk`。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --manifest-path radio/local/Cargo.toml --locked --target wasm32-unknown-unknown --release
+cp radio/local/target/wasm32-unknown-unknown/release/cloud_radio.wasm radio/local/radio.wasm
+npx --no-install daydream build radio
+npx --no-install daydream verify radio
+```
+
+CI 从同一份源码压缩包在两个空目录中分别编译，比较 WASM、两个示例的完整包与锁文件。清单摘要、编译器版本和 Rust 工具链记录在同名 JSON 中。比较时以相同工具链、源码、路径映射和构建参数为准，跨系统构建可能产生不同字节。仓库示例的锁文件对应随仓的 WASM。
+
+`connect`、`interact` 和 `receive` 可请求当前前端获准调用的动作。Rust 客户端后端依次复查运行身份、酒店授权、模块接口、动作和输入。媒体文件由旅者选取，前端只请求播放和暂停。切换到大字版会替换前端通道，原音频和模块状态继续使用。每次调用使用新的线性内存，仅保存通过校验的显式状态。禁止导入宿主接口和启动函数。限制包括 1 至 16 MiB 线性内存、每次 200 万燃料单位、每进程 4 个并发任务、24 个驻留模块和每账号会话 8 个模块。每条通道保留最近 32 个成功结果，超过缓存的已完成请求拒绝重放，累计 8192 个成功请求后需重连通道。该示例依赖在线策略复核，未覆盖离线授权、关闭窗口后的播放或云函数执行。
 
 ## SDK 0.5.0 access and live record budgets
 
@@ -106,7 +122,7 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 
 ## 协议 4 书库的加密会话与附件验收范围
 
-以下旧接口仅用于协议 4 的兼容测试。协议 5 取消强制受保护展示和输入。隐私提醒与加密分别管理。本地隐私读取由 Rust 客户端后端判断并在本地独立显示。云端隐私读取由酒店服务端判断，默认经独立系统浏览器的可信授权页确认。仅当实例允许且本次采用内置认证时才可在隔离认证环境呈现，外置失败不得自动切换。登录预允许隐私读取和设备权限的两项选择均默认关闭，只对本次登录有效。
+以下旧接口仅用于协议 4 的兼容测试。协议 5 取消强制受保护展示和输入。隐私提醒与加密分别管理。本地隐私读取由 Rust 客户端后端判断并在本地独立显示。云端隐私读取由酒店服务端判断，默认经独立系统浏览器的可信授权页确认。仅当实例允许且本次采用内置认证时才可在隔离认证环境呈现，外置失败不得自动切换。登录预允许分为云端隐私读取、本地隐私读取和设备权限三项，分别选择。三项默认关闭，只对本次登录有效。酒店服务端管理云端选择，Rust 客户端后端管理本地与设备选择。界面只显示各项状态，三项均选中时也不显示总权限名称或徽标。保留逐项关闭和全部关闭，不提供一键全开。恢复登录、换账号或再次登录均不继承。预允许不能覆盖系统权限、实例规则、旅者的业务权限或 AI 的独立操作授权。
 
 普通客户端按酒店、旅者、已发布梦境、包摘要、设备和会话分别核验。标准 SDK 对外提供 `sdk.e2ee`。在受信宿主里使用，当前运行包是已签名的数据型书库。调试书库提供验收入口，发行包移除此入口。没有附带聊天梦境。平台尚未通过第三方可执行代码隔离和独立安全审计，测试请使用虚拟身份和合成内容。
 

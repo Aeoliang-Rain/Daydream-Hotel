@@ -479,20 +479,29 @@ try {
   assert.doesNotMatch(await policy("/"), /unsafe-eval/);
   assert.equal((await fetch(`${backend}/daydream.volume`)).status, 404);
   console.log("Worker CSP and separate web root OK");
-  async function installProgram() {
+  async function installProgram(radio = false) {
     const read = (name) =>
-      JSON.parse(readFileSync(new URL(`./examples/manual/${name}`, import.meta.url), "utf8"));
+      JSON.parse(
+        readFileSync(
+          new URL(`./examples/${radio ? "radio" : "manual"}/${name}`, import.meta.url),
+          "utf8",
+        ),
+      );
     const pkg = read("dream.json");
     const sum = read("dream.lock.json").packageManifestDigest;
-    const source = "https://github.com/example/standalone-manual";
-    const revision = "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
+    const source = radio
+      ? "https://github.com/example/radio"
+      : "https://github.com/example/standalone-manual";
+    const revision = radio
+      ? "b481363c3505c12bc1f53b532924743eb8ea9ef972392108b1803894edc5f0b9"
+      : "df40c5d995948e206301d52f2139fa05048bb7dabf690012871b10356412d6ce";
     const { id: dream } = await rpc(
       "create",
       {
-        slug: "manual",
-        summary: "通过独立项目打包的说明书",
-        category: "阅读",
-        title: "旅者说明书",
+        slug: radio ? "cloud-radio" : "manual",
+        summary: radio ? "让本机的音乐随你同行。" : "通过独立项目打包的说明书",
+        category: radio ? "音乐" : "阅读",
+        title: radio ? "云海随身听" : "旅者说明书",
         source,
       },
       "studio",
@@ -515,6 +524,44 @@ try {
     return { dream, revision, sum, pkg };
   }
   if (!preview) {
+    const radio = await installProgram(true);
+    const local = {
+      dream: radio.dream,
+      digest: radio.sum,
+      version: radio.pkg.version,
+      sdk: 5,
+      protocolVersion: 5,
+      manifestVersion: 1,
+      hostSdkVersion: "0.5.0",
+    };
+    const media = {
+      dream: radio.dream,
+      digest: radio.sum,
+      allow: ["localCompute", "mediaPlayback"],
+    };
+    const listing = (await rpc("catalog")).find((x) => x.id === radio.dream);
+    assert.equal(listing.manifest.localModule, true);
+    assert.equal(listing.manifest.playsAudio, true);
+    await rpc("grant", { dream: radio.dream, cap: "open" });
+    assert.equal((await rpc("open", local, "traveler", 403)).error, "CONSENT_REQUIRED");
+    await rpc("allowProgram", { ...media, allow: ["localCompute"] }, "traveler", 409);
+    await rpc("allowProgram", { ...media, digest: "a".repeat(64) }, "traveler", 409);
+    await rpc("allowProgram", media);
+    assert.deepEqual((await rpc("open", local)).result, radio.pkg);
+    const available = (await rpc("capabilities", { dream: radio.dream })).available;
+    for (const cap of media.allow) assert(available.includes(cap));
+    let policy = (await rpc("sdkPolicy", {}, "admin")).revision;
+    for (const cap of media.allow) {
+      for (const mode of ["disabled", "open"]) {
+        policy = (await rpc("setSdkPolicy", { cap, mode, rules: [], revision: policy }, "admin"))
+          .revision;
+        await rpc("check", local, "traveler", mode === "disabled" ? 403 : 200);
+      }
+    }
+    await rpc("revoke", { dream: radio.dream, cap: "open" });
+    await rpc("grant", { dream: radio.dream, cap: "open" });
+    await rpc("check", local, "traveler", 403);
+    console.log("Per-package local and media rights, current policy and consent revocation OK");
     const { dream, sum, pkg } = await installProgram();
     const ctx = {
       dream,
@@ -594,6 +641,7 @@ try {
     ]);
     await rpc("publish", { dream: almanac, digest: sum, policy: "compatible" }, "studio");
     if (programTest) {
+      await installProgram(true);
       const { sum, revision } = await installProgram();
       assert.match(await policy("/device/program.worker.js"), /'wasm-unsafe-eval'/);
       console.log("Signed local project", revision, sum, "press Enter to stop");

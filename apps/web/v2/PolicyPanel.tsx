@@ -13,6 +13,8 @@ import {
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
   open: "打开梦境",
+  localCompute: "运行本地计算模块",
+  mediaPlayback: "控制本机音频播放",
   fileRead: "读取有权访问的附件",
   fileUpload: "上传附件",
   fileDelete: "移除附件",
@@ -46,6 +48,8 @@ const groups: { name: string; actions: Action[] }[] = [
     name: "梦境 SDK",
     actions: [
       "open",
+      "localCompute",
+      "mediaPlayback",
       "read",
       "write",
       "fileRead",

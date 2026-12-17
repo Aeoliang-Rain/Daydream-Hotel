@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS grants_v2(
  traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, cap text NOT NULL,
  PRIMARY KEY(traveler_id,dream_id,cap)
 );
+CREATE TABLE IF NOT EXISTS program_grant(
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream,
+ package text NOT NULL, cap text NOT NULL, granted timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(traveler_id,dream_id,package,cap),
+ FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
+);
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS signature bytea;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS claimed timestamptz;
 CREATE INDEX IF NOT EXISTS next_job ON build_job(created) WHERE status IN ('queued','building');

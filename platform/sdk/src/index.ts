@@ -9,6 +9,8 @@ export {
   type Resource,
   type Fields,
   type ViewModel,
+  type Invocation,
+  type Transition,
   checkFields,
   supportsProgram,
   verifyProgram,

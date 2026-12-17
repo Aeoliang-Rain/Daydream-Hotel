@@ -29,6 +29,18 @@ test("compile the standalone project, verify the whole combination and reject su
   await assert.rejects(verifyProgram(leak, digest), /INVALID_PACKAGE/);
 });
 
+test("assemble both frontends and a Rust module, verify every body and the lock", async () => {
+  const radio = fileURLToPath(new URL("../examples/radio/", import.meta.url));
+  const { pkg, report } = await compileProject(radio, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${radio}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${radio}dream.lock.json`, "utf8")));
+  assert.equal(pkg.layers.player.kind, "wasm");
+  assert.notEqual(pkg.layers.large.sha256, pkg.layers.regular.sha256);
+  await verifyProgram(pkg, report.packageManifestDigest);
+  pkg.layers.player.body = pkg.layers.large.body;
+  await assert.rejects(verifyProgram(pkg, report.packageManifestDigest), /LAYER_DIGEST_MISMATCH/);
+});
+
 test("reject undeclared imports, indirect role crossing, opaque privacy and inconsistent lock", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "daydream-compiler-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

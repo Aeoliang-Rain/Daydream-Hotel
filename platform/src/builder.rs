@@ -260,6 +260,29 @@ async fn next(
     } else {
         fetch(http, &source, &rev).await
     };
+    // Run once per build, before taking DB locks or signing. Validate
+    // exports and resource limits without executing guest instructions.
+    if let Ok((m, _)) = &fetched
+        && m["format"] == program::FORMAT
+        && let Some(layer) = m["layers"]
+            .as_object()
+            .and_then(|x| x.values().find(|l| l["role"] == "local"))
+    {
+        let encoded = layer["body"].as_str().unwrap_or_default().to_owned();
+        let mib = m["requirements"]["memoryMiB"].as_u64().unwrap_or_default();
+        let valid = layer["kind"] == "wasm"
+            && tokio::task::spawn_blocking(move || {
+                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .is_ok_and(|bytes| device_runtime::Machine::compile(&bytes, mib).is_ok())
+            })
+            .await
+            .unwrap_or(false);
+        if !valid {
+            fetched = Err(Fault(400, "INVALID_MODULE"));
+        }
+    }
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
     // The RPC path locks the traveler before policy, dream and job. Take

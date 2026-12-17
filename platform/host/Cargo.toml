@@ -9,6 +9,8 @@ publish=false
 crate-type=["rlib","cdylib"]
 
 [dependencies]
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["std","validate","stable","extra-checks","portable-dispatch"] }
 daydream-device={ path="../device" }
 zeroize="1.8"
 hyper = { version = "1", features = ["http1", "server"] }

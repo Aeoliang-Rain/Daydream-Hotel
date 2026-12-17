@@ -17,6 +17,10 @@ node --test platform/sdk/test.mjs platform/sdk/program.test.mjs
 bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
+sdk="$RUNNER_TEMP/project-sdk"
+mkdir -p "$sdk"
+npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.5.0.tgz"
+python3 platform/guest-kit.py "$out/daydream-guest-0.5.0.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 for product in traveler studio admin; do
   for version in 0.2.1 0.2.1-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs

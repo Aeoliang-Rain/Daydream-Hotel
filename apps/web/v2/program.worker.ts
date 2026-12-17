@@ -31,7 +31,8 @@ async function create(source: string) {
   }
   run(`${source}\n;"true"`);
   return (method: string, args: unknown[]) => {
-    if (!["view", "interact", "invoke", "snapshot"].includes(method)) throw Error("UNKNOWN_METHOD");
+    if (!["view", "interact", "invoke", "snapshot", "connect", "receive"].includes(method))
+      throw Error("UNKNOWN_METHOD");
     const data = JSON.stringify(args);
     if (data.length > 65536) throw Error("INPUT_LIMIT");
     return run(`JSON.stringify(Dream.${method}(...JSON.parse(${JSON.stringify(data)})))`);

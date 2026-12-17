@@ -261,7 +261,9 @@ async fn api(
  result},
  "me"=>json!({"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
  "catalog"=>{
- let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion','requirements',e.manifest->'requirements')),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
+ let items=t.query("SELECT jsonb_build_object('id',d.id,'title',title,'summary',about,'category',category,'slug',slug,'recommended',recommended,'published',published,'version',e.version,'digest',current_digest,'protocols',$1::int[],'manifest',jsonb_strip_nulls(jsonb_build_object('format',e.manifest->>'format','sdk',e.sdk,'protocolVersion',e.sdk,'manifestVersion',$2::int,'sdkVersion',e.manifest->>'sdkVersion','requirements',e.manifest->'requirements',
+ 'localModule',jsonb_path_exists(e.manifest,'$.layers.* ? (@.role == \"local\")'),
+ 'playsAudio',jsonb_path_exists(e.manifest,'$.actions[*] ? (@.permission == \"media.control\")'))),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE NOT revoked ORDER BY published DESC,id LIMIT 500",&[&s.protocols,&LIBRARY_MANIFEST]).await?;
  list(items)},
  "favorites" if product=="traveler"=>{
  let ids:Vec<Uuid>=serde_json::from_value(data["ids"].clone()).map_err(|_|Fault(400,"INVALID_ID"))?;
@@ -345,23 +347,49 @@ async fn api(
  control::allowed(&t,uid,Some(app),"fileUpload").await?;
  t.execute("INSERT INTO upload_consent(traveler_id,dream_id,request_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&uid,&app,&id(data,"request")?]).await?;
  json!({"saved":true})},
+ "allowProgram" if product=="traveler"=>{
+ let app=id(data,"dream")?;
+ let hash=field(data,"digest",64)?;
+ let row=t.query_opt("SELECT e.revoked,e.sdk FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest WHERE d.id=$1 AND d.current_digest=$2 FOR SHARE OF e,d",&[&app,&hash]).await?.ok_or(Fault(409,"UNKNOWN_PACKAGE"))?;
+ if row.get::<_,bool>(0)||row.get::<_,i32>(1)!=5||!s.protocols.contains(&5){return Err(Fault(409,"VERSION_REVOKED"))}
+ let package=builder::verify(&t,s.trusted.as_deref(),s.instance,app,hash).await?;
+ let required=program::features(&package);
+ if data["allow"]!=json!(required){return Err(Fault(409,"PERMISSION_CHANGED"))}
+ control::allowed(&t,uid,Some(app),"open").await?;
+ for cap in required{
+ control::allowed(&t,uid,Some(app),cap).await?;
+ t.execute("INSERT INTO program_grant(traveler_id,dream_id,package,cap) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&uid,&app,&hash,&cap]).await?;
+ }
+ t.execute("INSERT INTO grants_v2 VALUES($1,$2,'open') ON CONFLICT DO NOTHING",&[&uid,&app]).await?;
+ json!({"granted":true})},
  "grant"|"revoke" if product=="traveler"=>{
  let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
  if !matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
  if cmd=="grant"{control::allowed(&t,uid,Some(app),cap).await?;t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{if matches!(cap,"open"|"fileUpload"){
  t.execute("DELETE FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&app]).await?;
  }
- if cap=="open"{secure::forget(&t,uid,app).await?;}
+ if cap=="open"{
+ t.execute("DELETE FROM program_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&app]).await?;
+ secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
  "sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
- "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
+ "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2
+ UNION SELECT to_jsonb(g.cap) FROM program_grant g JOIN dream d ON d.id=g.dream_id AND d.current_digest=g.package
+ WHERE g.traveler_id=$1 AND g.dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
  _=>return Err(Fault(403,"DENIED"))
  };
     if matches!(
         cmd,
-        "create" | "queue" | "publish" | "recommend" | "checkpoint" | "grant" | "revoke"
+        "create"
+            | "queue"
+            | "publish"
+            | "recommend"
+            | "checkpoint"
+            | "grant"
+            | "revoke"
+            | "allowProgram"
     ) {
         let info = json!({"dream":data["dream"].as_str().and_then(|v|v.parse::<Uuid>().ok()),"action":cmd});
         t.execute(
@@ -450,6 +478,14 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
         .is_none()
         {
             return Err(Fault(403, "DENIED"));
+        }
+        if protocol == 5 {
+            for cap in program::features(&manifest) {
+                control::allowed(t, uid, Some(app), cap).await?;
+                if t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&h,&cap]).await?.is_none(){
+                    return Err(Fault(403,"CONSENT_REQUIRED"))
+                }
+            }
         }
         if cmd == "open" {
             t.execute(

@@ -1,6 +1,8 @@
 import type { Transport } from "./host.js";
 export type Action =
   | "open"
+  | "localCompute"
+  | "mediaPlayback"
   | "fileRead"
   | "fileUpload"
   | "fileDelete"

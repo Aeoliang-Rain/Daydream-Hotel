@@ -4,6 +4,8 @@ export interface Layer {
   kind: "js" | "wasm";
   interface: number;
   requires: Record<string, number>;
+  allow?: string[];
+  label?: string;
   sha256: string;
   body?: string;
 }
@@ -60,7 +62,11 @@ export interface Program {
     memoryMiB: number;
   };
 }
+export type LocalBinding = { session: string; owner: string };
+export type Invocation = { name: string; version: number; input: Record<string, unknown> };
+export type Transition = { state?: unknown; call?: Invocation };
 export type ViewModel = {
+  size?: "normal" | "large";
   title: string;
   text: string;
   actions: { id: string; label: string }[];
