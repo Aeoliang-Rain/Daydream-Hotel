@@ -437,7 +437,7 @@ try {
     });
     await vite.listen();
     console.log(
-      "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/?inspect=1 · press Enter to stop",
+      "TEST ISSUER · LOCAL DATA ONLY · http://127.0.0.1:5173/lab.html · press Enter to stop",
     );
     await once(process.stdin, "data");
     process.stdin.destroy();

@@ -1,6 +1,7 @@
 import { Button } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
+import { useDecision } from "./Decision";
 import { native, post } from "./connection";
 type List = { current: string | null; context: string; others: { name: string; id: string }[] };
 const notify = () => {
@@ -41,6 +42,7 @@ export function syncAccount(me: Account | null) {
   };
 }
 export function Accounts({ me }: { me?: Account }) {
+  const { ask, dialog } = useDecision();
   const [list, set] = useState<List>();
   const [err, fail] = useState("");
   const [busy, wait] = useState(false);
@@ -60,13 +62,13 @@ export function Accounts({ me }: { me?: Account }) {
   async function act(action: string, target?: string) {
     if (!list || busy) return;
     if (
-      !window.confirm(
+      !(await ask(
         action === "forget"
           ? "退出所选账号并从本浏览器移除？"
           : action === "clear"
             ? "退出本浏览器中的所有账号？"
             : "请先保存所有标签页里的工作。切换后将重新打开酒店，继续吗？",
-      )
+      ))
     )
       return;
     wait(true);
@@ -81,6 +83,7 @@ export function Accounts({ me }: { me?: Account }) {
   }
   return (
     <section className="stack panel">
+      {dialog}
       <h2>账号管理</h2>
       <p>本浏览器同时使用一个账号。切换会同步到其他标签页。暂存的账号在会话到期后需重新登录。</p>
       {me && (

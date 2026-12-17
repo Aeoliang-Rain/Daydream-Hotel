@@ -1,11 +1,5 @@
 import {
   Button,
-  Dialog,
-  DialogActions,
-  DialogBody,
-  DialogContent,
-  DialogSurface,
-  DialogTitle,
   Field,
   FluentProvider,
   Input,
@@ -27,7 +21,7 @@ import {
   WeatherMoonRegular,
   WeatherSunnyRegular,
 } from "@fluentui/react-icons";
-import { type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   type Account,
@@ -47,14 +41,12 @@ import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
+import { useDecision } from "./Decision";
 import { PolicyPanel } from "./PolicyPanel";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
 
-const Inspector = import.meta.env.DEV
-  ? lazy(() => import("./inspect").then((m) => ({ default: m.Inspector })))
-  : null;
 const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "白日梦酒店后台" };
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
@@ -200,39 +192,6 @@ function Settings({
       )}
     </div>
   );
-}
-function useDecision() {
-  const [question, setQuestion] = useState<{ text: string; done: (yes: boolean) => void } | null>(
-    null,
-  );
-  const answer = (yes: boolean) => {
-    question?.done(yes);
-    setQuestion(null);
-  };
-  const ask = (text: string) => new Promise<boolean>((done) => setQuestion({ text, done }));
-  const dialog = question && (
-    <Dialog
-      modalType="alert"
-      open
-      onOpenChange={(_, state) => {
-        if (!state.open) answer(false);
-      }}
-    >
-      <DialogSurface>
-        <DialogBody>
-          <DialogTitle>核对本次操作</DialogTitle>
-          <DialogContent>{question.text}</DialogContent>
-          <DialogActions>
-            <Button onClick={() => answer(false)}>取消</Button>
-            <Button appearance="primary" onClick={() => answer(true)}>
-              确认继续
-            </Button>
-          </DialogActions>
-        </DialogBody>
-      </DialogSurface>
-    </Dialog>
-  );
-  return { ask, dialog };
 }
 type Run = (fn: () => Promise<unknown>) => void;
 function Creator({ debug, run }: { debug: boolean; run: Run }) {
@@ -714,11 +673,6 @@ function Hotel() {
       data-layout={layout}
       className="sky"
     >
-      {Inspector && sim?.get("inspect") === "1" && (
-        <Suspense>
-          <Inspector />
-        </Suspense>
-      )}
       {!me ? (
         <main className="arrival">
           <Background night={night} motion={!seen ? "pause" : motion} />

@@ -3,32 +3,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>白日梦酒店 · 多端调试</title>
+<link rel="stylesheet" href="./art/daydream.css">
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#e9eef7;color:#172841;display:grid;grid-template-rows:auto 1fr;height:100dvh;font:14px/1.45 "Noto Sans SC",sans-serif}
-header{background:#fff;padding:12px 16px;display:flex;gap:10px 14px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #c7d2e2}
-select,input,button,a{box-sizing:border-box;color:inherit;background:white;font:inherit;min-height:34px;padding:5px 9px;border:1px solid #a7b9d0;border-radius:6px}
-header input{width:78px}button,a{cursor:pointer}button:hover,a:hover{background:#eef3ff}
-:focus-visible{outline:2px solid #2853a0;outline-offset:2px}
-a{text-decoration:none}strong{font-size:16px}label{display:flex;align-items:center;gap:5px}
-main{overflow:auto;display:grid;align-items:center;justify-items:center;padding:20px;background-image:radial-gradient(#c4d3e4 1px,transparent 1px);background-size:18px 18px}
-iframe{border:0;background:white;box-shadow:0 8px 24px #1a355322;transform-origin:top left}
-output{color:#45607e}#reset{background:#264f8d;color:white}
+body{margin:0}.preview{background:var(--colorNeutralBackground2);color:var(--colorNeutralForeground1);display:grid;grid-template-rows:auto 1fr;height:100dvh;font:var(--fontSizeBase300) / var(--lineHeightBase300) var(--fontFamilyBase)}
+header{background:var(--colorNeutralBackground1);padding:12px 16px;display:flex;gap:10px 14px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--colorNeutralStroke2)}
+select,input,button,a{box-sizing:border-box;color:inherit;background:var(--colorNeutralBackground1);font:inherit;min-height:34px;padding:5px 9px;border:1px solid var(--colorNeutralStroke1);border-radius:var(--borderRadiusLarge)}
+header input{width:78px}button,a{cursor:pointer}button:hover,a:hover{background:var(--colorBrandBackground2)}
+:focus-visible{outline:2px solid var(--colorStrokeFocus2);outline-offset:2px}
+a{text-decoration:none}strong{font-size:var(--fontSizeBase400)}label{display:flex;align-items:center;gap:5px}
+main{overflow:auto;display:grid;align-items:center;justify-items:center;padding:20px;}
+main>div{width:attr(data-width px);height:attr(data-height px);overflow:clip}
+iframe{transform:scale(attr(data-scale type(<number>),1));border:0;background:var(--colorNeutralBackground1);box-shadow:var(--shadow16);transform-origin:top left}
+output{color:var(--colorNeutralForeground2)}#reset{background:var(--colorBrandBackground);color:var(--colorNeutralForegroundOnBrand)}
 </style>
-<header>
-<strong>白日梦酒店 · 多端调试</strong>
-<label>布局<select id="layout"><option value="">自动</option><option value="phone">手机</option><option value="tablet">平板</option><option value="desktop">桌面</option></select></label>
-<label>输入<select id="input"><option value="">自动</option><option value="touch">触摸</option><option value="pointer">键鼠</option><option value="pen">触控笔</option><option value="mixed">混合</option></select></label>
-<label>密度<select id="density"><option value="">自动</option><option value="compact">紧凑</option><option value="touch">触摸</option></select></label>
-<label>宿主<select id="mode"><option value="">自动</option><option value="split">分栏</option><option value="fullscreen">全屏</option><option value="window">独立窗口模拟</option></select></label>
-<label>宽<input type="number" min="320" max="3840" id="width"></label>
-<label>高<input type="number" min="320" max="3840" id="height"></label>
-<button id="rotate" type="button">调换宽高</button>
-<button id="actual" type="button" aria-pressed="false">原始大小</button>
-<button id="reset" type="button">恢复自动</button>
-<a href="/" target="_blank" rel="noopener">打开实际应用</a>
-<output></output>
-</header>
-<main><div><iframe src="/?inspect=1" title="实际客户端" allow="clipboard-write"></iframe></div></main>
-<script type="module" src="./lab.ts"></script>
-</html>
+<body data-ddh data-tone="day"><div id="preview"></div>
+<script type="module" src="./lab-view.tsx"></script>
+</body></html>
