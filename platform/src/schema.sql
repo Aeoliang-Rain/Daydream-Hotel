@@ -150,4 +150,44 @@ CREATE OR REPLACE VIEW billed_size AS
  UNION ALL SELECT traveler_id,dream_id,bytes FROM visible_attachment
  UNION ALL SELECT traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL
   AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance);
+-- A new generation prevents a late S3 DELETE from affecting reuploads.
+CREATE TABLE IF NOT EXISTS chunk_generation(
+ base_key text PRIMARY KEY CHECK(length(base_key)=64), nonce uuid NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_review(
+ actor uuid PRIMARY KEY REFERENCES traveler, token_hash text NOT NULL, plan_hash text NOT NULL,
+ expires timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chunk_retirement(
+ object_key text PRIMARY KEY, hash text NOT NULL, bytes int NOT NULL,
+ target text NOT NULL, batch uuid NOT NULL, actor uuid REFERENCES traveler,
+ queued timestamptz DEFAULT clock_timestamp() NOT NULL,
+ retry timestamptz DEFAULT clock_timestamp() NOT NULL, failures int NOT NULL DEFAULT 0,
+ problem text
+);
+CREATE INDEX IF NOT EXISTS removal_retry ON chunk_retirement(target,retry);
+CREATE INDEX IF NOT EXISTS checkpoint_bounds ON checkpoint(boundary);
+-- A reference survives if its journal interval contains any retained point.
+-- Conservatively keep even erased history until its last protected point expires.
+CREATE OR REPLACE VIEW attachment_protection AS
+ SELECT a.id, a.committed IS NULL AS staging, a.cancelled, a.expires, a.bytes,
+  CASE WHEN a.committed IS NULL THEN
+    CASE WHEN a.cancelled OR a.expires<=now() THEN 'expired' ELSE 'upload' END
+   WHEN l.k IS NOT NULL OR j.digest IS NOT NULL THEN 'live'
+   WHEN j.change_id IS NULL THEN 'unknown'
+   WHEN p.id IS NOT NULL THEN 'protected' ELSE 'unreferenced' END AS reason,
+  p.id AS point, p.locked, p.captured
+ FROM attachment a LEFT JOIN live_record_size l
+  ON l.traveler_id=a.traveler_id AND l.dream_id=a.dream_id AND l.k=a.ledger_key
+ LEFT JOIN LATERAL (
+   SELECT change_id,digest FROM journal WHERE traveler_id=a.traveler_id AND dream_id=a.dream_id
+   AND k=a.ledger_key ORDER BY change_id DESC LIMIT 1
+ ) j ON a.committed IS NOT NULL
+ LEFT JOIN LATERAL (
+   SELECT c.id,c.locked,c.captured FROM (
+    SELECT change_id,digest,lead(change_id) OVER (ORDER BY change_id) AS until_change
+    FROM journal WHERE traveler_id=a.traveler_id AND dream_id=a.dream_id AND k=a.ledger_key
+   ) h JOIN checkpoint c ON h.change_id<=c.boundary AND (h.until_change IS NULL OR h.until_change>c.boundary)
+   WHERE h.digest IS NOT NULL ORDER BY c.locked DESC,c.captured DESC,c.id LIMIT 1
+ ) p ON a.committed IS NOT NULL AND l.k IS NULL AND j.digest IS NULL;
 COMMIT;

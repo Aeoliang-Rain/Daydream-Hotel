@@ -159,7 +159,9 @@ try {
         FILE_S3_ACCESS_KEY: process.env.TEST_S3_ACCESS_KEY,
         FILE_S3_SECRET_KEY: process.env.TEST_S3_SECRET_KEY,
       }
-    : { FILE_ROOT: root };
+    : // A disposable test directory can be on a nearly full shared runner disk.
+      // Keep the absolute reserve and test pressure separately on an isolated volume.
+      { FILE_ROOT: root, FILE_RESERVE_PERCENT: "0" };
   await run(
     "hotel",
     hotel,

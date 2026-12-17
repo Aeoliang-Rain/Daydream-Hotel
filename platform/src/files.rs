@@ -29,7 +29,7 @@ fn text(s: &Value, n: usize) -> Res<&str> {
         .filter(|x| !x.trim().is_empty() && x.len() <= n && !x.chars().any(char::is_control))
         .ok_or(BAD)
 }
-fn key(user: Uuid, app: Uuid, h: &str) -> String {
+pub(super) fn key(user: Uuid, app: Uuid, h: &str) -> String {
     digest(format!("{user}/{app}/{h}").as_bytes())
 }
 fn count(n: i32) -> usize {
@@ -102,6 +102,8 @@ async fn put(
     {
         return Err(CONFLICT);
     }
+    let current = reclamation::generation(t, k).await?;
+    let k = current.as_str();
     disk.put(k, h, b).await?;
     t.execute(
         "INSERT INTO attachment_chunk VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
@@ -161,12 +163,17 @@ async fn begin(
  let received=parts(t,file).await?.into_iter().map(|p|p.get::<_,i32>(0)).collect::<Vec<_>>();
  return Ok(json!({"id":file,"received":received,"committed":done}))
  }
-    if disk
-        .status()
-        .await?
-        .is_some_and(|(free, reserve)| free < reserve.saturating_add(bytes as u64))
-    {
-        return Err(FULL);
+    if disk.kind() == "local" {
+        t.execute("SELECT pg_advisory_xact_lock(208004)", &[])
+            .await?;
+        let in_flight = reclamation::reserved(t).await?;
+        if disk.status().await?.is_some_and(|(free, reserve)| {
+            free.saturating_sub(reserve).saturating_sub(in_flight) < bytes as u64
+        }) {
+            return Err(FULL);
+        }
+    } else {
+        disk.status().await?;
     }
     if control::limits(t, user, app, true)
         .await?
@@ -476,10 +483,11 @@ pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value>
  SELECT (SELECT count(*) FROM subset),(SELECT coalesce(sum(bytes),0) FROM subset),coalesce(sum(bytes) FILTER(WHERE original),0),coalesce(sum(bytes) FILTER(WHERE NOT original),0) FROM objects",&[&user,&app,&kind]).await?;
     let areas=t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'kind',kind,'count',count(*),'bytes',sum(bytes)) FROM visible_attachment WHERE ($1::uuid IS NULL OR traveler_id=$1) AND ($2::uuid IS NULL OR dream_id=$2) AND ($3::text IS NULL OR kind=$3) GROUP BY traveler_id,dream_id,kind ORDER BY sum(bytes) DESC,traveler_id,dream_id,kind LIMIT 500",&[&user,&app,&kind]).await?;
     let tables=t.query("SELECT jsonb_build_object('name',relname,'table',pg_table_size(relid),'indexes',pg_indexes_size(relid)) FROM pg_stat_user_tables WHERE schemaname=current_schema() ORDER BY pg_total_relation_size(relid) DESC,relname LIMIT 500",&[]).await?;
+    let (total, warning) = disk.capacity();
     let status = disk.status().await;
     let available = status.is_ok();
     let free = status.ok().flatten();
     Ok(
-        json!({"backend":disk.kind(),"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
+        json!({"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
     )
 }

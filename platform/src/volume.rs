@@ -21,12 +21,14 @@ const CORRUPT: Fault = Fault(503, "FILE_CORRUPT");
 pub enum Volume {
     Offline,
     Local(Arc<Disk>),
-    S3(Arc<AmazonS3>, String),
+    S3(Arc<AmazonS3>, String, String),
 }
 pub struct Disk {
     root: PathBuf,
     instance: Uuid,
     reserve: u64,
+    warning: u64,
+    total: u64,
 }
 fn io(e: std::io::Error) -> Fault {
     match e.kind() {
@@ -182,13 +184,33 @@ impl Volume {
                     return Err(OFF);
                 }
                 let root = p.canonicalize().map_err(io)?;
+                let total = fs2::total_space(&root).map_err(io)?;
+                let percent = |name: &str, fallback: u64| -> Res<u64> {
+                    let pct = env::var(name)
+                        .unwrap_or_else(|_| fallback.to_string())
+                        .parse::<u64>()
+                        .map_err(|_| OFF)?;
+                    if pct >= 100 {
+                        return Err(OFF);
+                    }
+                    Ok(total / 100 * pct)
+                };
+                let reserve = percent("FILE_RESERVE_PERCENT", 15)?;
+                let warning = percent("FILE_WARNING_PERCENT", 20)?;
+                if warning <= reserve || total == 0 {
+                    return Err(OFF);
+                }
                 let d = Disk {
                     root,
                     instance,
-                    reserve: env::var("FILE_RESERVE_BYTES")
-                        .unwrap_or_else(|_| "1073741824".to_owned())
-                        .parse()
-                        .map_err(|_| OFF)?,
+                    total,
+                    warning,
+                    reserve: reserve.max(
+                        env::var("FILE_RESERVE_BYTES")
+                            .unwrap_or_else(|_| "1073741824".to_owned())
+                            .parse()
+                            .map_err(|_| OFF)?,
+                    ),
                 };
                 d.ready()?;
                 Ok(Self::Local(Arc::new(d)))
@@ -216,6 +238,7 @@ impl Volume {
                     .with_allow_http(u.scheme() == "http")
                     .with_timeout(Duration::from_secs(8))
                     .with_connect_timeout(Duration::from_secs(3));
+                let target = digest(format!("s3/{endpoint}/{bucket}/{pre}/{instance}").as_bytes());
                 let s3 = AmazonS3Builder::new()
                     .with_endpoint(endpoint)
                     .with_bucket_name(bucket)
@@ -243,11 +266,64 @@ impl Volume {
                 let result = fetch(&s3, &probe, &digest(token.as_bytes())).await;
                 s3.delete(&probe).await.map_err(remote)?;
                 result?;
-                let volume = Self::S3(Arc::new(s3), pre);
+                let volume = Self::S3(Arc::new(s3), pre, target);
                 volume.status().await?;
                 Ok(volume)
             }
             _ => Err(OFF),
+        }
+    }
+    // Bound queued deletes to the original storage destination across restarts.
+    pub fn target(&self) -> Res<String> {
+        match self {
+            Self::Offline => Err(OFF),
+            Self::Local(d) => Ok(digest(
+                format!("local/{:?}/{}", d.root, d.instance).as_bytes(),
+            )),
+            Self::S3(_, _, target) => Ok(target.clone()),
+        }
+    }
+    pub async fn retire(&self, key: &str, hash: &str) -> Res<()> {
+        if !valid(key) || !valid(hash) {
+            return Err(CORRUPT);
+        }
+        match self {
+            Self::Offline => Err(OFF),
+            Self::Local(d) => {
+                let (d, k, h) = (d.clone(), key.to_owned(), hash.to_owned());
+                disk(move || {
+                    let p = d.location(&k, false)?;
+                    match p.symlink_metadata() {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Ok(m) if m.is_file() => (),
+                        _ => return Err(CORRUPT),
+                    }
+                    d.get(&k, &h)?;
+                    std::fs::remove_file(&p).map_err(io)?;
+                    sync_dir(p.parent().ok_or(OFF)?)
+                })
+                .await
+            }
+            Self::S3(s, pre, _) => {
+                let k = path(pre, key);
+                match s.head(&k).await {
+                    Err(object_store::Error::NotFound { .. }) => return Ok(()),
+                    Err(e) => return Err(remote(e)),
+                    Ok(_) => (),
+                }
+                fetch(s, &k, hash).await?;
+                s.delete(&k).await.map_err(remote)?;
+                match s.head(&k).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    _ => Err(Fault(503, "REMOVAL_PENDING")),
+                }
+            }
+        }
+    }
+    pub fn capacity(&self) -> (Option<u64>, Option<u64>) {
+        match self {
+            Self::Local(d) => (Some(d.total), Some(d.warning.max(d.reserve))),
+            _ => (None, None),
         }
     }
     pub fn kind(&self) -> &'static str {
@@ -264,7 +340,7 @@ impl Volume {
                 let d = d.clone();
                 disk(move || d.ready().map(|n| Some((n, d.reserve)))).await
             }
-            Self::S3(s, pre) => {
+            Self::S3(s, pre, _) => {
                 use futures_util::TryStreamExt;
                 // Narrow health check. The identity is restricted to the configured prefix.
                 let p = Key::from(pre.clone());
@@ -283,7 +359,7 @@ impl Volume {
                 let (d, k, h) = (d.clone(), key.to_owned(), h.to_owned());
                 disk(move || d.get(&k, &h)).await
             }
-            Self::S3(s, pre) => fetch(s, &path(pre, key), h).await,
+            Self::S3(s, pre, _) => fetch(s, &path(pre, key), h).await,
         }
     }
     pub async fn put(&self, key: &str, h: &str, b: Vec<u8>) -> Res<()> {
@@ -296,7 +372,7 @@ impl Volume {
                 let (d, k, h) = (d.clone(), key.to_owned(), h.to_owned());
                 disk(move || d.put(&k, &h, &b)).await
             }
-            Self::S3(s, pre) => {
+            Self::S3(s, pre, _) => {
                 let k = path(pre, key);
                 match s.put_opts(&k, b.into(), PutMode::Create.into()).await {
                     Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
@@ -347,6 +423,8 @@ mod tests {
             Volume::Local(Arc::new(Disk {
                 root: dir.clone(),
                 instance,
+                total: 10000,
+                warning: 2000,
                 reserve,
             }))
         };
@@ -374,7 +452,15 @@ mod tests {
             v.put(&h, &h, sample).await,
             Err(Fault(503, "FILE_CORRUPT"))
         ));
-        std::fs::remove_file(file).unwrap();
+        assert!(matches!(
+            v.retire(&h, &h).await,
+            Err(Fault(503, "FILE_CORRUPT"))
+        ));
+        assert!(file.is_file());
+        std::fs::write(&file, b"one").unwrap();
+        v.retire(&h, &h).await.unwrap();
+        assert!(!file.exists());
+        v.retire(&h, &h).await.unwrap();
         std::fs::remove_file(marker).unwrap();
         std::fs::remove_dir(shard).unwrap();
         std::fs::remove_dir(root).unwrap();

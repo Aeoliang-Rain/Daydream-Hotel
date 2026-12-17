@@ -130,20 +130,23 @@ async function browser(executable, name, entry = "/") {
   );
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await once(ws, "open");
-  const inflight = new Set();
+  let httpActivity = 0;
   const calls = new Map();
   let next = 0;
   ws.onmessage = ({ data }) => {
     const { id, method, params, result, error } = JSON.parse(data);
     if (method === "Network.webSocketFrameSent" || method === "Network.webSocketFrameReceived")
       frames.push(params.response.payloadData);
-    if (method === "Network.requestWillBeSent") {
-      requests.push(params.request);
-      if (params.request.url.startsWith(`${origin}/`) && params.type !== "EventSource")
-        inflight.add(params.requestId);
-    }
-    if (method === "Network.loadingFailed" || method === "Network.loadingFinished")
-      inflight.delete(params.requestId);
+    if (method === "Network.requestWillBeSent") requests.push(params.request);
+    if (
+      [
+        "Network.loadingFailed",
+        "Network.loadingFinished",
+        "Network.responseReceived",
+        "Network.dataReceived",
+      ].includes(method)
+    )
+      httpActivity++;
     const pending = calls.get(id);
     if (pending) {
       calls.delete(id);
@@ -180,9 +183,16 @@ async function browser(executable, name, entry = "/") {
   const idle = async (log) => {
     for (let i = 0; i < 20; i++) {
       const before = requests.length;
+      const activity = httpActivity;
       const size = statSync(log).size;
       await sleep(1000);
-      if (!inflight.size && requests.length === before && statSync(log).size === size) return;
+      if (
+        (await evaluate("document.readyState === 'complete'")) &&
+        httpActivity === activity &&
+        requests.length === before &&
+        statSync(log).size === size
+      )
+        return;
     }
     throw Error("Chat gateway did not settle before file selection");
   };

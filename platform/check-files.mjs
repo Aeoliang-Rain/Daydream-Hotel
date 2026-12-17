@@ -108,6 +108,73 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   await file("fileDelete", del);
   await file("fileDelete", del);
   await file("fileRead", { id: pic, variant: "thumbnail" }, 404);
+  // A rollback must still work after cleanup of a cancelled duplicate and
+  // an expired partial upload. Reviving a lease invalidates an earlier plan.
+  await rpc("reviewCleanup", {}, "traveler", 403);
+  await rpc("cleanStorage", {}, "studio", 403);
+  await rpc("grant", { dream, cap: "fileUpload" });
+  const stage = async (payload, mode) => {
+    const request = uuid();
+    const args = { ...sample, bytes: payload.length, checksum: hash(hash(payload)), request };
+    const { id } = await file("fileBegin", args);
+    await file("filePart", {
+      id,
+      request,
+      part: 0,
+      sha256: hash(payload),
+      data: payload.toString("base64"),
+    });
+    if (mode === "abort") await file("fileAbort", { request, id });
+    if (mode === "commit") await file("fileCommit", { request, id });
+    return { id, request, args };
+  };
+  const cancelled = await stage(chunks[1], "abort");
+  const other = randomBytes(127);
+  const orphan = await stage(other, "commit");
+  await file("fileDelete", { id: orphan.id, request: uuid() });
+  const abandoned = await stage(randomBytes(101), "leave");
+  const inspect = () => rpc("reviewCleanup", {}, "admin");
+  const first = await inspect();
+  assert(first.protected.some((x) => x.file === pic && x.point === point && x.locked));
+  assert.equal(first.estimated, 127);
+  assert.equal(first.shared, 1);
+  assert.equal(first.expired, 1);
+  await db.query("UPDATE attachment SET expires=now()-interval '1 minute' WHERE id=$1", [
+    abandoned.id,
+  ]);
+  await rpc("cleanStorage", { confirm: first.plan }, "admin", 409);
+  const second = await inspect();
+  assert.equal(second.estimated, 228);
+  assert.equal(second.expired, 2);
+  const prior = (
+    await db.query("SELECT object_key FROM attachment_chunk WHERE file_id=$1", [orphan.id])
+  ).rows[0].object_key;
+  const cleaned = await rpc("cleanStorage", { confirm: second.plan }, "admin");
+  assert.equal(cleaned.references, 3);
+  assert.equal(cleaned.worker.failed, 0);
+  assert.equal(cleaned.worker.removedBytes, 228);
+  await rpc("cleanStorage", { confirm: second.plan }, "admin", 409);
+  await file("fileBegin", cancelled.args, 409);
+  assert.equal((await inspect()).estimated, 0);
+  const next = await stage(other, "commit");
+  const key = (
+    await db.query("SELECT object_key FROM attachment_chunk WHERE file_id=$1", [next.id])
+  ).rows[0].object_key;
+  assert.notEqual(key, prior);
+  assert.equal((await file("fileRead", { id: next.id, part: 0 })).data, other.toString("base64"));
+  await file("fileDelete", { id: next.id, request: uuid() });
+  const another = await inspect();
+  await rpc("cleanStorage", { confirm: another.plan }, "admin");
+  assert.equal((await file("fileRead", { id, part: 1 })).data, chunks[1].toString("base64"));
+  const stats = (await rpc("fileStorage", {}, "admin")).reclamation;
+  assert.equal(stats.pending, 0);
+  assert(stats.recent.some((e) => e.action === "removedChunk"));
+  await rpc("revoke", { dream, cap: "fileUpload" });
+  console.log(
+    "Cleanup OK",
+    backend,
+    "stale plan, expiry, cancellation, reupload, shared & checkpoint refs",
+  );
   const scope = { scope: "hotel", confirmScope: "hotel", point };
   const { plan, changes } = await rpc("inspect", scope, "admin");
   assert.equal(changes, 1);

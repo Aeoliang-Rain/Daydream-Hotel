@@ -1,14 +1,19 @@
 import { Button, Field, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Entity, Settings } from "../../../platform/sdk/src/policy";
+import { useDecision } from "./Decision";
 import { rpc } from "./connection";
 
 type Group = { traveler: string; dream: string; kind: string; bytes: number; count: number };
 type Usage = {
+  reclamation: CleanupReport;
   backend: "offline" | "local" | "s3";
   available: boolean;
   free: number | null;
   reserve: number | null;
+  warning: number | null;
+  total: number | null;
+  sampled: number;
   files: number;
   logical: number;
   physical: number;
@@ -86,6 +91,7 @@ export function StoragePanel() {
               : `剩余 ${bytes(view.free)}，预留 ${bytes(view.reserve ?? 0)}`}
         </p>
       )}
+      {view && <Capacity view={view} />}
       <div className="row">
         <Field label="旅者">
           <Select value={traveler} onChange={(_, d) => person(d.value)}>
@@ -171,8 +177,193 @@ export function StoragePanel() {
               </p>
             ))}
           </details>
+          <Cleanup
+            report={view.reclamation}
+            available={view.available}
+            refresh={() => change({ ...filter })}
+          />
         </>
       )}
     </section>
+  );
+}
+type CleanupReport = {
+  reserved: number;
+  pending: number;
+  problems: number;
+  recent: {
+    action: string;
+    at: string;
+    batch: string;
+    actor: string;
+    bytes?: number;
+    estimated?: number;
+    problem?: string;
+  }[];
+};
+type CleanupPlan = {
+  plan: string;
+  estimated: number;
+  shared: number;
+  expired: number;
+  references: number;
+  objects: number;
+  protected: { file: string; point: string; bytes: number; captured: string; locked: boolean }[];
+};
+function Cleanup({
+  report,
+  refresh,
+  available,
+}: { report: CleanupReport; refresh: () => void; available: boolean }) {
+  const [plan, setPlan] = useState<CleanupPlan>();
+  const [busy, setBusy] = useState(false);
+  const [message, tell] = useState("");
+  const { ask, dialog } = useDecision();
+  async function inspect() {
+    setBusy(true);
+    setPlan(undefined);
+    tell("");
+    try {
+      setPlan(await rpc<CleanupPlan>("reviewCleanup"));
+    } catch {
+      tell("预览失败。请检查存储连接和管理权限。");
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function execute(p: CleanupPlan) {
+    if (
+      !(await ask(
+        `将从全酒店移除 ${p.references} 条无效分片引用，预计可清理 ${bytes(p.estimated)}。已保留的恢复点与在用文件不受影响。请在预览后两分钟内确认。`,
+      ))
+    )
+      return;
+    setBusy(true);
+    setPlan(undefined);
+    try {
+      const result = await rpc<{
+        batch: string;
+        worker: {
+          failed?: number;
+          removedBytes?: number;
+          freeChange?: number | null;
+          pending?: boolean;
+        };
+      }>("cleanStorage", { confirm: p.plan });
+      const w = result.worker;
+      const delta = w.freeChange;
+      const impact =
+        delta == null
+          ? "实际可用空间变化待核实。"
+          : `本轮卷可用空间${delta >= 0 ? "增加" : "减少"} ${bytes(Math.abs(delta))}，包括同期其他读写。`;
+      tell(
+        `已提交批次 ${result.batch}。${w.pending ? "等待后台处理。" : `本轮队列已移除 ${bytes(w.removedBytes ?? 0)} 对象。${impact}`}${w.failed ? "有对象待复核，请查看下方记录。" : ""}`,
+      );
+    } catch (e) {
+      const code = e instanceof Error ? e.message : "";
+      tell(
+        code === "CLEANUP_REVIEW_REQUIRED"
+          ? "清理范围已变化或预览已过期，请重新预览。"
+          : code === "REAUTH_REQUIRED"
+            ? "需要最近两分钟内的认证，请重新登录。"
+            : "未能确认结果。请先检查清理记录。",
+      );
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  }
+  return (
+    <section className="stack panel" aria-label="全酒店清理">
+      {dialog}
+      <h3>全酒店清理</h3>
+      <p>
+        上传预留 {bytes(report.reserved)} · 待处理 {bytes(report.pending)} · 需复核{" "}
+        {report.problems} 项
+      </p>
+      <small>
+        清理范围覆盖整间酒店，不受上方文件筛选影响。每批最多处理 128
+        条引用，先清理已过期或取消的上传。
+      </small>
+      <Button disabled={busy || !available} onClick={inspect}>
+        预览可清理空间
+      </Button>
+      {plan && (
+        <>
+          <p>
+            过期或取消 {plan.expired} 条 · 历史无引用 {plan.references - plan.expired} 条 · 仍共享{" "}
+            {plan.shared} 个对象
+          </p>
+          <strong>
+            预计可移除 {plan.objects} 个对象，共 {bytes(plan.estimated)}
+          </strong>
+          {plan.protected.length > 0 && (
+            <>
+              <h4>恢复点正在保护的附件</h4>
+              <small>按大小展示前 20 份，每份列出一个保留原因。可回收空间为零。</small>
+              {plan.protected.map((x) => (
+                <p key={x.file}>
+                  附件 {x.file.slice(0, 8)} · {bytes(x.bytes)} · {x.locked ? "锁定" : "自动"} ·{" "}
+                  {new Date(x.captured).toLocaleString()} · 恢复点 {x.point}
+                </p>
+              ))}
+            </>
+          )}
+          {plan.references > 0 ? (
+            <Button disabled={busy} onClick={() => execute(plan)}>
+              复核并清理本批
+            </Button>
+          ) : (
+            <p>本次没有可移除的引用。</p>
+          )}
+        </>
+      )}
+      <output aria-live="polite">{message}</output>
+      {report.recent.length > 0 && (
+        <details>
+          <summary>最近清理记录</summary>
+          {report.recent.map((e, i) => (
+            <p key={e.at + e.batch + String(i)}>
+              {new Date(e.at).toLocaleString()} ·{" "}
+              {e.action === "cleanStorage"
+                ? "提交清理"
+                : e.action === "removedChunk"
+                  ? "已移除对象"
+                  : "待复核"}{" "}
+              · {bytes(e.bytes ?? e.estimated ?? 0)} {e.problem} · 批次 {e.batch} · 操作者 {e.actor}
+            </p>
+          ))}
+        </details>
+      )}
+    </section>
+  );
+}
+function Capacity({ view }: { view: Usage }) {
+  const {
+    free,
+    total,
+    reserve,
+    warning,
+    reclamation: { reserved },
+  } = view;
+  const date = new Date(view.sampled * 1000);
+  if (free === null || total === null || reserve === null || warning === null)
+    return <small>采样于 {date.toLocaleString()}。容量未知时不依据使用量推算可用空间。</small>;
+  const writable = free - reserve - reserved;
+  return (
+    <div className="stack">
+      <small>
+        采样于 {date.toLocaleString()} · 卷容量 {bytes(total)} · 已用{" "}
+        {bytes(Math.max(0, total - free))} · 预警线 {bytes(warning)} · 扣除预留和在途后可写{" "}
+        {bytes(Math.max(0, writable))}
+      </small>
+      {writable <= 0 ? (
+        <p role="alert">
+          可写空间不足。请清理可回收内容或扩容。需增加至少 {bytes(1 - writable)} 才能超过保护线。
+        </p>
+      ) : (
+        free - reserved < warning && <output>可用空间低于预警线。请检查上传预留和历史数据。</output>
+      )}
+    </div>
   );
 }

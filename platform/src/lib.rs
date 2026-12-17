@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod channel_server;
 mod files;
+mod reclamation;
 #[path = "../tls_channel.rs"]
 mod tls_channel;
 mod volume;

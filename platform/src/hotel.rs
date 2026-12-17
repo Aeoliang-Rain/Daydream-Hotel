@@ -127,6 +127,9 @@ async fn tick(s: &Hotel) -> Res<()> {
     let t = db.transaction().await?;
     history::capture(&t, true).await?;
     t.commit().await?;
+    if s.volume.kind() != "offline" {
+        reclamation::drain(&mut db, &s.volume, 8).await?;
+    }
     Ok(())
 }
 async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
@@ -254,6 +257,9 @@ async fn api(
  t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
  json!({"digest":h})},
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
+ "reviewCleanup"|"cleanStorage" if operator=>{
+ if cmd=="cleanStorage"&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ reclamation::plan(&t,&s.volume,uid,cmd,data).await?},
  "fileStorage" if operator=>files::report(&t,&s.volume,data).await?,
  "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id",&[]).await?),
  "checkpoint" if operator=>json!({"point":history::capture(&t,false).await?}),
@@ -290,6 +296,15 @@ async fn api(
         .await?;
     }
     t.commit().await?;
+    if cmd == "cleanStorage" {
+        let mut result = result;
+        // Retire only after committing the metadata fence, even on cancellation.
+        result["worker"] = match reclamation::drain(&mut db, &s.volume, 8).await {
+            Ok(value) => value,
+            Err(_) => json!({"pending":true}),
+        };
+        return Ok(Json(result));
+    }
     Ok(Json(result))
 }
 fn list(rows: Vec<tokio_postgres::Row>) -> Value {
