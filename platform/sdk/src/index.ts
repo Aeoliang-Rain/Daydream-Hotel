@@ -22,7 +22,12 @@ export interface Snapshot {
   actualEnvironment: Environment;
   effectiveEnvironment: Environment;
 }
-export type Capabilities = { available: string[]; limits: Record<string, number> };
+export type Capabilities = {
+  available: string[];
+  limits: Record<string, number>;
+  revision?: number;
+  denied?: Record<string, string>;
+};
 export interface Constraint {
   platforms?: Environment["platform"][];
   devices?: Layout[];
@@ -77,6 +82,7 @@ export function dream(b: Bridge) {
     getEnvSnapshot: () => b.getEnvSnapshot(),
     subscribeEnv: (listener: (s: Snapshot) => void) => b.subscribeEnv(listener),
     capabilities: () => b.capabilities(),
+    env: { getLimits: async () => ({ ...(await b.capabilities()).limits }) },
     app: {
       checkUpdate: () => b.request<Update>("check", {}),
       restart: () => b.restart(),

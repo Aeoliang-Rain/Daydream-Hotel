@@ -1,0 +1,463 @@
+import { Button, Field, Input, Select } from "@fluentui/react-components";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type Action,
+  type Decision,
+  type Entity,
+  type Level,
+  type Mode,
+  type Rule,
+  type Settings,
+  manage,
+} from "../../../platform/sdk/src/policy";
+import { rpc } from "./connection";
+const names: Record<Action, string> = {
+  open: "打开梦境",
+  read: "读取记录",
+  write: "写入与删除记录",
+  favorites: "整理收藏",
+  review: "发表评价",
+  create: "创建项目",
+  queue: "提交构建",
+  publish: "发布版本",
+};
+const types: Record<Mode, string> = {
+  disabled: "禁用",
+  specified: "指定开放",
+  approval: "申请开放",
+  open: "全部开放",
+};
+const decisions = {
+  pending: "待审批",
+  approved: "已批准",
+  specified: "已指定",
+  revoked: "已撤销",
+  rejected: "已拒绝",
+};
+const groups: { name: string; actions: Action[] }[] = [
+  { name: "梦境 SDK", actions: ["open", "read", "write"] },
+  { name: "客户端 SDK", actions: ["favorites", "review"] },
+  { name: "开发者 SDK", actions: ["create", "queue", "publish"] },
+];
+const effects = { Deny: "禁止", Allow: "允许", Block: "强制禁止" };
+const levels = { person: "旅者总额", dream: "梦境总额", member: "本梦境内的个人额度" };
+const uuid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+type Run = (fn: () => Promise<unknown>) => void;
+type Execute = (fn: () => Promise<unknown>) => void;
+type Api = ReturnType<typeof manage>;
+function label(who: Entity) {
+  return who.name ? `${who.name} · ${who.id.slice(0, 8)}` : who.id;
+}
+function Choices({ items }: { items: Entity[] }) {
+  return items.map((x) => (
+    <option key={x.id} value={x.id}>
+      {label(x)}
+    </option>
+  ));
+}
+function FieldRules({
+  items,
+  list,
+  edit,
+}: { items: Entity[]; list: Rule[]; edit: (a: Rule[]) => void }) {
+  const [level, set] = useState("Everyone");
+  const [who, pick] = useState("");
+  const [effect, choose] = useState<Rule["effect"]>("Deny");
+  const subjects = { Everyone: "所有人", Person: "单个旅者", Group: "用户组", Role: "角色" };
+  return (
+    <div className="stack">
+      <p>同级禁止优先。强制禁止始终优先，允许仍受上层策略和旅者授权限制。</p>
+      {list.map((r, i) => {
+        const [kind, key] =
+          r.who === "Everyone" ? ["Everyone", ""] : (Object.entries(r.who)[0] ?? ["Everyone", ""]);
+        const found = items.find((p) => p.id === key);
+        return (
+          <div key={JSON.stringify(r)} className="row">
+            <strong>{effects[r.effect]}</strong> {subjects[kind as keyof typeof subjects]}{" "}
+            {found ? label(found) : key}
+            <Button onClick={() => edit(list.filter((_, j) => i !== j))}>移除</Button>
+          </div>
+        );
+      })}
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const rule: Rule = {
+            who:
+              level === "Everyone"
+                ? "Everyone"
+                : level === "Person"
+                  ? { Person: who }
+                  : level === "Role"
+                    ? { Role: who }
+                    : { Group: who },
+            effect,
+          };
+          if (!list.some((x) => JSON.stringify(x) === JSON.stringify(rule))) edit([...list, rule]);
+        }}
+      >
+        <Field label="适用对象">
+          <Select
+            value={level}
+            onChange={(e) => {
+              set(e.target.value);
+              pick("");
+            }}
+          >
+            {Object.entries(subjects).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        {level === "Person" ? (
+          <Field label="旅者">
+            <Select required value={who} onChange={(e) => pick(e.target.value)}>
+              <option value="">选择旅者</option>
+              <Choices items={items} />
+            </Select>
+          </Field>
+        ) : level !== "Everyone" ? (
+          <Field label="角色或用户组编号">
+            <Input required value={who} pattern={uuid} onChange={(e) => pick(e.target.value)} />
+          </Field>
+        ) : null}
+        <Field label="规则效果">
+          <Select value={effect} onChange={(e) => choose(e.target.value as Rule["effect"])}>
+            {Object.entries(effects).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Button type="submit">加入草稿</Button>
+      </form>
+    </div>
+  );
+}
+function Operation({
+  api,
+  execute,
+  cap,
+  data,
+  admin,
+  dream,
+}: { api: Api; execute: Execute; cap: Action; data: Settings; admin: boolean; dream?: string }) {
+  const current = data.modes.find((x) => x.cap === cap)?.mode ?? "open";
+  const [mode, pick] = useState(current);
+  const [rules, edit] = useState(data.policies?.find((p) => p.cap === cap)?.rules ?? []);
+  const [reason, set] = useState("");
+  const scoped = groups[0]?.actions.includes(cap);
+  const choices = (scoped ? data.dreams : data.people) ?? [];
+  const [target, select] = useState("");
+  const { revision } = data;
+  const entries = data.access.filter(
+    (a) => a.cap === cap && (admin || a.target === (scoped ? dream : data.self)),
+  );
+  const decide = (id: string, x: Decision) => execute(() => api.decide(revision, cap, id, x));
+  const pending = entries.some((x) => x.status === "pending" || x.status === "approved");
+  return (
+    <div className="stack">
+      <strong>实例当前策略 · {types[current]}</strong>
+      {admin && (
+        <Field label="开放方式">
+          <Select value={mode} onChange={(e) => pick(e.target.value as Mode)}>
+            {Object.entries(types).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      )}
+      {(admin || (dream && scoped)) && (
+        <>
+          <details>
+            <summary>
+              {admin ? "实例规则" : "梦境内规则"} · {rules.length} 条
+            </summary>
+            <FieldRules list={rules} items={data.people ?? []} edit={edit} />
+          </details>
+          {admin && mode !== current && (
+            <p role="alert">更改开放方式会撤销原有指定、批准和待审批申请。</p>
+          )}
+          <div>
+            <Button
+              appearance="primary"
+              onClick={() => execute(() => api.set(revision, cap, mode, rules))}
+            >
+              保存{admin ? "实例" : "梦境"}规则
+            </Button>
+          </div>
+        </>
+      )}
+      {admin && current === "specified" && (
+        <div className="row">
+          <Field label={scoped ? "指定梦境" : "指定旅者"}>
+            <Select value={target} onChange={(e) => select(e.target.value)}>
+              <option value="">选择对象</option>
+              <Choices items={choices} />
+            </Select>
+          </Field>
+          <Button disabled={!target} onClick={() => decide(target, "specified")}>
+            指定开放
+          </Button>
+        </div>
+      )}
+      {!admin && current === "approval" && !pending && (
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            execute(() => api.request(revision, cap, reason));
+          }}
+        >
+          <Field label="申请理由">
+            <Input required maxLength={150} value={reason} onChange={(e) => set(e.target.value)} />
+          </Field>
+          <Button type="submit">提交申请</Button>
+        </form>
+      )}
+      {entries.map((x) => (
+        <div className="row" key={x.target}>
+          <strong>{choices.find((y) => y.id === x.target)?.name ?? x.target}</strong>
+          {decisions[x.status]} · {x.reason}
+          {admin && x.status === "pending" && (
+            <>
+              <Button onClick={() => decide(x.target, "approved")}>批准</Button>
+              <Button onClick={() => decide(x.target, "rejected")}>拒绝</Button>
+            </>
+          )}
+          {admin && ["approved", "specified"].includes(x.status) && (
+            <Button onClick={() => decide(x.target, "revoked")}>撤销</Button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+function Members({ api, data, execute }: { api: Api; data: Settings; execute: Execute }) {
+  const [person, pick] = useState("");
+  const row = data.memberships?.find((m) => m.person === person);
+  return (
+    <details>
+      <summary>角色和用户组</summary>
+      <Field label="分配对象">
+        <Select value={person} onChange={(e) => pick(e.target.value)}>
+          <option value="">选择成员</option>
+          <Choices items={data.people ?? []} />
+        </Select>
+      </Field>
+      {person && (
+        <form
+          key={person + data.revision}
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const f = new FormData(e.currentTarget);
+            const read = (name: string) =>
+              String(f.get(name))
+                .split(/[ ,，]+/)
+                .filter(Boolean);
+            execute(() => api.membership(data.revision, person, read("roles"), read("groups")));
+          }}
+        >
+          <p>使用一致的 UUID 关联成员和规则。多个编号用逗号分隔，留空即可移除。</p>
+          <Field label="角色编号">
+            <Input name="roles" defaultValue={row?.roles.join(",")} />
+          </Field>
+          <Field label="用户组编号">
+            <Input name="groups" defaultValue={row?.groups.join(",")} />
+          </Field>
+          <Button type="submit">保存成员关系</Button>
+        </form>
+      )}
+    </details>
+  );
+}
+function Limits({
+  api,
+  execute,
+  data,
+  admin,
+}: { api: Api; execute: Execute; data: Settings; admin: boolean }) {
+  const [scope, change] = useState<Level>(admin ? "person" : "member");
+  const [key, pick] = useState("");
+  const target = key || null;
+  const items = (scope === "dream" ? data.dreams : data.people) ?? [];
+  const record = data.quotas?.find((q) => q.scope === scope && q.target === target);
+  const base = data.quotas?.find((q) => q.scope === scope && !q.target);
+  const current = items.find((x) => x.id === target);
+  return (
+    <details>
+      <summary>记录存储额度</summary>
+      <div className="stack">
+        <div className="row">
+          {admin && (
+            <Field label="额度范围">
+              <Select
+                value={scope}
+                onChange={(e) => {
+                  change(e.target.value as Level);
+                  pick("");
+                }}
+              >
+                <option value="person">旅者总额</option>
+                <option value="dream">梦境总额</option>
+              </Select>
+            </Field>
+          )}
+          <Field label={admin ? "额度对象" : levels.member}>
+            <Select value={key} onChange={(e) => pick(e.target.value)}>
+              <option value="">{admin ? "默认额度" : "选择本梦境成员"}</option>
+              <Choices items={items} />
+            </Select>
+          </Field>
+        </div>
+        {(admin || key) && (
+          <form
+            key={scope + key + data.revision}
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              execute(() =>
+                api.quota(data.revision, {
+                  scope,
+                  target,
+                  item: Number(f.get("item")),
+                  bytes: Number(f.get("bytes")),
+                }),
+              );
+            }}
+          >
+            <p>
+              {record ? "已单独设置" : base ? "继承默认值" : "本层未限制总量"}
+              {current ? ` · 已用 ${current.used.toLocaleString()} B` : ""}
+              。只计算当前记录，历史另计。收紧额度保留已有记录，按各层剩余额度的最小值限制新增。
+            </p>
+            <div className="row">
+              <Field label="记录总量（字节）">
+                <Input
+                  name="bytes"
+                  type="number"
+                  min={0}
+                  max={Number.MAX_SAFE_INTEGER}
+                  required
+                  defaultValue={String(record?.bytes ?? base?.bytes ?? "")}
+                />
+              </Field>
+              <Field label="单条上限（字节）">
+                <Input
+                  name="item"
+                  type="number"
+                  min={0}
+                  max={65536}
+                  required
+                  defaultValue={String(record?.item ?? base?.item ?? 65536)}
+                />
+              </Field>
+              <Button type="submit">保存额度</Button>
+              {record && (
+                <Button
+                  type="button"
+                  onClick={() =>
+                    execute(() => api.quota(data.revision, { scope, target, inherit: true }))
+                  }
+                >
+                  {key ? "恢复继承" : "移除默认额度"}
+                </Button>
+              )}
+            </div>
+          </form>
+        )}
+      </div>
+    </details>
+  );
+}
+export function PolicyPanel({
+  product,
+  dream,
+  run,
+}: { product: "admin" | "studio" | "traveler"; dream?: string; run: Run }) {
+  const admin = product === "admin";
+  const api = useMemo(() => manage(rpc, dream), [dream]);
+  const [data, set] = useState<Settings>();
+  const [busy, wait] = useState(false);
+  const [done, notify] = useState(false);
+  const choices = groups.filter(
+    (_, i) => admin || (product === "studio" ? i === 2 || (dream && i === 0) : i === 1),
+  );
+  const [cap, pick] = useState<Action>(choices[0]?.actions[0] ?? "open");
+  const refresh = useCallback(async () => set(await api.get()), [api]);
+  useEffect(() => run(refresh), [refresh, run]);
+  const execute: Execute = (fn) => {
+    run(async () => {
+      wait(true);
+      notify(false);
+      try {
+        await fn();
+        await refresh();
+        notify(true);
+      } finally {
+        wait(false);
+      }
+    });
+  };
+  return (
+    <section className="panel stack">
+      <div className="row">
+        <h2>{product === "traveler" ? "功能申请" : "SDK 能力管理"}</h2>
+        <Button disabled={busy} onClick={() => run(refresh)}>
+          重新读取
+        </Button>
+      </div>
+      {done && <output>已更新，后续请求按当前策略执行。</output>}
+      {data && (
+        <fieldset
+          className="stack"
+          disabled={busy}
+          style={{ border: 0, margin: 0, padding: 0, minWidth: 0, overflowWrap: "anywhere" }}
+        >
+          <Field label="业务操作">
+            <Select
+              value={cap}
+              onChange={(e) => {
+                pick(e.target.value as Action);
+                notify(false);
+              }}
+            >
+              {choices.map((g) => (
+                <optgroup key={g.name} label={g.name}>
+                  {g.actions.map((k) => (
+                    <option key={k} value={k}>
+                      {names[k]}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </Select>
+          </Field>
+          <Operation
+            key={cap + data.revision}
+            api={api}
+            execute={execute}
+            cap={cap}
+            data={data}
+            admin={admin}
+            dream={dream}
+          />
+          {(admin || dream) && (
+            <>
+              <Members api={api} execute={execute} data={data} />
+              <Limits api={api} execute={execute} data={data} admin={admin} />
+            </>
+          )}
+        </fieldset>
+      )}
+    </section>
+  );
+}

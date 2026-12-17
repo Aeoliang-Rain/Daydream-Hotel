@@ -1,3 +1,4 @@
+export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type LoginMethod = "internal" | "external";
 export type LoginPolicy = { modes: LoginMethod[]; revision: number };

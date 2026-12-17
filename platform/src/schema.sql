@@ -68,4 +68,55 @@ CREATE TABLE IF NOT EXISTS restore_review (
  actor uuid PRIMARY KEY REFERENCES traveler ON DELETE CASCADE,
  token_hash text NOT NULL, plan_hash text NOT NULL, expires timestamptz NOT NULL
 );
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS policy_revision bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS app_member(
+ dream uuid NOT NULL REFERENCES dream, account uuid NOT NULL REFERENCES traveler,
+ member uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(), PRIMARY KEY (dream,account)
+);
+INSERT INTO app_member(dream,account) SELECT dream_id,traveler_id FROM activity ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS sdk_policy(
+ dream uuid REFERENCES dream, cap text NOT NULL, mode text NOT NULL CHECK(mode IN ('disabled','specified','approval','open')),
+ rules jsonb NOT NULL, UNIQUE NULLS NOT DISTINCT (dream,cap)
+);
+CREATE TABLE IF NOT EXISTS sdk_access(
+ cap text NOT NULL, target uuid NOT NULL, status text NOT NULL CHECK(status IN ('specified','pending','approved','rejected','revoked')),
+ reason text NOT NULL, actor uuid NOT NULL REFERENCES traveler, changed timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(cap,target)
+);
+CREATE TABLE IF NOT EXISTS sdk_membership(
+ dream uuid REFERENCES dream, person uuid NOT NULL, roles uuid[] NOT NULL, groups uuid[] NOT NULL,
+ UNIQUE NULLS NOT DISTINCT (dream,person)
+);
+CREATE TABLE IF NOT EXISTS record_limits(
+ scope text NOT NULL CHECK(scope IN ('person','dream','member')), target uuid,
+ bytes bigint NOT NULL CHECK(bytes>=0), item int NOT NULL CHECK(item BETWEEN 0 AND 65536),
+ UNIQUE NULLS NOT DISTINCT(scope,target)
+);
+CREATE TABLE IF NOT EXISTS live_record_size(
+ traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
+ k text NOT NULL, bytes int NOT NULL, PRIMARY KEY(traveler_id,dream_id,k)
+);
+CREATE INDEX IF NOT EXISTS size_by_dream ON live_record_size(dream_id,traveler_id) INCLUDE(bytes);
+CREATE OR REPLACE FUNCTION update_live_record_size() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.digest IS NULL THEN
+   DELETE FROM live_record_size WHERE traveler_id=NEW.traveler_id AND dream_id=NEW.dream_id AND k=NEW.k;
+ ELSE
+   INSERT INTO live_record_size SELECT NEW.traveler_id,NEW.dream_id,NEW.k,octet_length(payload) FROM record_blob WHERE digest=NEW.digest
+   ON CONFLICT(traveler_id,dream_id,k) DO UPDATE SET bytes=excluded.bytes;
+ END IF;
+ RETURN NEW;
+END
+$$;
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='journal'::regclass AND tgname='journal_sizes') THEN
+   LOCK journal IN SHARE ROW EXCLUSIVE MODE;
+   INSERT INTO live_record_size SELECT traveler_id,dream_id,k,octet_length(payload)
+    FROM (SELECT DISTINCT ON (traveler_id,dream_id,k) traveler_id,dream_id,k,digest FROM journal
+    ORDER BY traveler_id,dream_id,k,change_id DESC) j JOIN record_blob USING(digest);
+   CREATE TRIGGER journal_sizes AFTER INSERT ON journal FOR EACH ROW EXECUTE FUNCTION update_live_record_size();
+ END IF;
+END
+$$;
 COMMIT;

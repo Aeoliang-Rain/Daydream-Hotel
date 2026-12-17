@@ -161,7 +161,17 @@ async fn api(
     }
     let operator = admin && product == "admin";
     let studio = creator && product == "studio";
+    let editing = matches!(
+        cmd,
+        "setSdkPolicy" | "setQuota" | "setMembership" | "decideAccess" | "requestAccess"
+    );
+    control::lock(&t, editing).await?;
+    if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
+        control::allowed(&t, uid, None, cmd).await?;
+    }
     let result=match cmd{
+ "sdkPolicy"|"setSdkPolicy"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
+ "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?).await?,
  "loginPolicy" if operator=>{
  let row=t.query_one("SELECT login_modes,login_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
  json!({"modes":row.get::<_,Vec<String>>(0),"revision":row.get::<_,i64>(1)})},
@@ -227,7 +237,7 @@ async fn api(
  "grant"|"revoke" if product=="traveler"=>{
  let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
  if !matches!(cap,"open"|"read"|"write"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
- if cmd=="grant"{t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
+ if cmd=="grant"{control::allowed(&t,uid,Some(app),cap).await?;t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
  "open"|"read"|"write"|"delete"|"check" if product=="traveler"=>run(&s,&t,uid,cmd,data).await?,
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
@@ -266,6 +276,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
     if data["version"] != row.get::<_, String>(0) || data["sdk"] != row.get::<_, i32>(1) {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
+    control::allowed(t, uid, Some(app), "open").await?;
     let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
     let current: String = row.get(4);
     let state = if current == h {
@@ -286,6 +297,11 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
             return Err(Fault(403, "DENIED"));
         }
         if cmd == "open" {
+            t.execute(
+                "INSERT INTO app_member(dream,account) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                &[&app, &uid],
+            )
+            .await?;
             value = manifest;
         }
         t.execute("INSERT INTO activity(traveler_id,dream_id) VALUES ($1,$2) ON CONFLICT(traveler_id,dream_id) DO UPDATE SET stamp=now()",&[&uid,&app]).await?;
@@ -295,6 +311,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, data: &Value)
         }
         let cap = if cmd == "read" { "read" } else { "write" };
         if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
+        control::allowed(t, uid, Some(app), cap).await?;
         value = history::record(t, uid, app, cmd, data).await?;
     }
     Ok(

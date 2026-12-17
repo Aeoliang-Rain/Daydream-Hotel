@@ -94,6 +94,20 @@ pub async fn record(
         return Err(Fault(409, "WRITE_CONFLICT"));
     }
     if let Some(h) = &hash {
+        let limit = control::limits(t, user, app, true).await?;
+        if b.len() > limit.record as usize {
+            return Err(Fault(413, "RECORD_TOO_LARGE"));
+        }
+        let prior = latest
+            .as_ref()
+            .and_then(|r| r.get::<_, Option<Vec<u8>>>(2))
+            .map_or(0, |p| p.len());
+        if limit
+            .remaining
+            .is_some_and(|free| b.len().saturating_sub(prior) as i64 > free)
+        {
+            return Err(Fault(409, "QUOTA_EXCEEDED"));
+        }
         t.execute(
             "INSERT INTO record_blob VALUES($1,$2,$2) ON CONFLICT DO NOTHING",
             &[&h, &b],

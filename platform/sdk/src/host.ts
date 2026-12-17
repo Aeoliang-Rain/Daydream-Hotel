@@ -58,7 +58,12 @@ export function bindHost(
       updates.add(fn);
       return () => updates.delete(fn);
     },
-    capabilities,
+    async capabilities() {
+      if (closed) throw Error("CLOSED");
+      const result = await capabilities();
+      if (closed) throw Error("CLOSED");
+      return structuredClone(result);
+    },
     restart: renew,
     async request<T>(cmd: "check" | "read" | "write" | "delete", args: unknown) {
       if (closed || blocked) throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");

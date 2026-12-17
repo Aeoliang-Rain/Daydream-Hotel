@@ -135,7 +135,7 @@ async function rpc(
     }),
   });
   const value = await r.json();
-  assert.equal(r.status, status, `${command} ${JSON.stringify(value)}`);
+  assert.ok([status].flat().includes(r.status), `${command} ${r.status} ${JSON.stringify(value)}`);
   return value;
 }
 try {
@@ -229,6 +229,122 @@ try {
   await db.query("update edition set manifest='{}'");
   await rpc("read", data, "traveler", 400);
   await db.query("update edition set manifest=$1", [manifest]);
+  {
+    const user = (await rpc("me")).id;
+    const initial = await rpc("sdkPolicy", {}, "admin");
+    let revision = initial.revision;
+    const studio = await rpc("sdkPolicy", { dream }, "studio");
+    const member = studio.people[0].id;
+    assert.notEqual(user, member);
+    assert.equal(JSON.stringify(studio.people).includes(user), false);
+    async function adjust(cmd, params, product = "admin", expected = 200) {
+      const result = await rpc(cmd, { ...params, dream, revision }, product, expected);
+      if (expected === 200) revision = result.revision;
+    }
+    const cap = "write";
+    const policy = (mode, rules = [], product = "admin") =>
+      adjust("setSdkPolicy", { mode, cap, rules }, product);
+    const dataCaps = () => rpc("capabilities", { dream });
+    const deny = async (reason) => {
+      assert.equal((await dataCaps()).denied.write, reason);
+      assert.equal((await rpc("write", data, "traveler", 403)).error, reason);
+    };
+    await policy("disabled");
+    await rpc(
+      "setSdkPolicy",
+      { revision: initial.revision, cap, rules: [], mode: "open" },
+      "admin",
+      409,
+    );
+    await deny("CAPABILITY_DISABLED");
+    await rpc("grant", { dream, cap }, "traveler", 403);
+    await rpc("revoke", { dream, cap });
+    await rpc("close", { dream });
+    await policy("specified");
+    assert.equal((await dataCaps()).denied.write, "CAPABILITY_DISABLED");
+    assert.equal((await rpc("write", data, "traveler", 403)).error, "DENIED");
+    await adjust("decideAccess", { cap, target: dream, status: "specified" });
+    assert.equal((await dataCaps()).denied.write, "CONSENT_REQUIRED");
+    await rpc("grant", { dream, cap });
+    await policy("approval");
+    await deny("APPROVAL_REQUIRED");
+    await adjust("requestAccess", { cap, reason: "save notes" }, "studio");
+    await adjust("decideAccess", { cap, target: dream, status: "approved" }, "studio", 403);
+    await adjust("decideAccess", { cap, target: dream, status: "approved" });
+    assert.ok((await dataCaps()).available.includes(cap));
+    await adjust("decideAccess", { cap, target: dream, status: "revoked" });
+    await deny("APPROVAL_REQUIRED");
+    const role = uuid();
+    const group = uuid();
+    await adjust("setMembership", { person: user, roles: [role], groups: [group] });
+    const rules = [
+      { who: { Group: group }, effect: "Deny" },
+      { who: { Role: role }, effect: "Allow" },
+    ];
+    await policy("open", rules);
+    await deny("POLICY_DENIED");
+    rules.push({ who: { Person: user }, effect: "Allow" });
+    await policy("open", rules);
+    assert.ok((await dataCaps()).available.includes(cap));
+    await policy("open", [{ who: { Person: member }, effect: "Block" }], "studio");
+    await deny("POLICY_DENIED");
+    await policy("open", [{ who: { Person: member }, effect: "Allow" }], "studio");
+    await policy("open", [...rules, { who: "Everyone", effect: "Block" }]);
+    await deny("POLICY_DENIED");
+    await policy("open");
+    const personal = { scope: "person", target: user, item: 20, bytes: 4 };
+    const pair = { scope: "member", target: member, item: 9, bytes: 5 };
+    const total = { scope: "dream", target: dream, item: 12, bytes: 5 };
+    await adjust("setQuota", pair, "admin", 403);
+    await adjust("setQuota", personal, "studio", 403);
+    await adjust("setQuota", { ...pair, target: user }, "studio", 403);
+    await adjust("setQuota", personal);
+    await adjust("setQuota", pair, "studio");
+    await adjust("setQuota", total);
+    assert.deepEqual((await dataCaps()).limits, {
+      recordBytes: 9,
+      storageBytes: 4,
+      remainingBytes: 4,
+    });
+    await rpc("write", { ...data, value: "oversized!" }, "traveler", 413);
+    assert.equal(
+      (await rpc("write", { ...data, value: "abc" }, "traveler", 409)).error,
+      "QUOTA_EXCEEDED",
+    );
+    for (const name of ["open", "read", "write"])
+      await rpc("grant", { dream, cap: name }, "traveler", 200, "bob");
+    const race = { ...data, key: "race", request: uuid() };
+    const subjects = ["alice", "bob"];
+    const results = await Promise.all(
+      subjects.map((u) => rpc("write", race, "traveler", [200, 409], u)),
+    );
+    assert.equal(results.filter((x) => x.error === "QUOTA_EXCEEDED").length, 1);
+    const winner = results.findIndex((x) => x.result);
+    const reduced = { ...total, bytes: 0 };
+    await adjust("setQuota", reduced);
+    assert.deepEqual(await rpc("write", race, "traveler", 200, subjects[winner]), results[winner]);
+    await rpc(
+      "delete",
+      { ...race, revision: results[winner].result.revision, request: uuid() },
+      "traveler",
+      200,
+      subjects[winner],
+    );
+    await adjust("setQuota", { ...personal, inherit: true });
+    await adjust("setQuota", { ...pair, inherit: true }, "studio");
+    await adjust("setQuota", { ...total, inherit: true });
+    assert.deepEqual((await dataCaps()).limits, { recordBytes: 65536 });
+    await adjust("setSdkPolicy", { cap: "review", mode: "disabled", rules: [] });
+    await rpc("review", { dream, score: 4, text: "x" }, "traveler", 403);
+    await adjust("setSdkPolicy", { cap: "review", mode: "open", rules: [] });
+    await adjust("setSdkPolicy", { cap: "queue", mode: "disabled", rules: [] });
+    await rpc("queue", { dream }, "studio", 403);
+    await adjust("setSdkPolicy", { cap: "queue", mode: "open", rules: [] });
+    console.log(
+      "PG: modes, approvals, two policy layers, member isolation, concurrent budgets and replay OK",
+    );
+  }
+
   const r = await rpc("write", data);
   assert.deepEqual(await rpc("write", data), r);
   await rpc("write", { ...data, value: "X" }, "traveler", 409);

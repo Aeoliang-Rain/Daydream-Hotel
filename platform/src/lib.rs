@@ -13,6 +13,7 @@ use std::{
 };
 pub mod builder;
 pub mod client;
+mod control;
 pub mod history;
 pub mod hotel;
 pub mod identity;

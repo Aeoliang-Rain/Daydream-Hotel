@@ -1,3 +1,4 @@
+export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type Project = {
   id: string;

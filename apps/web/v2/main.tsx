@@ -46,6 +46,7 @@ import { NativeEntry } from "./native";
 import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
+import { PolicyPanel } from "./PolicyPanel";
 import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
@@ -155,10 +156,11 @@ function Prompt() {
   );
 }
 function Settings({
+  run,
   account,
   logout,
   appearance,
-}: { account: Account; logout: () => void; appearance: ReactNode }) {
+}: { run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
   const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
   const [selected, select] = useState(0);
   return (
@@ -174,6 +176,7 @@ function Settings({
       {selected === 0 ? (
         <section className="stack">
           <h2>{account.name}</h2>
+          {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
           <p>当前软件　{title}</p>
           <p>酒店标识　{account.instance}</p>
           <p>
@@ -369,6 +372,7 @@ function Creator({ debug, run }: { debug: boolean; run: Run }) {
             ))}
         </>
       )}
+      {!debug && <PolicyPanel product="studio" key={id} dream={id || undefined} run={run} />}
       {!debug && id && <History dream={id} run={run} />}
     </div>
   );
@@ -511,6 +515,7 @@ function Admin({ run }: { run: Run }) {
   return (
     <div className="stack">
       <LoginPolicy run={run} />
+      <PolicyPanel product="admin" run={run} />
       <h2>精选梦境</h2>
       {!apps.length && <p>暂无已上架的梦境。</p>}
       {apps.map((x) => (
@@ -620,6 +625,12 @@ function Hotel() {
       set(
         (
           {
+            APPROVAL_REQUIRED: "这项能力需要在酒店申请。",
+            STALE_POLICY: "策略已变化，请重新读取后再提交。",
+            CAPABILITY_DISABLED: "酒店未向当前对象开放这项能力。",
+            INVALID_POLICY: "请核对范围、编号和额度。",
+            POLICY_DENIED: "酒店或梦境的访问规则不允许这项操作。",
+            QUOTA_EXCEEDED: "记录存储额度不足。",
             WRITE_CONFLICT: "数据已变化，请刷新后重试。",
             REAUTH_REQUIRED: "请重新登录后再执行此操作。",
             STALE_LOGIN_POLICY: "其他管理员已修改认证方式，请重新读取。",
@@ -788,6 +799,7 @@ function Hotel() {
                 {msg && <p role="alert">{msg}</p>}
                 {page === button.length - 1 ? (
                   <Settings
+                    run={run}
                     account={me}
                     appearance={appearance}
                     logout={() =>

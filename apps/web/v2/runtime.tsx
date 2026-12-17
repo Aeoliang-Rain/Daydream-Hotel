@@ -186,10 +186,7 @@ function LibraryView({
     const host = bindHost(
       identity(value.entry),
       snapshot(node, node.closest("[data-full=true]") !== null),
-      async () => ({
-        available: value.notes ? ["read", "write"] : [],
-        limits: { recordBytes: 65536 },
-      }),
+      () => rpc("capabilities", { dream: value.entry.id }),
       rpc,
       async () => {
         await callbacks.current.renew();
@@ -210,7 +207,17 @@ function LibraryView({
     const check = () =>
       sdk.app.checkUpdate().catch((e) => {
         if (!live) return;
-        if (["DENIED", "SIGNED_OUT", "INVALID_PACKAGE", "UNVERIFIED_BUILD"].includes(e.message))
+        if (
+          [
+            "DENIED",
+            "CAPABILITY_DISABLED",
+            "APPROVAL_REQUIRED",
+            "POLICY_DENIED",
+            "SIGNED_OUT",
+            "INVALID_PACKAGE",
+            "UNVERIFIED_BUILD",
+          ].includes(e.message)
+        )
           host.close();
         else if (e.message === "DATA_GENERATION_CHANGED") {
           set(null);
