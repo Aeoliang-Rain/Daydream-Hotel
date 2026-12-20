@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { exerciseFiles } from "./check-files.mjs";
+import { testPort } from "./transfer/test-port.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
@@ -23,6 +24,19 @@ const binaries = resolve(process.argv[2]);
 const children = [];
 const preview = process.argv[3] === "--preview";
 const selected = preview ? (process.argv[4] ?? "traveler") : "traveler";
+// Interactive preview advertises fixed callbacks. In verification runs
+// avoid the Linux outbound ephemeral range and assign distinct loopback ports.
+const assigned = new Set();
+async function isolatedPort() {
+  for (let n = 0; n < 32; n++) {
+    const port = await testPort();
+    if (port < 32000 && !assigned.has(port)) {
+      assigned.add(port);
+      return port;
+    }
+  }
+  throw Error("Unable to allocate test listener");
+}
 const ports = new Map([
   ["traveler", 4931],
   ["studio", 4932],
@@ -34,12 +48,12 @@ const app = programTest
   ? "http://127.0.0.1:4931"
   : preview
     ? "http://127.0.0.1:5173"
-    : "http://127.0.0.1:48543";
+    : `http://127.0.0.1:${await isolatedPort()}`;
 const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
 let connectors;
-const hotel = "http://127.0.0.1:48541";
-const issuer = "http://127.0.0.1:48542";
+const hotel = `http://127.0.0.1:${preview ? 48541 : await isolatedPort()}`;
+const issuer = `http://127.0.0.1:${preview ? 48542 : await isolatedPort()}`;
 const db = new pg.Client({ connectionString: dbUrl });
 const instance = uuid();
 const keys = Object.fromEntries(
@@ -168,12 +182,15 @@ async function rpc(
   status = 200,
   subject = "alice",
   key = keys[product],
+  pushSession = undefined,
 ) {
   const r = await fetch(`${hotel}/v2`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-hotel-key": key },
     body: JSON.stringify({
       subject,
+      pushSession,
+      visitExpires: Math.floor(Date.now() / 1000) + 3600,
       authenticated: Math.floor(Date.now() / 1000),
       command,
       data,
@@ -493,7 +510,7 @@ try {
   console.log(
     "PG: isolation, ACL, publication, optimistic writes, replay, rollback, deletion, revocation OK",
   );
-  oidc.listen(48542, "127.0.0.1");
+  oidc.listen(Number(new URL(issuer).port), "127.0.0.1");
   await once(oidc, "listening");
   const site = join(root, "web");
   mkdirSync(join(site, "device"), { recursive: true });
@@ -590,6 +607,8 @@ try {
     await verifyPolicy({ rpc, db, builder, instance });
     const { verifyNetwork } = await import("./verify-network.mjs");
     await verifyNetwork({ rpc, db, builder, instance });
+    const { verifyPush } = await import("./verify-push.mjs");
+    await verifyPush({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");
@@ -870,6 +889,8 @@ try {
         body: JSON.stringify(data),
       });
     }
+    const { verifyPushStream } = await import("./verify-push.mjs");
+    await verifyPushStream({ db, alice, session, send });
     const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
     const list = async (sid) => (await send("accounts", sid, "", { action: "list" })).json();
     const paused = await send("accounts", session, alice.context, { action: "add" });
@@ -928,7 +949,7 @@ try {
     assert.equal((await send("logout", lastCookie, alone.context, {})).status, 200);
     assert.equal((await post("rpc", lastCookie)).status, 401);
     console.log("Web account isolation, expired cookies, stale writes, switch and forget OK");
-    const endpoint = "http://127.0.0.1:48544";
+    const endpoint = `http://127.0.0.1:${await isolatedPort()}`;
     await run(
       "traveler",
       endpoint,

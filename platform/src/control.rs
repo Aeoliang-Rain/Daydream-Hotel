@@ -9,7 +9,7 @@ pub(crate) use budget::{Unit, check_upload, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 30] = [
+const DREAM: [&str; 33] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -40,8 +40,11 @@ const DREAM: [&str; 30] = [
     "netStream",
     "netSse",
     "netSocket",
+    "notifyInstant",
+    "notifyScheduled",
+    "notifyRemote",
 ];
-const OPS: [&str; 35] = [
+const OPS: [&str; 38] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -69,6 +72,9 @@ const OPS: [&str; 35] = [
     "netStream",
     "netSse",
     "netSocket",
+    "notifyInstant",
+    "notifyScheduled",
+    "notifyRemote",
     "open",
     "read",
     "write",
@@ -415,6 +421,13 @@ pub async fn capabilities(
         match allowed(t, uid, Some(app), cap).await {
             Err(Fault(403, reason)) => denied[cap] = json!(reason),
             Err(e) => return Err(e),
+            Ok(()) if cap.starts_with("notify") => {
+                if available.contains(&"open") && crate::push::configured(t,uid,app,cap).await? {
+                    available.push(cap)
+                } else {
+                    denied[cap]=json!("CONSENT_REQUIRED")
+                }
+            }
             Ok(()) if cap.starts_with("net") => {
                 denied[cap] = json!("NETWORK_TARGET_CONSENT_REQUIRED")
             }

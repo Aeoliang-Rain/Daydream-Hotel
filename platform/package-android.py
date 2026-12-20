@@ -71,6 +71,14 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     manifest = ET.parse(source / "AndroidManifest.xml")
     manifest.getroot().set("package", package)
     manifest.find("application").set(ns + "label", label)
+    if product != "traveler":
+        # The administration app does not request notification or boot access.
+        for element in manifest.findall("uses-permission"):
+            if element.get(ns+"name") in ("android.permission.POST_NOTIFICATIONS","android.permission.RECEIVE_BOOT_COMPLETED"):
+                manifest.getroot().remove(element)
+        for element in manifest.findall("application/receiver"):
+            if element.get(ns+"name")==namespace+"ReminderReceiver":
+                manifest.find("application").remove(element)
     # Channel-specific application IDs never change Java package names.
     # Match classes by name so a new activity cannot overwrite the launcher.
     found = set()

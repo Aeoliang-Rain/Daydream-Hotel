@@ -133,6 +133,28 @@ pub(super) fn pending(ack: &str) -> Result<String, ()> {
     }
     result.map_err(|_| ())
 }
+pub(super) fn reminder(ack: &str) -> Result<String, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<String> = env.with_local_frame(6, |env| {
+        let ack = env.new_string(ack)?;
+        let item = JString::from(
+            env.call_static_method(
+                class,
+                "reminder",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&ack)],
+            )?
+            .l()?,
+        );
+        env.get_string(&item).map(String::from)
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())
+}
 pub(super) fn login(url: &str, callback: u16, tunnel: bool) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;

@@ -36,6 +36,7 @@ fn protocols(earlier: &str) -> Res<Vec<i32>> {
 struct Hotel {
     data_key: Option<[u8; 32]>,
     visits: visit::Ledger,
+    push: Arc<push::Adapters>,
     forge: Option<forge::Forge>,
     protocols: Vec<i32>,
     volume: volume::Volume,
@@ -83,6 +84,7 @@ pub async fn start() {
     db.batch_execute(include_str!("control/schema.sql"))
         .await
         .expect("SDK policy scopes");
+    db.batch_execute(include_str!("push/schema.sql")).await.expect("notification settings");
     db.batch_execute(include_str!("network/schema.sql")).await.expect("network policy");
     db.batch_execute(include_str!("functions/schema.sql"))
         .await
@@ -137,7 +139,10 @@ pub async fn start() {
         recovery::refresh(&t,&volume).await.expect("load volume limits");
         t.commit().await.expect("volume transaction");
     }
+    let push=Arc::new(push::Adapters::configure());
+    push::start(pool.clone(),push.clone());
     let state = Arc::new(Hotel {
+        push,
         data_key,
         visits: visit::Ledger::new(),
         forge,
@@ -173,6 +178,9 @@ pub async fn start() {
 async fn tick(s: &Hotel) -> Res<()> {
     let mut db = s.db().await?;
     let t = db.transaction().await?;
+    t.execute("DELETE FROM push_notice WHERE expires<=now() OR epoch<>(SELECT epoch FROM hotel_instance)",&[]).await?;
+    t.execute("DELETE FROM push_binding WHERE expires<=now()",&[]).await?;
+    t.execute("DELETE FROM push_meter WHERE stamp<=now()-interval '1 hour'",&[]).await?;
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
     history::capture(&t, true).await?;
@@ -298,7 +306,7 @@ async fn api(
             | "setServiceKey"
             | "revokeServiceKey"
     );
-    control::lock(&t, editing || cmd=="networkSettings"&&data["op"]=="save").await?;
+    control::lock(&t, editing || cmd=="pushChannel" || cmd=="networkSettings"&&data["op"]=="save").await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
         control::allowed(&t, uid, None, cmd).await?;
     }
@@ -315,6 +323,9 @@ async fn api(
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data).await?,
+ "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
+ "pushDevice" if product=="traveler"||operator=>s.push.binding(&t,uid,&v).await?,
+ "pushInbox" if product=="traveler"=>push::inbox(&t,uid,id(&v,"pushSession")?,data).await?,
  "networkSettings"=>crate::network::configure(&t,uid,product,data).await?,
  "releaseNetwork" if product=="traveler"=>crate::network::release(&t,uid,data).await?,
  "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?,s.protocols.contains(&5).then_some((s.instance,s.trusted.as_deref()))).await?,
@@ -496,10 +507,11 @@ async fn api(
  t.execute("DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  }
  if cap=="open"{
+ push::forget(&t,uid,app).await?;
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
+ "notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{
  if let Some(operation)=v["privacySession"]["operation"].as_str(){
@@ -516,6 +528,7 @@ async fn api(
             | "withdraw"
             | "recommend"
             | "saveListing"
+            | "pushChannel"
             | "deleteReview"
             | "report"
             | "checkpoint"
@@ -618,7 +631,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     }
     let protocol: i32 = row.get(1);
     let function = matches!(cmd, "functionAccess" | "allowFunction" | "callFunction");
-    if (matches!(cmd,"records"|"network"|"studioContent") || function || cloud) && protocol != 5 {
+    if (matches!(cmd,"records"|"notifications"|"network"|"studioContent") || function || cloud) && protocol != 5 {
         return Err(Fault(403, "UNDECLARED_OPERATION"));
     }
     if protocol == 5 {
@@ -630,7 +643,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
         // A fifth-generation program cannot inherit direct access to an
         // earlier library's private data by reusing its local app UUID.
-        if !function && !cloud && !matches!(cmd, "open" | "check" | "records" | "network" | "sealed" | "studioContent") {
+        if !function && !cloud && !matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "sealed" | "studioContent") {
             return Err(Fault(403, "UNDECLARED_OPERATION"));
         }
     }
@@ -662,7 +675,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
     let mut offline = None;
-    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "studioContent") {
+    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
             &[&uid, &app],
@@ -705,6 +718,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         } else if cmd=="check" && data["limits"]==true {
             if data["epoch"] != epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"));}
             value=control::effective_limits(t,uid,app).await?;
+        }
+        if cmd == "notifications" {
+            return push::request(t,uid,app,epoch,&manifest,data).await;
         }
         if cmd == "network" {
             return crate::network::flow(t,uid,app,epoch,&manifest,data).await;

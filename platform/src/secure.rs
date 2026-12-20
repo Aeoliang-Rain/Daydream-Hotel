@@ -256,6 +256,7 @@ pub async fn run(
             &[&room, &target],
         )
         .await?;
+        crate::push::secure(t,user,app,room,Uuid::new_v4(),None,Some(target)).await?;
         return Ok(json!({"invited":true}));
     }
     let sending = cap == "e2eeSend";
@@ -644,6 +645,7 @@ impl Group {
                 .commit(t, file.parse().map_err(|_| BAD)?, n)
                 .await?;
         }
+        crate::push::secure(t,a.user,a.app,room,mid,Some(n),None).await?;
         Ok(json!({"sequence":n.to_string(),"duplicate":false}))
     }
 }

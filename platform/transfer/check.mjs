@@ -151,6 +151,7 @@ const using = async (baseUrl, name, empty) => {
         "records/schema.sql",
         "control/schema.sql",
         "network/schema.sql",
+        "push/schema.sql",
         "functions/schema.sql",
         "privacy/schema.sql",
         "vault/schema.sql",

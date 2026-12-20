@@ -27,15 +27,17 @@ import {
   client,
 } from "../../../platform/sdk/src/client";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import { AutomationPanel } from "./AutomationPanel";
 import { Creator } from "./Creator";
 import { Reports } from "./ListingPanel";
 import { OfflinePolicy } from "./Offline";
+import { PushSettings } from "./PushSettings";
 import { DelegatedRecovery, History } from "./RecoveryPanel";
 import { StoragePanel } from "./StoragePanel";
 import { VisitPanel } from "./VisitPanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
-import { hotelReachable, native, post, rpc } from "./connection";
+import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { deviceShape } from "./environment";
 import statement from "./legal/notice.md?raw";
 import { LoginMethods, methods } from "./modes";
@@ -117,6 +119,10 @@ function Settings({
   const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
   if (account.product === "traveler") cats.push("设备与加密");
   if (account.product !== "admin") cats.push("举报与申诉");
+  const automation = account.product === "traveler" && windowsClient && !!account.context;
+  if (automation) cats.push("自动化授权");
+  if (account.product !== "studio")
+    cats.push(account.product === "admin" ? "推送通道" : "通知与提醒");
   const [selected, select] = useState(0);
   return (
     <div className="preferences">
@@ -158,12 +164,20 @@ function Settings({
         </section>
       ) : selected === 2 ? (
         <Prompt
+          automation={automation}
           key={JSON.stringify([account.instance, account.id, account.context])}
           product={account.product}
           version={version}
         />
       ) : selected === 4 && account.product === "traveler" ? (
         <Devices key={account.id} account={account} />
+      ) : cats[selected] === "自动化授权" && automation ? (
+        <AutomationPanel
+          key={JSON.stringify([account.instance, account.id, account.context])}
+          account={account}
+        />
+      ) : ["通知与提醒", "推送通道"].includes(cats[selected] ?? "") ? (
+        <PushSettings key={account.id} account={account} />
       ) : cats[selected] === "举报与申诉" ? (
         account.disconnected ? (
           <p>请连接酒店后再查看处理结果。</p>

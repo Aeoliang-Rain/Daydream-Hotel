@@ -1,5 +1,5 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
 import {
@@ -14,13 +14,18 @@ import {
 } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
+import { type SurfaceOwner, ensure, localDisplay, viewState } from "./AssistProtocol";
+import { registerSurface } from "./AssistVisual";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
 import { readPublished } from "./MigrationReader";
 import { networkBridge } from "./NetworkIO";
 import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
+import { invokeNotification, route } from "./PushBridge";
+import { PushCategories } from "./PushSettings";
 import { useSecureDialog } from "./SecurePanel";
 import { labels } from "./ShelfCompatibility";
+import { windowsClient } from "./connection";
 import { rpc } from "./connection";
 import { environment } from "./environment";
 import { storageBridge } from "./private-storage";
@@ -171,6 +176,57 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
   const actions = useRef({ account, identity, quit, renew });
   actions.current = { account, identity, quit, renew };
   const active = useRef<((id: string) => Promise<void>) | undefined>(undefined);
+  const privateSession = useRef(false);
+  const display = useRef<SurfaceOwner["act"] | undefined>(undefined);
+  useLayoutEffect(() => {
+    const host = surface.current;
+    const act = display.current;
+    if (
+      !windowsClient ||
+      account.product !== "traveler" ||
+      !host ||
+      !act ||
+      !screen ||
+      busy ||
+      pendingApproval ||
+      local ||
+      incompatible ||
+      error ||
+      update ||
+      selected !== program.defaultFrontend ||
+      !localDisplay(program)
+    )
+      return;
+    return registerSurface({
+      account: account.id,
+      dream: entry.id,
+      digest: entry.digest,
+      epoch: identity.epoch,
+      host,
+      model: screen,
+      draft: input.current,
+      locked: () => privateSession.current || act !== display.current,
+      taint: () => {
+        privateSession.current = true;
+      },
+      act,
+    });
+  }, [
+    account.product,
+    account.id,
+    program,
+    entry.id,
+    entry.digest,
+    identity.epoch,
+    screen,
+    busy,
+    pendingApproval,
+    local,
+    incompatible,
+    error,
+    update,
+    selected,
+  ]);
   const choices = Object.entries(program.layers).filter(([, layer]) => layer.role === "frontend");
   useEffect(() => {
     let live = true;
@@ -317,6 +373,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
       const { call, state: next } = reply as Transition;
       if (next !== undefined) state = next;
       if (!call || (!opening && !fits())) return;
+      privateSession.current = true;
       if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
       if (call.name === "content.request") {
         if (opening || !selected) throw Error("OPERATION_DENIED");
@@ -370,6 +427,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         return;
       }
       if (
+        call.name.startsWith("notifications.") ||
         call.name.startsWith("net.") ||
         call.name === "env.getLimits" ||
         call.name === "records.request" ||
@@ -385,7 +443,16 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          if (call.name.startsWith("net.")) {
+          if (call.name.startsWith("notifications.")) {
+            if (!selected) throw Error("OPERATION_DENIED");
+            value = await invokeNotification(
+              actions.current.account,
+              entry.title,
+              context,
+              selected,
+              call,
+            );
+          } else if (call.name.startsWith("net.")) {
             value = await network.invoke(call);
           } else if (call.name === "env.getLimits") {
             if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
@@ -546,7 +613,13 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           );
           if (!live || blocked) return;
         }
-        const model = view(await frontend.run("view", [state, info.current()]));
+        const model = view(
+          await frontend.run("view", [
+            state,
+            info.current(),
+            route(actions.current.account, context, program.notifications),
+          ]),
+        );
         if (live && !blocked) show(model);
       } catch (e) {
         fail(e);
@@ -593,6 +666,43 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         );
         if (!live) return;
       }
+      // Automation has no bridge to the normal transition dispatcher. Only a
+      // strictly local view-state replacement can commit, after revalidation.
+      if (windowsClient && localDisplay(program) && !local)
+        display.current = async (id, revalidate) => {
+          ensure(
+            live &&
+              !blocked &&
+              !running &&
+              !privateSession.current &&
+              !input.current?.value &&
+              fits(),
+          );
+          running = true;
+          try {
+            const env = info.current();
+            const next = viewState(await frontend.run("interact", [id, state, env, ""]));
+            const draft = next === undefined ? state : next;
+            const output = view(await frontend.run("view", [draft, env]));
+            await revalidate();
+            ensure(
+              live &&
+                !blocked &&
+                !dirty &&
+                !privateSession.current &&
+                !input.current?.value &&
+                fits(),
+            );
+            state = draft;
+            show(output);
+          } finally {
+            running = false;
+            if (live && dirty) {
+              dirty = false;
+              void draw();
+            }
+          }
+        };
       active.current = draw;
       stop = info.listen(() => {
         fits();
@@ -602,17 +712,31 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
     };
     void start().catch(fail);
     const timer = window.setInterval(check, 30000);
+    const redraw = () => void draw();
+    window.addEventListener("hotel-notification", redraw);
     window.addEventListener("hotel-connection", check);
     return () => {
       live = false;
+      display.current = undefined;
       active.current = undefined;
       stop?.();
       dispose();
       window.clearInterval(timer);
+      window.removeEventListener("hotel-notification", redraw);
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
     };
-  }, [program, selected, retry, local, chargeOnce, secureUi, askNetwork, cancelNetwork]);
+  }, [
+    program,
+    selected,
+    retry,
+    local,
+    chargeOnce,
+    secureUi,
+    askNetwork,
+    cancelNetwork,
+    entry.title,
+  ]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
       <small>
@@ -645,6 +769,10 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
             refresh={checked}
           />
         ))}
+      {(!!program.notifications?.length ||
+        Object.values(program.layers).some((layer) => layer.secure?.length)) && (
+        <PushCategories ctx={identity} />
+      )}
       {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
       {networkDialog}
       {connectorDialog}
@@ -697,7 +825,13 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           <Button onClick={() => reset(retry + 1)}>重试</Button>
         </>
       ) : screen ? (
-        <section className={screen.size === "large" ? "stack largeDisplay" : "stack"}>
+        <section
+          data-public-display=""
+          onInputCapture={() => {
+            privateSession.current = true;
+          }}
+          className={screen.size === "large" ? "stack largeDisplay" : "stack"}
+        >
           <h2>{screen.title}</h2>
           <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{screen.text}</p>
           {screen.input && (

@@ -1,0 +1,289 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Daydream local agent",
+    "version": "0.5.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "variables": {
+        "port": {
+          "default": "0",
+          "description": "Replace with the current port in traveler automation settings before use."
+        }
+      }
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "runtime": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "paths": {
+    "/agent/v1": {
+      "post": {
+        "operationId": "agentRequest",
+        "summary": "Windows traveler runtime automation",
+        "description": "Only pair omits Authorization. Subsequent calls require this tool’s runtime grant. No browser or Git credentials. Only the traveler settings UI can approve a grant.",
+        "security": [
+          {},
+          {
+            "runtime": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "pair"
+                      },
+                      "caller": {
+                        "type": "string",
+                        "maxLength": 56,
+                        "minLength": 1
+                      }
+                    },
+                    "required": ["op", "caller"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "discover"
+                      }
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "invoke"
+                      },
+                      "kind": {
+                        "const": "invoke"
+                      },
+                      "name": {
+                        "type": "string",
+                        "maxLength": 56,
+                        "minLength": 1
+                      },
+                      "version": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "request": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "dream": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "input": {
+                        "type": "object"
+                      }
+                    },
+                    "required": ["op", "kind", "name", "version", "request", "dream", "input"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "invoke"
+                      },
+                      "kind": {
+                        "enum": ["open", "read", "control", "visual", "point"]
+                      },
+                      "request": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "dream": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "input": {
+                        "type": "object"
+                      }
+                    },
+                    "required": ["op", "kind", "request", "dream", "input"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "status"
+                      },
+                      "request": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "required": ["op", "request"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "cancel"
+                      }
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "revoke"
+                      }
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "pairing": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "credential": {
+                          "type": "string",
+                          "writeOnly": false,
+                          "pattern": "^dhr1_[A-Za-z0-9_-]{43}$"
+                        },
+                        "expiresIn": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": ["pairing", "credential", "expiresIn"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "dream": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "actions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        },
+                        "views": {
+                          "type": "array",
+                          "items": {
+                            "enum": ["open", "read", "control", "visual", "point"]
+                          }
+                        },
+                        "viewsPaused": {
+                          "type": "boolean"
+                        },
+                        "perMinute": {
+                          "type": "integer"
+                        },
+                        "once": {
+                          "type": "boolean"
+                        },
+                        "expiresIn": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "dream",
+                        "actions",
+                        "views",
+                        "viewsPaused",
+                        "perMinute",
+                        "once",
+                        "expiresIn"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "value": {}
+                      },
+                      "required": ["value"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "state": {
+                          "enum": ["pending", "completed", "interrupted"]
+                        }
+                      },
+                      "required": ["state"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": true
+                        }
+                      },
+                      "required": ["ok"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Session ended"
+          },
+          "403": {
+            "description": "No live grant or policy denial"
+          },
+          "409": {
+            "description": "Expired request or duplicate"
+          },
+          "429": {
+            "description": "Limit reached or operation pending"
+          },
+          "502": {
+            "description": "Upstream unavailable"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,7 +1,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod approval;
 mod choices;
+#[cfg(any(windows, target_os = "android"))]
+mod automation;
 mod network;
+#[cfg(any(windows, target_os = "android"))]
+mod push;
+#[cfg(any(windows,target_os="android"))]
+mod reminders;
 #[cfg(any(windows, target_os = "android"))]
 mod custody;
 #[path = "../../device_runtime.rs"]
@@ -40,6 +46,8 @@ struct Connection {
     visit: Option<reqwest::header::HeaderValue>,
     runs: device_runtime::Sessions,
     network: network::Sessions,
+    #[cfg(any(windows, target_os = "android"))]
+    automation: automation::Hub,
     #[cfg(any(windows, target_os = "android"))]
     binding: profiles::Binding,
     #[cfg(windows)]
@@ -316,6 +324,8 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         disconnected,
         runs: Default::default(),
         network: Default::default(),
+        #[cfg(any(windows, target_os = "android"))]
+        automation: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
         binding,
         #[cfg(windows)]
@@ -614,6 +624,10 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
             v
         });
     c.network=Default::default();
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        c.automation = Default::default();
+    }
     c.session = Some(credential(
         &res,
         &format!("__Host-ddh-{}-session", s.product),
@@ -774,6 +788,7 @@ async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
 }
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
+    if body["command"]=="pushListen" {return Err(bad())}
     if s.product == "traveler" && body["command"] == "netIO" {
         return network::dispatch(&s,&h,&body["data"]).await;
     }
@@ -1121,6 +1136,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         }
     }
     if from_server && status.is_success() && s.product == "traveler" {
+        #[cfg(any(windows,target_os="android"))]
+        if cmd=="revoke" && body["data"]["cap"]=="open"
+            && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
+            value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
+        }
         approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
     }
     Ok(with_connection(
@@ -1138,6 +1158,11 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
         if let Some(c) = lock.as_ref() {
             if c.binding.owner.is_some() {
                 c.binding.verify(&h)?
+            }
+            if s.product=="traveler" && c.binding.owner.is_some() {
+                // Logout must still revoke the authenticated session even if
+                // the OS has already removed access to its notification store.
+                if reminders::clear(c,None).await.is_err(){eprintln!("system reminder cleanup unavailable")}
             }
             revoked = profiles::release(c, &s.product, true).await?;
         }
@@ -1196,6 +1221,10 @@ pub async fn launch(
     #[cfg(any(windows, target_os = "android"))]
     let router = router
         .route("/client/shortcut", post(shortcut_file))
+        .route("/client/push", post(push::listen))
+        .route("/client/reminders",post(reminders::handle))
+        .route("/client/automation", post(automation::console))
+        .route("/agent/v1", post(automation::client))
         .route("/client/accounts", post(profiles::handle))
         .route("/client/device", post(custody::handle))
         .route("/client/preferences", post(preferences::handle));

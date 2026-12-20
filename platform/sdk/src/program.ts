@@ -54,6 +54,7 @@ export interface Program {
   resources: Resource[];
   dataMigrations?: DataMigration[];
   connections?: import("./network.js").NetworkService[];
+  notifications?: import("./push.js").NotificationCategory[];
   requirements: {
     windowRules?: {
       platform: "windows" | "android" | "web";
@@ -129,6 +130,7 @@ export async function verifyProgram(program: Program, digest: string) {
     program.actions.some(
       (a) =>
         a.name.startsWith("net.") ||
+        a.name.startsWith("notifications.") ||
         ["content.request", "records.request", "env.getLimits"].includes(a.name),
     )
   )

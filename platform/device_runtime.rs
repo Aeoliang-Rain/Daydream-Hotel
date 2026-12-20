@@ -434,6 +434,13 @@ impl Running {
             .find(|a| a["name"] == name && a["version"] == v["version"])
             .cloned()
             .ok_or(DENIED)?;
+        self.execute(v, &a, &|| true)
+    }
+    fn execute(&mut self, v: &Value, a: &Value, valid: &dyn Fn() -> bool) -> Result<Value> {
+        let name = text(a, "name")?;
+        if !valid() {
+            return Err(DENIED);
+        }
         if !matches(&a["input"], &v["input"]) {
             return Err("INVALID_INPUT");
         }
@@ -507,6 +514,11 @@ impl Running {
                 return Err(DENIED);
             }
             out["media"] = effect.clone();
+        }
+        // The machine has no host imports. Output is still speculative until
+        // the caller's current lease allows committing the effect.
+        if !valid() {
+            return Err(DENIED);
         }
         if let Some(next) = result.get("state") {
             if !next.is_object() || serde_json::to_vec(next).map_err(|_| INVALID)?.len() > 32768 {
@@ -675,6 +687,10 @@ impl Sessions {
     }
 }
 
+#[cfg(any(windows, target_os = "android", test))]
+#[path = "delegated.rs"]
+#[allow(dead_code)] // Also compiled by the Web service without native connectors.
+mod delegated;
 #[cfg(test)]
 mod module_tests {
     use super::*;

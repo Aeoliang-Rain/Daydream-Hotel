@@ -27,10 +27,14 @@ import {
   supportsProgram,
   verifyProgram,
 } from "../../../platform/sdk/src/program";
+import type { PushItem } from "../../../platform/sdk/src/push";
+import { type Task, ensure } from "./AssistProtocol";
+import { AssistSurface } from "./AssistSurface";
 import { Attachments } from "./Attachments";
 import { EncryptionDemo } from "./EncryptionDemo";
 import { OfflineDownload } from "./Offline";
 import { ProgramView } from "./ProgramView";
+import { PushSurface } from "./PushSurface";
 import { useSecureDialog } from "./SecurePanel";
 import { assess, spaces } from "./ShelfCompatibility";
 import { type Detached, Surface, detach } from "./Surface";
@@ -565,7 +569,8 @@ export function Workspace({
       void rpc("close", { dream: id }).catch(() => {});
     }
   };
-  const open: Launcher["open"] = async (entry, notes, grants) => {
+  type Assisted = { task: Task; check: () => Promise<void> };
+  const open = async (entry: Listing, notes: boolean, grants?: string[], assist?: Assisted) => {
     const id = entry.id;
     if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
     const running = tabs.find((t) => t.entry.id === id);
@@ -581,7 +586,14 @@ export function Workspace({
       }
     };
     if (running) {
+      if (assist)
+        ensure(
+          running.entry.digest === assist.task.digest &&
+            running.epoch === assist.task.epoch &&
+            !outside.current.has(id),
+        );
       await rpc("check", identity(running.entry));
+      await assist?.check();
       focus();
       return;
     }
@@ -591,6 +603,7 @@ export function Workspace({
     if (fit.blocked || (forced && fit.available && !fit.available.includes(env.mode)))
       throw Error("SDK_INCOMPATIBLE");
     const r = requirements(entry);
+    if (assist) ensure(fit.mode !== "window" && !grants);
     const popup =
       !forced && fit.mode === "window" && r
         ? detach(entry.title, () => merge(id), spaces(env, r, percent).window)
@@ -623,7 +636,19 @@ export function Workspace({
                 await rpc(want ? "grant" : "revoke", { dream: id, cap });
             }
         }
+        await assist?.check();
         const ready = await start(entry, notes);
+        if (assist) {
+          try {
+            ensure(
+              ready.epoch === assist.task.epoch && live.current && owners.current.get(id) === lease,
+            );
+            await assist.check();
+          } catch (e) {
+            await rpc("close", { dream: id }).catch(() => {});
+            throw e;
+          }
+        }
         if (live.current && owners.current.get(id) === lease) {
           if (popup && !popup.win.closed) {
             outside.current.set(id, popup);
@@ -721,10 +746,46 @@ export function Workspace({
       cancelled = true;
     };
   }, [launch]);
+  async function assistOpen(task: Task, check: () => Promise<void>) {
+    const catalog = await rpc<Listing[]>("catalog");
+    const target = catalog.find((e) => e.id === task.dream && e.digest === task.digest);
+    ensure(target && supported(target) && target.manifest.sdk === 5);
+    const permissions = await rpc<string[]>("permissions", { dream: target.id });
+    ensure(authorized(target, permissions));
+    await check();
+    await latest.current.open(target, false, undefined, { task, check });
+  }
+  async function openNotice(item: PushItem) {
+    const catalog = await rpc<Listing[]>("catalog");
+    const entry = catalog.find((x) => x.id === item.dream && x.digest === item.digest);
+    if (!entry || !supported(entry)) throw Error("VERSION_REVOKED");
+    const granted = await rpc<string[]>("permissions", { dream: item.dream });
+    if (!authorized(entry, granted)) throw Error("CONSENT_REQUIRED");
+    const result = await rpc<{ epoch: number }>("check", identity(entry));
+    if (result.epoch !== item.epoch) throw Error("DATA_GENERATION_CHANGED");
+    await latest.current.open(entry, false);
+  }
   const launcher = { open, close: (id: string) => show(id, null) };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, n)));
   return (
     <div className="desk" ref={desk} data-full={full}>
+      <PushSurface
+        key={JSON.stringify([me.id, me.instance, me.context])}
+        account={me}
+        open={openNotice}
+      />
+      <AssistSurface
+        account={me}
+        open={assistOpen}
+        target={(task) =>
+          !parallel &&
+          active?.entry.id === task.dream &&
+          active.epoch === task.epoch &&
+          active.entry.digest === task.digest
+            ? active.entry.title
+            : undefined
+        }
+      />
       <div
         className="hotelPane"
         data-width={active ? Math.round((percent * width) / 100) : "auto"}

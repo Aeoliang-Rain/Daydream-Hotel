@@ -48,6 +48,9 @@ export default defineConfig(({ command }) => ({
   base: "./",
   publicDir: fileURLToPath(new URL("../../../platform/device/dist", import.meta.url)),
   plugins: [react()],
+  // Worker entry points load after login. Discover QuickJS before opening
+  // a dream so the first worker cannot trigger a dependency reload.
+  optimizeDeps: { include: ["@jitl/quickjs-wasmfile-release-sync", "quickjs-emscripten-core"] },
   worker: { format: "es", rollupOptions: { output: { entryFileNames: "device/[name].js" } } },
   build: {
     outDir: `dist/${product}`,

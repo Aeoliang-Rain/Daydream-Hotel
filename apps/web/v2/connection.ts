@@ -41,6 +41,30 @@ function restart(boot: string) {
   // Force a fresh document even when returning to the same entry route.
   location.replace(`/?resume=${crypto.randomUUID()}#native=${boot}`);
 }
+export async function notificationStream(signal: AbortSignal) {
+  const expected = native ? nativeContext : context();
+  if (!expected) throw Error("ACCOUNT_CHANGED");
+  const headers = new Headers({
+    "X-Daydream": "4",
+    "Content-Type": "application/json",
+    "X-Daydream-Context": expected,
+  });
+  if (session) {
+    const ticket = await session;
+    if (!ticket) throw Error("NATIVE_EXPIRED");
+    headers.set("X-Native-Session", ticket.session);
+  }
+  const res = await fetch(native ? "./client/push" : "./client/rpc", {
+    method: "POST",
+    redirect: "error",
+    headers,
+    body: JSON.stringify({ command: "pushListen" }),
+    signal,
+  });
+  if (!res.ok || !res.body || !res.headers.get("content-type")?.startsWith("text/event-stream"))
+    throw Error("PUSH_DISABLED");
+  return res.body;
+}
 export async function post(
   path: string,
   data?: unknown,

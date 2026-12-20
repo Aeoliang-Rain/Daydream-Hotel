@@ -110,6 +110,18 @@ public final class HotelActivity extends Activity {
               (!ack.isEmpty() && queued.startsWith(ack+":"))) queued="";
         return queued;
     }
+    static String sealReminder(String target) {
+        if (!target.matches(TARGET)) return null;
+        byte[] sealed=deviceSeal(PIN_KEY,1,target.getBytes(StandardCharsets.US_ASCII));
+        return sealed==null?null:java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(sealed);
+    }
+    private static String reminder(String raw) {
+        try {
+            HotelActivity app=owner;
+            if(app==null || (!app.foreground&&new org.json.JSONObject(raw).optString("op").equals("permission"))) return null;
+            return ReminderReceiver.execute(app,raw);
+        }catch(Exception ignored){return null;}
+    }
     private static synchronized boolean pinDream(String title, String target) {
         HotelActivity activity=owner;
         if (activity==null || !activity.foreground || !"traveler".equals(BuildConfig.PRODUCT)

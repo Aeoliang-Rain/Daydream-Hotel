@@ -1,0 +1,190 @@
+use super::*;
+
+// Repeated request IDs consume at most one reservation per origin. A recipient
+// is always looked up using the application's own pseudonymous member id.
+pub(super) async fn admit(
+    t: &Transaction<'_>,
+    sender: Uuid,
+    app: Uuid,
+    spec: &Category,
+    d: &Value,
+) -> Res<Value> {
+    let request = id(d, "request")?;
+    let kind = d["kind"].as_str().ok_or(BAD)?;
+    let digest = d["digest"].as_str().ok_or(BAD)?;
+    let epoch = d["epoch"].as_i64().ok_or(BAD)?;
+    let relay = kind == "remote";
+    let target = if relay { Some(id(d, "member")?) } else { None };
+    let quota=t.query_opt("SELECT frequency,
+  (SELECT count(*) FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3 AND stamp>now()-interval '1 hour')
+  FROM push_setting WHERE actor=$1 AND dream=$2 AND category=$3 AND NOT muted
+  AND NOT push_quiet(quiet_from,quiet_to,utc_offset)",&[&sender,&app,&spec.id]).await?.ok_or(Fault(403,"QUIET_HOURS"))?;
+    if quota.get::<_, i64>(1) >= i64::from(quota.get::<_, i32>(0)) {
+        return Err(Fault(429, "NOTIFICATION_LIMIT"));
+    }
+    if t.execute("INSERT INTO push_meter(sender,dream,category,request) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&sender,&app,&spec.id,&request]).await?==0{return Err(Fault(409,"DUPLICATE_NOTIFICATION"))}
+    if relay {
+        t.execute("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request)
+ SELECT $1,$2,$3,a.account,$4,$5,$6 FROM app_member a JOIN app_member s ON s.dream=a.dream AND s.account=$4
+ JOIN push_setting p ON p.dream=a.dream AND p.actor=a.account AND p.category=$5 AND p.digest=$2
+ WHERE a.dream=$1 AND a.member=$7 AND (s.member=ANY(p.senders) OR a.account=$4)
+ AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
+ AND (SELECT count(*) FROM push_notice n WHERE n.actor=a.account AND n.dream=$1 AND n.category=$5 AND n.created>now()-interval '1 hour')<p.frequency
+ ON CONFLICT DO NOTHING",&[&app,&digest,&epoch,&sender,&spec.id,&request,&target]).await?;
+        // Deliberately reveal neither membership nor the other person's settings.
+        return Ok(json!({"accepted":true}));
+    }
+    Ok(json!({"authorized":true,"request":request,"category":spec}))
+}
+
+// Enter only from the validated encrypted room mutations. No message body,
+// key, title, sender label, filename or user-controlled URL is included.
+pub(crate) async fn secure(
+    t: &Transaction<'_>,
+    sender: Uuid,
+    app: Uuid,
+    room: Uuid,
+    request: Uuid,
+    message: Option<i64>,
+    invitee: Option<Uuid>,
+) -> Res<()> {
+    t.execute("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request,room,message)
+ SELECT $1,p.digest,h.epoch,m.account,$2,'secure',$3,$4,$5 FROM secure_member m
+ JOIN push_setting p ON p.dream=$1 AND p.actor=m.account AND p.category='secure'
+ CROSS JOIN hotel_instance h WHERE m.room=$4 AND m.account<>$2
+ AND ((m.admitted AND $5::bigint IS NOT NULL) OR (NOT m.admitted AND m.account=$6))
+ AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
+ AND (SELECT count(*) FROM push_notice n WHERE n.actor=m.account AND n.dream=$1 AND n.category='secure' AND n.created>now()-interval '1 hour')<p.frequency
+ ON CONFLICT DO NOTHING",&[&app,&sender,&request,&room,&message,&invitee]).await?;
+    Ok(())
+}
+async fn permits(t: &Transaction<'_>, user: Uuid, app: Uuid, cap: &str) -> Res<bool> {
+    match control::allowed(t, user, Some(app), cap).await {
+        Ok(()) => Ok(true),
+        Err(Fault(403, _)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// IDs only until an explicit click is authorized. A changed epoch, package,
+// group membership or deleted message invalidates even a previous delivery.
+pub(super) async fn pending(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    visit: Uuid,
+    click: Option<Uuid>,
+    external: bool,
+) -> Res<Vec<Value>> {
+    let rows=t.query("SELECT n.id,n.dream,n.category,n.digest,n.sender,n.epoch
+ FROM push_notice n
+ JOIN push_setting p ON p.actor=n.actor AND p.dream=n.dream AND p.category=n.category AND p.digest=n.digest
+ JOIN dream d ON d.id=n.dream AND d.current_digest=n.digest
+ JOIN edition e ON e.dream_id=n.dream AND e.digest=n.digest AND NOT e.revoked AND (e.until_time IS NULL OR e.until_time>clock_timestamp())
+ JOIN traveler u ON u.id=n.actor AND u.enabled JOIN traveler s ON s.id=n.sender AND s.enabled
+ JOIN grants_v2 g ON g.dream_id=n.dream AND g.traveler_id=n.actor AND g.cap='open'
+ JOIN grants_v2 sender_grant ON sender_grant.dream_id=n.dream AND sender_grant.traveler_id=n.sender AND sender_grant.cap='open'
+ LEFT JOIN push_receipt r ON r.notice=n.id AND r.visit=$2
+ WHERE n.actor=$1 AND NOT n.acknowledged AND n.expires>clock_timestamp() AND n.epoch=(SELECT epoch FROM hotel_instance)
+ AND (CASE WHEN $3::uuid IS NOT NULL THEN n.id=$3 WHEN $4 THEN coalesce(r.attempts,0)<4 AND (r.notice IS NULL OR r.retry<=clock_timestamp()) ELSE NOT coalesce(r.delivered,false) END)
+ AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
+ AND EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=n.dream AND b.digest=n.digest AND b.revision=e.revision AND b.status='verified' AND b.published)
+ AND ((n.room IS NULL AND (n.actor=n.sender OR EXISTS(SELECT 1 FROM app_member a WHERE a.dream=n.dream AND a.account=n.sender AND a.member=ANY(p.senders))))
+ OR (n.room IS NOT NULL AND EXISTS(SELECT 1 FROM secure_member m WHERE m.room=n.room AND m.account=n.actor AND
+ ((NOT m.admitted AND n.message IS NULL) OR (m.admitted AND EXISTS(SELECT 1 FROM secure_message sm WHERE sm.room=n.room AND sm.n=n.message AND NOT sm.retracted AND sm.n>m.since))))))
+ ORDER BY n.created DESC,n.id LIMIT 64",&[&uid,&visit,&click,&external]).await?;
+    let mut out = vec![];
+    let mut checks = std::collections::BTreeMap::new();
+    for r in rows {
+        let app: Uuid = r.get(1);
+        let sender: Uuid = r.get(4);
+        let category: &str = r.get(2);
+        let mut ok = true;
+        for (u, c) in [
+            (uid, "open"),
+            (uid, "notifyRemote"),
+            (sender, "open"),
+            (
+                sender,
+                if category == "secure" {
+                    "e2eeSend"
+                } else {
+                    "notifyRemote"
+                },
+            ),
+            (
+                uid,
+                if category == "secure" {
+                    "e2eeView"
+                } else {
+                    "notifyRemote"
+                },
+            ),
+        ] {
+            let valid = if let Some(v) = checks.get(&(u, app, c)) {
+                *v
+            } else {
+                let result = permits(t, u, app, c).await?;
+                checks.insert((u, app, c), result);
+                result
+            };
+            if !valid {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.push(json!({"id":r.get::<_,Uuid>(0),"dream":app,"category":category,"digest":r.get::<_,&str>(3),"epoch":r.get::<_,i64>(5)}));
+            if out.len() >= 16 || external {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn inbox(t: &Transaction<'_>, uid: Uuid, visit: Uuid, d: &Value) -> Res<Value> {
+    let binding=t.query_opt("SELECT b.channel FROM push_binding b JOIN push_channel c USING(channel) WHERE b.actor=$1 AND b.visit=$2 AND b.expires>clock_timestamp() AND c.enabled FOR SHARE OF b,c",&[&uid,&visit]).await?.ok_or(DENY)?;
+    let op = d["op"].as_str().ok_or(BAD)?;
+    if op == "wake" && binding.get::<_, &str>(0) != "hotel" {
+        return Err(DENY);
+    }
+    let click = match op {
+        "click" | "ack" => Some(id(d, "id")?),
+        "wake" | "pull" => None,
+        _ => return Err(BAD),
+    };
+    let items = pending(t, uid, visit, click, false).await?;
+    if op == "wake" {
+        return Ok(json!({"pending":!items.is_empty()}));
+    }
+    if let Some(n) = click {
+        let item = items.first().ok_or(DENY)?;
+        if t.query_opt(
+            "SELECT 1 FROM push_receipt WHERE notice=$1 AND visit=$2 AND delivered",
+            &[&n, &visit],
+        )
+        .await?
+        .is_none()
+        {
+            return Err(DENY);
+        }
+        if op == "ack" {
+            t.execute(
+                "UPDATE push_notice SET acknowledged=true WHERE actor=$1 AND id=$2",
+                &[&uid, &n],
+            )
+            .await?;
+            return Ok(json!({"read":true}));
+        }
+        return Ok(item.clone());
+    }
+    for item in &items {
+        t.execute(
+            "INSERT INTO push_receipt(visit,notice,delivered) VALUES($1,$2,true)
+ ON CONFLICT(visit,notice) DO UPDATE SET delivered=true,retry=NULL",
+            &[&visit, &id(item, "id")?],
+        )
+        .await?;
+    }
+    Ok(json!({"items":items}))
+}

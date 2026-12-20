@@ -355,11 +355,131 @@ impl Stream {
     }
 }
 
+// Only reclaim files we created in a new, private export. Incoming restore
+// blocks belong to the resumable transport and are intentionally unrelated.
+#[derive(PartialEq, Eq)]
+struct Created {
+    birth: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+impl Created {
+    fn from(meta: &fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            require(meta.file_attributes() & 0x400 == 0, IO)?;
+        }
+        let birth = meta.created().ok();
+        #[cfg(not(unix))]
+        require(birth.is_some(), IO)?;
+        Ok(Self {
+            birth,
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino()),
+        })
+    }
+    fn dir(path: &Path) -> Result<Self> {
+        let meta = path.symlink_metadata().map_err(|_| IO)?;
+        require(meta.is_dir(), IO)?;
+        Self::from(&meta)
+    }
+}
+struct ExportGuard {
+    root: PathBuf,
+    blocks: PathBuf,
+    folder_id: Created,
+    blocks_id: Created,
+    files: Vec<(String, Created)>,
+    #[cfg(not(unix))]
+    pending_hash: Option<String>,
+    published: bool,
+}
+impl ExportGuard {
+    fn create(root: &Path) -> Result<Self> {
+        create_dir(root)?;
+        let root = directory(root)?;
+        let folder_id = Created::dir(&root)?;
+        let blocks = root.join("blocks");
+        create_dir(&blocks)?;
+        let blocks_id = Created::dir(&blocks)?;
+        Ok(Self {
+            root,
+            blocks,
+            folder_id,
+            blocks_id,
+            files: Vec::new(),
+            #[cfg(not(unix))]
+            pending_hash: None,
+            published: false,
+        })
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        if name == "pending" {
+            self.root.join(name)
+        } else {
+            self.blocks.join(name)
+        }
+    }
+    fn save(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        require(name == "pending" || valid_hash(name), IO)?;
+        let mut f = create_file(&self.path(name))?;
+        let id = Created::from(&f.metadata().map_err(|_| IO)?)?;
+        self.files.push((name.to_string(), id));
+        #[cfg(not(unix))]
+        if name == "pending" {
+            self.pending_hash = Some(digest(data));
+        }
+        f.write_all(data).and_then(|_| f.sync_all()).map_err(|_| IO)
+    }
+    fn unpublished(&self) -> Result<()> {
+        require(
+            Created::dir(&self.root)? == self.folder_id
+                && Created::dir(&self.blocks)? == self.blocks_id,
+            IO,
+        )?;
+        require(
+            matches!(self.root.join("index.json").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+            IO,
+        )?;
+        Ok(())
+    }
+    fn cleanup(&self) -> Result<()> {
+        self.unpublished()?;
+        for (name, id) in &self.files {
+            let p = self.path(name);
+            require(Created::from(&check_file(&p, true)?)? == *id, IO)?;
+            // Windows can reuse a creation time on replacement. Also check
+            // ciphertext identity there. Truncated files require manual review.
+            #[cfg(not(unix))]
+            {
+                let (hash, limit) = if name == "pending" {
+                    (self.pending_hash.as_deref().ok_or(IO)?, LIMIT)
+                } else {
+                    (name.as_str(), BLOCK + OVERHEAD)
+                };
+                require(digest(&read_file(&p, limit, true)?) == hash, IO)?;
+            }
+            fs::remove_file(p).map_err(|_| IO)?;
+        }
+        fs::remove_dir(&self.blocks).map_err(|_| IO)?;
+        fs::remove_dir(&self.root).map_err(|_| IO)
+    }
+}
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        if !self.published && self.cleanup().is_err() {
+            eprintln!("INCOMPLETE_EXPORT_REQUIRES_REVIEW");
+        }
+    }
+}
+
 pub struct Writer<'a> {
     pub index: Index,
     files: BTreeMap<String, Part>,
-    root: PathBuf,
-    blocks: PathBuf,
+    export: ExportGuard,
     cipher: Cipher,
     check: &'a dyn Fn() -> Result<()>,
     previous: Option<Package>,
@@ -376,10 +496,7 @@ impl<'a> Writer<'a> {
     ) -> Result<Self> {
         check()?;
         require(root.is_absolute(), CONFIG)?;
-        create_dir(root)?;
-        let root = directory(root)?;
-        let blocks = root.join("blocks");
-        create_dir(&blocks)?;
+        let export = ExportGuard::create(root)?;
         let mut lookup = BTreeMap::new();
         if let Some(p) = &previous {
             require(p.index.instance == instance, "WRONG_INSTANCE")?;
@@ -389,8 +506,7 @@ impl<'a> Writer<'a> {
             }
         }
         Ok(Self {
-            root,
-            blocks,
+            export,
             cipher: Cipher::new(instance, key)?,
             check,
             index: Index::new(instance),
@@ -417,8 +533,8 @@ impl<'a> Writer<'a> {
             (digest(&v), v)
         };
         require(self.index.blocks.len() < MAX_BLOCKS, "ARCHIVE_LIMIT")?;
-        let path = self.blocks.join(&id);
-        save(&path, &sealed)?;
+        let path = self.export.blocks.join(&id);
+        self.export.save(&id, &sealed)?;
         require(
             digest(&read_file(&path, sealed.len(), false)?) == id,
             INTEGRITY,
@@ -481,7 +597,7 @@ impl<'a> Writer<'a> {
             let id = self.block(raw)?;
             self.index.catalog.push(id);
         }
-        sync_dir(&self.blocks)?;
+        sync_dir(&self.export.blocks)?;
         let signature = sign(DOMAIN, &self.index, signer)?;
         let mut summary = self.index.summary();
         summary["reusedBytes"] = json!(self.reused);
@@ -490,11 +606,16 @@ impl<'a> Writer<'a> {
             signature,
         })?;
         require(encoded.len() <= LIMIT, "ARCHIVE_LIMIT")?;
-        let tmp = self.root.join("pending");
-        save(&tmp, &encoded)?;
+        self.export.save("pending", &encoded)?;
         (self.check)()?;
-        fs::rename(tmp, self.root.join("index.json")).map_err(|_| IO)?;
-        sync_dir(&self.root)?;
+        self.export.unpublished()?;
+        fs::rename(
+            self.export.root.join("pending"),
+            self.export.root.join("index.json"),
+        )
+        .map_err(|_| IO)?;
+        self.export.published = true;
+        sync_dir(&self.export.root)?;
         Ok(summary)
     }
 }
@@ -502,6 +623,81 @@ impl<'a> Writer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn output() -> PathBuf {
+        std::env::temp_dir().join(format!("daydream-export-{}", Uuid::new_v4()))
+    }
+    #[test]
+    fn rejected_before_publish_removes_only_new_export() {
+        let dest = output();
+        let dir = output();
+        let instance = Uuid::new_v4();
+        let key = random::<32>().unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&random::<32>().unwrap()).unwrap();
+        let mut baseline = Writer::create(&dir, instance, &key, &|| Ok(()), None).unwrap();
+        baseline.add("example", b"preserve").unwrap();
+        baseline.finish(serde_json::json!({}), &signer).unwrap();
+        let reopen = || Package::open(&dir, instance, signer.public_key().as_ref(), &key).unwrap();
+        let check = || {
+            require(
+                !dest.join("pending").exists(),
+                "TRANSFER_DISABLED_OR_EXPIRED",
+            )
+        };
+        let mut current = Writer::create(&dest, instance, &key, &check, Some(reopen())).unwrap();
+        current.add("example", b"preserve").unwrap();
+        current.add("more", b"new").unwrap();
+        assert!(current.reused > 0);
+        assert_eq!(
+            current.finish(serde_json::json!({}), &signer).unwrap_err(),
+            "TRANSFER_DISABLED_OR_EXPIRED"
+        );
+        assert!(!dest.exists());
+        assert_eq!(reopen().small("example", 64).unwrap(), b"preserve");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn cancellation_never_reclaims_published_or_foreign_content() {
+        let dest = output();
+        let mut pending = ExportGuard::create(&dest).unwrap();
+        let id = digest(b"own");
+        pending.save(&id, b"own").unwrap();
+        save(&dest.join("index.json"), b"external").unwrap();
+        assert!(pending.unpublished().is_err());
+        drop(pending);
+        assert_eq!(fs::read(dest.join("index.json")).unwrap(), b"external");
+        assert_eq!(fs::read(dest.join("blocks").join(id)).unwrap(), b"own");
+        fs::remove_dir_all(dest).unwrap();
+    }
+    #[test]
+    fn cancellation_leaves_foreign_and_replaced_files_intact() {
+        let dest = output();
+        let mut pending = ExportGuard::create(&dest).unwrap();
+        let n = digest(b"created");
+        let p = pending.path(&n);
+        pending.save(&n, b"created").unwrap();
+        let renamed = dest.join("foreign");
+        fs::rename(&p, &renamed).unwrap();
+        save(&p, b"other").unwrap();
+        drop(pending);
+        assert_eq!(fs::read(p).unwrap(), b"other");
+        assert_eq!(fs::read(renamed).unwrap(), b"created");
+        fs::remove_dir_all(dest).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_rejects_redirected_parent() {
+        let dest = output();
+        let mut pending = ExportGuard::create(&dest).unwrap();
+        let id = digest(b"original");
+        pending.save(&id, b"original").unwrap();
+        let saved = dest.join("unchanged");
+        fs::rename(&pending.blocks, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &pending.blocks).unwrap();
+        drop(pending);
+        assert_eq!(fs::read(saved.join(id)).unwrap(), b"original");
+        fs::remove_dir_all(dest).unwrap();
+    }
+
     #[test]
     fn compressed_frame_validation() {
         let mut encoded = encode_block(&vec![1; BLOCK]).unwrap();

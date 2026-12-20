@@ -17,8 +17,12 @@ use std::{
 use uuid::Uuid;
 #[path = "privacy/client.rs"]
 mod cloud_consent;
+#[path="push/listen.rs"]
+mod listen;
 #[derive(Clone)]
 struct Session {
+    push: Uuid,
+    listeners: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
     operation: Option<String>,
     native_guard: Option<String>,
@@ -150,11 +154,13 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
     }
     if v["action"] != "forget"
         && let Some(prior) = prior
-        && prior.interaction.is_some()
     {
         let site = s.clone();
         tokio::spawn(async move {
-            let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
+            let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
+            if prior.interaction.is_some(){
+                let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
+            }
         });
     }
     let mut r = Json(json!({"changed":true})).into_response();
@@ -299,7 +305,7 @@ impl Site {
         interactive: bool,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -770,6 +776,8 @@ async fn callback(
     let guard = (!pending.web && proof.is_some()).then(secret);
     let mut r = Redirect::to(home).into_response();
     let mut session = Session {
+        push: Uuid::new_v4(),
+        listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         interaction: cloud_consent::Interactive::create(
             &s,
             &pending,
@@ -840,10 +848,13 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
             b.install(&s, &mut lock, &mut r);
         }
     }
-    if let Some(prior) = prior
-        && prior.interaction.is_some()
-    {
-        let _ = s.rpc(&prior, "endCloudLogin", Value::Null).await;
+    if let Some(prior) = prior {
+        if s.product=="traveler" {
+            let _ = s.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
+        }
+        if prior.interaction.is_some(){
+            let _ = s.rpc(&prior, "endCloudLogin", Value::Null).await;
+        }
     }
     if let Ok(id) = cookie(&h, &s.name("pending")) {
         s.pending.lock().unwrap().remove(&digest(id.as_bytes()));
@@ -937,7 +948,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         still_active()?;
         return Ok(Json(result).into_response());
     }
+    if cmd=="pushListen"{
+        return listen::listen(s,id,actor).await
+    }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
+    if matches!(cmd,"pushDevice"|"pushInbox"|"notifications") {
+        still_active()?;
+    }
     if matches!(
         cmd,
         "privacyRead" | "startPrivacyRun" | "endPrivacyRun" | "cancelPrivacy"

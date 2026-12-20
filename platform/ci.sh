@@ -13,7 +13,7 @@ rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 out="$RUNNER_TEMP/platform-artifacts"
 mkdir "$out"
 pnpm exec tsc -p platform/sdk
-node --test platform/sdk/test.mjs platform/sdk/program.test.mjs
+node --test platform/sdk/test.mjs platform/sdk/program.test.mjs platform/sdk/agent.test.mjs
 bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
