@@ -111,9 +111,17 @@
                           {
                             "type": "object",
                             "properties": {
-                              "resource": { "type": "string", "minLength": 1 },
-                              "object": { "type": "string", "format": "uuid" },
-                              "mode": { "const": "get" }
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "mode": {
+                                "const": "get"
+                              }
                             },
                             "required": ["resource", "object", "mode"],
                             "additionalProperties": false
@@ -121,9 +129,17 @@
                           {
                             "type": "object",
                             "properties": {
-                              "resource": { "type": "string", "minLength": 1 },
-                              "object": { "type": "string", "format": "uuid" },
-                              "mode": { "const": "preview" }
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "mode": {
+                                "const": "preview"
+                              }
                             },
                             "required": ["resource", "object", "mode"],
                             "additionalProperties": false
@@ -131,10 +147,22 @@
                           {
                             "type": "object",
                             "properties": {
-                              "resource": { "type": "string", "minLength": 1 },
-                              "object": { "type": "string", "format": "uuid" },
-                              "mode": { "const": "search" },
-                              "query": { "type": "string", "minLength": 1, "maxLength": 128 }
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "mode": {
+                                "const": "search"
+                              },
+                              "query": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              }
                             },
                             "required": ["resource", "object", "mode", "query"],
                             "additionalProperties": false
@@ -142,12 +170,128 @@
                           {
                             "type": "object",
                             "properties": {
-                              "resource": { "type": "string", "minLength": 1 },
-                              "object": { "type": "string", "format": "uuid" },
-                              "mode": { "const": "changed" },
-                              "revision": { "type": "string", "format": "uuid" }
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "mode": {
+                                "const": "changed"
+                              },
+                              "revision": {
+                                "type": "string",
+                                "format": "uuid"
+                              }
                             },
                             "required": ["resource", "object", "mode", "revision"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 96,
+                                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+                              },
+                              "mode": {
+                                "const": "get"
+                              },
+                              "cloud": {
+                                "const": true
+                              }
+                            },
+                            "required": ["resource", "object", "mode", "cloud"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 96,
+                                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+                              },
+                              "mode": {
+                                "const": "preview"
+                              },
+                              "cloud": {
+                                "const": true
+                              }
+                            },
+                            "required": ["resource", "object", "mode", "cloud"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 96,
+                                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+                              },
+                              "mode": {
+                                "const": "search"
+                              },
+                              "query": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "cloud": {
+                                "const": true
+                              }
+                            },
+                            "required": ["resource", "object", "mode", "query", "cloud"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "object": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 96,
+                                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+                              },
+                              "mode": {
+                                "const": "changed"
+                              },
+                              "revision": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{64}$"
+                              },
+                              "cloud": {
+                                "const": true
+                              }
+                            },
+                            "required": ["resource", "object", "mode", "revision", "cloud"],
                             "additionalProperties": false
                           }
                         ]

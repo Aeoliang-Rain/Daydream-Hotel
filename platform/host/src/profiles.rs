@@ -300,6 +300,8 @@ pub(super) struct Binding {
     _lease: Option<File>,
     #[cfg(windows)]
     pub(super) git: git::Book,
+    #[cfg(windows)]
+    pub(super) community: Option<Arc<community::Window>>,
 }
 impl Binding {
     pub(super) fn new(route: Route, v: &Value) -> Outcome<Self> {
@@ -318,6 +320,8 @@ impl Binding {
             _lease: None,
             #[cfg(windows)]
             git: Default::default(),
+            #[cfg(windows)]
+            community: None,
         })
     }
     pub(super) fn verify(&self, h: &HeaderMap) -> Outcome<()> {

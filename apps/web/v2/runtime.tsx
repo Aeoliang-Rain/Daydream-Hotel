@@ -33,6 +33,7 @@ import { type Task, ensure } from "./AssistProtocol";
 import { AssistSurface } from "./AssistSurface";
 import { Attachments } from "./Attachments";
 import { CaptureIndicators } from "./CapturePrompt";
+import { useEditionReview } from "./EditionReview";
 import { watchEdition } from "./EditionStream";
 import { EncryptionDemo } from "./EncryptionDemo";
 import { LocationIndicators } from "./LocationPrompt";
@@ -319,6 +320,9 @@ function LibraryView({
             "SIGNED_OUT",
             "INVALID_PACKAGE",
             "UNVERIFIED_BUILD",
+            "PROTOCOL_DISABLED",
+            "PROTOCOL_INCOMPATIBLE",
+            "PROTOCOL_HELD",
           ].includes(e.message)
         )
           host.close();
@@ -460,6 +464,7 @@ export function Workspace({
   insets: boolean;
 }) {
   const [tabs, set] = useState<Opened[]>([]);
+  const review = useEditionReview();
   const desk = useRef<HTMLDivElement>(null);
   const [surface, measure] = useState<Environment>();
   useLayoutEffect(() => {
@@ -587,6 +592,7 @@ export function Workspace({
   }, [generation, merge]);
   const show = (id: string, v: Opened | null) => {
     if (!v) {
+      review.cancel(id);
       owners.current.get(id)?.release();
       owners.current.delete(id);
     }
@@ -714,10 +720,11 @@ export function Workspace({
       if (!adopted) popup?.dispose();
     }
   };
-  const latest = useRef({ open, me, launch });
-  latest.current = { open, me, launch };
+  const latest = useRef({ open, me, launch, tabs });
+  latest.current = { open, me, launch, tabs };
   useEffect(() => {
-    if (!windowsClient || me.product !== "traveler") return;
+    let cancelled = false;
+    if (latest.current.me.product !== "traveler") return;
     const abort = new AbortController();
     let timer: number | undefined;
     async function poll() {
@@ -727,9 +734,9 @@ export function Workspace({
           {},
           abort.signal,
         );
-        if (result.shortcut && !abort.signal.aborted) desktopShortcut(result.shortcut);
+        if (result.shortcut && !cancelled && desktopShortcut(result.shortcut)) await consume();
         for (const id of result.focus) {
-          const target = tabs.find((t) => t.entry.id === id);
+          const target = latest.current.tabs.find((t) => t.entry.id === id);
           if (target && !abort.signal.aborted)
             await latest.current.open(target.entry, target.notes);
         }
@@ -740,15 +747,6 @@ export function Workspace({
         if (!abort.signal.aborted) timer = window.setTimeout(poll, 900);
       }
     }
-    void poll();
-    return () => {
-      abort.abort();
-      window.clearTimeout(timer);
-    };
-  }, [me.product, tabs]);
-  useEffect(() => {
-    let cancelled = false;
-    if (latest.current.me.product !== "traveler") return;
     async function visit() {
       const target = await requested(latest.current.me);
       if (cancelled || !target || latest.current.launch !== launch) return;
@@ -783,20 +781,32 @@ export function Workspace({
       }
       await latest.current.open(item, grants.includes("read") && grants.includes("write"));
     }
-    void visit().catch((error) => {
-      if (!cancelled)
-        report(
-          error.message === "ALREADY_RUNNING"
-            ? "梦境已在其他窗口打开，请查看原窗口。"
-            : error.message === "WINDOW_REQUIRED"
-              ? "此梦境需要独立窗口，请在详情页中打开并允许弹窗。"
-              : error.message === "SDK_INCOMPATIBLE"
-                ? "此梦境与当前设备或窗口不兼容，请在详情页核对运行要求。"
-                : "快捷方式未能打开，请核对账号、权限和最新版本。",
-        );
+    async function consume() {
+      try {
+        await visit();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        if (!cancelled)
+          report(
+            message === "ALREADY_RUNNING"
+              ? "梦境已在其他窗口打开，请查看原窗口。"
+              : message === "WINDOW_REQUIRED"
+                ? "此梦境需要独立窗口，请在详情页中打开并允许弹窗。"
+                : message === "SDK_INCOMPATIBLE"
+                  ? "此梦境与当前设备或窗口不兼容，请在详情页核对运行要求。"
+                  : "快捷方式未能打开，请核对账号、权限和最新版本。",
+          );
+      }
+    }
+    // Finish validating the current activation, including the cold-start
+    // target, before asking the native listener for another shortcut.
+    void consume().then(() => {
+      if (windowsClient && !cancelled) void poll();
     });
     return () => {
       cancelled = true;
+      abort.abort();
+      window.clearTimeout(timer);
     };
   }, [launch]);
   async function assistOpen(task: Task, check: () => Promise<void>) {
@@ -982,9 +992,28 @@ export function Workspace({
             const surfaceMode = out || mocked ? "window" : full ? "fullscreen" : "split";
             const owner = JSON.stringify([me.instance, me.id, me.context, id, t.epoch]);
             const renew = async (text?: string) => {
+              const lease = owners.current.get(id);
+              const current = () => !!lease && live.current && lease === owners.current.get(id);
+              if (!current()) throw Error("CLOSED");
               const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
               if (!entry) throw Error("UNAVAILABLE");
               if (entry.digest === t.entry.digest) throw Error("UNAVAILABLE");
+              if (entry.manifest.sdk === 5 && supported(entry)) {
+                const granted = await rpc<string[]>("permissions", { dream: id });
+                if (!current() || !granted.includes("open")) throw Error("DENIED");
+                const allow = features(entry);
+                const missing = allow.filter((cap) => !granted.includes(cap));
+                if (missing.length) {
+                  if (!(await review.request(entry, missing)) || !current()) throw Error("DENIED");
+                  await rpc("allowProgram", {
+                    dream: id,
+                    digest: entry.digest,
+                    allow,
+                    review: missing,
+                  });
+                }
+              }
+              if (!current()) throw Error("CLOSED");
               const next = await start(entry, t.notes);
               if (next.epoch !== t.epoch) {
                 set((prev) => prev.map((item) => (item === t ? next : item)));
@@ -1048,6 +1077,7 @@ export function Workspace({
                     onClick={() => show(id, null)}
                   />
                 </section>
+                {review.render(id)}
                 {t.recovered?.owner === owner && (
                   <aside className="panel" data-private="">
                     <Field label="更新前的草稿 · 仅此窗口可见">

@@ -343,6 +343,8 @@ try {
   assert.equal(health.protocolVersion, 5);
   assert.equal((await rpc("me")).version, "0.2.1");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [5, 4]);
+  const { verifyProtocol } = await import("./verify-protocol.mjs");
+  await verifyProtocol({ rpc, db, hotel, data });
   await rpc("open", { ...data, hostSdkVersion: 4 }, "traveler", 400);
   await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 4, manifestVersion: 1 });
   await rpc("open", { ...data, manifestVersion: 2 }, "traveler", 409);
@@ -764,6 +766,8 @@ try {
     await rpc("grant", { dream, cap: "open" });
     assert.deepEqual((await rpc("open", ctx)).result, pkg);
     assert.equal((await rpc("check", ctx)).state, "CURRENT");
+    const { verifyProgramHold } = await import("./verify-protocol.mjs");
+    await verifyProgramHold({ rpc, ctx, db });
     await rpc("read", ctx, "traveler", 403);
     await rpc("write", ctx, "traveler", 403);
     await rpc("open", { ...ctx, protocolVersion: 4 }, "traveler", 409);

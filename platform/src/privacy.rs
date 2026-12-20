@@ -299,17 +299,83 @@ pub(crate) async fn run(
     // edition can also lazily start its first cloud read after publication.
     let session = sess.operation;
     t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&session,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
-    let login_allowed = login_allowed && auth["visit"] == session;
-    if cmd == "startPrivacyRun" {
-        let source = text(data, "source")?;
-        if m["layers"][source]["role"] != "frontend" {
+    // Paired readers never inherit another reader's login choice. Bind the
+    // run and every poll to one exact object and a native-only random nonce.
+    let (reader, tool_label) = if let Some(tool) = data.get("pairedReader") {
+        if sess.web || data.get("source").is_some() {
             return Err(DENIED);
         }
-        t.execute("DELETE FROM cloud_run WHERE expires<=clock_timestamp() OR (actor=$1 AND dream=$2 AND operation=$3)",&[&uid,&app,&session]).await?;
+        let pair = id(tool, "pair")?;
+        let nonce = id(tool, "nonce")?;
+        let key = text(tool, "key")?;
+        let name = text(tool, "name")?;
+        let resource = text(tool, "resource")?;
+        if pair.is_nil()
+            || nonce.is_nil()
+            || key.is_empty()
+            || key.len() > 96
+            || key.starts_with('@')
+            || key.chars().any(char::is_control)
+            || name.is_empty()
+            || name.len() > 192
+            || name.chars().any(|c| {
+                c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+            || !m["resources"].as_array().is_some_and(|r| {
+                r.iter().any(|db| {
+                    db["id"] == resource
+                        && db["location"] == "cloud"
+                        && db["access"] == "owner"
+                        && db["kind"] == "database"
+                        && db["encrypted"] == false
+                        && db["schema"]["kv"] == true
+                })
+            })
+            || (cmd == "privacyRead"
+                && (data["resource"] != resource
+                    || data["operation"] != json!({"kind":"kvGet","key":key})))
+        {
+            return Err(DENIED);
+        }
+        control::allowed(t, uid, Some(app), "automationRead").await?;
+        (
+            fingerprint(&json!([pair, nonce, name, resource, key])),
+            Some(format!("自动化工具 {name}（自报名称）· 配对号 {pair}")),
+        )
+    } else {
+        (String::new(), None)
+    };
+    let login_allowed = reader.is_empty() && login_allowed && auth["visit"] == session;
+    if cmd == "startPrivacyRun" {
+        let source = if tool_label.is_some() {
+            if let Some(existing)=t.query_opt("SELECT id FROM cloud_run WHERE actor=$1 AND dream=$2
+              AND operation=$3 AND reader=$4 AND package=$5 AND epoch=$6 AND expires>clock_timestamp() FOR UPDATE",
+              &[&uid,&app,&session,&reader,&package,&epoch]).await? {
+                return Ok(json!({"run":existing.get::<_,Uuid>(0)}));
+            }
+            if t.query_one(
+                "SELECT count(*) FROM cloud_run WHERE actor=$1 AND dream=$2
+                AND operation=$3 AND reader<>'' AND expires>clock_timestamp()",
+                &[&uid, &app, &session],
+            )
+            .await?
+            .get::<_, i64>(0)
+                >= 32
+            {
+                return Err(Fault(429, "PRIVACY_LIMIT"));
+            }
+            "@automation"
+        } else {
+            text(data, "source")?
+        };
+        if reader.is_empty() && m["layers"][source]["role"] != "frontend" {
+            return Err(DENIED);
+        }
+        t.execute("DELETE FROM cloud_run WHERE expires<=clock_timestamp() OR (actor=$1 AND dream=$2 AND operation=$3 AND reader=$4)",&[&uid,&app,&session,&reader]).await?;
         let run: Uuid = t
             .query_opt(
-                "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires)
-             SELECT $1,$2,$3,$4,$5,$6,to_timestamp($7::bigint::double precision)
+                "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires,reader)
+             SELECT $1,$2,$3,$4,$5,$6,to_timestamp($7::bigint::double precision),$8
              WHERE EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND account=$1) RETURNING id",
                 &[
                     &uid,
@@ -319,6 +385,7 @@ pub(crate) async fn run(
                     &session,
                     &epoch,
                     &sess.expires,
+                    &reader,
                 ],
             )
             .await?
@@ -327,8 +394,8 @@ pub(crate) async fn run(
         return Ok(json!({"run":run}));
     }
     let run = id(data, "run")?;
-    let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND expires>clock_timestamp() FOR UPDATE",
-        &[&run,&uid,&app,&package,&session,&epoch]).await?.ok_or(CHANGED)?.get(0);
+    let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND reader=$7 AND expires>clock_timestamp() FOR UPDATE",
+        &[&run,&uid,&app,&package,&session,&epoch,&reader]).await?.ok_or(CHANGED)?.get(0);
     if cmd == "endPrivacyRun" {
         t.execute("DELETE FROM cloud_run WHERE id=$1", &[&run])
             .await?;
@@ -383,7 +450,13 @@ pub(crate) async fn run(
     // A reminder cannot substitute for a missing business permission.
     if !is_folder && t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Err(DENIED);}
     let object:Uuid=t.query_opt("SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",&[&app,&resource,&db["privacy"]]).await?.ok_or(CHANGED)?.get(0);
-    let frontend = &m["layers"][&source];
+    let tool;
+    let frontend = if let Some(label) = tool_label {
+        tool = json!({"label":label,"sha256":reader});
+        &tool
+    } else {
+        &m["layers"][&source]
+    };
     let trust = fingerprint(&json!([
         sess.web,
         sess.origin,
@@ -527,6 +600,19 @@ pub(crate) async fn gateway(t: &Transaction<'_>, payload: &Value, signature: &st
         return Err(EXPIRED);
     }
     let prompt = id(payload, "id")?;
+    if payload["action"] == "choose" {
+        // Use the same order as the polling RPC: traveler, edition, prompt.
+        // Otherwise the event_log FK takes a late key share on the traveler
+        // while the poller holds that row and waits for this prompt.
+        t.query_opt(
+            "SELECT a.id FROM cloud_prompt p JOIN cloud_run r ON r.id=p.run
+             JOIN traveler a ON a.id=r.actor AND a.enabled
+             WHERE p.id=$1 FOR SHARE OF a",
+            &[&prompt],
+        )
+        .await?
+        .ok_or(EXPIRED)?;
+    }
     let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.transport,p.display,o.dream,
        jsonb_build_object('resources',e.manifest->'resources'),jsonb_build_object('resources',live.manifest->'resources')
        FROM cloud_prompt p

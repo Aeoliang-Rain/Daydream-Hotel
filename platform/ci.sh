@@ -63,6 +63,11 @@ for channel in development stable; do
     (
       export TRANSFER_TEST_URL="${TEST_DATABASE_URL%/daydream_test}/postgres"
       export TRANSFER_TEST_DISPOSABLE=isolated
+      if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        bash check-build-isolation.sh "$dir"
+      else
+        node check-builds.mjs "$dir"
+      fi
       node verify-dream-identity.mjs "$dir"
       TRANSFER_STUDIO_DATA=1 node transfer/check-recovery.mjs "$dir/hotel"
       TRANSFER_STUDIO_DATA=0 node transfer/check-recovery.mjs "$dir/hotel"
@@ -81,6 +86,7 @@ done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
 cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,routes.disabled.json,routes.example.json} "$deploy/"
+cp builder-role.sql builder.md daydream-compiler.socket daydream-compiler@.service daydream-builder.service "$deploy/"
 printf 'commit=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
 tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.2.1-candidate.tar.gz" .
 cd "$out"

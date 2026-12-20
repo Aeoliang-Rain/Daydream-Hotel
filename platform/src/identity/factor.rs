@@ -24,6 +24,7 @@ struct Attempt {
 struct Grant {
     id: String,
     hash: String,
+    scopes: Vec<String>,
     email: String,
 }
 #[derive(Deserialize)]
@@ -66,26 +67,27 @@ impl Stage {
                 .consent
                 .filter(|g| g.id == id && g.email == email)
                 .ok_or_else(stale)?;
-            body["consent"] = json!({"accepted_scopes":["openid"],"content_hash":grant.hash});
+            body["consent"] = json!({"accepted_scopes":grant.scopes,"content_hash":grant.hash});
         }
         Ok(())
     }
-    pub(super) fn consent(&mut self, v: &Value, email: String) -> Res<Option<Response>> {
+    pub(super) fn consent(&mut self, v: &Value, email: String, enrollment: bool) -> Res<Option<Response>> {
         let raw = v["message"]
             .as_str()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .unwrap_or(Value::Null);
         let Some(scope) = raw["scopes"]
             .as_array()
-            .filter(|l| l.len() == 1 && l[0]["name"] == "openid")
-            .map(|l| &l[0])
+            .filter(|l| l.len() == if enrollment { 2 } else { 1 }
+                && (!enrollment || l.iter().any(|s| s["name"] == "email")))
+            .and_then(|l| l.iter().find(|s| s["name"] == "openid"))
         else {
             return Ok(answer(StatusCode::CONFLICT, "provider"));
         };
         if raw["source"] != "local"
             || raw["default_scopes"]
                 .as_array()
-                .is_none_or(|scopes| scopes.iter().any(|s| s != "openid"))
+                .is_none_or(|scopes| scopes.iter().any(|s| s != "openid" && !(enrollment && s == "email")))
         {
             return Ok(answer(StatusCode::CONFLICT, "provider"));
         }
@@ -94,6 +96,7 @@ impl Stage {
         self.consent = Some(Grant {
             id: id.clone(),
             hash: hash.into(),
+            scopes: if enrollment { vec!["openid".into(), "email".into()] } else { vec!["openid".into()] },
             email,
         });
         Ok(result(

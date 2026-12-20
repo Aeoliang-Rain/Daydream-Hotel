@@ -10,7 +10,8 @@ const labels = {
 export function ObjectDescription({ item }: { item: ObjectGrant }) {
   return (
     <p data-private="" style={{ overflowWrap: "anywhere" }}>
-      {labels[item.mode]} · 本地资源 <bdi>{item.resource}</bdi> · 对象 {item.object}
+      {labels[item.mode]} · {item.cloud ? "酒店云端" : "本地资源"} <bdi>{item.resource}</bdi> · 对象{" "}
+      {item.object}
       {item.mode === "changed" && <> · 比对修订号 {item.revision}</>}
       {item.mode === "search" && (
         <>
@@ -31,20 +32,29 @@ export function ObjectSelector({
   const resource = rows.find((x) => x.id === item?.resource);
   return (
     <fieldset data-private="">
-      <legend>单独授权读取一个本地对象</legend>
+      <legend>单独授权读取一个对象</legend>
       <Field label="数据库或文件夹">
         <Select
           value={resource?.id ?? ""}
           onChange={(_, d) =>
             patch({
-              object: d.value ? { resource: d.value, object: "", mode: "preview" } : undefined,
+              object: d.value
+                ? {
+                    resource: d.value,
+                    object: "",
+                    mode: "preview",
+                    ...(rows.find((r) => r.id === d.value)?.location === "cloud"
+                      ? { cloud: true as const }
+                      : {}),
+                  }
+                : undefined,
             })
           }
         >
           <option value="">不授权读取对象</option>
           {rows.map((x) => (
             <option key={x.id} value={x.id}>
-              {x.label} · {x.id}
+              {x.location === "cloud" ? "酒店云端" : "本机"} · {x.label} · {x.id}
             </option>
           ))}
         </Select>
@@ -54,13 +64,17 @@ export function ObjectSelector({
           <p>
             仅限本次梦境运行。新配对工具不继承登录时的免提醒。请勿同时授权画面或其他动作。即使使用预览和检索，工具也需要你的授权。
             {resource.classification === "private"
-              ? "需要隐私确认时，请从自动化授权页打开本机提示。"
+              ? item.cloud
+                ? "需要隐私确认时，请从自动化授权页打开酒店授权页。"
+                : "需要隐私确认时，请从自动化授权页打开本机提示。"
               : ""}
           </p>
-          <Field label="对象 UUID">
+          <Field label={item.cloud ? "记录键（完整匹配）" : "对象 UUID"}>
             <Input
               value={item.object}
-              onChange={(_, d) => patch({ object: { ...item, object: d.value.trim() } })}
+              onChange={(_, d) =>
+                patch({ object: { ...item, object: item.cloud ? d.value : d.value.trim() } })
+              }
             />
           </Field>
           <Field label="允许的操作">
@@ -69,6 +83,7 @@ export function ObjectSelector({
               onChange={(_, d) =>
                 patch({
                   object: {
+                    ...(item.cloud ? { cloud: true as const } : {}),
                     resource: item.resource,
                     object: item.object,
                     mode: d.value as ObjectGrant["mode"],
@@ -84,7 +99,7 @@ export function ObjectSelector({
             </Select>
           </Field>
           {item.mode === "changed" && (
-            <Field label="原修订号 UUID">
+            <Field label={item.cloud ? "原修订号（64 位摘要）" : "原修订号 UUID"}>
               <Input
                 value={item.revision ?? ""}
                 onChange={(_, d) => patch({ object: { ...item, revision: d.value.trim() } })}

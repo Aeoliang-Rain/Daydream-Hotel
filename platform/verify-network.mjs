@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { net, networkSettings, networkStatus } from "./sdk/dist/network.js";
+import { verifyProgram } from "./sdk/dist/program.js";
 import { signedExample } from "./verify-sessions.mjs";
+import { fixtureSource } from "./verify-source.mjs";
 
 export async function verifyNetwork(args) {
   const { rpc, db } = args;
@@ -104,6 +108,7 @@ export async function verifyNetwork(args) {
     flow("status", { provider: "traveler" }, users[1]),
     /NETWORK_ADDRESS_REQUIRED/,
   );
+  await verifyNewDestination(args, second, flow);
   await settings("traveler", [forgedEndpoint]);
   await assert.rejects(status("traveler"), /NETWORK_DENIED/);
   await assert.rejects(
@@ -178,4 +183,66 @@ export async function verifyNetwork(args) {
   console.log(
     "Network policy: 2 signed projects, 3 providers, per-person address, explicit methods, default denial, no implicit target replacement, revoked stream/SSE/socket, interrupted local transport, quota contention OK",
   );
+}
+
+// A compatible release adds an endpoint without replacing the running
+// release's granted connection. Its lease cannot be moved to the new scope.
+async function verifyNewDestination({ rpc, db, builder, instance }, app, flow) {
+  const pkg = JSON.parse(readFileSync(new URL("./examples/weather/dream.json", import.meta.url)));
+  const added = {
+    ...pkg.connections.find((x) => x.id === "forecast"),
+    id: "observatory",
+    url: "https://new.example.test/forecast",
+  };
+  pkg.connections.push(added);
+  const descriptor = structuredClone(pkg);
+  for (const layer of Object.values(descriptor.layers)) Reflect.deleteProperty(layer, "body");
+  const canonical = (v) =>
+    Array.isArray(v)
+      ? v.map(canonical)
+      : v && typeof v === "object"
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, canonical(v[k])]),
+          )
+        : v;
+  const digest = createHash("sha256")
+    .update(JSON.stringify(canonical(descriptor)))
+    .digest("hex");
+  await verifyProgram(pkg, digest);
+  const revision = randomBytes(32).toString("hex");
+  const { dream } = app;
+  const sig = sign(
+    null,
+    Buffer.from(
+      ["ddh-program-v1", instance, dream, revision, fixtureSource(db, "weather2"), digest].join(
+        "\n",
+      ),
+    ),
+    builder.privateKey,
+  );
+  await rpc("queue", { dream, revision }, "studio");
+  await db.query(
+    "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,$3,$4,5,$5,$6)",
+    [dream, digest, pkg.version, revision, pkg, sig],
+  );
+  await db.query(
+    "UPDATE build_job SET status='verified',digest=$1 WHERE dream_id=$2 AND revision=$3",
+    [digest, dream, revision],
+  );
+  const old = { ...app, service: "forecast", provider: "developer" };
+  const { approval } = await flow("status", old);
+  const { lease } = await flow("acquire", { ...old, approval });
+  await flow("claim", { ...old, lease });
+  await rpc("publish", { dream, digest, base: app.digest, policy: "compatible" }, "studio");
+  const next = { ...old, digest, service: added.id };
+  await flow("pulse", { ...old, lease });
+  const route = await flow("status", next);
+  assert.equal(route.url, added.url);
+  assert.notEqual(route.approval, approval);
+  await assert.rejects(flow("acquire", { ...next, approval }), /NETWORK_DENIED/);
+  await assert.rejects(flow("pulse", { ...next, lease }), /NETWORK_LEASE_EXPIRED/);
+  await flow("pulse", { ...old, lease });
+  console.log("S2.4 new destination rejected old approval and lease, live original still usable");
 }

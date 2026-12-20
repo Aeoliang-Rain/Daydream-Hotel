@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import { signerRole, startBuilder } from "./verify-builder.mjs";
 const database = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(database));
 const instance = uuid();
@@ -77,6 +78,8 @@ const fixture = createServer(async (req, res) => {
   });
 });
 let child;
+let stopBuilder;
+let signer;
 let endpoint;
 async function rpc(command, data = {}, product = "studio", status = 200, age = 0) {
   const r = await fetch(`${endpoint}/v2`, {
@@ -144,7 +147,6 @@ try {
         FORGEJO_ENDPOINT: forge,
         FORGEJO_SERVICE_ID: service,
         FORGEJO_READERS: root,
-        BUILDER_PRIVATE_FILE: seed,
         BUILDER_PUBLIC_KEY: signing.publicKey.export({ format: "jwk" }).x,
       },
       stdio: ["ignore", "pipe", "inherit"],
@@ -158,6 +160,19 @@ try {
       if (m) resolve(`http://${m[1]}`);
     });
   });
+  signer = await signerRole(db, url);
+  stopBuilder = await startBuilder(
+    resolve(process.argv[2], process.platform === "win32" ? "hotel.exe" : "hotel"),
+    {
+      HOTEL_ID: instance,
+      DATABASE_URL: signer.url,
+      FORGEJO_ENDPOINT: forge,
+      FORGEJO_SERVICE_ID: service,
+      FORGEJO_READERS: root,
+      BUILDER_PRIVATE_FILE: seed,
+      BUILDER_PUBLIC_KEY: signing.publicKey.export({ format: "jwk" }).x,
+    },
+  );
   await db.query(
     "INSERT INTO traveler(id,subject,name,operator,creator) VALUES ($1,'studio','Creator',false,true),(gen_random_uuid(),'admin','Manager',true,false),(gen_random_uuid(),'traveler','Reader',false,false)",
     [maker],
@@ -264,34 +279,57 @@ try {
     await approve(approval);
     // Hold the worker's second read after queue validation. Revoking must
     // complete without waiting for the source, and must block the signature.
-    let reads = 0;
-    const pending = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    intercept = async (n) => {
-      if (n === 2 && ++reads === 2) {
-        pending.resolve();
-        await resume.promise;
-      }
-    };
-    await rpc("queue", third);
-    try {
+    const rejectWhileReading = async (action) => {
+      let reads = 0;
+      const pending = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      intercept = async (n) => {
+        if (n === 2 && ++reads === 2) {
+          pending.resolve();
+          await resume.promise;
+        }
+      };
       const timer = new AbortController();
       try {
+        await rpc("queue", third);
         await Promise.race([
           pending.promise,
           wait(18000, null, { signal: timer.signal }).then(() =>
             assert.fail("worker did not start"),
           ),
         ]);
+        await action();
       } finally {
         timer.abort();
+        resume.resolve();
+        intercept = undefined;
       }
-      await admin("decideForge", { ...scope, id: approval, status: "revoked" });
+      assert.equal(await within(dream, third.revision, "blocked"), null);
+    };
+    await rejectWhileReading(() =>
+      admin("decideForge", { ...scope, id: approval, status: "revoked" }),
+    );
+    const short = await ask(third.revision);
+    await approve(short, { scope: "until", until: Math.floor(Date.now() / 1000) + 60 });
+    await rejectWhileReading(() =>
+      db.query(
+        "UPDATE forge_permission SET expires=clock_timestamp()-interval '1 second' WHERE id=$1",
+        [short],
+      ),
+    );
+    await rpc("queue", third, "studio", 403);
+    const restored = await ask(third.revision);
+    await approve(restored);
+    await rejectWhileReading(() => admin("forgeMode", { ...scope, mode: "allow" }));
+    await db.query("SELECT pg_advisory_lock(208031)");
+    try {
+      await rpc("queue", third);
+      await admin("forgeMode", { ...scope, generation: 5, mode: "deny" });
     } finally {
-      resume.resolve();
-      intercept = undefined;
+      await db.query("SELECT pg_advisory_unlock(208031)");
     }
     assert.equal(await within(dream, third.revision, "blocked"), null);
+    await rpc("queue", third, "studio", 403);
     assert.equal(
       (
         await db.query("SELECT 1 FROM edition WHERE dream_id=$1 AND revision=$2", [
@@ -301,7 +339,9 @@ try {
       ).rowCount,
       0,
     );
-    console.log("Forge: in-flight revocation stopped signature");
+    console.log(
+      "Forge: in-flight expiry, revocation, queue and build mode changes stopped signatures",
+    );
   }
   const rows = (await db.query("SELECT count(*)::int AS n FROM build_source")).rows[0];
   assert.equal(rows.n, 3);
@@ -310,6 +350,8 @@ try {
     external ? "Forgejo" : "fixture",
   );
 } finally {
+  await stopBuilder?.();
+  await signer?.close();
   if (child && child.exitCode === null) {
     const closed = once(child, "exit");
     child.kill();

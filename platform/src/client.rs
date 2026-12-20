@@ -23,8 +23,13 @@ mod editions;
 mod listen;
 #[path="git_relay.rs"]
 mod git;
+#[path="community.rs"]
+mod community;
+#[path="portal.rs"]
+mod portal;
 #[derive(Clone)]
 struct Session {
+    community: Arc<tls_channel::Window>,
     push: Uuid,
     listeners: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
@@ -174,6 +179,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
 }
 
 struct Pending {
+    enrollment: bool,
     tunnel: Option<tls_channel::Window>,
     browser: Option<String>,
     web: bool,
@@ -188,6 +194,7 @@ struct Pending {
     policy_revision: i64,
 }
 struct Site {
+    portal: Option<portal::Portal>,
     web_prefix: String,
     tunnel: bool,
     product: &'static str,
@@ -402,7 +409,9 @@ pub async fn start(product: &'static str) {
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap();
+    let portal=portal::configure(web,product,&origin,&auth_origin);
     let state = Arc::new(Site {
+        portal,
         web_prefix,
         tunnel,
         product,
@@ -427,9 +436,13 @@ pub async fn start(product: &'static str) {
         pending: Mutex::default(),
         sessions: Mutex::default(),
     });
+    let _community=portal::start(&state).await;
     let app = Router::new()
         .route("/client/info", get(info))
         .route("/client/versions", get(editions::upgrade))
+        .route("/client/community", post(portal::control))
+        .route("/client/community-open", get(portal::open))
+        .route("/client/forge-ui", get(community::route))
         .route("/client/git", post(git::route))
         .route("/client/identity-tunnel", get(identity_tunnel))
         .route("/client/privacy-tunnel", get(cloud_consent::tunnel))
@@ -466,6 +479,11 @@ pub async fn start(product: &'static str) {
     .await
 }
 async fn active_methods(s: &Site) -> Res<(Vec<String>, i64)> {
+    let (modes, revision, _) = login_policy(s).await?;
+    Ok((modes, revision))
+}
+
+async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>)> {
     let value: Value = s
         .http
         .get(format!("{}/ready", s.upstream))
@@ -490,6 +508,7 @@ async fn active_methods(s: &Site) -> Res<(Vec<String>, i64)> {
             .cloned()
             .collect(),
         rev,
+        serde_json::from_value(value["enrollment"].clone()).map_err(|_| Fault(503,"POLICY_UNAVAILABLE"))?,
     ))
 }
 /// This route carries a second TLS connection. Never derive its destination
@@ -554,7 +573,7 @@ struct Mode {
 async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> Res<Response> {
     s.source(&h)?;
     let mode = q.mode.as_deref().unwrap_or("external");
-    let (available, policy_revision) = active_methods(&s).await?;
+    let (available, policy_revision, policy) = login_policy(&s).await?;
     if !available.iter().any(|m| m == mode) {
         return Err(Fault(403, "AUTH_METHOD_DISABLED"));
     }
@@ -599,6 +618,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
         return Err(Fault(409, "TRANSPORT_CHANGED"));
     }
     let p = Pending {
+        enrollment: policy.is_some_and(|p| p.allows(s.product, &s.issuer, &client)),
         tunnel: tunnel.then(tls_channel::Window::new),
         web,
         browser,
@@ -617,7 +637,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
         .append_pair("client_id", &p.client)
         .append_pair("redirect_uri", &p.redirect)
         .append_pair("response_type", "code")
-        .append_pair("scope", "openid")
+        .append_pair("scope", if p.enrollment { "openid email" } else { "openid" })
         .append_pair("state", &p.state)
         .append_pair("nonce", &p.nonce)
         .append_pair("code_challenge_method", "S256")
@@ -694,7 +714,7 @@ async fn callback(
     } else {
         (None, None)
     };
-    let (modes, rev) = active_methods(&s).await?;
+    let (modes, rev, policy) = login_policy(&s).await?;
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
     }
@@ -779,9 +799,17 @@ async fn callback(
     {
         return Err(bad());
     }
+    let admission = if pending.enrollment
+        && policy.is_some_and(|p| p.allows(s.product, &s.issuer, &pending.client))
+    {
+        hotel::enrollment::evidence(&claims, &pending.client, &s.issuer, &subject)
+    } else {
+        Value::Null
+    };
     let guard = (!pending.web && proof.is_some()).then(secret);
     let mut r = Redirect::to(home).into_response();
     let mut session = Session {
+        community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         interaction: cloud_consent::Interactive::create(
@@ -801,7 +829,7 @@ async fn callback(
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
-    let check = s.send(&session, "me", Value::Null, proof, true).await?;
+    let check = s.send(&session, "me", admission, proof, true).await?;
     if !check.status().is_success() {
         return Err(Fault(403, "NOT_AUTHORIZED"));
     }

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect } from "node:tls";
+import { checkPrivacyLocks } from "./check-privacy-locks.mjs";
 import { cloudPreferences, startCloudSession } from "./sdk/dist/privacy.js";
 import { fixtureSource } from "./verify-source.mjs";
 
@@ -587,6 +588,7 @@ export async function verifyPrivacy({
     assert(form.includes("日记正文内容"));
     assert.equal((await poll({ ...first, prompt: challenge.id })).value.value, "sample-secret");
     await poll(first, 410);
+    await checkPrivacyLocks({ db, poll, read, run, decide });
     const second = read(run);
     await decide(await poll(second), "cancel");
     await poll(second, 403);
@@ -700,6 +702,51 @@ export async function verifyPrivacy({
     assert.equal((await page(path(prompt), { "x-hotel-approval": token })).status, 403);
     await decide(prompt, "once", result.headers["set-cookie"][0].split(";")[0]);
     assert.equal((await poll(attempt, 200, internal)).value.value, "sample-secret");
+    const nativeTool = session("external", false);
+    await establish(nativeTool);
+    const ordinaryRun = await open(nativeTool);
+    const pairedReader = {
+      pair: uuid(),
+      nonce: uuid(),
+      resource: "journal",
+      key,
+      name: "Test Reader",
+    };
+    const pairData = { ...ctx, pairedReader };
+    await external.send("startPrivacyRun", pairData, 403);
+    await nativeTool.send("startPrivacyRun", { ...pairData, source: "main" }, 403);
+    const toolRun = await nativeTool.send("startPrivacyRun", pairData);
+    const toolQuery = { ...read(toolRun.run), pairedReader };
+    await poll({ ...toolQuery, pairedReader: undefined }, 409, nativeTool);
+    await poll({ ...toolQuery, pairedReader: { ...pairedReader, nonce: uuid() } }, 409, nativeTool);
+    await poll({ ...toolQuery, operation: { kind: "kvGet", key: "other" } }, 403, nativeTool);
+    await poll({ ...toolQuery, operation: { kind: "kvList" } }, 403, nativeTool);
+    const offer = await poll(toolQuery, 200, nativeTool);
+    assert.equal(offer.state, "pending");
+    assert(!JSON.stringify(offer).includes("sample-secret"));
+    const label = await decide(offer, "running", nativeTool.cookie);
+    assert(label.includes(pairedReader.pair) && label.includes("Test Reader"));
+    assert(!label.includes(pairedReader.nonce));
+    assert.equal(
+      (await poll({ ...toolQuery, prompt: offer.id }, 200, nativeTool)).value.value,
+      "sample-secret",
+    );
+    const sameRun = await nativeTool.send("startPrivacyRun", pairData);
+    assert.equal(sameRun.run, toolRun.run);
+    assert.equal(
+      (await poll({ ...toolQuery, request: uuid() }, 200, nativeTool)).state,
+      "approved",
+    );
+    const separate = { ...pairedReader, pair: uuid(), nonce: uuid() };
+    const thirdRun = await nativeTool.send("startPrivacyRun", { ...ctx, pairedReader: separate });
+    assert.equal(
+      (await poll({ ...read(thirdRun.run), pairedReader: separate }, 200, nativeTool)).state,
+      "pending",
+    );
+    assert.equal((await poll(read(ordinaryRun.run), 200, nativeTool)).state, "pending");
+    await nativeTool.send("endPrivacyRun", { ...pairData, run: toolRun.run });
+    await poll(toolQuery, 409, nativeTool);
+    console.log("V29 independent tool, browser, run, private key and decision boundaries OK");
     const tunneled = session("internal", false);
     tunneled.auth.transport = "tunnel";
     await establish(tunneled);

@@ -552,7 +552,9 @@ pub(super) async fn handle(
         return Err(deny());
     }
     let original = allowed_url(g, &l.authorize)?;
-    let mut payload = json!({"email":input.email,"pow":input.pow,"scopes":["openid"]});
+    let enrollment = original.query_pairs().any(|(k,v)| k == "scope" && v == "openid email");
+    let scopes: &[&str] = if enrollment { &["openid","email"] } else { &["openid"] };
+    let mut payload = json!({"email":input.email,"pow":input.pow,"scopes":scopes});
     if let Some(v) = input.password {
         payload["password"] = json!(v)
     }
@@ -569,7 +571,7 @@ pub(super) async fn handle(
             | "code_challenge_method"
             | "client_id"
             | "redirect_uri" => payload[k.as_ref()] = json!(v),
-            "scope" if v == "openid" => (),
+            "scope" if v == "openid" || v == "openid email" => (),
             "response_type" if v == "code" => (),
             _ => return Err(deny()),
         }
@@ -606,7 +608,7 @@ pub(super) async fn handle(
                 parsed["error"].as_str(),
                 Some("ConsentRequired" | "consent_required")
             ) {
-                ui.factor.consent(&parsed, input.email)
+                ui.factor.consent(&parsed, input.email, enrollment)
             } else {
                 Ok(answer(StatusCode::BAD_REQUEST, "rejected"))
             }

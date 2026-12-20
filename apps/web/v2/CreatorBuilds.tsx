@@ -18,6 +18,8 @@ const statuses: Record<string, [string, string]> = {
   queued: ["排队中", "等待酒店构建服务领取任务。"],
   building: ["构建中", "正在读取固定提交，并核对包与依赖。"],
   verified: ["已构建", ""],
+  cancelled: ["已取消", "本次构建已停止，可以重新提交。"],
+  timeout: ["已超时", "构建未在时限内完成，请检查来源后重新提交。"],
   invalid: ["校验失败", "请修正 dream.json、版本组合和模块摘要后提交新版本。"],
   duplicate: ["重复版本", "项目中已有相同包摘要。请核对已有构建。"],
   unavailable: ["来源暂不可用", "确认仓库可访问且固定提交下有 dream.json，稍后可重试。"],
@@ -102,6 +104,28 @@ export function CreatorBuilds({
       throw e;
     } finally {
       if (mounted.current) wait(false);
+    }
+  };
+  const cancel = async (job: Job) => {
+    if (busy || !job.runId || !pending(job)) return;
+    wait(true);
+    try {
+      if (
+        !(await ask(`取消「${project.title}」提交 ${job.revision} 的构建？已上架版本不受影响。`)) ||
+        !mounted.current
+      )
+        return;
+      await dev.cancelBuild(id, job.id, job.runId);
+      tell("构建已取消。");
+    } catch (e) {
+      if (e instanceof Error && e.message === "BUILD_CHANGED")
+        tell("构建状态已变化，请核对最新结果。");
+      else throw e;
+    } finally {
+      if (mounted.current) {
+        wait(false);
+        reload();
+      }
     }
   };
   const withdraw = async () => {
@@ -258,14 +282,27 @@ export function CreatorBuilds({
                         <p>兼容截止 · {new Date(j.until_time).toLocaleString()}</p>
                       )}
                       {statuses[j.status]?.[1] && <p>{statuses[j.status]?.[1]}</p>}
-                      {["blocked", "unavailable"].includes(j.status) && (
-                        <Button
-                          disabled={busy || !!project.origin}
-                          onClick={() => change(j.revision)}
-                        >
-                          填入此提交
+                      {!!j.attempt && (
+                        <p>
+                          第 {j.attempt} 次尝试
+                          {j.phase === "fetch"
+                            ? " · 读取源码"
+                            : j.phase === "compile"
+                              ? " · 校验构建"
+                              : ""}
+                        </p>
+                      )}
+                      {pending(j) && j.runId && (
+                        <Button disabled={busy} onClick={() => run(() => cancel(j))}>
+                          取消构建
                         </Button>
                       )}
+                      {["blocked", "unavailable", "timeout", "cancelled"].includes(j.status) &&
+                        !project.origin && (
+                          <Button disabled={busy} onClick={() => change(j.revision)}>
+                            填入此提交
+                          </Button>
+                        )}
                       {done && !failed && (
                         <CreatorRelease
                           key={JSON.stringify([base, j.id, j.digest])}

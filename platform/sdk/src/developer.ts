@@ -25,6 +25,10 @@ export type Build = {
   dream_id: string;
   revision: string;
   status: string;
+  runId?: string;
+  attempt?: number;
+  phase?: "fetch" | "compile";
+  finished?: string;
   digest: string | null;
   version?: string;
   protocolVersion?: number;
@@ -61,6 +65,8 @@ export function developer(call: Transport) {
       category: string;
     }) => call<{ id: string }>("create", data),
     queue: (dream: string, revision: string) => call<{ id: string }>("queue", { dream, revision }),
+    cancelBuild: (dream: string, id: string, runId: string) =>
+      call<{ cancelled: true }>("cancelBuild", { dream, id, runId }),
     jobs: (dream?: string) => call<Build[]>("jobs", dream === undefined ? {} : { dream }),
     releaseDetails: (dream: string, digest: string) =>
       call<{ revision: string; digest: string; manifest: Record<string, unknown> }>(

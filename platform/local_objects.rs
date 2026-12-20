@@ -143,6 +143,14 @@ fn canonical_uuid(v: &Value, name: &str) -> Result<Uuid> {
 #[allow(dead_code)]
 impl Sessions {
     pub(crate) fn object_sources(&self, binding: &Value) -> Result<Value> {
+        let mut result=self.2.lock().map_err(|_|CLOSED)?.cloud_sources(binding).ok_or(CLOSED)?;
+        if let Ok(local)=self.native_objects(binding) {
+            result["resources"].as_array_mut().ok_or(CLOSED)?.extend_from_slice(local["resources"].as_array().ok_or(CLOSED)?);
+            result["session"]=local["session"].clone();
+        }
+        Ok(result)
+    }
+    fn native_objects(&self, binding: &Value) -> Result<Value> {
         let map = self.0.lock().map_err(|_| CLOSED)?;
         let r = map
             .get(text(binding, "dream")?)

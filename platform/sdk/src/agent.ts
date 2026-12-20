@@ -4,7 +4,9 @@ import { request } from "node:http";
 import type { Fields } from "./program.js";
 
 export type ViewOperation = "open" | "read" | "control" | "visual" | "point";
-export type ObjectSelection = { resource: string; object: string } & (
+/** One approved object for this launch. Cloud uses the exact KV key
+ * and a lowercase 64-digit revision. Local objects use UUIDs. */
+export type ObjectSelection = { resource: string; object: string; cloud?: true } & (
   | { mode: "get" | "preview" }
   | { mode: "search"; query: string }
   | { mode: "changed"; revision: string }

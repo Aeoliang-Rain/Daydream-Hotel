@@ -138,6 +138,9 @@ async fn grant(
                 .is_ok_and(|value| check(&h, "x-identity-key", &value).is_ok())
         })
         .ok_or_else(deny)?;
+    if field("scope")? != "openid" && !(product == "traveler" && field("scope")? == "openid email") {
+        return Err(deny());
+    }
     let valid = if p.web.unwrap_or(true) {
         g.web_callbacks.get(product) == Some(&callback)
     } else {

@@ -1,6 +1,7 @@
 //! Optional loopback Forgejo upstream. Pin each repository by service, numeric
 //! ID and canonical path. Read credentials are assigned to one hotel subject.
 pub(crate) mod git;
+pub(crate) mod web;
 use super::*;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::{Client, header};
@@ -16,6 +17,7 @@ pub(crate) struct Forge {
     base: String,
     vault: Option<PathBuf>,
     git_users: Option<PathBuf>,
+    pub(crate) community: Option<std::sync::Arc<web::Gateway>>,
     client: Client,
 }
 #[derive(Deserialize)]
@@ -105,9 +107,10 @@ impl Forge {
     pub(crate) async fn configure(
         db: &deadpool_postgres::Object,
         instance: Uuid,
+        builder: bool,
     ) -> Res<Option<Self>> {
         let Some(value) = env::var_os("FORGEJO_ENDPOINT") else {
-            if env::var_os("FORGEJO_SERVICE_ID").is_some()
+            if web::configured() || env::var_os("FORGEJO_SERVICE_ID").is_some()
                 || env::var_os("FORGEJO_GIT_USERS").is_some()
                 || env::var_os("FORGEJO_READERS").is_some()
             {
@@ -143,13 +146,19 @@ impl Forge {
             .timeout(Duration::from_secs(5))
             .user_agent("Daydream-Hotel-Source/1")
             .build()?;
-        db.execute(
-            "INSERT INTO forge_policy(instance,service) VALUES($1,$2) ON CONFLICT DO NOTHING",
-            &[&instance, &service],
-        )
-        .await?;
+        if builder {
+            db.query_opt("SELECT 1 FROM forge_policy WHERE instance=$1 AND service=$2",
+              &[&instance,&service]).await?.ok_or_else(denied)?;
+        } else {
+            db.execute(
+                "INSERT INTO forge_policy(instance,service) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                &[&instance, &service],
+            )
+            .await?;
+        }
         Ok(Some(Self {
             service,
+            community: web::configure(&base)?,
             base,
             vault,
             git_users,
@@ -519,7 +528,7 @@ impl Forge {
           ORDER BY p.generation DESC,(p.status='pending') DESC,p.requested DESC LIMIT 200",
           &[&instance,&self.service,&owner,&generation]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>();
         Ok(
-            json!({"enabled":true,"gitSupported":self.git_users.is_some(),"service":self.service,"mode":mode,"generation":generation,"requests":items}),
+            json!({"enabled":true,"gitSupported":self.git_users.is_some(),"community":self.community.is_some(),"service":self.service,"mode":mode,"generation":generation,"requests":items}),
         )
     }
     pub(crate) async fn change(

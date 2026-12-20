@@ -83,9 +83,9 @@ function remember() {
   return true;
 }
 export function desktopShortcut(value: string) {
-  if (!windowsClient || !shortcut.test(`#open=${value}`)) return;
+  if (!windowsClient || !shortcut.test(`#open=${value}`)) return false;
   current = `#open=${value}`;
-  window.dispatchEvent(new Event("hotel-shortcut"));
+  return true;
 }
 export function watch(fn: () => void) {
   const onHash = () => {

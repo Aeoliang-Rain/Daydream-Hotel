@@ -1,6 +1,7 @@
 //! Object grants are independent of screen access. Never hand an automation
 //! client a frontend channel, vault path, prompt URL or an approval API.
 use super::*;
+mod cloud;
 
 pub(super) struct Pending {
     pub id: String,
@@ -16,27 +17,47 @@ pub(super) fn scope(c: &Connection, binding: &Value, d: &Value) -> Outcome<Optio
         return Ok(None);
     };
     let req_map = req.as_object().ok_or_else(bad)?;
-    let id = uuid(req, "object")?;
-    if id == Uuid::nil().to_string() || req["object"] != id {
-        return Err(bad());
+    let cloud = req["cloud"] == true;
+    if cloud {
+        let key = text(req, "object")?;
+        if key.len() > 96 || key.starts_with('@') || key.chars().any(char::is_control) {
+            return Err(bad());
+        }
+    } else {
+        let id = uuid(req, "object")?;
+        if id == Uuid::nil().to_string() || req["object"] != id {
+            return Err(bad());
+        }
     }
     let extra = match text(req, "mode")? {
         "get" | "preview" => false,
         "search" if !text(req, "query")?.trim().is_empty() => true,
-        "changed" if req["revision"] == uuid(req, "revision")? => true,
+        "changed"
+            if cloud
+                && text(req, "revision")?.len() == 64
+                && text(req, "revision")?
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            true
+        }
+        "changed" if !cloud && req["revision"] == uuid(req, "revision")? => true,
         _ => return Err(bad()),
     };
-    if req_map.len() != 3 + usize::from(extra) {
+    if req_map.len() != 3 + usize::from(extra) + usize::from(cloud) {
         return Err(bad());
     }
     let data = sources(c, binding);
     let resource = data["resources"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|v| v["id"] == req["resource"]))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|v| v["id"] == req["resource"] && (v["location"] == "cloud") == cloud)
+        })
         .ok_or_else(denied)?;
     // Do not assert object existence or consult a search index before approval.
     Ok(Some(
-        json!({"session":data["session"],"resource":resource,"selection":req}),
+        json!({"session":data["session"],"resource":resource,"selection":req,"nonce":id()}),
     ))
 }
 
@@ -75,6 +96,9 @@ fn valid(c: &Connection, a: &Action) -> Outcome<()> {
 
 pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
     let grant = a.scope.object.as_ref().ok_or_else(denied)?;
+    if grant["resource"]["location"] == "cloud" {
+        return cloud::read(s, a, grant).await;
+    }
     let target = &a.scope.binding;
     let scope = json!({
         "dream":target["dream"],"digest":target["digest"],"epoch":target["epoch"],

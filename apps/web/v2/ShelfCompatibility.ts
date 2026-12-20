@@ -3,6 +3,8 @@ import {
   type Environment,
   type Mode,
   type Program,
+  libraryProtocols,
+  protocolVersion,
   selectSurface,
   supportsLibrary,
   supportsProgram,
@@ -37,6 +39,14 @@ export function requirements(entry: Listing) {
 export function assess(entry: Listing, env: Environment, percent = 49, preferred?: Mode): Fit {
   const m = entry.manifest;
   if (!m) return { blocked: "缺少运行说明" };
+  if (entry.protocolHeld) return { blocked: "酒店已安全停用此协议，请联系管理员" };
+  const protocol = m.protocolVersion ?? m.sdk;
+  if (typeof protocol === "number") {
+    if (protocol !== protocolVersion && !libraryProtocols.includes(protocol))
+      return { blocked: "当前宿主不支持此协议，请检查客户端更新" };
+    if (entry.protocols && !entry.protocols.includes(protocol))
+      return { blocked: `酒店未开启协议 ${protocol}，请联系管理员` };
+  }
   if (supportsLibrary(m, entry.protocols)) return {};
   if (!supportsProgram(m, entry.protocols)) return { blocked: "当前客户端不支持此版本" };
   const r = requirements(entry);

@@ -189,4 +189,12 @@ test("object invocations send just the authorized operation", async (t) => {
   };
   await client.invoke({ ...q, allow: true });
   assert.deepEqual(f.calls.at(-1), { op: "invoke", ...q });
+  const cloud = {
+    ...q,
+    request: randomUUID(),
+    input: { cloud: true, resource: "journal", object: "first", mode: "preview" },
+  };
+  await client.invoke({ ...cloud, allow: true });
+  assert.deepEqual(f.calls.at(-1), { op: "invoke", ...cloud });
+  assert(!JSON.stringify(f.calls).includes("pairedReader"));
 });

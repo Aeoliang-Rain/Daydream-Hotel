@@ -2,6 +2,49 @@
 
 这套流程需要更新客户端和酒店侧程序。已经安装原 2.0.0 候选包的酒店无法仅通过配置启用内置认证。未通过平台实机和独立隔离复核前使用测试身份。
 
+## 开通旅者身份
+
+账号注册和入店权限分开管理。Rauthy 的注册策略决定能否创建登录账号。默认情况下，酒店仅接纳已开通且启用的旅者。Rauthy 开放注册本身不会开放酒店，已有登录账号的邮箱验证也不会自动获得造梦或后台权限。
+
+### 管理员预开通
+
+初始化酒店数据库后，用受信任的维护连接执行。先在本实例绑定的 Rauthy 中当面核实管理员账号和用户 ID。使用该账号在本实例收到的 OIDC `sub`，不要输入电子邮箱、用户名或令牌。示例只创建首名酒店管理员，不授予造梦权限，不覆盖现有旅者，也不改变 Rauthy 管理员角色。只有需要管理身份目录时，才在 Rauthy 中另行配置身份管理权限和二次验证。
+
+```sql
+-- 用 psql 连接目标酒店的私有数据库后执行
+\set ON_ERROR_STOP on
+\prompt '已核验的 Rauthy 用户 ID（sub） ' subject
+BEGIN;
+LOCK TABLE traveler IN SHARE ROW EXCLUSIVE MODE;
+WITH created AS (
+  INSERT INTO traveler(subject, name, operator, creator)
+  SELECT :'subject', '酒店管理员', true, false
+  WHERE length(:'subject') BETWEEN 1 AND 512
+    AND btrim(:'subject') = :'subject'
+    AND NOT EXISTS (SELECT 1 FROM traveler WHERE operator)
+  ON CONFLICT (subject) DO NOTHING RETURNING id
+)
+INSERT INTO event_log(actor, action, detail)
+SELECT id, 'initialOperator', '{"source":"manual"}'::jsonb FROM created
+RETURNING actor;
+COMMIT;
+```
+
+先检查返回的旅者标识。若没有新增记录，核对目标实例、已有管理员和该账号状态，不要通过改写已有记录绕过禁用。普通旅者可由受信任的数据库管理员按同一方式预开通，核验每一个 `sub`，将 `operator` 与 `creator` 均设为 `false`，移除仅限首名管理员的条件，并将审计动作改为 `manualEnrollment`。
+
+### 可选的自助入店
+
+在酒店服务 `hotel` 上同时设置以下两项，再重启服务。
+
+| 配置 | 示例 | 用途 |
+| --- | --- | --- |
+| `HOTEL_ENROLL_ISSUER` | `https://hotel.example/auth/v1/` | 与本实例 Rauthy 签发地址逐字一致，包括端口及末尾斜线 |
+| `HOTEL_ENROLL_CLIENTS` | `ddh-native-traveler,ddh-traveler` | 允许自助入店的旅者客户端 ID。只开放原生客户端时仅填写第一个 |
+
+两项均不设置时关闭自助入店。只设一项或格式不合法会阻止酒店启动。实例内所有客户端后端必须使用同一可信签发者。不能把现有酒店直接改指另一个身份库，不同签发者可能使用相同的用户 ID。此类变更须先停用登录并完成身份映射与数据迁移。
+
+在 Rauthy 中为允许的旅者客户端启用 `openid` 和 `email` 作用域。独立认证页会说明邮箱核验用途。酒店从私有产品后端接收已验证的身份与核验结果，入店逻辑不保存邮箱。首次交互登录时，只有签发者、唯一受众、主体、签名、有效期与本次登录参数均通过校验，且返回了邮箱和布尔值 `email_verified=true`，才会新建普通旅者。缺少声明时请检查客户端的作用域和邮箱验证状态。账号按主体标识匹配，同名或同邮箱不会合并。并发首次登录只创建一名旅者和一条 `travelerEnrolled` 审计记录。禁用的旅者不会重新启用。该策略允许任何符合条件的既有账号入店，选择邀请制时请保持关闭。
+
 ## 本次登录的自动允许
 
 在 `identity` 与酒店服务进程 `hotel` 中配置同一份独立的 `HOTEL_VISIT_KEY`，使用密码学安全来源生成的 32 字节随机数，以无填充 Base64URL 编码。多家酒店使用不同的密钥。使用进程管理器的私有凭据存储，严禁下发到产品客户端后端、原生客户端、浏览器或备份清单。不要复用产品 RPC、身份转发、TLS 或包签名密钥。两端时钟应同步。轮换时重启这两个服务，原有登录选择失效。当前选择保存在单进程内存，部署单个活动酒店服务进程。多副本切换时按未开启处理。

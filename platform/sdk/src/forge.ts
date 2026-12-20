@@ -31,6 +31,7 @@ export type ForgePolicy = ForgeStamp & { enabled: true; mode: ForgeMode; request
 export type ForgeState = (ForgePolicy | { enabled: false; requests: [] }) & {
   publicGitOrigin?: string;
   gitSupported?: boolean;
+  community?: boolean;
 };
 export function forge(call: Transport) {
   return {

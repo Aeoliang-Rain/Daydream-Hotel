@@ -75,6 +75,7 @@ const CHAIN: &str = "DELEGATION_CHAIN_DENIED";
 #[derive(Default)]
 pub(super) struct Peers {
     callers: BTreeMap<String, Value>,
+    readers: BTreeMap<String, Value>,
     grants: BTreeMap<String, PeerGrant>,
     files: BTreeMap<String, PeerFile>,
     routes: BTreeMap<String, Route>,
@@ -123,6 +124,7 @@ fn binding(v: &Value) -> Result<Value> {
 impl Peers {
     pub(super) fn close(&mut self, dream: &str) {
         self.callers.remove(dream);
+        self.readers.remove(dream);
         self.grants.retain(|_, g| {
             g.target["delegationProbe"]["from"]["dream"] != dream && g.target["dream"] != dream
         });
@@ -140,8 +142,22 @@ impl Peers {
             if self.callers.get(app).is_some_and(|old| old != &actor) {
                 self.close(app);
             }
+            self.readers.entry(app.into()).or_insert_with(|| {
+                let resources:Vec<_>=body["result"]["resources"].as_array().into_iter().flatten()
+                    .filter(|r|r["location"]=="cloud" && r["access"]=="owner"
+                        && r["kind"]=="database" && r["encrypted"]==false && r["schema"]["kv"]==true
+                        && matches!(r["classification"].as_str(),Some("private"|"ordinary")))
+                    .collect();
+                json!({"session":key(),"resources":resources})
+            });
             self.callers.insert(app.into(), actor);
         }
+    }
+    #[allow(dead_code)]
+    pub(super) fn cloud_sources(&self, target:&Value) -> Option<Value> {
+        let app=target["dream"].as_str()?;
+        if self.callers.get(app)? != &binding(target).ok()? {return None}
+        self.readers.get(app).cloned()
     }
     fn prune(&mut self) {
         let now = Instant::now();

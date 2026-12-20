@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS hotel_instance(
  id uuid NOT NULL UNIQUE, epoch bigint NOT NULL DEFAULT 1, schema_version int NOT NULL DEFAULT 1
 );
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external','internal']::text[];
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS protocol_rules jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_days integer NOT NULL DEFAULT 7 CHECK(offline_days BETWEEN -1 AND 3650);
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_revision bigint NOT NULL DEFAULT 0;
@@ -70,6 +71,16 @@ CREATE TABLE IF NOT EXISTS program_grant(
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS signature bytea;
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS operator_hold boolean NOT NULL DEFAULT false;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS claimed timestamptz;
+-- A logical build can be retried. Never honor a receipt from an earlier run.
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS run_id uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS binding text;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS lease text;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS phase text;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS finished timestamptz;
+-- Jobs queued before attempt credentials existed require a new authorization.
+UPDATE build_job SET status='blocked',finished=clock_timestamp(),claimed=NULL
+ WHERE status IN ('queued','building') AND binding IS NULL;
 CREATE INDEX IF NOT EXISTS next_job ON build_job(created) WHERE status IN ('queued','building');
 CREATE TABLE IF NOT EXISTS activity(
   traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, stamp timestamptz NOT NULL DEFAULT now(),
@@ -256,6 +267,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS forge_pending ON forge_permission(instance,ser
 CREATE INDEX IF NOT EXISTS forge_lookup ON forge_permission(instance,service,generation,dream,repository,status,requested DESC);
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS source_guard jsonb;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS published boolean NOT NULL DEFAULT false;
+-- PostgreSQL requires UPDATE on at least one column for SELECT FOR SHARE.
+-- A constrained lock-only column avoids granting rights over accounts,
+-- releases or permissions to the separate signing service.
+ALTER TABLE traveler ADD COLUMN IF NOT EXISTS builder_lock boolean CHECK(builder_lock IS NULL);
+ALTER TABLE dream ADD COLUMN IF NOT EXISTS builder_lock boolean CHECK(builder_lock IS NULL);
+ALTER TABLE forge_policy ADD COLUMN IF NOT EXISTS builder_lock boolean CHECK(builder_lock IS NULL);
+ALTER TABLE forge_permission ADD COLUMN IF NOT EXISTS builder_lock boolean CHECK(builder_lock IS NULL);
 -- Only the data manifest is an input to this builder. Preserve its exact bytes
 -- separately from the normalized public book package. Never return this via RPC.
 CREATE TABLE IF NOT EXISTS build_source(

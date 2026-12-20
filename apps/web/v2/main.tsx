@@ -53,6 +53,7 @@ import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { PrivacyPanel } from "./PrivacyPanel";
 import { Prompt } from "./Prompt";
+import { ProtocolPanel } from "./ProtocolPanel";
 import { TransferPanel } from "./TransferPanel";
 import { scopeOf, watch } from "./launch";
 import { Workspace } from "./runtime";
@@ -282,6 +283,7 @@ function Admin({ run, account }: { run: Run; account: Account }) {
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
+      <ProtocolPanel run={run} refresh={refresh} />
       <EditionPolicy apps={apps} run={run} refresh={refresh} />
       <h2>精选梦境</h2>
       {!apps.length && <p>暂无已上架的梦境。</p>}
@@ -425,6 +427,13 @@ function Hotel() {
             OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
             STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
             LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
+            PROTOCOL_REVIEW_STALE: "影响范围或设置已变化，请重新读取协议并预览。",
+            PROTOCOL_HELD: "酒店已安全停用此协议，请联系酒店管理员。",
+            PROTOCOL_DISABLED: "酒店未开启此协议，请联系酒店管理员。",
+            PROTOCOL_INCOMPATIBLE: "当前宿主不支持此通信协议，请检查客户端更新。",
+            MANIFEST_INCOMPATIBLE: "请更新客户端以支持此清单格式。",
+            VERSION_REVOKED: "此版本已撤销，请在大厅查看可用版本。",
+            UPDATE_REQUIRED: "梦境需要更新，请先保存草稿。",
             SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
             WINDOW_REQUIRED: "此梦境需要独立窗口，请允许弹出窗口并重试。",
             ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",

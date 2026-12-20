@@ -12,6 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { developer } from "./sdk/dist/developer.js";
 import { testPort } from "./transfer/test-port.mjs";
+import { signerRole, startBuilder } from "./verify-builder.mjs";
 
 const url = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(url));
@@ -66,6 +67,8 @@ async function server(hotel, pins, work) {
   const keys = { traveler: token(), studio: token() };
   const db = new pg.Client({ connectionString: connection.href });
   await db.connect();
+  let stopBuilder;
+  let signer;
   const child = spawn(bin, [], {
     windowsHide: true,
     cwd: root,
@@ -78,7 +81,6 @@ async function server(hotel, pins, work) {
       HOTEL_BIND: `127.0.0.1:${port}`,
       HOTEL_ID: hotel.instance,
       BUILDER_PUBLIC_KEY: hotel.public,
-      BUILDER_PRIVATE_FILE: secret,
       PUBLIC_GIT_ORIGIN: origin,
       FILE_ROOT: volume,
       FILE_RESERVE_PERCENT: "0",
@@ -122,12 +124,22 @@ async function server(hotel, pins, work) {
       if (!health) await sleep(100);
     }
     assert.equal(health?.id, hotel.instance);
+    signer = await signerRole(db, connection);
+    stopBuilder = await startBuilder(bin, {
+      HOTEL_ID: hotel.instance,
+      DATABASE_URL: signer.url,
+      PUBLIC_GIT_ORIGIN: origin,
+      BUILDER_PRIVATE_FILE: secret,
+      BUILDER_PUBLIC_KEY: hotel.public,
+    });
     await db.query(
       "INSERT INTO traveler(id,subject,name,creator) VALUES ($1,'alice','甲',true),(gen_random_uuid(),'bob','乙',true) ON CONFLICT DO NOTHING",
       [hotel.alice],
     );
     await work({ rpc, dev, build, travel: (c, d, e) => rpc(c, d, e, "alice", "traveler") });
   } finally {
+    await stopBuilder?.();
+    await signer?.close();
     if (child.exitCode === null && child.pid) {
       const exited = once(child, "exit");
       child.kill();

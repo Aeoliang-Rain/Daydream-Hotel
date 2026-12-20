@@ -20,9 +20,13 @@ CREATE TABLE IF NOT EXISTS cloud_run(
     actor uuid NOT NULL, dream uuid NOT NULL, package text NOT NULL, source text NOT NULL,
     operation text NOT NULL, epoch bigint NOT NULL, expires timestamptz NOT NULL,
     FOREIGN KEY (dream,actor) REFERENCES app_member,
-    FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest),
-    UNIQUE(actor,dream,operation)
+    FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest)
 );
+-- The regular frontend owns the empty reader. Each paired reader runs
+-- independently. Never attach a tool to an existing frontend preference.
+ALTER TABLE cloud_run ADD COLUMN IF NOT EXISTS reader text NOT NULL DEFAULT '';
+ALTER TABLE cloud_run DROP CONSTRAINT IF EXISTS cloud_run_actor_dream_operation_key;
+CREATE UNIQUE INDEX IF NOT EXISTS cloud_run_reader ON cloud_run(actor,dream,operation,reader);
 -- Private streams belong to the verified run and object. They must retire
 -- before a remembered choice or run is reused by a new caller. Pre-upgrade
 -- cursors without this binding cannot resume a private stream.

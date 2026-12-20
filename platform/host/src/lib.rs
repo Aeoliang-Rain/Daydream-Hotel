@@ -32,6 +32,8 @@ mod tls_channel;
 mod transfer;
 #[cfg(windows)]
 mod git;
+#[cfg(windows)]
+mod community;
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -414,7 +416,13 @@ async fn browser_channel(
     let (request, lease) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(signed_out)?;
-        if let Some(privacy) = c.privacy.as_ref() {
+        #[cfg(windows)]
+        let community=c.binding.community.as_ref().map(|v|v.proxy(c,&req));
+        #[cfg(not(windows))]
+        let community:Option<Outcome<(reqwest::RequestBuilder,tls_channel::Lease)>>=None;
+        if let Some(result)=community {
+            result?
+        } else if let Some(privacy) = c.privacy.as_ref() {
             privacy.tunnel(c, &req)?
         } else {
             let p = c.pending.as_ref().ok_or_else(signed_out)?;
@@ -447,6 +455,10 @@ async fn browser_channel(
 
 #[cfg(windows)]
 fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<()> {
+    open_profile(url,tunnel,port,None)
+}
+#[cfg(windows)]
+fn open_profile(url: &Url, tunnel: bool, port: u16, done:Option<tokio::sync::oneshot::Sender<()>>) -> Outcome<()> {
     let profile = std::env::temp_dir().join(format!("ddh-auth-{}", uuid::Uuid::new_v4()));
     let edge = ["ProgramFiles(x86)", "ProgramFiles"]
         .into_iter()
@@ -465,7 +477,14 @@ fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<()> {
         "--disable-sync",
     ])
     .arg(format!("--user-data-dir={}", profile.display()));
-    if tunnel {
+    if done.is_some() {
+        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+           .arg("--proxy-bypass-list=<-loopback>")
+           .arg("--disable-background-mode")
+           .arg("--disable-quic")
+           .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
+           .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+    } else if tunnel {
         cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
             .arg(format!(
                 "--proxy-bypass-list=<-loopback>;http://127.0.0.1:{port}"
@@ -477,7 +496,19 @@ fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<()> {
         .spawn()
         .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
     std::thread::spawn(move || {
+        // Only the dedicated temporary community profile belongs to this
+        // window. End it on logout, replacement or explicit disconnect.
+        if let Some(signal)=done.as_ref() {
+            loop {
+                match agent.try_wait() {
+                    Ok(None) if signal.is_closed() => { let _ = agent.kill(); break; }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+                    _=>break,
+                }
+            }
+        }
         let _ = agent.wait();
+        if let Some(callback)=done { let _=callback.send(()); }
         if profile.parent() == Some(std::env::temp_dir().as_path())
             && profile
                 .file_name()
@@ -823,7 +854,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         let lock=s.connection.lock().await;
         let c=lock.as_ref().ok_or_else(signed_out)?;
         c.binding.verify(&h)?;
-        if c.disconnected || c.session.is_none(){return Err(signed_out())}
+        if c.session.is_none() {
+            return Err(signed_out());
+        }
+        // An offline profile still owns its local capability and data.
+        if c.disconnected {
+            return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "OFFLINE"));
+        }
         drop(lock);
         return editions::issue(s,h,body["data"]["bindings"].clone())
     }
@@ -1314,6 +1351,7 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
     let router = Router::new();
     #[cfg(windows)]
     let router = router
+        .route("/client/forge-ui", post(community::launch))
         .route("/client/git", post(git::console))
         .route("/git/{owner}/{repo}/info/refs",get(git::transport))
         .route("/git/{owner}/{repo}/{service}",post(git::transport))

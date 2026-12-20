@@ -102,6 +102,21 @@ it("keeps object consent separate from views and permanent grants", () => {
     },
   };
   expect(authorization(s).object).toEqual(object);
+  const cloud = { ...object, cloud: true as const, object: "first" };
+  const remote = {
+    ...s,
+    object: cloud,
+    info: {
+      ...s.info,
+      resources: [{ location: "cloud", id: "journal", label: "日记", classification: "private" }],
+    },
+  };
+  expect(authorization(remote).object).toEqual(cloud);
+  expect(() => authorization({ ...s, object: cloud })).toThrow("OBJECT");
+  expect(() => authorization({ ...remote, object })).toThrow("OBJECT");
+  expect(() => authorization({ ...remote, object: { ...cloud, object: "@private" } })).toThrow(
+    "OBJECT",
+  );
   expect(() => authorization({ ...s, duration: "persistent" })).toThrow("SEPARATE_OBJECT");
   expect(() => authorization({ ...s, views: ["read"] })).toThrow("SEPARATE_OBJECT");
   expect(() => authorization({ ...s, object: { ...object, resource: "sleep" } })).toThrow("OBJECT");

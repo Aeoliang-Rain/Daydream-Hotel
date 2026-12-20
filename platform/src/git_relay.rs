@@ -9,7 +9,7 @@ fn text<'a>(v: &'a Value, k: &str, max: usize) -> Res<&'a str> {
         .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
         .ok_or(DENIED)
 }
-fn live(s: &Site, id: &str) -> Res<Session> {
+pub(super) fn live(s: &Site, id: &str) -> Res<Session> {
     let mut lock = s.sessions.lock().unwrap();
     let browser = lock.get_mut(id).ok_or(DENIED)?;
     browser.expire();

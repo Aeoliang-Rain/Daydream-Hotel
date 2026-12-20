@@ -1,0 +1,34 @@
+[Unit]
+Description=Daydream single package compiler
+
+[Service]
+ExecStart=/opt/daydream/build/hotel compiler
+Environment=TOKIO_WORKER_THREADS=1
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+User=daydream-compiler
+Group=daydream-compiler
+UMask=0077
+RuntimeMaxSec=20
+TimeoutStopSec=2
+MemoryMax=384M
+TasksMax=20
+CPUQuota=100%
+LimitCORE=0
+LimitNOFILE=64
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+InaccessiblePaths=-/etc/daydream -/run/credentials -/run/postgresql -/var/lib/daydream -/srv/daydream
+SystemCallArchitectures=native

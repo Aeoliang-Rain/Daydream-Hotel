@@ -197,6 +197,18 @@
   width: 106px;
   height: 5px;
 }
+.dreamSlot .editionReview {
+  position: absolute;
+  top: calc(68px + var(--top-inset));
+  right: calc(12px + var(--right-inset));
+  max-width: min(420px, calc(100% - 24px - var(--left-inset) - var(--right-inset)));
+  max-height: calc(100% - 80px - var(--top-inset) - var(--bottom-inset));
+  z-index: 2;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow16);
+}
 .dreamSlot .capsule {
   position: absolute;
   top: calc(12px + var(--top-inset));

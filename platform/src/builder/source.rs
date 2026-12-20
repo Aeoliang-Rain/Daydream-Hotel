@@ -157,7 +157,13 @@ impl Sources {
             .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
             .send()
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Fault(504, "SOURCE_TIMEOUT")
+                } else {
+                    UNAVAILABLE
+                }
+            })?;
         if response.status() != 200
             || response
                 .headers()
@@ -175,7 +181,13 @@ impl Sources {
             return Err(invalid());
         }
         let mut buf = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                Fault(504, "SOURCE_TIMEOUT")
+            } else {
+                UNAVAILABLE
+            }
+        })? {
             if chunk.len() > program::MAX - buf.len() {
                 return Err(invalid());
             }

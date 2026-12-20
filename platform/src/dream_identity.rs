@@ -128,7 +128,7 @@ async fn export(s: &Hotel, t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Val
          AND NOT e.revoked AND NOT e.operator_hold AND e.sdk=ANY($3)
          AND (e.until_time IS NULL OR e.until_time>now()) AND b.status='verified'
          AND b.published AND b.source_guard IS NULL FOR SHARE OF d,e,b",
-            &[&app, &uid, &s.protocols],
+            &[&app, &uid, &protocol_policy::effective(s,t).await?],
         )
         .await?
         .ok_or(DENIED)?;

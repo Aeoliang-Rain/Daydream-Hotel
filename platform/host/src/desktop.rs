@@ -2,7 +2,7 @@
 //! Accounts never share a listener, Edge user-data directory or activation ticket.
 use super::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     path::Path,
     process::{Child, Command},
@@ -21,7 +21,7 @@ enum Event {
 }
 static TX: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
 static STATUS: SyncMutex<BTreeMap<String, &'static str>> = SyncMutex::new(BTreeMap::new());
-static SHORTCUTS: SyncMutex<BTreeMap<u16, String>> = SyncMutex::new(BTreeMap::new());
+static SHORTCUTS: SyncMutex<BTreeMap<u16, VecDeque<String>>> = SyncMutex::new(BTreeMap::new());
 fn send(msg: Event) -> bool {
     TX.get().is_some_and(|t| t.try_send(msg).is_ok())
 }
@@ -37,8 +37,31 @@ pub(super) fn describe(out: &mut Value) {
         out["windows"] = json!(*STATUS.lock().unwrap())
     }
 }
+// A visible renderer polls one request at a time. Bound the backlog per
+// listener and drop the whole queue when that listener loses its window.
+fn enqueue_shortcut(port: u16, target: &str) -> io::Result<()> {
+    if !shortcut::valid_target(target) {
+        return Err(io::Error::other("Invalid launcher"));
+    }
+    let mut windows = SHORTCUTS.lock().unwrap();
+    let queue = windows.entry(port).or_default();
+    if queue.len() >= 32 {
+        return Err(io::Error::other("Too many pending shortcuts"));
+    }
+    queue.push_back(target.to_owned());
+    Ok(())
+}
 pub(super) fn take_shortcut(port: u16) -> Option<String> {
-    SHORTCUTS.lock().ok()?.remove(&port)
+    let mut windows = SHORTCUTS.lock().ok()?;
+    let queue = windows.get_mut(&port)?;
+    let target = queue.pop_front();
+    if queue.is_empty() {
+        windows.remove(&port);
+    }
+    target
+}
+fn clear_shortcuts(port: u16) {
+    SHORTCUTS.lock().unwrap().remove(&port);
 }
 fn allowed(c: &Connection) -> bool {
     c.binding.policy.background
@@ -61,7 +84,7 @@ impl Drop for Window {
         if !self.visible() {
             self.cleanup();
         }
-        take_shortcut(self.local.port);
+        clear_shortcuts(self.local.port);
     }
 }
 fn ticket_headers(s: &Local) -> HeaderMap {
@@ -180,10 +203,7 @@ impl Window {
     async fn show(&mut self, edge: &Path, initial: &str, shortcut: Option<&str>) -> io::Result<()> {
         if self.visible() {
             if let Some(t) = shortcut {
-                SHORTCUTS
-                    .lock()
-                    .unwrap()
-                    .insert(self.local.port, t.to_owned());
+                enqueue_shortcut(self.local.port, t)?;
             }
             tray::window(self.visible.as_ref().unwrap().id(), false);
             return Ok(());
@@ -227,7 +247,7 @@ impl Window {
         self.cleanup();
         // No previous browser session may address an account running headless.
         rotate(&self.local, "new");
-        take_shortcut(self.local.port);
+        clear_shortcuts(self.local.port);
         let mut lock = self.local.connection.lock().await;
         let Some(c) = lock.as_mut() else { return false };
         if !allowed(c) {

@@ -23,6 +23,7 @@ let view = "login";
 let visit;
 function visitChoice() {
   const show = visit && view === "login" && !accountMode;
+  byId("admission").hidden = !admission || accountMode || view !== "login";
   byId("cloudChoice").hidden = !show;
   if (!show) byId("cloudPrivacy").checked = false;
   if (show) {
@@ -76,11 +77,16 @@ function signupForm(joining) {
     names.append(optional);
   }
 }
+const admission = new URL(location.href).searchParams.get("scope") === "openid email";
+const entryNotice = admission
+  ? "首次登录时，酒店会根据已验证的邮箱为你开通普通旅者身份。"
+  : "注册仅创建登录账号。进入酒店还需管理员为你开通相应权限。";
+byId("admission").hidden = !admission;
 const actions = {
   choice: ["确认是你", "继续", "请选择酒店为本次登录提供的验证方式。"],
   code: ["验证旅者身份", "确认验证码", "请输入本次登录收到的邮箱验证码。"],
   login: ["欢迎回来，旅者", "登录", ""],
-  register: ["注册旅者账号", "发送验证邮件", "填写酒店登记信息，前往邮箱完成账号验证。"],
+  register: ["注册旅者账号", "发送验证邮件", entryNotice],
   reset: ["找回密码", "发送重置邮件", "输入注册时使用的邮箱，按邮件指引重置密码。"],
   confirm: [
     "验证邮箱",
@@ -282,6 +288,7 @@ function promptConsent(out) {
     out.name,
     out.intro,
     "允许客户端通过 OpenID 确认当前旅者身份。",
+    admission ? "同时允许客户端后端核验邮箱与验证状态。" : "",
     out.description,
     out.terms,
   ]

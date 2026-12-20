@@ -11,6 +11,7 @@ export type Command = {
   risk: string;
 };
 export type ObjectGrant = {
+  cloud?: true;
   resource: string;
   object: string;
   mode: "get" | "preview" | "search" | "changed";
@@ -45,7 +46,7 @@ export type ListingState = {
   history: History[];
 };
 export type Inspector = {
-  resources?: { id: string; label: string; classification: string }[] | null;
+  resources?: { location?: string; id: string; label: string; classification: string }[] | null;
   epoch: number;
   actions: Command[];
 };
@@ -108,10 +109,14 @@ export function authorization(s: Selection) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     if (args.size || views.length || duration === "persistent") throw Error("SEPARATE_OBJECT");
     if (
-      !info.resources?.some((r) => r.id === o.resource) ||
-      !uuid.test(o.object) ||
-      /^[-0]+$/.test(o.object) ||
-      (o.mode === "changed" && !uuid.test(o.revision ?? "")) ||
+      !info.resources?.some((r) => r.id === o.resource && (r.location === "cloud") === !!o.cloud) ||
+      (o.cloud
+        ? !o.object ||
+          o.object.startsWith("@") ||
+          new TextEncoder().encode(o.object).length > 96 ||
+          /\p{C}/u.test(o.object)
+        : !uuid.test(o.object) || /^[-0]+$/.test(o.object)) ||
+      (o.mode === "changed" && !(o.cloud ? /^[0-9a-f]{64}$/ : uuid).test(o.revision ?? "")) ||
       (o.mode === "search" &&
         (!o.query?.trim() ||
           new TextEncoder().encode(o.query).length > 128 ||
@@ -147,7 +152,7 @@ export const feedback: Record<string, string> = {
   RATE: "请设置每分钟 1 至 60 次。",
   MINUTES: "请输入 1 至 1440 分钟。",
   SEPARATE_OBJECT: "读取对象需单独配对，请取消其他动作、画面权限和长期授权。",
-  OBJECT: "请核对本地资源、对象编号和查找条件。查找文字最多 128 字节。",
+  OBJECT: "请核对来源、对象编号或记录键和查找条件。查找文字最多 128 字节。",
   EMPTY: "请至少选择一项授权。",
   READ: "操作控件需另选读取公开控件。请核对两项权限。",
   VISUAL: "按画面定位需另选获取公开画面。请核对两项权限。",

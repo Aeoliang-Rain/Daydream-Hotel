@@ -1,3 +1,10 @@
+export {
+  protocolPolicy,
+  type ProtocolOperation,
+  type ProtocolPolicy,
+  type ProtocolStatus,
+  type ProtocolReview,
+} from "./protocol-policy.js";
 export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type LoginMethod = "internal" | "external";
@@ -39,6 +46,7 @@ export interface Listing {
   online: number;
   manifest: Record<string, unknown>;
   protocols?: number[];
+  protocolHeld?: boolean;
 }
 let generation: string | undefined;
 export function context() {

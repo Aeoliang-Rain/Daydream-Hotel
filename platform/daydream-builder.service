@@ -1,0 +1,33 @@
+[Unit]
+Description=Daydream private build queue and candidate signer
+Requires=daydream-compiler.socket
+After=daydream-compiler.socket network-online.target
+
+[Service]
+Type=simple
+User=daydream-builder
+Group=daydream-builder
+UMask=0077
+ExecStart=/opt/daydream/build/hotel builder
+EnvironmentFile=/etc/daydream/builder.env
+Environment=BUILDER_COMPILE_SOCKET=/run/daydream-build/compiler.sock
+LoadCredential=dream-key:/etc/daydream/signer/dream-key
+Environment=BUILDER_PRIVATE_FILE=%d/dream-key
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

@@ -518,7 +518,7 @@ export function AutomationPanel({ account }: { account: Account }) {
                       }
                     }}
                   >
-                    查看本地隐私请求
+                    {g.object?.cloud ? "查看酒店隐私请求" : "查看本地隐私请求"}
                   </Button>
                 )}
                 <p>{[...g.views.map(viewLabel), ...g.actions.map(label)].join("、")}</p>

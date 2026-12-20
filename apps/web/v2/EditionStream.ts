@@ -1,5 +1,5 @@
 import type { Update } from "../../../platform/sdk/src/index";
-import { rpc } from "./connection";
+import { hotelReachable, rpc } from "./connection";
 
 export interface Binding {
   dream: string;
@@ -101,6 +101,8 @@ function refresh() {
   queueMicrotask(() => {
     changed = false;
     close?.();
+    close = undefined;
+    if (hotelReachable() === false || !clients.size) return;
     const items = [...clients];
     const stops: (() => void)[] = [];
     for (let n = 0; n < items.length; n += 16) stops.push(listenEditions(items.slice(n, n + 16)));
@@ -111,10 +113,12 @@ function refresh() {
 }
 export function watchEdition(binding: Binding, receive: Subscriber["receive"]) {
   const subscriber = { binding, receive };
+  if (!clients.size) window.addEventListener("hotel-connection", refresh);
   clients.add(subscriber);
   refresh();
   return () => {
     clients.delete(subscriber);
+    if (!clients.size) window.removeEventListener("hotel-connection", refresh);
     refresh();
   };
 }

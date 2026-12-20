@@ -99,3 +99,27 @@ async fn explorer_tray_receives_only_public_activation_requests() {
     assert!(!tray::signal(&name, Some("not-a-target")));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn shortcut_requests_stay_ordered_and_private_to_the_current_window() {
+    let a = 11001;
+    let b = 11002;
+    let id = Uuid::new_v4();
+    let first = format!("{}.{}", Uuid::new_v4(), shortcut::tag("QA", id));
+    let second = format!("{}.{}", Uuid::new_v4(), shortcut::tag("QA", id));
+    assert!(enqueue_shortcut(a, "invalid").is_err());
+    assert!(take_shortcut(a).is_none());
+    enqueue_shortcut(a, &first).unwrap();
+    enqueue_shortcut(a, &second).unwrap();
+    enqueue_shortcut(b, &second).unwrap();
+    assert_eq!(take_shortcut(a).as_ref(), Some(&first));
+    assert_eq!(take_shortcut(a).as_ref(), Some(&second));
+    assert!(take_shortcut(a).is_none());
+    assert_eq!(take_shortcut(b).as_ref(), Some(&second));
+    for _ in 0..32 {
+        enqueue_shortcut(a, &first).unwrap();
+    }
+    assert!(enqueue_shortcut(a, &second).is_err());
+    clear_shortcuts(a);
+    assert!(take_shortcut(a).is_none());
+}

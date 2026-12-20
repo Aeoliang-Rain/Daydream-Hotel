@@ -1,6 +1,16 @@
 use super::*;
 use crate::privacy::{APPROVAL, GUARD, PROMPT};
 
+// An internal native WebView has no access to the Edge/Android identity
+// profile. In tunnel mode PUBLIC_ORIGIN is the *outer* API ingress, not a
+// browser business frontend. Admission here also requires the gateway's
+// signed interactive receipt below. It is issued only on the TLS stream
+// bound to this login (identity::matches_scope), then verified by the hotel.
+// Never infer a bound login from the client's privacy transport header.
+fn bound_native_login(enabled: bool, p: &Pending) -> bool {
+    enabled && p.gated && !p.web && p.method == "internal" && p.tunnel.is_some()
+}
+
 #[derive(Clone)]
 pub(super) struct Interactive {
     pub envelope: Value,
@@ -34,7 +44,9 @@ impl Interactive {
         }
         let operation = visit::operation(s.instance, s.product, &pending.nonce, code);
         let origin = web_url(&s.authorize)?.origin().ascii_serialization();
-        if !origin.starts_with("https://") || origin == s.origin {
+        if !origin.starts_with("https://")
+            || (origin == s.origin && !bound_native_login(s.tunnel, pending))
+        {
             return Ok(None);
         }
         let guard = if pending.web {
@@ -148,5 +160,43 @@ async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) ->
         r.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_ingress_is_only_for_gated_internal_native_login() {
+        let mut p = Pending {
+            enrollment: false,
+            tunnel: Some(tls_channel::Window::new()),
+            browser: None,
+            web: false,
+            client: "native".into(),
+            redirect: String::new(),
+            expires: 0,
+            state: String::new(),
+            nonce: String::new(),
+            verifier: String::new(),
+            gated: true,
+            method: "internal".into(),
+            policy_revision: 0,
+        };
+        assert!(bound_native_login(true, &p));
+        assert!(!bound_native_login(false, &p));
+        p.web = true;
+        assert!(!bound_native_login(true, &p));
+        p.web = false;
+        p.method = "external".into();
+        assert!(!bound_native_login(true, &p));
+        p.method = "internal".into();
+        p.gated = false;
+        assert!(!bound_native_login(true, &p));
+        p.gated = true;
+        p.tunnel = None;
+        assert!(!bound_native_login(true, &p));
+        assert!(!bound_native_login(false, &p));
     }
 }

@@ -1,7 +1,7 @@
 // Exercise the real queue and signing key. A release changes the whole
 // graph atomically even when the version label stays the same.
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { verifyProgram } from "./sdk/dist/program.js";
 
@@ -64,7 +64,8 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
   assert.notEqual(prior, next);
   await dev.publish(dream, next, prior, "compatible");
   assert.equal((await travel("check", context(prior))).state, "UPDATE_AVAILABLE");
-  await consent(next);
+  const permissions = async () => (await travel("permissions", { dream })).sort();
+  assert.deepEqual(await permissions(), ["localCompute", "localState", "open"]);
   assert.equal((await open(next)).result.defaultFrontend, "brief");
   await dev.publish(dream, prior, next, "force");
   const restored = await open(prior);
@@ -83,6 +84,29 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
   const listing = (await travel("catalog", {})).filter((e) => e.id === dream);
   assert.equal(listing.length, 1);
   assert.equal(listing[0].digest, prior);
+  // A signed module change requires fresh approval only for the module.
+  const changed = structuredClone(compact);
+  const device = changed.layers.notebook;
+  const bytes = Buffer.concat([
+    Buffer.from(device.body, "base64url"),
+    Buffer.from([0, 2, 1, 120]), // valid Wasm custom section named x
+  ]);
+  device.body = bytes.toString("base64url");
+  device.sha256 = createHash("sha256").update(bytes).digest("hex");
+  const changedId = await revision(changed);
+  await dev.publish(dream, changedId, prior, "force");
+  assert.deepEqual(await permissions(), ["localState", "open"]);
+  assert.equal((await travel("open", context(changedId), 403)).error, "CONSENT_REQUIRED");
+  const request = { dream, digest: changedId, allow: ["localCompute", "localState"] };
+  await travel("allowProgram", { ...request, review: ["localState"] }, 409);
+  await travel("allowProgram", { ...request, review: ["localCompute"] });
+  await open(changedId);
+  await travel("revoke", { dream, cap: "open" });
+  await dev.publish(dream, prior, changedId, "force");
+  assert.deepEqual(await permissions(), []);
+  await travel("allowProgram", { ...request, digest: prior, review: request.allow }, 409);
+  await travel("open", context(prior), 403);
+  console.log("S2.4 frontend only, changed device, stale review, revocation before rollback OK");
   await dev.withdraw(dream, prior);
   console.log(
     "V30 real signatures: four tampered layers and incompatible frontend refused, same UUID and graph restored, displaced write rejected",

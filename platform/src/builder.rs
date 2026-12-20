@@ -155,32 +155,103 @@ pub async fn verify(
     )?;
     Ok(m)
 }
-pub(crate) fn start(
-    pool: Pool,
-    instance: Uuid,
-    trust: Option<&[u8]>,
-    forge: Option<forge::Forge>,
-    sources: Sources,
-) {
-    let Some(path) = env::var_os("BUILDER_PRIVATE_FILE") else {
-        return;
-    };
+mod isolated;
+pub use isolated::compiler;
+pub async fn start() {
+    for key in [
+        "KEY_STUDIO",
+        "KEY_ADMIN",
+        "KEY_TRAVELER",
+        "HOTEL_DATA_KEY",
+        "FORGEJO_GIT_USERS",
+        "FORGEJO_UI_KEY",
+        "HOTEL_VISIT_KEY",
+        "HOTEL_BIND",
+    ] {
+        assert!(
+            env::var_os(key).is_none(),
+            "unrelated credentials configured for builder"
+        );
+    }
+    isolated::configured().expect("protected compiler socket required");
+    let pool = hotel::pool();
+    let instance: Uuid = required("HOTEL_ID").parse().expect("HOTEL_ID");
+    let db = pool.get().await.expect("builder database");
+    db.query_one(
+        "SELECT 1 FROM hotel_instance WHERE id=$1 AND schema_version=1",
+        &[&instance],
+    )
+    .await
+    .expect("migrate the hotel before starting its builder");
+    // Refuse an API, owner or administrator connection even when it can
+    // satisfy every SQL query made by the signer.
+    let scoped=db.query_one("SELECT current_user=session_user AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+        AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+        AND NOT has_column_privilege('traveler','subject','SELECT')
+        AND NOT has_column_privilege('traveler','creator','UPDATE')
+        AND NOT has_column_privilege('dream','current_digest','UPDATE')
+        AND NOT has_column_privilege('build_job','published','UPDATE')
+        AND NOT has_column_privilege('forge_policy','mode','UPDATE')
+        AND NOT has_table_privilege('journal','SELECT')
+        AND NOT has_schema_privilege(current_schema(),'CREATE')
+        FROM pg_roles WHERE rolname=current_user", &[]).await.expect("builder database role");
+    assert!(
+        scoped.get::<_, bool>(0),
+        "a separate restricted builder role is required"
+    );
+    let forge = forge::Forge::configure(&db, instance, true)
+        .await
+        .expect("invalid Forgejo source");
+    drop(db);
+    let sources = Sources::configure().expect("invalid PUBLIC_GIT_ORIGIN");
+    let path = std::path::PathBuf::from(required("BUILDER_PRIVATE_FILE"));
+    let metadata = std::fs::symlink_metadata(&path).expect("missing signing seed");
+    assert!(
+        path.is_absolute() && metadata.is_file() && metadata.len() == 32,
+        "invalid signing seed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            metadata.permissions().mode() & 0o077,
+            0,
+            "signing seed must be private"
+        );
+    }
     let key = Ed25519KeyPair::from_seed_unchecked(&std::fs::read(path).expect("read build key"))
         .expect("invalid Ed25519 key");
     assert_eq!(
         Some(key.public_key().as_ref()),
-        trust,
+        trust().as_deref(),
         "pinned builder key required"
     );
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = next(&pool, instance, &key, &sources, &forge).await {
-                eprintln!("Build queue: {}", e.1)
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
+    let workers = env::var("BUILDER_WORKERS").map_or(2, |s| {
+        s.parse::<usize>().expect("BUILDER_WORKERS must be 1–4")
     });
+    assert!((1..=4).contains(&workers), "BUILDER_WORKERS must be 1–4");
+    let key = std::sync::Arc::new(key);
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..workers {
+        let (pool, key, forge, sources) =
+            (pool.clone(), key.clone(), forge.clone(), sources.clone());
+        tasks.spawn(async move {
+            loop {
+                match jobs::next(&pool, instance, &key, &sources, &forge).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("Build queue: {}", e.1),
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+    println!("Build coordinator ready");
+    tasks.join_next().await;
+    panic!("Build worker exited unexpectedly");
 }
+mod jobs;
+pub(crate) use jobs::{cancel, enqueue};
 // The local and cloud runtime share the same ABI. Compile all backend layers
 // before signing. This checks imports, exports and resource limits without
 // executing guest instructions or holding database locks.
@@ -208,118 +279,6 @@ async fn validate_modules(m: &Value) -> Res<()> {
     }
     Ok(())
 }
-async fn next(
-    pool: &Pool,
-    instance: Uuid,
-    key: &Ed25519KeyPair,
-    sources: &Sources,
-    forge: &Option<forge::Forge>,
-) -> Res<()> {
-    let db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-    let Some(row)=db.query_opt("UPDATE build_job SET status='building',claimed=now()
-        WHERE id=(SELECT id FROM build_job WHERE status='queued' OR (status='building' AND claimed<now()-interval '2 minutes')
-        ORDER BY created LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,dream_id,revision,extract(epoch from claimed)::text,source_guard",&[]).await? else {return Ok(())};
-    let job: Uuid = row.get(0);
-    let app: Uuid = row.get(1);
-    let rev: String = row.get(2);
-    let claim: String = row.get(3);
-    let source: String = db
-        .query_one("SELECT source FROM dream WHERE id=$1", &[&app])
-        .await?
-        .get(0);
-    drop(db);
-    let guard: Option<forge::Guard> = row
-        .get::<_, Option<Value>>(4)
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| invalid())?;
-    let mut fetched = if source.starts_with("forgejo:") {
-        match (forge, &guard) {
-            (Some(f), Some(g)) => f.fetch(pool, instance, app, g).await,
-            _ => Err(Fault(403, "FORGE_DISABLED")),
-        }
-    } else {
-        sources
-            .read(&source, &rev)
-            .await
-            .and_then(|raw| Ok((compile(&raw)?, raw)))
-    };
-    if let Ok((m, _)) = &fetched
-        && let Err(error) = validate_modules(m).await
-    {
-        fetched = Err(error);
-    }
-    let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-    let t = db.transaction().await?;
-    // The RPC path locks the traveler before policy, dream and job. Take
-    // those locks in the same order and check the lease again before signing.
-    if fetched.is_ok() {
-        let owner: Uuid = t
-            .query_one("SELECT owner_id FROM dream WHERE id=$1", &[&app])
-            .await?
-            .get(0);
-        if t.query_opt(
-            "SELECT 1 FROM traveler WHERE id=$1 AND enabled AND creator FOR SHARE",
-            &[&owner],
-        )
-        .await?
-        .is_none()
-        {
-            fetched = Err(Fault(403, "DENIED"));
-        } else {
-            control::lock(&t, false).await?;
-            if let Err(e) = control::allowed(&t, owner, None, "queue").await {
-                fetched = Err(e);
-            } else if let Ok((manifest, _)) = &fetched
-                && t.query_opt(
-                    "SELECT 1 FROM dream WHERE id=$1 AND owner_id=$2 AND source=$3
-                     AND (origin IS NULL OR (origin->>'revision'=$4 AND origin->>'packageManifestDigest'=$5
-                          AND origin->>'source'=$3)) FOR SHARE",
-                    &[&app, &owner, &source, &rev, &program::package_digest(manifest)?],
-                )
-                .await?
-                .is_none()
-            {
-                fetched = Err(Fault(403, "DENIED"));
-            } else if let (Some(f), Some(g)) = (forge, &guard)
-                && let Err(e) = f.check(&t, instance, app, g).await
-            {
-                fetched = Err(e);
-            }
-        }
-    }
-    if t.query_opt("SELECT 1 FROM build_job WHERE id=$1 AND status='building' AND extract(epoch from claimed)::text=$2 FOR UPDATE",&[&job,&claim]).await?.is_none(){return Ok(())}
-    let mut result = None::<String>;
-    let status = match fetched {
-        Ok((m, raw)) => {
-            let h = program::package_digest(&m)?;
-            let sig = key.sign(&signed_message(&m, instance, app, &rev, &source, &h));
-            let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,$7,$4,$5,$6) ON CONFLICT DO NOTHING",
-                &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref(),&i32::try_from(m["sdk"].as_i64().ok_or(invalid())?).map_err(|_|invalid())?]).await?;
-            // Re-authorizing a private job may reuse an identical, unpublished,
-            // signed package from this exact revision. Never change a live edition.
-            let rechecked=added==0 && guard.is_some() && t.query_opt("SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND revision=$3 AND signature=$4 AND NOT revoked AND NOT EXISTS (SELECT 1 FROM dream WHERE id=$1 AND current_digest=$2)", &[&app,&h,&rev,&sig.as_ref()]).await?.is_some();
-            if added == 1 || rechecked {
-                t.execute("INSERT INTO build_source(job,hash,content) VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE SET hash=excluded.hash,content=excluded.content",&[&job,&digest(&raw),&raw]).await?;
-                result = Some(h);
-                "verified"
-            } else {
-                "duplicate"
-            }
-        }
-        Err(Fault(400, _)) => "invalid",
-        Err(Fault(403 | 409, _)) => "blocked",
-        Err(_) => "unavailable",
-    };
-    t.execute(
-        "UPDATE build_job SET status=$2,digest=$3 WHERE id=$1",
-        &[&job, &status, &result],
-    )
-    .await?;
-    t.commit().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

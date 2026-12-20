@@ -11,6 +11,7 @@ import {
   StoreMicrosoftRegular,
 } from "@fluentui/react-icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { context } from "../../../platform/sdk/src/client";
 import { type DataProject, studioProjects } from "../../../platform/sdk/src/migration";
 import { ConnectorSettings } from "./CloudPanel";
 import { CreatorBuilds } from "./CreatorBuilds";
@@ -20,7 +21,7 @@ import { ListingPanel } from "./ListingPanel";
 import { MigrationPanel } from "./MigrationPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { StudioLab } from "./StudioLab";
-import { rpc } from "./connection";
+import { post, rpc, windowsClient } from "./connection";
 import "./Creator.css";
 
 const sections = {
@@ -43,6 +44,8 @@ export function Creator({
   const [issue, warn] = useState(false);
   const [opening, create] = useState<boolean>();
   const [id, pick] = useState("");
+  const [community, available] = useState(false);
+  const [connection, feedback] = useState("");
   const [tools, allowTools] = useState(false);
   const [forge, enableForge] = useState<boolean>();
   const [publicGitOrigin, registerOrigin] = useState<string>();
@@ -54,10 +57,11 @@ export function Creator({
     const ticket = ++latest.current;
     wait(true);
     try {
-      const [rows, state, sharedRows] = await Promise.all([
+      const [rows, state, sharedRows, portal] = await Promise.all([
         dev.projects(),
         dev.forge.state().catch(() => undefined),
         studioProjects(rpc).catch(() => undefined),
+        windowsClient ? undefined : post("community", { action: "status" }).catch(() => undefined),
       ]);
       if (ticket !== latest.current) return;
       const grants = (sharedRows ?? []).filter(
@@ -68,6 +72,7 @@ export function Creator({
       set(rows);
       enableForge(state?.enabled);
       allowTools(Boolean(state?.gitSupported));
+      available(Boolean(state?.community && (windowsClient || (portal?.configured && context()))));
       registerOrigin(state?.publicGitOrigin);
       pick((prev) =>
         rows.some((v) => v.id === prev) || grants.some((v) => v.dream === prev)
@@ -85,6 +90,15 @@ export function Creator({
       latest.current++;
     };
   }, [refresh, run]);
+  const communityWindow = (action: "open" | "disconnect") =>
+    run(async () => {
+      await post(windowsClient ? "forge-ui" : "community", { action });
+      feedback(
+        action === "open"
+          ? "已在独立窗口打开。请使用本人的 Forgejo 账号登录，最长连接半小时。"
+          : "已断开社区连接，请关闭独立窗口。",
+      );
+    });
   const project = projects?.find((v) => v.id === id);
   const choose = (v: string) => {
     pick(v);
@@ -125,6 +139,32 @@ export function Creator({
           </Button>
         )}
       </div>
+      {!debug && forge && !community && (
+        <small>
+          Forgejo
+          社区入口暂未开放。请由管理员配置可信的独立域名并启用对应入口。仓库来源和发布审批仍可使用。
+        </small>
+      )}
+      {!debug && community && (
+        <div className="creatorToolbar">
+          {windowsClient ? (
+            <Button onClick={() => communityWindow("open")}>打开 Forgejo 社区</Button>
+          ) : (
+            <Button
+              as="a"
+              href={`./client/community-open?context=${encodeURIComponent(context() ?? "")}`}
+              target="_blank"
+              rel="noopener"
+            >
+              打开 Forgejo 社区
+            </Button>
+          )}
+          <Button appearance="subtle" onClick={() => communityWindow("disconnect")}>
+            断开社区连接
+          </Button>
+          {connection && <output>{connection}</output>}
+        </div>
+      )}
       {!debug && projects && <CreatorGit hotel={hotel} run={run} available={tools} />}
       {issue && !debug && <output>暂时无法读取受托项目。请核对连接并刷新。</output>}
       {loading && !projects && <output>正在读取项目清单…</output>}
