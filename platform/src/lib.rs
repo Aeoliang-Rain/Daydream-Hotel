@@ -12,6 +12,7 @@ mod network;
 mod privacy;
 mod program;
 mod push;
+mod members;
 mod clipboard;
 mod capture;
 mod location;

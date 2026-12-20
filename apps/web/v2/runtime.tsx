@@ -36,6 +36,7 @@ import { CaptureIndicators } from "./CapturePrompt";
 import { useEditionReview } from "./EditionReview";
 import { watchEdition } from "./EditionStream";
 import { EncryptionDemo } from "./EncryptionDemo";
+import { AgreementPanel } from "./LegalView";
 import { LocationIndicators } from "./LocationPrompt";
 import { OfflineDownload } from "./Offline";
 import { ProgramView } from "./ProgramView";
@@ -133,6 +134,7 @@ export function Permission({
   disabledReason?: string;
   run: (fn: () => Promise<unknown>) => void;
 }) {
+  const [consent, ready] = useState(false);
   const [grants, set] = useState<string[] | null>(null);
   const [busy, wait] = useState(false);
   const [notes, change] = useState(false);
@@ -181,6 +183,17 @@ export function Permission({
   }
   return (
     <section className="stack panel">
+      <AgreementPanel
+        key={entry.digest}
+        dream={entry.id}
+        digest={entry.digest}
+        onReady={ready}
+        onWithdraw={() => {
+          launcher.close(entry.id);
+          set([]);
+          change(false);
+        }}
+      />
       <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
       {requirements(entry)?.required?.includes("content.read") && (
@@ -217,7 +230,7 @@ export function Permission({
       <div className="row">
         <Button
           appearance="primary"
-          disabled={!grants || busy || !!disabledReason || (!!storage && !native)}
+          disabled={!consent || !grants || busy || !!disabledReason || (!!storage && !native)}
           onClick={() => update(true)}
         >
           {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}
@@ -232,7 +245,7 @@ export function Permission({
         <OfflineDownload
           key={id}
           identity={identity(entry)}
-          authorized={authorized(entry, grants)}
+          authorized={consent && authorized(entry, grants)}
           busy={busy}
           run={run}
         />

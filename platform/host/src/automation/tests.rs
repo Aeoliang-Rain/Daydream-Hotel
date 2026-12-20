@@ -166,6 +166,7 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
         tunnel: false,
         session: Some("hotel=local".into()),
         modes: vec![],
+        legal: serde_json::Value::Null,
     };
     let local = Arc::new(Local {
         access: std::sync::Mutex::new(access),

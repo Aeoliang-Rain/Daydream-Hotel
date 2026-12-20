@@ -2,7 +2,7 @@
 
 These binaries are for isolated testing. Both channels are built and tested from one revision. Neither channel is approved for a production installation. No automatic deployment or migration of an existing hotel is performed.
 
-See [version history and protocol support](versions.md) and [attachment storage setup](storage.md).
+See the [feature map, trust boundaries and acceptance budgets](acceptance.md), [version history and protocol support](versions.md) and [attachment storage setup](storage.md).
 
 ## Scope
 

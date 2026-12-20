@@ -3,6 +3,7 @@ import { ArrowClockwiseRegular, CopyRegular, FlagRegular, StarFilled } from "@fl
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { client } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
+import { MemberSettings } from "./MemberSettings";
 import { type Dream, Icon, Landscape, raster } from "./ShelfArtwork";
 import { labels, requirements } from "./ShelfCompatibility";
 import { native, rpc } from "./connection";
@@ -15,8 +16,6 @@ type Page = {
   creator?: string;
   description?: string;
   images?: { src: string; alt: string }[];
-  privacy?: string;
-  agreement?: string;
   reviewTools?: boolean;
 };
 type Report = { kind: "dream" | "review" | "appeal"; review?: string };
@@ -464,6 +463,7 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
         </section>
       )}
       {page && <Gallery page={page} />}
+      {!offline && <MemberSettings key={item.id} dream={item.id} />}
       {req && (
         <details className="shelfInfo">
           <summary>运行要求</summary>
@@ -505,22 +505,6 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
               </>
             )}
           </dl>
-        </details>
-      )}
-      {page?.privacy && (
-        <details className="shelfInfo">
-          <summary>隐私说明</summary>
-          <p dir="auto" className="shelfProse">
-            {page.privacy}
-          </p>
-        </details>
-      )}
-      {page?.agreement && (
-        <details className="shelfInfo">
-          <summary>用户协议</summary>
-          <p dir="auto" className="shelfProse">
-            {page.agreement}
-          </p>
         </details>
       )}
       {!offline && (

@@ -1,0 +1,217 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "compass": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": [
+        "check.capacity",
+        "check.weather",
+        "check.trust",
+        "check.location"
+      ],
+      "secure": [
+        "read"
+      ]
+    },
+    "compass": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/compass.wasm",
+      "services": [
+        {
+          "source": "main",
+          "action": "check.capacity",
+          "operation": "env.getLimits",
+          "scope": "",
+          "purpose": "查看本机任务的并发额度"
+        },
+        {
+          "source": "main",
+          "action": "check.weather",
+          "operation": "net.status",
+          "scope": "weather",
+          "purpose": "确认酒店是否已配置天气服务"
+        },
+        {
+          "source": "main",
+          "action": "check.trust",
+          "operation": "secure.devices.status",
+          "scope": "",
+          "purpose": "核对设备信任状态，不读取消息"
+        },
+        {
+          "source": "main",
+          "action": "check.location",
+          "operation": "location.status",
+          "scope": "",
+          "purpose": "确认能否使用粗略定位，不获取位置"
+        }
+      ]
+    }
+  },
+  "actions": [
+    {
+      "name": "check.capacity",
+      "layer": "compass",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": [
+        "UNSUPPORTED",
+        "UNAVAILABLE"
+      ],
+      "timeoutMs": 1500,
+      "maxCalls": 180,
+      "input": {},
+      "output": {
+        "message": "string"
+      }
+    },
+    {
+      "name": "check.weather",
+      "layer": "compass",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": [
+        "UNSUPPORTED",
+        "UNAVAILABLE"
+      ],
+      "timeoutMs": 1500,
+      "maxCalls": 180,
+      "input": {},
+      "output": {
+        "message": "string"
+      }
+    },
+    {
+      "name": "check.trust",
+      "layer": "compass",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": [
+        "UNSUPPORTED",
+        "UNAVAILABLE"
+      ],
+      "timeoutMs": 1500,
+      "maxCalls": 180,
+      "input": {},
+      "output": {
+        "message": "string"
+      }
+    },
+    {
+      "name": "check.location",
+      "layer": "compass",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": [
+        "UNSUPPORTED",
+        "UNAVAILABLE"
+      ],
+      "timeoutMs": 1500,
+      "maxCalls": 180,
+      "input": {},
+      "output": {
+        "message": "string"
+      }
+    }
+  ],
+  "resources": [],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": []
+  },
+  "connections": [
+    {
+      "id": "weather",
+      "purpose": "查询酒店指定的天气服务状态",
+      "data": [
+        "仅请求状态，不发送位置"
+      ],
+      "method": "GET",
+      "protocol": "request",
+      "layers": [
+        "main"
+      ],
+      "providers": [
+        "instance"
+      ]
+    }
+  ],
+  "location": [
+    {
+      "layer": "main",
+      "modes": [
+        "once"
+      ],
+      "precision": [
+        "coarse"
+      ],
+      "purpose": "查看粗略定位接口是否可用"
+    }
+  ]
+}

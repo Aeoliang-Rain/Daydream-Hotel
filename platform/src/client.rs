@@ -29,6 +29,8 @@ mod community;
 mod portal;
 #[derive(Clone)]
 struct Session {
+    // Issued only by the verified hotel during the interactive identity callback.
+    legal_sequence:i64,
     community: Arc<tls_channel::Window>,
     push: Uuid,
     listeners: Arc<tokio::sync::Semaphore>,
@@ -179,6 +181,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
 }
 
 struct Pending {
+    legal: Value,
     enrollment: bool,
     tunnel: Option<tls_channel::Window>,
     browser: Option<String>,
@@ -316,7 +319,7 @@ impl Site {
         interactive: bool,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -439,6 +442,7 @@ pub async fn start(product: &'static str) {
     let _community=portal::start(&state).await;
     let app = Router::new()
         .route("/client/info", get(info))
+        .route("/client/legal/{digest}",get(snapshot))
         .route("/client/versions", get(editions::upgrade))
         .route("/client/community", post(portal::control))
         .route("/client/community-open", get(portal::open))
@@ -479,11 +483,11 @@ pub async fn start(product: &'static str) {
     .await
 }
 async fn active_methods(s: &Site) -> Res<(Vec<String>, i64)> {
-    let (modes, revision, _) = login_policy(s).await?;
+    let (modes, revision, _, _) = login_policy(s).await?;
     Ok((modes, revision))
 }
 
-async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>)> {
+async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>,Value)> {
     let value: Value = s
         .http
         .get(format!("{}/ready", s.upstream))
@@ -509,6 +513,7 @@ async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollme
             .collect(),
         rev,
         serde_json::from_value(value["enrollment"].clone()).map_err(|_| Fault(503,"POLICY_UNAVAILABLE"))?,
+        value["legal"].clone(),
     ))
 }
 /// This route carries a second TLS connection. Never derive its destination
@@ -557,10 +562,18 @@ async fn identity_tunnel(
     Ok(channel_server::switching())
 }
 
+async fn snapshot(State(s):State<Shared>,axum::extract::Path(key):axum::extract::Path<String>)->Res<Json<Value>>{
+ if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){return Err(Fault(400,"INVALID_ISSUE"))}
+ let response=s.http.get(format!("{}/legal/{key}",s.upstream)).send().await?;
+ if !response.status().is_success(){return Err(Fault(404,"UNKNOWN_TERMS"))}
+ let v:Value=response.json().await?;
+ if v["instance"]!=s.instance.to_string()||v["digest"]!=key{return Err(Fault(409,"INSTANCE_CHANGED"))}
+ Ok(Json(v))
+}
 async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
-    let (modes, rev) = active_methods(&s).await?;
+    let (modes, rev,_,legal) = login_policy(&s).await?;
     Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
+        json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
     ))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -570,10 +583,19 @@ fn id_check(v: &Value) -> Option<Uuid> {
 struct Mode {
     mode: Option<String>,
 }
-async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> Res<Response> {
+async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>,body:axum::body::Bytes) -> Res<Response> {
     s.source(&h)?;
     let mode = q.mode.as_deref().unwrap_or("external");
-    let (available, policy_revision, policy) = login_policy(&s).await?;
+    let (available, policy_revision, policy,snapshot) = login_policy(&s).await?;
+    let selected=if body.is_empty(){Value::Null}else{serde_json::from_slice::<Value>(&body).map_err(|_|Fault(400,"INVALID_ISSUE"))?["legal"].clone()};
+    let legal=if snapshot.is_null(){
+      if s.product!="admin"{return Err(Fault(409,"POLICY_NOT_PUBLISHED"))}
+      Value::Null
+    }else{
+      let expected=json!({"issue":snapshot["digest"],"accepted":snapshot["agreementDigest"],"informed":snapshot["privacyDigest"]});
+      if selected!=expected{return Err(Fault(409,"LEGAL_REVIEW_STALE"))}
+      expected
+    };
     if !available.iter().any(|m| m == mode) {
         return Err(Fault(403, "AUTH_METHOD_DISABLED"));
     }
@@ -627,6 +649,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
         return Err(Fault(409, "TRANSPORT_CHANGED"));
     }
     let p = Pending {
+        legal,
         enrollment: policy.is_some_and(|p| p.allows(s.product, &s.issuer, &client)),
         tunnel: tunnel.then(tls_channel::Window::new),
         web,
@@ -723,7 +746,8 @@ async fn callback(
     } else {
         (None, None)
     };
-    let (modes, rev, policy) = login_policy(&s).await?;
+    let (modes, rev, policy, snapshot) = login_policy(&s).await?;
+    if snapshot["digest"]!=pending.legal["issue"]{return Err(Fault(409,"LEGAL_REVIEW_STALE"))}
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
     }
@@ -808,7 +832,7 @@ async fn callback(
     {
         return Err(bad());
     }
-    let admission = if pending.enrollment
+    let mut admission = if pending.enrollment
         && policy.is_some_and(|p| p.allows(s.product, &s.issuer, &pending.client))
     {
         hotel::enrollment::evidence(&claims, &pending.client, &s.issuer, &subject)
@@ -818,6 +842,7 @@ async fn callback(
     let guard = (!pending.web && proof.is_some()).then(secret);
     let mut r = Redirect::to(home).into_response();
     let mut session = Session {
+        legal_sequence:0,
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -838,6 +863,7 @@ async fn callback(
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
+    admission["legal"]=pending.legal;
     let check = s.send(&session, "me", admission, proof, true).await?;
     if !check.status().is_success() {
         return Err(Fault(403, "NOT_AUTHORIZED"));
@@ -846,6 +872,7 @@ async fn callback(
         .await
         .map_err(|_| bad())?;
     let me: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    session.legal_sequence=me["legalSequence"].as_i64().unwrap_or(0);
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
     if me["loginChoices"]["cloudPrivacy"] != true {
@@ -996,7 +1023,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         }
         // Local device packets stay in the native host. A remote web
         // deployment must never be offered as the device processor.
-        if v["data"].get("processing").is_some() {
+        if v["data"].get("processing").is_some() || matches!(v["data"]["operation"].as_str(),Some("compute.reply"|"compute.authorize")) {
             return Err(Fault(403, "NATIVE_REQUIRED"));
         }
         if let Some(check) = runs.probe(&v["data"]).map_err(failure)? {

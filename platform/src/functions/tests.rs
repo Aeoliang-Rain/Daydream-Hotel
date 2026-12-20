@@ -49,3 +49,71 @@ async fn no_network_import_and_bounded_fuel() {
         assert_eq!(err.1, error);
     }
 }
+
+#[test]
+fn daily_cannot_retarget_other_databases_or_read_private_records() {
+    let mut manifest = sample();
+    let mut private = manifest["resources"][0].clone();
+    private["id"] = json!("personal");
+    private["classification"] = json!("private");
+    private["access"] = json!("owner");
+    private["privacy"] = json!({"purpose":"回顾旅途日记","contents":["日记正文内容"],"revision":1});
+    let mut encrypted = private.clone();
+    encrypted["id"] = json!("encrypted");
+    encrypted["encrypted"] = json!(true);
+    manifest["resources"]
+        .as_array_mut()
+        .unwrap()
+        .extend([private, encrypted]);
+    assert!(validate(&manifest).is_ok());
+    for resource in ["personal", "encrypted", "other-app/ledger", "unknown"] {
+        let mut declaration = manifest.clone();
+        declaration["actions"][0]["cloud"]["resource"] = json!(resource);
+        assert_eq!(validate(&declaration).unwrap_err().1, "INVALID_FUNCTION");
+    }
+    let mut private_ledger = manifest.clone();
+    private_ledger["resources"][0]["classification"] = json!("private");
+    assert_eq!(validate(&private_ledger).unwrap_err().1, "INVALID_FUNCTION");
+    // A legitimate function declaration cannot be edited by its caller.
+    for key in ["resource", "table", "readers", "owner", "record"] {
+        let input = json!({"source":"main","name":"points.claim","actionVersion":1,
+                           "input":{}, (key):"personal"});
+        assert_eq!(
+            declared(&manifest, "callFunction", &input).unwrap_err().1,
+            "INVALID_FUNCTION"
+        );
+    }
+}
+
+#[test]
+fn own_progress_is_fixed_to_one_personal_cloud_key() {
+    let mut m = sample();
+    m["actions"][0]["cloud"] = json!({"operation":"readOwn","resource":"ledger","key":"page"});
+    m["actions"][0]["sideEffect"] = json!("none");
+    m["resources"][0]["access"] = json!("owner");
+    validate(&m).unwrap();
+    for (field, value) in [
+        ("/actions/0/cloud/key", json!("@daily")),
+        ("/actions/0/cloud/key", json!("日".repeat(33))),
+        ("/actions/0/cloud/key", json!("")),
+        ("/actions/0/cloud/resource", json!("unbound")),
+        ("/actions/0/sideEffect", json!("write")),
+        ("/actions/0/risk", json!("low")),
+        ("/actions/0/audience", json!(["ui", "ai"])),
+        ("/actions/0/input", json!({"member":"string"})),
+        ("/resources/0/access", json!("function")),
+        ("/resources/0/location", json!("local")),
+        ("/resources/0/schema/kv", json!(false)),
+        ("/resources/0/encrypted", json!(true)),
+    ] {
+        let mut other = m.clone();
+        *other.pointer_mut(field).unwrap() = value;
+        assert_eq!(
+            validate(&other).unwrap_err().1,
+            "INVALID_FUNCTION",
+            "{field}"
+        );
+    }
+    m["actions"][0]["cloud"]["member"] = json!("self");
+    assert_eq!(validate(&m).unwrap_err().1, "INVALID_FUNCTION");
+}

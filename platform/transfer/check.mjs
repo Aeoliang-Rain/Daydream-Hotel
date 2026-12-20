@@ -22,6 +22,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
+import { readyAccounts } from "../verify-legal.mjs";
 import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
 import { testPort } from "./test-port.mjs";
 
@@ -40,6 +41,7 @@ const hash = (v) => createHash("sha256").update(v).digest("hex");
 const instance = uuid();
 const studioKey = randomBytes(32);
 const actor = uuid();
+const memberAlias = uuid();
 const dream = uuid();
 const target = uuid();
 const prefix = `test_${randomBytes(5).toString("hex")}`;
@@ -153,6 +155,7 @@ const using = async (baseUrl, name, empty) => {
         "network/schema.sql",
         "push/schema.sql",
         "functions/schema.sql",
+        "legal/schema.sql",
         "privacy/schema.sql",
         "vault/schema.sql",
         "recovery/schema.sql",
@@ -216,6 +219,7 @@ async function seed(db, store, builder) {
     "INSERT INTO traveler(id,subject,name,operator) VALUES($1,'subject','Test',true)",
     [actor],
   );
+  await readyAccounts(db, false);
   await addIdentity(db, enrolled);
   assert.equal(await trustCounter(db), "1");
   const source = "https://github.com/example/test";
@@ -250,10 +254,19 @@ async function seed(db, store, builder) {
   const operation = hash(uuid());
   const run = uuid();
   const objectId = uuid();
-  await db.query("INSERT INTO app_member(dream,account) VALUES($1,$2) ON CONFLICT DO NOTHING", [
+  await db.query("INSERT INTO app_member(dream,account,member) VALUES($1,$2,$3)", [
     dream,
     actor,
+    memberAlias,
   ]);
+  await db.query(
+    "INSERT INTO member_card(dream,account,member,joined,edition,avatar) VALUES($1,$2,$3,true,$4,'moon')",
+    [dream, actor, memberAlias, sum],
+  );
+  await db.query(
+    "INSERT INTO member_invite(dream,account,hash,expires,epoch,edition) VALUES($1,$2,$3,now()+interval '10 minutes',1,$4)",
+    [dream, actor, hash(uuid()), sum],
+  );
   await db.query(
     "INSERT INTO cloud_login(operation,actor,bound,expires) VALUES($1,$2,$3,now()+interval '1 hour')",
     [operation, actor, hash(uuid())],
@@ -585,13 +598,18 @@ async function gateway(env, id, disable = false, operation = null) {
         const replayed = ids[0];
         const put = (key, body) => request(`/v1/blocks/${key}`, "PUT", uuid(), body);
         assert.equal((await put(replayed, Buffer.alloc(1))).status, 422);
-        for (const block of ids) {
-          const r = await put(block, readFileSync(join(archive, "blocks", block)));
+        // Duplicate uploads must see a complete persisted block, never a
+        // partial write. Independent requests may finish out of order.
+        const submit = async (block) => {
+          const body = readFileSync(join(archive, "blocks", block));
+          const r = await put(block, body);
           assert.equal(r.status, 200);
-          if (block === replayed) {
-            assert.deepEqual((await (await send()).json()).received, [replayed]);
-          }
-        }
+          assert.deepEqual(await r.json(), { received: true });
+        };
+        await Promise.all(Array.from({ length: 8 }, () => submit(replayed)));
+        assert.deepEqual((await (await send()).json()).received, [replayed]);
+        for (let n = 1; n < ids.length; n += 8) await Promise.all(ids.slice(n, n + 8).map(submit));
+        console.log("Concurrent block sync and repeated writes OK");
         assert.equal((await (await send()).json()).received.length, ids.length);
       }
       assert.equal((await request("/v1/start", "POST")).status, 200);
@@ -941,9 +959,22 @@ try {
     for (const child of backends) {
       if (child.connected) child.disconnect();
     }
-  renameSync(src.env.FILE_ROOT, `${src.env.FILE_ROOT}-disconnected`);
-  renameSync(assets, `${assets}-disconnected`);
-  renameSync(secondary, `${secondary}-disconnected`);
+  for (const path of [src.env.FILE_ROOT, assets, secondary]) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(path, `${path}-disconnected`);
+        break;
+      } catch (error) {
+        if (
+          process.platform !== "win32" ||
+          !["EPERM", "EBUSY"].includes(error.code) ||
+          attempt >= 5
+        )
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+      }
+    }
+  }
   // Explicitly disable the source databases and close our own query handles.
   const maintenance = await pgClient(base);
   for (const db of Object.keys(input).map((name) => src[name])) {
@@ -1006,12 +1037,19 @@ try {
   assert.equal((await dest.hotel.query("SELECT * FROM checkpoint_mirror")).rowCount, 5);
   assert.equal((await dest.hotel.query("SELECT * FROM device_challenge")).rowCount, 0);
   assert.equal((await dest.hotel.query("SELECT * FROM restore_review")).rowCount, 0);
+  const card = await dest.hotel.query(
+    "SELECT c.member,c.avatar,c.joined FROM app_member m JOIN member_card c USING(dream,account,member) WHERE m.dream=$1 AND m.account=$2",
+    [dream, actor],
+  );
+  assert.deepEqual(card.rows, [{ member: memberAlias, avatar: "moon", joined: true }]);
+  console.log("Member alias, membership and profile choice survived transfer");
   for (const name of [
     "cloud_login",
     "cloud_run",
     "cloud_prompt",
     "cloud_run_preference",
     "managed_subscription",
+    "member_invite",
   ]) {
     assert.equal((await dest.hotel.query(`SELECT 1 FROM ${name}`)).rowCount, 0);
   }

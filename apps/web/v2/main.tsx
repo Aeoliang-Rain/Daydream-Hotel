@@ -29,6 +29,10 @@ import {
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
 import { AutomationPanel } from "./AutomationPanel";
 import { Creator } from "./Creator";
+import { LegalEditor } from "./LegalEditor";
+import { LegalNotice, acknowledged, prepareNotice } from "./LegalNotice";
+import { LegalRights } from "./LegalRights";
+import { AgreementPanel, type Policy as PublishedPolicy } from "./LegalView";
 import { Reports } from "./ListingPanel";
 import { OfflinePolicy } from "./Offline";
 import { PushSettings } from "./PushSettings";
@@ -37,7 +41,7 @@ import { StoragePanel } from "./StoragePanel";
 import { VisitPanel } from "./VisitPanel";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
-import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
+import { hostPlatform, hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { deviceShape } from "./environment";
 import statement from "./legal/notice.md?raw";
 import { LoginMethods, methods } from "./modes";
@@ -68,7 +72,7 @@ const title = labels[product];
 const version = import.meta.env.VITE_BUILD_VERSION === "0.2.1-preview" ? "0.2.1-preview" : "0.2.1";
 if (!title) throw Error("Unknown product");
 document.title = version.endsWith("preview") ? `${title} Preview` : title;
-const key = `ddh.${product}.notice.0.2.1`;
+const key = `ddh.${product}.notice`;
 const api = client(rpc);
 let preferences: Record<string, string> = {};
 let saved = Promise.resolve();
@@ -190,6 +194,8 @@ function Settings({
       ) : (
         <div className="stack">
           {account.product === "traveler" && <PrivacyPanel key={account.id} />}
+          {!account.disconnected && <LegalRights key={`rights${account.id}`} />}
+          {!account.disconnected && <AgreementPanel key={account.id} onWithdraw={logout} />}
           <article className="legal">{notice}</article>
         </div>
       )}
@@ -275,6 +281,8 @@ function Admin({ run, account }: { run: Run; account: Account }) {
   useEffect(() => run(refresh), [refresh, run]);
   return (
     <div className="stack">
+      <LegalEditor />
+      <LegalRights admin />
       <LoginPolicy run={run} />
       <OfflinePolicy run={run} />
       <FunctionSettings run={run} />
@@ -319,6 +327,7 @@ function Admin({ run, account }: { run: Run; account: Account }) {
   );
 }
 function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
+  const [policy, readPolicy] = useState<PublishedPolicy>();
   const [available, setMethods] = useState<ReturnType<typeof methods>>([]);
   const [busy, wait] = useState(true);
   const [error, fail] = useState("");
@@ -326,9 +335,14 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     wait(true);
     fail("");
     try {
-      const res = await fetch("./client/info", { redirect: "error" });
+      const res = await fetch("./client/info", {
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+      });
       const info = await res.json();
       if (!res.ok || info.product !== product) throw Error("CONNECTION");
+      readPolicy(info.legal);
       setMethods(methods(info.modes));
       onChange(await api.account());
     } catch (e) {
@@ -353,12 +367,12 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
           <Button onClick={attempt}>重新连接</Button>
         </>
       ) : (
-        <LoginMethods available={available} onChange={onChange} reset={attempt} />
+        <LoginMethods policy={policy} available={available} onChange={onChange} reset={attempt} />
       )}
     </>
   );
 }
-function Hotel() {
+function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice>> }) {
   const [night, dark] = useState(() =>
     read("ddh.tone")
       ? read("ddh.tone") === "night"
@@ -371,12 +385,13 @@ function Hotel() {
     window.addEventListener("ddh-preference-error", failed);
     return () => window.removeEventListener("ddh-preference-error", failed);
   }, []);
-  const [seen, accept] = useState(() => read(key) === "yes");
-  const [exited, exit] = useState(false);
-  const [full, expand] = useState(false);
+  const [seen, accept] = useState(() => acknowledged(prepared, read(key)));
   const [me, identify] = useState<Account | null>(null);
   const [launch, request] = useState(0);
-  useEffect(() => (product === "traveler" ? watch(() => request((v) => v + 1)) : undefined), []);
+  useEffect(
+    () => (seen && product === "traveler" ? watch(() => request((v) => v + 1)) : undefined),
+    [seen],
+  );
   useEffect(() => (seen ? syncAccount(me) : undefined), [me, seen]);
   const [page, go] = useState(0);
   const [mini, shrink] = useState(false);
@@ -435,6 +450,10 @@ function Hotel() {
             PROTOCOL_INCOMPATIBLE: "当前宿主不支持此通信协议，请检查客户端更新。",
             MANIFEST_INCOMPATIBLE: "请更新客户端以支持此清单格式。",
             VERSION_REVOKED: "此版本已撤销，请在大厅查看可用版本。",
+            POLICY_NOT_PUBLISHED: "尚未发布有效条款。请先在条款管理中核对并发布适用版本。",
+            LEGAL_REVIEW_STALE: "条款或资料已更新，请重新核对。",
+            DREAM_TERMS_REQUIRED: "请在梦境详情中核对当前协议，再决定是否打开。",
+            LEGAL_LOGIN_REQUIRED: "酒店条款已更新或撤回，请退出后重新登录。",
             UNKNOWN_PACKAGE: "此版本已下架或不可用。请返回梦境大厅刷新，查看是否有可用版本。",
             UPDATE_REQUIRED: "梦境需要更新，请先保存草稿。",
             SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
@@ -581,45 +600,16 @@ function Hotel() {
               <img src={logo} alt="星轨云鲸" />
               {title}
             </div>
-            {exited ? (
-              <>
-                <h1>已退出</h1>
-                <p>尚未连接酒店，可以关闭此页。</p>
-                <Button onClick={() => exit(false)}>重新打开</Button>
-              </>
-            ) : !seen ? (
-              <>
-                <h1>初次见面，旅者</h1>
-                {full ? (
-                  <article className="legal">{notice}</article>
-                ) : (
-                  <div>
-                    {notice
-                      .split("连接酒店前，请了解内容由谁提供")[1]
-                      ?.split("完整声明")[0]
-                      ?.trim()
-                      .split("\n\n")
-                      .map((s, i) => (
-                        <p key={s}>{i === 1 ? <strong>{s}</strong> : s}</p>
-                      ))}
-                  </div>
-                )}
-                <Button appearance="transparent" onClick={() => expand(!full)}>
-                  {full ? "返回摘要" : "阅读完整声明及隐私说明"}
-                </Button>
-                <div className="row right">
-                  <Button onClick={() => exit(true)}>退出</Button>
-                  <Button
-                    appearance="primary"
-                    onClick={() => {
-                      save(key, "yes");
-                      accept(true);
-                    }}
-                  >
-                    我已知悉，继续
-                  </Button>
-                </div>
-              </>
+            {!seen ? (
+              <LegalNotice
+                notice={prepared}
+                web={!native}
+                android={hostPlatform === "android"}
+                continueToApp={(record) => {
+                  if (record) save(key, record);
+                  accept(true);
+                }}
+              />
             ) : native ? (
               <NativeEntry onChange={identify} />
             ) : (
@@ -687,7 +677,24 @@ function Hotel() {
                   </div>
                 )}
                 {msg && <p role="alert">{msg}</p>}
-                {page === button.length - 1 ? (
+                {product === "admin" && "setupOnly" in me && me.setupOnly === true ? (
+                  <section className="stack">
+                    <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
+                    <LegalEditor />
+                    <Button
+                      onClick={() =>
+                        run(async () => {
+                          await post("logout");
+                          accountSignedOut();
+                          go(0);
+                          identify(null);
+                        })
+                      }
+                    >
+                      退出登录
+                    </Button>
+                  </section>
+                ) : page === button.length - 1 ? (
                   <Settings
                     run={run}
                     account={me}
@@ -741,7 +748,8 @@ async function start() {
     new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
   ]);
   if (native) preferences = await post("preferences").catch(() => ({}));
+  const prepared = await prepareNotice(product, version, notice);
   await ready;
-  createRoot(document.getElementById("root")!).render(<Hotel />);
+  createRoot(document.getElementById("root")!).render(<Hotel prepared={prepared} />);
 }
 void start();

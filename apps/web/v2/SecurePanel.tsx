@@ -1,6 +1,7 @@
 import { Button, Field, Portal, Select, Textarea, Title3 } from "@fluentui/react-components";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
+import { AttachmentAccess } from "./AttachmentAccess";
 import { Devices } from "./Devices";
 import type { Dialogs, Prompt } from "./secure-host";
 import type { PrivateFile } from "./secure-media";
@@ -11,6 +12,7 @@ const scopes = {
   send: "为此会话申请发送权限。每次发送仍需你确认。",
 };
 const titles = {
+  attachment: "确认附件读取权限",
   storage: "旅者文件与记录",
   pick: "选择本机附件",
   preview: "受保护的附件",
@@ -93,23 +95,26 @@ function ProtectedPanel({
     p.kind === "verify" ||
     p.kind === "recovery" ||
     p.kind === "show";
-  const label = info
-    ? "完成"
-    : p.kind === "storage"
-      ? p.action === "share"
-        ? "同步到可信设备"
-        : p.action === "remove"
-          ? "删除"
-          : "保存文件"
-      : p.kind === "export"
-        ? "导出明文"
-        : p.kind === "authorize"
-          ? "授权五分钟"
-          : p.kind === "retract"
-            ? "确认撤回"
-            : p.kind === "retry"
-              ? "重试发送"
-              : "加密并发送";
+  const label =
+    p.kind === "attachment"
+      ? "更新授权"
+      : info
+        ? "完成"
+        : p.kind === "storage"
+          ? p.action === "share"
+            ? "同步到可信设备"
+            : p.action === "remove"
+              ? "删除"
+              : "保存文件"
+          : p.kind === "export"
+            ? "导出明文"
+            : p.kind === "authorize"
+              ? "授权五分钟"
+              : p.kind === "retract"
+                ? "确认撤回"
+                : p.kind === "retry"
+                  ? "重试发送"
+                  : "加密并发送";
   const modal = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = modal.current;
@@ -138,6 +143,7 @@ function ProtectedPanel({
             白日梦酒店 · {account.name} · {entry.title} {entry.version}
           </p>
           {target && <p>会话 {target}</p>}
+          {p.kind === "attachment" && <AttachmentAccess request={p} />}
           {p.kind === "storage" && (
             <>
               <p>

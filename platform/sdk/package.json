@@ -15,6 +15,9 @@
     "clipboard.md",
     "location.md",
     "compute.md",
+    "members.md",
+    "attachment-access.md",
+    "read-own.md",
     "capture.md"
   ],
   "exports": {

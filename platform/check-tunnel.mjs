@@ -9,6 +9,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "node:tls";
+import { syntheticPolicy, syntheticReceipt } from "./verify-legal.mjs";
 
 const work = mkdtempSync(join(tmpdir(), "hotel-identity-"));
 const children = [];
@@ -25,7 +26,12 @@ const fixture = createServer((req, res) => {
   if (req.url === "/ready") {
     res.setHeader("Content-Type", "application/json");
     res.end(
-      JSON.stringify({ id: instance, modes: ["internal", "external"], loginRevision: revision }),
+      JSON.stringify({
+        id: instance,
+        legal: syntheticPolicy,
+        modes: ["internal", "external"],
+        loginRevision: revision,
+      }),
     );
   } else if (req.url.startsWith("/auth/v1/oidc/authorize?")) {
     assert.equal(req.headers.host, `${serverName}:16090`);
@@ -74,7 +80,11 @@ let gate;
 async function begin(mode = "internal") {
   const h = { ...headers, "x-loopback-port": "34978" };
   if (mode === "internal") h["x-identity-transport"] = "tunnel";
-  const r = await fetch(`${endpoint}/client/login?mode=${mode}`, { method: "POST", headers: h });
+  const r = await fetch(`${endpoint}/client/login?mode=${mode}`, {
+    method: "POST",
+    headers: h,
+    body: JSON.stringify({ legal: syntheticReceipt }),
+  });
   assert.equal(r.status, 200);
   const cookie = r.headers.get("set-cookie").split(";")[0];
   const data = await r.json();
@@ -191,6 +201,7 @@ async function main() {
       await fetch(`${endpoint}/client/login?mode=internal`, {
         method: "POST",
         headers: { ...headers, "x-loopback-port": "34978" },
+        body: JSON.stringify({ legal: syntheticReceipt }),
       })
     ).status,
     403,

@@ -632,7 +632,7 @@ pub(super) async fn handle(
             }
             c.binding.policy = p.policy;
             c.binding.expected = Some(p);
-            let out = json!({"entry":c.entry,"modes":c.modes,"signed":c.session.is_some()});
+            let out = json!({"entry":c.entry,"modes":c.modes,"legal":c.legal,"signed":c.session.is_some()});
             *state = Some(c);
             Ok(Json(out))
         }

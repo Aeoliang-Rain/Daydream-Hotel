@@ -5,6 +5,7 @@ import { validResourcePrivacy } from "../../../platform/sdk/src/privacy-declarat
 import type { Program } from "../../../platform/sdk/src/program";
 import { type Current, type Run, dev } from "./CreatorSource";
 import { useDecision } from "./Decision";
+import { LegalEditor } from "./LegalEditor";
 import { rpc } from "./connection";
 
 export type Job = Build;
@@ -367,6 +368,7 @@ export function CreatorRelease({
       <h2>版本详情 · 签名已核验</h2>
       <code>包摘要 {digest}</code>
       <ManifestReview manifest={candidate.manifest} />
+      <LegalEditor key={digest} dream={project.id} digest={digest} />
       {!current && previous && (
         <div>
           <strong>与当前版本 {previous.manifest.version} 比较</strong>

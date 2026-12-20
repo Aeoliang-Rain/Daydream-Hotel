@@ -43,17 +43,40 @@ pub(super) fn channel() -> Result<&'static str, ()> {
     }
 }
 fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
-    let notice = format!("ddh.{product}.notice.0.2.1");
+    // "yes" in the earlier notice-021 file cannot identify the reviewed text.
+    let notice = format!("ddh.{product}.notice");
     let fields: [(&str, &str, &[&str]); 3] = [
-        (&notice, "notice-021", &["yes"]),
+        (&notice, "notice", &[]),
         ("ddh.motion", "motion", &["play", "pause", "off"]),
         ("ddh.tone", "tone", &["day", "night"]),
     ];
+    let valid = |value: &str, file: &str, allowed: &[&str]| {
+        if file != "notice" {
+            return allowed.contains(&value);
+        }
+        if value.len() > 256 {
+            return false;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(value) else {
+            return false;
+        };
+        data.as_object().is_some_and(|o| o.len() == 5)
+            && data["app"] == product
+            && (data["version"] == env!("CARGO_PKG_VERSION")
+                || data["version"] == concat!(env!("CARGO_PKG_VERSION"), "-preview"))
+            && data["status"] == "acknowledged"
+            && data["at"].as_u64().is_some_and(|v| v > 0 && v <= 8_640_000_000_000_000)
+            && data["digest"].as_str().is_some_and(|s| {
+                s.len() == 64 && s.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+            })
+            // Require canonical compact JSON to exclude duplicate / hidden fields.
+            && serde_json::to_string(&data).is_ok_and(|s| s == value)
+    };
     if let Some(name) = change.get("name") {
         let (_, file, allowed) = fields.iter().find(|(n, _, _)| name == *n).ok_or(())?;
         let value = change["value"]
             .as_str()
-            .filter(|s| allowed.contains(s))
+            .filter(|s| valid(s, file, allowed))
             .ok_or(())?;
         fs::create_dir_all(root).map_err(|_| ())?;
         let temp = root.join(Uuid::new_v4().to_string());
@@ -74,9 +97,7 @@ fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
     for (name, file, allowed) in fields {
         if let Ok(handle) = File::open(root.join(file)) {
             let mut value = String::new();
-            if handle.take(32).read_to_string(&mut value).is_ok()
-                && allowed.contains(&value.as_str())
-            {
+            if handle.take(257).read_to_string(&mut value).is_ok() && valid(&value, file, allowed) {
                 out[name] = json!(value);
             }
         }
@@ -121,9 +142,28 @@ mod tests {
             read(json!({"name":"ddh.motion","value":v})).unwrap();
             assert_eq!(read(json!({})).unwrap()["ddh.motion"], v);
         }
-        read(json!({"name":"ddh.admin.notice.0.2.1","value":"yes"})).unwrap();
-        assert_eq!(read(json!({})).unwrap()["ddh.admin.notice.0.2.1"], "yes");
-        fs::remove_file(dir.join("notice-021")).unwrap();
+        let notice = "ddh.admin.notice";
+        let record = json!({"app":"admin","at":1734508800000_u64,"digest":"a".repeat(64),"status":"acknowledged","version":env!("CARGO_PKG_VERSION")});
+        let value = record.to_string();
+        for (key, v) in [
+            ("app", json!("traveler")),
+            ("status", json!("declined")),
+            ("version", json!("wrong")),
+            ("digest", json!("a".repeat(63))),
+            ("at", json!(-1)),
+            ("extra", json!("unexpected")),
+        ] {
+            let mut wrong = record.clone();
+            wrong[key] = v;
+            assert!(read(json!({"name":notice,"value":wrong.to_string()})).is_err());
+        }
+        assert!(read(json!({"name":notice,"value":"yes"})).is_err());
+        read(json!({"name":notice,"value":value})).unwrap();
+        assert_eq!(read(json!({})).unwrap()[notice], value);
+        assert!(settings(&dir, "traveler", &json!({})).unwrap()["ddh.traveler.notice"].is_null());
+        fs::write(dir.join("notice"), format!("{value}{}", " ".repeat(300))).unwrap();
+        assert!(read(json!({})).unwrap()[notice].is_null());
+        fs::remove_file(dir.join("notice")).unwrap();
         fs::remove_file(dir.join("motion")).unwrap();
         fs::remove_dir(dir).unwrap();
     }

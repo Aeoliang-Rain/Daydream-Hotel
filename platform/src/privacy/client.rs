@@ -170,6 +170,7 @@ mod tests {
     #[test]
     fn shared_ingress_is_only_for_gated_internal_native_login() {
         let mut p = Pending {
+            legal: Value::Null,
             enrollment: false,
             tunnel: Some(tls_channel::Window::new()),
             browser: None,

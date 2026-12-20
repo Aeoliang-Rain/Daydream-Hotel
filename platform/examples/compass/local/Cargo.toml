@@ -1,0 +1,18 @@
+[package]
+name = "sample-compass"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+daydream-guest = { path = "../../../sdk-rust" }
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = "off"
+codegen-units = 1
+panic = "abort"

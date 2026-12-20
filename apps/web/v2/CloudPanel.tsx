@@ -22,6 +22,7 @@ export function cloudActions(program: Program, source?: string) {
     return (
       target?.role === "cloud" &&
       (a.cloud?.operation === "daily" ||
+        a.cloud?.operation === "readOwn" ||
         a.cloud?.operation === "compute" ||
         a.cloud?.operation === "merge" ||
         (a.cloud?.operation === "connector" && a.sideEffect === "payment")) &&
@@ -107,7 +108,9 @@ export function FunctionConsent({
           ? `每天按世界协调时结算，可向当前旅者账户发放 ${spec.cloud.amount} 积分。`
           : spec.cloud?.operation === "merge"
             ? `可在酒店读取并合并写入 ${spec.cloud.resource} 的 ${spec.cloud.table} 表。范围限你有权编辑的记录，字段为 ${spec.cloud.fields.join("、")}。`
-            : "在酒店运行已发布的计算。"}{" "}
+            : spec.cloud?.operation === "readOwn"
+              ? `只读取你本人在 ${spec.cloud.resource} 的 ${spec.cloud.key}。隐私数据仍按酒店规则提醒。`
+              : "在酒店运行已发布的计算。"}{" "}
         授权仅对当前版本的此界面生效。
       </small>
       {status && !status.enabled && <output>酒店尚未开放这项能力。</output>}
@@ -188,6 +191,10 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
       </div>
       {value && (
         <>
+          <p>
+            联网默认关闭。白名单模式只放行酒店标记的服务，清单模式允许梦境已声明的服务，申请模式还须管理员按范围审批。
+            三种联网模式都要求酒店已配置服务路由，每次付费调用还需旅者确认。
+          </p>
           <Switch
             label="开放酒店云函数"
             checked={value.enabled}

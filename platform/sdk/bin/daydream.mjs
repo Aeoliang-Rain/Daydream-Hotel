@@ -18,8 +18,11 @@ import { validCapture } from "../dist/capture.js";
 import { validClipboard } from "../dist/clipboard.js";
 import { validDataMigrations } from "../dist/data-rules.js";
 import { validLocation } from "../dist/location.js";
+import { validMembers } from "../dist/members.js";
+import { validModuleServices } from "../dist/module-services.js";
 import { validPeerManifest } from "../dist/peer.js";
 import { validResourcePrivacy } from "../dist/privacy-declaration.js";
+import { validOwnRead } from "../dist/program.js";
 
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const version = JSON.parse(
@@ -94,6 +97,12 @@ function describe(pkg) {
       );
     }
   }
+  demand(validModuleServices(pkg), "INVALID_MODULE_ACCESS");
+  demand(validOwnRead(pkg), "INVALID_FUNCTION");
+  demand(
+    validMembers(pkg) && !pkg.actions.some((a) => a.name.startsWith("members.")),
+    "INVALID_MEMBERS",
+  );
   demand(
     validClipboard(pkg) && !pkg.actions.some((a) => a.name.startsWith("clipboard.")),
     "INVALID_CLIPBOARD",
@@ -152,7 +161,7 @@ function describe(pkg) {
   if (localState !== undefined) {
     demand(
       typeof localState === "string" &&
-        Object.values(pkg.layers).some((layer) => layer.role === "local") &&
+        Object.values(pkg.layers).filter((layer) => layer.role === "local").length === 1 &&
         pkg.resources.some(
           (r) =>
             r.id === localState &&
@@ -254,7 +263,7 @@ export async function compileProject(project, compiler, rustInput) {
                 if (args.namespace === "guest") {
                   demand(
                     args.kind === "import-statement" &&
-                      /^\.\/(?:program|compute|capture|clipboard|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
+                      /^\.\/(?:program|compute|capture|clipboard|members|attachment-access|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
                         args.path,
                       ),
                     "UNDECLARED_IMPORT",

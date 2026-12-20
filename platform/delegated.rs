@@ -9,10 +9,9 @@ impl Running {
             .into_iter()
             .flatten()
             .filter(move |a| {
-                self.machine.is_some()
+                a["layer"].as_str().is_some_and(|id| self.modules.contains_key(id))
                     && self.protected.is_none()
                     && self.journal.is_none()
-                    && a["layer"] == self.module
                     && a["risk"] == "low"
                     && matches!(audience, "ai" | "dream")
                     && includes(&a["audience"], audience)

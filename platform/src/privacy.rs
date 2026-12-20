@@ -429,7 +429,7 @@ pub(crate) async fn run(
         crate::vault::access(is_folder, text(op, "command")?)?
     } else if is_folder {
         match op["command"].as_str() {
-            Some("fileList" | "fileRead") => (true, "fileRead"),
+            Some("fileList" | "fileRead" | "filePolicy" | "fileShare") => (true, "fileRead"),
             Some("fileBegin" | "filePart" | "fileCommit" | "fileAbort") => (false, "fileUpload"),
             Some("fileDelete") => (false, "fileDelete"),
             _ => return Err(BAD),
@@ -450,6 +450,14 @@ pub(crate) async fn run(
     // A reminder cannot substitute for a missing business permission.
     if !is_folder && t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Err(DENIED);}
     let object:Uuid=t.query_opt("SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",&[&app,&resource,&db["privacy"]]).await?.ok_or(CHANGED)?.get(0);
+    let own = if op["kind"] == "readOwn" {
+        if is_folder || encrypted || tool_label.is_some() {
+            return Err(DENIED);
+        }
+        Some(crate::functions::own::prepare(t,scope,m,&source,data).await?)
+    } else {
+        None
+    };
     let tool;
     let frontend = if let Some(label) = tool_label {
         tool = json!({"label":label,"sha256":reader});
@@ -527,10 +535,13 @@ pub(crate) async fn run(
                     .query_one("SELECT title FROM dream WHERE id=$1", &[&app])
                     .await?
                     .get(0);
-                let display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
+                let mut display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
                    "client":format!("{} · {}",if sess.web{"酒店 Web 客户端后端"}else{"酒店原生客户端后端"},sess.client),
                    "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"trustChanged":permanent.is_some(),
                    "other":source!=m["defaultFrontend"],"clientVerified":false});
+                if let Some(action) = &own {
+                    display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
+                }
                 let row=t.query_one("INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,extract(epoch from expires)::bigint",
                     &[&run,&request,&object,&fingerprint,&sess.mode,&sess.transport,&display,&revision,&sess.revision]).await?;
@@ -556,8 +567,12 @@ pub(crate) async fn run(
                 .await?;
         }
     }
-    let result = if encrypted {
+    let result = if let Some(action) = own {
+        action.execute(t,scope,m,data).await?
+    } else if encrypted {
         crate::vault::run(t, disk, scope, object, db, op).await?
+    } else if is_folder && matches!(op["command"].as_str(),Some("fileRead" | "filePolicy" | "fileShare")) {
+        records::attachment_access::run(t,disk,(uid,app,epoch),m,data,object).await?
     } else if is_folder {
         files::folder(
             t,

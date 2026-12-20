@@ -124,8 +124,7 @@ pub(super) async fn save(t: &Transaction<'_>, uid: Uuid, data: &Value) -> Res<Va
         None | Some("") => "",
         Some(_) => text(data, "group", 60)?,
     };
-    let mut body = json!({"creator":text(data,"creator",100)?,"description":text(data,"description",12000)?,
-        "agreement":text(data,"agreement",40000)?,"privacy":text(data,"privacy",40000)?});
+    let mut body = json!({"creator":text(data,"creator",100)?,"description":text(data,"description",12000)?});
     t.query_opt(
         "SELECT id FROM dream WHERE id=$1 AND owner_id=$2 FOR UPDATE",
         &[&dream, &uid],

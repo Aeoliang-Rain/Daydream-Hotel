@@ -4,6 +4,7 @@ import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
 import {
   type Action,
+  type Invocation,
   type Layer,
   type LocalBinding,
   type Program,
@@ -24,7 +25,10 @@ import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel
 import { watchEdition } from "./EditionStream";
 import { type LocationDriver, locationBridge } from "./LocationBridge";
 import { locationDriver, useLocationConsent } from "./LocationPrompt";
+import { memberCall, useMemberPicker } from "./MemberPicker";
 import { readPublished } from "./MigrationReader";
+import { moduleAccess } from "./ModuleAccess";
+import { useModuleApproval } from "./ModulePrompt";
 import { useNativePlayback } from "./NativePlayback";
 import { networkBridge } from "./NetworkIO";
 import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
@@ -34,10 +38,11 @@ import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
 import { invokeNotification, route } from "./PushBridge";
 import { PushCategories } from "./PushSettings";
 import { useSecureDialog } from "./SecurePanel";
+import { processStep } from "./ServiceBridge";
 import { labels } from "./ShelfCompatibility";
 import { withTemporaryFile } from "./TemporaryFile";
 import { windowsClient } from "./connection";
-import { rpc } from "./connection";
+import { native, rpc } from "./connection";
 import { environment } from "./environment";
 import { storageBridge } from "./private-storage";
 import { programSessions } from "./secure-host";
@@ -157,6 +162,11 @@ export function ProgramView({
   local,
   peerOpen,
 }: Props) {
+  const {
+    ask: approveModule,
+    cancel: cancelModule,
+    dialog: moduleDialog,
+  } = useModuleApproval(entry.title);
   const access = useRef(peerOpen);
   access.current = peerOpen;
   const { selectFile, cancelFile, dialog } = usePeerFile();
@@ -193,6 +203,11 @@ export function ProgramView({
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const {
+    ask: pickMember,
+    cancel: cancelMember,
+    dialog: memberPicker,
+  } = useMemberPicker(entry.title);
   const {
     ask: askClipboard,
     cancel: cancelClipboard,
@@ -334,6 +349,16 @@ export function ProgramView({
       },
     );
     const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    const secureModules = new Map<string, ReturnType<typeof programSessions>>();
+    function secureModule(id: string) {
+      if (!selected) throw Error("SESSION_CLOSED");
+      let bridge = secureModules.get(id);
+      if (!bridge) {
+        bridge = programSessions(actions.current.account, context, program, selected, secureUi);
+        secureModules.set(id, bridge);
+      }
+      return bridge;
+    }
     const clipboard = clipboardBridge(
       context,
       program,
@@ -366,30 +391,27 @@ export function ProgramView({
       () => info.current().actualEnvironment.visible && fits(),
       onPosition,
     );
-    const capture = captureBridge(
-      program,
-      selected,
-      processorHost(
-        captureDriver(
-          context,
-          owner,
-          entry.title,
-          selected,
-          node,
-          requestCapture,
-          () =>
-            live &&
-            !blocked &&
-            actions.current.account.id === owner.id &&
-            actions.current.account.instance === owner.instance &&
-            actions.current.account.context === owner.context,
-          () => info.current().actualEnvironment.visible && fits(),
-          onHostEvent,
-        ),
+    const mediaHost = processorHost(
+      captureDriver(
         context,
-        () => (local && link ? { session: local.session, channel: link.channel } : undefined),
+        owner,
+        entry.title,
+        selected,
+        node,
+        requestCapture,
+        () =>
+          live &&
+          !blocked &&
+          actions.current.account.id === owner.id &&
+          actions.current.account.instance === owner.instance &&
+          actions.current.account.context === owner.context,
+        () => info.current().actualEnvironment.visible && fits(),
+        onHostEvent,
       ),
+      context,
+      () => (local && link ? { session: local.session, channel: link.channel } : undefined),
     );
+    const capture = captureBridge(program, selected, mediaHost);
     const stopCapture = () => capture.stopAll();
     const clearStop = onStopCaptures(owner, stopCapture);
     const refreshCapture = () => capture.recheck();
@@ -417,6 +439,7 @@ export function ProgramView({
       stopVisits?.();
       cancelFile();
       cancelNetwork();
+      cancelMember();
       clipboard.dispose();
       window.removeEventListener("pagehide", stopLocations);
       window.removeEventListener("pagehide", stopCapture);
@@ -429,6 +452,9 @@ export function ProgramView({
       data.close();
       storage.dispose();
       sessions.dispose();
+      cancelModule();
+      for (const bridge of secureModules.values()) bridge.dispose();
+      secureModules.clear();
       detach();
       frontend.close();
       audio.current?.pause();
@@ -596,6 +622,59 @@ export function ProgramView({
       }
       if (live && !blocked && info.current().actualEnvironment.visible) await draw();
     }
+    async function executeService(call: Invocation, gesture: boolean, module?: string) {
+      let value: unknown;
+      if (call.name.startsWith("dream.")) value = await delegate(call);
+      else if (call.name.startsWith("capture.")) value = await capture.invoke(call, gesture);
+      else if (call.name.startsWith("location.")) value = await geo.invoke(call, gesture);
+      else if (call.name.startsWith("members.")) {
+        privateSession.current = true;
+        value = await memberCall(
+          context,
+          selected,
+          call,
+          gesture,
+          pickMember,
+          () =>
+            live &&
+            !blocked &&
+            fits() &&
+            !!node &&
+            node.isConnected &&
+            node.ownerDocument.visibilityState === "visible" &&
+            node.ownerDocument.hasFocus() &&
+            info.current().actualEnvironment.visible,
+        );
+      } else if (call.name.startsWith("clipboard.")) {
+        if (call.name === "clipboard.read") privateSession.current = true;
+        value = await clipboard.invoke(call, gesture);
+      } else if (call.name.startsWith("notifications.")) {
+        if (!selected) throw Error("OPERATION_DENIED");
+        value = await invokeNotification(
+          actions.current.account,
+          entry.title,
+          context,
+          selected,
+          call,
+        );
+      } else if (call.name.startsWith("net.")) {
+        value = await network.invoke(call);
+      } else if (call.name === "env.getLimits") {
+        if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
+        const result = await rpc<{ result?: Record<string, number>; state: string }>("check", {
+          ...context,
+          limits: true,
+        });
+        if (!result.result) throw Error("OFFLINE");
+        if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
+        value = result.result;
+      } else
+        value =
+          call.name === "records.request"
+            ? await data.read(call.input, gesture)
+            : await (module ? secureModule(module) : sessions).invoke(call);
+      return value;
+    }
     async function transition(reply: unknown, opening = false, gesture = false) {
       if (!live || blocked) return;
       if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
@@ -681,6 +760,7 @@ export function ProgramView({
         call.name.startsWith("dream.") ||
         call.name.startsWith("capture.") ||
         call.name.startsWith("location.") ||
+        call.name.startsWith("members.") ||
         call.name.startsWith("clipboard.") ||
         call.name.startsWith("notifications.") ||
         call.name.startsWith("net.") ||
@@ -698,7 +778,23 @@ export function ProgramView({
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          if (call.name.startsWith("compute.")) {
+          if (call.name === "compute.access" && selected) {
+            if (call.temporaryFile) throw Error("INVALID_INPUT");
+            const channel = link?.channel;
+            value = await moduleAccess(program, selected, call.input, {
+              installed: !!native,
+              capture: (item) => mediaHost.available(item),
+              location: () => !!positionHost.device(),
+              policy: () => rpc("capabilities", { dream: context.dream }),
+            });
+            if (
+              link?.channel !== channel ||
+              owner.id !== actions.current.account.id ||
+              owner.context !== actions.current.account.context ||
+              owner.instance !== actions.current.account.instance
+            )
+              return;
+          } else if (call.name.startsWith("compute.")) {
             if (!link || !local || !selected) throw Error("UNSUPPORTED_MODULE");
             const channel = link.channel;
             if (
@@ -707,46 +803,32 @@ export function ProgramView({
             )
               throw Error("FOREGROUND_REQUIRED");
             if (call.temporaryFile) throw Error("OPERATION_DENIED");
-            value = await rpc("local", {
-              ...context,
-              session: local.session,
-              channel,
-              method: "compute",
-              operation: call.name,
-              input: call.input,
+            const session = local.session;
+            value = await processStep(call, {
+              program,
+              source: selected,
+              installed: !!native,
+              gesture,
+              valid: () =>
+                live &&
+                !blocked &&
+                link?.channel === channel &&
+                fits() &&
+                !!node &&
+                node.isConnected &&
+                node.ownerDocument.visibilityState === "visible" &&
+                node.ownerDocument.hasFocus() &&
+                info.current().actualEnvironment.visible &&
+                owner.id === actions.current.account.id &&
+                owner.instance === actions.current.account.instance &&
+                owner.context === actions.current.account.context,
+              invoke: (operation, input) =>
+                rpc("local", { ...context, session, channel, method: "compute", operation, input }),
+              ask: approveModule,
+              execute: (request, id) => executeService(request, true, id),
             });
             if (link?.channel !== channel) return;
-          } else if (call.name.startsWith("dream.")) value = await delegate(call);
-          else if (call.name.startsWith("capture.")) value = await capture.invoke(call, gesture);
-          else if (call.name.startsWith("location.")) value = await geo.invoke(call, gesture);
-          else if (call.name.startsWith("clipboard.")) {
-            if (call.name === "clipboard.read") privateSession.current = true;
-            value = await clipboard.invoke(call, gesture);
-          } else if (call.name.startsWith("notifications.")) {
-            if (!selected) throw Error("OPERATION_DENIED");
-            value = await invokeNotification(
-              actions.current.account,
-              entry.title,
-              context,
-              selected,
-              call,
-            );
-          } else if (call.name.startsWith("net.")) {
-            value = await network.invoke(call);
-          } else if (call.name === "env.getLimits") {
-            if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
-            const result = await rpc<{ result?: Record<string, number>; state: string }>("check", {
-              ...context,
-              limits: true,
-            });
-            if (!result.result) throw Error("OFFLINE");
-            if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
-            value = result.result;
-          } else
-            value =
-              call.name === "records.request"
-                ? await data.read(call.input, gesture)
-                : await sessions.invoke(call);
+          } else value = await executeService(call, gesture);
         } catch (e) {
           const code = e instanceof Error ? e.message : "";
           value = {
@@ -793,7 +875,17 @@ export function ProgramView({
               say(consent.enabled ? "请先在上方允许此云函数。" : "酒店尚未开放这项能力。");
               return;
             }
-            reply = await remote.invoke(action.name, action.version, call.input);
+            reply =
+              action.cloud?.operation === "readOwn"
+                ? ((await data.read({
+                    resource: action.cloud.resource,
+                    operation: {
+                      kind: "readOwn",
+                      name: action.name,
+                      actionVersion: action.version,
+                    },
+                  })) as Awaited<ReturnType<typeof remote.invoke>>)
+                : await remote.invoke(action.name, action.version, call.input);
           }
         } catch (e) {
           if (live && !blocked) {
@@ -1180,6 +1272,10 @@ export function ProgramView({
     secureUi,
     requestCapture,
     askPosition,
+    pickMember,
+    cancelMember,
+    approveModule,
+    cancelModule,
     askClipboard,
     cancelClipboard,
     askNetwork,
@@ -1236,9 +1332,11 @@ export function ProgramView({
       {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
       {captureDialog}
       {locationDialog}
+      {memberPicker}
       {clipboardDialog}
       {networkDialog}
       {connectorDialog}
+      {moduleDialog}
       {secureDialog}
       {pendingApproval && <Pending value={pendingApproval} />}
       {cloudNote && <output>{cloudNote}</output>}

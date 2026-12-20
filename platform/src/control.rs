@@ -9,7 +9,7 @@ pub(crate) use budget::{Unit, check_upload, compute_limits, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 54] = [
+const DREAM: [&str; 57] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -43,6 +43,9 @@ const DREAM: [&str; 54] = [
     "notifyInstant",
     "notifyScheduled",
     "notifyRemote",
+    "memberDirectory",
+    "memberSelect",
+    "memberProfile",
     "clipboardRead",
     "clipboardWrite",
     "clipboardReadText",
@@ -65,7 +68,7 @@ const DREAM: [&str; 54] = [
     "locationCoarse",
     "locationPrecise",
 ];
-const OPS: [&str; 59] = [
+const OPS: [&str; 62] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -96,6 +99,9 @@ const OPS: [&str; 59] = [
     "notifyInstant",
     "notifyScheduled",
     "notifyRemote",
+    "memberDirectory",
+    "memberSelect",
+    "memberProfile",
     "clipboardRead",
     "clipboardWrite",
     "clipboardReadText",

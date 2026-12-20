@@ -93,4 +93,46 @@ CREATE OR REPLACE VIEW current_dream_grant AS
     UNION
     SELECT g.traveler_id, g.dream_id, g.cap FROM program_grant g
       JOIN dream d ON d.id=g.dream_id AND d.current_digest=g.package;
+-- Grants never travel back in time with journal contents. An empty policy
+-- is a tombstone, so a stale owner confirmation cannot resurrect a grant.
+CREATE TABLE IF NOT EXISTS managed_file_permission (
+    file_id uuid PRIMARY KEY REFERENCES attachment ON DELETE CASCADE,
+    revision bigint NOT NULL CHECK (revision > 0),
+    independent uuid[] NOT NULL CHECK (cardinality(independent)<=32),
+    linked uuid REFERENCES managed_item,
+    ceiling uuid[] NOT NULL CHECK (cardinality(ceiling)<=32 AND
+                                  (linked IS NOT NULL OR cardinality(ceiling)=0))
+);
+CREATE INDEX IF NOT EXISTS managed_link ON managed_file_permission(linked) WHERE linked IS NOT NULL;
+CREATE OR REPLACE FUNCTION drop_deleted_links() RETURNS trigger LANGUAGE plpgsql AS $links$
+BEGIN
+  IF NEW.k LIKE '@file/%' THEN
+    UPDATE managed_file_permission p SET linked=NULL,ceiling='{}',independent='{}',revision=revision+1
+      FROM attachment a WHERE a.id=p.file_id AND a.ledger_key=NEW.k
+       AND a.traveler_id=NEW.traveler_id AND a.dream_id=NEW.dream_id;
+  ELSE
+    UPDATE managed_file_permission p SET linked=NULL,ceiling='{}',revision=revision+1
+      FROM managed_item i WHERE i.id=p.linked AND i.ledger=NEW.k
+       AND i.owner=NEW.traveler_id AND i.dream=NEW.dream_id;
+  END IF;
+  RETURN NEW;
+END $links$;
+DROP TRIGGER IF EXISTS zz_deleted_links ON journal;
+CREATE TRIGGER zz_deleted_links AFTER INSERT ON journal FOR EACH ROW WHEN (NEW.digest IS NULL)
+ EXECUTE FUNCTION drop_deleted_links();
+CREATE OR REPLACE FUNCTION drop_member_links() RETURNS trigger LANGUAGE plpgsql AS $links$
+DECLARE recipient uuid;
+BEGIN
+  SELECT member INTO recipient FROM app_member WHERE dream=OLD.dream_id AND account=OLD.traveler_id;
+  UPDATE managed_file_permission p SET revision=revision+1,
+    linked=CASE WHEN a.traveler_id=OLD.traveler_id THEN NULL ELSE linked END,
+    ceiling=CASE WHEN a.traveler_id=OLD.traveler_id THEN '{}' ELSE array_remove(ceiling,recipient) END,
+    independent=CASE WHEN a.traveler_id=OLD.traveler_id THEN '{}' ELSE array_remove(independent,recipient) END
+  FROM attachment a WHERE a.dream_id=OLD.dream_id AND a.id=p.file_id
+    AND (a.traveler_id=OLD.traveler_id OR recipient=ANY(p.independent) OR recipient=ANY(p.ceiling));
+  RETURN OLD;
+END $links$;
+DROP TRIGGER IF EXISTS deleted_member_links ON grants_v2;
+CREATE TRIGGER deleted_member_links AFTER DELETE ON grants_v2 FOR EACH ROW WHEN (OLD.cap='open')
+ EXECUTE FUNCTION drop_member_links();
 COMMIT;

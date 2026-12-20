@@ -17,12 +17,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { exerciseFiles } from "./check-files.mjs";
 import { testPort } from "./transfer/test-port.mjs";
+import { agreement, readyAccounts, verifyLegal, verifyRights } from "./verify-legal.mjs";
 import { fixtureSource, sourceFixture } from "./verify-source.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
 const binaries = resolve(process.argv[2]);
 const children = [];
+const load = process.argv[3] === "--load";
 const preview = process.argv[3] === "--preview";
 const selected = preview ? (process.argv[4] ?? "traveler") : "traveler";
 // Interactive preview advertises fixed callbacks. In verification runs
@@ -186,13 +188,28 @@ async function rpc(
   subject = "alice",
   key = keys[product],
   pushSession = undefined,
+  interactive = false,
+  sequence = undefined,
 ) {
+  const legalSequence =
+    sequence ??
+    (pushSession && !interactive
+      ? (
+          await db.query(
+            "SELECT e.sequence::text AS id FROM legal_event e JOIN traveler a ON a.id=e.account WHERE a.subject=$1 AND e.issue=(SELECT digest FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1) AND e.purpose='' AND e.action='accepted' ORDER BY e.sequence DESC LIMIT 1",
+            [subject],
+          )
+        ).rows.map((row) => Number(row.id))[0]
+      : undefined);
   const r = await fetch(`${hotel}/v2`, {
+    ...(load ? { signal: AbortSignal.timeout(15000) } : {}),
     method: "POST",
     headers: { "Content-Type": "application/json", "x-hotel-key": key },
     body: JSON.stringify({
       subject,
+      interactive,
       pushSession,
+      legalSequence,
       visitExpires: Math.floor(Date.now() / 1000) + 3600,
       authenticated: Math.floor(Date.now() / 1000),
       command,
@@ -205,7 +222,7 @@ async function rpc(
   assert.ok([status].flat().includes(r.status), `${command} ${r.status} ${JSON.stringify(value)}`);
   return value;
 }
-try {
+async function runSuite() {
   await db.connect();
   const schema = `it_${randomBytes(8).toString("hex")}`;
   await db.query(`CREATE SCHEMA ${schema}`);
@@ -256,10 +273,12 @@ try {
   await db.query(
     "insert into traveler(subject,name,operator,creator) values ('alice','旅者',true,true),('bob','Bob',false,false)",
   );
+  const legal = agreement(await verifyLegal({ db, rpc }));
+  await readyAccounts(db, false);
   await rpc("me", {}, "admin", 403, "bob");
   await rpc("me", {}, "admin", 403, "alice", keys.traveler);
   await rpc("storage", {}, "traveler", 403);
-  if (!preview) {
+  if (!preview && !load) {
     const { verifyTrust } = await import("./check-devices.mjs");
     await verifyTrust({ rpc, db, instance, binaries, database: url.href });
   }
@@ -299,6 +318,9 @@ try {
     builder.privateKey,
   );
   await db.query("update edition set signature=$1 where dream_id=$2", [signature, dream]);
+  await verifyLegal({ db, rpc, scope: { dream, digest } });
+  await readyAccounts(db);
+  if (!preview) await verifyRights({ db, rpc, dream });
   assert.equal((await rpc("forgeState", {}, "studio")).publicGitOrigin, registry.origin);
   for (const [mode, expected] of [
     ["hidden", 502],
@@ -351,6 +373,11 @@ try {
   await rpc("open", { ...data, protocolVersion: 3 }, "traveler", 409);
   assert.deepEqual((await rpc("open", data)).result, manifest);
   assert.equal((await rpc("catalog"))[0].online, 1);
+  if (load) {
+    const { verifyLoad } = await import("./verify-load.mjs");
+    await verifyLoad({ tier: process.argv[4], db, rpc, root, data, pid: children[0].pid });
+    return;
+  }
   await rpc("revoke", { dream, cap: "open" });
   await rpc("open", data, "traveler", 403);
   await rpc("read", data, "traveler", 403);
@@ -866,7 +893,7 @@ try {
       fetch(`${app}/client/${cmd}`, {
         method: "POST",
         headers: { cookie, origin, "x-daydream": "4", "content-type": "application/json" },
-        body: JSON.stringify({ command: "me", subject: "bob" }),
+        body: JSON.stringify({ command: "me", subject: "bob", legal }),
       });
     assert.equal((await post("login", "", "https://other.invalid")).status, 403);
     assert.equal((await post("login?mode=internal")).status, 403);
@@ -890,6 +917,7 @@ try {
       fetch(`${app}/client/login`, {
         method: "POST",
         headers: { origin: app, "x-daydream": "4", "x-loopback-port": port },
+        body: JSON.stringify({ legal }),
       });
     assert.equal((await native("80")).status, 400);
     const options = new URL((await (await native("50001")).json()).authorize).searchParams;
@@ -1024,7 +1052,7 @@ try {
       const first = await invoke(
         `login?mode=${mode}`,
         local ? { "x-loopback-port": "54321" } : {},
-        { cloudPrivacy: true },
+        { cloudPrivacy: true, legal },
       );
       assert.equal(first.status, 200);
       const resume = () =>
@@ -1083,10 +1111,44 @@ try {
       "Cloud login: external and isolated, replay, forged client fields, cold native restore, revoke and logout OK",
     );
     assert.equal((await post("rpc", session)).status, 401);
+    const oldNative = await enter("internal", "accept", true);
+    const sessions = [oldNative, interactive, separate, absent];
+    const refused = async () => {
+      const statuses = await Promise.all(
+        sessions.map(
+          async ({ headers }) =>
+            (await invoke("rpc", headers, { command: "me", data: { legal, legalSequence: 1 } }))
+              .status,
+        ),
+      );
+      assert.deepEqual(
+        statuses,
+        sessions.map(() => 401),
+      );
+    };
+    assert.equal(
+      (
+        await invoke("rpc", interactive.headers, {
+          command: "legalWithdraw",
+          data: { issue: legal.issue },
+        })
+      ).status,
+      200,
+    );
+    await refused();
+    const current = await enter("external", "skip");
+    await refused();
+    assert.equal((await current.account()).loginChoices.cloudPrivacy, false);
+    console.log(
+      "New consent after withdrawal cannot revive native or web sessions through the client backend",
+    );
     console.log(
       "OIDC test issuer: S256, session, callback replay, cross-origin rejection and logout OK",
     );
   }
+}
+try {
+  await runSuite();
 } finally {
   registry.close();
   connectors?.close();

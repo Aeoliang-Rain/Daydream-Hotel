@@ -99,6 +99,47 @@ test("assemble both frontends and a Rust module, verify every body and the lock"
   await assert.rejects(verifyProgram(pkg, report.packageManifestDigest), /LAYER_DIGEST_MISMATCH/);
 });
 
+test("only a declared module, source, action and operation may request a host service", async () => {
+  const dir = fileURLToPath(new URL("../examples/compass/", import.meta.url));
+  const { pkg, report } = await compileProject(dir, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${dir}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
+  await verifyProgram(pkg, report.packageManifestDigest);
+  for (const mutate of [
+    (m) => {
+      m.layers.compass.services[1].scope = "other";
+    },
+    (m) => {
+      m.layers.compass.services[0].operation = "admin";
+    },
+    (m) => {
+      m.layers.compass.services[0].purpose = "   ";
+    },
+    (m) => {
+      m.layers.compass.services[0].source = "alternative";
+    },
+    (m) => {
+      m.layers.compass.services[0].action = "compute.step";
+    },
+    (m) => {
+      m.layers.compass.services.push(m.layers.compass.services[0]);
+    },
+    (m) => {
+      m.layers.main.secure = [];
+    },
+    (m) => {
+      m.actions[0].audience.push("ai");
+    },
+    (m) => {
+      m.connections[0].layers = ["other"];
+    },
+  ]) {
+    const bad = structuredClone(pkg);
+    mutate(bad);
+    await assert.rejects(verifyProgram(bad, report.packageManifestDigest), /INVALID_MODULE_ACCESS/);
+  }
+});
+
 test("pulse binds the media processor to the signed local action and UI", async () => {
   const dir = fileURLToPath(new URL("../examples/pulse/", import.meta.url));
   const { pkg, report } = await compileProject(dir, web("esbuild"));

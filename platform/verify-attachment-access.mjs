@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { randomUUID as uuid } from "node:crypto";
+
+export async function verifyAttachmentAccess({
+  db,
+  ctx,
+  external,
+  open,
+  poll,
+  read,
+  decide,
+  session,
+  hash,
+  rpc,
+}) {
+  const alice = (await open(external)).run;
+  const bob = session();
+  await bob.send("me", {}, 200, "bob", { interactive: true });
+  const other = (await bob.send("startPrivacyRun", { ...ctx, source: "main" }, 200, "bob")).run;
+  const asOwner = (operation, status = 200) => poll(read(alice, "photos", operation), status);
+  const asGuest = (operation, status = 200, resource = "photos") =>
+    bob.send("privacyRead", read(other, resource, operation), status, "bob");
+  const member = (
+    await db.query(
+      "SELECT m.member FROM app_member m JOIN traveler t ON m.account=t.id WHERE m.dream=$1 AND t.subject='bob'",
+      [ctx.dream],
+    )
+  ).rows[0].member;
+  const record = (operation, subject = "alice") =>
+    rpc("records", { ...ctx, resource: "albums", operation }, "traveler", 200, subject);
+  const commit = async (action) =>
+    (await record({ kind: "commit", request: uuid(), actions: [{ table: "moments", ...action }] }))
+      .changes[0];
+  let moment = await commit({ kind: "create", values: { title: "Sunrise" } });
+  const grant = async (readers) => {
+    moment = await commit({ kind: "share", ...moment, readers, writers: [] });
+  };
+  const visible = async () =>
+    (await record({ kind: "list", selection: { table: "moments" } }, "bob")).rows.length;
+  const bytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  async function upload() {
+    const request = uuid();
+    const {
+      value: { id },
+    } = await asOwner({
+      command: "fileBegin",
+      request,
+      bytes: bytes.length,
+      kind: "image/png",
+      name: "travel.png",
+      checksum: hash(hash(bytes)),
+    });
+    await asOwner({
+      command: "filePart",
+      request,
+      id,
+      part: 0,
+      data: bytes.toString("base64"),
+      sha256: hash(bytes),
+    });
+    await asOwner({ command: "fileCommit", request, id });
+    return id;
+  }
+  const point = (await rpc("checkpoint", {}, "admin")).point;
+  const inherited = await upload();
+  const independent = await upload();
+  const initial = { command: "filePolicy", id: inherited };
+  const preflight = read(alice, "photos", initial);
+  await decide(await poll(preflight), "running");
+  assert.deepEqual((await poll(preflight)).value, {
+    revision: 0,
+    name: "travel.png",
+    independent: [],
+    linked: null,
+    ceiling: [],
+  });
+  const readFile = (id, variant = "original") => ({ command: "fileRead", id, variant, part: 0 });
+  const gate = read(other, "photos", { command: "fileList" });
+  const request = await bob.send("privacyRead", gate, 200, "bob");
+  assert.equal(request.state, "pending");
+  assert.equal(request.value, undefined);
+  await decide(request, "running", bob.cookie);
+  const listing = await bob.send("privacyRead", gate, 200, "bob");
+  assert.ok(!JSON.stringify(listing).includes(inherited));
+  await asGuest(readFile(inherited), 404);
+  const share = (id, revision, direct = [], ceiling = [], linked = moment.id) => ({
+    command: "fileShare",
+    id,
+    revision,
+    independent: direct,
+    ceiling,
+    linked,
+  });
+  await asOwner(share(inherited, 0, [uuid()]), 403);
+  await asOwner(share(inherited, 0, [], [member], uuid()), 404);
+  await asOwner(share(inherited, 0, [], [member]));
+  await asOwner(share(inherited, 0, [member]), 409);
+  await asGuest(readFile(inherited), 404);
+  assert.equal(await visible(), 0);
+  await grant([member]);
+  assert.equal(await visible(), 1);
+  await asOwner(share(independent, 0));
+  await asGuest(readFile(independent), 404);
+  await asOwner(share(independent, 1, [member]));
+  const account = (await db.query("SELECT id FROM traveler WHERE subject='bob'")).rows[0].id;
+  const report = () =>
+    rpc("fileStorage", { dream: ctx.dream, traveler: account, role: "recipient" }, "admin");
+  const coverage = await report();
+  assert.equal(coverage.files, 2);
+  assert.equal(coverage.references, 4);
+  const inspect = () =>
+    rpc("inspect", { dream: ctx.dream, point, scope: "dream", confirmScope: "dream" }, "admin");
+  const before = await inspect();
+  assert.equal(before.conflicts.length, 1);
+  assert.equal(before.conflicts[0].affected, 2);
+  assert.deepEqual(before.conflicts[0].related, [account]);
+  const variants = ["original", "thumbnail", "preview"];
+  for (const variant of variants) {
+    const own = (await asOwner(readFile(inherited, variant))).value;
+    assert.equal((await asGuest(readFile(inherited, variant))).value.sha256, own.sha256);
+    assert.equal((await asGuest(readFile(independent, variant))).value.sha256, own.sha256);
+  }
+  await asGuest(initial, 404);
+  await asGuest(share(inherited, 1, [member]), 404);
+  await asGuest({ command: "fileDelete", id: inherited, request: uuid() }, 403);
+  const wrong = read(other, "ids", readFile(inherited, "preview"));
+  const otherGate = await bob.send("privacyRead", wrong, 200, "bob");
+  assert.equal(otherGate.state, "pending");
+  await decide(otherGate, "once", bob.cookie);
+  await bob.send("privacyRead", wrong, 404, "bob");
+  await grant([]);
+  assert.equal(await visible(), 0);
+  assert.equal((await report()).files, 1);
+  assert.notEqual((await inspect()).plan, before.plan);
+  for (const variant of variants) {
+    await asGuest(readFile(inherited, variant), 404);
+    assert.ok((await asGuest(readFile(independent, variant))).value.data);
+  }
+  await grant([member]);
+  await asOwner(share(inherited, 1, [], [], null));
+  await asGuest(readFile(inherited), 404);
+  await asOwner(share(inherited, 2, [], [member]));
+  await commit({ kind: "delete", ...moment });
+  await asGuest(readFile(inherited, "preview"), 404);
+  assert.equal((await asOwner(initial)).value.linked, null);
+  assert.ok((await asGuest(readFile(independent))).value.data);
+  await asOwner(share(independent, 3, [], [], null));
+  await asGuest(readFile(independent), 404);
+  assert.equal((await report()).files, 0);
+  await external.send("endPrivacyRun", { ...ctx, run: alice });
+  await bob.send("endPrivacyRun", { ...ctx, run: other }, 200, "bob");
+  console.log(
+    "Attachments: explicit owner ceiling, unlink, independent access, stale writes, storage report and recovery conflicts, recipient limits, record revoke and deletion, folder isolation, both preview sizes and original OK",
+  );
+}

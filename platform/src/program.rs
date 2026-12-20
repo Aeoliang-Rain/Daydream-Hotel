@@ -52,6 +52,8 @@ struct Layer {
     secure: Vec<String>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    services: Vec<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -271,6 +273,8 @@ struct Package {
     #[serde(default)]
     clipboard:Vec<crate::clipboard::Declaration>,
     #[serde(default)]
+    members:Vec<crate::members::Declaration>,
+    #[serde(default)]
     location:Vec<crate::location::Declaration>,
     #[serde(default)]
     capture:Vec<crate::capture::Declaration>,
@@ -295,8 +299,7 @@ impl Package {
         crate::hotel::studio_data::validate_rules(&self.data_migrations)?;
         let count = |role: &str| self.layers.values().filter(|l| l.role == role).count();
         require(
-            count("local") <= 1
-                && count("cloud") <= 1
+            count("cloud") <= 1
                 && match &self.default_frontend {
                     Some(k) => self.layers.get(k).is_some_and(|l| l.role == "frontend"),
                     None => count("frontend") == 0,
@@ -322,6 +325,7 @@ impl Package {
                         && options(&layer.secure, &["read", "send", "media", "members"])
                         && layer.secure.iter().any(|s| matches!(s.as_str(), "read" | "send"))
                         && (!layer.secure.iter().any(|s| s=="members") || layer.secure.iter().any(|s| s=="send"))))
+                    && layer.services.len() <= 64
                     && layer.label.as_deref().is_none_or(|s| label(s, 96))
                     && layer.interface > 0
                     && layer.version.len() <= 48
@@ -361,7 +365,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("compute.") && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("compute.") && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("members.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -371,7 +375,7 @@ impl Package {
                             l.role=="frontend" && self.default_frontend.as_ref()==Some(&a.layer) &&
                             a.audience==["dream"] && a.risk=="low" && a.side_effect=="none" &&
                             l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty() && l.requires.is_empty() &&
-                            self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.resources.is_empty()
+                            self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.members.is_empty() && self.resources.is_empty()
                         } else {l.role!="frontend"})
                     && options(&a.audience, &["ui", "ai", "dream", "local"])
                     && matches!(
@@ -475,6 +479,8 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     crate::network::validate(&data)?;
     crate::push::validate(&data)?;
     crate::clipboard::validate(&data)?;
+    crate::members::validate(&data)?;
+    crate::device_runtime::module_calls::validate(&data).map_err(|_| Fault(400,"INVALID_MODULE_ACCESS"))?;
     crate::location::validate(&data)?;
     crate::capture::validate(&data)?;
     Ok(data)
@@ -514,6 +520,33 @@ mod tests {
     }
     fn check(m: &Value) -> Res<Value> {
         compile(&serde_json::to_vec(m).unwrap())
+    }
+    #[test]
+    fn service_rules_are_checked_before_signing() {
+        let mut m = compile(include_bytes!("../examples/compass/dream.json")).unwrap();
+        let services=&mut m["layers"]["compass"]["services"];
+        services[0]["operation"]=json!("admin.configure");
+        assert_eq!(check(&m).unwrap_err().1,"INVALID_MODULE_ACCESS");
+    }
+    #[test]
+    fn independent_local_modules_are_signed_and_never_share_an_implicit_journal() {
+        let mut m = compile(include_bytes!("../examples/notes/dream.json")).unwrap();
+        let pulse = compile(include_bytes!("../examples/pulse/dream.json")).unwrap();
+        m["layers"]["meter"] = pulse["layers"]["meter"].clone();
+        m["layers"]["main"]["requires"]["meter"] = json!(1);
+        m["layers"]["main"]["allow"].as_array_mut().unwrap().push(json!("meter.packet"));
+        m["actions"].as_array_mut().unwrap().push(pulse["actions"][0].clone());
+        assert!(check(&m).is_err());
+        m["requirements"].as_object_mut().unwrap().remove("localState");
+        m["resources"] = json!([]);
+        m["capture"] = pulse["capture"].clone();
+        let valid = check(&m).unwrap();
+        assert_eq!(valid["layers"]["meter"]["sha256"], pulse["layers"]["meter"]["sha256"]);
+        m["capture"][0]["processor"]["layer"] = json!("notebook");
+        assert!(check(&m).is_err());
+        m["capture"] = pulse["capture"].clone();
+        m["layers"]["meter"]["body"] = m["layers"]["notebook"]["body"].clone();
+        assert_eq!(check(&m).unwrap_err().1, "LAYER_DIGEST_MISMATCH");
     }
     #[test]
     fn frontend_only_project_requires_owner_storage_without_compute() {

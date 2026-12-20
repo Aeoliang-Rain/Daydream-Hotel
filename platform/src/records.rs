@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
+pub(crate) mod attachment_access;
 mod mutation;
 pub(crate) use mutation::Merge;
 mod read;
@@ -162,6 +163,23 @@ fn valid_modes(modes: &[String]) -> bool {
 
 pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value) -> Res<Value> {
     let mut current = settings(t).await?;
+    if let Some(draft) = d.get("draft") {
+        if cmd != "recordPolicy" || d.get("modes").is_some() {
+            return Err(BAD);
+        }
+        let private = d["private"].as_bool().ok_or(BAD)?;
+        let shape = Schema::parse(draft, private)?;
+        let mut tables = BTreeMap::new();
+        for (name, table) in shape.tables {
+            if !current.modes.iter().any(|m| m == table.mode.name()) {
+                return Err(Fault(409, "TABLE_MODE_DISABLED"));
+            }
+            tables.insert(name, table.mode.name());
+        }
+        // Validation is advisory. Only a signed release can create tables
+        // and it must independently recheck the policy inside its transaction.
+        return Ok(json!({"revision":current.revision,"tables":tables}));
+    }
     let mut admin = false;
     if cmd == "setRecordPolicy" || d.get("modes").is_some() {
         t.query_opt(
@@ -187,7 +205,8 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value)
         .await?
         .get(0);
     if cmd == "recordPolicy" {
-        let rows=t.query("SELECT dream,resource,modes,tables FROM managed_contract WHERE NOT (modes <@ $1::text[]) ORDER BY dream,resource LIMIT 100",&[&modes]).await?;
+        let offset = d.get("offset").map_or(Some(0), Value::as_i64).filter(|n| *n >= 0 && *n <= affected).ok_or(BAD)?;
+        let rows=t.query("SELECT dream,resource,modes,tables FROM managed_contract WHERE NOT (modes <@ $1::text[]) ORDER BY dream,resource LIMIT 100 OFFSET $2",&[&modes,&offset]).await?;
         let mut result = json!(current);
         result["affected"] = json!(affected);
         result["databases"]=json!(rows.iter().map(|r|json!({"dream":r.get::<_,Uuid>(0),"resource":r.get::<_,String>(1),"modes":r.get::<_,Vec<String>>(2),"tables":r.get::<_,Value>(3)})).collect::<Vec<_>>());

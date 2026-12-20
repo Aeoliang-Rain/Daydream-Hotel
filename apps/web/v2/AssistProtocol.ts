@@ -106,6 +106,7 @@ export function localDisplay(p: Program) {
     !p.connections?.length &&
     !p.capture?.length &&
     !p.location?.length &&
+    !p.members?.length &&
     !p.clipboard?.length &&
     !(
       "notifications" in p &&

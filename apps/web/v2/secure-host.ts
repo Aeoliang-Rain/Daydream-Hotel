@@ -23,6 +23,7 @@ type Item = Summary & {
 };
 type Delivery = { grants: unknown[]; context: Context; packet: { clientMsgId: string } };
 export type Prompt =
+  | import("./AttachmentAccess").AttachmentPrompt
   | import("./StorageFiles").StoragePrompt
   | { kind: "authorize"; purpose: string; rooms: Room[]; access: Access; direct: boolean }
   | { kind: "invite" | "remove"; member: string; session: string }

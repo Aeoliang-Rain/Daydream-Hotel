@@ -1,6 +1,7 @@
 import { Button, Spinner } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
+import { type Policy, PolicyView, type Receipt } from "./LegalView";
 import { LoginTool } from "./LoginTool";
 import { native, post, rpc, windowsClient } from "./connection";
 
@@ -10,14 +11,19 @@ export function methods(v: unknown): Method[] {
   return Array.from(new Set(v.filter((s): s is Method => s === "internal" || s === "external")));
 }
 export function LoginMethods({
+  policy,
   available,
   onChange,
   reset,
 }: {
+  policy?: Policy;
   available: Method[];
   onChange: (a: Account) => void;
   reset: () => void;
 }) {
+  const [accepted, accept] = useState<Receipt>();
+  const legal = policy && accepted?.issue === policy.digest ? accepted : undefined;
+  const ready = !!legal || (!policy && import.meta.env.VITE_PRODUCT === "admin");
   const [progress, set] = useState<{ mode: Method; link?: string }>();
   const [busy, wait] = useState(false);
   const [pairing, select] = useState<string>();
@@ -78,12 +84,16 @@ export function LoginMethods({
     };
   }, [progress, onChange]);
   async function begin(mode: Method) {
-    if (busy) return;
+    if (busy || !ready) return;
     fail("");
     wait(true);
     select(undefined);
     try {
-      const response = await post(native ? "login" : `login?mode=${mode}`, { mode, pairing });
+      const response = await post(native ? "login" : `login?mode=${mode}`, {
+        mode,
+        pairing,
+        legal,
+      });
       if (response.mode !== mode) throw Error("METHOD");
       if (response.opened && native) {
         set({ mode });
@@ -126,14 +136,37 @@ export function LoginMethods({
     );
   return (
     <div className="stack">
-      {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}
-      {windowsClient && available.length > 0 && import.meta.env.VITE_PRODUCT === "traveler" && (
-        <LoginTool pairing={pairing} select={select} busy={busy} />
+      {policy ? (
+        <PolicyView
+          key={policy.digest}
+          policy={policy}
+          busy={busy}
+          confirmed={!!legal}
+          review={accept}
+        />
+      ) : (
+        <output>
+          {ready
+            ? "酒店尚未发布条款，仅管理员可以登录配置。"
+            : "酒店尚未发布条款，目前无法注册或登录。"}
+        </output>
       )}
+      {legal && (
+        <Button disabled={busy} onClick={() => accept(undefined)}>
+          取消接受，暂不登录
+        </Button>
+      )}
+      {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}
+      {ready &&
+        windowsClient &&
+        available.length > 0 &&
+        import.meta.env.VITE_PRODUCT === "traveler" && (
+          <LoginTool pairing={pairing} select={select} busy={busy} />
+        )}
       {available.map((m, i) => (
         <Button
           key={m}
-          disabled={busy || !!error}
+          disabled={!ready || busy || !!error}
           size="large"
           appearance={i === 0 ? "primary" : "secondary"}
           onClick={() => begin(m)}
@@ -143,7 +176,7 @@ export function LoginMethods({
       ))}
       {busy && <Spinner label="正在请求登录" />}
       {error && <p role="alert">{error}</p>}
-      {(native || error || !available.length) && (
+      {(native || error || !available.length || !ready) && (
         <Button disabled={busy} onClick={cancel}>
           重新连接
         </Button>

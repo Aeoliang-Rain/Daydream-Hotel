@@ -44,7 +44,9 @@ def run(b):
         # The non-production issuer listens only on loopback HTTP. Use the real
         # login endpoint directly so the production HTTPS-only UI stays intact.
         p.evaluate("""async()=>{
-          const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:'{}'});
+          const {legal:s}=await(await fetch('/client/info')).json();
+           const legal={issue:s.digest,informed:s.privacyDigest,accepted:s.agreementDigest};
+           const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:JSON.stringify({legal})});
           if(!r.ok)throw Error("login");
           const u=new URL((await r.json()).authorize);
           if(u.origin!=='http://127.0.0.1:48542')throw Error("issuer");
@@ -183,7 +185,9 @@ def run(b):
             # The non-production issuer listens only on loopback HTTP. Use the real
             # login endpoint directly so the production HTTPS-only UI stays intact.
             q.evaluate("""async()=>{
-              const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:'{}'});
+              const {legal:s}=await(await fetch('/client/info')).json();
+           const legal={issue:s.digest,informed:s.privacyDigest,accepted:s.agreementDigest};
+           const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:JSON.stringify({legal})});
               if(!r.ok)throw Error("login");
               const u=new URL((await r.json()).authorize);
               if(u.origin!=='http://127.0.0.1:48542')throw Error("issuer");

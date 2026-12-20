@@ -117,7 +117,12 @@ export interface RecordPolicy {
 export function recordAdministration(call: Transport) {
   return {
     settings: () => call<RecordPolicy>("recordPolicy"),
-    preview: (modes: TableMode[]) =>
+    draft: (draft: RecordSchema, privateData = false) =>
+      call<{ revision: number; tables: Record<string, TableMode> }>("recordPolicy", {
+        draft,
+        private: privateData,
+      }),
+    preview: (modes: TableMode[], offset = 0) =>
       call<
         RecordPolicy & {
           affected: number;
@@ -128,7 +133,7 @@ export function recordAdministration(call: Transport) {
             tables: Record<string, TableMode>;
           }[];
         }
-      >("recordPolicy", { modes }),
+      >("recordPolicy", { modes, offset }),
     save: (policy: RecordPolicy, confirmAffected?: number) =>
       call<RecordPolicy>("setRecordPolicy", { ...policy, confirmAffected }),
   };

@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
 import { exerciseFiles } from "../check-files.mjs";
+import { readyAccounts } from "../verify-legal.mjs";
 import { sourceFixture } from "../verify-source.mjs";
 import { testPort } from "./test-port.mjs";
 const url = new URL(process.env.TRANSFER_TEST_URL);
@@ -30,7 +31,8 @@ url.pathname = `/${name}`;
 const db = new pg.Client({ connectionString: url.href });
 await db.connect();
 const instance = uuid();
-const dataTest = process.env.TRANSFER_STUDIO_DATA === "1";
+const memberTest = process.env.TRANSFER_MEMBERS === "1";
+const dataTest = memberTest || process.env.TRANSFER_STUDIO_DATA === "1";
 const registry = dataTest ? await sourceFixture(db) : undefined;
 const dataKey = randomBytes(32).toString("base64url");
 const keys = Object.fromEntries(
@@ -149,11 +151,29 @@ async function run() {
   await db.query(
     "INSERT INTO traveler(subject,name,operator,creator) VALUES ('alice','A',true,true),('bob','B',false,false),('carol','C',false,true)",
   );
+  await readyAccounts(db);
   const alice = (await rpc("me")).id;
   const bob = (await rpc("me", {}, "traveler", 200, "bob")).id;
   const carol = (await rpc("me", {}, "studio", 200, "carol")).id;
   if (dataTest) {
     await registry.setup();
+    if (memberTest) {
+      const { verifyMembers } = await import("./check-members.mjs");
+      await verifyMembers({
+        db,
+        rpc,
+        studio,
+        admin,
+        instance,
+        alice,
+        bob,
+        carol,
+        builder,
+        start,
+        stop,
+      });
+      return;
+    }
     const { verifyStudio } = await import("./check-studio-data.mjs");
     await verifyStudio({
       registry,

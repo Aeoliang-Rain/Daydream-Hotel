@@ -42,7 +42,7 @@ enum Job {
 }
 struct Progress {
     job: Job,
-    catalog: Option<Inventory>,
+    catalog: Option<Arc<Inventory>>,
     acknowledged: bool,
 }
 struct Endpoint {
@@ -52,6 +52,10 @@ struct Endpoint {
     operation: Option<service::Config>,
     authority: [u8; 32],
     status: Mutex<Progress>,
+    // Index installation and job start are exclusive. Independent blocks
+    // can be persisted concurrently, with a bounded number held in memory.
+    writes: Arc<tokio::sync::RwLock<()>>,
+    stripes: [Mutex<()>; 64],
     root: PathBuf,
     key: [u8; 32],
     ticket_hash: String,
@@ -181,7 +185,7 @@ impl Endpoint {
                     let next = if endpoint.restore() {
                         None
                     } else {
-                        Some(endpoint.load()?)
+                        Some(Arc::new(endpoint.load()?))
                     };
                     endpoint.gate.check()?;
                     Ok((summary, next))
@@ -247,7 +251,7 @@ impl Endpoint {
                 )?;
                 create_dir(&self.root)?;
                 create_dir(&i.blocks)?;
-                state.catalog = Some(i);
+                state.catalog = Some(Arc::new(i));
             }
             let i = state.catalog.as_ref().ok_or(BAD)?;
             let mut received = Vec::new();
@@ -259,11 +263,18 @@ impl Endpoint {
             return Ok(json!({"received":received}));
         }
         let id = path.strip_prefix("/v1/blocks/").ok_or(BAD)?;
-        let i = state.catalog.as_ref().ok_or(BAD)?;
+        let i = state.catalog.clone().ok_or(BAD)?;
+        drop(state);
         require(
             i.index.blocks.get(id) == Some(&data.len()) && digest(data) == id,
             INTEGRITY,
         )?;
+        // Repeated delivery of a block must observe the complete, synced
+        // file. Select a stripe only after validating its exact digest.
+        let stripe =
+            u8::from_str_radix(&id[..2], 16).map_err(|_| BAD)? as usize % self.stripes.len();
+        let _guard = self.stripes[stripe].lock().map_err(|_| IO)?;
+        self.gate.check()?;
         let p = i.blocks.join(id);
         if !p.try_exists().map_err(|_| IO)? {
             save(&p, data)?;
@@ -291,19 +302,38 @@ impl Endpoint {
             state.acknowledged = true;
             StatusCode::NO_CONTENT.into_response()
         } else if method == Method::POST && path == "/v1/start" && self.operation.is_some() {
+            let _finished = self.writes.write().await;
+            self.gate.check()?;
             self.start()?;
             axum::Json(self.progress()?).into_response()
         } else if method == Method::PUT && self.restore() {
-            let limit = if path == "/v1/index" {
-                archive::LIMIT
+            if path == "/v1/index" {
+                let _exclusive = self.writes.write().await;
+                let bytes =
+                    tokio::time::timeout(Duration::from_secs(60), to_bytes(body, archive::LIMIT))
+                        .await
+                        .map_err(|_| IO)?
+                        .map_err(|_| BAD)?;
+                axum::Json(self.put(path, &bytes)?).into_response()
             } else {
-                1024 * 1024 + 33
-            };
-            let b = tokio::time::timeout(Duration::from_secs(60), to_bytes(body, limit))
+                let lane = self.writes.clone().read_owned().await;
+                let data =
+                    tokio::time::timeout(Duration::from_secs(60), to_bytes(body, 1024 * 1024 + 33))
+                        .await
+                        .map_err(|_| IO)?
+                        .map_err(|_| BAD)?;
+                let endpoint = Arc::clone(self);
+                let path = path.to_owned();
+                // Keep the lane through fsync and read-back even if the peer
+                // disconnects. Neither start nor a retried index may race it.
+                let reply = tokio::task::spawn_blocking(move || {
+                    let _held = lane;
+                    endpoint.put(&path, &data)
+                })
                 .await
-                .map_err(|_| IO)?
-                .map_err(|_| BAD)?;
-            axum::Json(self.put(path, &b)?).into_response()
+                .map_err(|_| IO)??;
+                axum::Json(reply).into_response()
+            }
         } else {
             require(method == Method::GET && !self.restore(), FORBIDDEN)?;
             let state = self.status.lock().map_err(|_| IO)?;
@@ -400,6 +430,8 @@ pub async fn serve(path: PathBuf) -> Result<Value> {
         operation,
         ticket_hash: cfg.ticket_hash,
         seen: Mutex::new(BTreeMap::new()),
+        writes: Arc::new(tokio::sync::RwLock::with_max_readers((), 8)),
+        stripes: std::array::from_fn(|_| Mutex::new(())),
         db,
         status: Mutex::new(Progress {
             job: Job::Waiting,
@@ -412,7 +444,7 @@ pub async fn serve(path: PathBuf) -> Result<Value> {
         let i = endpoint.load()?;
         endpoint.status = Mutex::new(Progress {
             job: Job::Finished(Ok(i.index.summary())),
-            catalog: Some(i),
+            catalog: Some(Arc::new(i)),
             acknowledged: false,
         });
     }

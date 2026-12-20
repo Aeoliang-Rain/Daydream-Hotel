@@ -86,6 +86,7 @@ export type FunctionDefinition =
   | ConnectorSpec
   | { operation: "daily"; resource: string; amount: number }
   | { operation: "merge"; resource: string; table: string; fields: string[] }
+  | { operation: "readOwn"; resource: string; key: string }
   | { operation: "compute" };
 export interface FunctionPolicy {
   revision: number;

@@ -179,9 +179,14 @@ mod local_objects;
 type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
 #[derive(Clone, Default)]
 pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>, Arc<Mutex<delegated::Peers>>);
+struct LocalModule {
+    machine: Machine,
+    state: Value,
+    revision: u64,
+}
 struct Running {
     _capacity: OwnedSemaphorePermit,
-    machine: Option<Machine>,
+    modules: BTreeMap<String, LocalModule>,
     tasks: computation::Tasks,
     choices: BTreeSet<String>,
     objects: Option<Arc<dyn Journal>>,
@@ -194,13 +199,10 @@ struct Running {
     protected: Option<Value>,
     running: bool,
     package: Value,
-    module: String,
     host_sdk: String,
     hash: String,
     epoch: i64,
     selected: String,
-    state: Value,
-    revision: u64,
     checked: Instant,
     rates: BTreeMap<String, (Instant, u64)>,
     history: VecDeque<(Uuid, String, Value)>,
@@ -218,11 +220,13 @@ impl Running {
         } else {
             None
         };
-        let (machine, module) = if let Some((id, layer)) = meta["layers"]
+        module_calls::validate(&meta)?;
+        let mut modules = BTreeMap::new();
+        for (id, layer) in meta["layers"]
             .as_object()
             .ok_or(INVALID)?
             .iter()
-            .find(|(_, v)| v["role"] == "local")
+            .filter(|(_, v)| v["role"] == "local")
         {
             if layer["kind"] != "wasm" {
                 return Err("UNSUPPORTED_MODULE");
@@ -233,18 +237,20 @@ impl Running {
             if layer["sha256"] != digest(&code) {
                 return Err("INVALID_PACKAGE");
             }
-            (
-                Some(Machine::compile(
-                    &code,
-                    meta["requirements"]["memoryMiB"].as_u64().ok_or(INVALID)?,
-                )?),
-                id.clone(),
-            )
-        } else if objects.is_some() {
-            (None, String::new())
-        } else {
+            if modules.len() >= 10 {
+                return Err("SESSION_LIMIT");
+            }
+            let machine = Machine::compile(
+                &code,
+                meta["requirements"]["memoryMiB"].as_u64().ok_or(INVALID)?,
+            )?;
+            modules.insert(id.clone(), LocalModule { machine, state: json!({}), revision: 0 });
+        }
+        if (modules.is_empty() && objects.is_none())
+            || (meta["requirements"]["localState"].is_string() && modules.len() != 1)
+        {
             return Err(INVALID);
-        };
+        }
         let hash = text(body, "digest")?.to_owned();
         let epoch = body["epoch"].as_i64().ok_or(INVALID)?;
         let mut protected = None;
@@ -298,9 +304,14 @@ impl Running {
             } else {
                 (None, 0, json!({}))
             };
+        if journal.is_some() {
+            let module = modules.values_mut().next().ok_or(INVALID)?;
+            module.state = state;
+            module.revision = revision;
+        }
         Ok(Self {
             _capacity: capacity,
-            machine,
+            modules,
             objects,
             transfer: None,
             tasks: computation::Tasks::new(&body["computeLimits"]),
@@ -309,7 +320,6 @@ impl Running {
             session: key(),
             owner: key(),
             channel: key(),
-            module,
             host_sdk: text(body, "hostSdkVersion")?.to_string(),
             package: meta,
             hash,
@@ -318,8 +328,6 @@ impl Running {
             journal,
             protected,
             running: false,
-            state,
-            revision,
             checked: Instant::now(),
             rates: BTreeMap::new(),
             history: VecDeque::new(),
@@ -327,11 +335,12 @@ impl Running {
     }
     fn permitted(&self, a: &Value) -> bool {
         let f = &self.package["layers"][&self.selected];
-        self.machine.is_some()
+        let Some(layer) = a["layer"].as_str() else { return false };
+        self.modules.contains_key(layer)
             && f["role"] == "frontend"
-            && a["layer"] == self.module
             && includes(&a["audience"], "ui")
-            && f["requires"][&self.module] == self.package["layers"][&self.module]["interface"]
+            && f["requires"][layer].is_u64()
+            && f["requires"][layer] == self.package["layers"][layer]["interface"]
             && a["name"].as_str().is_some_and(|n| includes(&f["allow"], n))
             && matches!(
                 (
@@ -393,10 +402,11 @@ impl Running {
             return Ok(None);
         }
         let ui = &self.package["layers"][&self.selected];
-        let module = &self.package["layers"][&self.module];
+        let local = text(action, "layer")?;
+        let module = &self.package["layers"][local];
         Ok(Some(json!({
             "resource":resource,"dream":v["dream"],"epoch":self.epoch,
-            "frontend":self.selected,"local":self.module,"interfaceLabel":ui["label"],
+            "frontend":self.selected,"local":local,"interfaceLabel":ui["label"],
             "frontendDigest":ui["sha256"],"localDigest":module["sha256"],
             "channel":self.channel,"session":self.session,"request":id.to_string()
         })))
@@ -417,9 +427,10 @@ impl Running {
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
-                Ok(
-                    json!({"channel":self.channel,"revision":self.revision,"actions":self.actions().collect::<Vec<_>>() }),
-                )
+                let revision = if self.modules.len() == 1 {
+                    self.modules.values().next().map_or(0, |m| m.revision)
+                } else { 0 };
+                Ok(json!({"channel":self.channel,"revision":revision,"actions":self.actions().collect::<Vec<_>>() }))
             }
             "detach" if v["channel"] == self.channel => {
                 self.channel = key();
@@ -444,7 +455,7 @@ impl Running {
                 }
                 let result = self.invoke(v);
                 if self.protected.is_some() {
-                    self.state = json!({})
+                    for m in self.modules.values_mut() { m.state = json!({}); }
                 }
                 result
             }
@@ -498,16 +509,19 @@ impl Running {
             self.tasks.expire();
             self.check_step(&v["input"],false)?;
         }
+        let id_layer = text(a, "layer")?;
+        let m = self.modules.get_mut(id_layer).ok_or(DENIED)?;
         if self.protected.is_some() {
             let (key, store) = self.journal.as_ref().ok_or(DENIED)?;
             let (revision, state) = store.read(key)?;
             if !state.is_object() || revision > 9_007_199_254_740_990 {
                 return Err("INVALID_LOCAL_DATA");
             }
-            self.revision = revision;
-            self.state = state;
+            m.revision = revision;
+            m.state = state;
         }
-        let (result,used)=self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
+        let (result,used)=m.machine.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":m.state,"revision":m.revision})))?;
+        let revision = m.revision;
         if a["permission"]=="compute" { self.check_result(&result,start)?; }
         if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
             return Err("EXECUTION_TIMEOUT");
@@ -516,7 +530,7 @@ impl Running {
             if !includes(&a["errors"], err) {
                 return Err("INVALID_OUTPUT");
             }
-            return Ok(json!({"error":err,"revision":self.revision}));
+            return Ok(json!({"error":err,"revision":revision}));
         }
         if !matches(&a["output"], &result["value"])
             || (a["sideEffect"] == "none" && result.get("state").is_some())
@@ -542,12 +556,15 @@ impl Running {
                 return Err("STATE_LIMIT");
             }
             if let Some((key, journal)) = &self.journal {
-                journal.commit(key, self.revision, next)?;
+                journal.commit(key, revision, next)?;
             }
-            self.state = next.clone();
-            self.revision += 1;
+            let m = self.modules.get_mut(id_layer).ok_or(DENIED)?;
+            m.state = next.clone();
+            m.revision += 1;
+            out["revision"] = json!(m.revision);
+        } else {
+            out["revision"] = json!(revision);
         }
-        out["revision"] = json!(self.revision);
         if self.history.len() >= 32 {
             self.history.pop_front();
         }
@@ -787,6 +804,8 @@ impl Sessions {
     }
 }
 
+#[path = "module_calls.rs"]
+pub(crate) mod module_calls;
 #[path = "computation.rs"]
 mod computation;
 #[path = "delegated.rs"]

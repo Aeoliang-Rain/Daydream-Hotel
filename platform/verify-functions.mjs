@@ -1,4 +1,3 @@
-import { fixtureSource } from "./verify-source.mjs";
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -9,6 +8,7 @@ import {
   functionApproval,
 } from "./sdk/dist/functions.js";
 import { verifyProgram } from "./sdk/dist/program.js";
+import { fixtureSource } from "./verify-source.mjs";
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -186,7 +186,7 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   service.layers.issuer.body = wasm.toString("base64url");
   service.layers.issuer.sha256 = createHash("sha256").update(wasm).digest("hex");
   service.layers.main.allow = [name];
-  service.resources = [];
+  service.resources = [{ ...pkg.resources[0], id: "invoice", label: "账单备注", access: "owner" }];
   Object.assign(action, {
     name,
     permission: name,
@@ -331,6 +331,16 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   assert.equal(attempts.length, 1);
   assert.equal(attempts[0].payer, "creator");
   assert.equal((await creator.charges("creator")).accounts[0].spent, 10);
+  const paymentPoint = (await rpc("checkpoint", {}, "admin")).point;
+  await rpc("records", {
+    ...ctx,
+    resource: "invoice",
+    operation: {
+      kind: "commit",
+      request: uuid(),
+      actions: [{ kind: "kvSet", key: "note", value: "paid" }],
+    },
+  });
   await creator.revoke("creator", first.key);
   await invoke(once, 403);
   await invoke(select("creator"), 403);
@@ -426,6 +436,40 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
       .rows,
   ]);
   for (const value of Object.values(credentials)) assert(!scan.includes(value));
+  // Dream data may roll back. External effects, held budgets and revoked
+  // authorities are not dream data and must never rewind with it.
+  const restore = { dream, point: paymentPoint, scope: "dream", confirmScope: "dream" };
+  const accounts = async () =>
+    (
+      await db.query(
+        "SELECT id,payer,budget,held,spent,sealed IS NULL AS revoked FROM connector_key WHERE dream=$1 ORDER BY id",
+        [dream],
+      )
+    ).rows;
+  const states = async () =>
+    (
+      await db.query(
+        "SELECT id, state,cost,request FROM connector_charge WHERE dream=$1 ORDER BY id",
+        [dream],
+      )
+    ).rows;
+  const beforeAccount = await accounts();
+  const beforeStates = await states();
+  assert(beforeAccount.find((row) => row.id === first.key).revoked);
+  assert(beforeStates.some((row) => row.state === "pending"));
+  assert.equal((await creator.status()).decision, "revoked");
+  const plan = await rpc("inspect", restore, "admin");
+  assert.equal(plan.changes, 1);
+  await rpc("restore", { ...restore, confirm: plan.plan }, "admin");
+  await invoke(once, [403, 409]);
+  await invoke(redirect, [403, 409]);
+  assert.equal((await creator.status()).decision, "revoked");
+  assert.deepEqual(await accounts(), beforeAccount);
+  assert.deepEqual(await states(), beforeStates);
+  assert.equal(attempts.length, before + 1);
+  console.log(
+    "Connector restore: no dispatch or reconciliation replay, charged and pending bills unchanged, held budgets and revoked keys/approval preserved",
+  );
   await admin.save({ ...settings, revision: policy.revision });
   console.log(
     "Connectors: four egress modes, pinned TLS, no redirects, one-shot consent, three independent key owners, two travelers sharing 3 of 10 reservations, timeout followed by GET, upgraded target rejected, credential scan",
@@ -512,10 +556,17 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
       hostSdkVersion: "0.5.0",
     };
     const listing = (await rpc("catalog")).find((v) => v.id === dream);
-    assert.equal(listing.manifest.managedRecords, false);
+    const managed = pkg.resources.some((r) => r.access === "owner");
+    assert.equal(listing.manifest.managedRecords, managed);
     assert(!JSON.stringify(listing).includes(pkg.layers.issuer.body));
     for (const actor of ["alice", "bob"]) {
-      await rpc("allowProgram", { dream, digest: h, allow: [] }, "traveler", 200, actor);
+      await rpc(
+        "allowProgram",
+        { dream, digest: h, allow: managed ? ["read", "write"] : [] },
+        "traveler",
+        200,
+        actor,
+      );
       const reply = await rpc("open", ctx, "traveler", 200, actor);
       assert(!("body" in reply.result.layers.issuer));
       await verifyProgram(reply.result, h);
@@ -574,6 +625,38 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
     await operate(extra, 403);
   await operate({ epoch: ctx.epoch + 1 }, 409);
   await operate({ dream: uuid() }, 403);
+  // A second installation of the very same package must not inherit
+  // either the function approval or a daily balance from the first.
+  const { signedExample } = await import("./verify-sessions.mjs");
+  const second = await signedExample(
+    { rpc, db, builder, instance },
+    "points",
+    "另一份积分",
+    "independent-points",
+  );
+  assert.notEqual(second.dream, dream);
+  assert.equal(second.digest, ctx.digest);
+  await rpc("allowProgram", { dream: second.dream, digest: second.digest, allow: [] });
+  second.epoch = (await rpc("open", second)).epoch;
+  assert.equal((await operate(second, 403)).error, "FUNCTION_CONSENT_REQUIRED");
+  for (const extra of [
+    { resource: "personal" },
+    { input: { resource: "personal", operation: { kind: "kvGet", key: "first" } } },
+    { input: { dream: second.dream, resource: "ledger" } },
+  ]) {
+    const rejection = await operate(extra, 400);
+    assert.equal(rejection.error, "INVALID_FUNCTION");
+    assert.equal(rejection.value, undefined);
+  }
+  const elsewhere = await db.query(
+    "SELECT 1 FROM function_award WHERE dream=$1 UNION ALL SELECT 1 FROM function_receipt WHERE dream=$1",
+    [second.dream],
+  );
+  assert.equal(elsewhere.rowCount, 0);
+  await rpc("withdraw", { dream: second.dream, base: second.digest }, "studio");
+  console.log(
+    "Function scope: same signed package, separate approvals, private database and cross-dream resource overrides rejected",
+  );
   await rpc(
     "write",
     { ...ctx, key: "@record/function/balance", request: uuid(), revision: 0, value: 100 },

@@ -18,6 +18,10 @@ def package(output, cli):
     base = Path(__file__).resolve().parent
     # Explicit source list. Never distribute a developer's target directory or local config.
     files = {
+        "compass/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
+        "compass": ("examples/compass", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
+                                       "local/Cargo.lock", "manifest.json"]),
+        "compass/docs": ("sdk", ["compute.md"]),
         "pulse/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
         "pulse": ("examples/pulse", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
                                      "local/Cargo.lock", "manifest.json"]),
@@ -99,6 +103,11 @@ def build(archive, cli, base):
     run("node", cli, "build", project, cwd=base)
     run("node", cli, "verify", project, cwd=base)
     data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    project = base / "compass"
+    data.append(compile_guest(base, "compass", "sample_compass"))
+    run("node", cli, "build", project, cwd=base)
+    run("node", cli, "verify", project, cwd=base)
+    data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
     return data
 
 
@@ -143,5 +152,7 @@ if __name__ == "__main__":
                     "scan": json.loads(a[14]),
                     "scanSource": json.loads(a[16]),
                     "pulseWasm": hashlib.sha256(a[17]).hexdigest(),
-                    "pulse": json.loads(a[19])}
+                    "pulse": json.loads(a[19]),
+                    "compassWasm": hashlib.sha256(a[20]).hexdigest(),
+                    "compass": json.loads(a[22])}
         output.with_suffix(".json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

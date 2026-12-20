@@ -1,10 +1,10 @@
-import { fixtureSource } from "./verify-source.mjs";
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 // Exercise the real authenticated hotel route with a short-lived test signer.
 import { cloudRecords } from "./sdk/dist/records.js";
+import { fixtureSource } from "./verify-source.mjs";
 import { verifyTandem } from "./verify-tandem.mjs";
 
 function canonical(v) {
@@ -224,7 +224,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   const tag = await write(create("tags", { title: "学习", extra: { other: true } }));
   const values = { title: "读书", done: false, notes: "内部记录", parent: tag.id };
   const task = await write(create("tasks", values));
-  await write(create("tasks", { title: "未共享", done: false }));
+  const secondTask = await write(create("tasks", { title: "未共享", done: false }));
   assert.equal((await request(count)).count, 2);
   assert.equal((await request(count, "bob")).count, 0);
   assert.equal((await request(named("linked"))).count, 1);
@@ -262,6 +262,25 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   await batch([{ ...update, ...shared, values: { notes: "覆盖" } }], "bob", 403);
   await batch([{ ...update, ...shared }, create("tasks", { invalid: true })], "bob", 400);
   assert.equal((await request(list(), "bob")).rows[0].values.title, values.title);
+  const readOnly = await write({ ...grant, ...secondTask, writers: [] });
+  const byId = (id) => request({ kind: "list", selection: { table: "tasks", id } }, "bob");
+  assert.equal((await byId(secondTask.id)).rows[0].values.title, "未共享");
+  assert.equal((await request(named("pending"), "bob")).rows.length, 2);
+  await batch(
+    [
+      { ...update, ...shared },
+      { ...update, ...readOnly },
+    ],
+    "bob",
+    403,
+  );
+  assert.equal((await byId(task.id)).rows[0].values.title, values.title);
+  await batch([{ ...update, ...readOnly }], "bob", 403);
+  await write({ ...grant, ...readOnly, readers: [], writers: [] });
+  assert.deepEqual((await byId(secondTask.id)).rows, []);
+  assert.equal((await request(named("pending"), "bob")).rows.length, 1);
+  assert.equal((await request(count, "bob")).count, 1);
+  assert.equal((await request(named("linked"), "bob")).count, 1);
   const clash = await Promise.all(
     ["甲", "乙"].map((title) =>
       batch([{ ...update, ...shared, values: { title } }], "bob", [200, 409]),
@@ -305,6 +324,26 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     (await request(list())).rows.find((row) => row.id === task.id).values.notes,
     "内部记录",
   );
+  const draft = async (table, status = 200, privateData = false) =>
+    rpc(
+      "recordPolicy",
+      {
+        draft: { version: 1, tables: { travel: table } },
+        private: privateData,
+      },
+      "studio",
+      status,
+    );
+  const strict = { columns: { title: { type: "text" } } };
+  assert.equal((await draft(strict)).tables.travel, "strict");
+  assert.equal((await draft({ mode: "free" })).tables.travel, "free");
+  assert.equal(
+    (await draft({ mode: "mixed", columns: { extra: { type: "json" } } })).tables.travel,
+    "mixed",
+  );
+  await draft({ mode: "strict", columns: { id: { type: "text" } } }, 400);
+  await draft({ ...strict, share: "read" }, 400, true);
+  await draft({ mode: "strict", columns: { extra: { type: "json" } } }, 400);
   const proposed = { ...active, modes: ["strict"] };
   await rpc("setRecordPolicy", proposed, "admin", 409);
   const preview = await rpc("recordPolicy", { modes: proposed.modes }, "admin");
@@ -316,10 +355,21 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     "admin",
   );
   await request(list("ideas"), "alice", 403);
+  assert.equal((await draft({ mode: "free" }, 409)).error, "TABLE_MODE_DISABLED");
+  assert.equal((await draft(strict)).tables.travel, "strict");
   await request(named("linked"), "alice", 403);
   active = await rpc("setRecordPolicy", { ...active, modes: policy.modes, perMinute: 0 }, "admin");
   await request(list(), "alice", 429);
+  await request(named("pending"), "alice", 429);
   await rpc("setRecordPolicy", { ...policy, revision: active.revision }, "admin");
+  assert.equal(
+    (await request(list("ideas"))).rows.some((row) => row.values.other === true),
+    true,
+  );
+  assert.ok((await request(named("pending"))).rows.length);
+  console.log(
+    "Records: default strict and mixed/free drafts, tightened modes, persisted data, metered named queries, two records with distinct ACLs, atomic denied batch and revocation OK",
+  );
   const old = await request({ kind: "subscribe", selection });
   await rpc("revoke", { dream, cap: "read" });
   await rpc("grant", { dream, cap: "read" });

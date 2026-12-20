@@ -11,8 +11,6 @@ type Page = {
   category: string;
   group: string;
   description: string;
-  agreement: string;
-  privacy: string;
   revision: number;
   unlisted: boolean;
   images: Shot[];
@@ -87,8 +85,6 @@ const fields = [
   ["category", "类型", 48],
   ["group", "类型分组（选填）", 60],
   ["description", "梦境介绍", 12000],
-  ["privacy", "隐私说明", 40000],
-  ["agreement", "使用协议", 40000],
 ] as const;
 export function ListingPanel({
   dream,
@@ -109,8 +105,6 @@ export function ListingPanel({
       summary: "",
       category: "",
       group: "",
-      privacy: "",
-      agreement: "",
       icon: "",
       images: [],
       revision: 0,

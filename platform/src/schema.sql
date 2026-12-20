@@ -400,4 +400,33 @@ BEGIN
  END IF;
 END
 $$;
+-- A reserved alias cannot grant app membership. Profile disclosure requires
+-- a real launch and explicit authorization for this package digest.
+CREATE TABLE IF NOT EXISTS member_card(
+ dream uuid NOT NULL REFERENCES dream ON DELETE CASCADE,
+ account uuid NOT NULL REFERENCES traveler ON DELETE CASCADE,
+ member uuid NOT NULL UNIQUE, revision bigint NOT NULL DEFAULT 0,
+ joined boolean NOT NULL DEFAULT false, edition text, nickname text, avatar text,
+ PRIMARY KEY(dream,account)
+);
+INSERT INTO member_card(dream,account,member,joined)
+ SELECT m.dream,m.account,m.member,EXISTS(
+  SELECT FROM grants_v2 g WHERE g.dream_id=m.dream AND g.traveler_id=m.account AND g.cap='open')
+ FROM app_member m JOIN traveler u ON u.id=m.account AND u.enabled ON CONFLICT (dream,account) DO NOTHING;
+CREATE TABLE IF NOT EXISTS member_invite(
+ dream uuid NOT NULL, account uuid NOT NULL, hash text NOT NULL UNIQUE,
+ expires timestamptz NOT NULL, epoch bigint NOT NULL, edition text NOT NULL,
+ PRIMARY KEY(dream,account), FOREIGN KEY(dream,account) REFERENCES member_card ON DELETE CASCADE
+);
+-- A return to an older digest must not resurrect an earlier public profile or invitation.
+CREATE OR REPLACE FUNCTION expire_member_consent() RETURNS trigger LANGUAGE plpgsql AS $member_card$
+BEGIN
+ UPDATE member_card SET nickname=NULL,avatar=NULL,edition=NULL,revision=revision+1
+   WHERE dream=NEW.id AND edition IS NOT NULL;
+ DELETE FROM member_invite WHERE dream=NEW.id;
+ RETURN NEW;
+END $member_card$;
+CREATE OR REPLACE TRIGGER member_edition_changed AFTER UPDATE OF current_digest ON dream
+ FOR EACH ROW WHEN (OLD.current_digest IS DISTINCT FROM NEW.current_digest)
+ EXECUTE FUNCTION expire_member_consent();
 COMMIT;

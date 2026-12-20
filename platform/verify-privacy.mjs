@@ -349,6 +349,7 @@ export async function verifyPrivacy({
       readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
     );
     pkg.layers.large = { ...pkg.layers.main, label: "大字版" };
+    const { installOwnReader, verifyOwnReader } = await import("./verify-read-own.mjs");
     const object = (id, label, purpose, contents, kind = "database") => ({
       id,
       kind,
@@ -370,9 +371,25 @@ export async function verifyPrivacy({
         location: "local",
       },
     ];
+    installOwnReader(pkg, hash);
     pkg.resources[0].schema.tables = {
       entries: { columns: { text: { type: "text", required: true } } },
     };
+    pkg.resources.splice(-1, 0, {
+      id: "albums",
+      label: "共享相册",
+      kind: "database",
+      location: "cloud",
+      access: "owner",
+      classification: "ordinary",
+      encrypted: false,
+      schema: {
+        version: 1,
+        tables: {
+          moments: { share: "read", columns: { title: { type: "text", required: true } } },
+        },
+      },
+    });
     let current;
     const publish = async (suffix) => {
       const revision = suffix.repeat(32);
@@ -452,7 +469,13 @@ export async function verifyPrivacy({
       return ctx;
     };
     let ctx = await publish("8c");
-    const revision = (await (await fetch(`${hotel}/ready`)).json()).loginRevision;
+    const policy = await (await fetch(`${hotel}/ready`)).json();
+    const revision = policy.loginRevision;
+    const legal = {
+      issue: policy.legal.digest,
+      accepted: policy.legal.agreementDigest,
+      informed: policy.legal.privacyDigest,
+    };
     const signature = (purpose, v) =>
       createHmac("sha256", visitKey)
         .update(JSON.stringify(["ddh-cloud-privacy-v1", purpose, v]))
@@ -493,7 +516,7 @@ export async function verifyPrivacy({
             command,
             product: "traveler",
             authenticated: issued,
-            data,
+            data: command === "me" && extras.interactive ? { ...data, legal } : data,
             privacySession: auth,
             ...extras,
           }),
@@ -890,6 +913,20 @@ export async function verifyPrivacy({
     await secondLogin.send("endCloudLogin");
     const { verifyDerived } = await import("./verify-private-views.mjs");
     await verifyDerived({ db, ctx, external, open, poll, read, decide, prefs, hash, rpc });
+    const { verifyAttachmentAccess } = await import("./verify-attachment-access.mjs");
+    await verifyAttachmentAccess({
+      db,
+      ctx,
+      external,
+      open,
+      poll,
+      read,
+      decide,
+      session,
+      hash,
+      rpc,
+    });
+    await verifyOwnReader({ session, external, ctx, read, decide, db, rpc });
     // A compatible release must not invalidate a still approved running
     // edition, its outstanding prompt or its private subscription.
     const prior = ctx;

@@ -262,6 +262,7 @@ mod tests {
             tunnel: false,
             session: Some("session=local".into()),
             modes: vec![],
+            legal: serde_json::Value::Null,
         };
         let s = Arc::new(Local {
             access: std::sync::Mutex::new(Access::new("new")),

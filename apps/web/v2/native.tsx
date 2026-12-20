@@ -1,11 +1,13 @@
 import { Button, Field, Input, Textarea } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
+import type { Policy as PublishedPolicy } from "./LegalView";
 import { NativeAccounts, Policy, normal, profileError } from "./NativeAccounts";
 import { initialAccount, post, rpc } from "./connection";
 import { LoginMethods, methods } from "./modes";
 export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
   const [entry, edit] = useState("");
+  const [agreement, receive] = useState<PublishedPolicy>();
   const [available, set] = useState<ReturnType<typeof methods>>();
   const [error, fail] = useState("");
   const [busy, wait] = useState(true);
@@ -44,10 +46,12 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           });
           if (!live || !again.entry) return;
           fail("上次登录已过期，请重新验证。");
+          receive(again.legal);
           set(methods(again.modes));
           return;
         }
       }
+      receive(r.legal);
       set(methods(r.modes));
     };
     void resume()
@@ -69,6 +73,7 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
         <p>{entry}</p>
         {error && <output>{error}</output>}
         <LoginMethods
+          policy={agreement}
           available={available}
           onChange={onChange}
           reset={() => {
@@ -97,6 +102,7 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
               headers,
               policy,
             });
+            receive(info.legal);
             set(methods(info.modes));
           } catch (e) {
             if (e instanceof Error && e.message === "IDENTITY_TRANSPORT_UNAVAILABLE") {
@@ -114,6 +120,10 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
         }}
       >
         <h1>连接酒店</h1>
+        <p>
+          酒店入口会收到网络地址、请求时间和客户端连接信息。首次连接仅读取酒店公开信息。自定义代理、请求头和
+          Cookie 也会按你的设置发送，请先确认目标可信。
+        </p>
         <Field label="酒店服务入口">
           <Input
             disabled={busy}

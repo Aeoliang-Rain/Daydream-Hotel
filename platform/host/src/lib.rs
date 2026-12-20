@@ -72,6 +72,7 @@ struct Connection {
     tunnel: bool,
     session: Option<String>,
     modes: Vec<String>,
+    legal: Value,
 }
 struct Local {
     access: std::sync::Mutex<Access>,
@@ -230,7 +231,7 @@ async fn connect(
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
     let c = resolve(&s, v).await?;
-    let out = json!({"instance":c.instance,"product":s.product,"modes":c.modes});
+    let out = json!({"instance":c.instance,"product":s.product,"modes":c.modes,"legal":c.legal});
     *lock = Some(c);
     Ok(Json(out))
 }
@@ -340,6 +341,7 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         &v,
     )?;
     Ok(Connection {
+        legal:info["legal"].clone(),
         disconnected,
         runs: Default::default(),
         network: Default::default(),
@@ -553,6 +555,7 @@ async fn login(
         .http
         .post(format!("{}/client/login", c.entry))
         .query(&[("mode", mode)])
+        .json(&json!({"legal":v["legal"]}))
         .header("origin", &c.entry)
         .header("x-daydream", "4")
         .header("x-loopback-port", s.port);

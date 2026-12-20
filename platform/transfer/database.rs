@@ -23,6 +23,7 @@ const SKIP: &[&str] = &[
     "connector_consent",
     "recovery_meter",
     "recovery_pressure",
+    "member_invite",
     "upload_consent",
     "device_challenge",
     "device_recovery",
@@ -42,6 +43,10 @@ const SKIP: &[&str] = &[
     "secure_prekey",
 ];
 const GUARDED: &[&str] = &[
+    "legal_issue",
+    "legal_event",
+    "legal_case",
+    "legal_restriction",
     "traveler",
     "device_identity",
     "sdk_policy",
@@ -55,6 +60,7 @@ const GUARDED: &[&str] = &[
     "push_setting",
     "push_channel",
     "program_grant",
+    "member_card",
     "grants_v2",
     "erase_barrier",
     "secure_reader",
@@ -653,43 +659,67 @@ pub async fn inspect(
 }
 const OBJECTS: &str =
     "SELECT DISTINCT object_key,hash,bytes FROM attachment_chunk ORDER BY object_key,hash,bytes";
+// Limit per-operation object staging to four 512 KiB chunks. Keep manifest
+// order deterministic and drain outstanding writes before reporting failure.
+const OBJECT_IO: usize = 4;
 pub async fn objects(tx: &Transaction<'_>, disk: &Volume, out: &mut Writer<'_>) -> Result<()> {
-    let stream = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?;
-    pin_mut!(stream);
-    while let Some(r) = pg(stream.try_next().await)? {
-        let key: &str = r.get(0);
-        let hash: &str = r.get(1);
-        let raw = disk
-            .read(key, hash)
-            .await
-            .map_err(|_| "OBJECT_MISSING_OR_CORRUPT")?;
-        require(raw.len() == r.get::<_, i32>(2) as usize, INTEGRITY)?;
-        require(out.add(&format!("objects/{key}"), &raw)? == hash, INTEGRITY)?;
+    use futures_util::{StreamExt, future::try_join_all};
+    let batches = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?.chunks(OBJECT_IO);
+    pin_mut!(batches);
+    while let Some(rows) = batches.next().await {
+        let reads = rows.into_iter().map(|row| async move {
+            let row = pg(row)?;
+            let key: &str = row.get(0);
+            let hash: &str = row.get(1);
+            let raw = disk
+                .read(key, hash)
+                .await
+                .map_err(|_| "OBJECT_MISSING_OR_CORRUPT")?;
+            require(raw.len() == row.get::<_, i32>(2) as usize, INTEGRITY)?;
+            Result::Ok((row, raw))
+        });
+        for (row, raw) in try_join_all(reads).await? {
+            let key: &str = row.get(0);
+            require(
+                out.add(&format!("objects/{key}"), &raw)? == row.get::<_, &str>(1),
+                INTEGRITY,
+            )?;
+        }
     }
     Ok(())
 }
+
 pub async fn import_objects(
     tx: &Transaction<'_>,
     disk: &Volume,
     p: &Package,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    use futures_util::{StreamExt, future::join_all};
     let mut count = 0;
-    let stream = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?;
-    pin_mut!(stream);
-    while let Some(r) = pg(stream.try_next().await)? {
+    let batches = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?.chunks(OBJECT_IO);
+    pin_mut!(batches);
+    while let Some(rows) = batches.next().await {
+        let writes = rows.into_iter().map(|row| async move {
+            let row = pg(row)?;
+            check()?;
+            let key: &str = row.get(0);
+            let hash: &str = row.get(1);
+            let raw = p.small(&format!("objects/{key}"), daydream_platform::volume::CHUNK)?;
+            require(
+                raw.len() == row.get::<_, i32>(2) as usize && digest(&raw) == hash,
+                INTEGRITY,
+            )?;
+            check()?;
+            disk.put(key, hash, raw)
+                .await
+                .map_err(|_| "TARGET_OBJECT_WRITE_FAILED")
+        });
+        for result in join_all(writes).await {
+            result?;
+            count += 1;
+        }
         check()?;
-        let key: &str = r.get(0);
-        let hash: &str = r.get(1);
-        let raw = p.small(&format!("objects/{key}"), daydream_platform::volume::CHUNK)?;
-        require(
-            raw.len() == r.get::<_, i32>(2) as usize && digest(&raw) == hash,
-            INTEGRITY,
-        )?;
-        disk.put(key, hash, raw)
-            .await
-            .map_err(|_| "TARGET_OBJECT_WRITE_FAILED")?;
-        count += 1;
     }
     require(
         count

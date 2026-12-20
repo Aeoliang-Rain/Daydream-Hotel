@@ -3,13 +3,19 @@
 -- object's quota in this model. A chat adds a reference, not a second copy.
 WITH objects AS MATERIALIZED (
     SELECT a.id,a.traveler_id AS owner,a.dream_id AS dream,a.kind,a.bytes,a.committed,
-      a.record_key,sm.room,sm.message,p.reason,p.point,p.locked,
+      coalesce(a.record_key,policy.linked::text) AS record_key,sm.room,sm.message,p.reason,p.point,p.locked,
       coalesce(array(SELECT m.account FROM secure_member m WHERE m.room=sm.room AND m.admitted
           UNION SELECT am.account FROM managed_item i JOIN app_member am ON am.dream=i.dream AND am.member=ANY(i.readers)
             WHERE i.ledger=a.record_key AND i.dream=a.dream_id AND i.owner=a.traveler_id
+          UNION SELECT am.account FROM managed_file_permission fp JOIN app_member am ON am.dream=a.dream_id
+             LEFT JOIN managed_item mi ON mi.id=fp.linked AND mi.dream=a.dream_id AND mi.owner=a.traveler_id
+             LEFT JOIN live_record_size live ON (live.traveler_id,live.dream_id,live.k)=(mi.owner,mi.dream,mi.ledger)
+             WHERE fp.file_id=a.id AND (am.member=ANY(fp.independent)
+               OR (live.k IS NOT NULL AND am.member=ANY(fp.ceiling) AND am.member=ANY(mi.readers)))
           UNION SELECT er.actor FROM encrypted_edition ee JOIN encrypted_recipient er USING(owner,object_id,item)
             WHERE ee.file_id=a.id),'{}') AS readers
     FROM attachment a JOIN attachment_protection p ON p.id=a.id
+    LEFT JOIN managed_file_permission policy ON policy.file_id=a.id
     LEFT JOIN secure_media sm ON sm.file_id=a.id
     WHERE ($2::uuid IS NULL OR a.dream_id=$2)
       AND ($3::uuid IS NULL OR sm.room=$3)

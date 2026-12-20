@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { syntheticPolicy, syntheticReceipt } from "../verify-legal.mjs";
 import { testPort } from "./test-port.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ddh-route-"));
@@ -29,7 +30,8 @@ let ticket;
 const provider = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   const send = (value) => res.end(JSON.stringify(value));
-  if (req.url === "/ready") return send({ id: instance, modes: ["external"], loginRevision: 0 });
+  if (req.url === "/ready")
+    return send({ id: instance, legal: syntheticPolicy, modes: ["external"], loginRevision: 0 });
   if (req.url === "/jwks")
     return send({
       keys: [{ ...publicKey.export({ format: "jwk" }), kid: "one", alg: "EdDSA", use: "sig" }],
@@ -150,6 +152,7 @@ try {
     assert.equal(info.approvalOrigin, auth);
     for (const complete of [false, true]) {
       const login = await fetch(`${endpoint}/client/login`, {
+        body: JSON.stringify({ legal: syntheticReceipt }),
         method: "POST",
         headers: { origin, "x-daydream": "4" },
       });

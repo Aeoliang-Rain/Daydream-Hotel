@@ -11,7 +11,8 @@ pub(super) fn changed() {
     WAKE.send_replace(Uuid::new_v4());
 }
 
-pub(super) async fn listen(s: &Hotel, subject: &str, data: &Value) -> Res<Value> {
+pub(super) async fn listen(s: &Hotel, subject: &str, envelope: &Value) -> Res<Value> {
+    let data=&envelope["data"];
     const BAD: Fault = Fault(400, "INVALID_EDITION_WATCH");
     let bindings = data["bindings"]
         .as_array()
@@ -51,6 +52,7 @@ pub(super) async fn listen(s: &Hotel, subject: &str, data: &Value) -> Res<Value>
         .ok_or(Fault(403, "NOT_MEMBER"))?
         .get(0);
     control::lock(&t, false).await?;
+    legal::gate(&t,uid,false,envelope,"watchEditions").await?;
     let mut rows = Vec::with_capacity(bindings.len());
     for binding in bindings {
         let app = id(binding, "dream")?;

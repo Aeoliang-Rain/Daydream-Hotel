@@ -43,6 +43,8 @@ impl Bounds {
     }
 }
 struct Task {
+    challenge: Option<module_calls::Challenge>,
+    module: String,
     processor: Value,
     mode: String,
     touched: Instant,
@@ -56,10 +58,10 @@ struct Task {
 }
 impl Task {
     fn size(&self) -> usize {
-        self.state.len() + self.pending.len()
+        self.state.len() + self.pending.len() + self.challenge.as_ref().map_or(0, |c| c.bytes)
     }
     fn view(&self, id: &str) -> Value {
-        json!({"id":id,"mode":self.mode,"steps":self.steps,"revision":self.version,
+        json!({"id":id,"module":self.module,"mode":self.mode,"steps":self.steps,"revision":self.version,
             "fuelUsed":self.used,"elapsedMicros":self.runtime.as_micros() as u64,
             "paused":self.paused,"ready":!self.pending.is_empty(),"bytes":self.size()})
     }
@@ -132,7 +134,7 @@ impl Running {
         let b = self.tasks.limits;
         b.slots > 0
             && b.time > 0
-            && self.machine.is_some()
+            && !self.modules.is_empty()
             && self.package["requirements"]["memoryMiB"]
                 .as_u64()
                 .is_some_and(|m| m <= b.memory)
@@ -169,15 +171,17 @@ impl Running {
             .find(|d| {
                 d["device"] == device
                     && d["layer"] == self.selected
-                    && d["processor"]["layer"] == self.module
                     && (!background || d["background"] == true)
             })
             .ok_or(DENIED)?;
         let name = text(&declaration["processor"], "action")?;
-        if !self
-            .actions()
-            .any(|a| a["name"] == name && a["permission"] == "compute" && a["version"] == 1)
-        {
+        let module = text(&declaration["processor"], "layer")?;
+        if !self.actions().any(|a| {
+            a["layer"] == module
+                && a["name"] == name
+                && a["permission"] == "compute"
+                && a["version"] == 1
+        }) {
             return Err(DENIED);
         }
         match text(v, "operation")? {
@@ -189,7 +193,7 @@ impl Running {
             _ => return Err(DENIED),
         }
         Ok(Some(
-            json!({"source":self.selected,"processor":self.module,"device":device,"background":background}),
+            json!({"source":self.selected,"processor":module,"device":device,"background":background}),
         ))
     }
     pub(super) fn compute(&mut self, v: &Value) -> Result<Value> {
@@ -201,10 +205,20 @@ impl Running {
             return Err(BAD);
         }
         self.tasks.expire();
+        let modules = self
+            .actions()
+            .filter(|a| a["permission"] == "compute")
+            .filter_map(|a| a["layer"].as_str())
+            .collect::<BTreeSet<_>>();
+        let single = modules.first().copied().filter(|_| modules.len() == 1);
         if op == "compute.status" && input.get("id").is_none() {
+            let visible = modules
+                .iter()
+                .map(|id| json!({"module":id,"digest":self.package["layers"][*id]["sha256"],"services":module_calls::declarations(&self.package,id,&self.selected)}))
+                .collect::<Vec<_>>();
             return Ok(json!({"limits":b.report(),"active":self.tasks.work.len(),
-                "bytes":self.tasks.size(),"available":self.enough() && self.journal.is_none(),
-                "module":self.module,"digest":self.package["layers"][&self.module]["sha256"]}));
+                "bytes":self.tasks.size(),"available":self.enough() && !modules.is_empty() && self.journal.is_none(),
+                "modules":visible,"module":single,"digest":single.map(|id| &self.package["layers"][id]["sha256"])}));
         }
         if self.journal.is_some() || !self.enough() {
             return Err(LIMIT);
@@ -217,11 +231,25 @@ impl Running {
             if self.tasks.work.len() >= b.slots || b.buffer < 2 + self.tasks.size() {
                 return Err(LIMIT);
             }
-            if !self.actions().any(|a| a["permission"] == "compute") {
+            // Media sessions resolve the receiver from the verified package.
+            // Ordinary sessions must name a layer when more than one is visible.
+            let module = if !processor.is_null() {
+                if input.get("module").is_some() {
+                    return Err(DENIED);
+                }
+                text(&processor, "processor")?
+            } else if input.get("module").is_some() {
+                text(input, "module")?
+            } else {
+                single.ok_or(DENIED)?
+            };
+            if !modules.contains(module) {
                 return Err(DENIED);
             }
             let id = key();
             let task = Task {
+                challenge: None,
+                module: module.to_owned(),
                 processor,
                 mode: mode.to_owned(),
                 touched: Instant::now(),
@@ -238,7 +266,7 @@ impl Running {
             return Ok(result);
         }
         if op == "compute.run" {
-            return self.step(input, None);
+            return self.step(input, None, None);
         }
         let id = text(input, "id")?;
         if op == "compute.cancel" || op == "compute.release" {
@@ -248,8 +276,40 @@ impl Running {
         if self.tasks.work.get(id).ok_or(UNKNOWN)?.processor != processor {
             return Err(DENIED);
         }
+        if op == "compute.authorize" {
+            let task = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
+            let c = task.challenge.as_mut().ok_or(DENIED)?;
+            if c.approved || input["ticket"] != c.ticket {
+                return Err(DENIED);
+            }
+            c.approved = true;
+            c.ticket = key();
+            task.touched = Instant::now();
+            return Ok(json!({"ticket":c.ticket}));
+        }
+        if op == "compute.reply" {
+            let t = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
+            if t.challenge
+                .as_ref()
+                .is_none_or(|c| !c.approved || input["ticket"] != c.ticket)
+            {
+                return Err(DENIED);
+            }
+            let pending = t.challenge.take().ok_or(DENIED)?;
+            let answer = input.get("response").ok_or(BAD)?;
+            return self.step(&pending.command, Some(id), Some(answer));
+        }
+        if self
+            .tasks
+            .work
+            .get(id)
+            .is_some_and(|t| t.challenge.is_some())
+            && op != "compute.status"
+        {
+            return Err("ACCESS_PENDING");
+        }
         if op == "compute.step" {
-            return self.step(input, Some(id));
+            return self.step(input, Some(id), None);
         }
         let t = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
         match op {
@@ -276,7 +336,12 @@ impl Running {
         t.touched = Instant::now();
         Ok(t.view(id))
     }
-    fn step(&mut self, command: &Value, id: Option<&str>) -> Result<Value> {
+    fn step(
+        &mut self,
+        command: &Value,
+        id: Option<&str>,
+        response: Option<&Value>,
+    ) -> Result<Value> {
         let a = self
             .actions()
             .find(|a| {
@@ -294,6 +359,9 @@ impl Running {
         let slots = &self.tasks.work;
         let (state, version) = if let Some(id) = id {
             let task = slots.get(id).ok_or(UNKNOWN)?;
+            if a["layer"] != task.module {
+                return Err(DENIED);
+            }
             if task.paused {
                 return Err("TASK_PAUSED");
             }
@@ -313,14 +381,47 @@ impl Running {
         } else {
             (json!({}), 0)
         };
+        let mut invocation = json!({
+            "name":a["name"],"version":a["version"],"input":input,"state":state,"revision":version
+        });
+        if let Some(answer) = response {
+            if length(answer)? + length(input)? > self.tasks.limits.input {
+                return Err("INPUT_LIMIT");
+            }
+            invocation["serviceResult"] = answer.clone();
+        }
         let start = Instant::now();
         self.charge(&a, start)?;
-        let (out, fuel) = self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({
-            "name":a["name"],"version":a["version"],"input":input,"state":state,"revision":version
-        })))?;
+        let layer = text(&a, "layer")?;
+        let (out, fuel) = self
+            .modules
+            .get(layer)
+            .ok_or(DENIED)?
+            .machine
+            .run(Some(&invocation))?;
         self.check_result(&out, start)?;
         if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
             return Err("EXECUTION_TIMEOUT");
+        }
+        if let Some(request) = out.get("service") {
+            let task_id = id.ok_or(DENIED)?;
+            if response.is_some() || out.as_object().is_none_or(|o| o.len() != 1) {
+                return Err(DENIED);
+            }
+            let (challenge, prompt) =
+                module_calls::offer(&self.package, &self.selected, layer, command, request)?;
+            if self.tasks.size() + challenge.bytes > self.tasks.limits.buffer {
+                return Err(LIMIT);
+            }
+            let task = self.tasks.work.get_mut(task_id).ok_or(UNKNOWN)?;
+            if !task.processor.is_null() {
+                return Err(DENIED);
+            }
+            task.challenge = Some(challenge);
+            task.touched = Instant::now();
+            task.used += fuel;
+            task.runtime += start.elapsed();
+            return Ok(prompt);
         }
         if let Some(err) = out["error"].as_str() {
             if !includes(&a["errors"], err) {
@@ -420,6 +521,175 @@ mod tests {
         assert!(probe.get("input").is_none() && probe.get("operation").is_none());
         runs.call(body).await
     }
+    #[tokio::test]
+    async fn signed_service_reply_is_consumed_once_by_the_requesting_module() {
+        let r = Sessions::default();
+        let program: Value =
+            serde_json::from_slice(include_bytes!("examples/compass/dream.json")).unwrap();
+        let mut reply = json!({"result":program,"epoch":1,"computeLimits":limits(2)});
+        let mut c = json!({"dream":key(),"digest":"signed","epoch":1,"hostSdkVersion":"0.5.0"});
+        r.accepted("open", &c, &mut reply).await.unwrap();
+        c["session"] = reply["local"]["session"].clone();
+        c["owner"] = reply["local"]["owner"].clone();
+        c["method"] = json!("attach");
+        c["frontend"] = json!("main");
+        c["channel"] = r.call(c.clone()).await.unwrap()["channel"].clone();
+        c["method"] = json!("compute");
+        let task = call(&r, &c, "load", json!({"mode":"session"}))
+            .await
+            .unwrap();
+        let id = &task["id"];
+        let req = json!({"id":id,"step":0,"name":"check.capacity","version":1,"input":{}});
+        let prompt = call(&r, &c, "step", req.clone()).await.unwrap();
+        let grant = &prompt["access"];
+        assert_eq!(grant["call"]["name"], "env.getLimits");
+        assert_eq!(grant["module"], "compass");
+        assert!(prompt.get("result").is_none());
+        let status = call(&r, &c, "status", json!({"id":id})).await.unwrap();
+        assert_eq!(status["steps"], 0);
+        assert!(
+            !status
+                .to_string()
+                .contains(grant["ticket"].as_str().unwrap())
+        );
+        assert_eq!(call(&r, &c, "step", req).await, Err("ACCESS_PENDING"));
+        let start = json!({"id":id,"ticket":grant["ticket"]});
+        assert_eq!(call(&r, &c, "reply", start.clone()).await, Err(DENIED));
+        let ok = call(&r, &c, "authorize", start.clone()).await.unwrap();
+        assert_ne!(ok["ticket"], start["ticket"]);
+        assert_eq!(call(&r, &c, "authorize", start).await, Err(DENIED));
+        let finish = json!({"id":id,"ticket":ok["ticket"],"response":{"computeSlots":2,"unrelated":"sensitive"}});
+        let end = call(&r, &c, "reply", finish.clone()).await.unwrap();
+        assert_eq!(end["result"]["value"]["message"], "可用计算槽位上限为 2");
+        assert!(!end.to_string().contains("sensitive"));
+        assert_eq!(call(&r, &c, "reply", finish).await, Err(DENIED));
+        let next = json!({"id":id,"step":1,"name":"check.weather","version":1,"input":{}});
+        let ask = call(&r, &c, "step", next).await.unwrap();
+        assert_eq!(ask["access"]["declaration"]["scope"], "weather");
+        call(&r, &c, "cancel", json!({"id":id})).await.unwrap();
+        assert_eq!(
+            call(
+                &r,
+                &c,
+                "authorize",
+                json!({"id":id,"ticket":ask["access"]["ticket"]})
+            )
+            .await,
+            Err(UNKNOWN)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_modules_isolate_state_and_bind_shared_quota_to_the_active_package() {
+        let runs = Sessions::default();
+        let mut notes: Value =
+            serde_json::from_slice(include_bytes!("examples/notes/dream.json")).unwrap();
+        let pulse: Value =
+            serde_json::from_slice(include_bytes!("examples/pulse/dream.json")).unwrap();
+        notes["layers"]["meter"] = pulse["layers"]["meter"].clone();
+        notes["layers"]["main"]["requires"]["meter"] = json!(1);
+        notes["layers"]["main"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("meter.packet"));
+        notes["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(pulse["actions"][0].clone());
+        notes["capture"] = pulse["capture"].clone();
+        // A legacy single database cannot silently become common state.
+        assert!(Running::create(notes.clone(), &json!({}), None).is_err());
+        notes["requirements"]
+            .as_object_mut()
+            .unwrap()
+            .remove("localState");
+        notes["resources"] = json!([]);
+        let mut reply = json!({"result":notes,"epoch":3,"computeLimits":limits(2)});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        ctx["session"] = reply["local"]["session"].clone();
+        ctx["owner"] = reply["local"]["owner"].clone();
+        ctx["method"] = json!("attach");
+        ctx["frontend"] = json!("main");
+        ctx["channel"] = runs.call(ctx.clone()).await.unwrap()["channel"].clone();
+        ctx["method"] = json!("compute");
+        let status = call(&runs, &ctx, "status", json!({})).await.unwrap();
+        assert!(status["module"].is_null());
+        assert_eq!(status["modules"].as_array().unwrap().len(), 2);
+        for bad in [
+            json!({"mode":"session"}),
+            json!({"mode":"session","module":"main"}),
+        ] {
+            assert_eq!(call(&runs, &ctx, "load", bad).await, Err(DENIED));
+        }
+        let mut q = ctx.clone();
+        q["method"] = json!("invoke");
+        q["version"] = json!(1);
+        q["request"] = json!(key());
+        q["name"] = json!("notes.append");
+        q["input"] = json!({"text":"isolated"});
+        assert_eq!(runs.call(q.clone()).await.unwrap()["revision"], 1);
+        let packet = json!({"sequence":0,"mime":"audio/webm","bytesBase64":"AQID"});
+        q["name"] = json!("meter.packet");
+        q["input"] = packet.clone();
+        q["request"] = json!(key());
+        assert_eq!(runs.call(q.clone()).await.unwrap()["revision"], 1);
+        q["request"] = json!(key());
+        q["name"] = json!("notes.list");
+        q["input"] = json!({});
+        assert_eq!(
+            runs.call(q).await.unwrap()["value"]["lines"],
+            json!(["isolated"])
+        );
+        let first = call(
+            &runs,
+            &ctx,
+            "load",
+            json!({"mode":"stream","module":"notebook"}),
+        )
+        .await
+        .unwrap();
+        let mut capture = ctx.clone();
+        capture["processing"] = json!({"device":"microphone","background":false});
+        assert_eq!(
+            call(
+                &runs,
+                &capture,
+                "load",
+                json!({"mode":"session","module":"notebook"})
+            )
+            .await,
+            Err(DENIED)
+        );
+        let second = call(&runs, &capture, "load", json!({"mode":"session"}))
+            .await
+            .unwrap();
+        assert_eq!(second["module"], "meter");
+        let mut step =
+            json!({"step":0,"id":first["id"],"version":1,"name":"meter.packet","input":packet});
+        assert_eq!(call(&runs, &ctx, "step", step.clone()).await, Err(DENIED));
+        assert_eq!(
+            call(&runs, &capture, "step", step.clone()).await,
+            Err(DENIED)
+        );
+        step["id"] = second["id"].clone();
+        assert_eq!(call(&runs, &ctx, "step", step.clone()).await, Err(DENIED));
+        assert_eq!(
+            call(&runs, &capture, "step", step).await.unwrap()["result"]["value"]["size"],
+            3
+        );
+        assert_eq!(
+            call(
+                &runs,
+                &ctx,
+                "load",
+                json!({"mode":"session","module":"meter"})
+            )
+            .await,
+            Err(LIMIT)
+        );
+    }
+
     #[tokio::test]
     async fn independent_tasks_stream_pressure_pause_and_release() {
         let (r, c) = attach().await;
@@ -594,7 +864,10 @@ mod processor_integration {
             Err(DENIED)
         );
         assert_eq!(runs.call(request.clone()).await, Err(UNKNOWN));
-        assert_eq!(runs.call(ordinary.clone()).await.unwrap()["id"], sibling["id"]);
+        assert_eq!(
+            runs.call(ordinary.clone()).await.unwrap()["id"],
+            sibling["id"]
+        );
         runs.accepted("check", &probe, &mut checked).await.unwrap();
         assert_eq!(runs.call(request.clone()).await, Err(UNKNOWN));
         let fresh = runs.call(original).await.unwrap();

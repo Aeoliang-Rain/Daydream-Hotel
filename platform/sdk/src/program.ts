@@ -3,6 +3,8 @@ import { type DataMigration, validDataMigrations } from "./data-rules.js";
 import { validCapture } from "./capture.js";
 import { validClipboard } from "./clipboard.js";
 import { validLocation } from "./location.js";
+import { validMembers } from "./members.js";
+import { validModuleServices } from "./module-services.js";
 import { validPeerManifest } from "./peer.js";
 import { validResourcePrivacy } from "./privacy-declaration.js";
 export interface Layer {
@@ -12,6 +14,7 @@ export interface Layer {
   interface: number;
   requires: Record<string, number>;
   allow?: string[];
+  services?: import("./module-services.js").ModuleService[];
   imports?: string[];
   secure?: ("read" | "send" | "media" | "members")[];
   label?: string;
@@ -62,6 +65,7 @@ export interface Program {
   connections?: import("./network.js").NetworkService[];
   capture?: import("./capture.js").CaptureDeclaration[];
   location?: import("./location.js").LocationDeclaration[];
+  members?: import("./members.js").MemberDeclaration[];
   clipboard?: import("./clipboard.js").ClipboardDeclaration[];
   notifications?: import("./push.js").NotificationCategory[];
   requirements: {
@@ -144,12 +148,57 @@ export function bytes(layer: Layer) {
     s.charCodeAt(0),
   );
 }
+// Mirror the hotel publication check for fixed, self-only progress reads.
+// Runtime consent, current membership and privacy remain hotel decisions.
+export function validOwnRead(program: Program) {
+  return program.actions.every((action) => {
+    const op = action.cloud;
+    if (op?.operation !== "readOwn") return true;
+    const db = program.resources.find((r) => r.id === op.resource);
+    const layer = program.layers[action.layer];
+    return (
+      Object.keys(op).length === 3 &&
+      typeof op.key === "string" &&
+      op.key.length > 0 &&
+      new TextEncoder().encode(op.key).length <= 96 &&
+      !op.key.startsWith("@") &&
+      !/\p{Cc}/u.test(op.key) &&
+      layer?.role === "cloud" &&
+      layer.kind === "wasm" &&
+      program.requirements.memoryMiB >= 1 &&
+      program.requirements.memoryMiB <= 16 &&
+      action.idempotent === true &&
+      action.sideEffect === "none" &&
+      (action.risk === "medium" || action.risk === "high") &&
+      action.audience.length === 1 &&
+      action.audience[0] === "ui" &&
+      action.input &&
+      typeof action.input === "object" &&
+      !Array.isArray(action.input) &&
+      Object.keys(action.input).length === 0 &&
+      db?.kind === "database" &&
+      db.location === "cloud" &&
+      db.access === "owner" &&
+      db.encrypted === false &&
+      db.schema?.kv === true
+    );
+  });
+}
+
 export async function verifyProgram(program: Program, digest: string) {
   if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
     throw Error("INVALID_PACKAGE");
+  if (
+    program.requirements.localState !== undefined &&
+    Object.values(program.layers).filter((layer) => layer.role === "local").length !== 1
+  )
+    throw Error("INVALID_LOCAL_STATE");
   if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
   if (!validCapture(program)) throw Error("INVALID_CAPTURE");
   if (!validLocation(program)) throw Error("INVALID_LOCATION");
+  if (!validModuleServices(program)) throw Error("INVALID_MODULE_ACCESS");
+  if (!validOwnRead(program)) throw Error("INVALID_FUNCTION");
+  if (!validMembers(program)) throw Error("INVALID_MEMBERS");
   if (!validClipboard(program)) throw Error("INVALID_CLIPBOARD");
   if (!validPeerManifest(program)) throw Error("INVALID_DELEGATION");
   if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
@@ -160,6 +209,7 @@ export async function verifyProgram(program: Program, digest: string) {
         a.name.startsWith("net.") ||
         a.name.startsWith("capture.") ||
         a.name.startsWith("location.") ||
+        a.name.startsWith("members.") ||
         a.name.startsWith("clipboard.") ||
         a.name.startsWith("notifications.") ||
         ["content.request", "records.request", "env.getLimits"].includes(a.name),

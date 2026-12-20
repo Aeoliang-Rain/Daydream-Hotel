@@ -196,6 +196,47 @@ pub fn ciphertext(root: &Path, index: &Index, id: &str) -> Result<Vec<u8>> {
     require(data.len() == *n && digest(&data) == id, INTEGRITY)?;
     Ok(data)
 }
+// Keep the verification pass before any target mutation. Large parts may
+// read and authenticate several blocks at a time, but the digest and writes
+// must consume the original order. Each worker owns at most one decoded
+// block, and dropping the receivers on failure releases all waiting workers.
+fn ordered_read<T: Sync, U: Send>(
+    ids: &[T],
+    load: impl Fn(&T) -> Result<U> + Sync,
+    mut consume: impl FnMut(U) -> Result<()>,
+) -> Result<()> {
+    let readers = (ids.len() / 16).clamp(1, 4);
+    if readers == 1 {
+        for id in ids {
+            consume(load(id)?)?;
+        }
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let mut lanes = Vec::with_capacity(readers);
+        for lane in 0..readers {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+            lanes.push(receiver);
+            let load = &load;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for id in ids.iter().skip(lane).step_by(readers) {
+                        let data = load(id);
+                        let stop = data.is_err();
+                        if sender.send(data).is_err() || stop {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|_| IO)?;
+        }
+        for n in 0..ids.len() {
+            consume(lanes[n % readers].recv().map_err(|_| IO)??)?;
+        }
+        Ok(())
+    })
+}
+
 impl Package {
     pub fn open(root: &Path, instance: Uuid, authority: &[u8], key: &[u8]) -> Result<Self> {
         let root = directory(root)?;
@@ -263,26 +304,59 @@ impl Package {
         require(digest(&raw) == entry.sha256, INTEGRITY)?;
         Ok(raw)
     }
-    pub fn verify_all(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        for part in self.manifest.files.values() {
-            let mut h = Sha256::new();
-            let mut remaining = part.size;
-            for id in &part.blocks {
+    fn read_part(
+        &self,
+        part: &Part,
+        check: &(dyn Fn() -> Result<()> + Sync),
+        mut output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut hash = Sha256::new();
+        let mut remaining = part.size;
+        ordered_read(
+            &part.blocks,
+            |id| {
                 check()?;
-                let chunk = self.read(id)?;
-                require(chunk.len() as u64 == remaining.min(BLOCK as u64), INTEGRITY)?;
-                remaining -= chunk.len() as u64;
-                h.update(chunk);
+                self.read(id)
+            },
+            |data| {
+                require(data.len() as u64 == remaining.min(BLOCK as u64), INTEGRITY)?;
+                remaining -= data.len() as u64;
+                hash.update(&data);
+                output(&data)
+            },
+        )?;
+        require(
+            remaining == 0 && format!("{:x}", hash.finalize()) == part.sha256,
+            INTEGRITY,
+        )
+    }
+    pub fn verify_all(&self, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+        // Attachment chunks are separate one-block parts. Group them for
+        // verification, without nesting parallel readers on larger files.
+        let verify = |part: &Part| self.read_part(part, check, |_| Ok(()));
+        let flush = |parts: &[&Part]| ordered_read(parts, |part| verify(part), Ok);
+        let mut parts = Vec::new();
+        for part in self.manifest.files.values() {
+            if part.blocks.len() == 1 {
+                parts.push(part);
+                if parts.len() < 2048 {
+                    continue;
+                }
             }
-            require(format!("{:x}", h.finalize()) == part.sha256, INTEGRITY)?;
+            flush(&parts)?;
+            parts.clear();
+            if part.blocks.len() != 1 {
+                verify(part)?;
+            }
         }
-        Ok(())
+        flush(&parts)?;
+        check()
     }
     pub fn restore_asset(
         &self,
         name: &str,
         root: &Path,
-        check: &dyn Fn() -> Result<()>,
+        check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         let relative = name.strip_prefix("assets/").ok_or(BAD)?;
         let path = root.join(relative);
@@ -290,14 +364,10 @@ impl Package {
         require(directory(path.parent().ok_or(IO)?)?.starts_with(root), IO)?;
         let mut f = create_file(&path)?;
         let part = self.part(name)?;
-        let mut hash = Sha256::new();
-        for id in &part.blocks {
+        self.read_part(part, check, |data| {
             check()?;
-            let v = self.read(id)?;
-            hash.update(&v);
-            f.write_all(&v).map_err(|_| IO)?;
-        }
-        require(format!("{:x}", hash.finalize()) == part.sha256, INTEGRITY)?;
+            f.write_all(data).map_err(|_| IO)
+        })?;
         #[cfg(unix)]
         if part.executable {
             use std::os::unix::fs::PermissionsExt;
@@ -625,6 +695,80 @@ mod tests {
     use super::*;
     fn output() -> PathBuf {
         std::env::temp_dir().join(format!("daydream-export-{}", Uuid::new_v4()))
+    }
+    #[test]
+    fn parallel_parts_are_ordered_and_early_errors_release_workers() {
+        let ids = (0..71).map(|i| i.to_string()).collect::<Vec<_>>();
+        let mut next = 0;
+        ordered_read(
+            &ids,
+            |id| Ok(id.as_bytes().to_vec()),
+            |data| {
+                assert_eq!(data, ids[next].as_bytes());
+                next += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(next, ids.len());
+        let mut accepted = 0;
+        let read = ordered_read(
+            &ids,
+            |id| {
+                if id == "8" {
+                    return Err(INTEGRITY);
+                }
+                Ok(vec![1])
+            },
+            |_| {
+                accepted += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(read, Err(INTEGRITY));
+        assert_eq!(accepted, 8);
+        let stopped = ordered_read(&ids, |_| Ok(vec![1]), |_| Err(FORBIDDEN));
+        assert_eq!(stopped, Err(FORBIDDEN));
+    }
+    #[test]
+    fn batched_single_block_verification_checks_each_member_and_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = output();
+        let instance = Uuid::new_v4();
+        let key = random::<32>().unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&random::<32>().unwrap()).unwrap();
+        let mut writer = Writer::create(&dir, instance, &key, &|| Ok(()), None).unwrap();
+        for n in 0u32..71 {
+            writer
+                .add(&format!("objects/{n:02}"), &n.to_be_bytes())
+                .unwrap();
+        }
+        writer.finish(serde_json::json!({}), &signer).unwrap();
+        let p = Package::open(&dir, instance, signer.public_key().as_ref(), &key).unwrap();
+        let checks = AtomicUsize::new(0);
+        p.verify_all(&|| {
+            checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 72);
+        checks.store(0, Ordering::SeqCst);
+        let revoked =
+            p.verify_all(&|| require(checks.fetch_add(1, Ordering::SeqCst) < 7, FORBIDDEN));
+        assert_eq!(revoked, Err(FORBIDDEN));
+        assert!(checks.load(Ordering::SeqCst) < 71);
+        let tail = &p.part("objects/70").unwrap().blocks[0];
+        let block = p.blocks.join(tail);
+        let mut bytes = fs::read(&block).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&block, bytes).unwrap();
+        assert_eq!(p.verify_all(&|| Ok(())), Err(INTEGRITY));
+        for id in p.index.blocks.keys() {
+            fs::remove_file(p.blocks.join(id)).unwrap();
+        }
+        fs::remove_file(dir.join("index.json")).unwrap();
+        fs::remove_dir(p.blocks).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn rejected_before_publish_removes_only_new_export() {

@@ -22,6 +22,8 @@ def run(b):
         f = t.frame_locator("iframe")
         t.locator("#layout").select_option(layout)
         f.get_by_role("button", name="我已知悉，继续").click()
+        f.get_by_text("阅读隐私规则",exact=True).click()
+        f.get_by_role("button",name="我同意酒店用户协议",exact=True).click()
         f.get_by_role("button", name="外部认证", exact=True).click()
         f.get_by_role("button", name="旅者档案", exact=True).first.click()
         btn(f, "设备与加密").click()

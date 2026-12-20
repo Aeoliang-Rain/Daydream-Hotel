@@ -12,6 +12,7 @@ import {
 } from "../../../platform/sdk/src/policy";
 import { NetworkPanel } from "./NetworkPanel";
 import { Audit, Budget, Directory, Preview, subjectName } from "./PolicyScope";
+import { RecordPolicyPanel } from "./RecordPolicyPanel";
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
   open: "打开梦境",
@@ -54,6 +55,9 @@ const names: Record<Action, string> = {
   locationBackground: "酒店内后台连续定位",
   locationCoarse: "粗略位置",
   locationPrecise: "精确位置",
+  memberDirectory: "查询梦境成员名录",
+  memberSelect: "在宿主窗口选择旅者",
+  memberProfile: "经授权展示梦境昵称和头像",
   clipboardRead: "从剪贴板粘贴",
   clipboardWrite: "复制到剪贴板",
   clipboardReadText: "粘贴纯文本",
@@ -751,6 +755,7 @@ export function PolicyPanel({
               />
             </>
           )}
+          {product !== "traveler" && <RecordPolicyPanel admin={admin} />}
           {(admin || dream) && (
             <>
               {data.management?.policy && <Directory api={api} execute={execute} data={data} />}

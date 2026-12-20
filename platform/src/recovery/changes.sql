@@ -28,14 +28,18 @@ SELECT c.traveler_id,c.dream_id,c.k,c.change_id,c.previous,c.current_hash,
        SELECT FROM secure_member m WHERE m.room=chat.room AND m.account=c.traveler_id AND m.admitted
     )) THEN 'withdrawn'
     WHEN chat.n IS NOT NULL THEN 'conversation'
+    WHEN cardinality(fp.independent)>0 THEN 'document'
     WHEN i.id IS NOT NULL AND (cardinality(i.readers)>0 OR cardinality(i.writers)>0) THEN 'document'
   END AS conflict,
   jsonb_build_object('dream',c.dream_id,'owner',c.traveler_id,'document',i.id,'grants',i.grant_version,
     'message',chat.message_id,'conversation',chat.room,'revision',room.revision,'edits',room.edits,
-    'device',dev.state,'erased',c.erased,'record',a.record_key,'resource',i.resource,
+    'device',dev.state,'erased',c.erased,'record',a.record_key,'fileGrants',fp.revision,'resource',i.resource,
     'encryptedRevisions',vault.revisions,'encryptedAcl',vault.acl,'active',d.current_digest,'enabled',u.enabled,'participantIds',CASE
       WHEN vault.acl IS NOT NULL THEN vault.guests
       WHEN chat.n IS NOT NULL THEN (SELECT jsonb_agg(account ORDER BY account) FROM secure_member m WHERE m.room=chat.room AND admitted)
+      WHEN fp.file_id IS NOT NULL THEN (SELECT jsonb_agg(account ORDER BY account) FROM app_member m
+        WHERE m.dream=c.dream_id AND (m.member=ANY(fp.independent)
+           OR (m.member=ANY(fp.ceiling) AND m.member=ANY(i.readers))))
       WHEN i.id IS NOT NULL THEN (SELECT jsonb_agg(account ORDER BY account) FROM app_member m
         WHERE m.dream=c.dream_id AND m.member=ANY(i.readers)) END) AS impact,
   coalesce(chat.message_id,i.id,vault.item,a.id) AS identity, chat.room,
@@ -43,7 +47,9 @@ SELECT c.traveler_id,c.dream_id,c.k,c.change_id,c.previous,c.current_hash,
 FROM changed c
 JOIN dream d ON d.id=c.dream_id JOIN traveler u ON u.id=c.traveler_id
 LEFT JOIN attachment a ON a.ledger_key=c.k AND a.dream_id=c.dream_id AND a.traveler_id=c.traveler_id
-LEFT JOIN managed_item i ON i.ledger=coalesce(a.record_key,c.k) AND i.dream=c.dream_id AND i.owner=c.traveler_id
+LEFT JOIN managed_file_permission fp ON fp.file_id=a.id
+LEFT JOIN managed_item i ON (i.ledger=coalesce(a.record_key,c.k) OR i.id=fp.linked)
+ AND i.dream=c.dream_id AND i.owner=c.traveler_id
 LEFT JOIN LATERAL (
   SELECT e.item,e.object_id,jsonb_agg(DISTINCT jsonb_build_array(e.version,e.acl_revision) ORDER BY jsonb_build_array(e.version,e.acl_revision)) AS revisions,
     jsonb_agg(DISTINCT x.admission ORDER BY x.admission) FILTER (WHERE x.admission IS NOT NULL) AS acl,

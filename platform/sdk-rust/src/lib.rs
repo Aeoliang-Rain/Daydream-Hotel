@@ -2,6 +2,19 @@
 //! State explicitly returned by the module is retained by the host.
 //! The module cannot keep handles into another call's memory.
 pub use serde_json::{self, Value, json};
+/// Return this descriptor from a session or stream step to ask the installed
+/// host for one declared SDK call. The step is invoked again with a result
+/// only after the host checks the current lease and the user has approved.
+pub fn request_service(name: &str, input: Value) -> Value {
+    json!({"service":{"name":name,"input":input}})
+}
+
+/// The host inserts this field at the top level. Guest arguments are nested
+/// under `input` and cannot impersonate a completed service.
+pub fn service_result(call: &Value) -> Option<&Value> {
+    call.get("serviceResult")
+}
+
 #[macro_export]
 macro_rules! module {
     ($handler:path) => {

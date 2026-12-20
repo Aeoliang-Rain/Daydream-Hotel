@@ -8,6 +8,7 @@ import {
 } from "../../../platform/sdk/src/privacy";
 import type { Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
+import { confirmAttachment } from "./AttachmentAccess";
 import { encryptedAction } from "./StorageFiles";
 import { native, rpc } from "./connection";
 
@@ -197,7 +198,12 @@ export function resourceAccess(
       // id for explicit reconciliation, even when it is malformed.
       if (item.schema && operation.kind === "commit" && !Object.hasOwn(operation, "request"))
         operation.request = crypto.randomUUID();
-      if (item.classification === "ordinary" && item.kind === "database" && item.schema)
+      if (
+        operation.kind !== "readOwn" &&
+        item.classification === "ordinary" &&
+        item.kind === "database" &&
+        item.schema
+      )
         return rpc("records", {
           ...identity,
           sdk: 5,
@@ -219,6 +225,16 @@ export function resourceAccess(
           return op.kind === "put"
             ? await api.put(item, op.object, op.value, op.parent)
             : await api.get(item, op.object, op.revision);
+        }
+        if (item.kind === "folder" && operation.command === "fileShare") {
+          await confirmAttachment(
+            gesture,
+            item.label,
+            operation,
+            (id) => session.request(item.id, { command: "filePolicy", id }),
+            storage.prompt,
+            () => !closed && !abort.signal.aborted,
+          );
         }
         return await session.request(item.id, operation);
       } catch (e) {

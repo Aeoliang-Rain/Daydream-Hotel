@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 mod connector;
 mod engine;
+pub(crate) mod own;
 pub(crate) use connector::{directory, manage, settle};
 pub(crate) use engine::execute as execute_merge;
 #[cfg(test)]
@@ -22,6 +23,7 @@ const LIMIT: Fault = Fault(429, "FUNCTION_RATE_LIMIT");
 enum Operation {
     Daily { resource: String, amount: i64 },
     Compute {},
+    ReadOwn { resource: String, key: String },
     Merge(records::Merge),
     Connector(Box<connector::Spec>),
 }
@@ -41,6 +43,19 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
     match &op {
         Operation::Compute {} if a["sideEffect"] == "none" => {}
         Operation::Merge(spec) => spec.validate(find_db(m, &spec.resource)?, a)?,
+        Operation::ReadOwn { resource, key }
+            if a["sideEffect"] == "none" && a["input"] == json!({})
+                && a["risk"] != "low" && a["audience"] == json!(["ui"]) =>
+        {
+            let db = find_db(m, resource)?;
+            if db["kind"] != "database" || db["access"] != "owner"
+                || db["location"] != "cloud" || db["encrypted"] != false
+                || db["schema"]["kv"] != true || key.is_empty() || key.len() > 96
+                || key.starts_with('@') || key.chars().any(char::is_control)
+            {
+                return Err(BAD);
+            }
+        }
         Operation::Connector(spec) => spec.validate(a)?,
         Operation::Daily { resource, amount }
             if (1..=1_000_000).contains(amount)
@@ -264,6 +279,14 @@ pub(crate) async fn run(
         )
         .await;
     }
+    if let Operation::ReadOwn { .. } = &op {
+        control::allowed(t, uid, Some(app), "read").await?;
+        t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap='read' FOR SHARE",
+            &[&uid,&app,&package]).await?.ok_or(DENIED)?;
+        if cmd == "callFunction" {
+            return Err(Fault(403, "PRIVACY_REQUIRED"));
+        }
+    }
     if let Operation::Merge(_) = &op {
         // Never inherit approval to call a function as a grant to read or
         // modify the database. Both explicit program grants are required.
@@ -425,6 +448,7 @@ pub(crate) async fn authorized(
         let a = declared(&m, "functionAccess", &input)?;
         match operation(&m, a)? {
             Operation::Daily { .. } | Operation::Merge(_) if !access => continue,
+            Operation::ReadOwn { .. } if !permitted(t,uid,app,"read").await? => continue,
             Operation::Connector(_) => continue,
             _ => functions
                 .push(json!({"name":name,"version":version,"source":source,"package":package})),
