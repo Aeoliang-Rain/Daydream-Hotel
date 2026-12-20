@@ -67,4 +67,39 @@ DROP TRIGGER IF EXISTS legal_restriction_history ON legal_restriction;
 CREATE TRIGGER legal_restriction_history BEFORE UPDATE OR DELETE ON legal_restriction
  FOR EACH ROW EXECUTE FUNCTION legal_immutable();
 
+CREATE INDEX IF NOT EXISTS legal_restrictions_by_actor ON legal_restriction(account,kind);
+-- Older profile content is not a valid instruction to re-enable an account.
+CREATE OR REPLACE FUNCTION legal_closed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF EXISTS(SELECT FROM legal_restriction WHERE account=NEW.id AND kind='close') THEN
+   RAISE EXCEPTION 'closed account cannot be reactivated';
+ END IF;
+ RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS legal_closed_account ON traveler;
+CREATE TRIGGER legal_closed_account BEFORE UPDATE OF enabled ON traveler
+ FOR EACH ROW WHEN (NEW.enabled AND NOT OLD.enabled) EXECUTE FUNCTION legal_closed();
+
+-- Scoped hold metadata is append-only. A deadline protects no content
+-- outside the chosen account and categories. It does not grant data access.
+CREATE TABLE IF NOT EXISTS legal_preservation(
+ account uuid NOT NULL, request uuid NOT NULL, reviewer uuid NOT NULL REFERENCES traveler,
+ category text NOT NULL CHECK(category IN ('profiles','records','files')),
+ basis text NOT NULL CHECK(length(trim(basis)) BETWEEN 1 AND 600),
+ recorded timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL CHECK(expires>recorded),
+ PRIMARY KEY(account,request,category), FOREIGN KEY(account,request) REFERENCES legal_case(account,id)
+);
+DROP TRIGGER IF EXISTS legal_preservation_history ON legal_preservation;
+CREATE TRIGGER legal_preservation_history BEFORE UPDATE OR DELETE ON legal_preservation
+ FOR EACH ROW EXECUTE FUNCTION legal_immutable();
+
+-- Resolve active holds when a dry run and the later reclamation actually run.
+-- No old attachment, backup seal or immutable reference needs to be rewritten.
+CREATE OR REPLACE VIEW legal_attachment_protection AS
+ SELECT p.id,p.staging,p.cancelled,p.expires,p.bytes,
+   CASE WHEN p.reason IN ('expired','unreferenced') AND EXISTS(
+      SELECT FROM legal_preservation h WHERE h.account=a.traveler_id AND h.category='files' AND h.expires>now())
+    THEN 'protected' ELSE p.reason END AS reason, p.point,p.locked,p.captured
+ FROM attachment_protection p JOIN attachment a ON a.id=p.id;
 COMMIT;

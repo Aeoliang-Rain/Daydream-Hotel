@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Choices {
+    #[cfg(any(windows, target_os = "android"))]
+    pub(super) locks: crate::locker::Leases,
     pending: Option<(uuid::Uuid, Instant)>,
     shown: bool,
     privacy: bool,

@@ -6,7 +6,7 @@ import { validLocation } from "./location.js";
 import { validMembers } from "./members.js";
 import { validModuleServices } from "./module-services.js";
 import { validPeerManifest } from "./peer.js";
-import { validResourcePrivacy } from "./privacy-declaration.js";
+import { validResourcePrivacy, validVerification } from "./privacy-declaration.js";
 export interface Layer {
   role: "frontend" | "local" | "cloud";
   version: string;
@@ -39,6 +39,9 @@ export interface Action {
   maxCalls: number;
   cloud?: import("./functions.js").FunctionDefinition;
 }
+export type VerificationRule =
+  | { mode: "each" }
+  | { mode: "timed"; idleSeconds?: number; maxSeconds?: number };
 export interface Resource {
   id: string;
   kind: "database" | "folder";
@@ -46,6 +49,8 @@ export interface Resource {
   label: string;
   access: "owner" | "function";
   encrypted: boolean;
+  /** System verification for a local, owner-only encrypted database. */
+  verification?: VerificationRule;
   classification: "ordinary" | "private";
   schema?: import("./records.js").RecordSchema;
   privacy?: { purpose: string; contents: string[]; revision: number };
@@ -193,6 +198,7 @@ export async function verifyProgram(program: Program, digest: string) {
     Object.values(program.layers).filter((layer) => layer.role === "local").length !== 1
   )
     throw Error("INVALID_LOCAL_STATE");
+  if (!program.resources.every(validVerification)) throw Error("INVALID_VAULT_POLICY");
   if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
   if (!validCapture(program)) throw Error("INVALID_CAPTURE");
   if (!validLocation(program)) throw Error("INVALID_LOCATION");

@@ -210,7 +210,7 @@ async fn preferences(t: &Transaction<'_>, point: Uuid, user: Option<Uuid>) -> Re
         WHERE p.n<=bound.n AND ($2::uuid IS NULL OR p.traveler=$2) ORDER BY p.traveler,p.n DESC
       )
       SELECT t.id,t.revision,p.digest FROM historical p JOIN traveler t ON t.id=p.traveler
-      WHERE t.enabled AND encode(sha256(convert_to(jsonb_build_object('name',t.name,'favorites',t.favorites)::text,'UTF8')),'hex')<>p.digest
+      WHERE t.enabled AND NOT EXISTS (SELECT FROM legal_restriction r WHERE r.account=t.id) AND encode(sha256(convert_to(jsonb_build_object('name',t.name,'favorites',t.favorites)::text,'UTF8')),'hex')<>p.digest
       ORDER BY t.id FOR UPDATE OF t",&[&point,&user]).await?)
 }
 
@@ -241,7 +241,7 @@ pub(crate) async fn run(
     };
     if let Some(id) = user
         && t.query_opt(
-            "SELECT 1 FROM traveler WHERE id=$1 AND enabled FOR UPDATE",
+            "SELECT 1 FROM traveler WHERE id=$1 AND enabled AND NOT EXISTS (SELECT FROM legal_restriction WHERE account=$1) FOR UPDATE",
             &[&id],
         )
         .await?

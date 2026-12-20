@@ -74,7 +74,7 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     # Keep the standalone packager in sync with the traveler-only Gradle overlay.
     permission_overlay = ET.parse(source.parent / "traveler/AndroidManifest.xml")
     private_permissions = {"android.permission." + name for name in (
-        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "RECORD_AUDIO", "CAMERA")}
+        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "RECORD_AUDIO", "CAMERA", "USE_BIOMETRIC")}
     if product == "traveler":
         for entry in permission_overlay.getroot():
             if entry.tag == "uses-feature" and entry.get(ns + "required") == "false":

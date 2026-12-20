@@ -2,6 +2,10 @@
 mod approval;
 mod choices;
 #[cfg(any(windows, target_os = "android"))]
+mod locker;
+#[cfg(any(windows, target_os = "android"))]
+mod system_verification;
+#[cfg(any(windows, target_os = "android"))]
 mod automation;
 mod network;
 #[cfg(any(windows, target_os = "android"))]
@@ -875,6 +879,16 @@ async fn only_capture_refused(
         && c.runs.accepted("check", &base, &mut checked).await.is_ok()
 }
 #[cfg(any(windows, target_os = "android"))]
+async fn invalidate_legal_login(c: &Connection, response: reqwest::Response) -> Outcome<()> {
+    if let Ok(reason) = parse(response).await
+        && reason["error"] == "LEGAL_LOGIN_REQUIRED"
+        && let Some(cookie) = c.session.as_deref()
+    {
+        profiles::offline::withdrawn(&c.binding, cookie, None).await?;
+    }
+    Ok(())
+}
+#[cfg(any(windows, target_os = "android"))]
 async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
     for probe in profiles::offline::probes(&c.binding).await? {
         let response = probe_request(c, cookie, &probe)?
@@ -883,6 +897,10 @@ async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
             .map_err(|_| upstream())?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
+            if invalidate_legal_login(c, response).await.is_err() {
+                // Preserve the unauthorized status so the caller also drops the login.
+                return Err(fail(StatusCode::UNAUTHORIZED, "LOCAL_STORAGE_UNAVAILABLE"));
+            }
             return Err(signed_out());
         }
         if status.is_success() {
@@ -914,6 +932,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         }
         drop(lock);
         return editions::issue(s,h,body["data"]["bindings"].clone())
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product=="traveler"
+        && let Some(cmd @ ("localVault" | "lockVault" | "setLocalVault"))=body["command"].as_str()
+    {
+        return locker::control(&s,&h,cmd,&body["data"]).await;
     }
     if s.product == "traveler" && body["command"] == "netIO" {
         return network::dispatch(&s,&h,&body["data"]).await;
@@ -971,6 +995,18 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     };
     #[cfg(not(any(windows, target_os = "android")))]
     let permission = None;
+    #[cfg(any(windows, target_os = "android"))]
+    let guard = if s.product=="traveler" && body["command"]=="local" {
+        let mut g=locker::Pending::prepare(lock.as_mut().ok_or_else(signed_out)?,s.port,&body["data"])?;
+        if let Some(pending)=g.as_mut(){
+            drop(lock);
+            pending.approve().await?;
+            lock=s.connection.lock().await;
+            check(&s,&h)?;
+            lock.as_ref().ok_or_else(signed_out)?.binding.verify(&h)?;
+        }
+        g
+    }else{None};
     let c = lock.as_mut().ok_or_else(signed_out)?;
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
     #[cfg(any(windows, target_os = "android"))]
@@ -1053,19 +1089,19 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .accepted("check", &check, &mut local)
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
-                let answer = c
-                    .runs
-                    .call_approved(body["data"].clone(), permission)
-                    .await
-                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                let answer = locker::execute(c,body["data"].clone(),permission,guard).await?;
                 return Ok(with_connection(true, Json(answer).into_response()));
             }
             let response = remote.ok_or_else(upstream)?;
             let status = response.status();
             if status == StatusCode::UNAUTHORIZED {
                 #[cfg(any(windows, target_os = "android"))]
+                let cleanup = invalidate_legal_login(c, response).await;
+                #[cfg(any(windows, target_os = "android"))]
                 c.binding.expire(&s.product).await?;
                 *lock = None;
+                #[cfg(any(windows, target_os = "android"))]
+                cleanup?;
                 return Err(signed_out());
             }
             if status.is_redirection() {
@@ -1089,6 +1125,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 .await
                 .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
         }
+        #[cfg(any(windows, target_os = "android"))]
+        let answer = locker::execute(c,body["data"].clone(),permission,guard).await?;
+        #[cfg(not(any(windows, target_os = "android")))]
         let answer = c
             .runs
             .call_approved(body["data"].clone(), permission)
@@ -1175,8 +1214,16 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         .map_or(StatusCode::OK, reqwest::Response::status);
     if status == StatusCode::UNAUTHORIZED {
         #[cfg(any(windows, target_os = "android"))]
+        let cleanup = if s.product == "traveler" {
+            invalidate_legal_login(c, reply.ok_or_else(upstream)?).await
+        } else {
+            Ok(())
+        };
+        #[cfg(any(windows, target_os = "android"))]
         c.binding.expire(&s.product).await?;
         *lock = None;
+        #[cfg(any(windows, target_os = "android"))]
+        cleanup?;
         return Err(signed_out());
     }
     if status.is_redirection() {
@@ -1241,6 +1288,40 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .accepted(cmd, &body["data"], &mut value)
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if from_server && cmd == "legalWithdraw" {
+                let scope = body["data"].get("dream");
+                let app = scope
+                    .map(|id| id.as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()).ok_or_else(bad))
+                    .transpose()?;
+                c.network.withdraw(app);
+                let dream = app.map(|id| id.to_string());
+                let tools = dream.as_deref().map(|id| c.automation.withdraw(id)).transpose();
+                #[cfg(windows)]
+                if let Some(id) = app {
+                    c.automation.deck.stop(&id.to_string());
+                    if let Some(surfaces) = c.surfaces.as_mut() {
+                        surfaces.close(id);
+                    }
+                }
+                if app.is_none() {
+                    c.automation = Default::default();
+                    c.choices = Default::default();
+                    c.privacy = None;
+                    c.visit = None;
+                    #[cfg(windows)]
+                    { c.surfaces = None; }
+                }
+                let cleanup = profiles::offline::withdrawn(&c.binding, cookie, dream).await;
+                if scope.is_none() {
+                    c.binding.expire(&s.product).await?;
+                }
+                if reminders::clear(c, scope).await.is_err() {
+                    value["reminders"] = json!("SYSTEM_CLEANUP_REQUIRED");
+                }
+                cleanup?;
+                tools?;
             }
         } else if matches!(cmd, "check" | "open") && status.is_client_error()
             && !(cmd == "check"

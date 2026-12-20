@@ -351,6 +351,7 @@ dependencies = [
  "wasmi",
  "wasmparser",
  "windows",
+ "windows-future",
  "zeroize",
 ]
 

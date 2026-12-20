@@ -208,6 +208,33 @@ export const syntheticPolicy = {
   agreementDigest: syntheticReceipt.accepted,
   privacyDigest: syntheticReceipt.informed,
 };
+// Standalone build suites use a restricted signing role. Prepare terms from
+// committed editions as the fixture owner, never through a privileged trigger
+// on signer writes. This function is only used on isolated test databases.
+export async function prepareEditionTerms(db) {
+  await db.query(`
+    WITH packages AS (
+      SELECT e.dream_id, e.dream_id::text||'@'||e.digest AS scope
+      FROM edition e
+    ), pending AS (
+      SELECT p.*,encode(sha256(convert_to(p.scope,'UTF8')),'hex') AS issue_key
+      FROM packages p WHERE NOT EXISTS(SELECT 1 FROM legal_issue l WHERE l.scope=p.scope)
+    ), published AS (
+      INSERT INTO legal_issue(scope,revision,digest,source,reviewer,snapshot)
+      SELECT p.scope,1,p.issue_key,'{}',d.owner_id,
+        jsonb_build_object('instance',i.id,'scope',p.scope,'digest',p.issue_key,
+          'revision',1,'name',d.title,'date','2000-01-01','operator','隔离环境测试主体',
+          'context',jsonb_build_object('receivers',legal_receivers(p.scope)),
+          'privacyDigest',repeat('a',64),'agreementDigest',repeat('b',64),
+          'terms','验收环境测试协议','privacy','仅处理合成输入','optional','[]'::jsonb)
+      FROM pending p JOIN dream d ON d.id=p.dream_id CROSS JOIN hotel_instance i
+      ON CONFLICT DO NOTHING RETURNING digest
+    )
+    INSERT INTO legal_event(account,issue,action)
+    SELECT t.id,p.digest,x FROM published p CROSS JOIN traveler t
+    CROSS JOIN unnest(ARRAY['informed','accepted']) x
+  `);
+}
 export async function readyAccounts(db, fixtures = true) {
   // Existing test account and first published test hotel policy. Transfer tests build
   // their source database offline and carry the same immutable records on takeover.
@@ -332,4 +359,160 @@ export async function verifyRights({ db, rpc, dream }) {
   );
   assert.deepEqual(states.rows[0], { enabled: false, visible: false, frozen: true });
   console.log("PASS export, account scope, verify, reason, appeal, dual closure and restriction");
+}
+
+export async function verifyRightsRollback({ db, rpc, dream }) {
+  const result = await db.query(
+    "INSERT INTO traveler(subject,name) VALUES('rights-auth','Primary') RETURNING id",
+  );
+  const actor = result.rows[0].id;
+  const call = (data, status = 200) => rpc("legalRights", data, "traveler", status, "rights-auth");
+  const admin = (data, status = 200) => rpc("legalRights", data, "admin", status);
+  const request = { op: "request", kind: "close", reason: "Synthetic", confirm: "close" };
+  // Checkpoint the owner's original content alongside another active account.
+  // A later closure cannot be undone by either a dream or an instance restore.
+  const other = (
+    await db.query(
+      "INSERT INTO traveler(subject,name) VALUES ('rights-control','Retained') RETURNING id",
+    )
+  ).rows[0].id;
+  async function append(id, text) {
+    await db.query(
+      `WITH p AS (SELECT convert_to(to_jsonb($3::text)::text,'UTF8') payload), blob AS (
+     INSERT INTO record_blob SELECT encode(sha256(payload),'hex'),payload,payload FROM p RETURNING digest)
+     INSERT INTO journal(traveler_id,dream_id,k,digest,request_id)
+       SELECT $1,$2,'retirement-smoke',digest,gen_random_uuid() FROM blob`,
+      [id, dream, text],
+    );
+  }
+  await append(actor, "unsealed prior version");
+  await append(actor, "private synthetic content");
+  await append(other, "unsealed control");
+  const staged = (
+    await db.query(
+      "INSERT INTO attachment(traveler_id,dream_id,request_id,bytes,kind,name,epoch,expected) VALUES($1,$2,gen_random_uuid(),1,'text/plain','staging',1,repeat('a',64)) RETURNING id",
+      [actor, dream],
+    )
+  ).rows[0].id;
+  await append(other, "retained synthetic content");
+  const point = (await rpc("checkpoint", {}, "admin")).point;
+  const seals = async () =>
+    (
+      await db.query(
+        "SELECT s.checksum primary_seal,m.checksum mirror_seal FROM checkpoint_seal s JOIN checkpoint_mirror m USING(point) WHERE point=$1",
+        [point],
+      )
+    ).rows;
+  const history = await seals();
+  assert.equal(history.length, 1);
+  assert.equal(history[0].primary_seal, history[0].mirror_seal);
+  await append(other, "new synthetic content");
+  const hotel = { scope: "hotel", point, confirmScope: "hotel" };
+  const before = (await rpc("inspect", hotel, "admin")).plan;
+
+  const { id: closure } = await call(request);
+  await admin({ op: "verify", id: closure, revision: 1, response: "Checked" });
+  const complete = {
+    op: "complete",
+    id: closure,
+    revision: 2,
+    response: "Account closed",
+    confirm: "close",
+  };
+  const preserve = {
+    categories: ["records", "profiles", "files"],
+    until: (Math.floor(Date.now() / 86400000) + 2) * 86400,
+    basis: "Synthetic, scoped to this verification",
+  };
+  for (const bad of [
+    { until: 1 },
+    { until: 86400 },
+    { basis: "" },
+    { categories: [] },
+    { categories: ["all"] },
+    { categories: ["profiles", "profiles"] },
+  ]) {
+    await admin({ ...complete, preserve: { ...preserve, ...bad } }, 400);
+  }
+  await admin({ ...complete, preserve });
+  const hold = (await admin({ op: "queue" })).find((row) => row.id === closure).preserve;
+  assert.equal(hold.active, true);
+  assert.deepEqual(hold.categories, ["files", "profiles", "records"]);
+  assert.equal(hold.until, preserve.until);
+  await assert.rejects(
+    db.query("UPDATE legal_preservation SET expires=expires WHERE account=$1", [actor]),
+    /immutable/,
+  );
+  const checkStaging = async () =>
+    (await db.query("SELECT reason FROM legal_attachment_protection WHERE id=$1", [staged])).rows[0]
+      .reason;
+  assert.equal(await checkStaging(), "protected");
+  // A separate account's expired hold must not retain its superseded rows.
+  const expired = (
+    await db.query(
+      "INSERT INTO legal_case(account,kind,reason,due) VALUES($1,'erase','expired verification',now()) RETURNING id",
+      [other],
+    )
+  ).rows[0].id;
+  await db.query(
+    "INSERT INTO legal_preservation(account,request,reviewer,category,basis,recorded,expires) SELECT $1,$2,id,'records','expired',now()-interval '2 day',now()-interval '1 day' FROM traveler WHERE subject='alice'",
+    [other, expired],
+  );
+  const { readFileSync } = await import("node:fs");
+  const compact = readFileSync(new URL("./src/recovery/compact.sql", import.meta.url), "utf8");
+  await db.query(compact);
+  const versions = async (id) =>
+    (
+      await db.query(
+        "SELECT count(*)::int n FROM journal WHERE traveler_id=$1 AND k='retirement-smoke' AND digest IS NOT NULL",
+        [id],
+      )
+    ).rows[0].n;
+  assert.equal(await versions(actor), 2);
+  assert.equal(await versions(other), 2);
+  assert.deepEqual(await seals(), history);
+  console.log(
+    "PASS scoped preservation: invalid dates and purpose rejected, retained file, expired hold no longer protects superseded records",
+  );
+  await assert.rejects(
+    db.query("UPDATE traveler SET enabled=true WHERE id=$1", [actor]),
+    /closed account/,
+  );
+  await rpc("restore", { ...hotel, confirm: before }, "admin", 409);
+  await rpc("inspect", { scope: "traveler", point, traveler: actor }, "admin", 403);
+  for (const plan of [hotel, { scope: "dream", confirmScope: "dream", dream, point }]) {
+    if (plan.scope === "dream") await append(other, "last synthetic content");
+    const preview = await rpc("inspect", plan, "admin");
+    assert.equal(preview.protected, 1);
+    assert.equal(preview.changes, 1);
+    const restored = await rpc("restore", { ...plan, confirm: preview.plan }, "admin");
+    assert.equal(restored.protected, 1);
+    assert.equal(restored.count, 1);
+    const current = (
+      await db.query(
+        `SELECT t.id,t.name,j.digest, v.bytes
+     FROM traveler t JOIN LATERAL (SELECT digest,k FROM journal WHERE traveler_id=t.id AND dream_id=$1
+       AND k='retirement-smoke' ORDER BY change_id DESC LIMIT 1) j ON true
+     LEFT JOIN live_record_size v ON v.traveler_id=t.id AND v.dream_id=$1 AND v.k=j.k WHERE t.id IN ($2,$3)`,
+        [dream, actor, other],
+      )
+    ).rows;
+    const closed = current.find((r) => r.id === actor);
+    assert.equal(closed.digest, null);
+    assert.equal(closed.bytes, null);
+    assert.notEqual(closed.name, "Primary");
+    assert.equal(
+      current.find((r) => r.id === other).digest,
+      (
+        await db.query(
+          "SELECT digest FROM journal WHERE traveler_id=$1 AND dream_id=$2 ORDER BY change_id LIMIT 1",
+          [other, dream],
+        )
+      ).rows[0].digest,
+    );
+    assert.deepEqual(await seals(), history);
+  }
+  console.log(
+    "PASS profile stays closed, historical authorization cannot restore deleted data, intact seals and other account rollback",
+  );
 }

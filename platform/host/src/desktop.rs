@@ -73,6 +73,7 @@ struct Window {
     local: Shared,
     server: JoinHandle<io::Result<()>>,
     visible: Option<Child>,
+    verifier: Option<crate::system_verification::Registration>,
     profile: Option<String>,
     scratch: Option<PathBuf>,
     background: Option<reminders::Background>,
@@ -111,6 +112,7 @@ impl Window {
             local,
             server: tokio::spawn(server),
             visible: None,
+            verifier: None,
             scratch: None,
             background: None,
             profile,
@@ -239,10 +241,12 @@ impl Window {
             .arg(format!("--user-data-dir={}", profile.display()))
             .spawn()?;
         self.background.take();
+        self.verifier = crate::system_verification::register(self.local.port, &child);
         self.visible = Some(child);
         Ok(())
     }
     async fn hide(&mut self) -> bool {
+        self.verifier = None;
         self.visible = None;
         self.cleanup();
         // No previous browser session may address an account running headless.
@@ -254,6 +258,7 @@ impl Window {
             return false;
         }
         c.privacy = None;
+        c.choices.locks.clear();
         c.runs.end_window();
         c.automation.end_views();
         self.background = reminders::background(&self.local, c);

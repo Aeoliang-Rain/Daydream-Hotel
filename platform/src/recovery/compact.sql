@@ -3,7 +3,9 @@
 -- Run only after validating the directory, under the boundary writer lock.
 WITH numbered AS (
   SELECT change_id,lead(change_id) OVER (PARTITION BY traveler_id,dream_id,k ORDER BY change_id) successor
-  FROM journal WHERE k NOT LIKE '@file/%'
+  FROM journal WHERE NOT EXISTS(
+    SELECT FROM legal_preservation h WHERE h.account=journal.traveler_id AND h.category='records' AND h.expires>now())
+    AND k NOT LIKE '@file/%'
 ), revoked AS (
   SELECT n.change_id FROM numbered n WHERE n.successor IS NOT NULL
     AND NOT EXISTS(SELECT FROM checkpoint p WHERE p.boundary>=n.change_id AND p.boundary<n.successor)
@@ -15,7 +17,8 @@ WITH numbered AS (
   INSERT INTO recovery_receipt(traveler_id,dream_id,request_id,change_id,k,digest)
     SELECT traveler_id,dream_id,request_id,change_id,k,digest FROM removed
 ), prefs AS (
-  SELECT n,lead(n) OVER (PARTITION BY traveler ORDER BY n) successor FROM recovery_profile
+  SELECT n,lead(n) OVER (PARTITION BY traveler ORDER BY n) successor FROM recovery_profile WHERE NOT EXISTS(
+    SELECT FROM legal_preservation h WHERE h.account=recovery_profile.traveler AND h.category='profiles' AND h.expires>now())
 ), unpinned AS (
   SELECT n FROM prefs p WHERE successor IS NOT NULL AND NOT EXISTS(
     SELECT FROM checkpoint_seal s WHERE (s.document->'profiles'->>'through')::bigint>=p.n

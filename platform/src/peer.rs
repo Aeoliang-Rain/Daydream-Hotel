@@ -101,3 +101,30 @@ pub(super) async fn peer(
     "input":spec["input"],"output":spec["output"],"timeoutMs":spec["timeoutMs"],"layer":module}}),
     )
 }
+
+// Persist only a coarse, authenticated event following transaction rollback.
+// Claimed peer identities, target IDs, names, reasons and inputs in the body
+// are not authoritative and must not enter the audit trail.
+pub(super) fn refusal(command: &str, data: &Value, reason: &Fault) -> bool {
+    match (command, reason) {
+        ("records" | "check", Fault(403, "DELEGATION_CHAIN_DENIED"))
+        | ("records", Fault(403, "RECORD_DENIED")) => true,
+        (
+            "check",
+            Fault(403, "DELEGATION_DENIED" | "UNDECLARED_IMPORT" | "UNDECLARED_OPERATION"),
+        ) => data["delegationProbe"]["cap"] == "dreamInvoke",
+        _ => false,
+    }
+}
+
+pub(super) async fn log_refusal(db: &Object, uid: Uuid, command: &str, reason: &Fault) -> Res<()> {
+    // A partial unique index keeps the first event for this actor, command
+    // and fixed error code each UTC day, even under concurrent refusal.
+    db.execute(
+        "INSERT INTO event_log(actor,action,detail)
+         SELECT id,'boundaryDenied',$2 FROM traveler WHERE id=$1 ON CONFLICT DO NOTHING",
+        &[&uid, &json!({"command":command,"reason":reason.1})],
+    )
+    .await?;
+    Ok(())
+}

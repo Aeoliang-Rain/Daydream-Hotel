@@ -399,6 +399,7 @@ impl Vault {
             let _ = self.forget(name);
         })
     }
+    pub(crate) fn save_vault_rule(&self, data:Value)->Result<()>{self.save("vault-policy",data)}
     fn save(&self, name: &str, data: Value) -> Result<()> {
         let path = self.file(name)?;
         let body = Zeroizing::new(
@@ -486,6 +487,33 @@ impl Vault {
     pub(crate) fn discard(&self, dream: &str) -> Result<()> {
         self.forget(&format!("package-{dream}"))
     }
+    // The vault belongs to this hotel and traveler. Only offline grants and
+    // remembered prompts expire. Keep authored records and their keys intact.
+    fn withdraw(&self, dream: Option<&str>) -> Result<()> {
+        if !self.db.dir.exists() {
+            return Ok(());
+        }
+        let apps = match dream {
+            Some(app) => vec![app.to_owned()],
+            None => self.installed()?,
+        };
+        let mut result = Ok(());
+        for app in apps {
+            result = result.and(self.discard(&app));
+        }
+        let _guard = self.db.lock("privacy.lock", false).map_err(|_| STORAGE)?;
+        if let Some(id) = dream {
+            let mut choices = self.preferences()?;
+            let size = choices.len();
+            choices.retain(|_, row| row["dream"] != id);
+            if size != choices.len() {
+                self.save("privacy-local", Value::Object(choices))?;
+            }
+        } else {
+            self.forget("privacy-local")?;
+        }
+        result
+    }
     fn forget(&self, name: &str) -> Result<()> {
         let path = self.file(name)?;
         match fs::remove_file(path) {
@@ -514,7 +542,7 @@ impl Vault {
         for key in ["verifiedAt", "validUntil", "revision"] {
             saved["offline"][key] = response["offline"][key].clone();
         }
-        for key in ["state", "deadline", "target", "computeLimits"] {
+        for key in ["state", "deadline", "target", "computeLimits", "vaultPolicy"] {
             saved[key] = response[key].clone();
         }
         self.save(&name, saved)
@@ -726,12 +754,28 @@ pub(crate) async fn refresh(binding: &Binding, request: &Value, response: &Value
         return Ok(());
     };
     let mut summary = json!({});
-    for k in ["state", "deadline", "target", "epoch", "offline", "computeLimits"] {
+    for k in ["state", "deadline", "target", "epoch", "offline", "computeLimits", "vaultPolicy"] {
         summary[k] = response[k].clone();
     }
     let req = request.clone();
     blocking(move || {
         vault.checked(&req, &summary)?;
+        Ok(Value::Null)
+    })
+    .await?;
+    Ok(())
+}
+pub(crate) async fn withdrawn(binding: &Binding, cookie: &str, dream: Option<String>) -> Outcome<()> {
+    // An expired saved login can be declined by the hotel before identify().
+    // Only invalidate its exact saved profile. A fresh login is not that profile.
+    let Some(profile) = binding.expected.as_ref().filter(|p| {
+        binding.owner.as_ref() == Some(&p.user) || binding.borrowed_session(cookie)
+    }) else {
+        return Ok(());
+    };
+    let vault = Vault::for_profile(profile).map_err(|_| unavailable())?;
+    blocking(move || {
+        vault.withdraw(dream.as_deref())?;
         Ok(Value::Null)
     })
     .await?;
@@ -1028,6 +1072,31 @@ mod tests {
         correction["epoch"] = renewed["epoch"].clone();
         assert!(fresh.read_decision(&correction, |_| 0).is_err());
         assert!(fresh.read_decision(&scope, |_| 0).is_err());
+        fs::remove_dir_all(vault.db.dir).unwrap();
+    }
+    #[tokio::test]
+    async fn legal_withdraw_expires_offline_grants_but_retains_drafts() {
+        let (vault, request, data) = fixture();
+        let app = id(&request).unwrap();
+        let other = key();
+        vault.download(&request, &data).unwrap();
+        vault.save(&format!("package-{other}"), json!({"untouched":true})).unwrap();
+        vault.save("privacy-local", json!({"a":{"dream":app},"b":{"dream":other}})).unwrap();
+        run(&vault, &request, "notes.append", json!({"text":"旅行草稿"})).await;
+        vault.withdraw(Some(&app)).unwrap();
+        assert_eq!(vault.offline("open", &request).unwrap_err(), "NOT_INSTALLED");
+        assert_eq!(vault.installed().unwrap(), std::slice::from_ref(&other));
+        assert_eq!(json!(vault.preferences().unwrap()), json!({"b":{"dream":other}}));
+        vault.download(&request, &data).unwrap();
+        vault.withdraw(None).unwrap();
+        assert!(vault.installed().unwrap().is_empty());
+        assert!(vault.preferences().unwrap().is_empty());
+        assert_eq!(vault.offline("open", &request).unwrap_err(), "NOT_INSTALLED");
+        vault.download(&request, &data).unwrap();
+        assert_eq!(
+            run(&vault, &request, "notes.list", json!({})).await["value"]["lines"],
+            json!(["旅行草稿"])
+        );
         fs::remove_dir_all(vault.db.dir).unwrap();
     }
     #[tokio::test]

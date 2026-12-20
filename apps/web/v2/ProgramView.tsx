@@ -330,13 +330,14 @@ export function ProgramView({
       program,
       selected,
       storage,
-      async (resource, operation) => {
+      async (resource, operation, userActivation = false) => {
         if (!live || !link || !local || blocked || !fits()) throw Error("SESSION_CLOSED");
         const result = await rpc<{ revision: string; value?: unknown }>("local", {
           ...context,
           session: local.session,
           channel: link.channel,
           method: "resource",
+          userActivation,
           resource,
           operation,
           request: crypto.randomUUID(),

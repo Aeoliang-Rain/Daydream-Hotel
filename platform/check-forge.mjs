@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { signerRole, startBuilder } from "./verify-builder.mjs";
+import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 const database = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(database));
 const instance = uuid();
@@ -82,6 +83,7 @@ let stopBuilder;
 let signer;
 let endpoint;
 async function rpc(command, data = {}, product = "studio", status = 200, age = 0) {
+  if (command === "publish") await prepareEditionTerms(db);
   const r = await fetch(`${endpoint}/v2`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
@@ -177,6 +179,7 @@ try {
     "INSERT INTO traveler(id,subject,name,operator,creator) VALUES ($1,'studio','Creator',false,true),(gen_random_uuid(),'admin','Manager',true,false),(gen_random_uuid(),'traveler','Reader',false,false)",
     [maker],
   );
+  await readyAccounts(db, false);
   const create = (slug, name = "privatebook", status = 200) =>
     rpc(
       "create",

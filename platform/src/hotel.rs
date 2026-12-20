@@ -376,6 +376,7 @@ async fn api(
             | "forgeMode"
             | "decideForge"
             | "setOfflinePolicy"
+            | "setVaultPolicy"
             | "setRecordPolicy"
             | "setFunctionPolicy"
             | "offerConnector"
@@ -440,6 +441,16 @@ async fn api(
  functions::manage(&t,(s.instance,uid,product),s.trusted.as_deref(),cmd,data).await?},
  "functionPolicy"|"setFunctionPolicy" if operator=>functions::policy(&t,uid,cmd,data).await?,
  "setRecordPolicy" if operator=>records::policy(&t,uid,cmd,data).await?,
+ "vaultPolicy" if operator||studio=>vault_policy(&t).await?,
+ "setVaultPolicy" if operator=>{
+   if v["authenticated"].as_u64().is_none_or(|at| at>now()+5||at+120<now()){return Err(Fault(403,"REAUTH_REQUIRED"))}
+   let guard=&data["policy"];
+   let rev=data["revision"].as_i64().ok_or(Fault(400,"INVALID_VAULT_POLICY"))?;
+   if device_runtime::vault_rules::Guard::parse(guard).is_none(){return Err(Fault(400,"INVALID_VAULT_POLICY"))}
+   let row=t.query_opt("UPDATE hotel_instance SET vault_rule=$1,vault_revision=vault_revision+1 WHERE id=$2 AND vault_revision=$3 RETURNING vault_revision",&[guard,&s.instance,&rev]).await?.ok_or(Fault(409,"STALE_VAULT_POLICY"))?;
+   let result=json!({"rule":guard,"revision":row.get::<_,i64>(0)});
+   t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,$2,$3)",&[&uid,&cmd,&result]).await?;
+   result},
  "offlinePolicy" if operator=>{
  let r=t.query_one("SELECT offline_days,offline_revision FROM hotel_instance WHERE id=$1",&[&s.instance]).await?;
  json!({"days":r.get::<_,i32>(0),"revision":r.get::<_,i64>(1)})},
@@ -615,7 +626,15 @@ async fn api(
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
+ "notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
+    Ok(result)=>result,
+    Err(fault) if peer::refusal(cmd,data,&fault)=>{
+        t.rollback().await?;
+        peer::log_refusal(&db,uid,cmd,&fault).await?;
+        return Err(fault);
+    }
+    Err(fault)=>return Err(fault)
+ },
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{
  if let Some(operation)=v["privacySession"]["operation"].as_str(){
@@ -696,6 +715,15 @@ async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,publicat
     let current=studio_data::current_schema(t,dream).await?;
     if !studio_data::compatible(&manifest,current){return Err(studio_data::INCOMPATIBLE)}
  }
+ if manifest["sdk"]==5 && protected_resources(&manifest).next().is_some() {
+     let policy=vault_policy(t).await?;
+     use device_runtime::vault_rules::Guard;
+     let base=Guard::parse(&policy["rule"]).ok_or(Fault(403,"VAULT_UNAVAILABLE"))?;
+     for rule in protected_resources(&manifest) {
+         let requested=Guard::parse(rule).ok_or(Fault(400,"INVALID_VAULT_POLICY"))?;
+         if base==Guard::Each && requested!=Guard::Each{return Err(Fault(409,"VAULT_VERIFY_EACH_REQUIRED"))}
+     }
+ }
  if manifest["sdk"]==5 {privacy::publish(t,dream,uid,&manifest,data).await?; records::publish(t,dream,&manifest).await?;}
  if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
@@ -722,6 +750,13 @@ async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,publicat
 
 fn list(rows: Vec<tokio_postgres::Row>) -> Value {
     Value::Array(rows.into_iter().map(|r| r.get(0)).collect())
+}
+async fn vault_policy(t:&Transaction<'_>)->Res<Value>{
+    let row=t.query_one("SELECT vault_rule,vault_revision FROM hotel_instance",&[]).await?;
+    Ok(json!({"rule":row.get::<_,Value>(0),"revision":row.get::<_,i64>(1)}))
+}
+fn protected_resources(m:&Value)->impl Iterator<Item=&Value>{
+    m["resources"].as_array().into_iter().flatten().filter_map(|r|r.get("verification"))
 }
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let data = &envelope["data"];
@@ -803,6 +838,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
     let mut offline = None;
+    let guarded=protected_resources(&manifest).next().is_some();
     let mut local_compute = false;
     if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
         if t.query_opt(
@@ -960,6 +996,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
     }
     let mut response = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value});
+    if matches!(cmd,"check"|"open") && protocol==5 && guarded{
+        response["vaultPolicy"]=vault_policy(t).await?;
+    }
     if matches!(cmd, "check" | "open") && protocol == 5 && local_compute {
         response["computeLimits"] = control::compute_limits(t, uid, app).await?;
     }

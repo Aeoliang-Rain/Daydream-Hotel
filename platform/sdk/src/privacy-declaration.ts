@@ -1,4 +1,27 @@
 import type { Resource } from "./program.js";
+export function validVerification(r: Resource) {
+  const rule = r.verification;
+  if (rule === undefined) return true;
+  if (
+    !rule ||
+    typeof rule !== "object" ||
+    Array.isArray(rule) ||
+    r.kind !== "database" ||
+    r.encrypted !== true ||
+    r.access !== "owner" ||
+    r.location !== "local"
+  )
+    return false;
+  if (rule.mode === "each") return Object.keys(rule).length === 1;
+  const within = (n: unknown, max: number) =>
+    n === undefined || (typeof n === "number" && Number.isInteger(n) && n > 0 && n <= max);
+  return (
+    rule.mode === "timed" &&
+    Object.keys(rule).every((k) => ["mode", "idleSeconds", "maxSeconds"].includes(k)) &&
+    within(rule.idleSeconds, 300) &&
+    within(rule.maxSeconds, 86400)
+  );
+}
 const generic = new Set([
   "个人信息",
   "隐私数据",

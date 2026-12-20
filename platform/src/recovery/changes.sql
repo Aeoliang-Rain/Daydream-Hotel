@@ -18,6 +18,7 @@ WITH filtered AS NOT MATERIALIZED (
 )
 SELECT c.traveler_id,c.dream_id,c.k,c.change_id,c.previous,c.current_hash,
   CASE
+    WHEN NOT u.enabled OR EXISTS(SELECT FROM legal_restriction r WHERE r.account=c.traveler_id) THEN 'withdrawn'
     WHEN c.erased AND c.previous IS NOT NULL THEN 'erased'
     WHEN c.k LIKE '@record/%' AND i.id IS NULL THEN 'dependency'
     WHEN c.k LIKE '@file/%' AND a.id IS NULL THEN 'dependency'

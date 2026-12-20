@@ -14,7 +14,7 @@ WITH objects AS MATERIALIZED (
                OR (live.k IS NOT NULL AND am.member=ANY(fp.ceiling) AND am.member=ANY(mi.readers)))
           UNION SELECT er.actor FROM encrypted_edition ee JOIN encrypted_recipient er USING(owner,object_id,item)
             WHERE ee.file_id=a.id),'{}') AS readers
-    FROM attachment a JOIN attachment_protection p ON p.id=a.id
+    FROM attachment a JOIN legal_attachment_protection p ON p.id=a.id
     LEFT JOIN managed_file_permission policy ON policy.file_id=a.id
     LEFT JOIN secure_media sm ON sm.file_id=a.id
     WHERE ($2::uuid IS NULL OR a.dream_id=$2)

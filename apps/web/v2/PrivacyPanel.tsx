@@ -10,6 +10,7 @@ import type { Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { confirmAttachment } from "./AttachmentAccess";
 import { encryptedAction } from "./StorageFiles";
+import { VaultPolicyPanel } from "./VaultPolicyPanel";
 import { native, rpc } from "./connection";
 
 type Preference = CloudPreference & { label?: string; kind?: string };
@@ -73,6 +74,7 @@ export function PrivacyPanel() {
     <section className="stack" aria-label="隐私数据读取">
       <h2>隐私数据读取</h2>
       <p>按数据库或文件夹分别管理。清除偏好会恢复提醒，已保存的资料会保留。</p>
+      {native && <VaultPolicyPanel product="traveler" />}
       {native && <Preferences local />}
       <Preferences local={false} />
     </section>
@@ -118,7 +120,11 @@ export function resourceAccess(
   program: Program,
   source: string,
   storage: Store,
-  local: (resource: string, operation: unknown) => Promise<{ revision: string; value?: unknown }>,
+  local: (
+    resource: string,
+    operation: unknown,
+    userActivation?: boolean,
+  ) => Promise<{ revision: string; value?: unknown }>,
   publish: (task?: PendingApproval) => void,
 ) {
   let closed = false;
@@ -179,20 +185,24 @@ export function resourceAccess(
           operation.kind === "share" ||
           operation.kind === "remove");
       if (item.location === "local") {
+        if (item.verification && !native) throw Error("VAULT_UNAVAILABLE");
+        if (item.verification && !gesture) throw Error("VAULT_LOCKED");
+        const invoke = (id: string, args: unknown) =>
+          local(id, args, Boolean(item.verification && gesture));
         if (!native || program.requirements.localState === item.id) throw Error("OPERATION_DENIED");
-        if (fileAction) return encryptedAction(storage, local, item, operation, gesture);
+        if (fileAction) return encryptedAction(storage, invoke, item, operation, gesture);
         const op = objectRequest(operation);
         if (!item.encrypted) return local(item.id, op);
         if (op.kind === "put") {
           const value = await storage.seal(item, op.object, op.value);
-          return local(item.id, { ...op, value });
+          if (closed) throw Error("SESSION_CLOSED");
+          return invoke(item.id, { ...op, value });
         }
-        const packet = await local(item.id, op);
+        const packet = await invoke(item.id, op);
         if (closed) throw Error("SESSION_CLOSED");
-        return {
-          revision: packet.revision,
-          value: await storage.open(item, op.object, packet.value),
-        };
+        const value = await storage.open(item, op.object, packet.value);
+        if (closed) throw Error("SESSION_CLOSED");
+        return { revision: packet.revision, value };
       }
       // QuickJS has no ambient crypto object. Preserve a supplied receipt
       // id for explicit reconciliation, even when it is malformed.

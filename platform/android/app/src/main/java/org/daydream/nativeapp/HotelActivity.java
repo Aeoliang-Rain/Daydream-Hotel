@@ -331,6 +331,7 @@ public final class HotelActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         owner = this;
         super.onCreate(state);
+        SystemVerification.install(this);
         if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }
@@ -362,6 +363,7 @@ public final class HotelActivity extends Activity {
     }
     private void show(String url){
         Uri entry=Uri.parse(url);
+        SystemVerification.bind(this, entry.getPort());
         browser=new WebView(this);
         WebSettings s=browser.getSettings();
         s.setAllowFileAccess(false);

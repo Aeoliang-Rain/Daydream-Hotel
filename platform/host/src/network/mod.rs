@@ -108,6 +108,39 @@ impl Gate {
         Ok(v)
     }
 }
+impl Sessions {
+    pub(super) fn withdraw(&self, dream: Option<Uuid>) {
+        self.state.active.lock().unwrap().retain(|_, slot| {
+            let target = slot.gate.probe["dream"].as_str().and_then(|s| s.parse::<Uuid>().ok());
+            if dream.is_some() && target != dream {
+                return true;
+            }
+            slot.stop.send_replace(true);
+            false
+        });
+    }
+}
+#[test]
+fn legal_withdraw_stops_the_matching_streams() {
+    let sessions = Sessions::default();
+    let open = |name| {
+        let slot = Slot::new(Gate {
+            endpoint: "https://example.invalid".into(),
+            cookie: HeaderValue::from_static("test"),
+            http: reqwest::Client::new(),
+            probe: json!({"dream":name}),
+        });
+        sessions.state.active.lock().unwrap().insert(Uuid::new_v4(), slot.clone());
+        slot
+    };
+    let one = Uuid::new_v4();
+    let (first, other) = (open(one.to_string().to_uppercase()), open(Uuid::new_v4().to_string()));
+    sessions.withdraw(Some(one));
+    assert!(*first.stop.borrow() && !*other.stop.borrow());
+    sessions.withdraw(None);
+    assert!(*other.stop.borrow());
+    assert!(sessions.state.active.lock().unwrap().is_empty());
+}
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.state.closed.store(true, Ordering::SeqCst);

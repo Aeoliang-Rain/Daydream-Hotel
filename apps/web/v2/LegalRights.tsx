@@ -1,4 +1,4 @@
-import { Button, Checkbox, Field, Select, Textarea } from "@fluentui/react-components";
+import { Button, Checkbox, Field, Input, Select, Textarea } from "@fluentui/react-components";
 import { useState } from "react";
 import { snapshot } from "./LegalNotice";
 import { rpc } from "./connection";
@@ -21,7 +21,57 @@ const states = {
   resolved: "已答复",
 };
 type Kind = keyof typeof kinds;
+const categories = { profiles: "账号资料历史", records: "历史记录", files: "文件及缓存引用" };
+type Category = keyof typeof categories;
+type Hold = { categories: Category[]; basis: string; until: number; active?: boolean };
+const emptyHold: Hold = { categories: [], basis: "", until: 0 };
+const dateOf = (until: number) => new Date(until * 1000).toISOString().slice(0, 10);
+function Preserve({ hold, change }: { hold: Hold; change: (h: Hold) => void }) {
+  return (
+    <div className="stack">
+      <strong>注销时的限期保全（可选）</strong>
+      <p>
+        仅在有明确依据时勾选。本次指定的资料将暂缓清理，既有访问权限仍失效。截止后恢复正常清理规则，仍被快照或其他旅者引用的内容不会随即物理删除。
+      </p>
+      {(Object.keys(categories) as Category[]).map((k) => (
+        <Checkbox
+          key={k}
+          label={categories[k]}
+          checked={hold.categories.includes(k)}
+          onChange={(_, v) =>
+            change({
+              ...hold,
+              categories:
+                v.checked === true
+                  ? [...hold.categories, k]
+                  : hold.categories.filter((x) => x !== k),
+            })
+          }
+        />
+      ))}
+      {hold.categories.length > 0 && (
+        <>
+          <Field label="保全依据及范围（勿填敏感正文）" required>
+            <Textarea
+              maxLength={200}
+              value={hold.basis}
+              onChange={(_, v) => change({ ...hold, basis: v.value })}
+            />
+          </Field>
+          <Field label="保全截止日期（当日 UTC 零时解除）" required>
+            <Input
+              type="date"
+              value={hold.until ? dateOf(hold.until) : ""}
+              onChange={(_, v) => change({ ...hold, until: Date.parse(v.value) / 1000 || 0 })}
+            />
+          </Field>
+        </>
+      )}
+    </div>
+  );
+}
 type Case = {
+  preserve?: Hold;
   id: string;
   kind: Kind;
   status: keyof typeof states;
@@ -41,6 +91,7 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
   const [reason, describe] = useState("");
   const [answer, write] = useState<Record<string, string>>({});
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
+  const [preservation, setPreservation] = useState<Record<string, Hold>>({});
   const [note, say] = useState("");
   const [busy, wait] = useState(false);
   async function submit(op: string, item?: Case) {
@@ -52,7 +103,14 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
         const profile = await rpc("legalRights", { op });
         snapshot(JSON.stringify(profile, null, 2), "旅者资料与授权记录.json");
       } else if (op !== "load") {
+        const hold =
+          admin && item?.kind === "close" && op === "complete" ? preservation[item.id] : undefined;
+        if (hold?.categories.length && (!hold.basis.trim() || !(hold.until > Date.now() / 1000))) {
+          say("请填写保全依据和将来的截止日期。");
+          return;
+        }
         await rpc("legalRights", {
+          preserve: hold?.categories.length ? hold : undefined,
           op,
           id: item?.id,
           revision: item?.revision,
@@ -61,6 +119,7 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
           response: item ? answer[item.id] : undefined,
           confirm: confirmed[item?.id ?? "request"] ? (item?.kind ?? kind) : undefined,
         });
+        setPreservation({});
         if (!item) describe("");
         write({});
         setConfirmed({});
@@ -157,6 +216,20 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
               <p>
                 <bdi>{item.reason}</bdi>
               </p>
+              {admin && item.preserve && (
+                <div className="stack">
+                  <strong>
+                    {item.preserve.active ? "保全中" : "保全已到期，仍需核对处置结果"}
+                  </strong>
+                  <p>
+                    {item.preserve.categories.map((k) => categories[k]).join("、")} · 截至{" "}
+                    {dateOf(item.preserve.until)} UTC 零时
+                  </p>
+                  <p>
+                    依据　<bdi>{item.preserve.basis}</bdi>
+                  </p>
+                </div>
+              )}
               {item.response && (
                 <p>
                   回复　<bdi>{item.response}</bdi>
@@ -174,6 +247,15 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
                   {item.status === "verified" ? (
                     item.previousReviewer && (
                       <>
+                        {item.kind === "close" && (
+                          <Preserve
+                            hold={preservation[item.id] ?? emptyHold}
+                            change={(h) => {
+                              setPreservation({ ...preservation, [item.id]: h });
+                              setConfirmed({ ...confirmed, [item.id]: false });
+                            }}
+                          />
+                        )}
                         {safety(item.id, item.kind)}
                         <div className="row">
                           <Button

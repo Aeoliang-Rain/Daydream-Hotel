@@ -38,6 +38,28 @@ impl Running {
             })
             .ok_or(DENIED)
     }
+    pub(super) fn vault_scope(&self, v: &Value) -> Result<Option<Value>> {
+        if v["method"] != "resource" {
+            return Ok(None);
+        }
+        let r = self.declared_object(v)?;
+        let Some(rule) = r.get("verification") else {
+            return Ok(None);
+        };
+        if r["kind"] != "database"
+            || r["encrypted"] != true
+            || vault_rules::Guard::parse(rule).is_none()
+            || vault_rules::Guard::parse(&self.vault_policy["rule"]).is_none()
+            || self.vault_policy["revision"].as_u64().is_none()
+        {
+            return Err("VAULT_UNAVAILABLE");
+        }
+        Ok(Some(
+            json!({"session":self.session,"channel":self.channel,"epoch":self.epoch,
+            "dream":v["dream"],"version":self.hash,"frontend":self.selected,"resource":r["id"],
+            "app":rule,"policy":self.vault_policy,"request":canonical_uuid(v,"request")?.to_string()}),
+        ))
+    }
     pub(super) fn disclosure_for_object(&self, v: &Value) -> Result<Option<Value>> {
         let resource = self.declared_object(v)?;
         let op = &v["operation"];
@@ -165,12 +187,33 @@ fn canonical_uuid(v: &Value, name: &str) -> Result<Uuid> {
 #[allow(dead_code)]
 impl Sessions {
     pub(crate) fn object_sources(&self, binding: &Value) -> Result<Value> {
-        let mut result=self.2.lock().map_err(|_|CLOSED)?.cloud_sources(binding).ok_or(CLOSED)?;
-        if let Ok(local)=self.native_objects(binding) {
-            result["resources"].as_array_mut().ok_or(CLOSED)?.extend_from_slice(local["resources"].as_array().ok_or(CLOSED)?);
-            result["session"]=local["session"].clone();
+        let mut result = self
+            .2
+            .lock()
+            .map_err(|_| CLOSED)?
+            .cloud_sources(binding)
+            .ok_or(CLOSED)?;
+        if let Ok(local) = self.native_objects(binding) {
+            result["resources"]
+                .as_array_mut()
+                .ok_or(CLOSED)?
+                .extend_from_slice(local["resources"].as_array().ok_or(CLOSED)?);
+            result["session"] = local["session"].clone();
         }
         Ok(result)
+    }
+    #[allow(dead_code)] // Native only
+    pub(crate) fn vault_scope(&self, v: &Value) -> Result<Option<Value>> {
+        if v["method"] != "resource" {
+            return Ok(None);
+        }
+        let runs = self.0.lock().map_err(|_| CLOSED)?;
+        let run = runs
+            .get(text(v, "dream")?)
+            .ok_or(CLOSED)?
+            .lock()
+            .map_err(|_| CLOSED)?;
+        run.vault_scope(v)
     }
     fn native_objects(&self, binding: &Value) -> Result<Value> {
         let map = self.0.lock().map_err(|_| CLOSED)?;
@@ -242,7 +285,11 @@ impl Sessions {
 fn storage_key(app: &str, resource: &Value) -> Result<String> {
     Ok(digest(
         &serde_json::to_vec(&json!([
-            "local-objects/1",
+            if resource.get("verification").is_some() {
+                "local-verified/1"
+            } else {
+                "local-objects/1"
+            },
             app,
             resource["id"],
             resource["kind"],
@@ -276,6 +323,80 @@ mod tests {
             data.insert(key.into(), (previous + 1, value.clone()));
             Ok(())
         }
+    }
+    #[tokio::test]
+    async fn vault_checks_authority_separately_from_privacy_and_binding() {
+        let store = Arc::new(Memory::default());
+        let runs = Sessions(Default::default(), Some(store.clone()), Default::default());
+        let mut program: Value =
+            serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
+        let r = &mut program["resources"][0];
+        r["kind"] = json!("database");
+        r["encrypted"] = json!(true);
+        let id = r["id"].clone();
+        let app = key();
+        let normal = storage_key(&app, r).unwrap();
+        r["verification"] = json!({"mode":"each"});
+        assert_ne!(normal, storage_key(&app, r).unwrap());
+        let mut reply = json!({"result":program,"epoch":1,"vaultPolicy":{"revision":1,"rule":{"mode":"timed"}}});
+        let mut v = json!({"dream":app,"digest":"verified","epoch":1,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &v, &mut reply).await.unwrap();
+        for k in ["owner", "session"] {
+            v[k] = reply["local"][k].clone();
+        }
+        v["method"] = json!("attach");
+        v["frontend"] = json!("main");
+        v["channel"] = runs.call(v.clone()).await.unwrap()["channel"].clone();
+        let object = key();
+        v["method"] = json!("resource");
+        v["resource"] = id;
+        v["request"] = json!(key());
+        v["operation"] = json!({"kind":"put","object":object,"value":"encrypted"});
+        v["verified"] = json!(true);
+        let check = runs.probe(&v).unwrap().unwrap();
+        let proof = |scope, valid| vault_rules::Proof {
+            scope,
+            valid: Box::new(move || valid),
+        };
+        let scope = runs.vault_scope(&v).unwrap().unwrap();
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), "VAULT_LOCKED");
+        assert_eq!(
+            runs.call_verified(v.clone(), None, Some(proof(scope.clone(), false)))
+                .await
+                .unwrap_err(),
+            "VAULT_LOCKED"
+        );
+        reply["vaultPolicy"] = json!({"revision":2,"rule":{"mode":"each"}});
+        runs.accepted("check", &check, &mut reply).await.unwrap();
+        assert_eq!(
+            runs.call_verified(v.clone(), None, Some(proof(scope, true)))
+                .await
+                .unwrap_err(),
+            "VAULT_LOCKED"
+        );
+        let scope = runs.vault_scope(&v).unwrap().unwrap();
+        assert!(store.0.lock().unwrap().is_empty());
+        runs.call_verified(v.clone(), None, Some(proof(scope.clone(), true)))
+            .await
+            .unwrap();
+        v["request"] = json!(key());
+        v["operation"] = json!({"kind":"get","object":object});
+        let permit = runs.disclosure(&v).unwrap().map(|scope| (scope, false));
+        assert_eq!(
+            runs.call_verified(v.clone(), permit.clone(), Some(proof(scope, true)))
+                .await
+                .unwrap_err(),
+            "VAULT_LOCKED"
+        );
+        let fresh = runs.vault_scope(&v).unwrap().unwrap();
+        assert_eq!(
+            runs.call_verified(v.clone(), permit, Some(proof(fresh, true)))
+                .await
+                .unwrap()["value"],
+            "encrypted"
+        );
+        v["channel"] = json!(key());
+        assert!(runs.vault_scope(&v).is_err());
     }
     #[tokio::test]
     async fn consent_follows_object_and_frontend_even_without_custom_backend() {

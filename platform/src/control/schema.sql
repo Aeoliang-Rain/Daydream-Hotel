@@ -53,4 +53,7 @@ UNION SELECT dream,'group',g,g::text FROM sdk_membership CROSS JOIN LATERAL unne
 ON CONFLICT DO NOTHING;
 CREATE INDEX IF NOT EXISTS sdk_policy_audit ON event_log ((detail->>'dream'),n DESC)
     WHERE action IN ('setSdkPolicy','setMembership','setQuota','trustReader','decideAccess','requestAccess');
+CREATE UNIQUE INDEX IF NOT EXISTS first_daily_boundary_denial
+    ON event_log (actor, ((at AT TIME ZONE 'UTC')::date), (detail->>'command'), (detail->>'reason'))
+    WHERE action='boundaryDenied';
 COMMIT;

@@ -47,6 +47,7 @@ const GUARDED: &[&str] = &[
     "legal_event",
     "legal_case",
     "legal_restriction",
+    "legal_preservation",
     "traveler",
     "device_identity",
     "sdk_policy",

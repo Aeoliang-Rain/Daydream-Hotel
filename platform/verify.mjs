@@ -673,6 +673,12 @@ async function runSuite() {
     await verifyPrivacy({ rpc, db, builder, instance, hotel, keys, visitKey, binaries });
     const { verifySessions } = await import("./verify-sessions.mjs");
     await verifySessions({ rpc, db, builder, instance });
+    const { verifyMatrix } = await import("./verify-sdk-matrix.mjs");
+    await verifyMatrix({ rpc, db, hotel, keys, builder, instance });
+    const { verifyDelegation } = await import("./verify-delegation.mjs");
+    await verifyDelegation({ rpc, db, builder, instance });
+    const { verifyVault } = await import("./verify-vault.mjs");
+    await verifyVault({ rpc, db, builder, instance });
     const radio = await installProgram(true);
     const local = {
       dream: radio.dream,

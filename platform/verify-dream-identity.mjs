@@ -13,6 +13,7 @@ import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { developer } from "./sdk/dist/developer.js";
 import { testPort } from "./transfer/test-port.mjs";
 import { signerRole, startBuilder } from "./verify-builder.mjs";
+import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 
 const url = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(url));
@@ -92,6 +93,7 @@ async function server(hotel, pins, work) {
     stdio: "inherit",
   });
   async function rpc(command, data = {}, expected = 200, subject = "alice", product = "studio") {
+    if (command === "publish") await prepareEditionTerms(db);
     const reply = await fetch(`${base}/v2`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
@@ -136,6 +138,10 @@ async function server(hotel, pins, work) {
       "INSERT INTO traveler(id,subject,name,creator) VALUES ($1,'alice','甲',true),(gen_random_uuid(),'bob','乙',true) ON CONFLICT DO NOTHING",
       [hotel.alice],
     );
+    await db.query(
+      "INSERT INTO traveler(subject,name,operator) VALUES('admin','Admin',true) ON CONFLICT DO NOTHING",
+    );
+    await readyAccounts(db, false);
     await work({ rpc, dev, build, travel: (c, d, e) => rpc(c, d, e, "alice", "traveler") });
   } finally {
     await stopBuilder?.();

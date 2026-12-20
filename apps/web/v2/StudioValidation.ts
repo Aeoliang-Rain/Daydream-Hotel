@@ -1,3 +1,4 @@
+import { validVerification } from "../../../platform/sdk/src/privacy-declaration";
 import {
   type Program,
   bytes,
@@ -103,6 +104,7 @@ export async function validateSource(raw: string, lock?: string) {
         ["database", "folder"].includes(resource.kind) &&
         ["cloud", "local"].includes(resource.location),
     );
+    check(validVerification(resource), "INVALID_VAULT_POLICY");
     const privacy = resource.privacy;
     if (resource.classification === "private") {
       if (!privacy) throw Error("PRIVACY_DESCRIPTION_REQUIRED");

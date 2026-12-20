@@ -1061,7 +1061,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     ) {
         still_active()?;
     }
-    if local && matches!(cmd, "open" | "check" | "revoke" | "close") {
+    if local && matches!(cmd, "open" | "check" | "revoke" | "close" | "legalWithdraw") {
         let status = response.status();
         if status.is_success() {
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)

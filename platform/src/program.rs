@@ -142,6 +142,7 @@ struct Resource {
     encrypted: bool,
     classification: String,
     privacy: Option<Privacy>,
+    verification: Option<Value>,
     schema: Option<Value>,
 }
 impl Resource {
@@ -160,6 +161,10 @@ impl Resource {
             ("ordinary", None) | ("private", Some(_))
         ) {
             return Err(Fault(400, "PRIVACY_DESCRIPTION_REQUIRED"));
+        }
+        if let Some(policy) = &self.verification {
+            require(self.kind=="database" && self.encrypted && self.location=="local"
+                && self.access=="owner" && device_runtime::vault_rules::Guard::parse(policy).is_some())?;
         }
         if let Some(v) = &self.schema {
             require(self.kind == "database" && self.location == "cloud" && !self.encrypted)?;
@@ -457,7 +462,10 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     require(bytes.len() <= MAX)?;
     let pkg: Package = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
     pkg.validate(build_input)?;
-    let data: Value = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
+    // Do not let a null field silently select unprotected storage.
+    let wire: Value=serde_json::from_slice(bytes).map_err(|_|MISSING)?;
+    require(!wire["resources"].as_array().is_some_and(|rows|rows.iter().any(|r|r.get("verification")==Some(&Value::Null))))?;
+    let data = wire;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
     if build_input {
         // Validate the future cloud ABI declarations. This projection is

@@ -257,6 +257,18 @@ impl Hub {
         matches!(a.name.as_str(), "invoke" | "object")
             || (!self.views_paused && Arc::ptr_eq(&self.view_generation, &a.view_generation))
     }
+    pub(super) fn withdraw(&mut self, app: &str) -> Outcome<()> {
+        self.expire();
+        let keys: Vec<_> = self.tools.iter().filter_map(|(key, tool)| {
+            let grant = tool.grant.as_ref()?;
+            (grant.scope.binding["dream"] == app).then(|| key.clone())
+        }).collect();
+        let mut result = Ok(());
+        for key in keys {
+            result = result.and(self.restrict(&key, "revoke").map(drop));
+        }
+        result
+    }
     fn restrict(&mut self, key: &str, operation: &str) -> Outcome<Value> {
         self.expire();
         let persistent = self.durable(key);
@@ -1065,5 +1077,31 @@ pub(super) async fn client(
     }
 }
 
+#[test]
+fn legal_withdraw_revokes_only_the_affected_tool() {
+    let mut hub = Hub::default();
+    let mut pair = |app: &str| {
+        hub.last_pair = None;
+        let result = hub.pair(&json!({"caller":"test"})).unwrap();
+        let key = result["pairing"].as_str().unwrap().to_owned();
+        let scope = Scope {
+            binding: json!({"dream":app}),
+            object: None,
+            actions: BTreeMap::new(),
+            views: vec!["read".into()],
+        };
+        hub.approve(&json!({"id":key,"duration":"session","perMinute":2}), scope).unwrap();
+        hub.session_reads.insert(key.clone());
+        let live = hub.grant(&key).unwrap().1.live.clone();
+        (key, live)
+    };
+    let app = id();
+    let (first, revoked) = pair(&app);
+    let (other, kept) = pair(&id());
+    hub.withdraw(&app).unwrap();
+    assert!(!revoked.load(Ordering::Acquire) && kept.load(Ordering::Acquire));
+    assert!(hub.grant(&first).is_err() && hub.grant(&other).is_ok());
+    assert!(!hub.session_reads.contains(&first) && hub.session_reads.contains(&other));
+}
 #[cfg(test)]
 mod tests;

@@ -13,6 +13,7 @@ import {
 import { NetworkPanel } from "./NetworkPanel";
 import { Audit, Budget, Directory, Preview, subjectName } from "./PolicyScope";
 import { RecordPolicyPanel } from "./RecordPolicyPanel";
+import { VaultPolicyPanel } from "./VaultPolicyPanel";
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
   open: "打开梦境",
@@ -756,6 +757,7 @@ export function PolicyPanel({
             </>
           )}
           {product !== "traveler" && <RecordPolicyPanel admin={admin} />}
+          {product !== "traveler" && <VaultPolicyPanel product={admin ? "admin" : "studio"} />}
           {(admin || dream) && (
             <>
               {data.management?.policy && <Directory api={api} execute={execute} data={data} />}

@@ -199,6 +199,11 @@ async function run() {
     title: "书库",
     source,
   });
+  if (process.env.TRANSFER_RIGHTS === "1") {
+    const { verifyRightsRollback } = await import("../verify-legal.mjs");
+    await verifyRightsRollback({ db, rpc, dream });
+    return;
+  }
   const manifest = {
     books: [{ author: "作者", title: "书" }],
     format: "daydream.library/1",

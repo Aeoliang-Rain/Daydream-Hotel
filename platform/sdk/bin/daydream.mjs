@@ -21,7 +21,7 @@ import { validLocation } from "../dist/location.js";
 import { validMembers } from "../dist/members.js";
 import { validModuleServices } from "../dist/module-services.js";
 import { validPeerManifest } from "../dist/peer.js";
-import { validResourcePrivacy } from "../dist/privacy-declaration.js";
+import { validResourcePrivacy, validVerification } from "../dist/privacy-declaration.js";
 import { validOwnRead } from "../dist/program.js";
 
 const digest = (b) => createHash("sha256").update(b).digest("hex");
@@ -177,6 +177,7 @@ function describe(pkg) {
   for (const r of pkg.resources) {
     demand(!ids.has(r.id), "DUPLICATE_RESOURCE");
     ids.add(r.id);
+    demand(validVerification(r), "INVALID_VAULT_POLICY");
     demand(validResourcePrivacy(r), "PRIVACY_DESCRIPTION_REQUIRED");
   }
   const size = Buffer.byteLength(JSON.stringify(pkg));

@@ -174,6 +174,9 @@ pub(crate) trait Journal: Send + Sync {
 }
 #[path = "local_attachments.rs"]
 mod local_attachments;
+#[path = "vault_rules.rs"]
+#[allow(dead_code)] // The hotel and installed host each use different parts.
+pub(crate) mod vault_rules;
 #[path = "local_objects.rs"]
 mod local_objects;
 type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
@@ -196,6 +199,7 @@ struct Running {
     session: String,
     owner: String,
     channel: String,
+    vault_policy: Value,
     protected: Option<Value>,
     running: bool,
     package: Value,
@@ -311,6 +315,7 @@ impl Running {
         }
         Ok(Self {
             _capacity: capacity,
+            vault_policy: body["vaultPolicy"].clone(),
             modules,
             objects,
             transfer: None,
@@ -653,6 +658,16 @@ impl Sessions {
         request: &Value,
         response: &mut Value,
     ) -> Result<()> {
+        if cmd == "legalWithdraw" {
+            if let Some(dream) = request.get("dream") {
+                let app = Uuid::parse_str(dream.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+                self.forget(&json!(app.to_string()));
+            } else {
+                *self.2.lock().map_err(|_| CLOSED)? = Default::default();
+                self.0.lock().map_err(|_| CLOSED)?.clear();
+            }
+            return Ok(());
+        }
         let Some(id) = request["dream"].as_str() else {
             return Ok(());
         };
@@ -678,6 +693,7 @@ impl Sessions {
                     sessions.remove(id);
                     return Err("DATA_GENERATION_CHANGED");
                 }
+                active.vault_policy=response["vaultPolicy"].clone();
                 active.tasks.sync(&response["computeLimits"]);
                 active.checked = Instant::now();
             }
@@ -699,6 +715,7 @@ impl Sessions {
         let mut context = request.clone();
         context["epoch"] = response["epoch"].clone();
         context["computeLimits"] = response["computeLimits"].clone();
+        context["vaultPolicy"] = response["vaultPolicy"].clone();
         let permit = slot().await?;
         let package = meta.clone();
         let storage = self.1.clone();
@@ -764,6 +781,11 @@ impl Sessions {
         v: Value,
         permit: Option<(Value, bool)>,
     ) -> Result<Value> {
+        self.call_verified(v,permit,None).await
+    }
+    pub(crate) async fn call_verified(
+        &self, v:Value, permit:Option<(Value,bool)>, verification: Option<vault_rules::Proof>,
+    )->Result<Value>{
         let id = text(&v, "dream")?;
         let run = {
             let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
@@ -782,7 +804,19 @@ impl Sessions {
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = capacity;
-            let answer = run.lock().map_err(|_| CLOSED)?.handle(&v, permit)?;
+            let answer = {
+                let mut running=run.lock().map_err(|_|CLOSED)?;
+                match (running.vault_scope(&v)?,verification.as_ref()) {
+                    (None,None)=>{},
+                    (Some(expected),Some(proof)) if proof.accepts(&expected)=>{},
+                    _=>return Err("VAULT_LOCKED"),
+                }
+                let result=running.handle(&v,permit)?;
+                if verification.as_ref().is_some_and(|proof|!(proof.valid)()){
+                    return Err("VAULT_LOCKED");
+                }
+                result
+            };
             if v["method"] == "resource"
                 && let Some(ticket) = answer["transfer"].as_str()
             {
@@ -814,6 +848,27 @@ mod delegated;
 #[cfg(test)]
 mod module_tests {
     use super::*;
+    #[tokio::test]
+    async fn legal_withdraw_stops_only_the_affected_runs() {
+        let runs = Sessions::default();
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let (one, two) = (key(), key());
+        for app in [&one, &two] {
+            let ctx = json!({"dream":app,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+            let mut reply = json!({"result":radio,"epoch":1});
+            runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        }
+        let mut reply = json!({});
+        assert!(runs.accepted("legalWithdraw", &json!({"dream":null}), &mut reply).await.is_err());
+        assert_eq!(runs.0.lock().unwrap().len(), 2);
+        runs.accepted("legalWithdraw", &json!({"dream":one.to_uppercase()}), &mut reply)
+            .await.unwrap();
+        assert!(!runs.0.lock().unwrap().contains_key(&one));
+        assert!(runs.0.lock().unwrap().contains_key(&two));
+        runs.accepted("legalWithdraw", &json!({}), &mut reply).await.unwrap();
+        assert!(runs.0.lock().unwrap().is_empty());
+    }
     #[tokio::test]
     async fn change_surface_keep_one_running_session() {
         let runs = Sessions::default();

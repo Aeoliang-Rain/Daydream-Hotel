@@ -418,6 +418,45 @@ test("privacy declarations checked during both compilation and verification of i
       const { pkg, report } = await compileProject(root, web("esbuild"));
       await verifyProgram(pkg, report.packageManifestDigest);
       assert.deepEqual(pkg.resources[0].privacy, valid);
+      resource.verification = { mode: "each" };
+      const rejects = async () => {
+        put("manifest.json", m);
+        await assert.rejects(compileProject(root, web("esbuild")), /INVALID_VAULT_POLICY/);
+        await assert.rejects(
+          verifyProgram({ ...pkg, resources: [resource] }, "unused"),
+          /INVALID_VAULT_POLICY/,
+        );
+      };
+      await rejects();
+      resource.encrypted = true;
+      if (location !== "local" || kind !== "database") {
+        await rejects();
+        continue;
+      }
+      for (const verification of [
+        null,
+        {},
+        { mode: "each", idleSeconds: 0 },
+        { mode: "timed", maxSeconds: 86401 },
+        { mode: "timed", idleSeconds: 301 },
+        { mode: "timed", idleSeconds: null },
+        { mode: "timed", idleSeconds: 0 },
+        { mode: "timed", maxSeconds: 0.5 },
+      ]) {
+        resource.verification = verification;
+        await rejects();
+      }
+      for (const verification of [
+        { mode: "each" },
+        { mode: "timed" },
+        { mode: "timed", idleSeconds: 120, maxSeconds: 600 },
+      ]) {
+        resource.verification = verification;
+        put("manifest.json", m);
+        const { pkg: compiled, report: meta } = await compileProject(root, web("esbuild"));
+        await verifyProgram(compiled, meta.packageManifestDigest);
+        assert.deepEqual(compiled.resources[0].verification, verification);
+      }
     }
 });
 

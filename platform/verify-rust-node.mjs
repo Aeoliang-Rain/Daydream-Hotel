@@ -75,7 +75,6 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
     assert.equal(j.failure, why);
     return j;
   };
-  await db.query("INSERT INTO traveler(subject,name,operator) VALUES('admin','Admin',true)");
   const initial = await rpc("buildPolicy");
   assert.deepEqual(
     [initial.allowWasm, initial.allowRust, initial.rustOnline],

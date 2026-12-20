@@ -20,6 +20,7 @@ export function explain(e: unknown) {
     LAYER_DIGEST_MISMATCH: "模块摘要与内容不符。请重新构建。",
     PACKAGE_DIGEST_MISMATCH: "锁文件与运行包不匹配。",
     DEPENDENCIES: "模块依赖或接口版本不匹配。",
+    INVALID_VAULT_POLICY: "加强验证仅适用于本机所有者加密数据库，请核对模式和时限。",
     PRIVACY_DESCRIPTION_REQUIRED: "隐私资源需要列明具体内容、用途与修订。",
     INVALID_WASM: "WASM 模块格式不支持或超过限制。",
     SCRIPT_ERROR: "前端执行异常。",

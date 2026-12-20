@@ -6,6 +6,7 @@ export {
   type Program,
   type Layer,
   type Action,
+  type VerificationRule,
   type Resource,
   type Fields,
   type ViewModel,

@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { processFor, signerRole, startBuilder } from "./verify-builder.mjs";
+import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 
 const database = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(database));
@@ -187,6 +188,7 @@ async function stop() {
   }
 }
 async function rpc(command, data = {}, status = 200, subject = "maker") {
+  if (command === "publish") await prepareEditionTerms(db);
   const admin = subject === "admin" || subject === "old";
   const res = await fetch(`${endpoint}/v2`, {
     method: "POST",
@@ -266,6 +268,10 @@ try {
   await db.query(
     "INSERT INTO traveler(subject,name,creator) VALUES('maker','Maker',true),('second','Second',true)",
   );
+  await db.query(
+    "INSERT INTO traveler(subject,name,operator) VALUES('admin','Admin',true) ON CONFLICT DO NOTHING",
+  );
+  await readyAccounts(db, false);
   const create = async (slug) =>
     (
       await rpc("create", {

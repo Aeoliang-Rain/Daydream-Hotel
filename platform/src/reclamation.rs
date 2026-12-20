@@ -25,7 +25,7 @@ pub async fn generation(t: &Transaction<'_>, base: &str) -> Res<String> {
 const BATCH: &str = "
 WITH candidates AS (
  SELECT p.id,c.part,c.object_key,c.hash,c.bytes,p.reason,a.traveler_id,a.dream_id
- FROM attachment_protection p JOIN attachment a USING(id) JOIN attachment_chunk c ON c.file_id=a.id
+ FROM legal_attachment_protection p JOIN attachment a USING(id) JOIN attachment_chunk c ON c.file_id=a.id
  WHERE p.reason IN ('expired','unreferenced')
  AND ($1::text IS NULL OR p.reason=$1)
  AND NOT EXISTS(SELECT FROM encrypted_edition x WHERE x.file_id=a.id)
@@ -113,7 +113,7 @@ async fn batch(
           &[&actor,&digest(token.as_bytes()),&plan]).await?;
         info["plan"] = json!(token);
         info["protected"]=json!(t.query("SELECT jsonb_build_object('file',p.id,'point',p.point,'captured',p.captured,'locked',p.locked,'bytes',p.bytes)
-         FROM attachment_protection p WHERE p.reason='protected' ORDER BY p.bytes DESC,p.id LIMIT 20",&[]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>());
+         FROM legal_attachment_protection p WHERE p.reason='protected' ORDER BY p.bytes DESC,p.id LIMIT 20",&[]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>());
         return Ok(info);
     }
     if actor.is_some() {

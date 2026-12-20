@@ -8,6 +8,8 @@ ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL 
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS protocol_rules jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_days integer NOT NULL DEFAULT 7 CHECK(offline_days BETWEEN -1 AND 3650);
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS vault_rule jsonb NOT NULL DEFAULT '{"mode":"timed"}';
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS vault_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS traveler(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), subject text UNIQUE NOT NULL, name text NOT NULL,

@@ -9,7 +9,38 @@ async fn close(t: &Transaction<'_>, account: Uuid) -> Res<()> {
     if t.query_opt("SELECT 1 FROM traveler WHERE id=$1 AND enabled AND NOT operator AND NOT EXISTS(SELECT 1 FROM dream WHERE owner_id=$1) FOR UPDATE",&[&account]).await?.is_none(){return Err(CONFLICT)}
     cancel(t, account, None).await?;
     for sql in [
+        // Revoke both directions of sharing. Membership aliases referenced by
+        // audit/charge receipts are not reissued or treated as active profiles.
         "DELETE FROM member_card WHERE account=$1",
+        "DELETE FROM recovery_delegate WHERE actor=$1",
+        "DELETE FROM managed_receipt WHERE actor=$1",
+        "DELETE FROM net_endpoint WHERE layer='traveler' AND actor=$1",
+        "UPDATE connector_key SET sealed=NULL WHERE payer='traveler' AND account=$1 AND sealed IS NOT NULL",
+        "DELETE FROM sdk_membership WHERE person=$1 OR person IN (SELECT member FROM app_member WHERE account=$1)",
+        "UPDATE managed_item SET grant_version=grant_version+1,readers='{}',writers='{}' WHERE owner=$1",
+        "UPDATE managed_item i SET grant_version=i.grant_version+1,readers=array_remove(i.readers,m.member),writers=array_remove(i.writers,m.member)
+           FROM app_member m WHERE m.account=$1 AND m.dream=i.dream AND m.member=ANY(i.readers)",
+        "UPDATE managed_file_permission p SET revision=p.revision+1,independent='{}',ceiling='{}',linked=NULL
+           FROM attachment a WHERE p.file_id=a.id AND a.traveler_id=$1",
+        "UPDATE managed_file_permission p SET revision=p.revision+1,independent=array_remove(p.independent,m.member),ceiling=array_remove(p.ceiling,m.member)
+           FROM attachment a JOIN app_member m ON m.dream=a.dream_id WHERE p.file_id=a.id AND m.account=$1
+            AND (m.member=ANY(p.independent) OR m.member=ANY(p.ceiling))",
+        "DELETE FROM encrypted_release r USING encrypted_edition e WHERE r.version=e.version
+           AND (e.owner=$1 OR r.recipient IN (SELECT id FROM device_identity WHERE traveler_id=$1))",
+        "DELETE FROM encrypted_recipient WHERE actor=$1 OR owner=$1",
+        "DELETE FROM secure_consent WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
+        "DELETE FROM secure_prekey WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
+        "DELETE FROM secure_envelope e USING device_identity d WHERE d.traveler_id=$1 AND (d.id=e.sender OR d.id=e.recipient)",
+        "UPDATE secure_message m SET retracted=true FROM device_identity d WHERE d.id=m.sender AND d.traveler_id=$1 AND NOT m.retracted",
+        "UPDATE secure_room SET revision=revision+1,edits=edits+1 WHERE id IN(SELECT room FROM secure_member WHERE account=$1 AND admitted)",
+        "UPDATE secure_member SET admitted=false WHERE account=$1 AND admitted",
+        // Append deletion markers, never rewrite a checkpoint or destroy objects
+        // that may have another owner. Existing triggers close links and indices.
+        "WITH heads AS MATERIALIZED (
+          SELECT DISTINCT ON (dream_id,k) dream_id,k,digest FROM journal WHERE traveler_id=$1 AND k NOT LIKE '@content/%'
+            ORDER BY dream_id,k,change_id DESC
+        ) INSERT INTO journal(traveler_id,dream_id,k,request_id)
+          SELECT $1,dream_id,k,gen_random_uuid() FROM heads WHERE digest IS NOT NULL",
         "DELETE FROM device_challenge WHERE traveler_id=$1",
         "DELETE FROM device_recovery WHERE traveler_id=$1",
         "UPDATE device_identity SET state='revoked',changed=now() WHERE traveler_id=$1 AND state<>'revoked'",
@@ -46,6 +77,9 @@ async fn queue(t: &Transaction<'_>, uid: Uuid, admin: bool) -> Res<Value> {
     Ok(list(t.query("SELECT jsonb_build_object('id',c.id,'kind',c.kind,'status',c.status,'reason',c.reason,
  'revision',c.revision,'requested',c.requested,'due',c.due,'late',c.due<clock_timestamp(),'updated',c.updated,
  'response',c.response,'mine',account=$1,'previousReviewer',coalesce(c.reviewer=$1,false),
+ 'preserve',(SELECT jsonb_build_object('categories',array_agg(category ORDER BY category),'basis',min(basis),
+    'until',extract(epoch FROM max(expires))::bigint,'active',max(expires)>now())
+    FROM legal_preservation WHERE request=c.id AND account=c.account HAVING count(*)>0),
  'account',CASE WHEN $2 THEN c.account ELSE NULL END)
  FROM legal_case c WHERE $2 OR account=$1 ORDER BY c.updated DESC,c.id LIMIT 100",&[&uid,&admin]).await?))
 }
@@ -59,6 +93,46 @@ fn text<'a>(v: &'a Value, key: &str) -> Res<&'a str> {
             Ok(s)
         }
     })
+}
+async fn preserve(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    account: Uuid,
+    request: Uuid,
+    input: &Value,
+) -> Res<()> {
+    if input.is_null() {
+        return Ok(());
+    }
+    let basis = text(input, "basis")?;
+    let until = input["until"]
+        .as_i64()
+        .filter(|&v| v % 86400 == 0 && v > now() as i64 && v <= 253402214400)
+        .ok_or(INVALID)?;
+    let groups = input["categories"]
+        .as_array()
+        .filter(|g| !g.is_empty() && g.len() <= 3)
+        .ok_or(INVALID)?;
+    if basis.chars().count() > 600 || basis.trim().is_empty() {
+        return Err(INVALID);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for value in groups {
+        let kind = value
+            .as_str()
+            .filter(|v| matches!(*v, "records" | "files" | "profiles"))
+            .ok_or(INVALID)?;
+        if !seen.insert(kind) {
+            return Err(INVALID);
+        }
+        t.execute(
+            "INSERT INTO legal_preservation(account,request,reviewer,category,basis,expires)
+         VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint::double precision))",
+            &[&account, &request, &uid, &kind, &basis, &until],
+        )
+        .await?;
+    }
+    Ok(())
 }
 pub(crate) async fn handle(
     t: &Transaction<'_>,
@@ -134,6 +208,11 @@ pub(crate) async fn handle(
                         return Err(CONFLICT);
                     }
                     if kind == "close" {
+                        // Close and preservation share the boundary lock used by
+                        // capture, compaction, file retirement and business recovery.
+                        t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
+                            .await?;
+                        preserve(t, uid, account, request, &data["preserve"]).await?;
                         close(t, account).await?
                     } else {
                         cancel(t, account, None).await?;
