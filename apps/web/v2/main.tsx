@@ -18,7 +18,6 @@ import {
   WeatherSunnyRegular,
 } from "@fluentui/react-icons";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { createRoot } from "react-dom/client";
 import {
   type Account,
   type Listing,
@@ -30,7 +29,7 @@ import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/
 import { AutomationPanel } from "./AutomationPanel";
 import { Creator } from "./Creator";
 import { LegalEditor } from "./LegalEditor";
-import { LegalNotice, acknowledged, prepareNotice } from "./LegalNotice";
+import { LegalNotice, acknowledged } from "./LegalNotice";
 import { LegalRights } from "./LegalRights";
 import { AgreementPanel, type Policy as PublishedPolicy } from "./LegalView";
 import { Reports } from "./ListingPanel";
@@ -43,8 +42,18 @@ import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { hostPlatform, hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { deviceShape } from "./environment";
-import statement from "./legal/notice.md?raw";
-import { formatNotice, labels } from "./legal/statement";
+import {
+  type Prepared,
+  key,
+  notice,
+  preferences,
+  product,
+  read,
+  save,
+  saved,
+  title,
+  version,
+} from "./hotelStartup";
 import { LoginMethods, methods } from "./modes";
 import { NativeEntry } from "./native";
 import "./art/daydream.css";
@@ -66,47 +75,12 @@ import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
 
-type Product = keyof typeof labels;
-const product = import.meta.env.VITE_PRODUCT as Product;
-const title = labels[product];
-const version = import.meta.env.VITE_BUILD_VERSION === "0.2.1-preview" ? "0.2.1-preview" : "0.2.1";
-if (!title) throw Error("Unknown product");
-document.title = version.endsWith("preview") ? `${title} Preview` : title;
-const key = `ddh.${product}.notice`;
 const api = client(rpc);
-let preferences: Record<string, string> = {};
-let saved = Promise.resolve();
-const read = (name: string) => {
-  if (native) return preferences[name] ?? null;
-  try {
-    return localStorage.getItem(name);
-  } catch {
-    return null;
-  }
-};
-const save = (name: string, value: string) => {
-  if (native) {
-    preferences[name] = value;
-    saved = saved
-      .then(() => post("preferences", { name, value }))
-      .catch(() => {
-        window.dispatchEvent(new Event("ddh-preference-error"));
-      });
-    return;
-  }
-  try {
-    localStorage.setItem(name, value);
-  } catch {
-    /* ephemeral profile */
-  }
-};
 const button = {
   traveler: ["我的美梦", "梦境大厅", "旅者档案"],
   studio: ["梦境管理", "梦境调试", "旅者档案"],
   admin: ["酒店管理", "旅者档案"],
 }[product];
-const notice = formatNotice(statement, product, version);
-type Prepared = Awaited<ReturnType<typeof prepareNotice>>;
 
 function NoticeDetails({ prepared }: { prepared: Prepared }) {
   const [stored, remember] = useState(() => acknowledged(prepared, read(key)));
@@ -201,6 +175,7 @@ function Settings({
       ) : selected === 2 ? (
         <Prompt
           automation={automation}
+          studioBuild={windowsClient && account.product === "studio" && !!account.context}
           key={JSON.stringify([account.instance, account.id, account.context])}
           product={account.product}
           version={version}
@@ -401,7 +376,7 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     </>
   );
 }
-function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice>> }) {
+export function Hotel({ prepared }: { prepared: Prepared }) {
   const [night, dark] = useState(() =>
     read("ddh.tone")
       ? read("ddh.tone") === "night"
@@ -756,7 +731,7 @@ function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice
                     />
                   </>
                 ) : product === "admin" ? (
-                  <Admin run={run} account={me} />
+                  <Admin key={me.id} run={run} account={me} />
                 ) : (
                   <Dreams
                     key={offline ? "offline" : "connected"}
@@ -776,16 +751,3 @@ function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice
     </FluentProvider>
   );
 }
-async function start() {
-  // Keep interactive controls off-screen while the bundled CJK font is still blank.
-  const typeface = document.fonts.load('400 16px "DDH Sans"', "白日梦酒店").catch(() => []);
-  const ready = Promise.race([
-    typeface,
-    new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
-  ]);
-  if (native) preferences = await post("preferences").catch(() => ({}));
-  const prepared = await prepareNotice(product, version, notice);
-  await ready;
-  createRoot(document.getElementById("root")!).render(<Hotel prepared={prepared} />);
-}
-void start();

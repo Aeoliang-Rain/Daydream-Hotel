@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Runtime {
     pub subscriptions: Option<i32>,
     pub interval_ms: Option<i32>,
+    pub background_seconds: Option<i32>,
+    pub background_interval_ms: Option<i32>,
     pub compute_slots: Option<i32>,
     #[serde(rename = "computeMemoryMiB")]
     pub compute_memory_mib: Option<i32>,
@@ -24,10 +26,19 @@ pub(crate) struct Runtime {
     pub traffic: Option<i32>,
 }
 impl Runtime {
+    pub(crate) fn background_available(&self) -> bool {
+        self.background_seconds != Some(0)
+            && self.compute_slots != Some(0)
+            && self.compute_time_ms != Some(0)
+            && self.compute_memory_mib != Some(0)
+            && self.compute_idle_ms.unwrap_or(300000) > self.background_interval_ms.unwrap_or(2500)
+    }
     fn validate(&self) -> Res<()> {
         for (n, low, high) in [
             (self.subscriptions, 0, 1_000_000),
             (self.interval_ms, 250, 60_000),
+            (self.background_seconds, 0, 3600),
+            (self.background_interval_ms, 1000, 60000),
             (self.compute_slots, 0, 8),
             (self.compute_memory_mib, 0, 16),
             (self.compute_buffer, 0, 262144),
@@ -66,25 +77,25 @@ pub(super) async fn set(
     } else {
         let b: Runtime = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
         b.validate()?;
-        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,connections,streams,traffic,clipboard_bytes,location_interval_ms,compute_slots,compute_memory_mib,compute_buffer,compute_time_ms,compute_idle_ms,compute_input,compute_output)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
+        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,connections,streams,traffic,clipboard_bytes,location_interval_ms,compute_slots,compute_memory_mib,compute_buffer,compute_time_ms,compute_idle_ms,compute_input,compute_output,background_seconds,background_interval_ms)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
             interval_ms=excluded.interval_ms,records_per_minute=excluded.records_per_minute,
             functions_per_minute=excluded.functions_per_minute,upload_bytes=excluded.upload_bytes,
-            connections=excluded.connections,streams=excluded.streams,traffic=excluded.traffic,clipboard_bytes=excluded.clipboard_bytes,location_interval_ms=excluded.location_interval_ms,compute_slots=excluded.compute_slots,compute_memory_mib=excluded.compute_memory_mib,compute_buffer=excluded.compute_buffer,compute_time_ms=excluded.compute_time_ms,compute_idle_ms=excluded.compute_idle_ms,compute_input=excluded.compute_input,compute_output=excluded.compute_output",
-            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes,&b.connections,&b.streams,&b.traffic,&b.clipboard_bytes,&b.location_interval_ms,&b.compute_slots,&b.compute_memory_mib,&b.compute_buffer,&b.compute_time_ms,&b.compute_idle_ms,&b.compute_input,&b.compute_output]).await?;
+            connections=excluded.connections,streams=excluded.streams,traffic=excluded.traffic,clipboard_bytes=excluded.clipboard_bytes,location_interval_ms=excluded.location_interval_ms,compute_slots=excluded.compute_slots,compute_memory_mib=excluded.compute_memory_mib,compute_buffer=excluded.compute_buffer,compute_time_ms=excluded.compute_time_ms,compute_idle_ms=excluded.compute_idle_ms,compute_input=excluded.compute_input,compute_output=excluded.compute_output,background_seconds=excluded.background_seconds,background_interval_ms=excluded.background_interval_ms",
+            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes,&b.connections,&b.streams,&b.traffic,&b.clipboard_bytes,&b.location_interval_ms,&b.compute_slots,&b.compute_memory_mib,&b.compute_buffer,&b.compute_time_ms,&b.compute_idle_ms,&b.compute_input,&b.compute_output,&b.background_seconds,&b.background_interval_ms]).await?;
     }
     Ok(json!({"scope":level,"target":who,"runtime":value}))
 }
 pub(super) async fn read(t: &Transaction<'_>, scope: Option<Uuid>, result: &mut Value) -> Res<()> {
     result["budgets"]=list(t.query("SELECT jsonb_build_object('scope',scope,'target',target,'runtime',
          jsonb_build_object('subscriptions',subscriptions,'intervalMs',interval_ms,'recordsPerMinute',records_per_minute,
-          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes,'connections',connections,'streams',streams,'traffic',traffic,'clipboardBytes',clipboard_bytes,'locationIntervalMs',location_interval_ms,'computeSlots',compute_slots,'computeMemoryMiB',compute_memory_mib,'computeBuffer',compute_buffer,'computeTimeMs',compute_time_ms,'computeIdleMs',compute_idle_ms,'computeInput',compute_input,'computeOutput',compute_output))
+          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes,'connections',connections,'streams',streams,'traffic',traffic,'clipboardBytes',clipboard_bytes,'locationIntervalMs',location_interval_ms,'computeSlots',compute_slots,'computeMemoryMiB',compute_memory_mib,'computeBuffer',compute_buffer,'computeTimeMs',compute_time_ms,'computeIdleMs',compute_idle_ms,'computeInput',compute_input,'computeOutput',compute_output,'backgroundSeconds',background_seconds,'backgroundIntervalMs',background_interval_ms))
         FROM sdk_budget WHERE ($1::uuid IS NULL AND scope<>'member') OR
          (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$1 AND member=target))
         ORDER BY scope,target LIMIT 1000",&[&scope]).await?);
     Ok(())
 }
-const BUDGET:&str="SELECT DISTINCT ON(scope) scope,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,clipboard_bytes,location_interval_ms,compute_slots,compute_memory_mib,compute_buffer,compute_time_ms,compute_idle_ms,compute_input,compute_output FROM sdk_budget
+const BUDGET:&str="SELECT DISTINCT ON(scope) scope,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,clipboard_bytes,location_interval_ms,compute_slots,compute_memory_mib,compute_buffer,compute_time_ms,compute_idle_ms,compute_input,compute_output,background_seconds,background_interval_ms FROM sdk_budget
     WHERE(scope='person' AND (target IS NULL OR target=$1))
        OR(scope='dream' AND (target IS NULL OR target=$2))
        OR(scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
@@ -101,6 +112,12 @@ pub(crate) async fn runtime(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<R
             .interval_ms
             .into_iter()
             .chain(r.get::<_, Option<i32>>(2))
+            .max();
+        b.background_seconds = min(b.background_seconds, r.get(15));
+        b.background_interval_ms = b
+            .background_interval_ms
+            .into_iter()
+            .chain(r.get::<_, Option<i32>>(16))
             .max();
         b.compute_slots = min(b.compute_slots, r.get(8));
         b.compute_memory_mib = min(b.compute_memory_mib, r.get(9));
@@ -280,9 +297,48 @@ pub(super) async fn revoke(
             }
         }
     }
+    // An intervening revocation must survive a rapid policy re-enable.
+    let mut background = 0;
+    if changed("open")
+        || changed("localCompute")
+        || changed("backgroundTask")
+        || changed("backgroundLong")
+    {
+        let running = t
+            .query(
+                "SELECT id,actor,dream,mode FROM background_execution
+          WHERE ($1::uuid IS NULL OR actor=$1) AND ($2::uuid IS NULL OR dream=$2)
+          AND expires>clock_timestamp() AND (deadline IS NULL OR deadline>clock_timestamp())",
+                params,
+            )
+            .await?;
+        for row in running {
+            let id: Uuid = row.get(0);
+            let user: Uuid = row.get(1);
+            let dream: Uuid = row.get(2);
+            let long = row.get::<_, &str>(3) == "long";
+            let cap = if long {
+                "backgroundLong"
+            } else {
+                "backgroundTask"
+            };
+            let b = runtime(t, user, dream).await?;
+            if !on(t, user, dream, "open").await?
+                || !on(t, user, dream, "localCompute").await?
+                || !on(t, user, dream, cap).await?
+                || !b.background_available()
+            {
+                background += t
+                    .execute("DELETE FROM background_execution WHERE id=$1", &[&id])
+                    .await?;
+            } else if !long && cmd == "setQuota" {
+                t.execute("UPDATE background_execution SET deadline=least(deadline,started+$2::int*interval '1 second') WHERE id=$1",&[&id,&b.background_seconds.unwrap_or(180)]).await?;
+            }
+        }
+    }
     let connections = crate::network::invalidate(t, app, account).await?;
     Ok(
-        json!({"cancelledUploads":uploads,"closedSubscriptions":subscriptions,"closedConnections":connections}),
+        json!({"cancelledUploads":uploads,"closedSubscriptions":subscriptions,"closedConnections":connections,"stoppedBackground":background}),
     )
 }
 async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool> {
@@ -298,7 +354,7 @@ async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool>
 pub(super) async fn snapshot(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<Value> {
     let sql=format!("WITH scoped AS ({BUDGET}), caps AS (
       SELECT * FROM scoped UNION ALL SELECT 'member',m.subscriptions,m.interval_ms,m.per_minute,
-      CASE WHEN f.enabled THEN f.per_minute ELSE 0 END,1073741824,8388608,1000,8,16,262144,30000,300000,16384,65536 FROM managed_policy m CROSS JOIN function_policy f
+      CASE WHEN f.enabled THEN f.per_minute ELSE 0 END,1073741824,8388608,1000,8,16,262144,30000,300000,16384,65536,NULL::int,NULL::int FROM managed_policy m CROSS JOIN function_policy f
     ), budget AS (
       SELECT c.*,
         CASE WHEN subscriptions IS NOT NULL THEN subscriptions-(SELECT count(*) FROM managed_subscription
@@ -315,7 +371,7 @@ pub(super) async fn snapshot(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<
       'subscriptions', min(subscriptions),'remainingSubscriptions',greatest(0,min(rem_subscriptions)),
       'recordsPerMinute',min(records_per_minute),'remainingRecordUnits',greatest(0,min(rem_records)),
       'functionsPerMinute',min(functions_per_minute),'remainingFunctions',greatest(0,min(rem_functions)),
-      'intervalMs',max(interval_ms),'uploadBytes',min(upload_bytes),'clipboardBytes',min(clipboard_bytes),'locationIntervalMs',max(location_interval_ms),'computeSlots',min(compute_slots),'computeMemoryMiB',min(compute_memory_mib),'computeBuffer',min(compute_buffer),'computeTimeMs',min(compute_time_ms),'computeIdleMs',min(compute_idle_ms),'computeInput',min(compute_input),'computeOutput',min(compute_output)
+      'intervalMs',max(interval_ms),'uploadBytes',min(upload_bytes),'clipboardBytes',min(clipboard_bytes),'locationIntervalMs',max(location_interval_ms),'computeSlots',min(compute_slots),'computeMemoryMiB',min(compute_memory_mib),'computeBuffer',min(compute_buffer),'computeTimeMs',min(compute_time_ms),'computeIdleMs',min(compute_idle_ms),'computeInput',min(compute_input),'computeOutput',min(compute_output),'backgroundSeconds',coalesce(min(background_seconds),180),'backgroundIntervalMs',coalesce(max(background_interval_ms),2500)
     ) FROM budget");
     Ok(t.query_one(&sql, &[&user, &app]).await?.get(0))
 }

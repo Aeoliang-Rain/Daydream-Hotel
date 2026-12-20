@@ -33,6 +33,8 @@ const names: Record<Action, string> = {
   automationVisual: "工具获取梦境画面",
   automationPoint: "工具按画面位置操作",
   dreamInvoke: "跨梦境委托调用",
+  backgroundTask: "限时后台计算",
+  backgroundLong: "长期后台计算",
   backgroundMedia: "关闭窗口后继续播放",
   netPublic: "公网服务",
   netLan: "局域网指定服务",
@@ -113,6 +115,8 @@ const groups: { scope: "dream" | "traveler" | "studio"; name: string; actions: A
       "e2eeExport",
       "dreamInvoke",
       "backgroundMedia",
+      "backgroundTask",
+      "backgroundLong",
     ],
   },
   {

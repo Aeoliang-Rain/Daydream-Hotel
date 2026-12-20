@@ -20,6 +20,8 @@ export type Action =
   | "automationPoint"
   | "dreamInvoke"
   | "backgroundMedia"
+  | "backgroundTask"
+  | "backgroundLong"
   | "netPublic"
   | "netLan"
   | "netLocal"
@@ -73,6 +75,8 @@ export type DirectoryEntry = { id: string; kind: "role" | "group"; label: string
 export type RuntimeBudget = {
   subscriptions?: number | null;
   intervalMs?: number | null;
+  backgroundSeconds?: number | null;
+  backgroundIntervalMs?: number | null;
   computeSlots?: number | null;
   computeMemoryMiB?: number | null;
   computeBuffer?: number | null;

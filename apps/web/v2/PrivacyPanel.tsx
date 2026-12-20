@@ -129,7 +129,51 @@ export function resourceAccess(
 ) {
   let closed = false;
   let abort = new AbortController();
-  let cloud: ReturnType<typeof startCloudSession> | undefined;
+  // Interactive sessions keep one "this run" decision across resources.
+  // A restored native profile may instead receive a resource-bound run.
+  type Cloud = Awaited<ReturnType<typeof startCloudSession>>;
+  type Group = { api: Cloud; resource?: string };
+  let cloud: Promise<Group> | undefined;
+  const separate = new Map<string, Promise<Group>>();
+  async function begin(resource: string): Promise<Group> {
+    let scoped = false;
+    const api = await startCloudSession(
+      async <T,>(command: string, data?: unknown) => {
+        if (!native || (command !== "startPrivacyRun" && command !== "endPrivacyRun"))
+          return rpc<T>(command, data);
+        const value = await rpc<T & { resourceBound?: boolean }>(command, {
+          ...(data as object),
+          resource,
+        });
+        if (command === "startPrivacyRun") scoped = value.resourceBound === true;
+        return value;
+      },
+      identity,
+      source,
+      open,
+      abort.signal,
+    );
+    return { api, resource: scoped ? resource : undefined };
+  }
+  async function forResource(resource: string) {
+    cloud ??= begin(resource);
+    const pending = cloud;
+    const initial = await pending.catch((error) => {
+      if (cloud === pending) cloud = undefined;
+      throw error;
+    });
+    if (closed || abort.signal.aborted || cloud !== pending) throw Error("PRIVACY_CONTEXT_CHANGED");
+    if (!initial.resource || initial.resource === resource) return initial.api;
+    const group = separate.get(resource) ?? begin(resource);
+    separate.set(resource, group);
+    const result = await group.catch((error) => {
+      if (separate.get(resource) === group) separate.delete(resource);
+      throw error;
+    });
+    if (closed || abort.signal.aborted || separate.get(resource) !== group)
+      throw Error("PRIVACY_CONTEXT_CHANGED");
+    return result.api;
+  }
   async function open(prompt: CloudPrompt) {
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
     if (!native) {
@@ -158,7 +202,9 @@ export function resourceAccess(
   }
   function closeRequest() {
     abort.abort();
-    if (cloud) void cloud.then((x) => x.close()).catch(() => {});
+    for (const group of [cloud, ...separate.values()])
+      if (group) void group.then((x) => x.api.close()).catch(() => {});
+    separate.clear();
     cloud = undefined;
     publish();
   }
@@ -234,10 +280,11 @@ export function resourceAccess(
           operation,
         });
       if (abort.signal.aborted) abort = new AbortController();
-      cloud ??= startCloudSession(rpc, identity, source, open, abort.signal);
+      const current = abort;
       try {
-        const session = await cloud;
-        if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
+        const session = await forResource(item.id);
+        if (closed || current !== abort || current.signal.aborted)
+          throw Error("PRIVACY_CONTEXT_CHANGED");
         if (item.encrypted) {
           if (fileAction)
             return await encryptedAction(storage, local, item, operation, gesture, session);
@@ -260,13 +307,14 @@ export function resourceAccess(
         return await session.request(item.id, operation);
       } catch (e) {
         if (
+          current === abort &&
           e instanceof Error &&
           ["PRIVACY_CONTEXT_CHANGED", "PRIVACY_LOGIN_REQUIRED"].includes(e.message)
         )
           closeRequest();
         throw e;
       } finally {
-        if (!closed) publish();
+        if (!closed && current === abort) publish();
       }
     },
     close() {

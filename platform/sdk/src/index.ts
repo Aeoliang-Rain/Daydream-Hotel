@@ -20,6 +20,7 @@ export {
 } from "./program.js";
 export { verifyLibrary } from "./library.js";
 export * from "./compute.js";
+export * from "./background.js";
 export * from "./records.js";
 export * from "./network.js";
 export * from "./push.js";

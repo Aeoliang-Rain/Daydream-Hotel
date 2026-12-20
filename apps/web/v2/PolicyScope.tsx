@@ -328,6 +328,8 @@ export function Directory({ api, data, execute }: Workspace) {
 const fields: [keyof RuntimeBudget, string, number, number][] = [
   ["subscriptions", "同时订阅数", 0, 1000000],
   ["intervalMs", "最短订阅间隔（毫秒）", 250, 60000],
+  ["backgroundSeconds", "限时后台时长（秒，0 关闭所有后台计算）", 0, 3600],
+  ["backgroundIntervalMs", "后台计算最短间隔（毫秒）", 1000, 60000],
   ["computeSlots", "并行计算任务数", 0, 8],
   ["computeMemoryMiB", "计算内存上限（MiB）", 0, 16],
   ["computeBuffer", "计算任务总缓冲上限（字节）", 0, 262144],

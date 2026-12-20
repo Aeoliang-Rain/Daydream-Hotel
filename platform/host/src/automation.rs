@@ -12,6 +12,8 @@ mod ledger;
 pub(super) mod login;
 #[cfg(windows)]
 pub(crate) mod media;
+#[cfg(windows)]
+pub(crate) mod background;
 mod microphone;
 mod object;
 #[cfg(windows)]
@@ -55,6 +57,8 @@ fn uuid(v: &Value, field: &str) -> Outcome<String> {
 pub(super) struct Hub {
     #[cfg(windows)]
     pub(crate) deck: media::Deck,
+    #[cfg(windows)]
+    pub(crate) jobs: background::Jobs,
     login: login::Login,
     tools: BTreeMap<String, Tool>,
     store: Option<ledger::Store>,

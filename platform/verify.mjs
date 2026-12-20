@@ -665,6 +665,8 @@ async function runSuite() {
     await verifyClipboard({ rpc, db, builder, instance });
     const { verifyLocation } = await import("./verify-location.mjs");
     await verifyLocation({ rpc, db, builder, instance });
+    const { verifyBackground } = await import("./verify-background.mjs");
+    await verifyBackground({ rpc, db, builder, instance });
     const { verifyCapture } = await import("./verify-capture.mjs");
     await verifyCapture({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");

@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validBackground } from "../dist/background.js";
 import { validCapture } from "../dist/capture.js";
 import { validClipboard } from "../dist/clipboard.js";
 import { validDataMigrations } from "../dist/data-rules.js";
@@ -106,6 +107,10 @@ function describe(pkg) {
   demand(
     validClipboard(pkg) && !pkg.actions.some((a) => a.name.startsWith("clipboard.")),
     "INVALID_CLIPBOARD",
+  );
+  demand(
+    validBackground(pkg) && !pkg.actions.some((a) => a.name.startsWith("background.")),
+    "INVALID_BACKGROUND",
   );
   demand(
     validCapture(pkg) && !pkg.actions.some((a) => a.name.startsWith("capture.")),
@@ -264,7 +269,7 @@ export async function compileProject(project, compiler, rustInput) {
                 if (args.namespace === "guest") {
                   demand(
                     args.kind === "import-statement" &&
-                      /^\.\/(?:program|compute|capture|clipboard|members|attachment-access|record-cache|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
+                      /^\.\/(?:program|compute|background|capture|clipboard|members|attachment-access|record-cache|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
                         args.path,
                       ),
                     "UNDECLARED_IMPORT",

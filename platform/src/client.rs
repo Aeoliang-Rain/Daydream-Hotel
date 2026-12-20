@@ -35,6 +35,7 @@ struct Session {
     push: Uuid,
     listeners: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
+    ordinary_restore: bool,
     operation: Option<String>,
     native_guard: Option<String>,
     subject: String,
@@ -319,7 +320,7 @@ impl Site {
         interactive: bool,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -846,6 +847,7 @@ async fn callback(
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
+        ordinary_restore: false,
         interaction: cloud_consent::Interactive::create(
             &s,
             &pending,
@@ -947,8 +949,16 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         if cmd != "me" {
             b.guard(&h)?;
         }
+        let native_profile = !b.web
+            && !h.contains_key(privacy::GUARD)
+            && !h.contains_key(visit::HEADER);
         let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
         let mut auth = current.auth.clone();
+        // Only the per-request clone may mark a cookie-only native restore.
+        // Never recover the visit, an approval, or a private run from disk.
+        auth.ordinary_restore = native_profile
+            && auth.interaction.as_ref().is_some_and(|i| i.envelope["web"] == false)
+            && matches!(cmd, "startPrivacyRun" | "endPrivacyRun" | "privacyRead");
         if auth
             .interaction
             .as_ref()

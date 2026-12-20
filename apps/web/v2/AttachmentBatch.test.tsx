@@ -7,7 +7,6 @@ import { attachments } from "../../../platform/sdk/src/files";
 import { Attachments } from "./Attachments";
 import { rpc } from "./connection";
 vi.mock("./connection", () => ({ rpc: vi.fn() }));
-vi.mock("./StoragePanel", () => ({ bytes: (count: number) => String(count) }));
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();

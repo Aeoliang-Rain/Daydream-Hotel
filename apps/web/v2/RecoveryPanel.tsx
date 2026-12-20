@@ -1,7 +1,7 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import { useDecision } from "./Decision";
-import { bytes } from "./StoragePanel";
+import { bytes } from "./byteSize";
 import { rpc } from "./connection";
 
 type Run = (fn: () => Promise<unknown>) => void;

@@ -434,7 +434,16 @@ pub async fn execute(
     cmd: &str,
     envelope: &Value,
 ) -> Res<Value> {
-    scoped(t, disk, scope, cmd, &envelope["data"], None, login(envelope)).await
+    scoped(
+        t,
+        disk,
+        scope,
+        cmd,
+        &envelope["data"],
+        None,
+        login(envelope),
+    )
+    .await
 }
 pub(crate) async fn folder(
     t: &Transaction<'_>,
@@ -628,15 +637,19 @@ pub(super) async fn publish_vault_file(
     checksum: &str,
 ) -> Res<()> {
     control::allowed(t, user, Some(app), "fileUpload").await?;
-    let row = t.query_opt(
-        "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key
+    let row = t
+        .query_opt(
+            "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key
            FROM attachment a JOIN cloud_folder f ON f.file_id=a.id
           WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND f.object_id=$4
             AND a.expected=$5 AND a.epoch=$6 AND a.kind='application/ciphertext'
             AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp()
             AND NOT EXISTS(SELECT 1 FROM encrypted_edition e WHERE e.file_id=a.id)
-          FOR UPDATE OF a", &[&file,&user,&app,&object,&checksum,&epoch]
-    ).await?.ok_or(MISSING)?;
+          FOR UPDATE OF a",
+            &[&file, &user, &app, &object, &checksum, &epoch],
+        )
+        .await?
+        .ok_or(MISSING)?;
     // Standalone and clipboard transfers cannot authorize a different
     // operation that publishes a sealed record and its key wrappers.
     if !grant(t, user, app, "open").await? || !grant(t, user, app, "fileUpload").await? {
@@ -749,6 +762,22 @@ pub async fn check_restore(
     }
     Ok(repairs)
 }
+// Measure each relation once. pg_total_relation_size would walk both
+// the table and its indexes again just to sort the same figures.
+pub async fn table_sizes(t: &Transaction<'_>) -> Res<Value> {
+    let rows = t
+        .query(
+            "WITH sizes AS MATERIALIZED (
+            SELECT relname,pg_table_size(relid) AS data_bytes,pg_indexes_size(relid) AS index_bytes
+            FROM pg_stat_user_tables WHERE schemaname=current_schema()
+         ) SELECT jsonb_build_object('name',relname,'table',data_bytes,'indexes',index_bytes)
+         FROM sizes ORDER BY data_bytes+index_bytes DESC,relname LIMIT 500",
+            &[],
+        )
+        .await?;
+    Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()))
+}
+
 pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value> {
     let user = if v["traveler"].is_null() {
         None
@@ -768,13 +797,17 @@ pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value>
     let r=t.query_one("WITH subset AS (SELECT id,bytes FROM visible_attachment WHERE ($1::uuid IS NULL OR traveler_id=$1) AND ($2::uuid IS NULL OR dream_id=$2) AND ($3::text IS NULL OR kind=$3)), objects AS (SELECT object_key, max(c.bytes) AS bytes,bool_or(part>=0) AS original FROM attachment_chunk c JOIN subset s ON c.file_id=s.id GROUP BY object_key)
  SELECT (SELECT count(*) FROM subset),(SELECT coalesce(sum(bytes),0) FROM subset),coalesce(sum(bytes) FILTER(WHERE original),0),coalesce(sum(bytes) FILTER(WHERE NOT original),0) FROM objects",&[&user,&app,&kind]).await?;
     let areas=t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'kind',kind,'count',count(*),'bytes',sum(bytes)) FROM visible_attachment WHERE ($1::uuid IS NULL OR traveler_id=$1) AND ($2::uuid IS NULL OR dream_id=$2) AND ($3::text IS NULL OR kind=$3) GROUP BY traveler_id,dream_id,kind ORDER BY sum(bytes) DESC,traveler_id,dream_id,kind LIMIT 500",&[&user,&app,&kind]).await?;
-    let tables=t.query("SELECT jsonb_build_object('name',relname,'table',pg_table_size(relid),'indexes',pg_indexes_size(relid)) FROM pg_stat_user_tables WHERE schemaname=current_schema() ORDER BY pg_total_relation_size(relid) DESC,relname LIMIT 500",&[]).await?;
+    let tables = if v["includeTables"] == false {
+        Value::Null
+    } else {
+        table_sizes(t).await?
+    };
     let (total, warning) = disk.capacity();
     let status = disk.status().await;
     let available = status.is_ok();
     let free = status.ok().flatten();
     Ok(
-        json!({"previewCache":cache_status().await,"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
+        json!({"previewCache":cache_status().await,"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables}),
     )
 }
 

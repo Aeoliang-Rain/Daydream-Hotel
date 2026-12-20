@@ -38,12 +38,18 @@ const adminKey = randomBytes(32).toString("hex");
 const samples = new Map();
 const relay = readFileSync(new URL("./examples/relay/dream.json", import.meta.url));
 const revision = (n) => n.toString(16).padStart(40, "0");
+const unavailable = new Set();
 const blocked = new Set();
 const live = new Map();
 const source = createServer((req, res) => {
   const m = /^\/maker\/(one|two)\/raw\/commit\/([0-9a-f]{40})\/dream.json$/.exec(req.url);
   assert(m && !req.headers.authorization && !req.headers.cookie);
   const commit = m[2];
+  if (unavailable.has(commit)) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
   if (blocked.has(commit)) {
     live.set(commit, res);
     res.on("close", () => {
@@ -374,7 +380,26 @@ try {
     );
     await cancel(candidate, 409);
     await queue(b, 2, 403);
-    await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" });
+    // A validated build does not authorize publishing a private or replaced
+    // public source. Only the exact pinned version is fetched, even after a
+    // newer revision becomes available.
+    const publish = { dream: b, digest: candidate.digest, policy: "compatible" };
+    unavailable.add(revision(2));
+    assert.equal((await rpc("publish", publish, 502)).error, "SOURCE_NOT_AVAILABLE");
+    unavailable.delete(revision(2));
+    samples.set(revision(2), Buffer.concat([relay, Buffer.from("\n")]));
+    assert.equal((await rpc("publish", publish, 409)).error, "SOURCE_CHANGED");
+    assert.equal(
+      (await db.query("SELECT 1 FROM dream WHERE current_digest IS NOT NULL")).rowCount,
+      0,
+    );
+    assert.equal((await db.query("SELECT 1 FROM build_job WHERE published")).rowCount, 0);
+    samples.delete(revision(2));
+    samples.set(revision(12), Buffer.from("unrelated later revision"));
+    await rpc("publish", publish);
+    console.log(
+      "T09 public source no longer available or hash changed: fail closed; original exact revision accepted",
+    );
     await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" }, 409);
     assert.equal((await db.query("SELECT 1 FROM event_log WHERE action='publish'")).rowCount, 1);
     console.log(

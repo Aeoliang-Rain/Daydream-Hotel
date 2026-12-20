@@ -1,6 +1,6 @@
 import { Button, Field, Input, ProgressBar, Select } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
-import { bytes } from "./StoragePanel";
+import { bytes } from "./byteSize";
 import { post, windowsClient } from "./connection";
 import "./transfer.css";
 

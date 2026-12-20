@@ -13,6 +13,14 @@ export {
   type Transition,
   type ViewModel,
 } from "./program.js";
+export {
+  background,
+  type BackgroundMode,
+  type BackgroundTarget,
+  type BackgroundLimits,
+  type BackgroundActivity,
+  type LifecycleEvent,
+} from "./background.js";
 export { capture, captureScope } from "./capture.js";
 export {
   attachmentAccess,

@@ -1,0 +1,17 @@
+{
+  "layers": {
+    "main": { "role": "frontend", "allow": ["notes.list"] },
+    "stats": { "role": "local" }
+  },
+  "actions": [{ "name": "notes.list", "version": 1, "layer": "stats", "permission": "compute" }],
+  "background": [
+    {
+      "module": "stats",
+      "action": "notes.list",
+      "version": 1,
+      "mode": "limited",
+      "source": "main",
+      "purpose": "定时统计文档数量"
+    }
+  ]
+}

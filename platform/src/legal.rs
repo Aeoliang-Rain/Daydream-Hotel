@@ -488,6 +488,7 @@ async fn cancel(t: &Transaction<'_>, uid: Uuid, dream: Option<Uuid>) -> Res<()> 
     for sql in [
         "DELETE FROM managed_subscription WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",
         "DELETE FROM net_lease WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",
+        "DELETE FROM background_execution WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",
         "DELETE FROM cloud_run WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",
         "DELETE FROM connector_consent WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",
         "DELETE FROM function_grant WHERE actor=$1 AND ($2::uuid IS NULL OR dream=$2)",

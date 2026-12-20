@@ -1,7 +1,8 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Entity, Settings } from "../../../platform/sdk/src/policy";
 import { useDecision } from "./Decision";
+import { bytes } from "./byteSize";
 import { rpc } from "./connection";
 
 type Group = {
@@ -17,6 +18,7 @@ type Group = {
   bytes: number;
   count: number;
 };
+type TableSize = { name: string; table: number; indexes: number };
 type Usage = {
   thresholds: Thresholds | null;
   reclamation: CleanupReport;
@@ -63,18 +65,8 @@ type Usage = {
       pressure: string;
     }[];
   };
-  tables: { name: string; table: number; indexes: number }[];
+  tables: TableSize[] | null;
 };
-export function bytes(n: number) {
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    i++;
-    v /= 1024;
-  }
-  return `${v.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${units[i]}`;
-}
 const states: Record<string, string> = {
   live: "使用中",
   protected: "历史保护",
@@ -108,6 +100,42 @@ const noFilter = {
   role: "owner",
 };
 const name = (people: Entity[], id: string) => people.find((p) => p.id === id)?.name ?? id;
+function DatabaseTables({ initial }: { initial: TableSize[] | null }) {
+  const [open, expand] = useState(false);
+  const [tables, show] = useState(initial);
+  const [failed, fail] = useState(false);
+  useEffect(() => {
+    if (!open || tables || failed) return;
+    const cancel = new AbortController();
+    rpc<TableSize[]>("storageTables", {}, cancel.signal)
+      .then((sizes) => {
+        if (!cancel.signal.aborted) show(sizes);
+      })
+      .catch(() => {
+        if (!cancel.signal.aborted) fail(true);
+      });
+    return () => cancel.abort();
+  }, [open, tables, failed]);
+  return (
+    <details onToggle={(e) => expand(e.currentTarget.open)}>
+      <summary>数据库表与索引 · 全酒店</summary>
+      <p>共用表按整表显示。表数据和索引分别计量。</p>
+      {open && !tables && !failed && <Spinner label="正在统计表和索引大小" />}
+      {failed && (
+        <div role="alert">
+          暂时无法读取数据表大小。
+          <Button onClick={() => fail(false)}>重新读取</Button>
+        </div>
+      )}
+      {tables?.map((t) => (
+        <p key={t.name}>
+          <strong>{t.name}</strong>　数据 {bytes(t.table)}　索引 {bytes(t.indexes)}
+        </p>
+      ))}
+    </details>
+  );
+}
+
 export function StoragePanel() {
   const [view, set] = useState<Usage | null>(null);
   const [data, settings] = useState<Settings>();
@@ -124,7 +152,12 @@ export function StoragePanel() {
   const app = (dream: string) => change({ ...filter, dream });
   const format = (kind: string) => change({ ...filter, kind });
   const [error, fail] = useState(false);
+  // Fast Refresh replays effects even when the filters are unchanged.
+  // Only reuse a completed read for the exact same selection in this panel.
+  // Explicit refresh and every new filter create a new selection object.
+  const loaded = useRef<typeof filter | null>(null);
   useEffect(() => {
+    if (loaded.current === filter) return;
     const cancel = new AbortController();
     fail(false);
     set(null);
@@ -132,6 +165,7 @@ export function StoragePanel() {
       rpc<Usage>(
         "fileStorage",
         {
+          includeTables: false,
           traveler: filter.traveler || null,
           dream: filter.dream || null,
           kind: filter.kind || null,
@@ -149,6 +183,7 @@ export function StoragePanel() {
     ])
       .then(([v, p]) => {
         if (!cancel.signal.aborted) {
+          loaded.current = filter;
           set(v);
           settings(p);
         }
@@ -360,15 +395,7 @@ export function StoragePanel() {
               </div>
             ))
           )}
-          <details>
-            <summary>数据库表与索引 · 全酒店</summary>
-            <p>共用表按整表显示。表数据和索引分别计量。</p>
-            {view.tables.map((t) => (
-              <p key={t.name}>
-                <strong>{t.name}</strong>　数据 {bytes(t.table)}　索引 {bytes(t.indexes)}
-              </p>
-            ))}
-          </details>
+          <DatabaseTables initial={view.tables} />
           <Overview view={view} refresh={() => change({ ...filter })} />
           <Cleanup
             report={view.reclamation}

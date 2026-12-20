@@ -397,8 +397,11 @@ async fn api(
         privacy::establish(&t, s.instance, uid, &v).await?;
     }
     let result=match cmd{
+ "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
- "endCloudLogin" if product=="traveler"=>privacy::end(&t,uid,&v).await?,
+ "endCloudLogin" if product=="traveler"=>{
+ if let Ok(login)=id(&v,"pushSession"){t.execute("DELETE FROM background_execution WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;}
+ privacy::end(&t,uid,&v).await?},
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
@@ -547,6 +550,7 @@ async fn api(
  "reviewCleanup"|"cleanStorage" if operator=>{
  if cmd=="cleanStorage"&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  reclamation::plan(&t,&s.volume,uid,cmd,data).await?},
+ "storageTables" if operator=>files::table_sizes(&t).await?,
  "fileStorage" if operator=>{
  recovery::refresh(&t,&s.volume).await?;
  recovery::report(&t,&s.volume,data).await?},
@@ -606,7 +610,11 @@ async fn api(
  let package_cap=matches!(cap,"localCompute"|"localState"|"mediaPlayback");
  // Package-specific capabilities can only be granted by allowProgram for a verified digest.
  if !(matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete") || cmd=="revoke" && package_cap){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
- if cmd=="revoke"{t.query_one("SELECT id FROM dream WHERE id=$1 FOR UPDATE",&[&app]).await?;}
+ if cmd=="revoke"{t.query_one("SELECT id FROM dream WHERE id=$1 FOR UPDATE",&[&app]).await?;
+ if matches!(cap,"open"|"localCompute"|"localState"|"mediaPlayback"|"read"|"write"){
+   t.execute("DELETE FROM background_execution WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
+   t.execute("UPDATE background_choice SET revision=gen_random_uuid() WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
+ }}
  if cmd=="grant"{
  let package:String=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND current_digest IS NOT NULL",&[&app]).await?.ok_or(Fault(409,"UNKNOWN_PACKAGE"))?.get(0);
  legal::package(&t,Some(uid),app,&package).await?;
@@ -630,7 +638,7 @@ async fn api(
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -794,7 +802,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     }
     let protocol: i32 = row.get(1);
     let function = matches!(cmd, "functionAccess" | "allowFunction" | "callFunction");
-    if (matches!(cmd,"records"|"notifications"|"network"|"studioContent") || function || cloud) && protocol != 5 {
+    if (matches!(cmd,"backgroundRun"|"records"|"notifications"|"network"|"studioContent") || function || cloud) && protocol != 5 {
         return Err(Fault(403, "UNDECLARED_OPERATION"));
     }
     if protocol == 5 {
@@ -806,7 +814,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
         // A fifth-generation program cannot inherit direct access to an
         // earlier library's private data by reusing its local app UUID.
-        if !function && !cloud && !matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "sealed" | "studioContent") {
+        if !function && !cloud && !matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "sealed" | "studioContent") {
             return Err(Fault(403, "UNDECLARED_OPERATION"));
         }
     }
@@ -844,7 +852,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let mut offline = None;
     let guarded=protected_resources(&manifest).next().is_some();
     let mut local_compute = false;
-    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
+    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
             &[&uid, &app],
@@ -887,6 +895,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             value=if cap=="dreamInvoke"{
                 peer::peer(s,t,uid,app,epoch,&manifest,probe).await?
             }else{json!({"allowed":true,"cap":cap})};
+        } else if cmd=="backgroundRun"{
+            if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
+            value=crate::background::check(t,(uid,app,epoch),&manifest,envelope).await?;
         } else if cmd=="check" && let Some(probe)=data.get("captureProbe"){
             if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
             value=crate::capture::check(t,uid,app,&manifest,probe).await?;
@@ -1027,7 +1038,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     if matches!(cmd,"check"|"open") && protocol==5 && guarded{
         response["vaultPolicy"]=vault_policy(t).await?;
     }
-    if matches!(cmd, "check" | "open") && protocol == 5 && local_compute {
+    if matches!(cmd, "check" | "open" | "backgroundRun") && protocol == 5 && local_compute {
         response["computeLimits"] = control::compute_limits(t, uid, app).await?;
     }
     if cmd=="open" && protocol==5 && data["download"]!=true && response["result"]["resources"].as_array().is_some_and(|r| r.iter().any(|v|v["classification"]=="private" && v["location"]=="local")){

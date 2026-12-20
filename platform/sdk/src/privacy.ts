@@ -65,7 +65,11 @@ export async function startCloudSession(
     };
     signal?.throwIfAborted();
     let response = await call<CloudDecision<T>>("privacyRead", selection);
-    if (response.state === "approved") return response.value;
+    if (response.state === "approved") {
+      signal?.throwIfAborted();
+      if (!active) throw Error("PRIVACY_CONTEXT_CHANGED");
+      return response.value;
+    }
     const prompt = response.id;
     try {
       const target = new URL(response.url);

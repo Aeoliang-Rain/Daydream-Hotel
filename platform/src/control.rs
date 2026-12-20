@@ -9,7 +9,7 @@ pub(crate) use budget::{Unit, check_upload, compute_limits, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 57] = [
+const DREAM: [&str; 59] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -32,6 +32,8 @@ const DREAM: [&str; 57] = [
     "automationPoint",
     "dreamInvoke",
     "backgroundMedia",
+    "backgroundTask",
+    "backgroundLong",
     "netPublic",
     "netLan",
     "netLocal",
@@ -68,7 +70,7 @@ const DREAM: [&str; 57] = [
     "locationCoarse",
     "locationPrecise",
 ];
-const OPS: [&str; 62] = [
+const OPS: [&str; 64] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -88,6 +90,8 @@ const OPS: [&str; 62] = [
     "automationPoint",
     "dreamInvoke",
     "backgroundMedia",
+    "backgroundTask",
+    "backgroundLong",
     "netPublic",
     "netLan",
     "netLocal",
@@ -476,7 +480,7 @@ pub async fn capabilities(
                     denied[cap]=json!("CONSENT_REQUIRED")
                 }
             }
-            Ok(()) if cap.starts_with("clipboard") || cap.starts_with("location") || cap.starts_with("capture") => {
+            Ok(()) if matches!(cap,"backgroundTask"|"backgroundLong") || cap.starts_with("clipboard") || cap.starts_with("location") || cap.starts_with("capture") => {
                 denied[cap]=json!("FOREGROUND_GESTURE_REQUIRED")
             }
             Ok(()) if cap.starts_with("net") => {

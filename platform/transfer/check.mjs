@@ -41,6 +41,7 @@ const hash = (v) => createHash("sha256").update(v).digest("hex");
 const instance = uuid();
 const studioKey = randomBytes(32);
 const actor = uuid();
+const reviewRevision = uuid();
 const memberAlias = uuid();
 const dream = uuid();
 const target = uuid();
@@ -341,6 +342,16 @@ async function seed(db, store, builder) {
     memberAlias,
   ]);
   await seedBilling(db, sum);
+  // A durable refusal must survive even if a stale worker and a review
+  // were present on the source machine. Neither can run on the standby.
+  await db.query(
+    "INSERT INTO background_choice(actor,dream,blocked,revision,pending_until) VALUES($1,$2,true,$3,now()+interval '90 seconds')",
+    [actor, dream, reviewRevision],
+  );
+  await db.query(
+    "INSERT INTO background_execution(actor,dream,login,epoch,scope,mode,module,action,expires) VALUES($1,$2,$3,1,$4,'long','notebook','notes.list',now()+interval '60 seconds')",
+    [actor, dream, uuid(), hash(uuid())],
+  );
   await db.query(
     "INSERT INTO member_card(dream,account,member,joined,edition,avatar) VALUES($1,$2,$3,true,$4,'moon')",
     [dream, actor, memberAlias, sum],
@@ -1022,6 +1033,12 @@ try {
   save(config, { ...read(config), package: policyWitness });
   const policyApproval = run("witness", src.env);
   await src.hotel.query("UPDATE function_policy SET revision=revision-1");
+  const taskWitness = join(work, "background-stale.json");
+  await src.hotel.query("UPDATE background_choice SET blocked=false WHERE actor=$1", [actor]);
+  approve("witness");
+  save(config, { ...read(config), package: taskWitness });
+  const taskApproval = run("witness", src.env);
+  await src.hotel.query("UPDATE background_choice SET blocked=true,revision=gen_random_uuid(),pending_until=NULL WHERE actor=$1", [actor]);
   const quarantine = join(work, "restore");
   const restore = {
     ...common,
@@ -1048,6 +1065,11 @@ try {
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
   assert(!existsSync(quarantine));
   console.log("S3.3 cloud policy change alone also blocks stale restore");
+  approve("restore", { ...approval, restrictionsHash: taskApproval.receiptSha256 });
+  save(config, { ...restore, witness: taskWitness });
+  run("restore", dest.env, "RESTRICTIONS_CHANGED");
+  assert(!existsSync(quarantine));
+  console.log("S4.4 background refusal changes block stale restore");
   approve("restore", { ...approval, restrictionsHash: hash("old") });
   save(config, restore);
   run("restore", dest.env, "STALE_WITNESS");
@@ -1142,6 +1164,16 @@ try {
   );
   assert.deepEqual(card.rows, [{ member: memberAlias, avatar: "moon", joined: true }]);
   console.log("Member alias, membership and profile choice survived transfer");
+  const pending = await dest.hotel.query(
+    "SELECT blocked,pending_until,revision FROM background_choice WHERE actor=$1 AND dream=$2",
+    [actor, dream],
+  );
+  assert.equal(pending.rowCount, 1);
+  assert.equal(pending.rows[0].blocked, true);
+  assert.equal(pending.rows[0].pending_until, null);
+  assert.notEqual(pending.rows[0].revision, reviewRevision);
+  assert.equal((await dest.hotel.query("SELECT 1 FROM background_execution")).rowCount, 0);
+  console.log("S4.4 preserved block, reset review, discarded execution");
   for (const name of [
     "cloud_login",
     "cloud_run",

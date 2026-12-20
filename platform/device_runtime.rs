@@ -437,7 +437,7 @@ impl Running {
                 self.selected = id.into();
                 self.choices.clear();
                 self.transfer = None;
-                self.tasks.clear();
+                self.tasks.clear_surface();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
@@ -451,7 +451,7 @@ impl Running {
                 self.selected.clear();
                 self.choices.clear();
                 self.transfer = None;
-                self.tasks.clear();
+                self.tasks.clear_surface();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
@@ -608,7 +608,7 @@ impl Sessions {
                     active.selected.clear();
                     active.choices.clear();
                     active.transfer = None;
-                    active.tasks.clear();
+                    active.tasks.clear_surface();
                     active.running=false;
                     active.completed.clear();
                     active.history.clear();

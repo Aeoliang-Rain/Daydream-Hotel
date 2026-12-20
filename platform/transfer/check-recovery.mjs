@@ -295,15 +295,56 @@ async function run() {
   await studio("points", { dream: uuid() }, 403, "carol");
   await studio("inspect", { ...project, traveler: alice }, 403, "carol");
   await studio("inspect", person, 403, "carol");
+  const all = { scope: "hotel", point: project.point };
+  await studio("inspect", all, 403, "carol");
+  const unrelated = await studio("create", {
+    slug: "elsewhere",
+    summary: "独立",
+    category: "书籍",
+    title: "另一本书",
+    source,
+  });
+  const latest = (id) =>
+    one(
+      "SELECT digest FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND k=$3 ORDER BY change_id DESC LIMIT 1",
+      [alice, id, request.key],
+    );
+  const originalHash = (await latest(dream)).digest;
+  assert.match(originalHash, /^[a-f0-9]{64}$/);
+  // A second project references the same content, with its own ownership.
+  await db.query(
+    "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,gen_random_uuid())",
+    [alice, unrelated.id, request.key, originalHash],
+  );
   const delegated = await studio("inspect", project, 200, "carol");
   await studio("setRecoveryDelegate", { ...delegation, hours: 0 });
   await studio("restore", confirm(project, delegated), 403, "carol");
   await studio("setRecoveryDelegate", delegation);
   await studio("restore", confirm(project, delegated), 409, "carol");
   const clean = await studio("inspect", project, 200, "carol");
-  await studio("restore", confirm(project, clean), 200, "carol");
+  const restoredProject = await studio("restore", confirm(project, clean), 200, "carol");
+  assert.equal((await latest(dream)).digest, null);
+  assert.equal((await latest(unrelated.id)).digest, originalHash);
   await studio("restore", confirm(project, clean), 409, "carol");
   console.log("Scoped delegate, reauthentication, revocation, reissue and single-use check OK");
+  // Leave only historical references to this blob. Restore it through the
+  // actual guard with scoped authority, without reviving the unrelated record.
+  await db.query(
+    "INSERT INTO journal(traveler_id,dream_id,k,request_id) VALUES($1,$2,$3,gen_random_uuid())",
+    [alice, unrelated.id, request.key],
+  );
+  assert.equal((await latest(unrelated.id)).digest, null);
+  const rollback = { ...project, point: restoredProject.guard };
+  const guardPlan = await studio("inspect", rollback, 200, "carol");
+  assert.equal(guardPlan.changes, 1);
+  await studio("restore", confirm(all, guardPlan), 403, "carol");
+  await studio("restore", confirm(person, guardPlan), 403, "carol");
+  await studio("restore", confirm(rollback, guardPlan), 200, "carol");
+  assert.equal((await latest(dream)).digest, originalHash);
+  assert.equal((await latest(unrelated.id)).digest, null);
+  console.log(
+    "T23 history-only guard restored by delegate, hotel and traveler denied, other project unchanged",
+  );
   const put = async (k, body, owner = alice) => {
     const bytes = Buffer.from(JSON.stringify(body));
     const digest = hash(bytes);
@@ -472,7 +513,7 @@ async function run() {
 
   // Re-date real verified point metadata inside this throwaway cluster. Each
   // point keeps its own seal and an authentic computed journal/profile root.
-  if (!backend) {
+  {
     const target = { scope: "dream", dream, point: await checkpoint() };
     const value = Buffer.from(JSON.stringify({ test: "many" }));
     await db.query("INSERT INTO record_blob VALUES($1,$2,$2)", [hash(value), value]);

@@ -1,4 +1,4 @@
-import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
+import { Button, Field, Select, Spinner } from "@fluentui/react-components";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
@@ -24,6 +24,8 @@ import {
   viewState,
 } from "./AssistProtocol";
 import { registerSurface } from "./AssistVisual";
+import { markBackground, useBackgroundApproval } from "./BackgroundActivity";
+import { type HostBackgroundEvent, backgroundBridge } from "./BackgroundBridge";
 import { type CaptureEvent, captureBridge } from "./CaptureBridge";
 import { processorHost } from "./CaptureProcessor";
 import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt";
@@ -42,6 +44,7 @@ import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
 import { type Target, peerBridge, receiveVisits } from "./PeerBridge";
 import { PeerPanel, usePeerFile } from "./PeerPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
+import { ProgramSurface } from "./ProgramSurface";
 import { invokeNotification, route } from "./PushBridge";
 import { PushCategories } from "./PushSettings";
 import { useSecureDialog } from "./SecurePanel";
@@ -49,7 +52,7 @@ import { processStep } from "./ServiceBridge";
 import { labels } from "./ShelfCompatibility";
 import { withTemporaryFile } from "./TemporaryFile";
 import { windowsClient } from "./connection";
-import { native, rpc } from "./connection";
+import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
 import { environment } from "./environment";
 import { storageBridge } from "./private-storage";
 import { programSessions } from "./secure-host";
@@ -176,6 +179,11 @@ export function ProgramView({
   } = useModuleApproval(entry.title);
   const access = useRef(peerOpen);
   access.current = peerOpen;
+  const {
+    ask: askBackground,
+    cancel: cancelBackground,
+    dialog: backgroundDialog,
+  } = useBackgroundApproval(entry.title, account);
   const { selectFile, cancelFile, dialog } = usePeerFile();
   const audio = useRef<HTMLAudioElement | undefined>(undefined);
   const [source, choose] = useState("");
@@ -441,7 +449,7 @@ export function ProgramView({
       () => live && !blocked,
     );
     let disposed = false;
-    function dispose() {
+    function dispose(notify = false) {
       if (disposed) return;
       disposed = true;
       stopVisits?.();
@@ -461,10 +469,25 @@ export function ProgramView({
       storage.dispose();
       sessions.dispose();
       cancelModule();
+      cancelBackground();
+      const terminal = background.dispose(notify);
+      document.removeEventListener("visibilitychange", lifecycle);
+      window.removeEventListener("pagehide", hiding);
+      window.removeEventListener("hotel-connection", lost);
       for (const bridge of secureModules.values()) bridge.dispose();
       secureModules.clear();
       detach();
-      frontend.close();
+      if (notify && terminal && !running && !blocked) {
+        // A bounded, state-only callback. Never dispatch new calls on exit.
+        void frontend
+          .run(
+            "receive",
+            [{ name: "app.lifecycle", value: { event: "terminating" } }, state, info.current()],
+            250,
+          )
+          .catch(() => {})
+          .finally(() => frontend.close());
+      } else frontend.close();
       audio.current?.pause();
     }
     let link: { channel: string; actions: Action[] } | undefined;
@@ -483,6 +506,80 @@ export function ProgramView({
     let forced: number | undefined;
     let renewing = false;
     let subscribed = false;
+    const background = backgroundBridge(program, selected, {
+      platform: hostPlatform,
+      resident: async (op, params) => {
+        if (op !== "stop" && (!link || !local)) throw Error("SESSION_CLOSED");
+        return post("background", {
+          ...context,
+          ...params,
+          op,
+          session: local?.session,
+          channel: link?.channel,
+        });
+      },
+      live: () =>
+        live &&
+        !blocked &&
+        !!node.isConnected &&
+        actions.current.account.id === owner.id &&
+        actions.current.account.instance === owner.instance &&
+        actions.current.account.context === owner.context &&
+        hotelReachable() !== false,
+      visible: () =>
+        info.current().actualEnvironment.visible &&
+        node.ownerDocument.visibilityState === "visible",
+      query: async (backgroundProbe) => {
+        if (!link || !local) throw Error("UNSUPPORTED_MODULE");
+        const { result } = await rpc<{
+          result: { review: string; id?: string; seconds: number | null; intervalMs: number };
+        }>("backgroundRun", { ...context, backgroundProbe });
+        return result;
+      },
+      release: async (id) => {
+        await rpc("backgroundSettings", { dream: entry.id, op: "stop", id });
+      },
+      compute: async (operation, input) => {
+        if (!link || !local) throw Error("SESSION_CLOSED");
+        return rpc("local", {
+          ...context,
+          session: local.session,
+          channel: link.channel,
+          method: "compute",
+          operation,
+          input,
+        });
+      },
+      confirmTask: askBackground,
+      register: (stop, id) =>
+        markBackground({ owner, dream: entry.id, title: entry.title, id, stop }),
+      notice: (event) => void onHostEvent(event, () => live && !blocked).catch(fail),
+    });
+    const lifecycle = () => {
+      background.visibility();
+      if (
+        !info.current().actualEnvironment.visible ||
+        node.ownerDocument.visibilityState !== "visible"
+      )
+        cancelBackground();
+    };
+    const stopBackground = () => {
+      cancelBackground();
+      background.lost();
+    };
+    const hiding = () => {
+      cancelBackground();
+      background.pagehide();
+    };
+    window.addEventListener("pagehide", hiding);
+    const lost = () => {
+      if (hotelReachable() === false) {
+        cancelBackground();
+        background.lost();
+      }
+    };
+    document.addEventListener("visibilitychange", lifecycle);
+    window.addEventListener("hotel-connection", lost);
     let authorDraft: string | undefined;
     restart.current = () => {
       if (!live || renewing) return;
@@ -503,6 +600,7 @@ export function ProgramView({
     function requireUpdate() {
       if (!live || blocked) return;
       blocked = true;
+      stopBackground();
       forced = window.setTimeout(() => {
         if (live) restart.current();
       }, 30000);
@@ -591,12 +689,15 @@ export function ProgramView({
       }
     }
     async function onHostEvent(
-      event: CaptureEvent | { name: "app.updateAvailable"; value: unknown },
+      event: CaptureEvent | HostBackgroundEvent | { name: "app.updateAvailable"; value: unknown },
       valid: () => boolean,
     ) {
       const until = performance.now() + 1500;
       while (running && valid()) {
-        if (performance.now() > until) throw Error("CAPTURE_OVERFLOW");
+        if (performance.now() > until) {
+          if (event.name === "app.lifecycle" || event.name === "background.stopped") return;
+          throw Error("CAPTURE_OVERFLOW");
+        }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       if (!valid() || !live || blocked) return;
@@ -691,6 +792,25 @@ export function ProgramView({
       if (!call || (!opening && !fits())) return;
       privateSession.current = true;
       if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
+      if (call.name.startsWith("background.")) {
+        let value: unknown;
+        try {
+          if (call.temporaryFile) throw Error("OPERATION_DENIED");
+          value = await background.invoke(call, gesture && !!node?.ownerDocument.hasFocus());
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "";
+          value = { error: /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : "OPERATION_DENIED" };
+        }
+        if (!live || blocked) return;
+        const out = (await frontend.run("receive", [
+          { name: call.name, value },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!out || out.call) throw Error("INVALID_OUTPUT");
+        if (out.state !== undefined) state = out.state;
+        return;
+      }
       if (call.name === "app.checkUpdate" && call.version === 1) {
         subscribed = call.input?.subscribe === true;
         const result = await rpc<{ state: string; target: string; deadline: number | null }>(
@@ -1176,6 +1296,7 @@ export function ProgramView({
         };
       active.current = draw;
       stop = info.listen(() => {
+        lifecycle();
         geo.tick();
         fits();
         void draw();
@@ -1294,7 +1415,7 @@ export function ProgramView({
       display.current = undefined;
       active.current = undefined;
       stop?.();
-      dispose();
+      dispose(true);
       unwatch();
       window.clearInterval(timer);
       window.removeEventListener("hotel-notification", redraw);
@@ -1316,6 +1437,8 @@ export function ProgramView({
     pickMember,
     cancelMember,
     approveModule,
+    askBackground,
+    cancelBackground,
     cancelModule,
     askClipboard,
     cancelClipboard,
@@ -1324,6 +1447,7 @@ export function ProgramView({
     selectFile,
     cancelFile,
     entry.title,
+    entry.id,
   ]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
@@ -1378,6 +1502,7 @@ export function ProgramView({
       {networkDialog}
       {connectorDialog}
       {moduleDialog}
+      {backgroundDialog}
       {secureDialog}
       {pendingApproval && <Pending value={pendingApproval} />}
       {cloudNote && <output>{cloudNote}</output>}
@@ -1427,41 +1552,18 @@ export function ProgramView({
           <Button onClick={() => reset(retry + 1)}>重试</Button>
         </>
       ) : screen ? (
-        <section
-          data-public-display=""
-          onPasteCapture={(e) => e.preventDefault()}
-          onDropCapture={(e) => e.preventDefault()}
-          onInputCapture={() => {
+        <ProgramSurface
+          mode="runtime"
+          screen={screen}
+          selected={selected ?? ""}
+          input={input}
+          disabled={!!incompatible}
+          readOnly={busy || update.startsWith("需要")}
+          onPrivateInput={() => {
             privateSession.current = true;
           }}
-          className={screen.size === "large" ? "stack largeDisplay" : "stack"}
-        >
-          <h2>{screen.title}</h2>
-          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{screen.text}</p>
-          {screen.input && (
-            <Field label={screen.input.label}>
-              <Input
-                disabled={!!incompatible}
-                key={`${selected}-${screen.input.revision}`}
-                ref={input}
-                maxLength={screen.input.limit}
-                readOnly={busy || update.startsWith("需要")}
-                autoComplete="off"
-              />
-            </Field>
-          )}
-          <div className="row">
-            {screen.actions.map((a) => (
-              <Button
-                key={a.id}
-                disabled={!!incompatible || busy || update.startsWith("需要")}
-                onClick={(e) => void active.current?.(a.id, e.nativeEvent.isTrusted)}
-              >
-                {a.label}
-              </Button>
-            ))}
-          </div>
-        </section>
+          onAction={(id, trusted) => void active.current?.(id, trusted)}
+        />
       ) : (
         <Spinner label="正在打开梦境" />
       )}

@@ -32,6 +32,7 @@ import type { PushItem } from "../../../platform/sdk/src/push";
 import { type Task, ensure, namedPage, pageSpec } from "./AssistProtocol";
 import { AssistSurface } from "./AssistSurface";
 import { Attachments } from "./Attachments";
+import { BackgroundIndicators, BackgroundPreference } from "./BackgroundActivity";
 import { CaptureIndicators } from "./CapturePrompt";
 import { useEditionReview } from "./EditionReview";
 import { watchEdition } from "./EditionStream";
@@ -205,6 +206,9 @@ export function Permission({
       {entry.manifest.managedRecords === true && (
         <p>允许此版本在酒店读取和保存梦境记录。共享范围由记录所有者和梦境规则共同限定。</p>
       )}
+      {entry.manifest.localModule === true &&
+        grants?.includes("open") &&
+        hotelReachable() !== false && <BackgroundPreference key={entry.id} dream={entry.id} />}
       {entry.manifest.localModule === true && (
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
@@ -1154,6 +1158,7 @@ export function Workspace({
   return (
     <div className="deviceStage">
       {content}
+      <BackgroundIndicators key={JSON.stringify([me.instance, me.id, me.context])} account={me} />
       <LocationIndicators account={me} />
       <CaptureIndicators account={me} />
     </div>

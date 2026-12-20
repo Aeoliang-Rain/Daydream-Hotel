@@ -1,5 +1,6 @@
 import { type DataMigration, validDataMigrations } from "./data-rules.js";
 
+import { validBackground } from "./background.js";
 import { validCapture } from "./capture.js";
 import { validClipboard } from "./clipboard.js";
 import { validLocation } from "./location.js";
@@ -68,6 +69,7 @@ export interface Program {
   resources: Resource[];
   dataMigrations?: DataMigration[];
   connections?: import("./network.js").NetworkService[];
+  background?: import("./background.js").BackgroundDeclaration[];
   capture?: import("./capture.js").CaptureDeclaration[];
   location?: import("./location.js").LocationDeclaration[];
   members?: import("./members.js").MemberDeclaration[];
@@ -200,6 +202,7 @@ export async function verifyProgram(program: Program, digest: string) {
     throw Error("INVALID_LOCAL_STATE");
   if (!program.resources.every(validVerification)) throw Error("INVALID_VAULT_POLICY");
   if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
+  if (!validBackground(program)) throw Error("INVALID_BACKGROUND");
   if (!validCapture(program)) throw Error("INVALID_CAPTURE");
   if (!validLocation(program)) throw Error("INVALID_LOCATION");
   if (!validModuleServices(program)) throw Error("INVALID_MODULE_ACCESS");
@@ -213,6 +216,7 @@ export async function verifyProgram(program: Program, digest: string) {
       (a) =>
         a.name.startsWith("compute.") ||
         a.name.startsWith("net.") ||
+        a.name.startsWith("background.") ||
         a.name.startsWith("capture.") ||
         a.name.startsWith("location.") ||
         a.name.startsWith("members.") ||

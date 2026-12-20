@@ -1166,6 +1166,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .and_then(|v| v.parse::<uuid::Uuid>().ok())
         && let Some(surfaces) = c.surfaces.as_mut()
     {
+        if c.automation.jobs.contains(&app.to_string()) {
+            c.automation.jobs.close_view(&app.to_string(),true);
+            c.runs.detach_hosted(&app.to_string());
+            return Ok(Json(json!({"background":true})).into_response());
+        }
         surfaces.close(app);
         c.automation.deck.stop(&app.to_string());
     }
@@ -1295,13 +1300,19 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         }
         if status.is_success() {
             #[cfg(windows)]
+            if cmd == "backgroundSettings" && body["data"]["op"] == "block" && let Some(app) = body["data"]["dream"].as_str(){
+                automation::background::retire(&mut c.automation,&c.runs,c.surfaces.as_mut(),app);
+            }
+            #[cfg(windows)]
             let resumed = if cmd == "open"
                 && let Some(app) = body["data"]["dream"].as_str()
-                && c.automation.deck.contains(app)
+                && (c.automation.deck.contains(app) || c.automation.jobs.contains(app))
             {
+                c.automation.jobs.close_view(app,false);
                 let ok = c.runs.resume_playing(&body["data"], &mut value);
                 if !ok {
                     c.automation.deck.stop(app);
+                    c.automation.jobs.stop(&c.runs,app);
                 }
                 ok
             } else {
@@ -1323,6 +1334,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 #[cfg(windows)]
                 {
                     c.automation.deck.stop(&app.to_string());
+                    c.automation.jobs.stop(&c.runs,&app.to_string());
                     if let Some(surfaces) = c.surfaces.as_mut() {
                         surfaces.close(app);
                     }
@@ -1342,6 +1354,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 #[cfg(windows)]
                 if let Some(id) = app {
                     c.automation.deck.stop(&id.to_string());
+                    c.automation.jobs.stop(&c.runs,&id.to_string());
                     if let Some(surfaces) = c.surfaces.as_mut() {
                         surfaces.close(id);
                     }
@@ -1556,7 +1569,8 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
         .route("/client/preferences", post(preferences::handle));
     #[cfg(windows)]
     let router=router.route("/client/audio",post(automation::media::play))
-        .route("/client/playback",post(automation::media::manage));
+        .route("/client/playback",post(automation::media::manage))
+        .route("/client/background",post(automation::background::manage));
     let router = router
         .route("/client/activate", post(activate))
         .route("/client/connect", post(connect))

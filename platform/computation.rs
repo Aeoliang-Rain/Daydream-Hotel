@@ -43,6 +43,7 @@ impl Bounds {
     }
 }
 struct Task {
+    hosted: bool,
     challenge: Option<module_calls::Challenge>,
     module: String,
     processor: Value,
@@ -76,6 +77,9 @@ impl Tasks {
             limits: Bounds::parse(v),
             work: BTreeMap::new(),
         }
+    }
+    pub(super) fn clear_surface(&mut self) {
+        self.work.retain(|_, task| task.hosted);
     }
     pub(super) fn clear(&mut self) {
         self.work.clear()
@@ -248,6 +252,7 @@ impl Running {
             }
             let id = key();
             let task = Task {
+                hosted: false,
                 challenge: None,
                 module: module.to_owned(),
                 processor,
@@ -269,6 +274,9 @@ impl Running {
             return self.step(input, None, None);
         }
         let id = text(input, "id")?;
+        if self.tasks.work.get(id).is_some_and(|t| t.hosted) {
+            return Err(UNKNOWN);
+        }
         if op == "compute.cancel" || op == "compute.release" {
             self.tasks.work.remove(id).ok_or(UNKNOWN)?;
             return Ok(json!({"closed":true}));
@@ -484,6 +492,11 @@ pub(super) fn collect_idle(lease: std::sync::Weak<Mutex<Running>>) {
         }
     });
 }
+
+#[cfg(windows)]
+#[allow(dead_code)] // The Web backend shares computation.rs but has no tray.
+#[path = "hosted_work.rs"]
+mod hosted_work;
 
 #[cfg(test)]
 mod tests {

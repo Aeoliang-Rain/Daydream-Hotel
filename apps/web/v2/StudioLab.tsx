@@ -6,18 +6,22 @@ import { StudioCompile } from "./StudioCompile";
 import { StudioFrame } from "./StudioFrame";
 import { StudioKits } from "./StudioKits";
 import { explain } from "./StudioSession";
-import { validateSource } from "./StudioValidation";
+import { hash, validateSource } from "./StudioValidation";
 import { windowsClient } from "./connection";
 import "./Studio.css";
 type LocalHandle = { getFile: () => Promise<File> };
 type Picker = () => Promise<LocalHandle[]>;
 type Local = Awaited<ReturnType<typeof validateSource>>;
-const picker = (window as Window & { showOpenFilePicker?: Picker }).showOpenFilePicker;
+const readBuild = async (f: File) => {
+  if (f.size > 768 * 1024) throw Error("INVALID_PACKAGE");
+  return f.text();
+};
 const source = async (f: File, lock?: File) => {
-  if (f.size > 768 * 1024 || (lock && lock.size > 128 * 1024)) throw Error("INVALID_PACKAGE");
-  return validateSource(await f.text(), await lock?.text());
+  if (lock && lock.size > 128 * 1024) throw Error("INVALID_PACKAGE");
+  return validateSource(await readBuild(f), await lock?.text());
 };
 export function StudioLab({ project }: { project?: Current }) {
+  const picker = (window as Window & { showOpenFilePicker?: Picker }).showOpenFilePicker;
   const [data, load] = useState<Local>();
   const [watch, follow] = useState<LocalHandle>();
   const [note, say] = useState("");
@@ -59,10 +63,12 @@ export function StudioLab({ project }: { project?: Current }) {
   }
   async function link() {
     if (!picker) return;
+    const requested = epoch.current;
     try {
       const [file] = await picker.call(window);
-      if (!file) return;
+      if (!file || requested !== epoch.current) return;
       const check = await file.getFile();
+      if (requested !== epoch.current) return;
       if (check.name !== "dream.json") {
         tell("请选择构建输出 dream.json。");
         return;
@@ -70,7 +76,8 @@ export function StudioLab({ project }: { project?: Current }) {
       ++epoch.current;
       follow(file);
     } catch (e) {
-      if (!(e instanceof Error && e.name === "AbortError")) tell("未获得本地文件读取权限。");
+      if (requested === epoch.current && !(e instanceof Error && e.name === "AbortError"))
+        tell("未获得本地文件读取权限。");
     }
   }
   useEffect(() => {
@@ -79,22 +86,37 @@ export function StudioLab({ project }: { project?: Current }) {
     let active = true;
     let timer: number;
     let last = "";
+    const current = () => active && n === epoch.current;
     async function scan() {
-      if (!watch) return;
+      if (!watch || !current()) return;
       try {
         const f = await watch.getFile();
-        const stamp = `${f.lastModified}-${f.size}`;
+        if (!current()) return;
+        if (f.name !== "dream.json") throw new DOMException("Unexpected file", "SecurityError");
+        // Editors can preserve timestamps across same-size rebuilds. Read only the
+        // selected, bounded output and validate exactly the bytes we fingerprint.
+        const raw = await readBuild(f);
+        if (!current()) return;
+        const stamp = await hash(new TextEncoder().encode(raw));
+        if (!current()) return;
         if (last !== stamp) {
-          const next = await source(f);
-          if (!active || n !== epoch.current) return;
+          const next = await validateSource(raw);
+          if (!current()) return;
           update(next);
           last = stamp;
         }
       } catch (e) {
-        if (active && n === epoch.current)
-          tell(e instanceof DOMException ? "无法读取构建结果，请检查文件权限。" : explain(e));
+        if (!current()) return;
+        last = "";
+        if (e instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(e.name)) {
+          ++epoch.current;
+          follow(undefined);
+          tell("文件读取权限已失效，已停止跟随。请重新选择构建文件。");
+          return;
+        }
+        tell(e instanceof DOMException ? "无法读取构建结果，请检查文件权限。" : explain(e));
       }
-      if (active && n === epoch.current) timer = window.setTimeout(scan, 1500);
+      if (current()) timer = window.setTimeout(scan, 1500);
     }
     void scan();
     return () => {

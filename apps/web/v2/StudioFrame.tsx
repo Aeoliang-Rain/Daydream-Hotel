@@ -1,4 +1,4 @@
-import { Button, Field, Input, Select, Switch } from "@fluentui/react-components";
+import { Button, Field, Select, Switch } from "@fluentui/react-components";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   Input as Control,
@@ -10,6 +10,7 @@ import type {
 } from "../../../platform/sdk/src/index";
 import { surfaceFailures } from "../../../platform/sdk/src/windows";
 import { layoutFor } from "./EnvironmentPreview";
+import { ProgramSurface } from "./ProgramSurface";
 import { labels } from "./ShelfCompatibility";
 import { type EventLog, type Options, StudioSession, explain, isolated } from "./StudioSession";
 import { environment } from "./environment";
@@ -369,34 +370,16 @@ export function StudioFrame({ program }: { program: Program }) {
             {!running ? (
               <p>已暂停调试。</p>
             ) : model ? (
-              <div key={source} className="stack" hidden={blocked} aria-busy={busy}>
-                <h2>{model.title}</h2>
-                <p>{model.text}</p>
-                {model.input && (
-                  <Field label={model.input.label}>
-                    <Input
-                      ref={input}
-                      key={model.input.revision}
-                      readOnly={busy}
-                      maxLength={model.input.limit}
-                      autoComplete="off"
-                    />
-                  </Field>
-                )}
-                <div className="row">
-                  {model.actions.map((a) => (
-                    <Button
-                      key={a.id}
-                      disabled={busy}
-                      onClick={() =>
-                        void render.current?.({ id: a.id, input: input.current?.value ?? "" })
-                      }
-                    >
-                      {a.label}
-                    </Button>
-                  ))}
-                </div>
-              </div>
+              <ProgramSurface
+                key={source}
+                mode="preview"
+                screen={model}
+                selected={source}
+                input={input}
+                disabled={blocked}
+                readOnly={busy}
+                onAction={(id) => void render.current?.({ id, input: input.current?.value ?? "" })}
+              />
             ) : busy ? (
               <p>正在启动调试…</p>
             ) : null}

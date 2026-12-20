@@ -67,6 +67,30 @@ describe("native automation authorization", () => {
   });
 });
 describe("client pairing guidance", () => {
+  it("keeps manual guidance and published tool help separate across the eight builds", () => {
+    for (const product of ["traveler", "studio", "admin"] as const) {
+      for (const host of ["web", "windows", "android"]) {
+        if (host === "android" && product === "studio") continue;
+        for (const step of [-1, 0, 1, 2]) {
+          const windows = host === "windows";
+          const prose = guidance(product, "0.2.1-preview", step, windows, "51413", windows);
+          const agent = windows && product === "traveler";
+          const compile = windows && product === "studio";
+          expect(prose.includes("daydream-agent")).toBe(agent);
+          expect(prose.includes("dream_discover")).toBe(agent);
+          expect(prose.includes("51413")).toBe(agent);
+          expect(prose.includes("studioAgent")).toBe(compile);
+          expect(prose.includes("automation.md")).toBe(agent || compile);
+          expect(prose.includes("只提供逐步手动指引")).toBe(!agent && !compile);
+          expect(prose).toContain("复制本提示词不授予任何权限");
+          expect(prose).toContain("权限不足时停止操作");
+          expect(prose).not.toMatch(/dhr1_|https?:|127\.0\.0\.1|Bearer|Cookie|Token/i);
+        }
+      }
+      const marker = "A01_SENTINEL";
+      expect(guidance(product, marker, 999, true, marker, true)).not.toContain(marker);
+    }
+  });
   it("prints only this native traveler port, including a reminder to recheck it", () => {
     const text = guidance("traveler", "0.2.1-preview", 0, true, "51413");
     expect(text).toContain("本机端口为 51413");

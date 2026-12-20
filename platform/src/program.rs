@@ -283,6 +283,8 @@ struct Package {
     location:Vec<crate::location::Declaration>,
     #[serde(default)]
     capture:Vec<crate::capture::Declaration>,
+    #[serde(default)]
+    background: Vec<crate::background::Declaration>,
     requirements: Requirements,
 }
 impl Package {
@@ -298,7 +300,7 @@ impl Package {
                 && semver::Version::parse(&self.sdk_version).is_ok()
                 && (1..=10).contains(&self.layers.len())
                 && self.actions.len() <= 64
-                && self.resources.len() <= 32 && self.connections.len()<=16 && self.notifications.len()<=12,
+                && self.resources.len() <= 32 && self.connections.len()<=16 && self.background.len()<=16 && self.notifications.len()<=12,
         )?;
         self.requirements.check()?;
         crate::hotel::studio_data::validate_rules(&self.data_migrations)?;
@@ -389,7 +391,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("compute.") && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("members.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("compute.") && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("background.") && !a.name.starts_with("location.") && !a.name.starts_with("members.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -510,6 +512,7 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     crate::device_runtime::module_calls::validate(&data).map_err(|_| Fault(400,"INVALID_MODULE_ACCESS"))?;
     crate::location::validate(&data)?;
     crate::capture::validate(&data)?;
+    crate::background::validate(&data)?;
     Ok(data)
 }
 // A signature binds the hashes of *all* executable bodies. Keep private

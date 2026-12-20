@@ -2,7 +2,7 @@ import { Button, Field, ProgressBar, Select } from "@fluentui/react-components";
 import { AttachRegular } from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type Attachment, type dream, transferQueue } from "../../../platform/sdk/src/index";
-import { bytes } from "./StoragePanel";
+import { bytes } from "./byteSize";
 import { rpc } from "./connection";
 
 type Files = ReturnType<typeof dream>["files"];

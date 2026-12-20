@@ -149,6 +149,7 @@ pub(crate) async fn end(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Val
     Ok(json!({"closed":true}))
 }
 
+mod ordinary;
 pub(crate) mod reviews;
 pub(crate) async fn publish(
     t: &Transaction<'_>,
@@ -289,7 +290,6 @@ pub(crate) async fn run(
     let (instance, uid, app, epoch) = scope;
     let data = &auth["data"];
     let cmd = text(auth, "command")?;
-    let sess = session(t, instance, auth).await?;
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
@@ -297,12 +297,19 @@ pub(crate) async fn run(
     // hotel::run has locked and verified the exact package, its active
     // deadline, schema and privacy compatibility. A compatible earlier
     // edition can also lazily start its first cloud read after publication.
-    let session = sess.operation;
-    t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&session,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
+    let ordinary;
+    let (session, expires, interactive) = if auth["ordinaryRestore"] == true {
+        ordinary = ordinary::bind(t, scope, m, auth).await?;
+        (ordinary.operation.as_str(), ordinary.expires, None)
+    } else {
+        let sess = session(t, instance, auth).await?;
+        t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&sess.operation,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
+        (sess.operation, sess.expires, Some(sess))
+    };
     // The login ledger validates the selected tool and its private proof. Bind the
     // run and every poll to one exact object and a native-only random nonce.
     let (reader, tool_label) = if let Some(tool) = data.get("pairedReader") {
-        if sess.web || data.get("source").is_some() {
+        if interactive.as_ref().is_none_or(|s| s.web) || data.get("source").is_some() {
             return Err(DENIED);
         }
         let pair = id(tool, "pair")?;
@@ -345,7 +352,7 @@ pub(crate) async fn run(
     } else {
         (String::new(), None)
     };
-    let login_allowed = login_allowed && auth["visit"] == session;
+    let login_allowed = interactive.is_some() && login_allowed && auth["visit"] == session;
     if cmd == "startPrivacyRun" {
         let source = if tool_label.is_some() {
             if let Some(existing)=t.query_opt("SELECT id FROM cloud_run WHERE actor=$1 AND dream=$2
@@ -384,13 +391,16 @@ pub(crate) async fn run(
                     &source,
                     &session,
                     &epoch,
-                    &sess.expires,
+                    &expires,
                     &reader,
                 ],
             )
             .await?
             .ok_or(DENIED)?
             .get(0);
+        if interactive.is_none() {
+            return Ok(json!({"run":run,"resourceBound":true}));
+        }
         return Ok(json!({"run":run}));
     }
     let run = id(data, "run")?;
@@ -458,21 +468,22 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let tool;
-    let frontend = if let Some(label) = tool_label {
-        tool = json!({"label":label,"sha256":reader});
-        &tool
-    } else {
-        &m["layers"][&source]
-    };
-    let trust = fingerprint(&json!([
-        sess.web,
-        sess.origin,
-        sess.client,
-        source,
-        frontend["sha256"]
-    ]));
     if read && db["classification"] == "private" && !login_allowed {
+        let sess = interactive.as_ref().ok_or(SESSION)?;
+        let tool;
+        let frontend = if let Some(label) = tool_label {
+            tool = json!({"label":label,"sha256":reader});
+            &tool
+        } else {
+            &m["layers"][&source]
+        };
+        let trust = fingerprint(&json!([
+            sess.web,
+            sess.origin,
+            sess.client,
+            source,
+            frontend["sha256"]
+        ]));
         let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
         let permanent=t.query_opt("SELECT trust FROM cloud_preference WHERE actor=$1 AND object_id=$2 AND epoch=$3 AND revision=$4 FOR SHARE",&[&uid,&object,&epoch,&revision]).await?.map(|r|r.get::<_,String>(0));
         let remembered = permanent.as_deref() == Some(&trust)

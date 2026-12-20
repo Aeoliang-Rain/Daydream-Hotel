@@ -133,6 +133,19 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   assert.equal(report.physical, sample.bytes + jpegSource.length);
   assert.equal(report.logical, sample.bytes * 2 + jpegSource.length);
   assert.ok(report.thumbnails > 0 && report.tables.length > 0);
+  const summary = await rpc("fileStorage", { dream, traveler: who, includeTables: false }, "admin");
+  assert.equal(summary.tables, null);
+  assert.equal(summary.logical, report.logical);
+  await rpc("storageTables", {}, "traveler", 403);
+  await rpc("storageTables", {}, "studio", 403);
+  const tables = await rpc("storageTables", {}, "admin");
+  assert.deepEqual(tables.map((t) => t.name).sort(), report.tables.map((t) => t.name).sort());
+  assert(tables.every((t) => t.table >= 0 && t.indexes >= 0));
+  assert(
+    tables.every(
+      (t, i) => !i || tables[i - 1].table + tables[i - 1].indexes >= t.table + t.indexes,
+    ),
+  );
   assert.equal((await rpc("fileStorage", { dream: uuid() }, "admin")).files, 0);
   const { point } = await rpc("checkpoint", {}, "admin");
   const del = { id: pic, request: uuid() };

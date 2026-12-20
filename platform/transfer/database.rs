@@ -16,6 +16,7 @@ use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 const SKIP: &[&str] = &[
     "activity",
+    "background_execution",
     "cloud_login",
     "cloud_run",
     "cloud_prompt",
@@ -58,6 +59,7 @@ const GUARDED: &[&str] = &[
     "sdk_group_role",
     "sdk_dream_rule",
     "net_endpoint",
+    "background_choice",
     "push_setting",
     "push_channel",
     "program_grant",
@@ -513,6 +515,7 @@ pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
                 match (v.name.as_str(), name.as_str()) {
                     ("hotel", "traveler") => "id,subject,enabled,operator,creator,trust_revision",
                     ("hotel", "edition") => "dream_id,digest,revoked,until_time,operator_hold",
+                    ("hotel", "background_choice") => "actor,dream,blocked",
                     ("hotel", "secure_message") => "message_id,retracted",
                     _ => "*",
                 }
@@ -857,6 +860,7 @@ pub async fn restore(
     }
     if v.name == "hotel" {
         pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; ALTER TABLE traveler ENABLE TRIGGER recovery_profiles; ALTER TABLE device_identity ENABLE TRIGGER secure_device_change; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
+      UPDATE background_choice SET revision=gen_random_uuid(),pending_until=NULL;
       UPDATE attachment SET cancelled=true WHERE committed IS NULL;
       UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
     }

@@ -14,6 +14,7 @@ mod program;
 mod push;
 mod members;
 mod clipboard;
+mod background;
 mod capture;
 mod location;
 mod protection;

@@ -92,6 +92,11 @@ export default defineConfig(({ command }) => ({
   server: {
     host: "127.0.0.1",
     strictPort: true,
+    // On Windows editors can briefly expose an empty file between truncate
+    // and write. Avoid invalidating the refresh boundary during that gap.
+    ...(process.platform === "win32"
+      ? { watch: { awaitWriteFinish: { stabilityThreshold: 50, pollInterval: 10 } } }
+      : {}),
     proxy: {
       "/client": {
         ws: true,
