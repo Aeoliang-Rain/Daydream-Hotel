@@ -4,7 +4,7 @@
   inset-block-end: max(84px, env(safe-area-inset-bottom));
   z-index: 4;
   max-width: min(420px, calc(100% - 24px));
-  border-radius: 12px;
+  border-radius: var(--borderRadiusXLarge);
   padding: 8px;
   color: var(--colorNeutralForeground1);
   background: var(--colorNeutralBackground1);

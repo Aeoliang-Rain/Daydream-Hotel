@@ -52,6 +52,7 @@ const app = programTest
 const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
 let connectors;
+let pushGateway;
 const hotel = `http://127.0.0.1:${preview ? 48541 : await isolatedPort()}`;
 const issuer = `http://127.0.0.1:${preview ? 48542 : await isolatedPort()}`;
 const db = new pg.Client({ connectionString: dbUrl });
@@ -226,7 +227,11 @@ try {
       { FILE_ROOT: root, FILE_RESERVE_PERCENT: "0" };
   if (!preview) {
     const { prepareConnectors } = await import("./verify-functions.mjs");
-    connectors = await prepareConnectors(root);
+    if (process.argv[3] === "--test-push-adapters") {
+      const { testGateway } = await import("./verify-push.mjs");
+      pushGateway = testGateway();
+    }
+    connectors = await prepareConnectors(root, pushGateway?.handle);
   }
   await run(
     "hotel",
@@ -234,6 +239,7 @@ try {
     {
       ...files,
       ...connectors?.env,
+      ...pushGateway?.config(connectors),
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
       HOTEL_VISIT_KEY: visitKey.toString("base64url"),
@@ -608,7 +614,7 @@ try {
     const { verifyNetwork } = await import("./verify-network.mjs");
     await verifyNetwork({ rpc, db, builder, instance });
     const { verifyPush } = await import("./verify-push.mjs");
-    await verifyPush({ rpc, db, builder, instance });
+    await verifyPush({ rpc, db, builder, instance, pushGateway });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");

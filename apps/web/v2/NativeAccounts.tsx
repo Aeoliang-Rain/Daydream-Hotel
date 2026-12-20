@@ -107,7 +107,14 @@ type Row = {
   saved: boolean;
   policy: Settings;
 };
-type Summary = { profiles: Row[]; current?: string; policy?: Settings; exit: string };
+type Summary = {
+  desktop?: boolean;
+  windows?: Record<string, string>;
+  profiles: Row[];
+  current?: string;
+  policy?: Settings;
+  exit: string;
+};
 export function profileError(e: unknown) {
   if (e instanceof Error) {
     if (e.message === "ACCOUNT_OPEN") return "这个账号已打开。请先在对应窗口退出登录。";
@@ -127,18 +134,26 @@ export function NativeAccounts({
   const { dialog, ask } = useDecision();
   useEffect(() => {
     let active = true;
-    post("accounts", { action: "list" })
-      .then((v) => {
-        if (active) set(v);
-      })
-      .catch((e) => {
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const view: Summary = await post("accounts", { action: "list" });
+        if (!active) return;
+        set(view);
+        if (view.desktop) timer = window.setTimeout(refresh, 2500);
+      } catch (e) {
         if (active) report(profileError(e));
-      });
+      }
+    };
+    if (!busy) void refresh();
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, []);
-  async function run(action: string, target?: string) {
+  }, [busy]);
+  async function run(requested: string, target?: string) {
+    const action =
+      summary?.desktop && (requested === "switch" || requested === "choose") ? "window" : requested;
     if (busy) return;
     if (
       action === "forget" &&
@@ -154,7 +169,6 @@ export function NativeAccounts({
       if (result.boot) return;
       if (result.revoked === false)
         report("已移除本机登录信息。酒店暂未确认会话撤销，请在酒店的会话管理中核对。");
-      set(await post("accounts", { action: "list" }));
     } catch (e) {
       report(profileError(e));
     } finally {
@@ -168,6 +182,19 @@ export function NativeAccounts({
       {manager ? <h1>账号管理器</h1> : <h2>本机账号</h2>}
       {message && <output>{message}</output>}
       {summary?.policy && <p>本次登录 · {names[preset(summary.policy)]}</p>}
+      {summary?.desktop && (
+        <Field label="关闭最后一个窗口时">
+          <Select
+            disabled={busy}
+            value={summary.exit}
+            onChange={(e) => void run("exitSetting", e.target.value)}
+          >
+            <option value="ask">每次询问</option>
+            <option value="stay">留在系统托盘</option>
+            <option value="quit">完全退出</option>
+          </Select>
+        </Field>
+      )}
       {summary?.profiles.map((p) => {
         const current = p.id === summary.current;
         return (
@@ -176,6 +203,11 @@ export function NativeAccounts({
               {p.name}
               {current ? " · 当前" : ""}
               {p.default ? " · 默认" : ""}
+              {summary.windows?.[p.id] === "open"
+                ? " · 窗口已打开"
+                : summary.windows?.[p.id] === "background"
+                  ? " · 后台在线"
+                  : ""}
             </strong>
             <small>
               {p.entry} · {p.user.slice(0, 8)}
@@ -189,7 +221,7 @@ export function NativeAccounts({
                   disabled={busy}
                   onClick={() => void run(signed ? "switch" : "choose", p.id)}
                 >
-                  {signed ? "切换" : "打开"}
+                  {signed && !summary.desktop ? "切换" : "打开"}
                 </Button>
               )}
               {!p.default && (

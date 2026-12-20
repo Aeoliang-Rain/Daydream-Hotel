@@ -82,13 +82,18 @@ function remember() {
   }
   return true;
 }
+export function desktopShortcut(value: string) {
+  if (!windowsClient || !shortcut.test(`#open=${value}`)) return;
+  current = `#open=${value}`;
+  window.dispatchEvent(new Event("hotel-shortcut"));
+}
 export function watch(fn: () => void) {
   const onHash = () => {
     if (remember()) fn();
   };
   onHash();
   window.addEventListener("hashchange", onHash);
-  if (mobile) window.addEventListener("hotel-shortcut", fn);
+  if (native) window.addEventListener("hotel-shortcut", fn);
   return () => {
     window.removeEventListener("hashchange", onHash);
     window.removeEventListener("hotel-shortcut", fn);

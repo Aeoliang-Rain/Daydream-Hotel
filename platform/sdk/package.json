@@ -4,7 +4,15 @@
   "description": "Daydream Hotel · Dream, client and creator interfaces",
   "type": "module",
   "license": "MIT",
-  "files": ["dist", "bin", "LICENSE", "automation.openapi.json", "automation.md"],
+  "files": [
+    "dist",
+    "bin",
+    "LICENSE",
+    "automation.openapi.json",
+    "automation.md",
+    "peer.md",
+    "push.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

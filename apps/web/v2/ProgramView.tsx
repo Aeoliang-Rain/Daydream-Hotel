@@ -20,6 +20,8 @@ import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel
 import { readPublished } from "./MigrationReader";
 import { networkBridge } from "./NetworkIO";
 import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
+import { type Target, peerBridge, receiveVisits } from "./PeerBridge";
+import { PeerPanel, usePeerFile } from "./PeerPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
 import { invokeNotification, route } from "./PushBridge";
 import { PushCategories } from "./PushSettings";
@@ -130,12 +132,25 @@ type Props = {
   account: Account;
   entry: Listing;
   program: Program;
+  peerOpen: (item: Target) => Promise<void>;
   local?: LocalBinding;
   identity: RecordContext & Record<string, unknown>;
   quit: () => void;
   renew: () => Promise<void>;
 };
-export function ProgramView({ account, entry, program, identity, quit, renew, local }: Props) {
+export function ProgramView({
+  account,
+  entry,
+  program,
+  identity,
+  quit,
+  renew,
+  local,
+  peerOpen,
+}: Props) {
+  const access = useRef(peerOpen);
+  access.current = peerOpen;
+  const { selectFile, cancelFile, dialog } = usePeerFile();
   const audio = useRef<HTMLAudioElement | undefined>(undefined);
   const [source, choose] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -295,7 +310,18 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
     );
     const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
     const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
+    let stopVisits: (() => void) | undefined;
+    const delegate = peerBridge(
+      actions.current.account,
+      { ...context, layer: selected },
+      layer.imports ?? [],
+      (t) => access.current(t),
+      selectFile,
+      () => live && !blocked,
+    );
     function dispose() {
+      stopVisits?.();
+      cancelFile();
       cancelNetwork();
       network.dispose();
       data.close();
@@ -427,6 +453,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         return;
       }
       if (
+        call.name.startsWith("dream.") ||
         call.name.startsWith("notifications.") ||
         call.name.startsWith("net.") ||
         call.name === "env.getLimits" ||
@@ -443,7 +470,8 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          if (call.name.startsWith("notifications.")) {
+          if (call.name.startsWith("dream.")) value = await delegate(call);
+          else if (call.name.startsWith("notifications.")) {
             if (!selected) throw Error("OPERATION_DENIED");
             value = await invokeNotification(
               actions.current.account,
@@ -709,6 +737,79 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         void draw();
       });
       await draw();
+      if (
+        live &&
+        !blocked &&
+        program.actions.some(
+          (a) =>
+            a.permission === "navigate" && a.layer === selected && a.audience.includes("dream"),
+        )
+      ) {
+        stopVisits = receiveVisits(
+          actions.current.account,
+          context,
+          selected,
+          async (request, timeout, validate) => {
+            const action = program.actions.find(
+              (a) =>
+                a.layer === selected &&
+                a.name === request.name &&
+                a.version === request.version &&
+                a.permission === "navigate" &&
+                a.audience.includes("dream"),
+            );
+            // A newly selected tab may be finishing its resize redraw.
+            // Wait only for the host to show it, never replay the visit.
+            const deadline = performance.now() + 2000;
+            while (
+              live &&
+              !blocked &&
+              (running || !info.current().effectiveEnvironment.visible) &&
+              performance.now() < deadline
+            )
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            if (
+              !live ||
+              blocked ||
+              running ||
+              !fits() ||
+              !action ||
+              !checkFields(action.input, request.input)
+            )
+              throw Error("OPERATION_DENIED");
+            // Evaluate a clean module with no running state, control channel or
+            // ambient credentials. Only the validated typed result leaves it.
+            const isolated = new ModuleChannel();
+            running = true;
+            wait(true);
+            try {
+              await isolated.load(layer);
+              const out = (await isolated.run(
+                "visit",
+                [request],
+                Math.min(timeout, action.timeoutMs),
+              )) as { state?: unknown; value?: unknown };
+              if (
+                !live ||
+                blocked ||
+                !out ||
+                Object.keys(out).some((k) => !["state", "value"].includes(k)) ||
+                out.state === undefined ||
+                !checkFields(action.output, out.value)
+              )
+                throw Error("INVALID_OUTPUT");
+              await validate(out.value);
+              if (!live || blocked) throw Error("CLOSED");
+              state = out.state;
+            } finally {
+              isolated.close();
+              running = false;
+              if (live) wait(false);
+            }
+            await draw();
+          },
+        );
+      }
     };
     void start().catch(fail);
     const timer = window.setInterval(check, 30000);
@@ -735,6 +836,8 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
     secureUi,
     askNetwork,
     cancelNetwork,
+    selectFile,
+    cancelFile,
     entry.title,
   ]);
   return (
@@ -743,6 +846,15 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         {entry.title} · {entry.version}
       </small>
       {incompatible && <output className="windowNotice">{incompatible}</output>}
+      {dialog}
+      {selected && program.layers[selected]?.imports?.length ? (
+        <PeerPanel
+          key={selected}
+          from={{ ...identity, layer: selected }}
+          title={entry.title}
+          names={program.layers[selected]?.imports ?? []}
+        />
+      ) : null}
       {choices.length > 1 && (
         <Field label="界面">
           <Select

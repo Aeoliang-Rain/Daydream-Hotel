@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { join } from "node:path";
 
-export async function prepareConnectors(root) {
+export async function prepareConnectors(root, handlePush) {
   const tmp = mkdtempSync(join(root, "test-connector-"));
   const file = (name) => join(tmp, name);
   const credentials = Object.fromEntries(
@@ -65,7 +65,7 @@ export async function prepareConnectors(root) {
     );
     writeFileSync(
       file("ext"),
-      "subjectAltName=DNS:connector.test\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n",
+      "subjectAltName=DNS:connector.test,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n",
     );
     openssl(
       "x509",
@@ -88,6 +88,7 @@ export async function prepareConnectors(root) {
     server = createServer(
       { cert: readFileSync(file("server.crt")), key: readFileSync(file("server.key")) },
       async (req, res) => {
+        if (handlePush && req.url.startsWith("/wake/")) return handlePush(req, res);
         const id = req.headers["idempotency-key"];
         const payer = Object.keys(credentials).find(
           (k) => req.headers.authorization === `Bearer ${credentials[k]}`,
@@ -125,6 +126,8 @@ export async function prepareConnectors(root) {
         FUNCTION_CONNECTORS_FILE: file("services.json"),
         FUNCTION_MASTER_FILE: file("master"),
       },
+      testOrigin: `https://127.0.0.1:${server.address().port}`,
+      certificate: file("ca.crt"),
       credentials,
       attempts,
       receipts,

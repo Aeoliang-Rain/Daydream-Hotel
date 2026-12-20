@@ -61,13 +61,27 @@ export function PushSurface({
           });
       }
     }
+    let adapter = false;
+    let inFlight = false;
+    const wake = () => {
+      if (!adapter || inFlight || signal.aborted) return;
+      inFlight = true;
+      void collect()
+        .catch(() => {
+          if (!signal.aborted) report("未能取回提醒，请检查连接或推送设置。");
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
     async function listen() {
       let wait = 1000;
       try {
         const { selected } = await delivery.device();
         if (!selected || signal.aborted) return;
         if (selected !== "hotel") {
-          await collect();
+          adapter = true;
+          wake();
           return;
         }
         const stream = await notificationStream(signal);
@@ -93,11 +107,17 @@ export function PushSurface({
       if (!signal.aborted) timer = window.setTimeout(listen, wait);
     }
     void listen();
+    // External transports can only request a fresh, authenticated pull.
+    // No wake payload, target or redirect from the adapter is accepted.
+    window.addEventListener("daydream-push-wake", wake);
+    window.addEventListener("focus", wake);
     window.addEventListener(changed, refresh);
     window.addEventListener("online", refresh);
     return () => {
       stop.abort();
       window.clearTimeout(timer);
+      window.removeEventListener("daydream-push-wake", wake);
+      window.removeEventListener("focus", wake);
       window.removeEventListener(changed, refresh);
       window.removeEventListener("online", refresh);
     };

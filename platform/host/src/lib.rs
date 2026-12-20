@@ -20,6 +20,8 @@ mod preferences;
 mod profiles;
 #[cfg(windows)]
 pub mod shortcut;
+#[cfg(windows)]
+pub mod desktop;
 #[path = "../../tls_channel.rs"]
 mod tls_channel;
 #[cfg(windows)]
@@ -128,6 +130,10 @@ fn rotate(s: &Local, next: &str) -> String {
     key.boot.clone().unwrap()
 }
 async fn activate(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+    #[cfg(windows)]
+    let context = s.connection.lock().await.as_ref().filter(|c|c.binding.owner.is_some()).map(|c|c.binding.generation.clone());
+    #[cfg(not(windows))]
+    let context:Option<String>=None;
     let mut key = s.access.lock().unwrap();
     let boot = key
         .boot
@@ -136,7 +142,7 @@ async fn activate(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>>
         .ok_or_else(signed_out)?;
     verify(&s, &h, boot)?;
     key.boot.take();
-    Ok(Json(json!({"session":key.ticket,"initial":key.initial})))
+    Ok(Json(json!({"session":key.ticket,"initial":key.initial,"context":context})))
 }
 fn check(s: &Local, h: &HeaderMap) -> Outcome<()> {
     verify(s, h, &s.access.lock().unwrap().ticket)
@@ -647,7 +653,7 @@ async fn focus(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     c.binding.verify(&h)?;
     let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
     Ok(Json(
-        json!({"focus":desk.poll().into_iter().map(|x|x.to_string()).collect::<Vec<_>>()}),
+        json!({"shortcut":desktop::take_shortcut(s.port),"focus":desk.poll().into_iter().map(|x|x.to_string()).collect::<Vec<_>>()}),
     ))
 }
 #[cfg(target_os = "android")]
@@ -884,6 +890,21 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             "cloudPrivacy" | "all" => c.choices.close(scope),
             _ => return Err(bad()),
         }
+    }
+    if body["command"]=="peer" && s.product=="traveler" {
+        let request=&body["data"];
+        let reject=|e|fail(StatusCode::FORBIDDEN,e);
+        let check=c.runs.peer_probe(request).map_err(reject)?;
+        let answer=if let Some(binding)=&check{
+            if c.disconnected{return Err(reject("OFFLINE"))}
+            let response=probe_request(c,cookie,binding)?.timeout(Duration::from_secs(5))
+                .send().await.map_err(|_|upstream())?;
+            let status=response.status();
+            let result=parse(response).await?;
+            if !status.is_success(){return Ok((status,Json(result)).into_response())}
+            result
+        }else{Value::Null};
+        return Ok(Json(c.runs.peer_call(request,check,answer).await.map_err(reject)?).into_response())
     }
     if body["command"] == "local" && s.product == "traveler" {
         if let Some(check) = c
@@ -1194,6 +1215,10 @@ pub async fn launch(
     root: PathBuf,
     product: String,
 ) -> std::io::Result<(String, impl Future<Output = std::io::Result<()>>)> {
+    let (url,_,server)=listener(root,product).await?;
+    Ok((url,server))
+}
+async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,impl Future<Output = std::io::Result<()>>)> {
     let index = std::fs::read_to_string(root.join("index.html"))?;
     if !matches!(product.as_str(), "traveler" | "studio" | "admin")
         || !index.contains(&format!("data-product=\"{product}\""))
@@ -1240,8 +1265,8 @@ pub async fn launch(
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
  .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
- .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state);
-    Ok((url, async move { axum::serve(listener, router).await }))
+ .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state.clone());
+    Ok((url,state, async move { axum::serve(listener, router).await }))
 }
 #[cfg(target_os = "android")]
 mod android;

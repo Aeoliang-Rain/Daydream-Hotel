@@ -870,7 +870,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     if cmd == "endCloudLogin" {
         return Err(Fault(403, "OPERATION_DENIED"));
     }
-    let (actor, context, runs) = {
+    let (actor, context, generation, runs) = {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
@@ -901,7 +901,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         {
             current.auth.operation = None;
         }
-        (auth, b.web.then_some(b.context), b.runs.clone())
+        // Bind every in-flight response to the actual session generation.
+        // Native clients do not expose the web context header.
+        (auth, b.web.then_some(b.context), b.context, b.runs.clone())
     };
     if cmd == "setLoginPolicy"
         && s.product == "admin"
@@ -916,12 +918,29 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
-        if b.active.is_none() || Some(b.context) != context {
+        if b.active.is_none() || b.context != generation {
             return Err(Fault(409, "ACCOUNT_CHANGED"));
         }
         Ok(())
     };
     let failure = |e| Fault(403, e);
+    if cmd=="peer"{
+        if !local{return Err(Fault(403,"OPERATION_DENIED"))}
+        let request=&v["data"];
+        let check=runs.peer_probe(request).map_err(failure)?;
+        let answer=if let Some(binding)=&check{
+            let mut probe=binding.clone();
+            probe["delegationProbe"]["webUpload"]=json!(true);
+            let response=s.rpc(&actor,"check",probe).await?;
+            if !response.status().is_success(){return Ok(response)}
+            let bytes=axum::body::to_bytes(response.into_body(),16384).await.map_err(|_|Fault(502,"UPSTREAM_RESPONSE"))?;
+            serde_json::from_slice(&bytes).map_err(|_|Fault(502,"UPSTREAM_RESPONSE"))?
+        }else{Value::Null};
+        still_active()?;
+        let result=runs.peer_call(request,check,answer).await.map_err(failure)?;
+        still_active()?;
+        return Ok(Json(result).into_response())
+    }
     if cmd == "local" {
         if !local {
             return Err(Fault(403, "OPERATION_DENIED"));

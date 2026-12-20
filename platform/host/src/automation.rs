@@ -50,6 +50,7 @@ pub(super) struct Hub {
     history: VecDeque<Value>,
     last_pair: Option<Instant>,
     views_paused: bool,
+    detached: bool,
     view_generation: Arc<()>,
 }
 struct Tool {
@@ -190,6 +191,17 @@ impl Hub {
             out
         }).collect();
         json!({"tools":tools,"history":self.history,"viewsPaused":self.views_paused})
+    }
+    #[cfg(windows)]
+    pub(super) fn start_views(&mut self) {
+        self.detached = false;
+    }
+    #[cfg(windows)]
+    pub(super) fn end_views(&mut self) {
+        self.detached = true;
+        let paused = self.views_paused;
+        self.set_views_paused(true);
+        self.views_paused = paused;
     }
     fn set_views_paused(&mut self, paused: bool) -> Value {
         if paused {
@@ -519,6 +531,9 @@ impl Hub {
         } else if !g.scope.views.contains(&name) {
             return Err(denied());
         }
+        if name != "invoke" && self.detached {
+            return Err(fail(StatusCode::CONFLICT, "FOREGROUND_REQUIRED"));
+        }
         if name != "invoke" && self.views_paused {
             return Err(fail(StatusCode::FORBIDDEN, "AUTOMATION_VIEWS_PAUSED"));
         }
@@ -722,7 +737,7 @@ async fn discover(s: &Shared, key: &str) -> Outcome<Value> {
             g.live.clone(),
             scope.binding["epoch"].clone(),
             checks,
-            json!({"dream":scope.binding["dream"],"actions":actions,"views":scope.views,"viewsPaused":c.automation.views_paused,"perMinute":g.frequency,"once":g.once,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()}),
+            json!({"dream":scope.binding["dream"],"actions":actions,"views":scope.views,"viewsPaused":c.automation.views_paused,"foreground":!c.automation.detached,"perMinute":g.frequency,"once":g.once,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()}),
         )
     };
     remote_checks(&epoch, checks).await?;

@@ -42,8 +42,14 @@ CREATE TABLE IF NOT EXISTS push_meter(
  category text NOT NULL, request uuid NOT NULL, stamp timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(sender,dream,request)
 );
-CREATE OR REPLACE FUNCTION push_quiet(a int,b int,z int) RETURNS boolean
+ALTER TABLE push_meter ADD COLUMN IF NOT EXISTS delivery timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS push_due ON push_meter(sender,dream,category,delivery);
+CREATE OR REPLACE FUNCTION push_quiet(a int,b int,z int,ts timestamptz) RETURNS boolean
 LANGUAGE sql STABLE AS $$
  SELECT CASE WHEN a=b THEN false WHEN a<b THEN m>=a AND m<b ELSE m>=a OR m<b END
- FROM (SELECT (floor(extract(epoch FROM now())/60)::bigint+z)%1440 AS m) x
+ FROM (SELECT (floor(extract(epoch FROM ts)/60)::bigint+z)%1440 AS m) x
+$$;
+CREATE OR REPLACE FUNCTION push_quiet(a int,b int,z int) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+ SELECT push_quiet(a,b,z,now())
 $$;

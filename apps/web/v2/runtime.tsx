@@ -40,7 +40,15 @@ import { assess, spaces } from "./ShelfCompatibility";
 import { type Detached, Surface, detach } from "./Surface";
 import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
-import { type Launcher, type Running, forgetTarget, requested, reserve, scopeOf } from "./launch";
+import {
+  type Launcher,
+  type Running,
+  desktopShortcut,
+  forgetTarget,
+  requested,
+  reserve,
+  scopeOf,
+} from "./launch";
 import { sealedHost } from "./secure-host";
 import "./runtime.css";
 interface Library {
@@ -677,14 +685,18 @@ export function Workspace({
   };
   const latest = useRef({ open, me, launch });
   latest.current = { open, me, launch };
-  const running = tabs.length > 0;
   useEffect(() => {
-    if (!windowsClient || !running) return;
+    if (!windowsClient || me.product !== "traveler") return;
     const abort = new AbortController();
     let timer: number | undefined;
     async function poll() {
       try {
-        const result: { focus: string[] } = await post("focus", {}, abort.signal);
+        const result: { focus: string[]; shortcut?: string } = await post(
+          "focus",
+          {},
+          abort.signal,
+        );
+        if (result.shortcut && !abort.signal.aborted) desktopShortcut(result.shortcut);
         for (const id of result.focus) {
           const target = tabs.find((t) => t.entry.id === id);
           if (target && !abort.signal.aborted)
@@ -702,7 +714,7 @@ export function Workspace({
       abort.abort();
       window.clearTimeout(timer);
     };
-  }, [running, tabs]);
+  }, [me.product, tabs]);
   useEffect(() => {
     let cancelled = false;
     if (latest.current.me.product !== "traveler") return;
@@ -755,7 +767,7 @@ export function Workspace({
     await check();
     await latest.current.open(target, false, undefined, { task, check });
   }
-  async function openNotice(item: PushItem) {
+  async function openNotice(item: Pick<PushItem, "dream" | "digest" | "epoch">) {
     const catalog = await rpc<Listing[]>("catalog");
     const entry = catalog.find((x) => x.id === item.dream && x.digest === item.digest);
     if (!entry || !supported(entry)) throw Error("VERSION_REVOKED");
@@ -988,6 +1000,7 @@ export function Workspace({
                     key={t.entry.digest}
                     entry={t.entry}
                     program={t.data}
+                    peerOpen={openNotice}
                     local={t.local}
                     identity={{ ...identity(t.entry), epoch: t.epoch }}
                     quit={() => show(id, null)}

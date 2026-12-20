@@ -15,14 +15,33 @@ pub(super) async fn admit(
     let epoch = d["epoch"].as_i64().ok_or(BAD)?;
     let relay = kind == "remote";
     let target = if relay { Some(id(d, "member")?) } else { None };
-    let quota=t.query_opt("SELECT frequency,
-  (SELECT count(*) FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3 AND stamp>now()-interval '1 hour')
-  FROM push_setting WHERE actor=$1 AND dream=$2 AND category=$3 AND NOT muted
-  AND NOT push_quiet(quiet_from,quiet_to,utc_offset)",&[&sender,&app,&spec.id]).await?.ok_or(Fault(403,"QUIET_HOURS"))?;
-    if quota.get::<_, i64>(1) >= i64::from(quota.get::<_, i32>(0)) {
+    let at = match kind {
+        "scheduled" => d["at"]
+            .as_u64()
+            .filter(|n| *n > now() && *n <= now() + 365 * 86400 + 10)
+            .ok_or(BAD)? as i64,
+        _ => now() as i64,
+    };
+    // The authenticated actor row is already locked by the hotel. Count both
+    // new reservations and every rolling delivery window containing this one.
+    // A canceled or rejected OS request still consumes its reservation.
+    let quota=t.query_opt("WITH nearby AS (
+      SELECT delivery FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3
+      AND delivery>to_timestamp($4::bigint)-interval '1 hour' AND delivery<to_timestamp($4::bigint)+interval '1 hour'
+      UNION ALL SELECT to_timestamp($4::bigint))
+    SELECT frequency,
+      (SELECT count(*) FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3 AND stamp>now()-interval '1 hour'),
+      (SELECT max(used) FROM (SELECT count(*) OVER (ORDER BY delivery RANGE BETWEEN interval '59 minutes 59.999999 seconds' PRECEDING AND CURRENT ROW) AS used FROM nearby) windows)
+    FROM push_setting WHERE actor=$1 AND dream=$2 AND category=$3 AND NOT muted
+      AND NOT push_quiet(quiet_from,quiet_to,utc_offset,to_timestamp($4::bigint))",
+      &[&sender,&app,&spec.id,&at]).await?.ok_or(Fault(403,"QUIET_HOURS"))?;
+    let limit = i64::from(quota.get::<_, i32>(0));
+    if quota.get::<_, i64>(1) >= limit || quota.get::<_, i64>(2) > limit {
         return Err(Fault(429, "NOTIFICATION_LIMIT"));
     }
-    if t.execute("INSERT INTO push_meter(sender,dream,category,request) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&sender,&app,&spec.id,&request]).await?==0{return Err(Fault(409,"DUPLICATE_NOTIFICATION"))}
+    if t.execute("INSERT INTO push_meter(sender,dream,category,request,delivery) VALUES($1,$2,$3,$4,to_timestamp($5::bigint)) ON CONFLICT DO NOTHING",&[&sender,&app,&spec.id,&request,&at]).await?==0{
+        return Err(Fault(409,"DUPLICATE_NOTIFICATION"))
+    }
     if relay {
         t.execute("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request)
  SELECT $1,$2,$3,a.account,$4,$5,$6 FROM app_member a JOIN app_member s ON s.dream=a.dream AND s.account=$4

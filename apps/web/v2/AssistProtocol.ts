@@ -89,6 +89,7 @@ export function localDisplay(p: Program) {
     main.role === "frontend" &&
     Object.keys(p.layers).length === 1 &&
     !main.allow?.length &&
+    !main.imports?.length &&
     !main.secure?.length &&
     !Object.keys(main.requires).length &&
     !p.actions.length &&

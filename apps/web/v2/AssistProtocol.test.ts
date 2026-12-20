@@ -68,6 +68,7 @@ describe("public surface automation", () => {
     expect(allowed(p)).toBe(true);
     for (const patch of [
       { resources: [{}] },
+      { layers: { main: { ...main, imports: ["music.status"] } } },
       { connections: [{}] },
       { notifications: [{}] },
       { dataMigrations: [{}] },

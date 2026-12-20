@@ -139,6 +139,12 @@ export function PushSettings({ account }: { account: Account }) {
   const [info, set] = useState<PushDevice>();
   const [msg, report] = useState("");
   const [busy, wait] = useState(false);
+  const [pairing, pair] = useState<"system" | "selfHosted">();
+  const [code, type] = useState("");
+  const closePairing = () => {
+    pair(undefined);
+    type("");
+  };
   const error = () => report("未能更新。请检查连接和管理员配置。");
   useEffect(() => {
     void pushDelivery(rpc)
@@ -149,6 +155,7 @@ export function PushSettings({ account }: { account: Account }) {
   async function execute(run: () => Promise<unknown>) {
     wait(true);
     report("");
+    closePairing();
     try {
       await run();
       set(await pushDelivery(rpc).device());
@@ -169,7 +176,7 @@ export function PushSettings({ account }: { account: Account }) {
           : "在各梦境内分别授权。本设备按当前登录选择通道，断开时不会自动切换到第三方。锁屏隐藏消息正文。"}
       </p>
       {info?.channels.map((c) => {
-        const canBind = c.channel === "hotel";
+        const external = c.channel !== "hotel";
         const current = admin ? c.enabled : info.selected === c.channel;
         return (
           <Switch
@@ -181,23 +188,59 @@ export function PushSettings({ account }: { account: Account }) {
                 ? "（未配置）"
                 : !admin && !c.enabled
                   ? "（酒店未开放）"
-                  : !admin && !canBind
-                    ? "（由设备适配器登记）"
+                  : !admin && external && !current
+                    ? "（需设备配对码）"
                     : "")
             }
-            disabled={busy || (!current && (admin ? !c.configured : !c.enabled || !canBind))}
-            onChange={(_, d) =>
-              execute(() =>
+            disabled={busy || (!current && (!c.configured || (!admin && !c.enabled)))}
+            onChange={(_, d) => {
+              if (!admin && c.channel !== "hotel" && d.checked) {
+                type("");
+                pair(c.channel);
+                return;
+              }
+              void execute(() =>
                 admin
                   ? rpc("pushChannel", { channel: c.channel, enabled: d.checked })
                   : d.checked
                     ? pushDelivery(rpc).local()
                     : pushDelivery(rpc).forget(),
-              )
-            }
+              );
+            }}
           />
         );
       })}
+      {!admin && pairing && (
+        <fieldset className="stack" disabled={busy}>
+          <legend>{channels[pairing]} · 绑定此设备</legend>
+          <Field
+            label="设备配对码"
+            hint="由本设备的推送适配器提供。请勿输入酒店令牌、服务密钥或密码。绑定成功将替换此登录原有的推送通道。"
+          >
+            <Input
+              type="password"
+              autoComplete="off"
+              value={code}
+              onChange={(_, d) => type(d.value.trim())}
+              maxLength={512}
+            />
+          </Field>
+          <div className="row">
+            <Button
+              appearance="primary"
+              disabled={!/^[A-Za-z0-9_-]{32,512}$/.test(code)}
+              onClick={() =>
+                execute(() =>
+                  rpc("pushDevice", { op: "bind", channel: pairing, registration: code }),
+                )
+              }
+            >
+              绑定
+            </Button>
+            <Button onClick={closePairing}>取消</Button>
+          </div>
+        </fieldset>
+      )}
       {!admin && (
         <div>
           <Button

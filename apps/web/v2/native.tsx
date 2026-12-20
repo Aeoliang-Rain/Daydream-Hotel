@@ -16,6 +16,11 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
     const resume = async () => {
       const target = await initialAccount();
       if (!live || target === "new") return;
+      if (target === "live") {
+        const me = await rpc<Account>("me");
+        if (live) onChange(me);
+        return;
+      }
       if (target === "manager") {
         show(true);
         return;

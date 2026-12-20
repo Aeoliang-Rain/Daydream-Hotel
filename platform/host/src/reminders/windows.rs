@@ -89,7 +89,16 @@ fn operate(j: &Value) -> WinResult<Value> {
     {
         return Ok(Value::Null);
     }
-    doc.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>白日梦酒店 · 新提醒</text><text>酒店 · 旅者 · 梦境</text><text>{origin}</text></binding></visual></toast>"#)))?;
+    let target = j["target"].as_str().unwrap_or_default();
+    if !crate::shortcut::valid_target(target) {
+        return Ok(Value::Null);
+    }
+    let scheme = if preview {
+        "daydream-hotel-preview"
+    } else {
+        "daydream-hotel"
+    };
+    doc.LoadXml(&HSTRING::from(format!(r#"<toast activationType="protocol" launch="{scheme}://open/{target}"><visual><binding template="ToastGeneric"><text>白日梦酒店 · 新提醒</text><text>酒店 · 旅者 · 梦境</text><text>{origin}</text></binding></visual></toast>"#)))?;
     if op == "scheduled" {
         let at = j["at"].as_i64().unwrap_or_default();
         let scheduled = Schedule::CreateScheduledToastNotification(
@@ -132,7 +141,7 @@ mod tests {
         let app = compact(&Uuid::new_v4().to_string());
         let id = compact(&Uuid::new_v4().to_string())[..12].to_owned();
         let at = stamp() + 86400;
-        let mut job = json!({"op":"scheduled","owner":owner,"app":app,"id":id,"at":at,"origin":"ffffff · 123456 · abcdef"});
+        let mut job = json!({"op":"scheduled","owner":owner,"app":app,"id":id,"at":at,"origin":"ffffff · 123456 · abcdef","target":target("qa",Uuid::new_v4())});
         let result = apply(&job);
         job["op"] = json!("listScheduled");
         let items = apply(&job);

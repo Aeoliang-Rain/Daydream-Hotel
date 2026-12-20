@@ -46,7 +46,8 @@
       "layer": "player",
       "version": 1,
       "audience": [
-        "ui"
+        "ui",
+        "dream"
       ],
       "permission": "compute",
       "sideEffect": "none",

@@ -30,7 +30,7 @@ use windows::{
     core::{HSTRING, Interface, Result as WinResult, w},
 };
 
-fn tag(instance: &str, traveler: Uuid) -> String {
+pub(super) fn tag(instance: &str, traveler: Uuid) -> String {
     let data = format!(r#"["{instance}","{traveler}"]"#);
     digest(&SHA256, data.as_bytes())
         .as_ref()
@@ -296,7 +296,16 @@ mod tests {
                 std::env::current_exe().unwrap().canonicalize().unwrap()
             );
         }
-        std::fs::remove_file(path).unwrap();
+        // Explorer may still be reading the link after COM releases it.
+        for attempt in 0..=40 {
+            match std::fs::remove_file(&path) {
+                Ok(()) => break,
+                Err(e) if e.raw_os_error() == Some(32) && attempt < 40 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("temporary link cleanup: {e}"),
+            }
+        }
         std::fs::remove_dir(folder).unwrap();
         Ok(())
     }

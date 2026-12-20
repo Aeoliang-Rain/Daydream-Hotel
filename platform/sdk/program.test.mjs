@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { compileProject, verifyProject } from "./bin/daydream.mjs";
+import { peers, validPeerManifest } from "./dist/peer.js";
 import { verifyProgram } from "./dist/program.js";
 import { selectSurface, surfaceFailures, windowPolicy } from "./dist/windows.js";
 
@@ -168,4 +169,39 @@ test("frontend-only private databases and folders reproduce without a guest back
   assert(
     pkg.resources.every((r) => r.classification === "private" && r.privacy.contents.length > 0),
   );
+});
+
+test("approved peers reuse the same signed player action and cannot declare a forwarding route", async () => {
+  const pkgs = {};
+  for (const folder of ["conductor", "radio", "report"]) {
+    const root = fileURLToPath(new URL(`../examples/${folder}/`, import.meta.url));
+    const { pkg, report } = await compileProject(root, web("esbuild"));
+    assert.deepEqual(pkg, JSON.parse(readFileSync(join(root, "dream.json"), "utf8")));
+    assert.equal(report.packageManifestDigest, verifyProject(root).packageManifestDigest);
+    await verifyProgram(pkg, report.packageManifestDigest);
+    pkgs[folder] = pkg;
+  }
+  const { conductor, radio, report } = pkgs;
+  assert.ok(conductor.layers.main.imports.includes("report.show"));
+  assert.deepEqual(
+    radio.actions.filter((a) => a.audience.includes("dream")).map((a) => a.name),
+    ["music.status"],
+  );
+  assert.deepEqual(peers.discover({ name: "music.status" }), {
+    name: "dream.discover",
+    version: 1,
+    input: { name: "music.status" },
+  });
+  assert.deepEqual(peers.invoke("report", {}, "fileRef").input, {
+    id: "report",
+    input: {},
+    file: "fileRef",
+  });
+  assert.deepEqual(peers.file("report").input, { id: "report" });
+  report.layers.main.imports = ["music.status"];
+  assert.equal(validPeerManifest(report), false);
+  conductor.layers.main.imports = ["dream.file"];
+  assert.equal(validPeerManifest(conductor), false);
+  radio.layers.player.imports = ["report.show"];
+  assert.equal(validPeerManifest(radio), false);
 });

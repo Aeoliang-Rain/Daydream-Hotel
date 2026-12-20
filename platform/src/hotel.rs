@@ -1,4 +1,6 @@
 use super::*;
+#[path = "peer.rs"]
+mod peer;
 #[path = "listing.rs"]
 mod listing;
 #[path = "studio.rs"]
@@ -180,7 +182,7 @@ async fn tick(s: &Hotel) -> Res<()> {
     let t = db.transaction().await?;
     t.execute("DELETE FROM push_notice WHERE expires<=now() OR epoch<>(SELECT epoch FROM hotel_instance)",&[]).await?;
     t.execute("DELETE FROM push_binding WHERE expires<=now()",&[]).await?;
-    t.execute("DELETE FROM push_meter WHERE stamp<=now()-interval '1 hour'",&[]).await?;
+    t.execute("DELETE FROM push_meter WHERE greatest(stamp,delivery)<=now()-interval '1 hour'",&[]).await?;
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
     history::capture(&t, true).await?;
@@ -324,7 +326,7 @@ async fn api(
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data).await?,
  "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
- "pushDevice" if product=="traveler"||operator=>s.push.binding(&t,uid,&v).await?,
+ "pushDevice" if product=="traveler"||(operator&&data["op"]=="list")=>s.push.binding(&t,uid,&v).await?,
  "pushInbox" if product=="traveler"=>push::inbox(&t,uid,id(&v,"pushSession")?,data).await?,
  "networkSettings"=>crate::network::configure(&t,uid,product,data).await?,
  "releaseNetwork" if product=="traveler"=>crate::network::release(&t,uid,data).await?,
@@ -714,7 +716,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
                 control::allowed(t,uid,Some(app),"mediaPlayback").await?;
                 if !program::features(&manifest).contains(&"mediaPlayback"){return Err(Fault(403,"UNDECLARED_OPERATION"))}
             }
-            value=json!({"allowed":true,"cap":cap});
+            value=if cap=="dreamInvoke" && probe.get("from").is_some(){
+                peer::peer(s,t,uid,app,epoch,&manifest,probe).await?
+            }else{json!({"allowed":true,"cap":cap})};
         } else if cmd=="check" && data["limits"]==true {
             if data["epoch"] != epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"));}
             value=control::effective_limits(t,uid,app).await?;

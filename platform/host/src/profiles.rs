@@ -396,6 +396,14 @@ impl Binding {
         me["context"] = json!(self.generation);
         Ok(())
     }
+    #[cfg(windows)]
+    pub(super) fn can_auto_start(&self)->bool{
+        self.policy.auto && self.policy.background && self.policy.stay
+    }
+    #[cfg(windows)]
+    pub(super) fn profile_id(&self)->Option<&str>{
+        self.expected.as_ref().map(|p|p.id.as_str())
+    }
     fn borrowed_session(&self, cookie: &str) -> bool {
         self.owner.is_none()
             && self.expected.as_ref().and_then(|p| p.session.as_deref()) == Some(cookie)
@@ -456,6 +464,15 @@ pub(super) async fn release(c: &Connection, product: &str, explicit: bool) -> Ou
     }
     Ok(true)
 }
+#[cfg(windows)]
+pub(super) async fn desktop_list(product:&str)->Outcome<Value>{
+    store(product,false,|b|Ok(b.list())).await
+}
+#[cfg(windows)]
+pub(super) async fn exit_setting(product:&str,setting:String)->Outcome<()>{
+    if !matches!(setting.as_str(),"ask"|"stay"|"quit"){return Err(bad())}
+    store(product,true,move|b|{b.exit=Some(setting);Ok(())}).await
+}
 pub(super) async fn handle(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -472,6 +489,20 @@ pub(super) async fn handle(
         c.binding.verify(&h)?;
     }
     match action {
+        #[cfg(windows)]
+        "exitSetting" if desktop::running()=>{
+            exit_setting(&s.product,target).await?;
+            Ok(Json(json!({"ok":true})))
+        }
+        #[cfg(windows)]
+        "window" if desktop::running()=>{
+            if !target.is_empty() {
+               let key=target.clone();
+               store(&s.product,false,move|b|b.record(&key).map(|_|())).await?;
+            }
+            if !desktop::open(target){return Err(unavailable())}
+            Ok(Json(json!({"ok":true})))
+        }
         "list" => {
             let mut out = store(&s.product, false, |b| Ok(b.list())).await?;
             if let Some(c) = state.as_ref()
@@ -480,6 +511,8 @@ pub(super) async fn handle(
                 out["current"] = json!(c.binding.expected.as_ref().map(|r| &r.id));
                 out["policy"] = json!(c.binding.policy);
             }
+            #[cfg(windows)]
+            desktop::describe(&mut out);
             Ok(Json(out))
         }
         "default" => {

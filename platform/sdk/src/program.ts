@@ -1,5 +1,6 @@
 import { type DataMigration, validDataMigrations } from "./data-rules.js";
 
+import { validPeerManifest } from "./peer.js";
 export interface Layer {
   role: "frontend" | "local" | "cloud";
   version: string;
@@ -7,6 +8,7 @@ export interface Layer {
   interface: number;
   requires: Record<string, number>;
   allow?: string[];
+  imports?: string[];
   secure?: ("read" | "send" | "media" | "members")[];
   label?: string;
   sha256: string;
@@ -125,6 +127,7 @@ export function bytes(layer: Layer) {
 export async function verifyProgram(program: Program, digest: string) {
   if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
     throw Error("INVALID_PACKAGE");
+  if (!validPeerManifest(program)) throw Error("INVALID_DELEGATION");
   if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
   if (
     program.actions.some(

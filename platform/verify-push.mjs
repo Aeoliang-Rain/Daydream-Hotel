@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { notificationPreferences, notifications, pushDelivery } from "./sdk/dist/push.js";
 import { signedExample } from "./verify-sessions.mjs";
 
@@ -63,7 +64,18 @@ export async function verifyPush(args) {
     ["hotel"],
   );
   await b.call("pushDevice", { op: "bind", channel: "system", registration: "a".repeat(32) }, 403);
-  await rpc("pushChannel", { channel: "system", enabled: true }, "admin", 409);
+  if (!args.pushGateway) {
+    await rpc("pushChannel", { channel: "system", enabled: true }, "admin", 409);
+  }
+  await rpc(
+    "pushDevice",
+    { op: "bind", channel: "hotel" },
+    "admin",
+    403,
+    "alice",
+    undefined,
+    randomUUID(),
+  );
   for (const target of [a, b, b2]) await target.inbox.local();
   await a.api.save("timer", allow);
   await request("instant", { source: "other" }, 403);
@@ -74,7 +86,20 @@ export async function verifyPush(args) {
   await request("scheduled", {}, 403);
   await request("instant");
   await control("notifyScheduled", "open");
-  assert.equal((await request("scheduled")).authorized, true);
+  await request("scheduled", {}, 400);
+  const at = Math.floor(Date.now() / 1000) + 7200;
+  const dueMinute = Math.floor(at / 60) % 1440;
+  await a.api.save("timer", { ...allow, from: dueMinute, to: (dueMinute + 5) % 1440 });
+  await request("scheduled", { at }, 403);
+  await a.api.save("timer", allow);
+  assert.equal((await request("scheduled", { at })).authorized, true);
+  await db.query(
+    "UPDATE push_meter SET stamp=now()-interval '2 hours' WHERE sender=$1 AND dream=$2",
+    [a.uid, dream],
+  );
+  await a.api.save("timer", { ...allow, perHour: 1 });
+  await request("scheduled", { at: at + 3599 }, 429);
+  await a.api.save("timer", allow);
   await b.api.save("timer", allow);
   await remote();
   assert.equal((await items()).length, 0);
@@ -123,6 +148,10 @@ export async function verifyPush(args) {
   await db.query("UPDATE push_notice SET epoch=epoch-1 WHERE dream=$1", [dream]);
   assert.deepEqual(await items(), []);
   await remote();
+  if (args.pushGateway) {
+    await b.api.save("timer", peer);
+    await args.pushGateway.verify({ b, rpc, remote });
+  }
   await b.call("revoke", { dream, cap: "open" });
   assert.deepEqual(await items(), []);
   await rpc("pushChannel", { channel: "hotel", enabled: false }, "admin");
@@ -221,4 +250,76 @@ export async function verifyPushStream({ db, alice, session, send }) {
     timeout.onabort = null;
     await reader.cancel();
   }
+}
+
+// Dedicated test origins and one-use credentials. No connection to real
+// vendor infrastructure, even when the local external adapter check is enabled.
+export function testGateway() {
+  const system = randomBytes(36).toString("hex");
+  const hosted = randomBytes(36).toString("hex");
+  const receipts = [];
+  return {
+    config: ({ testOrigin, certificate }) => ({
+      PUSH_ADAPTER_CA: certificate,
+      PUSH_SYSTEM_URL: `${testOrigin}/wake/system`,
+      PUSH_HOSTED_URL: `${testOrigin}/wake/hosted`,
+      PUSH_SYSTEM_KEY: system,
+      PUSH_HOSTED_KEY: hosted,
+    }),
+    async handle(req, res) {
+      const data = [];
+      for await (const chunk of req) data.push(chunk);
+      receipts.push({
+        path: req.url,
+        method: req.method,
+        body: JSON.parse(Buffer.concat(data)),
+        headers: req.headers,
+      });
+      res.writeHead(200);
+      res.end();
+    },
+    async verify({ b, rpc, remote }) {
+      for (const [channel, path, key] of [
+        ["system", "/wake/system", system],
+        ["selfHosted", "/wake/hosted", hosted],
+      ]) {
+        const registration = randomBytes(36).toString("base64url");
+        const register = (code) =>
+          b.call("pushDevice", { op: "bind", channel, registration }, code);
+        await register(403);
+        await rpc("pushChannel", { channel, enabled: true }, "admin");
+        await register(200);
+        await remote();
+        for (let i = 0; i < 80 && !receipts.length; i++) await delay(250);
+        assert.equal(receipts.length, 1);
+        const got = receipts.pop();
+        assert.equal(got.method, "POST");
+        assert.equal(got.path, path);
+        assert.deepEqual(got.body, { registration, wake: true });
+        assert(got.headers.authorization === `Bearer ${key}`);
+        for (const name of [
+          "cookie",
+          "x-hotel-key",
+          "x-daydream",
+          "x-hotel-visit",
+          "x-native-session",
+          "origin",
+        ])
+          assert(!got.headers[name]);
+        await b.call("pushInbox", { op: "wake" }, 403);
+        const { items } = await b.inbox.pull();
+        assert.equal(items.length, 1);
+        await b.inbox.read(items[0].id);
+        await rpc("pushChannel", { channel, enabled: false }, "admin");
+        assert.equal((await b.inbox.device()).selected, null);
+      }
+      await remote();
+      await delay(5300);
+      assert.equal(receipts.length, 0);
+      await b.inbox.local();
+      console.log(
+        "HTTPS system and self-hosted gateways: default denial, channel choice, credential isolation, opaque wake, pull, read, admin shutdown, no fallback OK",
+      );
+    },
+  };
 }

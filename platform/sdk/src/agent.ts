@@ -22,6 +22,7 @@ export type GrantedCatalog = {
   }[];
   views: ViewOperation[];
   viewsPaused: boolean;
+  foreground: boolean;
   perMinute: number;
   once: boolean;
   expiresIn: number;

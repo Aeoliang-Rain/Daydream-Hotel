@@ -47,6 +47,8 @@ struct Layer {
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
+    imports: Vec<String>,
+    #[serde(default)]
     secure: Vec<String>,
     #[serde(default)]
     label: Option<String>,
@@ -347,15 +349,18 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
                     && a.cloud.as_ref().is_none_or(Value::is_object)
-                    && self
-                        .layers
-                        .get(&a.layer)
-                        .is_some_and(|l| l.role != "frontend")
+                    && self.layers.get(&a.layer).is_some_and(|l|
+                        if a.permission=="navigate" {
+                            l.role=="frontend" && self.default_frontend.as_ref()==Some(&a.layer) &&
+                            a.audience==["dream"] && a.risk=="low" && a.side_effect=="none" &&
+                            l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty() && l.requires.is_empty() &&
+                            self.connections.is_empty() && self.notifications.is_empty() && self.resources.is_empty()
+                        } else {l.role!="frontend"})
                     && options(&a.audience, &["ui", "ai", "dream", "local"])
                     && matches!(
                         a.side_effect.as_str(),
@@ -372,7 +377,8 @@ impl Package {
             )?;
         }
         for layer in self.layers.values() {
-            require(unique(&layer.allow, 64))?;
+            require(unique(&layer.allow, 64) && unique(&layer.imports,16)
+                && (layer.imports.is_empty() || (layer.role=="frontend" && !layer.imports.iter().any(|n|n.starts_with("dream.")))))?;
             for operation in &layer.allow {
                 let action = self
                     .actions

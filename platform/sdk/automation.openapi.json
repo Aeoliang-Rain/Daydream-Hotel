@@ -28,7 +28,7 @@
       "post": {
         "operationId": "agentRequest",
         "summary": "Windows traveler runtime automation",
-        "description": "Only pair omits Authorization. Subsequent calls require this tool’s runtime grant. No browser or Git credentials. Only the traveler settings UI can approve a grant.",
+        "description": "Only pair omits Authorization. Subsequent calls require this tool\u2019s runtime grant. No browser or Git credentials. Only the traveler settings UI can approve a grant.",
         "security": [
           {},
           {
@@ -218,6 +218,9 @@
                         },
                         "expiresIn": {
                           "type": "integer"
+                        },
+                        "foreground": {
+                          "type": "boolean"
                         }
                       },
                       "required": [
@@ -227,7 +230,8 @@
                         "viewsPaused",
                         "perMinute",
                         "once",
-                        "expiresIn"
+                        "expiresIn",
+                        "foreground"
                       ],
                       "additionalProperties": false
                     },

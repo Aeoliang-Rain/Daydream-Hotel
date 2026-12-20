@@ -175,7 +175,7 @@ mod tests {
     #[tokio::test]
     async fn consent_follows_object_and_frontend_even_without_custom_backend() {
         let store = Arc::new(Memory::default());
-        let runs = Sessions(Default::default(), Some(store.clone()));
+        let runs = Sessions(Default::default(), Some(store.clone()), Default::default());
         let program: Value =
             serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
         let mut reply = json!({"result":program,"epoch":1});

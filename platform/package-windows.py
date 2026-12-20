@@ -61,7 +61,7 @@ def package(product, version, web, out, cli, *, fixture=False):
         "productName": name, "identifier": identifier, "version": windows_version,
         "bundle": {
             "active": True, "publisher": "daydream", "icon": ["whale.ico"],
-            "resources": ["product.txt", "BUILD", "web/"],
+            "resources": ["product.txt", "BUILD", "whale.ico", "web/"],
             "windows": {
                 "allowDowngrades": False,
                 "webviewInstallMode": {"type": "skip"},
@@ -70,6 +70,16 @@ def package(product, version, web, out, cli, *, fixture=False):
             },
         },
     }
+    if product == "traveler":
+        # Keep separate upgrade families and protocol ownership in each channel.
+        scheme = "daydream-hotel-preview" if preview else "daydream-hotel"
+        templates = ROOT / "platform/host/windows"
+        for path in ("notification.nsh", "notification.wxs"):
+            source = (templates / path).read_text("utf8")
+            (stage / path).write_text(source.replace("@SCHEME@", scheme).replace("@BINARY@", binary), encoding="utf8")
+        installer = config["bundle"]["windows"]
+        installer["nsis"]["installerHooks"] = "notification.nsh"
+        installer["wix"].update(fragmentPaths=["notification.wxs"], componentRefs=["DaydreamNotification"])
     (stage / "tauri.conf.json").write_text(json.dumps(config), encoding="utf8")
     subprocess.run([*cli, "bundle", "--bundles", "msi,nsis", "--ci"], cwd=stage, check=True,
                    env={**os.environ, "CARGO_TARGET_DIR": str(stage / "target")})

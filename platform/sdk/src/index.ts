@@ -19,6 +19,7 @@ export {
 export * from "./records.js";
 export * from "./network.js";
 export * from "./push.js";
+export * from "./peer.js";
 export * from "./content.js";
 export * from "./privacy.js";
 export * from "./windows.js";

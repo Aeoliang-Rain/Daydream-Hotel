@@ -251,12 +251,14 @@ pub async fn run(
         if n >= 32 {
             return Err(Fault(409, "MEMBER_LIMIT"));
         }
-        t.execute(
+        let inserted = t.execute(
             "INSERT INTO secure_member(room,account) VALUES ($1,$2) ON CONFLICT DO NOTHING",
             &[&room, &target],
         )
         .await?;
-        crate::push::secure(t,user,app,room,Uuid::new_v4(),None,Some(target)).await?;
+        if inserted != 0 {
+            crate::push::secure(t,user,app,room,Uuid::new_v4(),None,Some(target)).await?;
+        }
         return Ok(json!({"invited":true}));
     }
     let sending = cap == "e2eeSend";

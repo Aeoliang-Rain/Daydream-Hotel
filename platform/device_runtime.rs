@@ -27,13 +27,15 @@ fn digest(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn slot() -> Result<OwnedSemaphorePermit> {
+async fn slot() -> Result<OwnedSemaphorePermit> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(4)))
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "BUSY")
+    // Keep execution bounded while absorbing simultaneous foreground starts.
+    // Bound queued work too. Cancellation releases the admission immediately.
+    static ADMISSION: OnceLock<Semaphore> = OnceLock::new();
+    let _waiting = ADMISSION.get_or_init(|| Semaphore::new(8)).try_acquire().map_err(|_| "BUSY")?;
+    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(4))).clone();
+    tokio::time::timeout(Duration::from_millis(250), slots.acquire_owned())
+        .await.map_err(|_| "BUSY")?.map_err(|_| "BUSY")
 }
 pub(crate) struct Machine {
     engine: Engine,
@@ -163,7 +165,7 @@ pub(crate) trait Journal: Send + Sync {
 mod local_objects;
 type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
 #[derive(Clone, Default)]
-pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>);
+pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>, Arc<Mutex<delegated::Peers>>);
 struct Running {
     _capacity: OwnedSemaphorePermit,
     machine: Option<Machine>,
@@ -547,6 +549,7 @@ impl Sessions {
         self.1 = Some(storage);
     }
     pub(crate) fn forget(&self, dream: &Value) {
+        if let (Ok(mut broker),Some(id))=(self.2.lock(),dream.as_str()){broker.close(id);}
         if let (Ok(mut sessions), Some(k)) = (self.0.lock(), dream.as_str()) {
             sessions.remove(k);
         }
@@ -589,12 +592,13 @@ impl Sessions {
                 .as_object()
                 .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
         {
-            self.forget(&request["dream"]);
+            if let Ok(mut sessions)=self.0.lock(){sessions.remove(id);}
+            self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
             return Ok(());
         }
         let mut context = request.clone();
         context["epoch"] = response["epoch"].clone();
-        let permit = slot()?;
+        let permit = slot().await?;
         let package = meta.clone();
         let storage = self.1.clone();
         let run = tokio::task::spawn_blocking(move || {
@@ -609,6 +613,8 @@ impl Sessions {
         }
         response["local"] = json!({"session":run.session,"owner":run.owner});
         sessions.insert(id.into(), Arc::new(Mutex::new(run)));
+        drop(sessions);
+        self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
         Ok(())
     }
     // Derive the online policy probe from the installed artifact. Never
@@ -666,7 +672,7 @@ impl Sessions {
             }
             run
         };
-        let capacity = slot()?;
+        let capacity = slot().await?;
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = capacity;
@@ -687,7 +693,6 @@ impl Sessions {
     }
 }
 
-#[cfg(any(windows, target_os = "android", test))]
 #[path = "delegated.rs"]
 #[allow(dead_code)] // Also compiled by the Web service without native connectors.
 mod delegated;

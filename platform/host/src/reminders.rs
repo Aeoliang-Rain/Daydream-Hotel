@@ -3,7 +3,11 @@
 use super::*;
 use uuid::Uuid;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use background::{Background, background};
 const UNAVAILABLE: &str = "SYSTEM_NOTIFICATION_UNAVAILABLE";
 fn compact(data: &str) -> String {
     URL_SAFE_NO_PAD
@@ -74,7 +78,6 @@ pub(super) async fn handle(
         return device(json!({"op":op})).await;
     }
     let account = owner(c)?;
-    let user = c.binding.owner.as_deref().ok_or_else(signed_out)?;
     let app = v["dream"]
         .as_str()
         .and_then(|s| s.parse::<Uuid>().ok())
@@ -144,6 +147,11 @@ pub(super) async fn handle(
     if !valid {
         return Err(fail(StatusCode::FORBIDDEN, "NOTIFICATION_DENIED"));
     }
+    device(complete_job(c, app, job)?).await
+}
+fn complete_job(c: &Connection, app: Uuid, mut job: Value) -> Outcome<Value> {
+    let account = owner(c)?;
+    let user = c.binding.owner.as_deref().ok_or_else(signed_out)?;
     job["target"] = json!(target(&account, app));
     job["id"] = json!(&compact(&Uuid::new_v4().to_string())[..12]);
     job["origin"] = json!(format!(
@@ -152,5 +160,5 @@ pub(super) async fn handle(
         user.chars().take(8).collect::<String>(),
         &app.to_string()[..8]
     ));
-    device(job).await
+    Ok(job)
 }

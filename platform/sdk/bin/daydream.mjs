@@ -15,6 +15,7 @@ import {
 import { join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validDataMigrations } from "../dist/data-rules.js";
+import { validPeerManifest } from "../dist/peer.js";
 
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const version = JSON.parse(
@@ -89,6 +90,7 @@ function describe(pkg) {
       );
     }
   }
+  demand(validPeerManifest(pkg), "INVALID_DELEGATION");
   demand(validDataMigrations(pkg.dataMigrations), "INVALID_MIGRATION");
   demand(!pkg.actions.some((a) => a.name === "content.request"), "INVALID_ACTION");
   const ids = new Set();

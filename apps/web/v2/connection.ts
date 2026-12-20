@@ -15,7 +15,8 @@ const session = secret
       redirect: "error",
     })
       .then(
-        async (r): Promise<{ session: string; initial: string } | null> => (r.ok ? r.json() : null),
+        async (r): Promise<{ session: string; initial: string; context?: string } | null> =>
+          r.ok ? r.json() : null,
       )
       .catch(() => null)
   : undefined;
@@ -33,7 +34,9 @@ let usedInitial = false;
 export async function initialAccount() {
   if (usedInitial) return "new";
   usedInitial = true;
-  return (await session)?.initial ?? "new";
+  const start = await session;
+  if (start?.initial === "live") nativeContext = start.context;
+  return start?.initial ?? "new";
 }
 function restart(boot: string) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(boot)) throw Error("NATIVE_EXPIRED");
