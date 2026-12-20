@@ -4,6 +4,7 @@ import {
   type Task,
   ensure,
   hit,
+  namedPage,
   ownerMatches,
   sameGrant,
   validate,
@@ -200,6 +201,32 @@ export function viewSession() {
     ticket = undefined;
     if (task.kind === "open") {
       await open(task, check);
+      if (namedPage(task)) {
+        // A fresh tab will register after the first render. Never replay the open.
+        const until = performance.now() + 3000;
+        const targets = () => Array.from(owners).filter((o) => ownerMatches(o, task));
+        while (!targets().length && performance.now() < until) {
+          unchanged();
+          await new Promise((resolve) => window.setTimeout(resolve, 25));
+        }
+        const matching = targets();
+        const owner = matching[0];
+        ensure(matching.length === 1 && owner);
+        const current = async () => {
+          await check();
+          ensure(
+            owners.has(owner) &&
+              !owner.locked() &&
+              owner.host.ownerDocument === document &&
+              owner.host.isConnected &&
+              owner.host.closest(".dreamSlot:not([hidden])"),
+          );
+        };
+        await current();
+        ensure(await ask(JSON.stringify(task.input, null, 2)));
+        await current();
+        await owner.act(task, current);
+      }
       return { opened: true };
     }
     const matching = Array.from(owners).filter((o) => ownerMatches(o, task));

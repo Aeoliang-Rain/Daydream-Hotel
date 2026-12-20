@@ -11,8 +11,17 @@ const jpegSource = Buffer.from(
 export async function exerciseFiles({ rpc, data, root, instance, db, backend }) {
   const { dream, version, sdk, digest, epoch } = data;
   const running = { dream, version, sdk, digest, epoch };
-  const file = async (cmd, params = {}, status = 200, actor = "alice") => {
-    const out = await rpc(cmd, { ...running, ...params }, "traveler", status, actor);
+  const session = uuid();
+  const file = async (cmd, params = {}, status = 200, actor = "alice", login = session) => {
+    const out = await rpc(
+      cmd,
+      { ...running, ...params },
+      "traveler",
+      status,
+      actor,
+      undefined,
+      login,
+    );
     return out.error ?? out.result;
   };
   let request = uuid();
@@ -25,7 +34,19 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
     request,
   };
   await file("fileBegin", sample, 403);
-  await rpc("consentUpload", { dream, request });
+  const consent = (item, login = session, status = 200) =>
+    rpc("consentUpload", { dream, ...item }, "traveler", status, "alice", undefined, login);
+  const nextLogin = uuid();
+  await consent(sample);
+  await consent(sample);
+  await consent(sample, nextLogin, 409);
+  await file("fileBegin", { ...sample, pushSession: session }, 403, "alice", nextLogin);
+  await file("fileBegin", { ...sample, checksum: "b".repeat(64) }, 409);
+  const nextFile = { ...sample, request: uuid() };
+  await consent(nextFile);
+  const subtask = await file("fileBegin", nextFile);
+  await file("fileAbort", { id: subtask.id, request: nextFile.request });
+  await file("fileBegin", nextFile, 409);
   let { id } = await file("fileBegin", sample);
   await file("fileBegin", { ...sample, request: uuid() }, 403);
   await file("fileBegin", { ...sample, name: "different" }, 409);
@@ -38,6 +59,10 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   });
   await file("filePart", { ...part(1), sha256: "a".repeat(64) }, 400);
   await file("filePart", part(1));
+  await file("filePart", part(1), 403, "alice", nextLogin);
+  console.log(
+    "S2.5 file selection bound to login, request and checksum; aborted task and changed session rejected",
+  );
   assert.deepEqual((await file("fileBegin", sample)).received, [1]);
   await file("filePart", part(1));
   await file("fileCommit", { id, request }, 409);

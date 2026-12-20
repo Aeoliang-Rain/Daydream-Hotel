@@ -34,13 +34,14 @@ final class SystemVerification extends BroadcastReceiver implements Application.
     private static long generation = 1;
     private static Check pending;
 
-    static void install(HotelActivity activity) {
+    static void install(HotelActivity activity, boolean foreground) {
         // Older Android cannot enforce our required combination.
         if (!"traveler".equals(BuildConfig.PRODUCT) || Build.VERSION.SDK_INT < 30) return;
         invalidate();
         owner = activity;
         port = 0;
-        resumed = false;
+        // The first-use notice may delay installation until after onResume.
+        resumed = foreground;
         if (installed) return;
         Application app = activity.getApplication();
         try {

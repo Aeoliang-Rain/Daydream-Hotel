@@ -173,6 +173,17 @@ CREATE TABLE IF NOT EXISTS upload_consent(
  traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, request_id uuid,
  expires timestamptz NOT NULL DEFAULT now()+interval '1 hour', PRIMARY KEY(traveler_id,dream_id,request_id)
 );
+-- A one-time transfer must never cross a login or a recovery boundary.
+-- Old, unbound consents cannot be attributed to an active user decision.
+ALTER TABLE upload_consent ADD COLUMN IF NOT EXISTS login_session uuid;
+ALTER TABLE upload_consent ADD COLUMN IF NOT EXISTS folder_id uuid;
+ALTER TABLE upload_consent ADD COLUMN IF NOT EXISTS metadata text;
+ALTER TABLE upload_consent ADD COLUMN IF NOT EXISTS epoch bigint;
+DELETE FROM upload_consent WHERE login_session IS NULL OR metadata IS NULL OR epoch IS NULL;
+ALTER TABLE upload_consent ALTER COLUMN login_session SET NOT NULL;
+ALTER TABLE upload_consent ALTER COLUMN metadata SET NOT NULL;
+ALTER TABLE upload_consent ALTER COLUMN epoch SET NOT NULL;
+CREATE INDEX IF NOT EXISTS upload_consent_expiry ON upload_consent(expires);
 CREATE OR REPLACE VIEW visible_attachment AS
  SELECT a.* FROM attachment a JOIN live_record_size l ON l.traveler_id=a.traveler_id
   AND l.dream_id=a.dream_id AND l.k=a.ledger_key WHERE a.committed IS NOT NULL;

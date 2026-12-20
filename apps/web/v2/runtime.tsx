@@ -29,7 +29,7 @@ import {
   verifyProgram,
 } from "../../../platform/sdk/src/program";
 import type { PushItem } from "../../../platform/sdk/src/push";
-import { type Task, ensure } from "./AssistProtocol";
+import { type Task, ensure, namedPage, pageSpec } from "./AssistProtocol";
 import { AssistSurface } from "./AssistSurface";
 import { Attachments } from "./Attachments";
 import { CaptureIndicators } from "./CapturePrompt";
@@ -39,6 +39,7 @@ import { EncryptionDemo } from "./EncryptionDemo";
 import { AgreementPanel } from "./LegalView";
 import { LocationIndicators } from "./LocationPrompt";
 import { OfflineDownload } from "./Offline";
+import { PackageGrants, reviewProgram } from "./PackageGrants";
 import { ProgramView } from "./ProgramView";
 import { enter as enterNotification } from "./PushBridge";
 import { PushSurface } from "./PushSurface";
@@ -157,15 +158,17 @@ export function Permission({
     return <output>此梦境需要当前客户端尚未提供的运行环境。仍可收藏或评价。</output>;
   const storage = requirements(entry)?.localState || entry.manifest.localObjects === true;
   const offline = requirements(entry)?.offline;
-  function update(open: boolean) {
+  function update(open: boolean, cap = "open") {
     wait(true);
     run(async () => {
       try {
         if (!open) {
-          await rpc("revoke", { dream: id, cap: "open" });
+          await rpc("revoke", { dream: id, cap });
           launcher.close(id);
-          set([]);
-          change(false);
+          set((current) =>
+            cap === "open" ? [] : (current?.filter((item) => item !== cap) ?? null),
+          );
+          if (cap === "open") change(false);
           return;
         }
         await launcher.open(entry, notes, grants ?? []);
@@ -215,6 +218,15 @@ export function Permission({
       )}
       {entry.manifest.playsAudio === true && (
         <p>允许此版本控制你主动选择的音频播放和暂停。原文件由客户端保管。</p>
+      )}
+      {entry.manifest.sdk === 5 && grants && (
+        <PackageGrants
+          required={features(entry)}
+          granted={grants}
+          busy={busy}
+          online={hotelReachable() !== false}
+          revoke={(cap) => update(false, cap)}
+        />
       )}
       {entry.manifest.sdk !== 5 && (
         <label>
@@ -650,6 +662,7 @@ export function Workspace({
             running.epoch === assist.task.epoch &&
             !outside.current.has(id),
         );
+      if (assist && namedPage(assist.task)) pageSpec(running.data, assist.task);
       await rpc("check", identity(running.entry));
       await assist?.check();
       focus();
@@ -685,7 +698,7 @@ export function Workspace({
               await rpc("allowProgram", {
                 dream: id,
                 digest: entry.digest,
-                allow: features(entry),
+                ...reviewProgram(features(entry), grants),
               });
           } else
             for (const cap of ["open", "read", "write"]) {
@@ -701,6 +714,7 @@ export function Workspace({
             ensure(
               ready.epoch === assist.task.epoch && live.current && owners.current.get(id) === lease,
             );
+            if (namedPage(assist.task)) pageSpec(ready.data, assist.task);
             await assist.check();
           } catch (e) {
             await rpc("close", { dream: id }).catch(() => {});

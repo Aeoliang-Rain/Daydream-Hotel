@@ -93,8 +93,23 @@ fn scoped_grants_have_finite_lifetimes_and_a_private_ledger() {
     assert!(view_list(&json!(["read", "control", "visual", "point"])).is_ok());
 }
 
-#[tokio::test]
-async fn real_requests_invoke_audio_module_and_recheck_public_results() {
+struct RunningHost {
+    origin: String,
+    http: reqwest::Client,
+    h: HeaderMap,
+    input: Value,
+    allowed: Arc<AtomicBool>,
+    servers: [tokio::task::JoinHandle<()>; 2],
+}
+impl Drop for RunningHost {
+    fn drop(&mut self) {
+        for server in &self.servers {
+            server.abort();
+        }
+    }
+}
+
+async fn serve_package(package: Value) -> RunningHost {
     let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let entry = format!("http://{}", up.local_addr().unwrap());
     let allowed = Arc::new(AtomicBool::new(true));
@@ -138,12 +153,10 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
     }
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let app = id();
-    let radio: Value =
-        serde_json::from_slice(include_bytes!("../../../examples/radio/dream.json")).unwrap();
     let input =
-        json!({"op":"inspect","dream":app,"version":radio["version"],"digest":"b".repeat(64)});
+        json!({"op":"inspect","dream":app,"version":package["version"],"digest":"b".repeat(64)});
     let runs = device_runtime::Sessions::default();
-    let mut reply = json!({"result":radio,"epoch":9});
+    let mut reply = json!({"result":package,"epoch":9});
     runs.accepted("open", &manifest(&input).unwrap(), &mut reply)
         .await
         .unwrap();
@@ -179,6 +192,152 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
         .route("/client/automation", post(console))
         .with_state(local);
     let host = tokio::spawn(async move { axum::serve(native, router).await.unwrap() });
+
+    RunningHost {
+        origin,
+        http,
+        h,
+        input,
+        allowed,
+        servers: [host, issuer],
+    }
+}
+
+#[tokio::test]
+async fn one_shot_outbox_rechecks_exact_recipient_and_commits_once() {
+    // Use the real, import-free notes WASM as an in-memory outbox.
+    // Each row is an envelope. No account, journal or delivery service exists.
+    let mut package: Value =
+        serde_json::from_slice(include_bytes!("../../../examples/notes/dream.json")).unwrap();
+    package["requirements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("localState");
+    package["resources"] = json!([]);
+    for action in package["actions"].as_array_mut().unwrap() {
+        action["audience"] = json!(["ai"]);
+    }
+    let host = serve_package(package).await;
+    let call = || host.http.post(format!("{}/agent/v1", host.origin));
+    let admin = || {
+        host.http
+            .post(format!("{}/client/automation", host.origin))
+            .headers(host.h.clone())
+    };
+    let draft = "draft:report";
+    let to_a = "outbox:甲:report";
+    for (step, (name, input, expected)) in [
+        ("notes.append", json!({"text":draft}), json!([draft])),
+        ("notes.append", json!({"text":to_a}), json!([draft, to_a])),
+        ("notes.list", json!({}), json!([draft, to_a])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if step > 0 {
+            // The broker admits a new pairing at most once every two seconds.
+            tokio::time::sleep(Duration::from_millis(2010)).await;
+        }
+        let pairing: Value = call()
+            .json(&json!({"op":"pair","caller":"outbox test"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pairing["pairing"].is_string());
+        let tool = || call().bearer_auth(pairing["credential"].as_str().unwrap());
+        let mut grant = host.input.clone();
+        grant["op"] = json!("approve");
+        grant["id"] = pairing["pairing"].clone();
+        grant["duration"] = json!("once");
+        grant["epoch"] = json!(9);
+        grant["perMinute"] = json!(1);
+        grant["actions"] = json!([{"name":name,"version":1,"input":input}]);
+        grant["views"] = json!([]);
+        let response = admin().json(&grant).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let req = json!({"op":"invoke","kind":"invoke","request":id(),"dream":grant["dream"],"name":name,"version":1,"input":input});
+        for (field, value) in [
+            ("input", json!({"text":"outbox:乙:report"})),
+            ("input", json!({"text":"outbox:甲:other"})),
+            ("name", json!("notes.remove")),
+            ("kind", json!("open")),
+            ("kind", json!("control")),
+            ("kind", json!("visual")),
+            ("kind", json!("point")),
+            ("dream", json!(id())),
+            (
+                "input",
+                if input["text"] == draft {
+                    json!({"text":to_a})
+                } else {
+                    json!({"text":draft})
+                },
+            ),
+        ] {
+            let mut denied = req.clone();
+            denied[field] = value;
+            assert_eq!(
+                tool().json(&denied).send().await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{field}"
+            );
+        }
+        let (a, b) = tokio::join!(tool().json(&req).send(), tool().json(&req).send());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (ok, duplicate) = if a.status().is_success() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert!(matches!(
+            duplicate.status(),
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT
+        ));
+        let result: Value = ok.json().await.unwrap();
+        assert_eq!(result["value"]["lines"], expected, "{result}");
+        let receipt: Value = tool()
+            .json(&json!({"op":"status","request":req["request"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(receipt, json!({"state":"completed"}));
+        assert_eq!(
+            tool().json(&req).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut retry = req.clone();
+        retry["request"] = json!(id());
+        assert_eq!(
+            tool().json(&retry).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let status = admin().json(&json!({"op":"list"})).send().await.unwrap();
+    assert!(status.status().is_success());
+    let audit = status.text().await.unwrap();
+    assert!(!audit.contains("report"));
+}
+
+#[tokio::test]
+async fn real_requests_invoke_audio_module_and_recheck_public_results() {
+    let radio: Value =
+        serde_json::from_slice(include_bytes!("../../../examples/radio/dream.json")).unwrap();
+    let rig = serve_package(radio).await;
+    let RunningHost {
+        origin,
+        http,
+        h,
+        allowed,
+        ..
+    } = &rig;
+    let input = rig.input.clone();
+    let app = &rig.input["dream"];
     let external = || http.post(format!("{origin}/agent/v1"));
     let admin = || {
         http.post(format!("{origin}/client/automation"))
@@ -348,8 +507,6 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
         tool().json(&discover).send().await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    host.abort();
-    issuer.abort();
 }
 
 #[test]

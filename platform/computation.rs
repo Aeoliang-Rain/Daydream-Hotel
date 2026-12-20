@@ -756,6 +756,26 @@ mod tests {
         assert_eq!(call(&r, &c, "status", json!({})).await.unwrap()["bytes"], 0);
     }
     #[tokio::test]
+    async fn revoking_a_prerequisite_ends_active_tasks_but_not_other_apps() {
+        for cap in ["localCompute", "localState", "mediaPlayback", "open"] {
+            let (runs, ctx) = attach().await;
+            let job = call(&runs, &ctx, "load", json!({"mode":"session"})).await.unwrap();
+            let mut response = json!({"saved":true});
+            runs.accepted("revoke", &json!({"dream":key(),"cap":cap}), &mut response)
+                .await.unwrap();
+            runs.accepted("revoke", &json!({"dream":ctx["dream"],"cap":"fileUpload"}), &mut response)
+                .await.unwrap();
+            let status = json!({"id":job["id"]});
+            assert!(call(&runs, &ctx, "status", status.clone()).await.is_ok());
+            let dream = ctx["dream"].as_str().unwrap().to_uppercase();
+            runs.accepted("revoke", &json!({"dream":dream,"cap":cap}), &mut response)
+                .await.unwrap();
+            assert!(call(&runs, &ctx, "status", status).await.is_err());
+            assert!(call(&runs, &ctx, "load", json!({"mode":"session"})).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn stale_policy_timeout_boundaries_and_attachment() {
         let (r, c) = attach().await;
         let stream = call(&r, &c, "load", json!({"mode":"stream"}))

@@ -24,6 +24,17 @@ export interface UploadOptions {
   recordKey?: string;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
+  /** The trusted uploader may bind one explicit selection to these exact bytes. */
+  beforeBegin?: (
+    file: Readonly<{
+      request: string;
+      name: string;
+      bytes: number;
+      kind: string;
+      recordKey?: string | undefined;
+      checksum: string;
+    }>,
+  ) => Promise<void>;
 }
 const size = 524288;
 const sha = async (buf: ArrayBuffer) =>
@@ -75,7 +86,7 @@ export function attachments(b: Pick<Bridge, "request">) {
         hashes.push(await sha(await slice(part)));
       }
       signal?.throwIfAborted();
-      const first = await b.request<Transfer>("fileBegin", {
+      const descriptor = Object.freeze({
         request,
         bytes: source.size,
         kind,
@@ -83,6 +94,10 @@ export function attachments(b: Pick<Bridge, "request">) {
         recordKey,
         checksum: await manifest(hashes),
       });
+      signal?.throwIfAborted();
+      await options.beforeBegin?.(descriptor);
+      signal?.throwIfAborted();
+      const first = await b.request<Transfer>("fileBegin", descriptor);
       const id = first.id;
       if (!first.committed) {
         const received = new Set(first.received);

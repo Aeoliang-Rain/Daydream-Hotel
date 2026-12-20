@@ -1,3 +1,48 @@
+/** An explicitly public view may accept typed AI page opens. It has no
+ * bridge to any local module, even if a separate read-only grant exists. */
+export function publicPages(p: import("./program.js").Program) {
+  const main = p.defaultFrontend && p.layers[p.defaultFrontend];
+  const layers = Object.values(p.layers);
+  return (
+    !!main &&
+    main.role === "frontend" &&
+    main.kind === "js" &&
+    layers.length <= 2 &&
+    layers.every(
+      (l) =>
+        (l === main || l.role === "local") &&
+        !l.allow?.length &&
+        !l.secure?.length &&
+        !l.imports?.length &&
+        !l.services?.length &&
+        !Object.keys(l.requires).length,
+    ) &&
+    !p.requirements.required.length &&
+    !p.requirements.optional.length &&
+    !p.requirements.localState &&
+    !p.dataMigrations?.length &&
+    !p.resources.length &&
+    !p.connections?.length &&
+    !p.capture?.length &&
+    !p.location?.length &&
+    !p.members?.length &&
+    !p.clipboard?.length &&
+    !p.notifications?.length &&
+    p.actions.some((a) => a.permission === "navigate") &&
+    p.actions.every(
+      (a) =>
+        a.audience?.length === 1 &&
+        a.audience[0] === "ai" &&
+        !a.cloud &&
+        a.risk === "low" &&
+        a.sideEffect === "none" &&
+        ((a.permission === "navigate" &&
+          p.defaultFrontend === a.layer &&
+          !Object.keys(a.output).length) ||
+          (a.permission === "compute" && p.layers[a.layer]?.role === "local")),
+    )
+  );
+}
 /** Keep compiler and host checks aligned with the hotel's protocol-5 rules. */
 export function validPeerManifest(p: import("./program.js").Program) {
   for (const layer of Object.values(p.layers)) {
@@ -28,6 +73,8 @@ export function validPeerManifest(p: import("./program.js").Program) {
     )
       return false;
   }
+  const pages =
+    p.actions.some((a) => a.permission === "navigate" && a.audience[0] === "ai") && publicPages(p);
   return p.actions.every((a) => {
     if (a.name.startsWith("dream.")) return false;
     if (a.permission !== "navigate") return true;
@@ -36,7 +83,7 @@ export function validPeerManifest(p: import("./program.js").Program) {
       layer?.role === "frontend" &&
       p.defaultFrontend === a.layer &&
       a.audience.length === 1 &&
-      a.audience[0] === "dream" &&
+      (a.audience[0] === "dream" || pages) &&
       a.risk === "low" &&
       a.sideEffect === "none" &&
       !layer.allow?.length &&
@@ -46,6 +93,7 @@ export function validPeerManifest(p: import("./program.js").Program) {
       !p.resources.length &&
       !p.connections?.length &&
       !p.capture?.length &&
+      !p.members?.length &&
       !p.location?.length &&
       !p.clipboard?.length &&
       !p.notifications?.length

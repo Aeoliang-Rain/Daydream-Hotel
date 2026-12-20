@@ -538,7 +538,7 @@ async fn empty_volume(volume: &Volume, source: &str, required: u64) -> Result<()
     }
     Ok(())
 }
-async fn restore(cfg: &Config, g: &Gate, p: &Package, meta: Meta) -> Result<Value> {
+async fn restore(cfg: &Config, g: &Gate, p: &std::sync::Arc<Package>, meta: Meta) -> Result<Value> {
     check_witness(cfg, g, &meta, &p.index)?;
     let assets = cfg.assets.as_ref().ok_or(CONFIG)?;
     preflight_assets(p, assets)?;
@@ -706,7 +706,7 @@ pub async fn run(cfg: &Config, gate: &Gate) -> Result<Value> {
         p.index.revision == BUILD && p.index.channel == CHANNEL && p.index.version == VERSION,
         "VERSION_MISMATCH",
     )?;
-    restore(cfg, gate, &p, meta).await
+    restore(cfg, gate, &std::sync::Arc::new(p), meta).await
 }
 pub async fn execute(scope: &str, path: &Path) -> Result<Value> {
     let cfg = Config::open(path)?;

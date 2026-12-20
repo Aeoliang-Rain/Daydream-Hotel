@@ -268,13 +268,22 @@ export function AssistSurface(props: Props) {
           {question && (
             <DialogBody>
               <DialogTitle>
-                {notice?.kind === "requestMicrophone" ? "接收这次录音请求？" : "允许填入这个草稿？"}
+                {notice?.kind === "requestMicrophone"
+                  ? "接收这次录音请求？"
+                  : notice?.kind === "open"
+                    ? "打开指定页面？"
+                    : "允许填入这个草稿？"}
               </DialogTitle>
               <DialogContent>
                 {notice?.kind === "requestMicrophone" ? (
                   <p>
                     <bdi>{notice.caller}</bdi> 想请你在「<bdi>{notice.title}</bdi>
                     」中亲自录音。接受后不会开启麦克风。开始录音仍需你在梦境中操作并通过系统权限检查，工具无法取得音频。梦境声明的用途如下。
+                  </p>
+                ) : notice?.kind === "open" ? (
+                  <p>
+                    <bdi>{notice.caller}</bdi> 请求在「<bdi>{notice.title}</bdi>
+                    」中打开下方页面，替换当前显示。请核对公开参数。仅返回打开结果，已获读取授权的工具仍可查看公开内容。
                   </p>
                 ) : (
                   <p>
@@ -287,7 +296,11 @@ export function AssistSurface(props: Props) {
               <DialogActions>
                 <Button onClick={() => question.answer(false)}>取消</Button>
                 <Button appearance="primary" onClick={(e) => question.answer(e.isTrusted)}>
-                  {notice?.kind === "requestMicrophone" ? "我会自行操作" : "仅填入本次草稿"}
+                  {notice?.kind === "requestMicrophone"
+                    ? "我会自行操作"
+                    : notice?.kind === "open"
+                      ? "仅本次打开"
+                      : "仅填入本次草稿"}
                 </Button>
               </DialogActions>
             </DialogBody>

@@ -9,7 +9,6 @@ type Files = ReturnType<typeof dream>["files"];
 type Item = {
   file: File;
   request: string;
-  mode: string;
   state: "waiting" | "busy" | "failed";
   done: number;
   reason?: string;
@@ -77,12 +76,15 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
   const [notice, tell] = useState("");
   const [mode, choose] = useState("once");
   const [allowed, remember] = useState(false);
-  const [pending, select] = useState<File | null>(null);
+  const [pending, select] = useState<File[]>([]);
+  const [waiting, wait] = useState(false);
   const queue = useRef(transferQueue());
   const abort = useRef<AbortController | null>(null);
   const refresh = useCallback(
     async (after?: string) => {
+      const signal = abort.current?.signal;
       const fresh = await files.list(after);
+      if (signal?.aborted) return;
       list((old) => (after ? [...old, ...fresh] : fresh));
       next(fresh.length === 100);
     },
@@ -91,20 +93,33 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
   useEffect(() => {
     const stop = new AbortController();
     abort.current = stop;
+    remember(false);
+    wait(false);
+    select([]);
+    list([]);
+    tell("");
+    next(false);
+    update([]);
+    queue.current = transferQueue();
     rpc<string[]>("permissions", { dream: dreamId }, stop.signal)
-      .then((v) => remember(v.includes("fileUpload")))
+      .then((v) => {
+        if (!stop.signal.aborted) remember(v.includes("fileUpload"));
+      })
       .catch(() => {});
     void refresh().catch((e) => tell(message(e)));
     return () => stop.abort();
   }, [refresh, dreamId]);
   function monitor(item: Item, promise: Promise<unknown>) {
+    const signal = abort.current?.signal;
     promise.then(
       () => {
+        if (signal?.aborted) return;
         update((prev) => prev.filter((x) => x.request !== item.request));
         tell("已存入此梦境。");
         void refresh().catch((e) => tell(message(e)));
       },
       (e) => {
+        if (signal?.aborted) return;
         update((prev) =>
           prev.map((x) =>
             x.request === item.request ? { ...x, state: "failed", reason: message(e) } : x,
@@ -113,12 +128,29 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
       },
     );
   }
-  function send(file: File) {
-    const request = crypto.randomUUID();
-    const item: Item = { file, request, state: "waiting", mode, done: 0 };
+  async function submit() {
     const signal = abort.current?.signal;
-    let consented = allowed;
-    select(null);
+    if (!signal || signal.aborted || waiting || !pending.length) return;
+    const once = !allowed && mode === "once";
+    wait(true);
+    try {
+      if (!allowed && !once) {
+        await rpc("grant", { dream: dreamId, cap: "fileUpload" }, signal);
+        signal.throwIfAborted();
+        remember(true);
+      }
+      select([]);
+      for (const file of pending) send(file, once, signal);
+    } catch (e) {
+      if (!signal.aborted) tell(message(e));
+    } finally {
+      if (!signal.aborted) wait(false);
+    }
+  }
+  function send(file: File, once: boolean, signal: AbortSignal) {
+    const request = crypto.randomUUID();
+    const item: Item = { file, request, state: "waiting", done: 0 };
+    let consented = !once;
     update((prev) => [...prev, item]);
     monitor(
       item,
@@ -129,15 +161,17 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
             prev.map((x) => (x.request === request ? { ...x, state: "busy", done } : x)),
           );
         progress(0);
-        if (!consented) {
-          if (item.mode === "once") await rpc("consentUpload", { dream: dreamId, request }, signal);
-          else {
-            await rpc("grant", { dream: dreamId, cap: "fileUpload" }, signal);
-            remember(true);
-          }
-          consented = true;
-        }
-        return files.upload(file, { name: file.name, request, signal, onProgress: progress });
+        return files.upload(file, {
+          name: file.name,
+          request,
+          signal,
+          onProgress: progress,
+          beforeBegin: async (meta) => {
+            if (consented) return;
+            await rpc("consentUpload", { dream: dreamId, ...meta }, signal);
+            consented = true;
+          },
+        });
       }),
     );
   }
@@ -152,10 +186,13 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
       </Button>
       <input
         hidden
+        multiple
+        disabled={waiting}
         aria-label="选择本地文件"
         type="file"
         onChange={(e) => {
-          select(e.target.files?.[0] ?? null);
+          choose("once");
+          select(Array.from(e.target.files ?? []));
           e.target.value = "";
         }}
       />
@@ -170,25 +207,34 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
           撤销上传授权
         </Button>
       )}
-      {pending && (
-        <div className="stack">
+      {pending.length > 0 && (
+        <div className="stack" data-private="">
+          <ul>
+            {pending.map((file, i) => (
+              <li key={`${i}-${file.name}`}>
+                <bdi>{file.name}</bdi> · {bytes(file.size)}
+              </li>
+            ))}
+          </ul>
           <p>
-            {pending.name} · {bytes(pending.size)}
-            。上传后，酒店将保存文件并允许此梦境读取。图片会生成基础缩略图。
+            本次共 {pending.length}{" "}
+            份文件。上传后，酒店将保存文件并允许此梦境读取。图片会生成基础缩略图。
           </p>
           {!allowed && (
             <Field label="上传权限">
-              <Select value={mode} onChange={(_, d) => choose(d.value)}>
-                <option value="once">仅允许这份文件</option>
+              <Select disabled={waiting} value={mode} onChange={(_, d) => choose(d.value)}>
+                <option value="once">仅允许本批所选文件</option>
                 <option value="always">允许此梦境持续上传</option>
               </Select>
             </Field>
           )}
           <div className="row">
-            <Button appearance="primary" onClick={() => send(pending)}>
+            <Button appearance="primary" disabled={waiting} onClick={() => void submit()}>
               同意并上传
             </Button>
-            <Button onClick={() => select(null)}>取消</Button>
+            <Button disabled={waiting} onClick={() => select([])}>
+              取消
+            </Button>
           </div>
         </div>
       )}

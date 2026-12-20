@@ -44,6 +44,7 @@ import logo from "./art/icon.svg";
 import { hostPlatform, hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { deviceShape } from "./environment";
 import statement from "./legal/notice.md?raw";
+import { formatNotice, labels } from "./legal/statement";
 import { LoginMethods, methods } from "./modes";
 import { NativeEntry } from "./native";
 import "./art/daydream.css";
@@ -65,7 +66,6 @@ import { Workspace } from "./runtime";
 import { Dreams } from "./shelf";
 import { Background } from "./view";
 
-const labels = { traveler: "白日梦酒店", studio: "造梦空间", admin: "白日梦酒店后台" };
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
 const title = labels[product];
@@ -105,24 +105,53 @@ const button = {
   studio: ["梦境管理", "梦境调试", "旅者档案"],
   admin: ["酒店管理", "旅者档案"],
 }[product];
-const notice = statement
-  .replace(
-    "{{软件信息}}",
-    `${title} ${version} · Daydream Hotel 开源项目构建。发行与缺陷反馈请联系 github.com/Aeoliang-Rain/Daydream-Hotel，私密信息请勿公开提交。`,
-  )
-  .replace(
-    "{{客户端处理清单}}",
-    "本设备保留声明版本及外观偏好。主动登记设备后，客户端还会在本机保留设备密钥和加密状态，酒店会记录公钥和信任变更。清除应用或站点数据可能导致不可恢复的密钥丢失。连接后，客户端后端在内存中暂存登录会话，退出、过期或服务重启时失效。登录凭据由酒店的认证服务处理。此构建不含第三方统计。",
-  )
-  .replaceAll("**", "")
-  .replace(/^#+ /gm, "")
-  .replace(/\[阅读完整声明及隐私说明\].*/, "");
+const notice = formatNotice(statement, product, version);
+type Prepared = Awaited<ReturnType<typeof prepareNotice>>;
+
+function NoticeDetails({ prepared }: { prepared: Prepared }) {
+  const [stored, remember] = useState(() => acknowledged(prepared, read(key)));
+  const [result, report] = useState("");
+  const [pending, wait] = useState(false);
+  async function resetNotice() {
+    wait(true);
+    try {
+      if (native) {
+        await saved;
+        const reply = await post("preferences", { name: key, action: "forgetNotice" });
+        if (!reply.removed) throw Error("PREFERENCES_UNAVAILABLE");
+        delete preferences[key];
+      } else {
+        localStorage.removeItem(key);
+      }
+      remember(false);
+      report("已清除这款应用的本机知悉记录。下次启动将重新提示，当前登录和协议选择保持不变。");
+    } catch {
+      report("无法清除本机知悉记录，请重试。");
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <section className="stack">
+      <h3>首次使用声明</h3>
+      <article className="legal">{notice}</article>
+      {stored && (
+        <Button disabled={pending} onClick={resetNotice}>
+          下次启动重新提示
+        </Button>
+      )}
+      {result && <output>{result}</output>}
+    </section>
+  );
+}
+
 function Settings({
+  prepared,
   run,
   account,
   logout,
   appearance,
-}: { run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
+}: { prepared: Prepared; run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
   const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
   if (account.product === "traveler") cats.push("设备与加密");
   if (account.product !== "admin") cats.push("举报与申诉");
@@ -196,7 +225,7 @@ function Settings({
           {account.product === "traveler" && <PrivacyPanel key={account.id} />}
           {!account.disconnected && <LegalRights key={`rights${account.id}`} />}
           {!account.disconnected && <AgreementPanel key={account.id} onWithdraw={logout} />}
-          <article className="legal">{notice}</article>
+          <NoticeDetails prepared={prepared} />
         </div>
       )}
     </div>
@@ -385,7 +414,13 @@ function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice
     window.addEventListener("ddh-preference-error", failed);
     return () => window.removeEventListener("ddh-preference-error", failed);
   }, []);
-  const [seen, accept] = useState(() => acknowledged(prepared, read(key)));
+  const [seen, accept] = useState(
+    () =>
+      acknowledged(prepared, read(key)) ||
+      (native &&
+        hostPlatform === "android" &&
+        acknowledged(prepared, preferences.launchNotice ?? null)),
+  );
   const [me, identify] = useState<Account | null>(null);
   const [launch, request] = useState(0);
   useEffect(
@@ -696,6 +731,7 @@ function Hotel({ prepared }: { prepared: Awaited<ReturnType<typeof prepareNotice
                   </section>
                 ) : page === button.length - 1 ? (
                   <Settings
+                    prepared={prepared}
                     run={run}
                     account={me}
                     appearance={appearance}

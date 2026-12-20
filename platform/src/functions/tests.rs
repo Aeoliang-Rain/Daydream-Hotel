@@ -30,6 +30,30 @@ fn active_frontend_and_registered_contract_required() {
 }
 
 #[tokio::test]
+#[ignore = "requires the two wasm32-wasip1 fixtures built in platform/ci.sh"]
+async fn wasi_reactor_is_confined_to_the_guest_interface() {
+    let dir = std::env::var_os("DDH_WASI_FIXTURES").expect("missing WASI fixture directory");
+    let mut m = sample();
+    for name in ["reactor", "clock"] {
+        let path = std::path::Path::new(&dir).join(format!("{name}.wasm"));
+        let bytes = std::fs::read(path).unwrap();
+        m["layers"]["issuer"]["sha256"] = json!(digest(&bytes));
+        m["layers"]["issuer"]["body"] = json!(URL_SAFE_NO_PAD.encode(&bytes));
+        let result = engine::execute(&m, &m["actions"][0], json!({"input":{}})).await;
+        if name == "clock" {
+            assert_eq!(result.unwrap_err().1, "IMPORT_DENIED");
+        } else {
+            let (value, fuel) = result.unwrap();
+            assert_eq!(
+                value,
+                json!({"amount":10,"awarded":true,"balance":10,"day":"fixture"})
+            );
+            assert!(fuel > 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_network_import_and_bounded_fuel() {
     let mut m = sample();
     let import = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0";

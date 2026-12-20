@@ -116,7 +116,7 @@ pub(crate) async fn run(
         {
             return Err(INVALID);
         }
-        return files::folder(t, disk, (actor, app, epoch), object, true, op).await;
+        return files::folder(t, disk, (actor, app, epoch), object, true, op, None).await;
     }
     let owner = if op["ownerMember"].is_null() {
         actor

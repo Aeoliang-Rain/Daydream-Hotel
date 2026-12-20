@@ -71,6 +71,10 @@ const GUARDED: &[&str] = &[
     "studio_authority",
     "studio_delegate",
     "recovery_delegate",
+    "function_policy",
+    "function_grant",
+    "function_award",
+    "connector_scope",
     "connector_key",
     "connector_charge",
     "recovery_guard",
@@ -693,12 +697,16 @@ pub async fn objects(tx: &Transaction<'_>, disk: &Volume, out: &mut Writer<'_>) 
 pub async fn import_objects(
     tx: &Transaction<'_>,
     disk: &Volume,
-    p: &Package,
+    p: &std::sync::Arc<Package>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     use futures_util::{StreamExt, future::join_all};
     let mut count = 0;
-    let batches = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?.chunks(OBJECT_IO);
+    // Read and authenticate the immutable package away from the async executor.
+    // Up to eight chunks per batch, including decodes. A failed or revoked
+    // batch drains before returning so no late object writes can follow the receipt.
+    const RESTORE_IO: usize = 8;
+    let batches = pg(tx.query_raw(OBJECTS, std::iter::empty::<&str>()).await)?.chunks(RESTORE_IO);
     pin_mut!(batches);
     while let Some(rows) = batches.next().await {
         let writes = rows.into_iter().map(|row| async move {
@@ -706,11 +714,21 @@ pub async fn import_objects(
             check()?;
             let key: &str = row.get(0);
             let hash: &str = row.get(1);
-            let raw = p.small(&format!("objects/{key}"), daydream_platform::volume::CHUNK)?;
+            let name = format!("objects/{key}");
+            let part = p.part(&name)?;
             require(
-                raw.len() == row.get::<_, i32>(2) as usize && digest(&raw) == hash,
+                part.sha256 == hash && part.size == row.get::<_, i32>(2) as u64,
                 INTEGRITY,
             )?;
+            // small() authenticates the bytes against this manifest entry.
+            // Volume::put independently checks the database hash before and
+            // after the write, for both local storage and S3.
+            let package = p.clone();
+            let raw = tokio::task::spawn_blocking(move || {
+                package.small(&name, daydream_platform::volume::CHUNK)
+            })
+            .await
+            .map_err(|_| IO)??;
             check()?;
             disk.put(key, hash, raw)
                 .await

@@ -15,7 +15,14 @@ import {
 } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
-import { type SurfaceOwner, ensure, localDisplay, viewState } from "./AssistProtocol";
+import {
+  type SurfaceOwner,
+  ensure,
+  localDisplay,
+  pageSpec,
+  pageState,
+  viewState,
+} from "./AssistProtocol";
 import { registerSurface } from "./AssistVisual";
 import { type CaptureEvent, captureBridge } from "./CaptureBridge";
 import { processorHost } from "./CaptureProcessor";
@@ -244,7 +251,7 @@ export function ProgramView({
       !screen ||
       busy ||
       pendingApproval ||
-      local ||
+      (local && !program.actions.some((a) => a.permission === "navigate")) ||
       incompatible ||
       error ||
       update ||
@@ -1099,7 +1106,8 @@ export function ProgramView({
       }
       // Automation has no bridge to the normal transition dispatcher. Only a
       // strictly local view-state replacement can commit, after revalidation.
-      if (windowsClient && localDisplay(program) && !local)
+      const pageCalls = new Map<string, number[]>();
+      if (windowsClient && localDisplay(program))
         display.current = async (id, revalidate) => {
           ensure(
             live &&
@@ -1112,7 +1120,39 @@ export function ProgramView({
           running = true;
           try {
             const env = info.current();
-            const next = viewState(await frontend.run("interact", [id, state, env, ""]));
+            let next: unknown;
+            if (typeof id === "string")
+              next = viewState(await frontend.run("interact", [id, state, env, ""]));
+            else {
+              const spec = pageSpec(program, id);
+              const now = performance.now();
+              const recent = (pageCalls.get(spec.name) ?? []).filter((t) => now - t < 60000);
+              ensure(recent.length < Math.min(60, spec.maxCalls));
+              pageCalls.set(spec.name, [...recent, now]);
+              // A fresh worker only receives the approved parameters. The host
+              // never dispatches transitions or returns the resulting state.
+              const isolated = new ModuleChannel();
+              try {
+                await isolated.load(layer);
+                await revalidate();
+                next = pageState(
+                  await isolated.run(
+                    "visit",
+                    [
+                      {
+                        source: "ai",
+                        name: spec.name,
+                        version: spec.version,
+                        input: id.input.params,
+                      },
+                    ],
+                    spec.timeoutMs,
+                  ),
+                );
+              } finally {
+                isolated.close();
+              }
+            }
             const draft = next === undefined ? state : next;
             const output = view(await frontend.run("view", [draft, env]));
             await revalidate();

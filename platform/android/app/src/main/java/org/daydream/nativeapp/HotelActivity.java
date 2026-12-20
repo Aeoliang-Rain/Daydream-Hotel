@@ -24,8 +24,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class HotelActivity extends Activity {
-    static { System.loadLibrary("daydream_native"); }
-    private static native String start(String root, String product);
+    private static native String start(String root, String product, String receipt);
     private static native void stop();
     private WebView browser;
     private LocationPermission location;
@@ -182,7 +181,8 @@ public final class HotelActivity extends Activity {
     }
     @Override protected void onNewIntent(Intent incoming){
         super.onNewIntent(incoming);
-        acceptShortcut(incoming);
+        if (owner == this) acceptShortcut(incoming);
+        else setIntent(incoming);
     }
     private static volatile HotelActivity owner;
     private volatile boolean foreground;
@@ -328,13 +328,24 @@ public final class HotelActivity extends Activity {
         if (scopeDialog != null) scopeDialog.dismiss();
         super.onPause();
     }
+    private NoticeGate.Launch launch;
+    @Override public Object onRetainNonConfigurationInstance() {
+        // Never serialize a temporary acknowledgment into Android's saved instance state.
+        return launch;
+    }
     @Override public void onCreate(Bundle state) {
-        owner = this;
         super.onCreate(state);
-        SystemVerification.install(this);
         if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }
+        Object previous = getLastNonConfigurationInstance();
+        launch = previous instanceof NoticeGate.Launch ? (NoticeGate.Launch)previous : new NoticeGate.Launch();
+        NoticeGate.enter(this, launch, this::openHotel);
+    }
+    private void openHotel(String receipt) {
+        System.loadLibrary("daydream_native");
+        owner = this;
+        SystemVerification.install(this, foreground);
         TextView status=new TextView(this);
         status.setText("正在打开白日梦酒店…");
         setContentView(status);
@@ -347,7 +358,7 @@ public final class HotelActivity extends Activity {
                 extract("assets",root);
                 extract("device",root);
                 if (owner!=this) return;
-                String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT);
+                String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT,receipt);
                 runOnUiThread(()->{
                     if (owner!=this||isDestroyed()||isFinishing()) return;
                     if (url == null) { status.setText("客户端内核无法启动，请重新打开。"); return; }

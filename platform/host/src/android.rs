@@ -6,13 +6,26 @@ use jni::{
 use std::sync::OnceLock;
 static ACTIVE: std::sync::Mutex<Option<tokio::task::AbortHandle>> = std::sync::Mutex::new(None);
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+// The activity already displayed the packaged notice before creating a WebView.
+// This receipt is scoped to the active launch, never an account credential.
+static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(super) fn launch_notice() -> Option<String> {
+    NOTICE.lock().ok()?.clone()
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     mut env: JNIEnv<'_>,
     class: JClass<'_>,
     path: JString<'_>,
     product: JString<'_>,
+    reviewed: JString<'_>,
 ) -> jstring {
+    let Ok(receipt) = env.get_string(&reviewed).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    if receipt.len() > 256 {
+        return std::ptr::null_mut();
+    }
     let Ok(root) = env.get_string(&path).map(String::from) else {
         return std::ptr::null_mut();
     };
@@ -33,6 +46,7 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     let Ok((url, server)) = rt.block_on(super::launch(root.into(), name)) else {
         return std::ptr::null_mut();
     };
+    *NOTICE.lock().unwrap() = Some(receipt);
     let task = rt.spawn(server);
     if let Some(old) = ACTIVE.lock().unwrap().replace(task.abort_handle()) {
         old.abort()
@@ -46,6 +60,7 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
     _: JNIEnv<'_>,
     _: JClass<'_>,
 ) {
+    *NOTICE.lock().unwrap() = None;
     if let Some(old) = ACTIVE.lock().unwrap().take() {
         old.abort()
     }

@@ -176,6 +176,17 @@ export function resourceAccess(
       const item = program.resources.find((r) => r.id === input.resource && r.access === "owner");
       if (!item) throw Error("OPERATION_DENIED");
       const operation = { ...(input.operation as Record<string, unknown>) };
+      if (operation.kind === "cacheGet" || operation.kind === "cacheClear") {
+        if (!native) throw Error("UNSUPPORTED_HOST");
+        if (
+          item.location !== "cloud" ||
+          item.kind !== "database" ||
+          item.classification !== "ordinary" ||
+          item.encrypted ||
+          !item.schema?.kv
+        )
+          throw Error("CACHE_DENIED");
+      }
       const fileAction =
         item.encrypted &&
         ((item.kind === "folder" &&

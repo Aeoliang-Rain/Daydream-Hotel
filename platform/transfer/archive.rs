@@ -78,19 +78,66 @@ impl Signed {
         Ok(s)
     }
 }
-fn encode_block(raw: &[u8]) -> Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+enum Source {
+    General,
+    Object,
+}
+
+// Compressed media and encrypted objects rarely benefit from another zlib
+// pass. Look across the whole object: a few incompressible slices would
+// miss files with long compressible runs in the gaps. Only use the existing
+// stored frame for a near-uniform byte distribution *and* few repeated
+// triples. This affects compression only; integrity checks are unconditional.
+fn unlikely_to_shrink(raw: &[u8]) -> bool {
+    if raw.len() < 128 * 1024 {
+        return false;
+    }
+    let mut histogram = [0_u32; 256];
+    let mut suffixes = vec![0_u16; 1 << 16];
+    let mut repeats = 0;
+    let budget = raw.len() / 200;
+    for b in &raw[..2] {
+        histogram[*b as usize] += 1;
+    }
+    for span in raw.windows(3) {
+        let prefix = u16::from_le_bytes([span[0], span[1]]) as usize;
+        let suffix = u16::from(span[2]) + 1;
+        histogram[span[2] as usize] += 1;
+        repeats += usize::from(suffixes[prefix] == suffix);
+        if repeats >= budget {
+            return false;
+        }
+        suffixes[prefix] = suffix;
+    }
+    // Require the mean squared relative deviation from uniform byte
+    // frequencies to stay below 1/128 (256 bins × 128).
+    let mean = (raw.len() / 256) as u32;
+    histogram
+        .iter()
+        .map(|n| u64::from(n.abs_diff(mean)).pow(2))
+        .sum::<u64>()
+        <= (raw.len() as u64).pow(2) / (256 * 128)
+}
+
+fn encode_block(raw: &[u8], source: Source) -> Result<Vec<u8>> {
     use flate2::{Compression, write::ZlibEncoder};
     require(!raw.is_empty() && raw.len() <= BLOCK, BAD)?;
-    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
-    zlib.write_all(raw).map_err(|_| BAD)?;
-    let compressed = zlib.finish().map_err(|_| BAD)?;
-    let use_zlib = compressed.len() < raw.len();
-    let mut encoded = Vec::with_capacity(5 + compressed.len().min(raw.len()));
-    encoded.push(u8::from(use_zlib));
+    let compressed = if matches!(source, Source::Object) && unlikely_to_shrink(raw) {
+        None
+    } else {
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zlib.write_all(raw).map_err(|_| BAD)?;
+        Some(zlib.finish().map_err(|_| BAD)?).filter(|bytes| bytes.len() < raw.len())
+    };
+    let payload = compressed.as_deref().unwrap_or(raw);
+    let mut encoded = Vec::with_capacity(5 + payload.len());
+    encoded.push(u8::from(compressed.is_some()));
     encoded.extend((raw.len() as u32).to_be_bytes());
-    encoded.extend_from_slice(if use_zlib { &compressed } else { raw });
+    encoded.extend_from_slice(payload);
     Ok(encoded)
 }
+
 fn decode_block(raw: &[u8]) -> Result<Vec<u8>> {
     use flate2::{Decompress, FlushDecompress, Status};
     require((6..=5 + BLOCK).contains(&raw.len()), BAD)?;
@@ -129,10 +176,10 @@ impl Cipher {
             key: LessSafeKey::new(key),
         })
     }
-    fn encrypt(&self, raw: &[u8]) -> Result<Vec<u8>> {
+    fn encrypt(&self, raw: &[u8], source: Source) -> Result<Vec<u8>> {
         require(!raw.is_empty() && raw.len() <= BLOCK, BAD)?;
         let nonce = random::<12>()?;
-        let mut v = encode_block(raw)?;
+        let mut v = encode_block(raw, source)?;
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -295,13 +342,24 @@ impl Package {
     pub fn small(&self, name: &str, max: usize) -> Result<Vec<u8>> {
         let entry = self.part(name)?;
         require(entry.size <= max as u64, BAD)?;
+        if let [id] = entry.blocks.as_slice() {
+            let data = self.read(id)?;
+            require(
+                data.len() as u64 == entry.size && digest(&data) == entry.sha256,
+                INTEGRITY,
+            )?;
+            return Ok(data);
+        }
         let mut raw = Vec::new();
         for id in &entry.blocks {
             let chunk = self.read(id)?;
             require(raw.len() + chunk.len() <= max, BAD)?;
             raw.extend(chunk);
         }
-        require(digest(&raw) == entry.sha256, INTEGRITY)?;
+        require(
+            raw.len() as u64 == entry.size && digest(&raw) == entry.sha256,
+            INTEGRITY,
+        )?;
         Ok(raw)
     }
     fn read_part(
@@ -400,7 +458,7 @@ impl Stream {
             self.data.extend(&data[..n]);
             data = &data[n..];
             if self.data.len() == BLOCK {
-                self.blocks.push(out.block(&self.data)?);
+                self.blocks.push(out.block(&self.data, Source::General)?);
                 self.data.clear();
             }
         }
@@ -408,7 +466,14 @@ impl Stream {
     }
     pub fn finish(mut self, out: &mut Writer<'_>, name: &str, executable: bool) -> Result<String> {
         if !self.data.is_empty() {
-            self.blocks.push(out.block(&self.data)?);
+            // Native storage objects fit a single block. Never skip the
+            // compression pass for assets, metadata or database COPY data.
+            let source = if self.blocks.is_empty() && name.starts_with("objects/") {
+                Source::Object
+            } else {
+                Source::General
+            };
+            self.blocks.push(out.block(&self.data, source)?);
         }
         let sha256 = format!("{:x}", self.hash.finalize());
         let part = Part {
@@ -586,7 +651,7 @@ impl<'a> Writer<'a> {
             reused: 0,
         })
     }
-    fn block(&mut self, raw: &[u8]) -> Result<String> {
+    fn block(&mut self, raw: &[u8], source: Source) -> Result<String> {
         (self.check)()?;
         let hash = digest(raw);
         let (id, sealed) = if let Some(id) = self.lookup.get(&hash) {
@@ -599,7 +664,7 @@ impl<'a> Writer<'a> {
             self.reused += v.len() as u64;
             (id.clone(), v)
         } else {
-            let v = self.cipher.encrypt(raw)?;
+            let v = self.cipher.encrypt(raw, source)?;
             (digest(&v), v)
         };
         require(self.index.blocks.len() < MAX_BLOCKS, "ARCHIVE_LIMIT")?;
@@ -664,7 +729,7 @@ impl<'a> Writer<'a> {
         let data = bytes(&manifest)?;
         require(data.len() <= MAX_CATALOG, "ARCHIVE_LIMIT")?;
         for raw in data.chunks(BLOCK) {
-            let id = self.block(raw)?;
+            let id = self.block(raw, Source::General)?;
             self.index.catalog.push(id);
         }
         sync_dir(&self.export.blocks)?;
@@ -738,13 +803,16 @@ mod tests {
         let key = random::<32>().unwrap();
         let signer = Ed25519KeyPair::from_seed_unchecked(&random::<32>().unwrap()).unwrap();
         let mut writer = Writer::create(&dir, instance, &key, &|| Ok(()), None).unwrap();
-        for n in 0u32..71 {
+        let object = sample_object(512 * 1024);
+        for n in 0u32..70 {
             writer
                 .add(&format!("objects/{n:02}"), &n.to_be_bytes())
                 .unwrap();
         }
+        writer.add("objects/70", &object).unwrap();
         writer.finish(serde_json::json!({}), &signer).unwrap();
         let p = Package::open(&dir, instance, signer.public_key().as_ref(), &key).unwrap();
+        assert_eq!(p.small("objects/70", object.len()).unwrap(), object);
         let checks = AtomicUsize::new(0);
         p.verify_all(&|| {
             checks.fetch_add(1, Ordering::SeqCst);
@@ -752,6 +820,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(checks.load(Ordering::SeqCst), 72);
+        assert_eq!(p.small("objects/12", 4).unwrap(), 12u32.to_be_bytes());
+        assert_eq!(p.small("objects/12", 3), Err(BAD));
         checks.store(0, Ordering::SeqCst);
         let revoked =
             p.verify_all(&|| require(checks.fetch_add(1, Ordering::SeqCst) < 7, FORBIDDEN));
@@ -842,9 +912,55 @@ mod tests {
         fs::remove_dir_all(dest).unwrap();
     }
 
+    fn sample_object(len: usize) -> Vec<u8> {
+        // Reproducible synthetic file bytes, never used as a key or nonce.
+        let mut state = 0xd312_0fb4_d4e1_629a_u64;
+        (0..len.div_ceil(8))
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            })
+            .take(len)
+            .collect()
+    }
+    #[test]
+    fn stored_object_frames_still_require_authenticated_content() {
+        let source = sample_object(512 * 1024);
+        assert!(unlikely_to_shrink(&source));
+        assert!(!unlikely_to_shrink(&source[..128 * 1024 - 1]));
+        let encoded = encode_block(&source, Source::Object).unwrap();
+        assert_eq!(encoded[0], 0);
+        assert_eq!(decode_block(&encoded).unwrap(), source);
+        let cipher = Cipher::new(Uuid::new_v4(), &random::<32>().unwrap()).unwrap();
+        let mut encrypted = cipher.encrypt(&source, Source::Object).unwrap();
+        assert_eq!(cipher.decrypt(encrypted.clone()).unwrap(), source);
+        encrypted[1024] ^= 1;
+        assert!(cipher.decrypt(encrypted).is_err());
+    }
+    #[test]
+    fn compressible_objects_keep_the_general_encoder() {
+        let mut mixed = sample_object(512 * 1024);
+        mixed[31_000..89_000].fill(0);
+        let mut repeated = sample_object(512 * 1024);
+        repeated.copy_within(1832..16023, 16391);
+        let skewed = sample_object(512 * 1024)
+            .into_iter()
+            .map(|b| b & 127)
+            .collect();
+        for data in [vec![42; 512 * 1024], mixed, repeated, skewed] {
+            assert!(!unlikely_to_shrink(&data));
+            let encoded = encode_block(&data, Source::Object).unwrap();
+            assert_eq!(encoded[0], 1);
+            assert_eq!(encode_block(&data, Source::General).unwrap(), encoded);
+            assert_eq!(decode_block(&encoded).unwrap(), data);
+        }
+    }
+
     #[test]
     fn compressed_frame_validation() {
-        let mut encoded = encode_block(&vec![1; BLOCK]).unwrap();
+        let mut encoded = encode_block(&vec![1; BLOCK], Source::General).unwrap();
         assert_eq!(encoded[0], 1);
         assert_eq!(decode_block(&encoded).unwrap().len(), BLOCK);
         let n = encoded.len();
@@ -856,7 +972,10 @@ mod tests {
         encoded[1..5].copy_from_slice(&(u32::MAX).to_be_bytes());
         assert!(decode_block(&encoded).is_err());
         assert!(decode_block(&[0, 0, 0, 0, 2, 1]).is_err());
-        assert_eq!(decode_block(&encode_block(b"ok").unwrap()).unwrap(), b"ok");
+        assert_eq!(
+            decode_block(&encode_block(b"ok", Source::General).unwrap()).unwrap(),
+            b"ok"
+        );
     }
     #[test]
     fn authenticate_before_decompression() {
@@ -864,7 +983,7 @@ mod tests {
         let instance = Uuid::new_v4();
         let cipher = Cipher::new(instance, &key).unwrap();
         let msg = vec![7; BLOCK];
-        let mut block = cipher.encrypt(&msg).unwrap();
+        let mut block = cipher.encrypt(&msg, Source::General).unwrap();
         assert_eq!(cipher.decrypt(block.clone()).unwrap(), msg);
         assert!(
             Cipher::new(Uuid::new_v4(), &key)

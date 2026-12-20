@@ -44,6 +44,9 @@ const actor = uuid();
 const memberAlias = uuid();
 const dream = uuid();
 const target = uuid();
+const funding = uuid();
+const awardRequest = uuid();
+const charges = [uuid(), uuid()];
 const prefix = `test_${randomBytes(5).toString("hex")}`;
 const schema = `restore_${randomBytes(6).toString("hex")}`;
 const key = join(work, "keys");
@@ -212,6 +215,84 @@ async function trustCounter(db) {
   const result = await db.query("SELECT secure_revision FROM traveler WHERE id=$1", [actor]);
   return result.rows[0].secure_revision;
 }
+// Model a settled request and one whose outcome is unknown when the snapshot
+// begins. Only reservation digests survive. There is no live provider key here.
+async function seedBilling(db, sum) {
+  await db.query(
+    "INSERT INTO connector_key(id,dream,scope,payer,account,issued_by,budget,held,spent) VALUES($1,$2,'fixture','traveler',$3,$3,50,7,4)",
+    [funding, dream, actor],
+  );
+  for (const [i, request] of charges.entries()) {
+    await db.query(
+      `INSERT INTO connector_charge(id,actor,dream,package,request,scope,operation,fingerprint,binding,
+        dispatch,key_id,ceiling,state,cost,result,settled)
+       VALUES(gen_random_uuid(),$1,$2,$3,$4,'fixture','send',$5,$6,$7,$8,7,$9,$10,$11,
+         CASE WHEN $9='charged' THEN now() END)`,
+      [
+        actor,
+        dream,
+        sum,
+        request,
+        hash(request),
+        hash(uuid()),
+        hash(uuid()),
+        funding,
+        i ? "pending" : "charged",
+        i ? null : 4,
+        { request, accepted: true },
+      ],
+    );
+  }
+  await db.query(
+    "INSERT INTO connector_consent VALUES($1,$2,$3,$4,$5,now()+interval '90 seconds')",
+    [actor, dream, sum, uuid(), hash(uuid())],
+  );
+  await db.query("INSERT INTO function_award VALUES($1,$2,$3,'reward',CURRENT_DATE,10,$4)", [
+    instance,
+    dream,
+    actor,
+    awardRequest,
+  ]);
+  await db.query(
+    "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
+    [actor, dream, awardRequest, hash(awardRequest), { amount: 10 }],
+  );
+}
+
+async function verifyBilling(db) {
+  const rows = (
+    await db.query(
+      `SELECT c.request,c.state,c.cost::int,k.held::int,k.spent::int,c.result
+       FROM connector_charge c JOIN connector_key k ON k.id=c.key_id
+      WHERE c.dream=$1 AND c.actor=$2 ORDER BY c.state`,
+      [dream, actor],
+    )
+  ).rows;
+  assert.deepEqual(
+    rows,
+    charges.map((request, i) => ({
+      request,
+      state: i ? "pending" : "charged",
+      cost: i ? null : 4,
+      held: 7,
+      spent: 4,
+      result: { request, accepted: true },
+    })),
+  );
+  assert.equal((await db.query("SELECT 1 FROM connector_consent")).rowCount, 0);
+  assert.deepEqual(
+    (
+      await db.query(
+        `SELECT a.request,a.amount::int,r.result FROM function_award a
+       JOIN function_receipt r USING(actor,dream,request) WHERE a.actor=$1 AND a.dream=$2`,
+        [actor, dream],
+      )
+    ).rows,
+    [{ request: awardRequest, amount: 10, result: { amount: 10 } }],
+  );
+  console.log("S3.3 settled receipt, unresolved hold and single award intact, no live consent");
+}
+
 async function seed(db, store, builder) {
   await db.query("INSERT INTO hotel_instance(id) VALUES($1)", [instance]);
   await db.query("INSERT INTO studio_key(fingerprint) VALUES($1)", [hash(studioKey)]);
@@ -259,6 +340,7 @@ async function seed(db, store, builder) {
     actor,
     memberAlias,
   ]);
+  await seedBilling(db, sum);
   await db.query(
     "INSERT INTO member_card(dream,account,member,joined,edition,avatar) VALUES($1,$2,$3,true,$4,'moon')",
     [dream, actor, memberAlias, sum],
@@ -282,6 +364,10 @@ async function seed(db, store, builder) {
   await db.query(
     "INSERT INTO managed_subscription(actor,dream,scope,generation,known,private_run,private_object) VALUES($1,$2,$3,1,'{}',$4,$5)",
     [actor, dream, hash(uuid()), run, objectId],
+  );
+  await db.query(
+    "INSERT INTO upload_consent(traveler_id,dream_id,request_id,login_session,metadata,epoch) VALUES($1,$2,$3,$4,$5,1)",
+    [actor, dream, uuid(), uuid(), "1".repeat(64)],
   );
   await db.query("INSERT INTO cloud_run_preference(run,object_id,revision) VALUES($1,$2,1)", [
     run,
@@ -761,6 +847,7 @@ async function takeover(dest, builder, oldPoints) {
       assert.equal((await call("verifyPoint", { point: restored.guard })).valid, true);
       assert.equal((await call("inspect", request)).changes, 0);
     }
+    await verifyBilling(dest.hotel);
     const after = await call("points");
     assert(after.some((x) => x.id === fresh));
     assert(after.some((x) => x.automatic && !oldPoints.includes(x.id)));
@@ -929,6 +1016,12 @@ try {
   await src.hotel.query("UPDATE traveler SET trust_revision=trust_revision-1");
   approve("witness");
   const restriction = run("witness", src.env);
+  const policyWitness = join(work, "policy-stale.json");
+  await src.hotel.query("UPDATE function_policy SET revision=revision+1");
+  approve("witness");
+  save(config, { ...read(config), package: policyWitness });
+  const policyApproval = run("witness", src.env);
+  await src.hotel.query("UPDATE function_policy SET revision=revision-1");
   const quarantine = join(work, "restore");
   const restore = {
     ...common,
@@ -950,6 +1043,11 @@ try {
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
   assert(!existsSync(quarantine));
   console.log("Valid but mismatched restriction proof blocked before any target file");
+  approve("restore", { ...approval, restrictionsHash: policyApproval.receiptSha256 });
+  save(config, { ...restore, witness: policyWitness });
+  run("restore", dest.env, "RESTRICTIONS_CHANGED");
+  assert(!existsSync(quarantine));
+  console.log("S3.3 cloud policy change alone also blocks stale restore");
   approve("restore", { ...approval, restrictionsHash: hash("old") });
   save(config, restore);
   run("restore", dest.env, "STALE_WITNESS");
@@ -1030,6 +1128,7 @@ try {
     await dest.hotel.query("ROLLBACK");
   }
 
+  await verifyBilling(dest.hotel);
   assert.equal(restored.checkpoints, 5);
   for (const o of [original, thumb])
     assert.equal(hash(readFileSync(join(dest.env.FILE_ROOT, o.key.slice(0, 2), o.key))), o.hash);
@@ -1049,10 +1148,12 @@ try {
     "cloud_prompt",
     "cloud_run_preference",
     "managed_subscription",
+    "upload_consent",
     "member_invite",
   ]) {
     assert.equal((await dest.hotel.query(`SELECT 1 FROM ${name}`)).rowCount, 0);
   }
+  console.log("S2.5 no prior upload approval on restored instance");
   assert.equal(
     (await dest.hotel.query("SELECT 1 FROM cloud_preference WHERE actor=$1 AND epoch=1", [actor]))
       .rowCount,

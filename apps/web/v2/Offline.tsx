@@ -3,7 +3,13 @@ import { useCallback, useEffect, useState } from "react";
 import { hotelReachable, rpc } from "./connection";
 
 type Run = (fn: () => Promise<unknown>) => void;
-type Status = { installed: boolean; reason?: string; digest?: string; validUntil?: number | null };
+type Status = {
+  installed: boolean;
+  hasSnapshot?: boolean;
+  reason?: string;
+  digest?: string;
+  validUntil?: number | null;
+};
 
 export function OfflineDownload({
   identity,
@@ -38,14 +44,14 @@ export function OfflineDownload({
     status.installed ||
     status.reason === "OFFLINE_EXPIRED" ||
     status.reason === "OFFLINE_INTEGRITY";
-  function change(download: boolean) {
+  function change(command: "open" | "removeDownload" | "clearCloudSnapshot") {
     wait(true);
     run(async () => {
       try {
         show(
-          download
+          command === "open"
             ? await rpc<Status>("open", { ...identity, download: true })
-            : await rpc<Status>("removeDownload", { dream }),
+            : await rpc<Status>(command, { dream }),
         );
       } finally {
         wait(false);
@@ -72,15 +78,25 @@ export function OfflineDownload({
       <small>
         如需断网重启，请在账号管理中开启保持登录。移除离线包会停止离线访问，保留本机记录。
       </small>
+      {status.hasSnapshot && (
+        <small>
+          云端缓存只保留至授权到期，最长一小时。清除后须联网重新读取，本机笔记和未上传的修改会保留。
+        </small>
+      )}
       <div className="row">
+        {status.hasSnapshot && (
+          <Button disabled={busy || working} onClick={() => change("clearCloudSnapshot")}>
+            清除云端缓存
+          </Button>
+        )}
         <Button
           disabled={!authorized || busy || working || hotelReachable() === false}
-          onClick={() => change(true)}
+          onClick={() => change("open")}
         >
           {same ? "联网复验" : "下载离线包"}
         </Button>
         {remove && (
-          <Button disabled={busy || working} onClick={() => change(false)}>
+          <Button disabled={busy || working} onClick={() => change("removeDownload")}>
             移除离线包
           </Button>
         )}

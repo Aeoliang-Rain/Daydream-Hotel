@@ -38,8 +38,17 @@ for product in traveler studio admin; do
   done
 done
 cd platform
+# Test the two WASI reactors with the same runtime that executes guest modules.
+rustup target add wasm32-wasip1
+export DDH_WASI_FIXTURES="$RUNNER_TEMP/wasi-check"
+mkdir -p "$DDH_WASI_FIXTURES"
+for case_name in reactor clock; do
+  rustc --edition 2024 --target wasm32-wasip1 --cfg "$case_name" -C opt-level=s -C panic=abort \
+    fixtures/wasi_reactor.rs -o "$DDH_WASI_FIXTURES/$case_name.wasm"
+done
 cargo fetch --locked
 cargo test --locked --offline
+cargo test --locked --offline --lib -- --ignored --exact functions::tests::wasi_reactor_is_confined_to_the_guest_interface
 cargo tree --locked --offline --edges normal --prefix none | sort -u > "$out/runtime-dependencies.txt"
 for channel in development stable; do
   export HOTEL_CHANNEL="$channel"

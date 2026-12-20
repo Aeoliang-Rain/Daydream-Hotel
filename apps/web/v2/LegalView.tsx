@@ -1,6 +1,6 @@
 import { Button, Checkbox } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
-import { snapshot } from "./LegalNotice";
+import { ManualCopy, copyText, snapshot } from "./LegalNotice";
 import { hostPlatform, rpc } from "./connection";
 
 type Purpose = {
@@ -39,7 +39,7 @@ type Published = {
 };
 
 export function TextSnapshot({ value, title }: { value: string; title: string }) {
-  const [message, set] = useState("");
+  const [copied, set] = useState<boolean>();
   return (
     <>
       <article className="legal">
@@ -51,12 +51,12 @@ export function TextSnapshot({ value, title }: { value: string; title: string })
       </article>
       {hostPlatform === "android" ? (
         <Button
-          onClick={async () => {
+          onClick={async (event) => {
             try {
-              await navigator.clipboard.writeText(value);
-              set("全文已复制，请粘贴到本机文档保存。");
+              await copyText(value, event);
+              set(true);
             } catch {
-              set("未能复制，请选择全文并保存。");
+              set(false);
             }
           }}
         >
@@ -65,7 +65,8 @@ export function TextSnapshot({ value, title }: { value: string; title: string })
       ) : (
         <Button onClick={() => snapshot(value, title)}>保存全文</Button>
       )}
-      {message && <output>{message}</output>}
+      {copied && <output>全文已复制，请粘贴到本机文档保存。</output>}
+      {copied === false && <ManualCopy text={value} />}
     </>
   );
 }

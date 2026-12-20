@@ -1,4 +1,5 @@
-import type { Program, ViewModel } from "../../../platform/sdk/src/program";
+import { publicPages } from "../../../platform/sdk/src/peer";
+import { type Program, type ViewModel, checkFields } from "../../../platform/sdk/src/program";
 export const tasks = {
   requestMicrophone: "申请前台录音",
   open: "打开",
@@ -56,12 +57,30 @@ export function validate(task: Task, account: string) {
         typeof i.automatic === "boolean",
     );
   } else if (task.kind === "open") {
-    // More routes require an independently verified declaration. Root has no parameters.
-    ensure(
-      keys("path", "params") &&
-        (!Object.hasOwn(i, "path") || i.path === "/") &&
-        (!Object.hasOwn(i, "params") || (plain(i.params) && Object.keys(i.params).length === 0)),
-    );
+    if (!Object.hasOwn(i, "path") || i.path === "/") {
+      ensure(
+        keys("path", "params") &&
+          (!Object.hasOwn(i, "params") || (plain(i.params) && Object.keys(i.params).length === 0)),
+      );
+    } else {
+      // A page key, never a URL. Independently check its signed declaration before focus.
+      ensure(
+        keys("path", "params", "version") &&
+          typeof i.path === "string" &&
+          i.path.length <= 65 &&
+          /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)*$/u.test(i.path) &&
+          Number.isSafeInteger(i.version) &&
+          (i.version as number) > 0 &&
+          plain(i.params) &&
+          JSON.stringify(i.params).length <= 1024 &&
+          !/dhr1_|bearer\s|[A-Za-z0-9_-]{40,}/i.test(JSON.stringify(i.params)) &&
+          !Object.keys(i.params).some((k) => sensitiveField.test(k)) &&
+          !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(i.path) &&
+          Object.values(i.params)
+            .flat()
+            .every((v) => typeof v !== "string" || !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v)),
+      );
+    }
   } else if (task.kind === "control") {
     ensure(typeof i.view === "string" && uuid.test(i.view));
     if (i.action === "click")
@@ -90,18 +109,41 @@ export function validate(task: Task, account: string) {
     );
   } else ensure(keys());
 }
+export const sensitiveField =
+  /token|password|credential|secret|authorization|passphrase|private[_-]?key|session|cookie|api[_-]?key/i;
+export const namedPage = (task: Task) =>
+  task.kind === "open" && typeof task.input.path === "string" && task.input.path !== "/";
+
+export function pageSpec(p: Program | { format: "daydream.library/1" }, task: Task) {
+  validate(task, task.account);
+  ensure(namedPage(task) && p.format === "daydream.dream/1" && publicPages(p) && localDisplay(p));
+  const spec = p.actions.find(
+    (a) =>
+      a.permission === "navigate" &&
+      `/${a.name}` === task.input.path &&
+      a.version === task.input.version,
+  );
+  ensure(spec && checkFields(spec.input, task.input.params));
+  return spec;
+}
+export function pageState(reply: unknown) {
+  const next = viewState(reply);
+  ensure(next !== undefined);
+  return next;
+}
 export function localDisplay(p: Program) {
   const main = p.defaultFrontend && p.layers[p.defaultFrontend];
   return (
     !!main &&
     main.kind === "js" &&
     main.role === "frontend" &&
-    Object.keys(p.layers).length === 1 &&
+    ((Object.keys(p.layers).length === 1 && !p.actions.length) ||
+      (publicPages(p) && Object.values(p.layers).every((l) => l === main || l.kind === "wasm"))) &&
+    !main.services?.length &&
     !main.allow?.length &&
     !main.imports?.length &&
     !main.secure?.length &&
     !Object.keys(main.requires).length &&
-    !p.actions.length &&
     !p.resources.length &&
     !p.connections?.length &&
     !p.capture?.length &&
@@ -139,7 +181,7 @@ export interface SurfaceOwner {
   draft: HTMLInputElement | null;
   locked: () => boolean;
   taint: () => void;
-  act: (id: string, confirm: () => Promise<void>) => Promise<void>;
+  act: (id: string | Task, confirm: () => Promise<void>) => Promise<void>;
 }
 export function ownerMatches(owner: SurfaceOwner, t: Task) {
   return (

@@ -123,11 +123,31 @@ async function rpc(
   status = 200,
   subject = "alice",
   authenticated = now(),
+  pushSession = undefined,
 ) {
+  const legalSequence = pushSession
+    ? Number(
+        (
+          await db.query(
+            "SELECT e.sequence FROM legal_event e JOIN traveler a ON a.id=e.account WHERE a.subject=$1 AND e.issue=(SELECT digest FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1) AND e.purpose='' AND e.action='accepted' ORDER BY e.sequence DESC LIMIT 1",
+            [subject],
+          )
+        ).rows[0].sequence,
+      )
+    : undefined;
   const r = await fetch(`${server}/v2`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
-    body: JSON.stringify({ command, data, product, subject, authenticated, instance }),
+    body: JSON.stringify({
+      command,
+      data,
+      product,
+      subject,
+      authenticated,
+      instance,
+      pushSession,
+      legalSequence,
+    }),
   });
   const out = await r.json();
   assert(
@@ -583,11 +603,13 @@ async function run() {
     kind: "application/octet-stream",
     checksum: hash(hash(staged)),
   };
-  await rpc("consentUpload", { dream, request: params.request });
+  const uploadLogin = uuid();
+  const stage = (cmd, data) => rpc(cmd, data, "traveler", 200, "alice", undefined, uploadLogin);
+  await stage("consentUpload", params);
   const {
     result: { id },
-  } = await rpc("fileBegin", params);
-  await rpc("filePart", {
+  } = await stage("fileBegin", params);
+  await stage("filePart", {
     ...params,
     id,
     part: 0,

@@ -52,12 +52,22 @@ assert.deepEqual(result.state, {});
 const abort = ui.interact("cancel").call;
 const cancelled = call(abort.name, abort.input, open().state, abort.version);
 assert.deepEqual(cancelled.state, {});
-assert.equal(call("scan.step", {}, cancelled.state).error, "NO_TASK");
-assert.equal(call("scan.begin", { file: "AQ==" }).error, "BAD_FILE");
+assert.equal(cancelled.value.active, false);
 assert.equal(
-  call("scan.begin", { file: Buffer.alloc(8193).toString("base64url") }).error,
-  "FILE_LIMIT",
+  ui.view(ui.receive({ name: abort.name, value: cancelled.value }, initial).state).actions[0].id,
+  "choose",
 );
+for (const [name, payload, expected] of [
+  ["scan.step", {}, "NO_TASK"],
+  ["scan.begin", { file: "AQ==" }, "BAD_FILE"],
+  ["scan.begin", { file: Buffer.alloc(8193).toString("base64url") }, "FILE_LIMIT"],
+]) {
+  const { error } = call(name, payload, cancelled.state);
+  assert.equal(error, expected);
+  assert.ok(api.actions.find((a) => a.name === name).errors.includes(error));
+  const failed = ui.receive({ name, error }, initial);
+  assert.ok(ui.view(failed.state).text.includes(error));
+}
 assert.equal(call("scan.begin", { file: "AQ", extra: true }).error, "UNSUPPORTED");
 assert.equal(call("scan.step", {}, {}, 2).error, "UNSUPPORTED");
 console.log(

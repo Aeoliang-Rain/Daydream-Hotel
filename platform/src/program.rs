@@ -366,6 +366,25 @@ impl Package {
                 }
             }
         }
+        // A page open may replace public view state, never execute an action.
+        // A separate compute module is usable only via its own scoped grant.
+        let pages = self.actions.iter().any(|a| a.permission == "navigate" && a.audience == ["ai"]);
+        if pages {
+            require(
+                count("frontend") == 1 && count("local") <= 1 && count("cloud") == 0
+                && self.data_migrations.is_empty()
+                && self.requirements.required.is_empty() && self.requirements.optional.is_empty()
+                && self.layers.values().all(|l| l.services.is_empty() && l.requires.is_empty()
+                    && l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty())
+                && self.actions.iter().all(|a| a.audience == ["ai"] && a.cloud.is_none()
+                    && a.risk == "low" && a.side_effect == "none"
+                    && match a.permission.as_str() {
+                        "navigate" => a.output.is_empty(),
+                        "compute" => self.layers.get(&a.layer).is_some_and(|l| l.role == "local"),
+                        _ => false,
+                    })
+            )?;
+        }
         let mut names = BTreeSet::new();
         for a in &self.actions {
             require(
@@ -378,7 +397,7 @@ impl Package {
                     && self.layers.get(&a.layer).is_some_and(|l|
                         if a.permission=="navigate" {
                             l.role=="frontend" && self.default_frontend.as_ref()==Some(&a.layer) &&
-                            a.audience==["dream"] && a.risk=="low" && a.side_effect=="none" &&
+                            (a.audience==["dream"] || pages) && a.risk=="low" && a.side_effect=="none" &&
                             l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty() && l.requires.is_empty() &&
                             self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.members.is_empty() && self.resources.is_empty()
                         } else {l.role!="frontend"})
@@ -528,6 +547,29 @@ mod tests {
     }
     fn check(m: &Value) -> Res<Value> {
         compile(&serde_json::to_vec(m).unwrap())
+    }
+    #[test]
+    fn agent_pages_have_no_effects_or_frontend_link_to_the_local_computation() {
+        let mut m = example();
+        let radio = compile(include_bytes!("../examples/radio/dream.json")).unwrap();
+        m["layers"]["player"] = radio["layers"]["player"].clone();
+        m["actions"] = json!([{
+            "layer": "main", "permission": "navigate", "audience": ["ai"],
+            "name": "report.show", "version": 1, "risk": "low", "sideEffect": "none",
+            "input": {"day":"integer"}, "output": {}, "errors": [],
+            "timeoutMs": 1000, "maxCalls": 5, "idempotent": true, "cancelable": true
+        },radio["actions"][3]]);
+        check(&m).unwrap();
+        for (path, value) in [
+            ("/actions/0/output", json!({"text":"string"})),
+            ("/actions/0/audience", json!(["ai","dream"])),
+            ("/actions/1/sideEffect", json!("write")),
+            ("/layers/main/requires", json!({"player":1})),
+        ] {
+            let mut invalid = m.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(check(&invalid).is_err());
+        }
     }
     #[test]
     fn service_rules_are_checked_before_signing() {

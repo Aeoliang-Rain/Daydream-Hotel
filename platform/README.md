@@ -73,6 +73,8 @@ A restore review expires after two minutes. A new review supersedes the previous
 
 ## 独立构建云海随身听
 
+云端计算模块可使用 `wasm32-wasip1` 编译为无导入的反应器，按同一接口导出内存、`ddh_input` 和 `ddh_invoke`。运行环境不会提供 WASI 的系统时钟、文件描述符或网络访问。兼容性检查在实际引擎中执行 `platform/fixtures/wasi_reactor.rs` 的两个构建，验证结果格式并拒绝包含 `clock_res_get` 导入的模块。
+
 解压 `daydream-guest-0.5.0.zip`。它包含独立项目 `manual`、`radio`、`notes`，两个 Rust 项目各有自己的 `sdk` 目录。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
 
 ```sh

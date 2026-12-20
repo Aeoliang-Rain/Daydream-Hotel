@@ -14,6 +14,15 @@ use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "INVALID_MODULE";
 const DENIED: &str = "OPERATION_DENIED";
+
+// Revoking a prerequisite ends the current execution, including any outstanding
+// module ticket. This must match native cache invalidation and apply to Web too.
+pub(crate) fn closes_run(cap: &Value) -> bool {
+    matches!(
+        cap.as_str(),
+        Some("open" | "localCompute" | "localState" | "mediaPlayback")
+    )
+}
 const CLOSED: &str = "SESSION_CLOSED";
 const LIMIT: &str = "COMPUTE_LIMIT";
 const FUEL: u64 = 2_000_000;
@@ -671,7 +680,12 @@ impl Sessions {
         let Some(id) = request["dream"].as_str() else {
             return Ok(());
         };
-        if cmd == "close" || (cmd == "revoke" && request["cap"] == "open") {
+        if cmd == "revoke" && closes_run(&request["cap"]) {
+            let dream = Uuid::parse_str(id).map_err(|_| INVALID)?;
+            self.forget(&json!(dream.to_string()));
+            return Ok(());
+        }
+        if cmd == "close" {
             self.forget(&request["dream"]);
             return Ok(());
         }

@@ -35,7 +35,13 @@ it.each(["image", "file"] as const)(
       read: vi.fn(async ({ resource, operation }: Record<string, unknown>) => {
         expect(rpc).toHaveBeenCalledWith(
           "consentUpload",
-          expect.objectContaining({ dream: "test", request: expect.any(String) }),
+          expect.objectContaining({
+            dream: "test",
+            folder: "files",
+            bytes: blob.size,
+            request: expect.any(String),
+            checksum: expect.stringMatching(/^[0-9a-f]{64}$/),
+          }),
           expect.any(AbortSignal),
         );
         expect(resource).toBe("files");

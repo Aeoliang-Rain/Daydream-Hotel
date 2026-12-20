@@ -1,6 +1,6 @@
 import type { Listing } from "../../../platform/sdk/src/client";
 import { type Fields, checkFields } from "../../../platform/sdk/src/program";
-import { type Task, tasks } from "./AssistProtocol";
+import { type Task, sensitiveField, tasks } from "./AssistProtocol";
 export type View = Task["kind"];
 export type Command = {
   name: string;
@@ -67,15 +67,14 @@ export function targetFields(d: Listing) {
 }
 export const scopeLinks = {
   requestMicrophone: "仅检查前台麦克风并提醒本人操作。工具无法开启录音或取得音频。",
-  open: "按现有权限打开或聚焦。不会增加权限。",
+  open: "按现有权限打开或聚焦。指定页面和参数需逐次确认。",
   read: "读取公开文字与控件标签。不会返回输入内容。",
   control: "点击公开按钮或请求填入草稿。填入前由你逐次确认。",
   visual: "给本机工具生成仅含公开界面的图片。请只授权可信工具。",
   point: "按已生成图片定位并操作公开按钮。",
 };
 export const viewLabel = (kind: View) => tasks[kind];
-const secret =
-  /token|password|credential|secret|authorization|passphrase|private[_-]?key|session|cookie|api[_-]?key/i;
+const secret = sensitiveField;
 export function supportedAction(a: Command) {
   return (
     a.risk === "low" &&

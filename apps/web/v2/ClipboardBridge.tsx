@@ -313,7 +313,6 @@ export function clipboardBridge(
       references.require(input.handle, format);
       references.release(input.handle);
       const request = crypto.randomUUID();
-      await rpc("consentUpload", { dream: context.dream, request }, signal.signal);
       const files = attachments({
         request: async <T,>(command: string, value: unknown) => {
           await check(bytes);
@@ -326,6 +325,14 @@ export function clipboardBridge(
         },
       });
       const id = await files.upload(blob, {
+        beforeBegin: async (file) => {
+          await check(bytes);
+          await rpc(
+            "consentUpload",
+            { dream: context.dream, folder: folder.id, ...file },
+            signal.signal,
+          );
+        },
         name: format === "image" ? "clipboard-image" : "clipboard-file",
         request,
         signal: signal.signal,

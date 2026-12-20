@@ -24,4 +24,5 @@ export { location, locationVisibility } from "./location.js";
 export { net } from "./network.js";
 export { notifications } from "./push.js";
 export { dreamMembers, type DreamMember, type MemberPage } from "./members.js";
+export { recordCache, type CachedEntry } from "./record-cache.js";
 export { peers } from "./peer.js";

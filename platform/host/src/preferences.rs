@@ -74,6 +74,14 @@ fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
     };
     if let Some(name) = change.get("name") {
         let (_, file, allowed) = fields.iter().find(|(n, _, _)| name == *n).ok_or(())?;
+        if *file == "notice" && *change == json!({"name":notice,"action":"forgetNotice"}) {
+            match fs::remove_file(root.join(file)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(()),
+            }
+            return Ok(json!({"removed":true}));
+        }
         let value = change["value"]
             .as_str()
             .filter(|s| valid(s, file, allowed))
@@ -101,6 +109,12 @@ fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
                 out[name] = json!(value);
             }
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(receipt) = super::android::launch_notice()
+        && valid(&receipt, "notice", &[])
+    {
+        out["launchNotice"] = json!(receipt);
     }
     Ok(out)
 }
@@ -160,6 +174,14 @@ mod tests {
         assert!(read(json!({"name":notice,"value":"yes"})).is_err());
         read(json!({"name":notice,"value":value})).unwrap();
         assert_eq!(read(json!({})).unwrap()[notice], value);
+        read(json!({"name":"ddh.tone","value":"night"})).unwrap();
+        assert!(read(json!({"name":"ddh.tone","action":"forgetNotice"})).is_err());
+        assert!(read(json!({"name":"ddh.traveler.notice","action":"forgetNotice"})).is_err());
+        read(json!({"name":notice,"action":"forgetNotice"})).unwrap();
+        let kept = read(json!({})).unwrap();
+        assert!(kept.get(notice).is_none());
+        assert_eq!(kept["ddh.tone"], "night");
+        fs::remove_file(dir.join("tone")).unwrap();
         assert!(settings(&dir, "traveler", &json!({})).unwrap()["ddh.traveler.notice"].is_null());
         fs::write(dir.join("notice"), format!("{value}{}", " ".repeat(300))).unwrap();
         assert!(read(json!({})).unwrap()[notice].is_null());

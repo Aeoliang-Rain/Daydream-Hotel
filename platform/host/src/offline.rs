@@ -5,6 +5,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "record_cache.rs"]
+pub(crate) mod record_cache;
 const INVALID: &str = "OFFLINE_INTEGRITY";
 const EXPIRED: &str = "OFFLINE_EXPIRED";
 const STORAGE: &str = "LOCAL_STORAGE_UNAVAILABLE";
@@ -463,6 +465,7 @@ impl Vault {
         fresh(reply, now())?;
         let mut data = reply.clone();
         data["digest"] = json!(hash);
+        self.erase_cache(&dream)?;
         self.save(&name, data)?;
         self.status(&dream)
     }
@@ -477,15 +480,20 @@ impl Vault {
         Ok(value)
     }
     pub(crate) fn status(&self, dream: &str) -> Result<Value> {
-        Ok(match self.read_package(dream) {
+        let mut status = match self.read_package(dream) {
             Ok(v) => {
                 json!({"installed":true,"digest":v["digest"],"validUntil":v["offline"]["validUntil"],"verifiedAt":v["offline"]["verifiedAt"]})
             }
             Err(e) => json!({"installed":false,"reason":e}),
-        })
+        };
+        if self.file(&format!("snapshot-{dream}"))?.is_file() {
+            status["hasSnapshot"] = Value::Bool(true);
+        }
+        Ok(status)
     }
     pub(crate) fn discard(&self, dream: &str) -> Result<()> {
-        self.forget(&format!("package-{dream}"))
+        self.forget(&format!("package-{dream}"))?;
+        self.erase_cache(dream)
     }
     // The vault belongs to this hotel and traveler. Only offline grants and
     // remembered prompts expire. Keep authored records and their keys intact.
@@ -701,6 +709,11 @@ pub(crate) async fn dispatch(binding: &Binding, cmd: &str, request: Value) -> Ou
     let cmd = cmd.to_owned();
     blocking(move || match cmd.as_str() {
         "offlineStatus" => vault.status(&id(&request)?),
+        "clearCloudSnapshot" => {
+            let dream = id(&request)?;
+            vault.erase_cache(&dream)?;
+            vault.status(&dream)
+        }
         "removeDownload" => {
             vault.discard(&id(&request)?)?;
             Ok(json!({"installed":false}))
@@ -725,6 +738,8 @@ pub(crate) async fn probes(binding: &Binding) -> Outcome<Vec<Value>> {
     tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
         let mut probes = Vec::new();
         for dream in vault.installed()? {
+            // Reconnect only renews the package, never cached data permissions.
+            vault.erase_cache(&dream)?;
             let data = match vault.load(&format!("package-{dream}")) {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
@@ -827,6 +842,9 @@ mod tests {
         make_fixture(false)
     }
     fn make_fixture(private: bool) -> (Vault, Value, Value) {
+        fixture_with_cloud(private, false)
+    }
+    fn fixture_with_cloud(private: bool, cloud: bool) -> (Vault, Value, Value) {
         let user = key();
         let instance = key();
         let dream = key();
@@ -851,6 +869,12 @@ mod tests {
             manifest["resources"][0]["privacy"] =
                 json!({"purpose":"编写私人日记","contents":["日记正文","记录日期"],"revision":1});
         }
+        if cloud {
+            manifest["resources"].as_array_mut().unwrap().push(json!({
+                "id":"prefs","location":"cloud","label":"偏好","kind":"database","encrypted":false,
+                "classification":"ordinary","access":"owner","schema":{"version":1,"kv":true}
+            }));
+        }
         let report: Value =
             serde_json::from_slice(include_bytes!("../../examples/notes/dream.lock.json")).unwrap();
         let mut package = manifest.clone();
@@ -858,7 +882,7 @@ mod tests {
             layer.as_object_mut().unwrap().remove("body");
         }
         let hash = digest(&package);
-        if !private {
+        if !private && !cloud {
             assert_eq!(json!(hash), report["packageManifestDigest"])
         }
         let revision = "4".repeat(64);
@@ -870,6 +894,68 @@ mod tests {
             "offline":{"verifiedAt":now(),"validUntil":now()+604800,"proof":proof,"revision":0}});
         let request = json!({"dream":dream,"version":"0.1.0","sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.0","digest":hash});
         (store, request, response)
+    }
+    #[test]
+    fn cloud_snapshot_expires_without_removing_local_drafts() {
+        let (vault, mut q, data) = fixture_with_cloud(true, true);
+        let app = id(&q).unwrap();
+        vault.download(&q, &data).unwrap();
+        let reply = json!({"value":"blue","revision":"r","cache":{"updatedAt":now(),"validUntil":now()+600,"source":"hotel"}});
+        q["epoch"] = json!(1);
+        q["resource"] = json!("prefs");
+        q["operation"] = json!({"kind":"cacheGet","key":"accent"});
+        vault.save("local-draft", json!("pending")).unwrap();
+        assert_eq!(vault.cache_io(&q, None), Err("CACHE_MISS"));
+        assert_eq!(vault.cache_io(&q, Some(reply.clone())).unwrap(), reply);
+        let copy = vault.cache_io(&q, None).unwrap();
+        assert_eq!(copy["value"], "blue");
+        assert_eq!(copy["cache"]["source"], "device");
+        assert_eq!(copy["cache"]["validUntil"], reply["cache"]["validUntil"]);
+        for (k, bad) in [
+            ("digest", json!("stale")),
+            ("resource", json!("entries")),
+            ("epoch", json!(2)),
+            ("operation", json!({"kind":"cacheGet","key":"other"})),
+        ] {
+            let mut wrong = q.clone();
+            wrong[k] = bad;
+            assert!(vault.cache_io(&wrong, None).is_err());
+        }
+        let (other, _, _) = fixture_with_cloud(false, true);
+        assert_eq!(other.cache_io(&q, None), Err("NOT_INSTALLED"));
+        let file = format!("snapshot-{app}");
+        // Even if two encrypted files are copied into a different account's
+        // directory on the same device, the vault label must still match.
+        fs::create_dir_all(&other.db.dir).unwrap();
+        for name in [file.clone(), format!("package-{app}")] {
+            fs::copy(vault.file(&name).unwrap(), other.file(&name).unwrap()).unwrap();
+        }
+        assert_eq!(other.cache_io(&q, None), Err(INVALID));
+        other.discard(&app).unwrap();
+        fs::remove_dir(other.db.dir).unwrap();
+        let mut saved = vault.load(&file).unwrap().unwrap();
+        let cache =
+            &mut saved.as_object_mut().unwrap().values_mut().next().unwrap()["reply"]["cache"];
+        cache["updatedAt"] = json!(now() - 30);
+        cache["validUntil"] = json!(now() - 1);
+        vault.save(&file, saved).unwrap();
+        assert_eq!(vault.cache_io(&q, None), Err("CACHE_MISS"));
+        let mut huge = reply.clone();
+        huge["value"] = json!("x".repeat(262144));
+        assert_eq!(vault.cache_io(&q, Some(huge)), Err("CACHE_LIMIT"));
+        let mut clear = q.clone();
+        clear["operation"] = json!({"kind":"cacheClear"});
+        vault.cache_io(&q, Some(reply.clone())).unwrap();
+        assert_eq!(vault.cache_io(&clear, None).unwrap()["cleared"], true);
+        assert_eq!(vault.cache_io(&q, None), Err("CACHE_MISS"));
+        vault.cache_io(&q, Some(reply)).unwrap();
+        let mut changed = data;
+        changed["epoch"] = json!(2);
+        vault.checked(&q, &changed).unwrap();
+        assert!(vault.load(&file).unwrap().is_none());
+        assert_eq!(vault.load("local-draft").unwrap(), Some(json!("pending")));
+        vault.forget("local-draft").unwrap();
+        fs::remove_dir(vault.db.dir).unwrap();
     }
     #[test]
     fn digest_signature_user_and_expiry() {

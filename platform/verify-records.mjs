@@ -64,6 +64,7 @@ function fixture() {
     classification: "ordinary",
     schema,
   };
+  pkg.requirements.offline = "verified";
   pkg.resources = [
     real,
     {
@@ -213,6 +214,28 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   assert.deepEqual((await request({ kind: "kvList" })).keys, ["accent"]);
   assert.equal((await request({ kind: "kvGet", key: "accent" })).value, "blue");
   assert.equal((await request({ kind: "kvGet", key: "accent" }, "bob")).value, null);
+  const snapshot = { kind: "cacheGet", key: "accent" };
+  const cached = await request(snapshot);
+  assert.equal(cached.value, "blue");
+  assert.equal(cached.revision, first.changes[0].revision);
+  assert.equal(cached.cache.source, "hotel");
+  assert.equal(cached.cache.validUntil - cached.cache.updatedAt, 3600);
+  assert.equal((await request(snapshot, "bob")).value, null);
+  assert.equal(
+    (await request(snapshot, "alice", 403, { resource: "personal" })).error,
+    "CACHE_DENIED",
+  );
+  await request({ ...snapshot, sql: "hidden" }, "alice", 403);
+  await request(snapshot, "alice", 409, { epoch: 0 });
+  const policyBefore = await rpc("offlinePolicy", {}, "admin");
+  const disabled = await rpc(
+    "setOfflinePolicy",
+    { days: 0, revision: policyBefore.revision },
+    "admin",
+  );
+  assert.equal((await request(snapshot, "alice", 403)).error, "OFFLINE_DISABLED");
+  await rpc("setOfflinePolicy", { days: policyBefore.days, revision: disabled.revision }, "admin");
+  console.log("Account-scoped ordinary cache lease, private exclusion, generation and policy OK");
   await batch([{ ...kv, value: "red" }], "alice", 409);
   await write({ kind: "kvDelete", key: "accent", revision: first.changes[0].revision });
   assert.deepEqual((await request({ kind: "kvList" })).keys, []);

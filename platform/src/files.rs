@@ -423,16 +423,18 @@ async fn publish(
     t.execute("INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,gen_random_uuid())",&[&user,&app,&format!("@file/{file}"),&h]).await?;
     Ok(json!({"id":file,"committed":true}))
 }
+#[path = "file_consent.rs"]
+mod file_consent;
+pub(crate) use file_consent::{consent, login};
+
 pub async fn execute(
     t: &Transaction<'_>,
     disk: &Volume,
-    user: Uuid,
-    app: Uuid,
+    scope: (Uuid, Uuid, i64),
     cmd: &str,
-    v: &Value,
-    epoch: i64,
+    envelope: &Value,
 ) -> Res<Value> {
-    scoped(t, disk, (user, app, epoch), cmd, v, None).await
+    scoped(t, disk, scope, cmd, &envelope["data"], None, login(envelope)).await
 }
 pub(crate) async fn folder(
     t: &Transaction<'_>,
@@ -441,6 +443,7 @@ pub(crate) async fn folder(
     object: Uuid,
     encrypted: bool,
     op: &Value,
+    session: Option<Uuid>,
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     let cmd = op["command"].as_str().ok_or(BAD)?;
@@ -459,7 +462,7 @@ pub(crate) async fn folder(
     } else {
         cmd
     };
-    scoped(t, disk, (user, app, epoch), cmd, op, Some(object)).await
+    scoped(t, disk, (user, app, epoch), cmd, op, Some(object), session).await
 }
 async fn scoped(
     t: &Transaction<'_>,
@@ -468,6 +471,7 @@ async fn scoped(
     cmd: &str,
     v: &Value,
     folder: Option<Uuid>,
+    session: Option<Uuid>,
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     if cmd != "fileList" {
@@ -542,7 +546,9 @@ async fn scoped(
  }
         return Ok(json!({"removed":true}));
     }
-    if !grant(t,user,app,cap).await?&&t.query_opt("SELECT 1 FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3 AND expires>now() FOR SHARE",&[&user,&app,&request]).await?.is_none(){return Err(DENY)}
+    if !grant(t, user, app, cap).await? {
+        file_consent::check(t, scope, request, folder, session, cmd, v).await?;
+    }
     if cmd == "fileBegin" {
         let reply = begin(t, disk, user, app, v, epoch).await?;
         if let Some(object) = folder {
@@ -623,7 +629,7 @@ pub(super) async fn publish_vault_file(
 ) -> Res<()> {
     control::allowed(t, user, Some(app), "fileUpload").await?;
     let row = t.query_opt(
-        "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key,a.request_id
+        "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key
            FROM attachment a JOIN cloud_folder f ON f.file_id=a.id
           WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND f.object_id=$4
             AND a.expected=$5 AND a.epoch=$6 AND a.kind='application/ciphertext'
@@ -631,14 +637,9 @@ pub(super) async fn publish_vault_file(
             AND NOT EXISTS(SELECT 1 FROM encrypted_edition e WHERE e.file_id=a.id)
           FOR UPDATE OF a", &[&file,&user,&app,&object,&checksum,&epoch]
     ).await?.ok_or(MISSING)?;
-    let request: Uuid = row.get(8);
-    if !grant(t, user, app, "open").await?
-        || (!grant(t, user, app, "fileUpload").await?
-            && t.query_opt(
-                "SELECT 1 FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3 AND expires>clock_timestamp() FOR SHARE",
-                &[&user,&app,&request],
-            ).await?.is_none())
-    {
+    // Standalone and clipboard transfers cannot authorize a different
+    // operation that publishes a sealed record and its key wrappers.
+    if !grant(t, user, app, "open").await? || !grant(t, user, app, "fileUpload").await? {
         return Err(DENY);
     }
     publish(t, disk, user, app, &row).await?;

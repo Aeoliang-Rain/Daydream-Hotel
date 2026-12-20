@@ -103,6 +103,7 @@ def build(archive, cli, base):
     run("node", cli, "build", project, cwd=base)
     run("node", cli, "verify", project, cwd=base)
     data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    run("node", Path(__file__).resolve().parent/"check-pulse.mjs", project, cwd=base)
     project = base / "compass"
     data.append(compile_guest(base, "compass", "sample_compass"))
     run("node", cli, "build", project, cwd=base)

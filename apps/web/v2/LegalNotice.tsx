@@ -1,23 +1,14 @@
-import { Button, Checkbox } from "@fluentui/react-components";
+import { Button, Checkbox, Textarea } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
+
+import { summaryOf } from "./legal/statement";
 
 type Notice = { app: string; version: string; text: string; digest: string; summary: string[] };
 
 export async function prepareNotice(app: string, version: string, text: string): Promise<Notice> {
   const base = { app, version, text, digest: "", summary: [] };
-  const summary = text
-    .split("连接酒店前，请了解内容由谁提供")[1]
-    ?.split("完整声明")[0]
-    ?.trim()
-    .split(/\n\s*\n/);
-  if (
-    !summary ||
-    summary.length < 3 ||
-    text.includes("{{") ||
-    text.includes("}}") ||
-    !text.includes("完整声明")
-  )
-    return base;
+  const summary = summaryOf(text);
+  if (!summary.length) return base;
   try {
     const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     return {
@@ -57,6 +48,56 @@ export function snapshot(text: string, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
+// Android WebView may omit the asynchronous Clipboard API entirely.
+// A denied write must remain denied. Use the selection fallback only if absent.
+export async function copyText(text: string, event: { readonly isTrusted: boolean }) {
+  if (!event.isTrusted) throw Error("USER_ACTION_REQUIRED");
+  if (typeof navigator.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const focused = document.activeElement;
+  const selection = document.getSelection();
+  const ranges = Array.from({ length: selection?.rangeCount ?? 0 }, (_, i) =>
+    selection?.getRangeAt(i).cloneRange(),
+  );
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.readOnly = true;
+  field.tabIndex = -1;
+  field.rows = 1;
+  field.cols = 1;
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    if (!document.execCommand("copy")) throw Error("COPY_UNAVAILABLE");
+  } finally {
+    field.remove();
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    selection?.removeAllRanges();
+    for (const range of ranges) if (range) selection?.addRange(range);
+  }
+}
+
+export function ManualCopy({ text }: { text: string }) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  return (
+    <div className="stack">
+      <p aria-live="polite">系统未允许应用直接复制。选中全文后，请长按选中的文字并选择「复制」。</p>
+      <Textarea aria-label="可手动复制的全文" readOnly rows={4} value={text} ref={field} />
+      <Button
+        onClick={() => {
+          field.current?.focus();
+          field.current?.select();
+        }}
+      >
+        选择全文
+      </Button>
+    </div>
+  );
+}
+
 export function LegalNotice({
   notice,
   web,
@@ -70,7 +111,7 @@ export function LegalNotice({
 }) {
   const [view, show] = useState<"summary" | "full" | "exit">("summary");
   const [once, temporary] = useState(false);
-  const [saved, message] = useState("");
+  const [saved, message] = useState<boolean>();
   const title = useRef<HTMLHeadingElement>(null);
   const { text, summary, digest, version, app } = notice;
   useEffect(() => {
@@ -136,12 +177,12 @@ export function LegalNotice({
         {android ? (
           <Button
             appearance="transparent"
-            onClick={async () => {
+            onClick={async (event) => {
               try {
-                await navigator.clipboard.writeText(text);
-                message("已复制全文，可粘贴到本机文档保存。");
+                await copyText(text, event);
+                message(true);
               } catch {
-                message("未能复制，请打开全文，长按选择后保存。");
+                message(false);
               }
             }}
           >
@@ -156,7 +197,8 @@ export function LegalNotice({
           </Button>
         )}
       </div>
-      {saved && <output>{saved}</output>}
+      {saved && <output>已复制全文，可粘贴到本机文档保存。</output>}
+      {saved === false && <ManualCopy text={text} />}
       <p>继续仅表示知悉，酒店和梦境的协议及授权另行选择。</p>
       <Checkbox
         label="仅本次知悉，不保存记录"

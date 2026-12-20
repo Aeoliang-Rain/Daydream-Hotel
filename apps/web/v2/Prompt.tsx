@@ -1,6 +1,7 @@
 import { Button, Field, Select, Textarea } from "@fluentui/react-components";
 import { CopyRegular } from "@fluentui/react-icons";
 import { useRef, useState } from "react";
+import { copyText } from "./LegalNotice";
 
 const guides = {
   traveler: {
@@ -104,18 +105,18 @@ export function Prompt({
     set(guidance(product, version, step, automation, port));
     report("已按当前软件和任务重新生成。");
   }
-  async function copy() {
+  async function copy(event: { readonly isTrusted: boolean }) {
     if (busy) return;
     wait(true);
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text, event);
       report(
         task === -1 ? "已复制。请在 AI 中另述任务。" : "已复制。请在 AI 中说明目标和授权范围。",
       );
     } catch {
       field.current?.focus();
       field.current?.select();
-      report("无法直接写入剪贴板。请手动复制已选中的文字。");
+      report("系统未允许应用直接复制。请在系统菜单中复制已选中的文字。");
     } finally {
       wait(false);
     }

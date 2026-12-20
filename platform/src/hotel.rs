@@ -576,7 +576,7 @@ async fn api(
  "consentUpload" if product=="traveler"=>{
  let app=id(data,"dream")?;
  control::allowed(&t,uid,Some(app),"fileUpload").await?;
- t.execute("INSERT INTO upload_consent(traveler_id,dream_id,request_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&uid,&app,&id(data,"request")?]).await?;
+ files::consent(&t,uid,app,&v).await?;
  json!({"saved":true})},
  "allowProgram" if product=="traveler"=>{
  let app=id(data,"dream")?;
@@ -603,7 +603,9 @@ async fn api(
  json!({"granted":true})},
  "grant"|"revoke" if product=="traveler"=>{
  let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
- if !matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
+ let package_cap=matches!(cap,"localCompute"|"localState"|"mediaPlayback");
+ // Package-specific capabilities can only be granted by allowProgram for a verified digest.
+ if !(matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete") || cmd=="revoke" && package_cap){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
  if cmd=="revoke"{t.query_one("SELECT id FROM dream WHERE id=$1 FOR UPDATE",&[&app]).await?;}
  if cmd=="grant"{
  let package:String=t.query_opt("SELECT current_digest FROM dream WHERE id=$1 AND current_digest IS NOT NULL",&[&app]).await?.ok_or(Fault(409,"UNKNOWN_PACKAGE"))?.get(0);
@@ -613,8 +615,10 @@ async fn api(
  t.execute("DELETE FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&app]).await?;
  t.execute("UPDATE attachment SET cancelled=true WHERE traveler_id=$1 AND dream_id=$2 AND committed IS NULL AND NOT cancelled",&[&uid,&app]).await?;
  }
- if matches!(cap,"open"|"read"|"write"){
+ if package_cap || matches!(cap,"open"|"read"|"write"){
  t.execute("DELETE FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;
+ }
+ if matches!(cap,"open"|"read"|"write"){
  t.execute("DELETE FROM cloud_run WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM connector_consent WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM function_grant WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
@@ -937,7 +941,31 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data).await;
         }
         if cmd == "records" {
-            return records::run(t, uid, app, epoch, &manifest, data).await;
+            let op = &data["operation"];
+            if op["kind"] != "cacheGet" {
+                return records::run(t, uid, app, epoch, &manifest, data).await;
+            }
+            // Explicit per-key snapshot. Never persist a private, shared, or
+            // encrypted record or a query result by way of this operation.
+            let mode = manifest["requirements"]["offline"].as_str().unwrap_or("");
+            if op.as_object().map(|m| m.len()) != Some(2)
+                || !manifest["resources"].as_array().is_some_and(|items| items.iter().any(|r|
+                    r["id"] == data["resource"] && r["kind"] == "database"
+                    && r["location"] == "cloud" && r["classification"] == "ordinary"
+                    && r["access"] == "owner" && r["encrypted"] != true && r["schema"]["kv"] == true
+                )) {
+                return Err(Fault(403,"CACHE_DENIED"));
+            }
+            let config = t.query_one("SELECT offline_days,extract(epoch from statement_timestamp())::bigint FROM hotel_instance WHERE id=$1 FOR SHARE", &[&s.instance]).await?;
+            let at: i64 = config.get(1);
+            let deadline = offline_until(mode, config.get(0), at, row.get(6))
+                .ok_or(Fault(403,"OFFLINE_DISABLED"))?
+                .unwrap_or(at + 3600).min(at + 3600);
+            let mut q = data.clone();
+            q["operation"] = json!({"kind":"kvGet","key":op["key"]});
+            let mut reply = records::run(t, uid, app, epoch, &manifest, &q).await?;
+            reply["cache"] = json!({"source":"hotel","updatedAt":at,"validUntil":deadline});
+            return Ok(reply);
         }
         if protocol == 5
             && let Some(mode) = manifest["requirements"]["offline"].as_str()
@@ -987,7 +1015,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             )
             .await?;
         } else if cmd.starts_with("file") {
-            value = files::execute(t, &s.volume, uid, app, cmd, data, epoch).await?;
+            value = files::execute(t, &s.volume, (uid,app,epoch), cmd, envelope).await?;
         } else {
             let cap = if cmd == "read" { "read" } else { "write" };
             if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}

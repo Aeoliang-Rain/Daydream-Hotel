@@ -264,7 +264,7 @@ export async function compileProject(project, compiler, rustInput) {
                 if (args.namespace === "guest") {
                   demand(
                     args.kind === "import-statement" &&
-                      /^\.\/(?:program|compute|capture|clipboard|members|attachment-access|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
+                      /^\.\/(?:program|compute|capture|clipboard|members|attachment-access|record-cache|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
                         args.path,
                       ),
                     "UNDECLARED_IMPORT",

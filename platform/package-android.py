@@ -7,6 +7,7 @@ from subprocess import run
 from hashlib import sha256
 from urllib.request import urlopen
 import os
+import json
 import sys
 
 product, version, web, output, lib, *options = sys.argv[1:]
@@ -41,6 +42,11 @@ namespace = "org.daydream.nativeapp."
 ns = "{http://schemas.android.com/apk/res/android}"
 ET.register_namespace("android", ns[1:-1])
 assert f'data-product="{product}"' in (Path(web) / "index.html").read_text("utf-8")
+
+notice = json.loads((Path(web) / "notice.json").read_text("utf-8"))
+assert (notice["app"], notice["version"]) == (product, version)
+assert len(notice["summary"]) >= 3 and all(s in notice["text"] for s in notice["summary"])
+assert sha256(notice["text"].encode()).hexdigest() == notice["digest"]
 
 def execute(*args):
     run(args, check=True)
@@ -146,6 +152,7 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
             name = (namespace + short).encode()
             assert name in tree and b"L" + name.replace(b".", b"/") + b";" in dex
         assert archive.testzip() is None
+        assert archive.read("assets/notice.json") == (Path(web) / "notice.json").read_bytes()
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()
         for asset in ("device/worker.js", "device/device.js", "device/device_bg.wasm"):
             assert archive.read("assets/" + asset) == (Path(web) / asset).read_bytes()

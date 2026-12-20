@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bindings } from "./bin/bindings.mjs";
 import { compileProject, verifyProject } from "./bin/daydream.mjs";
+import { recordCache } from "./dist/guest.js";
 import { peers, validPeerManifest } from "./dist/peer.js";
 import { verifyProgram } from "./dist/program.js";
 import { selectSurface, surfaceFailures, windowPolicy } from "./dist/windows.js";
@@ -519,4 +520,16 @@ test("binding generator uses declared actions, keeps audience limits and rejects
     { type: [0] },
   ])
     assert.throws(() => typed.request("scan.begin", { ...input, ...change }), /INVALID_INPUT/);
+});
+
+test("offline snapshot requests cannot supply another account, TTL, generation or writes", () => {
+  assert.deepEqual(recordCache.get("prefs", "accent"), {
+    name: "records.request",
+    version: 1,
+    input: { resource: "prefs", operation: { kind: "cacheGet", key: "accent" } },
+  });
+  assert.deepEqual(recordCache.clear("prefs").input, {
+    resource: "prefs",
+    operation: { kind: "cacheClear" },
+  });
 });

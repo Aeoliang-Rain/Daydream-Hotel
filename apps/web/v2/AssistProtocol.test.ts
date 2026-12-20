@@ -1,7 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { Program } from "../../../platform/sdk/src/program";
-import { type Task, hit, localDisplay, sameGrant, validate, viewState } from "./AssistProtocol";
+import {
+  type Task,
+  hit,
+  localDisplay,
+  pageSpec,
+  pageState,
+  sameGrant,
+  validate,
+  viewState,
+} from "./AssistProtocol";
 const task: Task = {
   id: randomUUID(),
   account: randomUUID(),
@@ -30,7 +39,7 @@ describe("public surface automation", () => {
     expect(() => validate(task, randomUUID())).toThrow();
     expect(() => validate({ ...task, expires: 1 }, task.account)).toThrow();
   });
-  it("only accepts an empty root launch and rejects extra data", () => {
+  it("keeps the root parameter-free and rejects incomplete page requests", () => {
     const open = (input: Task["input"]) => validate({ ...task, kind: "open", input }, task.account);
     open({});
     open({ path: "/", params: {} });
@@ -108,5 +117,106 @@ describe("public surface automation", () => {
       { send: true },
     ])
       expect(() => control({ ...valid, ...patch })).toThrow();
+  });
+});
+
+describe("signed public page opens", () => {
+  const spec = {
+    layer: "main",
+    name: "report.show",
+    version: 1,
+    permission: "navigate",
+    audience: ["ai"],
+    sideEffect: "none",
+    risk: "low",
+    input: { day: "integer" },
+    output: {},
+  };
+  const p = {
+    format: "daydream.dream/1",
+    defaultFrontend: "main",
+    layers: {
+      main: { role: "frontend", kind: "js", requires: {} },
+      worker: { role: "local", kind: "wasm", requires: {} },
+    },
+    resources: [],
+    requirements: { required: [], optional: [] },
+    actions: [
+      spec,
+      {
+        ...spec,
+        name: "detail",
+        layer: "worker",
+        permission: "compute",
+        output: { total: "integer" },
+      },
+    ],
+  } as unknown as Program;
+  const page = {
+    ...task,
+    kind: "open" as const,
+    input: { path: "/report.show", version: 1, params: { day: 1 } },
+  };
+  it("requires the exact public page, version, audience and typed fields", () => {
+    expect(pageSpec(p, page)).toBe(spec);
+    for (const patch of [
+      { version: 2 },
+      { path: "/detail" },
+      { path: "/send" },
+      { path: "/report.show?q" },
+      { path: "//host" },
+      { path: "/report.show/.." },
+      { params: { day: "1" } },
+      { params: { day: 1.5 } },
+      { params: { day: 1, extra: 1 } },
+      { action: "send" },
+      { params: { day: 1, key: "hidden" } },
+      { params: { day: "dhr1_secret" } },
+    ]) {
+      expect(() => pageSpec(p, { ...page, input: { ...page.input, ...patch } })).toThrow();
+    }
+    for (const patch of [
+      { audience: ["dream"] },
+      { audience: ["ai", "dream"] },
+      { output: { id: "string" } },
+      { sideEffect: "write" },
+      { risk: "high" },
+    ]) {
+      expect(() =>
+        pageSpec({ ...p, actions: [{ ...p.actions[0], ...patch }] } as Program, page),
+      ).toThrow();
+    }
+    expect(() =>
+      pageSpec(
+        {
+          ...p,
+          actions: p.actions.map((a) => (a.layer === "worker" ? { ...a, sideEffect: "write" } : a)),
+        },
+        page,
+      ),
+    ).toThrow();
+    for (const patch of [
+      { services: [{}] },
+      { requires: { worker: 1 } },
+      { allow: ["detail"] },
+      { imports: ["detail"] },
+    ]) {
+      expect(() =>
+        pageSpec(
+          { ...p, layers: { ...p.layers, main: { ...p.layers.main, ...patch } } } as Program,
+          page,
+        ),
+      ).toThrow();
+    }
+  });
+  it("only accepts a replacement state, not a transition or return channel", () => {
+    expect(pageState({ state: { report: 1 } })).toEqual({ report: 1 });
+    for (const reply of [
+      {},
+      { state: {}, value: {} },
+      { state: {}, call: { name: "send" } },
+      { state: {}, invoke: "send" },
+    ])
+      expect(() => pageState(reply)).toThrow();
   });
 });

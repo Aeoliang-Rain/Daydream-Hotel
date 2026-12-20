@@ -23,11 +23,15 @@ export function receive(
   },
   state: State,
 ) {
+  if (
+    (name === "capture.result" || name === "capture.ended") &&
+    (!state.session || state.session !== value.session)
+  )
+    return {};
   if (value.error) return { state: { ...state, note: value.error } };
   if (name === "capture.process")
     return { state: { session: value.session, packets: 0, size: 0, total: 0, note: "正在测量" } };
-  if (name === "capture.result" && state.session === value.session)
-    return { state: { ...state, ...value.result } };
+  if (name === "capture.result") return { state: { ...state, ...value.result } };
   if (name === "capture.ended" || name === "capture.stop")
     return { state: { ...state, session: "", note: "已停止" } };
   return {};

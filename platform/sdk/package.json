@@ -11,6 +11,7 @@
     "automation.openapi.json",
     "automation.md",
     "peer.md",
+    "react.md",
     "push.md",
     "clipboard.md",
     "location.md",
@@ -19,12 +20,17 @@
     "attachment-access.md",
     "read-own.md",
     "verification.md",
+    "record-cache.md",
     "capture.md"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
     },
     "./guest": {
       "types": "./dist/guest.d.ts",

@@ -27,7 +27,7 @@ android {
 }
 tasks.register('verifyAssets') {
     doLast {
-        if (!file("../../../apps/web/v2/dist/$product/index.html").isFile() || !file('src/main/jniLibs/arm64-v8a/libdaydream_native.so').isFile())
+        if (!file("../../../apps/web/v2/dist/$product/notice.json").isFile() || !file("../../../apps/web/v2/dist/$product/index.html").isFile() || !file('src/main/jniLibs/arm64-v8a/libdaydream_native.so').isFile())
             throw new GradleException('Missing host or web assets')
     }
 }

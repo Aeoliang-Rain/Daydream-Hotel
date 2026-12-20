@@ -581,6 +581,7 @@ pub(crate) async fn run(
             object,
             db["encrypted"] == true,
             op,
+            files::login(auth),
         )
         .await?
     } else {

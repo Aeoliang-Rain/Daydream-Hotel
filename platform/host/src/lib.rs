@@ -1028,7 +1028,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if s.product == "traveler"
         && matches!(
             body["command"].as_str(),
-            Some("offlineStatus" | "removeDownload")
+            Some("offlineStatus" | "removeDownload" | "clearCloudSnapshot")
         )
     {
         let cmd = body["command"].as_str().ok_or_else(bad)?.to_string();
@@ -1175,6 +1175,22 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if body["data"].get("pairedReader").is_some() {
         return Err(fail(StatusCode::FORBIDDEN,"AUTOMATION_DENIED"));
     }
+    #[cfg(any(windows, target_os = "android"))]
+    let snapshot = s.product == "traveler" && cmd == "records"
+        && body["data"]["operation"]["kind"] == "cacheGet";
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler" && cmd == "records" {
+        let q = &body["data"];
+        let kind = &q["operation"]["kind"];
+        if kind == "cacheClear" || (snapshot && c.disconnected) {
+            let value = profiles::offline::record_cache::read(&c.binding, q.clone(), None).await?;
+            return Ok(with_connection(c.disconnected, Json(value).into_response()));
+        }
+        if kind == "commit" {
+            // A write with an unknown outcome must not leave a stale snapshot.
+            profiles::offline::record_cache::invalidate(&c.binding, q).await?;
+        }
+    }
     let reconnect = cmd == "me" && body["data"]["reconnect"] == true;
     let mut request = c.http.post(format!("{}/client/rpc", c.entry));
     if let Some(session) = &c.privacy {
@@ -1199,11 +1215,15 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             Err(e)
                 if s.product == "traveler"
                     && !reconnect
-                    && matches!(cmd, "check" | "me" | "open" | "catalog")
+                    && (snapshot || matches!(cmd, "check" | "me" | "open" | "catalog"))
                     && (e.is_connect() || e.is_timeout())
                     && c.binding.can_disconnect() =>
             {
                 c.disconnected = true;
+                if snapshot {
+                    let cached = profiles::offline::record_cache::read(&c.binding, body["data"].clone(), None).await?;
+                    return Ok(with_connection(true, Json(cached).into_response()));
+                }
                 None
             }
             Err(_) => return Err(upstream()),
@@ -1230,6 +1250,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         return Err(upstream());
     }
     let from_server = reply.is_some();
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler" && from_server
+        && ((cmd == "records" && (!status.is_success() || body["data"]["operation"]["kind"] == "kvGet"))
+            || (cmd == "revoke" && body["data"]["cap"] == "read")) {
+        profiles::offline::record_cache::invalidate(&c.binding, &body["data"]).await?;
+    }
     let mut value = match reply {
         Some(reply) => parse(reply).await?,
         #[cfg(any(windows, target_os = "android"))]
@@ -1240,6 +1266,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if s.product == "traveler" {
         #[cfg(any(windows, target_os = "android"))]
         if from_server && status.is_success() {
+            if snapshot {
+                value = profiles::offline::record_cache::read(&c.binding, body["data"].clone(), Some(value)).await?;
+            }
             if cmd == "open" && let Some(vault) = c.binding.vault() {
                 vault.review_open(&body["data"], &value)
                     .map_err(|e| fail(StatusCode::CONFLICT, e))?;
@@ -1248,9 +1277,6 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 let summary =
                     profiles::offline::download(&c.binding, body["data"].clone(), value).await?;
                 return Ok(Json(summary).into_response());
-            }
-            if cmd == "revoke" && body["data"]["cap"] == "open" {
-                profiles::offline::denied(&c.binding, &body["data"]).await?;
             }
             if cmd == "check"
                 && body["data"]["validationOnly"] == true
@@ -1288,6 +1314,21 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .accepted(cmd, &body["data"], &mut value)
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if from_server && cmd == "revoke" && device_runtime::closes_run(&body["data"]["cap"]) {
+                let app = body["data"]["dream"].as_str()
+                    .and_then(|s| s.parse::<uuid::Uuid>().ok()).ok_or_else(bad)?;
+                c.network.withdraw(Some(app));
+                #[cfg(windows)]
+                {
+                    c.automation.deck.stop(&app.to_string());
+                    if let Some(surfaces) = c.surfaces.as_mut() {
+                        surfaces.close(app);
+                    }
+                }
+                // Stop the live execution above before attempting disk cleanup.
+                profiles::offline::denied(&c.binding, &json!({"dream":app.to_string()})).await?;
             }
             #[cfg(any(windows, target_os = "android"))]
             if from_server && cmd == "legalWithdraw" {
