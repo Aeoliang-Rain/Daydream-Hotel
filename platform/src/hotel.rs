@@ -368,6 +368,7 @@ async fn api(
             | "setMembership"
             | "decideAccess"
             | "requestAccess"
+            | "setBuildPolicy"
             | "forgeMode"
             | "decideForge"
             | "setOfflinePolicy"
@@ -408,6 +409,11 @@ async fn api(
    };
    if let Some(site)=&s.sources.extra { out["publicGitOrigin"]=json!(site); }
    out
+ },
+ "buildPolicy" if studio||operator=>builder::rust::policy(&t,uid,None).await?,
+ "setBuildPolicy" if operator=>{
+   if v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+   builder::rust::policy(&t,uid,Some(data)).await?
  },
  "forgeMode"|"decideForge" if operator=>{
    let at=v["authenticated"].as_u64().ok_or(Fault(403,"REAUTH_REQUIRED"))?;
@@ -670,6 +676,7 @@ async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,publicat
  let verified=t.query_opt("SELECT e.sdk,(SELECT protocol_rules FROM hotel_instance) FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND NOT operator_hold AND status='verified'",&[&dream,&h]).await?.ok_or(Fault(409,"BUILD_REQUIRED"))?;
  protocol_policy::check(s,verified.get(1),verified.get(0))?;
  let manifest=builder::verify(t,s.trusted.as_deref(),s.instance,dream,h).await?;
+ builder::rust::publication(t,dream,h,&manifest).await?;
  dream_identity::check(s,t,uid,dream,target.get(2),None,Some(h)).await?;
  if !joint && manifest["dataMigrations"].as_array().is_some_and(|items| !items.is_empty()){
     let current=studio_data::current_schema(t,dream).await?;
@@ -781,6 +788,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
     let mut offline = None;
+    let mut local_compute = false;
     if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
@@ -793,6 +801,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
         if protocol == 5 {
             for cap in program::features(&manifest) {
+                local_compute |= cap == "localCompute";
                 control::allowed(t, uid, Some(app), cap).await?;
                 if t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&h,&cap]).await?.is_none(){
                     return Err(Fault(403,"CONSENT_REQUIRED"))
@@ -937,6 +946,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
     }
     let mut response = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value});
+    if matches!(cmd, "check" | "open") && protocol == 5 && local_compute {
+        response["computeLimits"] = control::compute_limits(t, uid, app).await?;
+    }
     if cmd=="open" && protocol==5 && data["download"]!=true && response["result"]["resources"].as_array().is_some_and(|r| r.iter().any(|v|v["classification"]=="private" && v["location"]=="local")){
         response["privacyCorrections"]=privacy::reviews::local(t,app,h).await?;
     }

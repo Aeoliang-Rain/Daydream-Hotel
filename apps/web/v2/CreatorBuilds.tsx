@@ -7,6 +7,7 @@ import {
 } from "@fluentui/react-icons";
 import { useEffect, useRef, useState } from "react";
 import { developer } from "../../../platform/sdk/src/developer";
+import { BuilderHint, Recipe, buildIssue } from "./BuildPolicy";
 import { CreatorIdentity } from "./CreatorIdentity";
 import { CreatorRelease, type Job } from "./CreatorRelease";
 import { type Current, type Run, dev, isRevision, sourceLabel } from "./CreatorSource";
@@ -179,6 +180,7 @@ export function CreatorBuilds({
       <section className="creatorBuildForm stack">
         <div>
           <h2>源码与构建</h2>
+          <BuilderHint />
           <p>
             <bdi>{sourceLabel(source)}</bdi>
           </p>
@@ -281,7 +283,11 @@ export function CreatorBuilds({
                       {j.until_time && !j.revoked && (
                         <p>兼容截止 · {new Date(j.until_time).toLocaleString()}</p>
                       )}
-                      {statuses[j.status]?.[1] && <p>{statuses[j.status]?.[1]}</p>}
+                      {j.failure && <code>{j.failure}</code>}
+                      {(buildIssue(j.failure) || statuses[j.status]?.[1]) && (
+                        <p>{buildIssue(j.failure) || statuses[j.status]?.[1]}</p>
+                      )}
+                      <Recipe job={j} />
                       {!!j.attempt && (
                         <p>
                           第 {j.attempt} 次尝试

@@ -6,10 +6,14 @@ import {
 } from "../../../platform/sdk/src/capture";
 import type { Invocation, Program } from "../../../platform/sdk/src/program";
 
-export type Intent = Pick<CaptureDeclaration, "device" | "background" | "purpose">;
+export type Intent = Pick<CaptureDeclaration, "device" | "background" | "purpose" | "processor">;
 type Decision = { allowed: boolean; automaticDevice?: boolean };
 export type CaptureEvent =
   | { name: "capture.chunk"; value: CapturePacket }
+  | {
+      name: "capture.result";
+      value: Pick<CapturePacket, "session" | "device" | "sequence"> & { result: unknown };
+    }
   | { name: "capture.ended"; value: { session: string; device: Device; reason: string } };
 // Some Android WebViews accept the default video settings and then stop
 // before the first packet. Choose the supported WebM encoder up front.
@@ -33,6 +37,10 @@ export interface CaptureDriver {
   foreground(): boolean;
   available(intent: Intent): boolean;
   verify(intent: Intent, signal: AbortSignal): Promise<Decision>;
+  prepare?(
+    intent: Intent,
+    signal: AbortSignal,
+  ): Promise<(chunk: CapturePacket) => Promise<unknown>>;
   request(intent: Intent, automatic: boolean, signal: AbortSignal): Promise<MediaStream>;
   record(device: Device, s: MediaStream): MediaRecorder;
   indicator(intent: Intent, track: MediaStreamTrack, stop: () => void): () => void;
@@ -158,6 +166,9 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
       // capture always needs the system chooser in a fresh user gesture.
       slot.automatic =
         check.automaticDevice === true && !intent.background && intent.device !== "screen";
+      const process = intent.processor ? await driver.prepare?.(intent, signal) : undefined;
+      if (intent.processor && !process) fault("NATIVE_REQUIRED");
+      if (signal.aborted || !valid() || !driver.foreground()) fault("CAPTURE_STOPPED");
       const media = await driver.request(intent, slot.automatic, signal);
       if (!alive() || !driver.visible() || signal.aborted) {
         close(media);
@@ -191,27 +202,32 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
           .then(async () => {
             if (signal.aborted) return;
             const bytes = new Uint8Array(await data.arrayBuffer());
-            for (let i = 0; i < bytes.length; i += 12288) {
+            const chunk = process ? 9216 : 12288;
+            for (let i = 0; i < bytes.length; i += chunk) {
               refresh();
               await review;
               if (!valid()) return;
-              const bytesBase64 = btoa(String.fromCharCode(...bytes.subarray(i, i + 12288)));
-              await driver.deliver(
-                {
-                  name: "capture.chunk",
-                  value: {
-                    session,
-                    device: intent.device,
-                    sequence: sequence++,
-                    mime: writer.mimeType,
-                    bytesBase64,
+              const packet = {
+                session,
+                device: intent.device,
+                sequence: sequence++,
+                mime: writer.mimeType,
+                bytesBase64: btoa(String.fromCharCode(...bytes.subarray(i, i + chunk))),
+              };
+              if (process) {
+                const result = await process(packet);
+                if (!valid()) return;
+                await driver.deliver(
+                  {
+                    name: "capture.result",
+                    value: { session, device: intent.device, sequence: packet.sequence, result },
                   },
-                },
-                valid,
-              );
+                  valid,
+                );
+              } else await driver.deliver({ name: "capture.chunk", value: packet }, valid);
             }
           })
-          .catch(() => stop("CAPTURE_OVERFLOW"))
+          .catch((e) => stop(process ? reason(e) : "CAPTURE_OVERFLOW"))
           .finally(() => {
             pending -= data.size;
           });
@@ -249,9 +265,15 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
       Object.keys(input).some((k) => k !== "device" && k !== "background")
     )
       fault("UNDECLARED_OPERATION");
+    if (
+      (call.name === "capture.process" && !declaration.processor) ||
+      (call.name === "capture.start" && declaration.processor)
+    )
+      fault("UNDECLARED_OPERATION");
     const intent = {
       ...captureScope(declaration.device, input.background),
       purpose: declaration.purpose,
+      ...(declaration.processor ? { processor: declaration.processor } : {}),
     };
     if (call.name === "capture.status") {
       if (!driver.available(intent)) return { supported: false };
@@ -261,7 +283,11 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
         active: jobs.get(intent.device)?.started === true,
       };
     }
-    if (call.name !== "capture.start" || !gesture || !driver.foreground())
+    if (
+      (call.name !== "capture.start" && call.name !== "capture.process") ||
+      !gesture ||
+      !driver.foreground()
+    )
       fault("FOREGROUND_REQUIRED");
     if (!driver.available(intent)) fault("DEVICE_UNAVAILABLE");
     return start(intent);

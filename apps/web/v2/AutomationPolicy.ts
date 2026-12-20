@@ -32,6 +32,7 @@ export type Scope = {
   active: string | null;
 };
 export type Tool = {
+  selectedAtLogin?: boolean;
   pendingRead?: string;
   id: string;
   caller: string;
@@ -46,6 +47,7 @@ export type ListingState = {
   history: History[];
 };
 export type Inspector = {
+  microphone?: string | null;
   resources?: { location?: string; id: string; label: string; classification: string }[] | null;
   epoch: number;
   actions: Command[];
@@ -64,6 +66,7 @@ export function targetFields(d: Listing) {
   return { dream: d.id, digest: d.digest, version: d.version };
 }
 export const scopeLinks = {
+  requestMicrophone: "仅检查前台麦克风并提醒本人操作。工具无法开启录音或取得音频。",
   open: "按现有权限打开或聚焦。不会增加权限。",
   read: "读取公开文字与控件标签。不会返回输入内容。",
   control: "点击公开按钮或请求填入草稿。填入前由你逐次确认。",
@@ -104,6 +107,11 @@ export function authorization(s: Selection) {
     throw Error("RATE");
   if (duration === "timed" && (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440))
     throw Error("MINUTES");
+  if (
+    views.includes("requestMicrophone") &&
+    (!info.microphone || s.object || args.size || views.length !== 1 || duration !== "once")
+  )
+    throw Error("MICROPHONE");
   if (s.object) {
     const o = s.object;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -148,6 +156,7 @@ export function authorization(s: Selection) {
   };
 }
 export const feedback: Record<string, string> = {
+  MICROPHONE: "前台录音申请须单独授权一次，请取消其他范围。",
   ARGS: "请核对参数的字段、类型与长度。不要输入凭据或秘密信息。",
   RATE: "请设置每分钟 1 至 60 次。",
   MINUTES: "请输入 1 至 1440 分钟。",

@@ -248,8 +248,8 @@ impl Access {
 }
 
 mod candidate;
-pub(super) const INCOMPATIBLE: Fault = Fault(409, "DATA_MIGRATION_REQUIRED");
-pub(super) fn compatible(m: &Value, schema: i32) -> bool {
+pub(crate) const INCOMPATIBLE: Fault = Fault(409, "DATA_MIGRATION_REQUIRED");
+pub(crate) fn compatible(m: &Value, schema: i32) -> bool {
     m["dataMigrations"]
         .as_array()
         .is_none_or(|items| items.is_empty() || items.iter().any(|rule| rule["to"] == schema))

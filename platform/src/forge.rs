@@ -310,7 +310,7 @@ impl Forge {
         if raw.len() > program::MAX || obj["size"].as_u64() != Some(raw.len() as u64) {
             return Err(invalid());
         }
-        let manifest = builder::compile(&raw)?;
+        let manifest = builder::compile_source(&raw)?;
         let live = self.inspect(&view.source, view.owner, false).await?;
         if live.name != view.name
             || live.private != view.private
@@ -679,7 +679,6 @@ impl Forge {
         let snapshot = entry.snapshot.as_ref().ok_or_else(denied)?;
         if expected.owner != uid
             || !expected.matches(snapshot)
-            || program::package_digest(&snapshot.manifest)? != h
         {
             return Err(stale());
         }

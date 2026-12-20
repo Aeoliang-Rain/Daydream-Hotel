@@ -514,7 +514,7 @@ impl Vault {
         for key in ["verifiedAt", "validUntil", "revision"] {
             saved["offline"][key] = response["offline"][key].clone();
         }
-        for key in ["state", "deadline", "target"] {
+        for key in ["state", "deadline", "target", "computeLimits"] {
             saved[key] = response[key].clone();
         }
         self.save(&name, saved)
@@ -593,7 +593,20 @@ fn permissions(v: &Value) -> Vec<&'static str> {
     }
     p
 }
+#[path = "attachments.rs"]
+mod attachments;
 impl device_runtime::Journal for Vault {
+    fn read_file(&self, key: &str) -> Result<(Value, Vec<u8>)> {
+        self.read_folder_file(key)
+    }
+    fn replace_file(
+        &self,
+        key: &str,
+        previous: Option<&str>,
+        next: Option<(&Value, &[u8])>,
+    ) -> Result<()> {
+        self.replace_folder_file(key, previous, next)
+    }
     fn read(&self, key: &str) -> Result<(u64, Value)> {
         let Some(v) = self.load(&format!("db-{key}"))? else {
             return Ok((0, json!({})));
@@ -713,7 +726,7 @@ pub(crate) async fn refresh(binding: &Binding, request: &Value, response: &Value
         return Ok(());
     };
     let mut summary = json!({});
-    for k in ["state", "deadline", "target", "epoch", "offline"] {
+    for k in ["state", "deadline", "target", "epoch", "offline", "computeLimits"] {
         summary[k] = response[k].clone();
     }
     let req = request.clone();

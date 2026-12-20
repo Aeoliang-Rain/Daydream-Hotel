@@ -18,8 +18,14 @@ import {
 import { ObjectDescription, ObjectSelector } from "./ObjectSelector";
 import { post, rpc, windowsClient } from "./connection";
 import "./AutomationPanel.css";
-type Operation = "revoke" | "pause" | "cancel" | "resume";
-const operations = { revoke: "撤销", pause: "暂停", resume: "恢复", cancel: "中止当前请求" };
+type Operation = "changeObject" | "revoke" | "pause" | "cancel" | "resume";
+const operations = {
+  changeObject: "更换对象",
+  revoke: "撤销",
+  pause: "暂停",
+  resume: "恢复",
+  cancel: "中止当前请求",
+};
 const term = {
   once: "单次请求（十分钟内）",
   timed: "限时",
@@ -287,21 +293,26 @@ function Approval({
                 <p>
                   只有没有私有资源与额外能力的纯展示梦境可供读取和操作。界面输入经本人确认后只填入草稿，随后停止自动化读取。
                 </p>
-                {(Object.keys(scopeLinks) as View[]).map((v) => (
-                  <div key={v}>
-                    <Checkbox
-                      checked={scope.views.includes(v)}
-                      label={`${viewLabel(v)}　${scopeLinks[v]}`}
-                      onChange={(_, d) =>
-                        patch({
-                          views: d.checked
-                            ? [...scope.views, v]
-                            : scope.views.filter((x) => x !== v),
-                        })
-                      }
-                    />
-                  </div>
-                ))}
+                {(Object.keys(scopeLinks) as View[])
+                  .filter(
+                    (v) =>
+                      v !== "requestMicrophone" || (tool.selectedAtLogin && scope.info.microphone),
+                  )
+                  .map((v) => (
+                    <div key={v}>
+                      <Checkbox
+                        checked={scope.views.includes(v)}
+                        label={`${viewLabel(v)}　${scopeLinks[v]}${v === "requestMicrophone" ? ` 用途 · ${scope.info.microphone}` : ""}`}
+                        onChange={(_, d) =>
+                          patch({
+                            views: d.checked
+                              ? [...scope.views, v]
+                              : scope.views.filter((x) => x !== v),
+                          })
+                        }
+                      />
+                    </div>
+                  ))}
               </fieldset>
               <Field label="授权期限">
                 <Select
@@ -432,6 +443,7 @@ export function AutomationPanel({ account }: { account: Account }) {
       if (response?.ok !== true) throw Error("REJECTED");
       report(`已处理请求 · ${operations[op]}。`);
       if (op === "revoke") heading.current?.focus();
+      window.dispatchEvent(new Event("hotel-login-tool"));
     } catch (e) {
       report(reason(e));
     } finally {
@@ -467,7 +479,9 @@ export function AutomationPanel({ account }: { account: Account }) {
           key={active.id}
           tool={active}
           persistent={
-            !!state?.persistent && state.tools.filter((t) => t.approval?.persistent).length < 2
+            !active.selectedAtLogin &&
+            !!state?.persistent &&
+            state.tools.filter((t) => t.approval?.persistent).length < 2
           }
           items={items}
           report={report}
@@ -486,6 +500,7 @@ export function AutomationPanel({ account }: { account: Account }) {
           <section className="automationTool" key={tool.id}>
             <h3>
               <bdi>{label(tool.caller)}</bdi> · {tool.id.slice(-8)}
+              {tool.selectedAtLogin && " · 本次登录已选"}
             </h3>
             <p>
               {g ? (g.paused ? "已暂停" : g.active ? "正在执行" : "已授权") : "等待核对"} · 剩余{" "}
@@ -498,6 +513,11 @@ export function AutomationPanel({ account }: { account: Account }) {
                   {g.digest.slice(0, 12)}…
                 </p>
                 {g.object && <ObjectDescription item={g.object} />}
+                {tool.selectedAtLogin && g.object && !g.active && !g.paused && (
+                  <Button disabled={busy} onClick={() => void apply(tool, "changeObject")}>
+                    结束当前授权，重新选择范围
+                  </Button>
+                )}
                 {tool.pendingRead && (
                   <Button
                     appearance="primary"

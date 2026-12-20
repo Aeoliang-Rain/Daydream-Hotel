@@ -41,3 +41,27 @@ export function interact(id: string, state: { session?: string }) {
 - `FOREGROUND_REQUIRED` 表示需回到前台主动发起，`CAPTURE_DECLINED` 表示旅者取消，`DEVICE_PERMISSION_DENIED` 表示系统或浏览器拒绝。确认超时、设备结束、策略撤销或积压超过 1 MiB 时终止会话。
 
 酒店只核对设备类别、前端与前后台范围。客户端不向酒店传输录音、画面或设备名称。梦境如需保存、上传或转发媒体，须单独处理数据披露、隐私声明和相应授权。
+
+## 将采集交给本机模块
+
+`platform/examples/pulse` 演示有序音频处理。示例模块检查序号、累计编码字节数，不做语音识别。仅在支持相应采集接口的已安装客户端上使用。独立 Web 服务无法代替旅者的设备接收原始媒体。
+
+```json
+{
+  "layer": "main",
+  "device": "microphone",
+  "background": false,
+  "purpose": "前台测量麦克风编码流量，不保存录音",
+  "processor": {
+    "layer": "meter",
+    "action": "meter.packet",
+    "purpose": "在本机校验音频片段顺序并累计字节数"
+  }
+}
+```
+
+前端在 `requires` 中指定 `meter` 接口版本，在 `allow` 中列出 `meter.packet`。接收方必须是当前包的本地 WASM 层。使用版本 1、`permission: "compute"`、`risk: "low"`、`audience: ["ui"]` 的动作，输入限定为 `{ mime: "string", sequence: "integer", bytesBase64: "string" }`。带本地持久化状态要求的包不能使用此通路。
+
+旅者主动开始时调用 `capture.process("microphone")`。宿主按签名声明选择处理器，不能在调用时更换。每个会话独立占用计算额度，逐段处理。前端收到 `capture.result`，其中 `value` 含 `session`、`device`、`sequence` 和模块声明的输出 `result`。前端不会同时收到 `capture.chunk`。同一声明不能改用 `capture.start` 取得原始媒体。未声明处理器时也不能调用 `capture.process`。
+
+请将输出限制在任务所需的最小范围。模块生成的文字和其他结果仍可能包含个人信息，须按实际内容与去向披露。重新开始需要新的用户操作。不可在处理失败时自动改用前端接收原始片段。

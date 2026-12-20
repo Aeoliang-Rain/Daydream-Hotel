@@ -240,7 +240,7 @@ impl Sources {
             hash: row.get(4),
         };
         let raw = self.read(&proof.source, &proof.revision).await?;
-        if digest(&raw) != proof.hash || program::package_digest(&compile(&raw)?)? != proof.digest {
+        if digest(&raw) != proof.hash {
             return Err(CHANGED);
         }
         Ok(Some(proof))

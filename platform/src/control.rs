@@ -5,7 +5,7 @@ mod delegation;
 mod directory;
 use crate::hotel::id;
 use crate::policy::{Principal, Rule, Subject};
-pub(crate) use budget::{Unit, check_upload, enforce, runtime};
+pub(crate) use budget::{Unit, check_upload, compute_limits, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;

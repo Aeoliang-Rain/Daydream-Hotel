@@ -107,32 +107,36 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
         "frontendDigest":hash(a.key.as_bytes()),"local":"酒店内置存储服务","localDigest":"daydream-owner-objects/1",
         "mode":a.args["mode"]
     });
-    let (store, ask, remembered) = {
+    let (store, ask, remembered, automatic) = {
         let mut lock = s.connection.lock().await;
         let c = lock.as_mut().ok_or_else(stale)?;
         valid(c, a)?;
         let store = c.binding.vault().ok_or_else(stale)?;
         let private = grant["resource"]["classification"] == "private";
-        // This tool paired *after* login. A preapproval for the local
-        // application cannot be inherited by a newly paired reader.
+        // Only the exact connection displayed at sign-in may use the
+        // session's local choice. A post-login pairing never inherits it.
+        let automatic =
+            private && c.automation.proof(&a.key).is_some() && c.choices.allows_private();
         let remembered = private
             && !c.automation.session_reads.contains(&a.key)
             && store.already_allowed(&scope).map_err(|_| denied())?;
-        let ask = if private && !remembered && !c.automation.session_reads.contains(&a.key) {
-            let (tx, rx) = oneshot::channel();
-            c.automation.pending_reads.insert(
-                a.key.clone(),
-                Pending {
-                    id: id(),
-                    until: a.until,
-                    start: tx,
-                },
-            );
-            Some(rx)
-        } else {
-            None
-        };
-        (store, ask, remembered)
+        let ask =
+            if private && !automatic && !remembered && !c.automation.session_reads.contains(&a.key)
+            {
+                let (tx, rx) = oneshot::channel();
+                c.automation.pending_reads.insert(
+                    a.key.clone(),
+                    Pending {
+                        id: id(),
+                        until: a.until,
+                        start: tx,
+                    },
+                );
+                Some(rx)
+            } else {
+                None
+            };
+        (store, ask, remembered, automatic)
     };
     let decision = if let Some(request) = ask {
         tokio::time::timeout_at(a.until.into(), request)
@@ -163,6 +167,9 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(stale)?;
     valid(c, a)?;
+    if automatic && !c.choices.allows_private() {
+        return Err(stale());
+    }
     if remembered && !store.already_allowed(&scope).map_err(|_| denied())? {
         return Err(stale());
     }
@@ -188,6 +195,9 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
     let lock = s.connection.lock().await;
     let c = lock.as_ref().ok_or_else(stale)?;
     valid(c, a)?;
+    if automatic && !c.choices.allows_private() {
+        return Err(stale());
+    }
     if (remembered || decision == 3) && !store.already_allowed(&scope).map_err(|_| denied())? {
         return Err(stale());
     }

@@ -11,6 +11,7 @@ const scopes = {
   send: "为此会话申请发送权限。每次发送仍需你确认。",
 };
 const titles = {
+  storage: "旅者文件与记录",
   pick: "选择本机附件",
   preview: "受保护的附件",
   export: "确认导出明文副本",
@@ -87,18 +88,28 @@ function ProtectedPanel({
   const target = "session" in p ? p.session : null;
   const close = () => answer(null);
   const info =
-    p.kind === "preview" || p.kind === "verify" || p.kind === "recovery" || p.kind === "show";
+    (p.kind === "storage" && p.action === "preview") ||
+    p.kind === "preview" ||
+    p.kind === "verify" ||
+    p.kind === "recovery" ||
+    p.kind === "show";
   const label = info
     ? "完成"
-    : p.kind === "export"
-      ? "导出明文"
-      : p.kind === "authorize"
-        ? "授权五分钟"
-        : p.kind === "retract"
-          ? "确认撤回"
-          : p.kind === "retry"
-            ? "重试发送"
-            : "加密并发送";
+    : p.kind === "storage"
+      ? p.action === "share"
+        ? "同步到可信设备"
+        : p.action === "remove"
+          ? "删除"
+          : "保存文件"
+      : p.kind === "export"
+        ? "导出明文"
+        : p.kind === "authorize"
+          ? "授权五分钟"
+          : p.kind === "retract"
+            ? "确认撤回"
+            : p.kind === "retry"
+              ? "重试发送"
+              : "加密并发送";
   const modal = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = modal.current;
@@ -127,6 +138,41 @@ function ProtectedPanel({
             白日梦酒店 · {account.name} · {entry.title} {entry.version}
           </p>
           {target && <p>会话 {target}</p>}
+          {p.kind === "storage" && (
+            <>
+              <p>
+                {p.resource.location === "local" ? "仅此设备" : "酒店同步"} ·{" "}
+                <bdi>{p.resource.label}</bdi>
+              </p>
+              {p.action === "pick" && (
+                <Field label="选择要保存的文件" hint="最多 16 MiB，含基础缩略图。">
+                  <input type="file" onChange={(_) => pick(_.currentTarget.files?.[0])} />
+                </Field>
+              )}
+              {p.action === "preview" && (
+                <>
+                  <p>
+                    <bdi>{p.file.name}</bdi> · {p.file.bytes} 字节
+                  </p>
+                  <PrivatePreview file={p.file} />
+                </>
+              )}
+              {(p.action === "share" || p.action === "remove") && (
+                <>
+                  <p>
+                    对象 {p.object}
+                    <br />
+                    版本 {p.revision}
+                  </p>
+                  <p>
+                    {p.action === "share"
+                      ? "将这个版本的读取权限补发给此旅者当前的可信设备。已保存的副本无法远程收回。"
+                      : "删除此对象后可能无法通过回档找回。其他设备已保存的副本不会随之删除。"}
+                  </p>
+                </>
+              )}
+            </>
+          )}
           {p.kind === "authorize" && (
             <>
               <p>
@@ -230,11 +276,13 @@ function ProtectedPanel({
           <Button
             appearance="primary"
             disabled={
+              (p.kind === "storage" && p.action === "pick" && !selected) ||
               (p.kind === "pick" && !selected) ||
               (p.kind === "authorize" && !room) ||
               (p.kind === "compose" && !text.trim())
             }
             onClick={() => {
+              if (p.kind === "storage" && p.action === "pick" && selected) p.choose(selected);
               if (p.kind === "pick" && selected) p.select(selected);
               answer(p.kind === "authorize" ? room : p.kind === "compose" ? text : "confirmed");
             }}

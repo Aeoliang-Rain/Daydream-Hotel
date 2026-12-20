@@ -762,8 +762,11 @@ pub async fn restore(
     let tx = &v.tx;
     pg(tx.batch_execute("SET CONSTRAINTS ALL DEFERRED").await)?;
     if v.name == "hotel" {
+        // COPY replays existing device identities. Their trust transitions
+        // are already reflected in traveler.secure_revision. Keep all three
+        // trigger changes transactional so a failed restore leaves them on.
         pg(tx
-            .batch_execute("ALTER TABLE journal DISABLE TRIGGER journal_sizes;ALTER TABLE traveler DISABLE TRIGGER recovery_profiles")
+            .batch_execute("ALTER TABLE journal DISABLE TRIGGER journal_sizes;ALTER TABLE traveler DISABLE TRIGGER recovery_profiles; ALTER TABLE device_identity DISABLE TRIGGER secure_device_change")
             .await)?;
     }
     let mut done = BTreeSet::new();
@@ -804,7 +807,7 @@ pub async fn restore(
             .await)?;
     }
     if v.name == "hotel" {
-        pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; ALTER TABLE traveler ENABLE TRIGGER recovery_profiles; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
+        pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; ALTER TABLE traveler ENABLE TRIGGER recovery_profiles; ALTER TABLE device_identity ENABLE TRIGGER secure_device_change; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
       UPDATE attachment SET cancelled=true WHERE committed IS NULL;
       UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
     }

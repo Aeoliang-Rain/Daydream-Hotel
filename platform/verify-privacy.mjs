@@ -712,6 +712,80 @@ export async function verifyPrivacy({
       key,
       name: "Test Reader",
     };
+
+    {
+      // Alice owns the "first" record and a previously committed private file.
+      // Bob has his own signed-in account with a fully approved private reader.
+      const bob = session("external", false);
+      await bob.send("me", {}, 200, "bob", { interactive: true });
+      const reader = {
+        ...pairedReader,
+        pair: uuid(),
+        nonce: uuid(),
+        loginProof: randomBytes(32).toString("base64url"),
+      };
+      const proof = createHash("sha256").update(reader.loginProof).digest("base64url");
+      const binding = createHash("sha256")
+        .update(JSON.stringify(["ddh-login-tool/1", reader.pair, reader.name, proof]))
+        .digest("base64url");
+      const stamp = Date.now();
+      const visit = bob.auth.operation;
+      const mac = createHmac("sha256", visitKey)
+        .update(`ddh.login-tool/1.${stamp}.${visit}.${binding}`)
+        .digest("base64url");
+      const state = await bob.send("me", {}, 200, "bob", {
+        visit,
+        visitReceipt: `${stamp}.${binding}.${mac}`,
+        visitExpires: bob.auth.expires,
+      });
+      assert.equal(state.loginChoices.cloudPrivacy, true);
+      const b = await bob.send("startPrivacyRun", { ...ctx, pairedReader: reader }, 200, "bob", {
+        visit,
+      });
+      const own = await bob.send(
+        "privacyRead",
+        { ...read(b.run), pairedReader: reader },
+        200,
+        "bob",
+        { visit },
+      );
+      assert.equal(own.value.value, null);
+      assert.equal(own.state, "approved");
+      assert(!JSON.stringify(own).includes("sample-secret"));
+      const sameAgent = { ...reader, pair: uuid() };
+      const another = await bob.send(
+        "startPrivacyRun",
+        { ...ctx, pairedReader: sameAgent },
+        200,
+        "bob",
+        { visit },
+      );
+      const notPaired = await bob.send(
+        "privacyRead",
+        { ...read(another.run), pairedReader: sameAgent },
+        200,
+        "bob",
+        { visit },
+      );
+      assert.equal(notPaired.state, "pending");
+      assert(!Object.hasOwn(notPaired, "value"));
+      const bs = await bob.send("startPrivacyRun", { ...ctx, source: "main" }, 200, "bob", {
+        visit,
+      });
+      const fileResult = await bob.send(
+        "privacyRead",
+        read(bs.run, "photos", { command: "fileRead", id, part: 0 }),
+        404,
+        "bob",
+        { visit },
+      );
+      assert.equal(fileResult.error, "FILE_NOT_FOUND");
+      await external.send("privacyRead", read(large), 403, "bob", { visit });
+      console.log(
+        "V35 independent Bob signed-in with selected AI cannot read Alice record, file or privacy run, same-label foreign tool must ask",
+      );
+    }
+
     const pairData = { ...ctx, pairedReader };
     await external.send("startPrivacyRun", pairData, 403);
     await nativeTool.send("startPrivacyRun", { ...pairData, source: "main" }, 403);

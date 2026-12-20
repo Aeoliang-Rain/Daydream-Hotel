@@ -20,7 +20,31 @@ export type Project = {
   source: string;
   current_digest: string | null;
 };
+export type BuildSettings = {
+  allowRust: boolean;
+  allowWasm: boolean;
+  rustOnline: boolean;
+  revision: number;
+};
 export type Build = {
+  failure?: string;
+  recipe?: {
+    revision: string;
+    source: string;
+    settings: number;
+    approvedSettings?: number;
+    layers: Record<
+      string,
+      {
+        wasm: string;
+        source?: string;
+        lock?: string;
+        toolchain?: string;
+        target?: string;
+        sdk?: string;
+      }
+    >;
+  };
   id: string;
   dream_id: string;
   revision: string;
@@ -47,6 +71,9 @@ export type PrivacyCorrection = {
 export function developer(call: Transport) {
   return {
     forge: forge(call),
+    buildPolicy: () => call<BuildSettings>("buildPolicy"),
+    setBuildPolicy: (data: Omit<BuildSettings, "rustOnline">) =>
+      call<BuildSettings>("setBuildPolicy", data),
     projects: () => call<Project[]>("projects"),
     originReceipt: (dream: string) => call<OriginReceipt>("originReceipt", { dream }),
     importOrigin: (

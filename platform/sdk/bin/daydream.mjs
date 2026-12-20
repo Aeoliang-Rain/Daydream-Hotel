@@ -108,7 +108,10 @@ function describe(pkg) {
   );
   demand(validPeerManifest(pkg), "INVALID_DELEGATION");
   demand(validDataMigrations(pkg.dataMigrations), "INVALID_MIGRATION");
-  demand(!pkg.actions.some((a) => a.name === "content.request"), "INVALID_ACTION");
+  demand(
+    !pkg.actions.some((a) => a.name === "content.request" || a.name.startsWith("compute.")),
+    "INVALID_ACTION",
+  );
   const ids = new Set();
   const { offline, localState, windowRules = [], platforms, devices, windows } = pkg.requirements;
   const shapes = new Set();
@@ -175,10 +178,11 @@ function describe(pkg) {
     layers: Object.fromEntries(Object.entries(pkg.layers).map(([k, v]) => [k, v.sha256])),
   };
 }
-export async function compileProject(project, compiler) {
+export async function compileProject(project, compiler, rustInput) {
   const root = realpathSync(project);
   const { entries, ...manifest } = JSON.parse(readProject(root, "manifest.json").toString("utf8"));
   const sources = new Map();
+  const helpers = new Map();
   let total = 0;
   const read = (p) => {
     if (!sources.has(p)) {
@@ -203,8 +207,15 @@ export async function compileProject(project, compiler) {
       "LAYER_DEPENDENCY_DENIED",
     );
     let bytes;
-    const kind = entry.endsWith(".wasm") ? "wasm" : "js";
-    if (kind === "wasm") {
+    const kind = entry.endsWith(".wasm") ? (rustInput ? "rust" : "wasm") : "js";
+    if (kind === "rust") {
+      demand(meta.role === "local" || meta.role === "cloud", "INVALID_LAYER");
+      bytes = rustInput(id, entry, read);
+      demand(
+        Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= 384 * 1024,
+        "INVALID_SOURCE_SIZE",
+      );
+    } else if (kind === "wasm") {
       bytes = read(entry);
       demand(meta.role !== "frontend" && WebAssembly.validate(bytes), "INVALID_WASM");
       const module = new WebAssembly.Module(bytes);
@@ -240,6 +251,20 @@ export async function compileProject(project, compiler) {
             setup(policy) {
               policy.onResolve({ filter: /.*/ }, (args) => {
                 if (args.kind === "entry-point") return { path: entry, namespace: "project" };
+                if (args.namespace === "guest") {
+                  demand(
+                    args.kind === "import-statement" &&
+                      /^\.\/(?:program|compute|capture|clipboard|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
+                        args.path,
+                      ),
+                    "UNDECLARED_IMPORT",
+                  );
+                  return { path: args.path.slice(2), namespace: "guest" };
+                }
+                if (args.kind === "import-statement" && args.path === "@daydream/sdk/guest") {
+                  demand(meta.role === "frontend", "LAYER_DEPENDENCY_DENIED");
+                  return { path: "guest.js", namespace: "guest" };
+                }
                 demand(
                   args.kind === "import-statement" && /^\.{1,2}\//.test(args.path),
                   "UNDECLARED_IMPORT",
@@ -251,6 +276,11 @@ export async function compileProject(project, compiler) {
                   "LAYER_DEPENDENCY_DENIED",
                 );
                 return { path, namespace: "project" };
+              });
+              policy.onLoad({ filter: /.*/, namespace: "guest" }, ({ path }) => {
+                const contents = readFileSync(new URL(`../dist/${path}`, import.meta.url));
+                helpers.set(path, digest(contents));
+                return { loader: "js", contents };
               });
               policy.onLoad({ filter: /.*/, namespace: "project" }, ({ path }) => {
                 demand(/\.[jt]s$/.test(path), "UNSUPPORTED_SOURCE");
@@ -277,9 +307,10 @@ export async function compileProject(project, compiler) {
   return {
     pkg,
     report: {
-      ...describe(pkg),
+      ...(rustInput ? {} : describe(pkg)),
       sdkVersion: version,
       compiler: compiler.version,
+      ...(helpers.size ? { guestSdk: Object.fromEntries([...helpers].sort()) } : {}),
       sources: Object.fromEntries([...sources].map(([k, b]) => [k, digest(b)])),
     },
   };
@@ -349,11 +380,29 @@ async function main() {
   const [mode, path] = process.argv.slice(2);
   const root = resolve(path ?? ".");
   if (mode === "init") return init(root);
+  if (mode === "source") {
+    const { sourceProject } = await import("./source.mjs");
+    console.log(JSON.stringify(await sourceProject(root, await import("esbuild"), compileProject)));
+    return;
+  }
+  if (mode === "bind") {
+    const { emit } = await import("./bindings.mjs");
+    const target = process.argv[4];
+    demand(target, "Usage: daydream bind DIRECTORY NEW_OUTPUT_DIRECTORY");
+    emit(
+      JSON.parse(readProject(realpathSync(root), "manifest.json").toString("utf8")),
+      resolve(target),
+    );
+    return;
+  }
   if (mode === "verify") {
     console.log(JSON.stringify(verifyProject(root)));
     return;
   }
-  demand(mode === "build" || mode === "check", "Usage: daydream init|check|build|verify DIRECTORY");
+  demand(
+    mode === "build" || mode === "check",
+    "Usage: daydream init|check|build|verify|bind|source DIRECTORY",
+  );
   const { pkg, report } = await compileProject(root, await import("esbuild"));
   if (mode === "build") {
     write(root, "dream.json", pkg);

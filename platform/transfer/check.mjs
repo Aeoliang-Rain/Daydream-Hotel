@@ -198,6 +198,17 @@ function fixtures() {
   );
   return builder;
 }
+const enrolled = uuid();
+async function addIdentity(db, id) {
+  await db.query(
+    "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'trusted')",
+    [id, actor, randomBytes(32), randomBytes(32)],
+  );
+}
+async function trustCounter(db) {
+  const result = await db.query("SELECT secure_revision FROM traveler WHERE id=$1", [actor]);
+  return result.rows[0].secure_revision;
+}
 async function seed(db, store, builder) {
   await db.query("INSERT INTO hotel_instance(id) VALUES($1)", [instance]);
   await db.query("INSERT INTO studio_key(fingerprint) VALUES($1)", [hash(studioKey)]);
@@ -205,6 +216,8 @@ async function seed(db, store, builder) {
     "INSERT INTO traveler(id,subject,name,operator) VALUES($1,'subject','Test',true)",
     [actor],
   );
+  await addIdentity(db, enrolled);
+  assert.equal(await trustCounter(db), "1");
   const source = "https://github.com/example/test";
   const revision = "a".repeat(64);
   await db.query(
@@ -939,11 +952,53 @@ try {
     await maintenance.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS false`);
     await db.end();
   }
+  // Fail inside COPY while the three restore-only trigger changes are active.
+  // A rolled-back attempt must leave neither an identity nor a disabled trigger.
+  if (dest.env.FILE_BACKEND === "local") {
+    await dest.hotel.query("ALTER TABLE device_identity ADD CONSTRAINT reject_copy CHECK (false)");
+    try {
+      approve("restore", approval);
+      save(config, restore);
+      run("restore", dest.env, "DATABASE_ERROR");
+      assert.equal((await dest.hotel.query("SELECT id FROM device_identity")).rowCount, 0);
+      assert.equal((await dest.hotel.query("SELECT id FROM traveler")).rowCount, 0);
+      assert.equal(
+        (
+          await dest.hotel.query(
+            "SELECT 1 FROM pg_trigger WHERE tgrelid='device_identity'::regclass AND tgname='secure_device_change' AND tgenabled='O'",
+          )
+        ).rowCount,
+        1,
+      );
+      console.log("Device COPY failure rolled back, trust trigger still active");
+    } finally {
+      await dest.hotel.query("ALTER TABLE device_identity DROP CONSTRAINT reject_copy");
+    }
+  }
   const restored = await gateway(dest.env, exported.package, false, {
     ...restore,
     package: join(work, "staged"),
   });
   assert.equal(restored.quarantined, true);
+  assert.equal(await trustCounter(dest.hotel), "1");
+  assert.equal(
+    (
+      await dest.hotel.query(
+        "SELECT id FROM device_identity WHERE id=$1 AND traveler_id=$2 AND state='trusted'",
+        [enrolled, actor],
+      )
+    ).rowCount,
+    1,
+  );
+  await dest.hotel.query("BEGIN");
+  try {
+    await addIdentity(dest.hotel, uuid());
+    assert.equal(await trustCounter(dest.hotel), "2");
+    console.log("Trusted device imported once, new enrollment still advances membership");
+  } finally {
+    await dest.hotel.query("ROLLBACK");
+  }
+
   assert.equal(restored.checkpoints, 5);
   for (const o of [original, thumb])
     assert.equal(hash(readFileSync(join(dest.env.FILE_ROOT, o.key.slice(0, 2), o.key))), o.hash);

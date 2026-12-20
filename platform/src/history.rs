@@ -47,12 +47,15 @@ pub async fn capture(t: &Transaction<'_>, auto: bool) -> Res<Option<Uuid>> {
 async fn prune(t: &Transaction<'_>) -> Res<()> {
     let mut deleted = Vec::new();
     let rows=t.query("SELECT c.id,floor(extract(epoch from c.captured))::bigint,coalesce(h.checked>clock_timestamp()-interval '24 hours' AND h.problem IS NULL,false) FROM checkpoint c LEFT JOIN checkpoint_health h ON h.point=c.id WHERE NOT locked AND NOT EXISTS(SELECT FROM recovery_guard g WHERE g.point=c.id) ORDER BY captured DESC,c.id",&[]).await?;
+    // A large catalog may straddle a UTC boundary while being scanned.
+    // Classify the entire batch against the same instant.
+    let as_of = now() as i64;
     let mut seen = HashSet::new();
     for r in rows {
         if !r.get::<_, bool>(2) {
             continue;
         }
-        if !seen.insert(bucket(r.get(1), now() as i64)) {
+        if !seen.insert(bucket(r.get(1), as_of)) {
             let id: Uuid = r.get(0);
             deleted.push(id);
             t.execute("DELETE FROM checkpoint_seal WHERE point=$1", &[&id])
@@ -221,6 +224,37 @@ mod tests {
         ] {
             assert_eq!(bucket(1800000000 - a, 1800000000).0, b);
         }
+    }
+    #[test]
+    fn fixed_utc_periods_and_leap_years() {
+        fn unix(year: i32, month: time::Month, day: u8) -> i64 {
+            time::Date::from_calendar_date(year, month, day)
+                .unwrap()
+                .midnight()
+                .assume_utc()
+                .unix_timestamp()
+        }
+        use time::Month::*;
+        let monday = unix(2024, March, 4);
+        let right = monday + 10 * 86400;
+        assert_ne!(bucket(monday - 1, right), bucket(monday, right));
+        assert_eq!(bucket(monday, right), bucket(monday + 6 * 86400, right));
+        let feb29 = unix(2024, February, 29);
+        assert_eq!(bucket(feb29, feb29 + 365 * 86400).0, 3);
+        assert_eq!(bucket(feb29, feb29 + 365 * 86400 + 1), (4, 2024));
+        let jan = unix(2025, January, 1);
+        let far_future = unix(2030, January, 1);
+        assert_eq!(bucket(jan - 1, far_future), (4, 2024));
+        assert_eq!(bucket(jan, far_future), (4, 2025));
+        let base = 600 * 30 * 86400;
+        assert_ne!(
+            bucket(base - 1, base + 50 * 86400),
+            bucket(base, base + 50 * 86400)
+        );
+        assert_eq!(
+            bucket(base + 1, base + 50 * 86400),
+            bucket(base, base + 50 * 86400)
+        );
     }
     #[test]
     fn redundant() {

@@ -5,7 +5,8 @@ import { world } from "./SkyWorld";
 
 export type SkyPlayer = {
   play: (enabled: boolean) => void;
-  dispose: () => void;
+  theme: (night: boolean) => void;
+  dispose: (retireCanvas?: boolean) => void;
 };
 // Equally spaced time keys, every three seconds. The last segment rejoins the first
 // with the same derivative. A separate target spline keeps the horizon level.
@@ -66,10 +67,11 @@ function release(scene: T.Scene) {
 // from the surrounding form is its occupied rectangle, never its fields.
 export function sky(
   canvas: HTMLCanvasElement,
-  night: boolean,
+  initialNight: boolean,
   onLost: () => void,
   mobile?: WebGL2RenderingContext,
 ): SkyPlayer {
+  let night = initialNight;
   const lite = !!mobile || canvas.clientWidth < 820 || navigator.hardwareConcurrency <= 4;
   const gl = new T.WebGLRenderer({
     canvas,
@@ -80,7 +82,7 @@ export function sky(
   });
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera(49, 1, 0.12, 140);
-  const key = new T.DirectionalLight(night ? 0xadceff : 0xffe7c4, night ? 2.25 : 2.91);
+  const key = new T.DirectionalLight();
   key.position.set(-11.7, 20.5, 12.6);
   if (!lite) {
     key.castShadow = true;
@@ -99,24 +101,28 @@ export function sky(
     key.shadow.normalBias = 0.044;
     key.shadow.bias = -0.00034;
   }
-  const rim = new T.DirectionalLight(night ? 0xa889f7 : 0xfbd4a0, night ? 2.9 : 2.42);
+  const rim = new T.DirectionalLight();
+  const fill = new T.HemisphereLight();
   rim.position.set(8, 12, -11);
-  scene.add(
-    key,
-    rim,
-    new T.HemisphereLight(
-      night ? 0xa4c6ff : 0xfffaff,
-      night ? 0x714ab4 : 0xc0d0ee,
-      night ? 1.61 : 1.74,
-    ),
-  );
-  scene.fog = new T.Fog(night ? 0x394590 : 0xffe7dc, 18, night ? 61 : 55);
+  const models = new T.Scene();
+  scene.add(key, rim, fill, models);
   const move = dolly();
   let swim: ReturnType<typeof whale>;
   let animate: ReturnType<typeof world>;
+  function populate() {
+    key.color.setHex(night ? 0xadceff : 0xffe7c4);
+    key.intensity = night ? 2.25 : 2.91;
+    rim.color.setHex(night ? 0xa889f7 : 0xfbd4a0);
+    rim.intensity = night ? 2.9 : 2.42;
+    fill.color.setHex(night ? 0xa4c6ff : 0xfffaff);
+    fill.groundColor.setHex(night ? 0x714ab4 : 0xc0d0ee);
+    fill.intensity = night ? 1.61 : 1.74;
+    scene.fog = new T.Fog(night ? 0x394590 : 0xffe7dc, 18, night ? 61 : 55);
+    swim = whale(models, night, lite);
+    animate = world(models, night, lite);
+  }
   try {
-    swim = whale(scene, night, lite);
-    animate = world(scene, night, lite);
+    populate();
   } catch (error) {
     release(scene);
     key.shadow.dispose();
@@ -127,6 +133,7 @@ export function sky(
   let phase = 0;
   let frame = 0;
   let prev = 0;
+  let due = 0;
   let slow = 0;
   let playing = false;
   let closed = false;
@@ -174,10 +181,15 @@ export function sky(
     frame = requestAnimationFrame(draw);
     const dt = ms - prev;
     const editing = document.activeElement?.matches("input,textarea,select,[contenteditable=true]");
-    const fps = mobile ? (editing ? 8 : 20) : lite ? 24 : 30;
-    if (prev && dt < 1000 / fps - 1) return;
+    const fps = mobile || lite ? 30 : 60;
+    // Track deadlines rather than repeatedly rounding a frame period to
+    // an integer number of refreshes. At 165 Hz, 60 fps needs a mix of two
+    // and three refreshes. Discard debt after a long stall.
+    const interval = 1000 / fps;
+    if (ms + 0.75 < due) return;
+    due = (ms - due >= interval ? ms : due) + interval;
     // Lower resolution for sustained load rather than skipping across camera keys.
-    if (prev && dt > Math.max(67, 1400 / fps)) slow++;
+    if (prev && dt > 1200 / fps) slow += 3;
     else slow = Math.max(0, slow - 1);
     if (slow >= (mobile ? 6 : 20) && quality > 0.65) {
       quality *= 0.8;
@@ -192,6 +204,7 @@ export function sky(
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
     prev = 0;
+    due = 0;
     if (!document.hidden && !closed) {
       size();
       if (playing) frame = requestAnimationFrame(draw);
@@ -211,7 +224,22 @@ export function sky(
       playing = enabled;
       schedule();
     },
-    dispose() {
+    theme(next) {
+      if (closed || night === next) return;
+      // Keep a single renderer, shadow map and camera phase per live canvas.
+      // Drop references to the old scene even when the animation is paused.
+      night = next;
+      release(models);
+      models.clear();
+      gl.renderLists.dispose();
+      try {
+        populate();
+        if (!document.hidden) paint();
+      } catch {
+        onLost();
+      }
+    },
+    dispose(retireCanvas = false) {
       if (closed) return;
       closed = true;
       cancelAnimationFrame(frame);
@@ -221,6 +249,7 @@ export function sky(
       release(scene);
       key.shadow.dispose();
       gl.dispose();
+      if (retireCanvas && !gl.getContext().isContextLost()) gl.forceContextLoss();
     },
   };
 }

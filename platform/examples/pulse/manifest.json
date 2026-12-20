@@ -1,0 +1,77 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "meter": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": ["meter.packet"]
+    },
+    "meter": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/pulse.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "meter.packet",
+      "layer": "meter",
+      "version": 1,
+      "audience": ["ui"],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": ["SEQUENCE", "MALFORMED"],
+      "timeoutMs": 1500,
+      "maxCalls": 180,
+      "input": {
+        "sequence": "integer",
+        "mime": "string",
+        "bytesBase64": "string"
+      },
+      "output": {
+        "packets": "integer",
+        "size": "integer",
+        "total": "integer"
+      }
+    }
+  ],
+  "resources": [],
+  "requirements": {
+    "platforms": ["windows", "android"],
+    "devices": ["desktop", "phone", "tablet"],
+    "windows": ["fullscreen", "split", "window"],
+    "inputAny": ["touch", "pointer", "pen"],
+    "orientation": ["portrait", "landscape"],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": []
+  },
+  "capture": [
+    {
+      "layer": "main",
+      "device": "microphone",
+      "background": false,
+      "purpose": "前台测量麦克风编码流量，不保存录音",
+      "processor": {
+        "layer": "meter",
+        "action": "meter.packet",
+        "purpose": "在本机校验音频片段顺序并累计字节数"
+      }
+    }
+  ]
+}

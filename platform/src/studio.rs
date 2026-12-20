@@ -8,6 +8,7 @@ pub(super) async fn jobs(t: &Transaction<'_>, user: Uuid, data: &Value) -> Res<V
         "SELECT jsonb_strip_nulls(jsonb_build_object(
           'id', j.id,'dream_id',j.dream_id,'revision',j.revision,'created',j.created,
           'status',j.status,'runId',j.run_id,'attempt',j.attempt,
+          'recipe',j.build_recipe,'failure',j.build_failure,
           'phase',CASE WHEN j.status='building' THEN j.phase END,'finished',j.finished,
           'published',j.published,'version',e.version,
           'protocolVersion',e.sdk,'sdkVersion',e.manifest->>'sdkVersion',

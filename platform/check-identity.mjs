@@ -2,7 +2,7 @@
 // no credential database, external networking, SMTP or trust roots.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
@@ -587,6 +587,47 @@ try {
   assert.match(completed.headers["x-hotel-cloud-receipt"], /^\d+\.[\w-]{43}$/);
   assert.equal((await retire()).headers["x-hotel-cloud-receipt"], undefined);
   assert.equal((await get(`${ui}access.css`)).status, 403);
+  // Only a native traveler login may bind a preselected tool. The business
+  // page and the isolated sign-in page must never receive its proof.
+  {
+    const tool = { pair: randomUUID(), name: "Studio Test", commitment: id() };
+    const grant = {
+      handle: id(),
+      instance: "72616469-6f00-4000-8000-000000000001",
+      tool,
+      authorize: `${origin + auth}?${q}`,
+    };
+    assert.equal(
+      (await call("/private/grant", "POST", { ...grant, web: true }, privateHeaders)).status,
+      403,
+    );
+    redirect = "http://127.0.0.1:41001/client/callback";
+    q.set("redirect_uri", redirect);
+    const selected = { ...grant, web: false, authorize: `${origin + auth}?${q}` };
+    const invalid = { ...selected, tool: { ...tool, name: "empty\nlabel" } };
+    assert.equal((await call("/private/grant", "POST", invalid, privateHeaders)).status, 403);
+    const ticket = (await call("/private/grant", "POST", selected, privateHeaders)).json().ticket;
+    const entered = await call(`/_ddh/start/${ticket}`);
+    const headers = { ...h, cookie: entered.headers["set-cookie"][0].split(";")[0] };
+    assert.equal((await call(`${auth}?${q}`, "GET", undefined, headers)).status, 200);
+    const cfg = (await call(`${ui}registration`, "GET", undefined, headers)).json();
+    assert.deepEqual(cfg.visit.tool, { pair: tool.pair, name: tool.name });
+    const login = await call(auth, "POST", { ...form, cloudPrivacy: true }, headers);
+    assert.equal(login.json().result, "return");
+    assert.equal(login.headers["x-hotel-cloud-receipt"], undefined);
+    const finished = await call(
+      "/private/finish",
+      "POST",
+      { handle: grant.handle },
+      privateHeaders,
+    );
+    assert.equal(finished.status, 204);
+    const expected = createHash("sha256")
+      .update(JSON.stringify(["ddh-login-tool/1", tool.pair, tool.name, tool.commitment]))
+      .digest("base64url");
+    assert.equal(finished.headers["x-hotel-cloud-receipt"].split(".")[1], expected);
+    console.log("Selected native login tool bound to the private receipt");
+  }
   const openAccount = async (admin = false, mfa = false) => {
     redirect = admin ? adminCallback : travelerCallback;
     q.set("redirect_uri", redirect);

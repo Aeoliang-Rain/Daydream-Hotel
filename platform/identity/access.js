@@ -28,8 +28,11 @@ function visitChoice() {
   if (!show) byId("cloudPrivacy").checked = false;
   if (show) {
     const client = { traveler: "白日梦酒店", admin: "酒店后台", studio: "造梦空间" }[visit.client];
+    const scope = visit.tool
+      ? `还包括经你另行授权的 AI「${visit.tool.name}」（自报名称）。请核对配对号 ${visit.tool.pair}。若不是你的工具，请取消登录。其他工具和设备不会继承。`
+      : "未包含 AI 或其他设备。";
     byId("visitScope").textContent =
-      `${location.host} · ${client}。仅限上方旅者账号本次登录，已有权限的梦境读取云端隐私数据时将不再询问。未包含 AI 或其他设备。`;
+      `${location.host} · ${client}。仅限上方旅者账号本次登录，已有权限的梦境读取云端隐私数据时将不再询问。${scope}`;
   }
 }
 window.addEventListener("pageshow", () => {

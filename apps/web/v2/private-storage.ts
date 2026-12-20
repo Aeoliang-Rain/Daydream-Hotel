@@ -12,10 +12,10 @@ export function storageBridge(
   account: Account,
   identity: RecordContext,
   source: string,
-  _ui: Dialogs,
+  ui: Dialogs,
 ) {
   if (!source) throw Error("UNDECLARED_OPERATION");
-  return storageHost(account, identity, {
+  const store = storageHost(account, identity, {
     check: () => assertAccount(account),
     current: (local) =>
       local
@@ -25,4 +25,5 @@ export function storageBridge(
       operation<T>(account, op, generation, args),
     resized,
   });
+  return { ...store, prompt: ui.prompt };
 }

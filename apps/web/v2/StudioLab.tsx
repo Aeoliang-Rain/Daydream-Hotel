@@ -2,10 +2,12 @@ import { Button } from "@fluentui/react-components";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ManifestReview } from "./CreatorRelease";
 import type { Current } from "./CreatorSource";
+import { StudioCompile } from "./StudioCompile";
 import { StudioFrame } from "./StudioFrame";
 import { StudioKits } from "./StudioKits";
 import { explain } from "./StudioSession";
 import { validateSource } from "./StudioValidation";
+import { windowsClient } from "./connection";
 import "./Studio.css";
 type LocalHandle = { getFile: () => Promise<File> };
 type Picker = () => Promise<LocalHandle[]>;
@@ -107,6 +109,15 @@ export function StudioLab({ project }: { project?: Current }) {
         <p>使用真实前端、隔离模块和临时测试数据。不会访问正式存储、付款服务或设备。</p>
       </div>
       <StudioKits />
+      {windowsClient && (
+        <StudioCompile
+          onBuilt={(value) => {
+            ++epoch.current;
+            follow(undefined);
+            update(value);
+          }}
+        />
+      )}
       <div className="row">
         <Button appearance="primary" onClick={() => fileInput.current?.click()}>
           选择本地运行包

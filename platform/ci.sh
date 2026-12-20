@@ -91,6 +91,29 @@ cp builder-role.sql builder.md daydream-compiler.socket daydream-builder.service
 install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"
 printf 'commit=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
 tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.2.1-candidate.tar.gz" .
+# Optional isolated Rust node. Never mixed into the hotel runtime bundle.
+rustnode="$RUNNER_TEMP/rust-node"
+mkdir -p "$rustnode/src"
+cp rust-node/{prepare.py,worker.py,README.md,Cargo.lock,daydream-rust.socket} "$rustnode/"
+install -m644 rust-node/daydream-rust.template.service "$rustnode/daydream-rust@.service"
+cp sdk-rust/{Cargo.toml,LICENSE} "$rustnode/"
+cp sdk-rust/src/lib.rs "$rustnode/src/"
+cp ../LICENSE "$rustnode/PLATFORM-LICENSE"
+printf 'commit=%s\nversion=0.5.0\nstatus=candidate\n' "$GITHUB_SHA" > "$rustnode/BUILD"
+tar -C "$rustnode" -czf "$out/daydream-rust-node-linux-x64-0.5.0-candidate.tar.gz" .
+# Windows Studio setup files only, separate from Desktop installer channels.
+python3 - "$out/daydream-studio-rust-windows-x64-0.5.0.zip" <<'PY'
+import sys, zipfile
+from pathlib import Path
+with zipfile.ZipFile(sys.argv[1], "x") as z:
+    def include(src, dest):
+        z.writestr(zipfile.ZipInfo(dest), Path(src).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    for src in ("Cargo.toml","LICENSE","src/lib.rs"):
+        include("sdk-rust/"+src,src)
+    for src in ("prepare-windows.py","Cargo.lock","Windows.md"):
+        include("rust-node/"+src,src)
+    include("../LICENSE","PLATFORM-LICENSE")
+PY
 cd "$out"
 sha256sum ./* > SHA256SUMS
 sha256sum -c SHA256SUMS

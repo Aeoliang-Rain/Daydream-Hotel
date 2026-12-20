@@ -33,6 +33,8 @@ const seed = join(root, "seed");
 writeFileSync(seed, Buffer.from(signing.privateKey.export({ format: "jwk" }).d, "base64url"), {
   mode: 0o600,
 });
+const adminKey = randomBytes(32).toString("hex");
+const samples = new Map();
 const relay = readFileSync(new URL("./examples/relay/dream.json", import.meta.url));
 const revision = (n) => n.toString(16).padStart(40, "0");
 const blocked = new Set();
@@ -46,7 +48,7 @@ const source = createServer((req, res) => {
     res.on("close", () => {
       if (live.get(commit) === res) live.delete(commit);
     });
-  } else res.end(relay);
+  } else res.end(samples.get(commit) ?? relay);
 });
 function release(n) {
   const rev = revision(n);
@@ -138,7 +140,7 @@ async function start() {
       HOTEL_ID: instance,
       DATABASE_URL: url.href,
       KEY_STUDIO: key,
-      KEY_ADMIN: randomBytes(32).toString("hex"),
+      KEY_ADMIN: adminKey,
       KEY_TRAVELER: randomBytes(32).toString("hex"),
       PUBLIC_GIT_ORIGIN: base,
       BUILDER_PUBLIC_KEY: signing.publicKey.export({ format: "jwk" }).x,
@@ -158,7 +160,7 @@ async function start() {
     });
   });
 }
-async function startSigning() {
+async function startSigning(socket) {
   stopBuilder = await startBuilder(
     resolve(process.argv[2], process.platform === "win32" ? "hotel.exe" : "hotel"),
     {
@@ -168,6 +170,7 @@ async function startSigning() {
       BUILDER_PRIVATE_FILE: seed,
       BUILDER_PUBLIC_KEY: signing.publicKey.export({ format: "jwk" }).x,
       BUILDER_WORKERS: "2",
+      ...(socket ? { BUILDER_RUST_SOCKET: socket } : {}),
     },
     (buf) => {
       output += buf;
@@ -184,10 +187,18 @@ async function stop() {
   }
 }
 async function rpc(command, data = {}, status = 200, subject = "maker") {
+  const admin = subject === "admin" || subject === "old";
   const res = await fetch(`${endpoint}/v2`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-hotel-key": key },
-    body: JSON.stringify({ instance, subject, command, product: "studio", data }),
+    headers: { "content-type": "application/json", "x-hotel-key": admin ? adminKey : key },
+    body: JSON.stringify({
+      instance,
+      subject: admin ? "admin" : subject,
+      command,
+      authenticated: subject === "admin" ? Math.floor(Date.now() / 1000) : 0,
+      product: admin ? "admin" : "studio",
+      data,
+    }),
   });
   const result = await res.json();
   assert.equal(res.status, status, `${command} got ${res.status} ${result.error ?? "success"}`);
@@ -241,6 +252,7 @@ try {
       "UPDATE traveler SET creator=true",
       "UPDATE forge_policy SET mode='allow'",
       "UPDATE build_job SET published=true",
+      "UPDATE hotel_instance SET allow_rust=true",
     ]) {
       await assert.rejects(db.query(sql), (e) => e.code === "42501");
     }
@@ -266,106 +278,127 @@ try {
     ).id;
   const a = await create("one");
   const b = await create("two");
-  // Pause reservation, race the per-actor limit, and ensure stale cancel
-  // requests cannot affect a requeued build.
-  await db.query("SELECT pg_advisory_lock(208031)");
-  for (let n = 1; n <= 10; n++) blocked.add(revision(n));
-  const first = await queue(a, 1);
-  const rest = await Promise.all(Array.from({ length: 9 }, (_, i) => queue(a, i + 2)));
-  await queue(b, 11, 429);
-  const queued = await state(first, "queued");
-  await cancel(queued, 409, "second");
-  await cancel(queued);
-  await cancel(queued, 409);
-  for (const id of rest) await cancel(await get(id));
-  assert.equal(first, await queue(a, 1));
-  await cancel(queued, 409);
-  const second = await queue(b, 2);
-  const waiting = await queue(a, 3);
-  assert.equal((await get(first)).attempt, 0);
-  await db.query("SELECT pg_advisory_unlock(208031)");
-  await until(() => live.has(revision(1)) && live.has(revision(2)));
-  assert.equal((await get(waiting)).status, "queued");
-  const active = await state(first, "building");
-  const oldLease = await lease(first);
-  assert(oldLease && active.phase === "fetch");
-  assert(!JSON.stringify(await rows()).includes(oldLease));
-  await cancel(active);
-  release(1);
-  await until(() => live.has(revision(3)));
-  assert.equal(await lease(first), null);
-  console.log(
-    "Queue: per-user limit, two workers, queued and in-flight cancellation, owner-only, stale run, no lease disclosure OK",
-  );
-  // Restart while two requests have uncommitted fetches. Accelerate only
-  // the age of those leases, leaving all authorization checks in place.
-  const before = await lease(second);
-  await stopBuilder();
-  stopBuilder = undefined;
-  await until(() => live.size === 0);
-  await expire(second);
-  await expire(waiting);
-  await startSigning();
-  await until(() => live.has(revision(2)) && live.has(revision(3)));
-  const current = await lease(second);
-  assert(current && current !== before);
-  assert.equal((await get(second)).attempt, 2);
-  // Inject an old same-job credential, and a fresh cross-job credential.
-  await db.query(
-    "UPDATE build_job SET lease=CASE WHEN id=$1 THEN $2 ELSE $3 END WHERE id IN ($1,$4)",
-    [second, before, current, waiting],
-  );
-  const closed = once(live.get(revision(2)), "close");
-  release(2);
-  release(3);
-  await closed;
-  await wait(900);
-  assert.equal((await db.query("SELECT 1 FROM edition")).rowCount, 0);
-  assert.equal((await get(second)).phase, "fetch");
-  assert.equal((await get(waiting)).phase, "fetch");
-  await expire(second);
-  await expire(waiting);
-  const candidate = await state(second, "verified");
-  assert.equal(candidate.attempt, 3);
-  assert.equal(candidate.protocolVersion, 5);
-  assert.equal((await state(waiting, "verified")).digest, candidate.digest);
-  assert.equal((await db.query("SELECT 1 FROM edition")).rowCount, 2);
-  assert.equal(
-    (await db.query("SELECT 1 FROM dream WHERE current_digest IS NOT NULL")).rowCount,
-    0,
-  );
-  await cancel(candidate, 409);
-  await queue(b, 2, 403);
-  await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" });
-  await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" }, 409);
-  assert.equal((await db.query("SELECT 1 FROM event_log WHERE action='publish'")).rowCount, 1);
-  console.log(
-    "Queue: abrupt restart, stale and cross-project receipt rejected, bounded retry, signed three-layer candidate and publish exactly once OK",
-  );
-  const slow = await queue(a, 4);
-  await until(() => live.has(revision(4)));
-  const timed = await state(slow, "timeout");
-  assert(timed.finished && !timed.digest && !timed.phase);
-  assert.equal(await lease(slow), null);
-  release(4);
-  await queue(a, 4);
-  await cancel(timed, 409);
-  await state(slow, "duplicate");
-  const stale = await queue(a, 5);
-  await until(() => live.has(revision(5)));
-  await db.query("UPDATE build_job SET attempt=3 WHERE id=$1", [stale]);
-  await expire(stale);
-  await state(stale, "timeout");
-  assert(
-    !output.includes(oldLease) &&
-      !output.includes(before) &&
-      !output.includes(current) &&
-      !output.includes(key) &&
-      !output.includes(url.href),
-  );
-  console.log(
-    "Queue: live HTTP timeout, explicit retry, duplicate suppressed, exhausted restart budget and sanitized logs OK",
-  );
+  if (process.env.TEST_RUST_KIT) {
+    const { run } = await import("./verify-rust-node.mjs");
+    await run({
+      db,
+      root,
+      start: startSigning,
+      stop: async () => {
+        await stopBuilder?.();
+        stopBuilder = undefined;
+      },
+      serve: (n, bytes) => samples.set(revision(n), bytes),
+      rpc,
+      a,
+      b,
+      queue,
+      get,
+      cancel,
+      until,
+    });
+  } else {
+    // Pause reservation, race the per-actor limit, and ensure stale cancel
+    // requests cannot affect a requeued build.
+    await db.query("SELECT pg_advisory_lock(208031)");
+    for (let n = 1; n <= 10; n++) blocked.add(revision(n));
+    const first = await queue(a, 1);
+    const rest = await Promise.all(Array.from({ length: 9 }, (_, i) => queue(a, i + 2)));
+    await queue(b, 11, 429);
+    const queued = await state(first, "queued");
+    await cancel(queued, 409, "second");
+    await cancel(queued);
+    await cancel(queued, 409);
+    for (const id of rest) await cancel(await get(id));
+    assert.equal(first, await queue(a, 1));
+    await cancel(queued, 409);
+    const second = await queue(b, 2);
+    const waiting = await queue(a, 3);
+    assert.equal((await get(first)).attempt, 0);
+    await db.query("SELECT pg_advisory_unlock(208031)");
+    await until(() => live.has(revision(1)) && live.has(revision(2)));
+    assert.equal((await get(waiting)).status, "queued");
+    const active = await state(first, "building");
+    const oldLease = await lease(first);
+    assert(oldLease && active.phase === "fetch");
+    assert(!JSON.stringify(await rows()).includes(oldLease));
+    await cancel(active);
+    release(1);
+    await until(() => live.has(revision(3)));
+    assert.equal(await lease(first), null);
+    console.log(
+      "Queue: per-user limit, two workers, queued and in-flight cancellation, owner-only, stale run, no lease disclosure OK",
+    );
+    // Restart while two requests have uncommitted fetches. Accelerate only
+    // the age of those leases, leaving all authorization checks in place.
+    const before = await lease(second);
+    await stopBuilder();
+    stopBuilder = undefined;
+    await until(() => live.size === 0);
+    await expire(second);
+    await expire(waiting);
+    await startSigning();
+    await until(() => live.has(revision(2)) && live.has(revision(3)));
+    const current = await lease(second);
+    assert(current && current !== before);
+    assert.equal((await get(second)).attempt, 2);
+    // Inject an old same-job credential, and a fresh cross-job credential.
+    await db.query(
+      "UPDATE build_job SET lease=CASE WHEN id=$1 THEN $2 ELSE $3 END WHERE id IN ($1,$4)",
+      [second, before, current, waiting],
+    );
+    const closed = once(live.get(revision(2)), "close");
+    release(2);
+    release(3);
+    await closed;
+    await wait(900);
+    assert.equal((await db.query("SELECT 1 FROM edition")).rowCount, 0);
+    assert.equal((await get(second)).phase, "fetch");
+    assert.equal((await get(waiting)).phase, "fetch");
+    await expire(second);
+    await expire(waiting);
+    const candidate = await state(second, "verified");
+    assert.equal(candidate.attempt, 3);
+    assert.equal(candidate.protocolVersion, 5);
+    assert.equal((await state(waiting, "verified")).digest, candidate.digest);
+    assert.equal((await db.query("SELECT 1 FROM edition")).rowCount, 2);
+    assert.equal(
+      (await db.query("SELECT 1 FROM dream WHERE current_digest IS NOT NULL")).rowCount,
+      0,
+    );
+    await cancel(candidate, 409);
+    await queue(b, 2, 403);
+    await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" });
+    await rpc("publish", { dream: b, digest: candidate.digest, policy: "compatible" }, 409);
+    assert.equal((await db.query("SELECT 1 FROM event_log WHERE action='publish'")).rowCount, 1);
+    console.log(
+      "Queue: abrupt restart, stale and cross-project receipt rejected, bounded retry, signed three-layer candidate and publish exactly once OK",
+    );
+    const slow = await queue(a, 4);
+    await until(() => live.has(revision(4)));
+    const timed = await state(slow, "timeout");
+    assert(timed.finished && !timed.digest && !timed.phase);
+    assert.equal(await lease(slow), null);
+    release(4);
+    await queue(a, 4);
+    await cancel(timed, 409);
+    await state(slow, "duplicate");
+    const stale = await queue(a, 5);
+    await until(() => live.has(revision(5)));
+    await db.query("UPDATE build_job SET attempt=3 WHERE id=$1", [stale]);
+    await expire(stale);
+    await state(stale, "timeout");
+    assert(
+      !output.includes(oldLease) &&
+        !output.includes(before) &&
+        !output.includes(current) &&
+        !output.includes(key) &&
+        !output.includes(url.href),
+    );
+    console.log(
+      "Queue: live HTTP timeout, explicit retry, duplicate suppressed, exhausted restart budget and sanitized logs OK",
+    );
+  }
 } finally {
   await stop();
   source.closeAllConnections();

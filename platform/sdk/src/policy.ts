@@ -70,6 +70,13 @@ export type DirectoryEntry = { id: string; kind: "role" | "group"; label: string
 export type RuntimeBudget = {
   subscriptions?: number | null;
   intervalMs?: number | null;
+  computeSlots?: number | null;
+  computeMemoryMiB?: number | null;
+  computeBuffer?: number | null;
+  computeTimeMs?: number | null;
+  computeIdleMs?: number | null;
+  computeInput?: number | null;
+  computeOutput?: number | null;
   recordsPerMinute?: number | null;
   functionsPerMinute?: number | null;
   uploadBytes?: number | null;

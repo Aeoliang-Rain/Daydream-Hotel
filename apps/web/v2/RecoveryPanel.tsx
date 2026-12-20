@@ -46,6 +46,8 @@ type Review = {
   protected: number;
   profiles: number;
   files: number;
+  schemaBlockCount?: number;
+  schemaBlocks?: { dream: string; version: string; requiredSchema: number }[];
   plan?: string;
   conflictCount: number;
   requiresAdmin: boolean;
@@ -181,7 +183,27 @@ function Resolve({
         待处理 {review.changes} 项 · 旅者资料 {review.profiles} · 涉及文件 {review.files} ·
         已按删除或撤权限制保护 {review.protected} 项
       </p>
-      {review.requiresAdmin ? (
+      {review.schemaBlockCount ? (
+        <div role="alert">
+          <strong>
+            有 {review.schemaBlockCount} 个梦境与恢复点的数据结构不兼容，无法执行本次回档。
+          </strong>
+          <ul>
+            {review.schemaBlocks?.map((entry) => (
+              <li key={entry.dream} style={{ overflowWrap: "anywhere" }}>
+                梦境 {entry.dream} · 在用版本 {entry.version} · 恢复点要求数据结构{" "}
+                {entry.requiredSchema}
+              </li>
+            ))}
+          </ul>
+          {(review.schemaBlocks?.length ?? 0) < review.schemaBlockCount && (
+            <p>这里只列出前 {review.schemaBlocks?.length ?? 0} 个梦境。</p>
+          )}
+          <p>
+            请选择其他恢复点，或请造梦者先发布兼容当前数据和目标结构的版本，再重新预演。回档保留当前发布状态和撤销记录。
+          </p>
+        </div>
+      ) : review.requiresAdmin ? (
         <p role="alert">
           有 {review.conflictCount}{" "}
           项共享冲突。请由酒店管理员在白日梦酒店后台选中相同梦境和恢复点逐项处理。
@@ -243,7 +265,7 @@ function Resolve({
         <Button disabled={busy} onClick={cancel}>
           返回恢复点
         </Button>
-        {review.plan && review.changes > 0 && (
+        {!review.schemaBlockCount && review.plan && review.changes > 0 && (
           <Button
             appearance="primary"
             disabled={busy || !acceptable}

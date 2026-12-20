@@ -17,7 +17,11 @@ import type { Source } from "./PeerBridge";
 import { native, rpc } from "./connection";
 
 export function usePeerFile() {
-  const [offer, setOffer] = useState<{ entry: Peer; title: string }>();
+  const [offer, setOffer] = useState<{
+    entry: Pick<Peer, "spec"> | { spec: { name: string; version: number } };
+    title: string;
+    local?: boolean;
+  }>();
   const [file, setFile] = useState<File>();
   const pending = useRef<((file?: File) => void) | undefined>(undefined);
   const finish = useCallback((choice?: File) => {
@@ -26,24 +30,31 @@ export function usePeerFile() {
     setFile(undefined);
     setOffer(undefined);
   }, []);
-  const selectFile = useCallback(async (entry: Peer) => {
-    if (pending.current) throw Error("BUSY");
-    const file = await new Promise<File | undefined>((resolve) => {
-      pending.current = resolve;
-      setOffer({ entry, title: entry.target });
-      void rpc<Listing[]>("catalog")
-        .then((list) => {
-          const name = list.find((l) => l.id === entry.target)?.title;
-          if (name && pending.current === resolve) setOffer({ entry, title: name });
-        })
-        .catch(() => {});
-    });
-    if (!file || !file.size || file.size > 8192) throw Error("FILE_CANCELLED");
-    return btoa(String.fromCharCode(...new Uint8Array(await file.arrayBuffer())))
-      .replaceAll("+", "-")
-      .replaceAll("/", "_")
-      .replace(/=+$/, "");
-  }, []);
+  const selectFile = useCallback(
+    async (entry: Peer | { title: string; spec: { name: string; version: number } }) => {
+      if (pending.current) throw Error("BUSY");
+      const file = await new Promise<File | undefined>((resolve) => {
+        pending.current = resolve;
+        if ("title" in entry) {
+          setOffer({ entry, title: entry.title, local: true });
+          return;
+        }
+        setOffer({ entry, title: entry.target });
+        void rpc<Listing[]>("catalog")
+          .then((list) => {
+            const name = list.find((l) => l.id === entry.target)?.title;
+            if (name && pending.current === resolve) setOffer({ entry, title: name });
+          })
+          .catch(() => {});
+      });
+      if (!file || !file.size || file.size > 8192) throw Error("FILE_CANCELLED");
+      return btoa(String.fromCharCode(...new Uint8Array(await file.arrayBuffer())))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/, "");
+    },
+    [],
+  );
   return {
     selectFile,
     cancelFile: finish,
@@ -61,10 +72,16 @@ export function usePeerFile() {
               <p>
                 {offer.title} · {offer.entry.spec.name} v{offer.entry.spec.version}
               </p>
-              <p>
-                仅此操作可以读取文件内容，结果将交给当前梦境。授权 30
-                秒后失效。请先确认文件中没有敏感信息。
-              </p>
+              {offer.local ? (
+                <p>
+                  所选文件的内容将交给这个梦境的计算模块。梦境可以处理并返回其中的信息，请确认文件中没有敏感内容。
+                </p>
+              ) : (
+                <p>
+                  仅此操作可以读取文件内容，结果将交给当前梦境。授权 30
+                  秒后失效。请先确认文件中没有敏感信息。
+                </p>
+              )}
               {!native && <p>网页版会上传文件到运行客户端后端的服务器。</p>}
               <Field
                 label="选择文件（最多 8 KiB）"

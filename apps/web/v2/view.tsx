@@ -1,12 +1,13 @@
 import { useEffect, useRef } from "react";
 import { afterFormPaint, mobileContext } from "./ArrivalLoad";
+import { hostPlatform } from "./connection";
 import type { SkyPlayer } from "./scene";
 import "./Arrival.css";
 
 type NetworkHints = EventTarget & { saveData?: boolean };
 export function Background({ night, motion }: { night: boolean; motion: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const sync = useRef<((playing: boolean) => void) | undefined>(undefined);
+  const sync = useRef<((playing: boolean, night: boolean) => void) | undefined>(undefined);
   const off = motion === "off";
   useEffect(() => {
     const canvas = ref.current;
@@ -16,18 +17,21 @@ export function Background({ night, motion }: { night: boolean; motion: string }
     const connection = (navigator as Navigator & { connection?: NetworkHints }).connection;
     let player: SkyPlayer | undefined;
     let playing = false;
+    let night = false;
     let live = true;
     let lost = false;
     let loading = false;
     let scheduled: (() => void) | undefined;
-    const mobile = /Android/i.test(navigator.userAgent);
+    const mobile =
+      hostPlatform === "android" ||
+      (hostPlatform === "web" && /Android/i.test(navigator.userAgent));
     function cancel() {
       scheduled?.();
       scheduled = undefined;
     }
     function stop() {
       cancel();
-      player?.dispose();
+      player?.dispose(!live && !lost);
       player = undefined;
       if (canvas) canvas.style.visibility = "hidden";
     }
@@ -86,7 +90,9 @@ export function Background({ night, motion }: { night: boolean; motion: string }
       lost = false;
       update();
     }
-    sync.current = (next) => {
+    sync.current = (next, dark) => {
+      night = dark;
+      player?.theme(night);
       playing = next;
       update();
     };
@@ -103,14 +109,13 @@ export function Background({ night, motion }: { night: boolean; motion: string }
       document.removeEventListener("visibilitychange", update);
       stop();
     };
-  }, [night, off]);
+  }, [off]);
   useEffect(() => {
-    void night;
-    sync.current?.(motion === "play");
+    sync.current?.(motion === "play", night);
   }, [motion, night]);
   return (
     <div className={`backdrop ${motion}`} aria-hidden="true">
-      <canvas ref={ref} />
+      <canvas key={String(off)} ref={ref} />
     </div>
   );
 }

@@ -1,4 +1,3 @@
-import { sourceFixture } from "../verify-source.mjs";
 // Only disposable loopback databases. All secrets and actor identities are generated here.
 import { strict as assert } from "node:assert";
 import { fork, spawn } from "node:child_process";
@@ -16,6 +15,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
 import { exerciseFiles } from "../check-files.mjs";
+import { sourceFixture } from "../verify-source.mjs";
 import { testPort } from "./test-port.mjs";
 const url = new URL(process.env.TRANSFER_TEST_URL);
 assert.equal(url.hostname, "127.0.0.1");
@@ -207,6 +207,11 @@ async function run() {
   const data = { dream, digest, version: "1.0.0", sdk: 4, epoch: 1 };
   for (const u of ["alice", "bob"]) await rpc("open", data, "traveler", 200, u);
   await exerciseFiles({ rpc, data, root, instance, db, backend: backend ? "s3" : "local" });
+  if (process.env.TRANSFER_PRESSURE === "1") {
+    const { pressure } = await import("./check-pressure.mjs");
+    await pressure({ db, rpc, admin, data, start, stop, backend });
+    return;
+  }
   const person = { scope: "traveler", traveler: bob, point: await checkpoint() };
   await db.query(
     "UPDATE traveler SET name='New',favorites=ARRAY[$2::uuid],creator=true WHERE id=$1",

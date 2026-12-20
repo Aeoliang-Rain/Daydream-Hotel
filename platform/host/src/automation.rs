@@ -9,9 +9,13 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 mod ledger;
+pub(super) mod login;
 #[cfg(windows)]
 pub(crate) mod media;
+mod microphone;
 mod object;
+#[cfg(windows)]
+pub(super) mod studio;
 type Fault = (StatusCode, Json<Value>);
 fn denied() -> Fault {
     fail(StatusCode::FORBIDDEN, "AUTOMATION_DENIED")
@@ -51,6 +55,7 @@ fn uuid(v: &Value, field: &str) -> Outcome<String> {
 pub(super) struct Hub {
     #[cfg(windows)]
     pub(crate) deck: media::Deck,
+    login: login::Login,
     tools: BTreeMap<String, Tool>,
     store: Option<ledger::Store>,
     storage_error: bool,
@@ -115,11 +120,24 @@ struct Action {
     view_generation: Arc<()>,
     until: Instant,
 }
+impl Action {
+    fn using_choice(&self, c: &Connection) -> bool {
+        if c.automation.proof(&self.key).is_none() {
+            return false;
+        }
+        match self.name.as_str() {
+            "object" if self.args["cloud"] == true => c.visit.is_some(),
+            "object" => c.choices.allows_private(),
+            microphone::KIND => c.choices.allows_device(),
+            _ => false,
+        }
+    }
+}
 fn capability(kind: &str) -> Outcome<&'static str> {
     Ok(match kind {
         "open" => "automationOpen",
         "read" | "object" => "automationRead",
-        "control" => "automationControl",
+        "control" | microphone::KIND => "automationControl",
         "visual" => "automationVisual",
         "point" => "automationPoint",
         "invoke" => "automationAction",
@@ -210,6 +228,7 @@ impl Hub {
                 out["approval"]["object"]=obj["selection"].clone();
                 if let Some(p)=self.pending_reads.get(k){out["pendingRead"]=json!(p.id)}
             }
+            if self.proof(k).is_some(){out["selectedAtLogin"]=json!(true)}
             out
         }).collect();
         json!({"tools":tools,"history":self.history,"viewsPaused":self.views_paused,"persistent":self.store.is_some()&&!self.storage_error,"storageError":self.storage_error})
@@ -437,7 +456,7 @@ async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Va
         }
         if inspect {
             return Ok(
-                json!({"epoch":binding["epoch"],"actions":permitted_actions(c,&binding),"resources":object::sources(c,&binding)["resources"]}),
+                json!({"epoch":binding["epoch"],"actions":permitted_actions(c,&binding),"resources":object::sources(c,&binding)["resources"],"microphone":microphone::source(c,&binding)["purpose"]}),
             );
         }
         if d["epoch"] != binding["epoch"] {
@@ -497,9 +516,19 @@ impl Hub {
     fn approve(&mut self, d: &Value, scope: Scope) -> Outcome<Value> {
         self.expire();
         let key = uuid(d, "id")?;
+        if scope.views.iter().any(|v| v == microphone::KIND)
+            && (self.proof(&key).is_none()
+                || d["duration"] != "once"
+                || scope.views.len() != 1
+                || !scope.actions.is_empty()
+                || scope.object.is_some())
+        {
+            return Err(denied());
+        }
         let persistent = d["duration"] == "persistent";
         if persistent
-            && (self.store.is_none()
+            && (self.proof(&key).is_some()
+                || self.store.is_none()
                 || self.storage_error
                 || self.tools.keys().filter(|k| self.durable(k)).count() >= 2)
         {
@@ -593,7 +622,8 @@ impl Hub {
             if d["version"] != allowed["version"] || args != allowed["boundInput"] {
                 return Err(denied());
             }
-        } else if !g.scope.views.contains(&name) {
+        } else if !g.scope.views.contains(&name) || (name == microphone::KIND && args != json!({}))
+        {
             return Err(denied());
         }
         if !matches!(name.as_str(), "invoke" | "object") && self.detached {
@@ -698,6 +728,12 @@ impl Hub {
             return Ok(json!({"valid":true}));
         }
         let out = &d["value"];
+        if self.views[i].job["kind"] == microphone::KIND
+            && d["status"] == "ok"
+            && !microphone::result(out)
+        {
+            return Err(bad());
+        }
         if d["status"] == "ok" && (!out.is_object() || out.to_string().len() > 524288) {
             return Err(bad());
         }
@@ -724,7 +760,7 @@ pub(super) async fn console(
     // the hotel again immediately before an action and when releasing output.
     if op == "validateView" || (op == "answerView" && d["status"] == "ok") {
         let task = uuid(&d, "id")?;
-        let (call, cap, epoch) = {
+        let (call, cap, epoch, microphone) = {
             let mut lock = s.connection.lock().await;
             let c = controls(&s, &h, &mut lock)?;
             let item = c
@@ -739,10 +775,15 @@ pub(super) async fn console(
                 probe(c, &g.scope.binding, cap, None)?,
                 cap,
                 g.scope.binding["epoch"].clone(),
+                (item.job["kind"] == microphone::KIND)
+                    .then(|| microphone::inspect(c, &g.scope.binding, &item.grant))
+                    .transpose()?,
             )
         };
         let response = verify_at_hotel(call, cap).await;
-        if !matches!(response,Ok(ref v) if v["epoch"]==epoch) {
+        if !matches!(response,Ok(ref v) if v["epoch"]==epoch)
+            || !microphone::allowed(microphone, &epoch).await
+        {
             if let Some(c) = s.connection.lock().await.as_mut() {
                 c.automation.views.retain(|v| v.id != task);
             }
@@ -751,8 +792,14 @@ pub(super) async fn console(
     }
     let mut lock = s.connection.lock().await;
     let c = controls(&s, &h, &mut lock)?;
+    if (op == "validateView" || (op == "answerView" && d["status"] == "ok"))
+        && !microphone::valid(c, &uuid(&d, "id")?)
+    {
+        return Err(stale());
+    }
     Ok(Json(match op {
         "list" => c.automation.status(),
+        "changeObject" => c.automation.change_object(&uuid(&d, "id")?)?,
         "reviewObject" => {
             let key = uuid(&d, "id")?;
             let pending = c.automation.pending_reads.get(&key).ok_or_else(stale)?;
@@ -776,7 +823,10 @@ pub(super) async fn console(
     }))
 }
 fn trusted_transport(s: &Local, h: &HeaderMap) -> Outcome<()> {
-    if s.product != "traveler"
+    tool_transport(s, h, "traveler")
+}
+fn tool_transport(s: &Local, h: &HeaderMap, product: &str) -> Outcome<()> {
+    if s.product != product
         || h.get(header::HOST).and_then(|v| v.to_str().ok())
             != Some(&format!("127.0.0.1:{}", s.port))
         || h.get_all(header::AUTHORIZATION).iter().count() > 1
@@ -873,11 +923,19 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
     } else {
         None
     };
-    let request = {
+    let (request, mic) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(signed_out)?;
-        probe(c, &a.scope.binding, cap, intent)?
+        (
+            probe(c, &a.scope.binding, cap, intent)?,
+            (a.name == microphone::KIND)
+                .then(|| microphone::inspect(c, &a.scope.binding, &a.key))
+                .transpose()?,
+        )
     };
+    if !microphone::allowed(mic, &a.scope.binding["epoch"]).await {
+        return Err(denied());
+    }
     let mut verified = verify_at_hotel(request, cap).await?;
     if verified["epoch"] != a.scope.binding["epoch"] {
         return Err(stale());
@@ -927,10 +985,11 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
     }
     let (tx, rx) = oneshot::channel();
     let view_id = id();
+    let input = microphone::task(c, a)?;
     c.automation.views.push_back(Task {
         grant:a.key.clone(),id:view_id.clone(),request:a.request.clone(),leased:false,expires:a.until,tx,
         job:json!({"id":view_id,"grant":a.key,"caller":a.caller,"account":a.account,
-            "kind":a.name,"input":a.args,"dream":app,"digest":a.scope.binding["digest"],"epoch":a.scope.binding["epoch"],
+            "kind":a.name,"input":input,"dream":app,"digest":a.scope.binding["digest"],"epoch":a.scope.binding["epoch"],
             "expires":seconds()+a.until.saturating_duration_since(Instant::now()).as_secs()})
     });
     drop(lock);
@@ -943,10 +1002,17 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
     }
     Ok(answer)
 }
-async fn transact(s: Shared, a: Action, d: Value) -> Outcome<Json<Value>> {
+async fn transact(s: Shared, a: Action, d: Value, visited: bool) -> Outcome<Json<Value>> {
     let response = dispatch(&s, &a, &d).await;
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(signed_out)?;
+    // Serialize the last permission check with the response commit. A revoke
+    // between the read and this point must also discard a completed result.
+    let response = if visited && !a.using_choice(c) {
+        Err(stale())
+    } else {
+        response
+    };
     c.automation.finish(&a, response.is_ok())?;
     response.map(|v| Json(json!({"value":v})))
 }
@@ -962,10 +1028,16 @@ pub(super) async fn client(
     let mut lock = s.connection.lock().await;
     let c = lock
         .as_mut()
-        .filter(|v| v.session.is_some() && !v.disconnected)
+        .filter(|v| !v.disconnected)
         .ok_or_else(denied)?;
-    let user = account(c)?.to_owned();
     let op = text(&d, "op")?;
+    if c.session.is_none() {
+        if op == "pair" && c.pending.is_none() && !h.contains_key(header::AUTHORIZATION) {
+            return c.automation.wait_pair(&d).map(Json);
+        }
+        return Err(denied());
+    }
+    let user = account(c)?.to_owned();
     if op == "pair" && !h.contains_key(header::AUTHORIZATION) {
         return c.automation.pair(&d).map(Json);
     }
@@ -980,10 +1052,11 @@ pub(super) async fn client(
         }
         "invoke" => {
             let action = c.automation.prepare(&key, &d, user)?;
+            let visited = action.using_choice(c);
             drop(lock);
             // A dropped HTTP response must not allow duplicate execution or
             // leave a grant marked in flight indefinitely.
-            tokio::spawn(transact(s, action, d))
+            tokio::spawn(transact(s, action, d, visited))
                 .await
                 .map_err(|_| stale())?
         }

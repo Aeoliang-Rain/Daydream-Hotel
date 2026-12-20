@@ -17,6 +17,7 @@ import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows
 import { type SurfaceOwner, ensure, localDisplay, viewState } from "./AssistProtocol";
 import { registerSurface } from "./AssistVisual";
 import { type CaptureEvent, captureBridge } from "./CaptureBridge";
+import { processorHost } from "./CaptureProcessor";
 import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt";
 import { clipboardBridge, useClipboard } from "./ClipboardBridge";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
@@ -34,6 +35,7 @@ import { invokeNotification, route } from "./PushBridge";
 import { PushCategories } from "./PushSettings";
 import { useSecureDialog } from "./SecurePanel";
 import { labels } from "./ShelfCompatibility";
+import { withTemporaryFile } from "./TemporaryFile";
 import { windowsClient } from "./connection";
 import { rpc } from "./connection";
 import { environment } from "./environment";
@@ -367,21 +369,25 @@ export function ProgramView({
     const capture = captureBridge(
       program,
       selected,
-      captureDriver(
+      processorHost(
+        captureDriver(
+          context,
+          owner,
+          entry.title,
+          selected,
+          node,
+          requestCapture,
+          () =>
+            live &&
+            !blocked &&
+            actions.current.account.id === owner.id &&
+            actions.current.account.instance === owner.instance &&
+            actions.current.account.context === owner.context,
+          () => info.current().actualEnvironment.visible && fits(),
+          onHostEvent,
+        ),
         context,
-        owner,
-        entry.title,
-        selected,
-        node,
-        requestCapture,
-        () =>
-          live &&
-          !blocked &&
-          actions.current.account.id === owner.id &&
-          actions.current.account.instance === owner.instance &&
-          actions.current.account.context === owner.context,
-        () => info.current().actualEnvironment.visible && fits(),
-        onHostEvent,
+        () => (local && link ? { session: local.session, channel: link.channel } : undefined),
       ),
     );
     const stopCapture = () => capture.stopAll();
@@ -671,6 +677,7 @@ export function ProgramView({
         return;
       }
       if (
+        call.name.startsWith("compute.") ||
         call.name.startsWith("dream.") ||
         call.name.startsWith("capture.") ||
         call.name.startsWith("location.") ||
@@ -691,7 +698,25 @@ export function ProgramView({
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          if (call.name.startsWith("dream.")) value = await delegate(call);
+          if (call.name.startsWith("compute.")) {
+            if (!link || !local || !selected) throw Error("UNSUPPORTED_MODULE");
+            const channel = link.channel;
+            if (
+              !["compute.pause", "compute.release", "compute.cancel"].includes(call.name) &&
+              !info.current().actualEnvironment.visible
+            )
+              throw Error("FOREGROUND_REQUIRED");
+            if (call.temporaryFile) throw Error("OPERATION_DENIED");
+            value = await rpc("local", {
+              ...context,
+              session: local.session,
+              channel,
+              method: "compute",
+              operation: call.name,
+              input: call.input,
+            });
+            if (link?.channel !== channel) return;
+          } else if (call.name.startsWith("dream.")) value = await delegate(call);
           else if (call.name.startsWith("capture.")) value = await capture.invoke(call, gesture);
           else if (call.name.startsWith("location.")) value = await geo.invoke(call, gesture);
           else if (call.name.startsWith("clipboard.")) {
@@ -720,7 +745,7 @@ export function ProgramView({
           } else
             value =
               call.name === "records.request"
-                ? await data.read(call.input)
+                ? await data.read(call.input, gesture)
                 : await sessions.invoke(call);
         } catch (e) {
           const code = e instanceof Error ? e.message : "";
@@ -822,6 +847,30 @@ export function ProgramView({
         }
       }
       if (!live || blocked) return;
+      let args = call.input;
+      if (call.temporaryFile === true) {
+        const channel = link.channel;
+        try {
+          args = await withTemporaryFile(
+            program,
+            spec,
+            call,
+            gesture && !opening,
+            () =>
+              live &&
+              !blocked &&
+              fits() &&
+              link?.channel === channel &&
+              info.current().actualEnvironment.visible,
+            () => rpc("capabilities", { dream: context.dream }),
+            () => selectFile({ title: entry.title, spec }),
+          );
+        } catch (e) {
+          if (e instanceof Error && e.message === "FILE_CANCELLED") return;
+          throw e;
+        }
+        if (!live || blocked || link?.channel !== channel) return;
+      }
       const result = await rpc<{
         outputGrant?: string;
         media?: "play" | "pause";
@@ -837,10 +886,21 @@ export function ProgramView({
         name: spec.name,
         continueOnce: !!pcm,
         version: spec.version,
-        input: call.input,
+        input: args,
       });
       if (!live || blocked) return;
-      if (result.error || !checkFields(spec.output, result.value)) throw Error("INVALID_OUTPUT");
+      if (result.error) {
+        if (!spec.errors.includes(result.error)) throw Error("INVALID_OUTPUT");
+        const failed = (await frontend.run("receive", [
+          { name: spec.name, error: result.error, revision: result.revision },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!failed || failed.call) throw Error("INVALID_OUTPUT");
+        if (failed.state !== undefined) state = failed.state;
+        return;
+      }
+      if (!checkFields(spec.output, result.value)) throw Error("INVALID_OUTPUT");
       if (result.media === "play" && pcm) {
         audio.current?.pause();
         if (!result.outputGrant) {

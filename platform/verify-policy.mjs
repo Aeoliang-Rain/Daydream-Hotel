@@ -133,6 +133,29 @@ export async function verifyPolicy(args) {
   const budget = (scope, target, runtime, product = "admin", status = 200) =>
     update("setQuota", { scope, target, runtime }, product, status);
   await budget("member", principal, { subscriptions: 1 }, "admin", 403);
+  await budget("person", person, { computeSlots: 9 }, "admin", 400);
+  await budget("dream", dream, { computeIdleMs: 999 }, "admin", 400);
+  await budget("dream", dream, { computeSlots: 5, computeInput: 300, computeTimeMs: 1250 });
+  await budget("person", person, {
+    computeMemoryMiB: 8,
+    computeBuffer: 10000,
+    computeTimeMs: 1500,
+  });
+  await budget(
+    "member",
+    principal,
+    { computeOutput: 900, computeIdleMs: 2000, computeSlots: 2 },
+    "studio",
+  );
+  const { runtime: compute } = await call(users[0])("capabilities", { dream });
+  assert.equal(compute.computeSlots, 2);
+  assert.equal(compute.computeBuffer, 10000);
+  assert.equal(compute.computeInput, 300);
+  assert.equal(compute.computeOutput, 900);
+  assert.equal(compute.computeMemoryMiB, 8);
+  assert.equal(compute.computeTimeMs, 1250);
+  assert.equal(compute.computeIdleMs, 2000);
+  console.log("Compute limits combine the hotel, traveler, dream and member rules");
   await budget("dream", dream, { subscriptions: 1 }, "studio", 403);
   await budget("member", person, { subscriptions: 1 }, "studio", 403);
   await budget("member", principal, { subscriptions: 1, intervalMs: 1200 }, "studio");

@@ -1,7 +1,8 @@
 import { Button, Spinner } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
-import { native, post, rpc } from "./connection";
+import { LoginTool } from "./LoginTool";
+import { native, post, rpc, windowsClient } from "./connection";
 
 type Method = "internal" | "external";
 export function methods(v: unknown): Method[] {
@@ -19,6 +20,7 @@ export function LoginMethods({
 }) {
   const [progress, set] = useState<{ mode: Method; link?: string }>();
   const [busy, wait] = useState(false);
+  const [pairing, select] = useState<string>();
   const [error, fail] = useState("");
   async function cancel() {
     set(undefined);
@@ -79,8 +81,9 @@ export function LoginMethods({
     if (busy) return;
     fail("");
     wait(true);
+    select(undefined);
     try {
-      const response = await post(native ? "login" : `login?mode=${mode}`, { mode });
+      const response = await post(native ? "login" : `login?mode=${mode}`, { mode, pairing });
       if (response.mode !== mode) throw Error("METHOD");
       if (response.opened && native) {
         set({ mode });
@@ -124,6 +127,9 @@ export function LoginMethods({
   return (
     <div className="stack">
       {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}
+      {windowsClient && available.length > 0 && import.meta.env.VITE_PRODUCT === "traveler" && (
+        <LoginTool pairing={pairing} select={select} busy={busy} />
+      )}
       {available.map((m, i) => (
         <Button
           key={m}

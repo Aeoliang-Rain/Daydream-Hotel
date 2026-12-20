@@ -3,7 +3,7 @@
 import { request } from "node:http";
 import type { Fields } from "./program.js";
 
-export type ViewOperation = "open" | "read" | "control" | "visual" | "point";
+export type ViewOperation = "requestMicrophone" | "open" | "read" | "control" | "visual" | "point";
 /** One approved object for this launch. Cloud uses the exact KV key
  * and a lowercase 64-digit revision. Local objects use UUIDs. */
 export type ObjectSelection = { resource: string; object: string; cloud?: true } & (
@@ -42,7 +42,7 @@ export type GrantedCatalog = {
 export type AgentError = Error & { status: number };
 const failure = (code: string, status = 0): AgentError =>
   Object.assign(new Error(code), { status });
-export function localAgent(port: number, caller: string) {
+function adapter(port: number, caller: string, studio: boolean) {
   if (
     !Number.isInteger(port) ||
     port < 1 ||
@@ -59,14 +59,14 @@ export function localAgent(port: number, caller: string) {
     if (payload.op !== "pair" && !credential) return Promise.reject(failure("PAIR_REQUIRED"));
     return new Promise((resolve, reject) => {
       const data = Buffer.from(JSON.stringify(payload));
-      if (data.length > 20000) throw failure("REQUEST_TOO_LARGE");
+      if (data.length > (studio ? 2 * 1024 * 1024 : 20000)) throw failure("REQUEST_TOO_LARGE");
       const req = request(
         {
           hostname: "127.0.0.1",
           port,
           agent: false,
           method: "POST",
-          path: "/agent/v1",
+          path: studio ? "/agent/v1/studio-build" : "/agent/v1",
           headers: {
             "content-type": "application/json",
             "content-length": data.length,
@@ -78,7 +78,7 @@ export function localAgent(port: number, caller: string) {
           let total = 0;
           res.on("data", (chunk: Buffer) => {
             total += chunk.length;
-            if (total > 600000) {
+            if (total > (studio ? 2 * 1024 * 1024 : 600000)) {
               reject(failure("INVALID_AGENT_REPLY"));
               res.destroy();
               return;
@@ -98,7 +98,7 @@ export function localAgent(port: number, caller: string) {
               if (status !== 200) {
                 reject(
                   failure(
-                    typeof obj.error === "string" && /^[A-Z_]{1,64}$/.test(obj.error)
+                    typeof obj.error === "string" && /^(?:[A-Z_]{1,64}|E[0-9]{4})$/.test(obj.error)
                       ? obj.error
                       : "AGENT_REFUSED",
                     status,
@@ -118,7 +118,7 @@ export function localAgent(port: number, caller: string) {
           reject(failure("RESULT_UNKNOWN"));
           req.destroy();
         },
-        payload.op === "invoke" && payload.kind === "object" ? 125000 : 35000,
+        studio ? 75000 : payload.op === "invoke" && payload.kind === "object" ? 125000 : 35000,
       );
       req.once("close", () => clearTimeout(timer));
       req.once("error", (error: NodeJS.ErrnoException) =>
@@ -149,6 +149,23 @@ export function localAgent(port: number, caller: string) {
         });
       return pairing;
     },
+    async compile(
+      source: string,
+      trial?: { name: string; input: Record<string, unknown>; state?: unknown },
+    ) {
+      if (typeof source !== "string" || Buffer.byteLength(source) > 768 * 1024)
+        throw failure("INVALID_SOURCE_SIZE");
+      try {
+        return await send<{ package: string; source: string; trial: unknown }>({
+          op: "compile",
+          source,
+          trial,
+        });
+      } finally {
+        credential = undefined;
+        pairing = undefined;
+      }
+    },
     discover: () => send<GrantedCatalog>({ op: "discover" }),
     invoke: ({ request, dream, kind, input, ...a }: Invoke) =>
       send<{ value: unknown }>({
@@ -168,4 +185,14 @@ export function localAgent(port: number, caller: string) {
       return response;
     },
   };
+}
+
+export function localAgent(port: number, caller: string) {
+  const { pair, discover, invoke, status, cancel, revoke } = adapter(port, caller, false);
+  return { pair, discover, invoke, status, cancel, revoke };
+}
+/** Windows Studio only. Each explicit approval is bound to one exact source file. */
+export function studioAgent(port: number, caller: string) {
+  const { pair, compile, revoke } = adapter(port, caller, true);
+  return { pair, compile, revoke };
 }

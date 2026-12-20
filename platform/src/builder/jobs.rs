@@ -32,7 +32,7 @@ pub(crate) async fn enqueue(
        "INSERT INTO build_job(dream_id,revision,source_guard,binding) VALUES($1,$2,$3,$4)
         ON CONFLICT(dream_id,revision) DO UPDATE
         SET status='queued',created=clock_timestamp(),claimed=NULL,digest=NULL,source_guard=excluded.source_guard,
-            run_id=excluded.run_id,binding=excluded.binding,attempt=0,lease=NULL,phase=NULL,finished=NULL
+            run_id=excluded.run_id,binding=excluded.binding,attempt=0,lease=NULL,phase=NULL,finished=NULL,build_recipe=NULL,build_failure=NULL
         WHERE NOT build_job.published AND (build_job.status IN ('unavailable','blocked','timeout','cancelled')
           OR (build_job.source_guard IS NOT NULL AND build_job.source_guard IS DISTINCT FROM excluded.source_guard))
         RETURNING id", &[&app,&rev,&guard,&binding]).await?.ok_or(Fault(403,"DENIED"))?;
@@ -199,7 +199,7 @@ async fn execute(
             (true, Some(f), Some(g)) => f.fetch(pool, instance, app, g).await,
             (false, _, None) if ticket.proof.is_none() => {
                 let raw = sources.read(source, rev).await?;
-                Ok((compile(&raw)?, raw))
+                Ok((compile_source(&raw)?, raw))
             }
             _ => Err(Fault(403, "SOURCE_DENIED")),
         }
@@ -210,7 +210,10 @@ async fn execute(
         .unwrap_or_else(|_| Err(timeout()));
     let mut phase = "fetch";
     let mut raw_hash = String::new();
-    if let Ok((m, raw)) = &fetched {
+    let mut diagnostic = None;
+    let mut recipe = Value::Null;
+    let mut original = None;
+    if let Ok((m, raw)) = &mut fetched {
         raw_hash = digest(raw);
         {
             let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
@@ -224,16 +227,25 @@ async fn execute(
             t.commit().await?;
         }
         phase = "compile";
-        if let Err(e) = tokio::time::timeout(
-            Duration::from_secs(20),
-            isolated::validate(
-                &ticket.lease("compile", &raw_hash),
-                raw,
-                &program::package_digest(m)?,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| Err(timeout()))
+        let work = async {
+            let settings = {
+                let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+                let t = db.transaction().await?;
+                let settings = rust::gate(&t, m).await?;
+                t.commit().await?;
+                settings
+            };
+            recipe = json!({"revision":rev,"source":raw_hash,"settings":settings,"layers":{}});
+            let stage = ticket.lease("compile", &raw_hash);
+            let converted = rust::assemble(m, &stage, &mut recipe, &mut diagnostic).await?;
+            let binary = serde_json::to_vec(&converted).map_err(|_| invalid())?;
+            isolated::validate(&stage, &binary, &program::package_digest(&converted)?).await?;
+            original = Some(std::mem::replace(m, converted));
+            Ok(())
+        };
+        if let Err(e) = tokio::time::timeout(Duration::from_secs(36), work)
+            .await
+            .unwrap_or_else(|_| Err(timeout()))
         {
             fetched = Err(e)
         }
@@ -287,6 +299,18 @@ async fn execute(
     {
         fetched = Err(e)
     }
+    if fetched.is_ok()
+        && let Some(input) = original.as_ref()
+    {
+        match rust::gate(&t, input).await {
+            Ok(revision) => recipe["approvedSettings"] = json!(revision),
+            Err(e) => fetched = Err(e),
+        }
+    }
+    let failure = fetched
+        .as_ref()
+        .err()
+        .map(|e| diagnostic.as_deref().unwrap_or(e.1));
     let mut result = None::<String>;
     let status = match fetched {
         Ok((m, raw)) => {
@@ -311,8 +335,8 @@ async fn execute(
         Err(_) => "unavailable",
     };
     t.execute(
-        "UPDATE build_job SET status=$2,digest=$3,phase=NULL,lease=NULL,finished=clock_timestamp() WHERE id=$1",
-        &[&job, &status, &result],
+        "UPDATE build_job SET status=$2,digest=$3,build_recipe=$4,build_failure=$5,phase=NULL,lease=NULL,finished=clock_timestamp() WHERE id=$1",
+        &[&job, &status, &result, &recipe, &failure],
     )
     .await?;
     t.commit().await?;

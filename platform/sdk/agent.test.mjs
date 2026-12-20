@@ -6,14 +6,14 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { localAgent } from "./dist/agent.js";
+import { localAgent, studioAgent } from "./dist/agent.js";
 
-async function fixture(t) {
+async function fixture(t, studio = false) {
   const credential = `dhr1_${randomBytes(32).toString("base64url")}`;
   const code = randomUUID();
   const calls = [];
   const server = createServer(async (req, res) => {
-    assert.equal(req.url, "/agent/v1");
+    assert.equal(req.url, studio ? "/agent/v1/studio-build" : "/agent/v1");
     assert.equal(req.method, "POST");
     assert(!req.headers.cookie && !req.headers.origin);
     let raw = "";
@@ -34,6 +34,8 @@ async function fixture(t) {
       res.statusCode = 403;
       return reply({ error: "AUTOMATION_DENIED", private: credential });
     }
+    if (body.op === "compile")
+      return reply({ package: "sample", trial: { ok: true }, source: "hash" });
     if (body.op === "invoke") return reply({ value: { done: true } });
     if (body.op === "revoke") return reply({ ok: true });
     reply({ state: "completed" });
@@ -197,4 +199,17 @@ test("object invocations send just the authorized operation", async (t) => {
   await client.invoke({ ...cloud, allow: true });
   assert.deepEqual(f.calls.at(-1), { op: "invoke", ...cloud });
   assert(!JSON.stringify(f.calls).includes("pairedReader"));
+});
+
+test("Studio reuses local pairing for a single compile and has no traveler actions", async (t) => {
+  const f = await fixture(t, true);
+  const client = studioAgent(f.port, "Build Helper");
+  assert.equal(client.invoke, undefined);
+  await assert.rejects(client.compile("abc"), /PAIR_REQUIRED/);
+  const pair = await client.pair();
+  assert.deepEqual(pair, { pairing: f.code, expiresIn: 180 });
+  const trial = { name: "notes.list", input: {} };
+  assert.equal((await client.compile("test", trial)).package, "sample");
+  assert.deepEqual(f.calls[1], { op: "compile", source: "test", trial });
+  await assert.rejects(client.compile("test", trial), /PAIR_REQUIRED/);
 });

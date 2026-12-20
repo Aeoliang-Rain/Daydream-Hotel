@@ -8,6 +8,7 @@ import {
 } from "../../../platform/sdk/src/privacy";
 import type { Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
+import { encryptedAction } from "./StorageFiles";
 import { native, rpc } from "./connection";
 
 type Preference = CloudPreference & { label?: string; kind?: string };
@@ -155,7 +156,7 @@ export function resourceAccess(
     publish();
   }
   return {
-    async read(input: Record<string, unknown>) {
+    async read(input: Record<string, unknown>, gesture = false) {
       if (
         closed ||
         program.layers[source]?.role !== "frontend" ||
@@ -168,8 +169,17 @@ export function resourceAccess(
       const item = program.resources.find((r) => r.id === input.resource && r.access === "owner");
       if (!item) throw Error("OPERATION_DENIED");
       const operation = { ...(input.operation as Record<string, unknown>) };
+      const fileAction =
+        item.encrypted &&
+        ((item.kind === "folder" &&
+          (item.location === "cloud" ||
+            operation.kind === "pick" ||
+            operation.kind === "preview")) ||
+          operation.kind === "share" ||
+          operation.kind === "remove");
       if (item.location === "local") {
         if (!native || program.requirements.localState === item.id) throw Error("OPERATION_DENIED");
+        if (fileAction) return encryptedAction(storage, local, item, operation, gesture);
         const op = objectRequest(operation);
         if (!item.encrypted) return local(item.id, op);
         if (op.kind === "put") {
@@ -202,7 +212,8 @@ export function resourceAccess(
         const session = await cloud;
         if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
         if (item.encrypted) {
-          if (item.kind !== "database") throw Error("OPERATION_DENIED");
+          if (fileAction)
+            return await encryptedAction(storage, local, item, operation, gesture, session);
           const op = objectRequest(operation);
           const api = storage.cloud(session);
           return op.kind === "put"

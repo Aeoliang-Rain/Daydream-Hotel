@@ -53,9 +53,13 @@ npx --no-install daydream verify MyDream
 - 协议 5 以 `daydream.dream/1` 为格式。宿主 SDK 包版本、协议代次与清单版本分别校验。云模块只下发描述和摘要。设备模块与云函数的执行、隐私授权、替换界面与后台运行须按各自测试记录确认。协议 4 的书库兼容测试不覆盖这些功能。
 - 在测试库编译普通客户端与设备模块后，运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-program`，另开终端执行 `python platform/check-program-ui.py`。测试只用临时签名与模拟身份，检查目录跳转、运行时接口隔离、超时和输出上限。
 
+See [device computations](sdk/compute.md) for the guest SDK, streaming backpressure, limits and session lifetime.
+
 ## Independent dream builder and signed packages
 
 The API now refuses BUILDER_PRIVATE_FILE. Give it the public key only. Run `hotel builder` separately with a restricted PostgreSQL login and an Ed25519 seed outside the runtime tree. Give both processes the same HOTEL_ID and BUILDER_PUBLIC_KEY, the unpadded base64url encoding of the raw 32-byte public key. Never use software release keys for dream packages. Linux requires a private Unix socket for the isolated, one-shot `hotel compiler` process. The deployment tools archive includes builder.md, builder-role.sql and the three systemd units. Perform the upgrade and permission checks there before accepting builds. Existing unsigned queued work requires resubmission. Automatic signing key rotation remains pending.
+
+To submit a Rust layer, first check which paths the administrator allows in Studio. For the precompiled path, use `daydream build DIRECTORY` followed by `daydream verify DIRECTORY`. For a source build, use `daydream source DIRECTORY` in a separate project copy. This writes a new `dream.json` containing the Rust source and a `dream.source.lock.json` receipt. Keep older outputs in a different directory. Only the named layer's `src/lib.rs`, optional `src/bindings.rs` and the locked SDK dependencies are supported. No Cargo project hooks run on the hotel. Review both files before committing to a repository. Any reader of that repository can see the embedded code. The command does not upload, sign or publish anything. See [optional node setup](rust-node/README.md) for the isolated toolchain and resource limits.
 
 Each creator can have up to ten queued or running jobs. The jobs endpoint returns the logical run ID, attempt number, stage and terminal state. Studio can cancel a pending run. A retry requires a fresh source and permission check. An interrupted lease expires after 90 seconds, with at most three attempts per run. Completion never publishes a candidate automatically.
 

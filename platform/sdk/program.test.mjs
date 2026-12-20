@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { bindings } from "./bin/bindings.mjs";
 import { compileProject, verifyProject } from "./bin/daydream.mjs";
 import { peers, validPeerManifest } from "./dist/peer.js";
 import { verifyProgram } from "./dist/program.js";
@@ -13,6 +14,26 @@ import { selectSurface, surfaceFailures, windowPolicy } from "./dist/windows.js"
 const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
 const sample = fileURLToPath(new URL("../examples/manual/", import.meta.url));
 const read = (name) => JSON.parse(readFileSync(sample + name, "utf8"));
+
+test("bundled guest modules use remapped paths and match their source packages", () => {
+  const root = fileURLToPath(new URL("../examples/", import.meta.url));
+  const paths = globSync("*/{cloud,local}/*.wasm", { cwd: root });
+  assert.ok(paths.length > 0);
+  for (const path of paths) {
+    const bytes = readFileSync(join(root, path));
+    assert.doesNotMatch(
+      bytes.toString("latin1"),
+      /[a-z]:\\|\/(?:users|home)\/|\.wf_workspace/i,
+      path,
+    );
+    const project = path.split(/[\\/]/)[0];
+    const pkg = JSON.parse(readFileSync(join(root, project, "dream.json"), "utf8"));
+    assert.ok(
+      Object.values(pkg.layers).some((layer) => layer.body === bytes.toString("base64url")),
+      path,
+    );
+  }
+});
 
 test("window policy matches shape and platform independently of width, retains fallbacks", () => {
   const r = {
@@ -78,6 +99,42 @@ test("assemble both frontends and a Rust module, verify every body and the lock"
   await assert.rejects(verifyProgram(pkg, report.packageManifestDigest), /LAYER_DIGEST_MISMATCH/);
 });
 
+test("pulse binds the media processor to the signed local action and UI", async () => {
+  const dir = fileURLToPath(new URL("../examples/pulse/", import.meta.url));
+  const { pkg, report } = await compileProject(dir, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${dir}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
+  await verifyProgram(pkg, report.packageManifestDigest);
+  for (const change of [
+    (p) => {
+      p.capture[0].processor.layer = "main";
+    },
+    (p) => {
+      p.capture[0].processor.action = "other.action";
+    },
+    (p) => {
+      p.capture[0].processor.purpose = "";
+    },
+    (p) => {
+      p.layers.main.allow = [];
+    },
+    (p) => {
+      p.actions[0].input.debug = "string";
+    },
+  ]) {
+    const altered = structuredClone(pkg);
+    change(altered);
+    await assert.rejects(verifyProgram(altered, report.packageManifestDigest), /INVALID_CAPTURE/);
+  }
+  const legacy = structuredClone(pkg);
+  const { processor: _processor, ...plain } = legacy.capture[0];
+  legacy.capture[0] = plain;
+  await assert.rejects(
+    verifyProgram(legacy, report.packageManifestDigest),
+    /PACKAGE_DIGEST_MISMATCH/,
+  );
+});
+
 test("relay keeps device notes out of hotel calls and binds both modules to one package", async () => {
   const dir = fileURLToPath(new URL("../examples/relay/", import.meta.url));
   const { pkg, report } = await compileProject(dir, web("esbuild"));
@@ -136,6 +193,21 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   await assert.rejects(build(), /LAYER_DEPENDENCY_DENIED/);
   put("shared/view.ts", "export {readFile as view} from 'node:fs'");
   await assert.rejects(build(), /UNDECLARED_IMPORT/);
+  for (const target of [
+    "@daydream/sdk/agent",
+    "@daydream/sdk/guest/../agent",
+    "@daydream/sdk/client",
+  ]) {
+    put("shared/view.ts", `export * from "${target}"`);
+    await assert.rejects(build(), /UNDECLARED_IMPORT/);
+  }
+  put(
+    "shared/view.ts",
+    'import {compute} from "@daydream/sdk/guest";export function view(){return compute.status()}',
+  );
+  const guest = await build();
+  assert.match(guest.report.guestSdk["compute.js"], /^[a-f0-9]{64}$/);
+  assert.equal(guest.report.guestSdk["agent.js"], undefined);
   put("shared/view.ts", "export function view(){return 42}");
   const rule = {
     platform: "windows",
@@ -306,4 +378,65 @@ test("privacy declarations checked during both compilation and verification of i
       await verifyProgram(pkg, report.packageManifestDigest);
       assert.deepEqual(pkg.resources[0].privacy, valid);
     }
+});
+
+test("binding generator uses declared actions, keeps audience limits and rejects unsafe identifiers", async () => {
+  const source = JSON.parse(
+    readFileSync(new URL("../examples/scan/manifest.json", import.meta.url), "utf8"),
+  );
+  const artifact = bindings(source);
+  assert.deepEqual(bindings(structuredClone(source)), artifact);
+  assert.equal(JSON.parse(artifact["actions.json"]).protocolVersion, 5);
+  const load = async (m) => {
+    const { outputFiles } = await web("esbuild").build({
+      stdin: { contents: bindings(m)["bindings.ts"], loader: "ts" },
+      write: false,
+      format: "esm",
+    });
+    return import(
+      `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
+    );
+  };
+  const api = await load(source);
+  assert.deepEqual(api.request("scan.step", {}), {
+    call: { name: "scan.step", input: {}, version: 1 },
+  });
+  assert.throws(() => api.request("scan.begin", { file: true }), /INVALID_INPUT/);
+  assert.throws(() => api.request("scan.step", { file: "x" }), /INVALID_INPUT/);
+  const privateAction = structuredClone(source);
+  privateAction.actions[0].audience = ["dream"];
+  assert.throws(() => api.request("other", {}), /OPERATION_DENIED/);
+  const restricted = await load(privateAction);
+  assert.throws(() => restricted.request("scan.begin", { file: "" }), /OPERATION_DENIED/);
+  for (const change of [
+    { name: 'unsafe"code' },
+    { name: "constructor" },
+    { name: "scan.cancel" },
+    { errors: ["bad#tag"] },
+    { permission: "x\\ny" },
+    { input: { bad: "prototype" } },
+    { input: { "field:bad": "string" } },
+  ]) {
+    const m = structuredClone(source);
+    Object.assign(m.actions[0], change);
+    assert.throws(() => bindings(m), /INVALID_ACTION_CONTRACT/);
+  }
+  const all = structuredClone(source);
+  all.actions[0].input = {
+    type: "strings",
+    score: "number",
+    size: "integer",
+    valid: "boolean",
+    "new-key": "string",
+  };
+  const typed = await load(all);
+  const input = { type: ["x"], score: 0.5, size: 0, valid: true, "new-key": "a" };
+  assert.equal(typed.request("scan.begin", input).call.version, 1);
+  for (const change of [
+    { score: Number.POSITIVE_INFINITY },
+    { size: Number.MAX_SAFE_INTEGER + 1 },
+    { valid: 0 },
+    { type: [0] },
+  ])
+    assert.throws(() => typed.request("scan.begin", { ...input, ...change }), /INVALID_INPUT/);
 });

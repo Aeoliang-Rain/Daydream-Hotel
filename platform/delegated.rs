@@ -148,7 +148,11 @@ impl Peers {
                         && r["kind"]=="database" && r["encrypted"]==false && r["schema"]["kv"]==true
                         && matches!(r["classification"].as_str(),Some("private"|"ordinary")))
                     .collect();
-                json!({"session":key(),"resources":resources})
+                let package=&body["result"];
+                let microphone=package["capture"].as_array().into_iter().flatten().find(|r|
+                    r["layer"]==package["defaultFrontend"] && r["device"]=="microphone"
+                ).map(|r|json!({"source":r["layer"],"purpose":r["purpose"]}));
+                json!({"session":key(),"resources":resources,"microphone":microphone})
             });
             self.callers.insert(app.into(), actor);
         }

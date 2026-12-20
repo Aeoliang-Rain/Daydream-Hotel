@@ -41,13 +41,16 @@ impl Running {
     pub(super) fn disclosure_for_object(&self, v: &Value) -> Result<Option<Value>> {
         let resource = self.declared_object(v)?;
         let op = &v["operation"];
-        if !matches!(text(op, "kind")?, "get" | "put") {
+        if !matches!(text(op, "kind")?, "get" | "put")
+            && !(op["kind"] == "remove" && resource["encrypted"] == true)
+            && !local_attachments::applies(resource, op)
+        {
             return Err(DENIED);
         }
         let object = canonical_uuid(op, "object")?;
         let request = canonical_uuid(v, "request")?;
         if resource["classification"] != "private"
-            || op["kind"] != "get"
+            || !matches!(op["kind"].as_str(), Some("get" | "preview"))
             || self.choices.contains(text(resource, "id")?)
         {
             return Ok(None);
@@ -97,6 +100,16 @@ impl Running {
         let app = Uuid::parse_str(text(v, "dream")?).map_err(|_| DENIED)?;
         let key = storage_key(&app.to_string(), resource)?;
         let store = self.objects.as_ref().ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
+        if local_attachments::applies(resource, operation) {
+            let store = store.clone();
+            return local_attachments::access(
+                &mut self.transfer,
+                store.as_ref(),
+                &key,
+                &object,
+                operation,
+            );
+        }
         let (rev, mut saved) = store.read(&key)?;
         let entries = saved.as_object_mut().ok_or("INVALID_LOCAL_DATA")?;
         let row = entries.get(&object);
@@ -106,6 +119,15 @@ impl Running {
                 return Err("LOCAL_WRITE_CONFLICT");
             }
             return Ok(record.clone());
+        }
+        if operation["kind"] == "remove" {
+            let expected = canonical_uuid(operation, "revision")?;
+            if row.is_none_or(|r| r["revision"] != expected.to_string()) {
+                return Err("LOCAL_WRITE_CONFLICT");
+            }
+            entries.remove(&object);
+            store.commit(&key, rev, &saved)?;
+            return Ok(json!({"removed": true}));
         }
         let previous = row.map(|r| &r["revision"]).unwrap_or(&Value::Null);
         if &operation["parent"] != previous {

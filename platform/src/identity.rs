@@ -24,6 +24,7 @@ const AUTH: &str = "/auth/v1/oidc/authorize";
 mod approval;
 mod independent_ui;
 struct Login {
+    tool: Option<visit::LoginTool>,
     request: Option<(uuid::Uuid, &'static str, String)>,
     verified: Mutex<Option<String>>,
     interaction: Mutex<Option<String>>,
@@ -56,6 +57,7 @@ struct Gateway {
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
 struct Permit {
+    tool: Option<visit::LoginTool>,
     instance: Option<uuid::Uuid>,
     #[serde(default)]
     tunnel: bool,
@@ -150,6 +152,9 @@ async fn grant(
             && cb.port().is_some_and(|p| p >= 1024)
             && cb.as_str() == callback
     };
+    if p.tool.as_ref().is_some_and(|tool| !tool.valid() || product!="traveler" || p.web!=Some(false) || g.visit_key.is_none() || p.instance.is_none()) {
+        return Err(deny());
+    }
     if !valid || cb.origin() == url.origin() {
         return Err(deny());
     }
@@ -162,6 +167,7 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            tool:p.tool,
             request: if let (Some(_), Some(instance)) = (&g.visit_key, p.instance) {
                 Some((instance, product, field("nonce")?))
             } else {

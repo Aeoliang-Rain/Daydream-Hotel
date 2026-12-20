@@ -218,3 +218,88 @@ test("Android requests VP8 only when available and preserves microphone defaults
     expect(recordingOptions(video, true, () => false)).toEqual({ videoBitsPerSecond: 384000 });
   }
 });
+
+test("a device grant never substitutes for a signed module declaration", async () => {
+  const { model, bridge, driver, prompts } = setup(false);
+  const call = capture.process("microphone");
+  await expect(bridge.invoke(call, true)).rejects.toThrow("UNDECLARED_OPERATION");
+  const spec = model.capture?.[0];
+  if (!spec) throw Error("missing declaration");
+  spec.processor = { layer: "speech", action: "speech.packet", purpose: "提取音频能量" };
+  await expect(bridge.invoke(capture.start("microphone"), true)).rejects.toThrow(
+    "UNDECLARED_OPERATION",
+  );
+  await expect(bridge.invoke(call, false)).rejects.toThrow("FOREGROUND_REQUIRED");
+  await expect(bridge.invoke(call, true)).rejects.toThrow("NATIVE_REQUIRED");
+  expect(prompts).toHaveLength(0);
+  expect(driver.prepare).toBeUndefined();
+});
+test("ordered capture packets reach only the approved processor, foreground exit aborts it", async () => {
+  const { model, state, driver, bridge, deliver, streams } = setup(false);
+  const spec = model.capture?.[0];
+  if (!spec) throw Error("missing declaration");
+  spec.processor = { layer: "speech", action: "speech.packet", purpose: "提取音频能量" };
+  const recorder = driver.record("microphone", {} as MediaStream);
+  driver.record = () => recorder;
+  const signal = vi.fn();
+  const process = vi.fn(async () => ({ energy: 7 }));
+  driver.prepare = async (intent, stop) => {
+    expect(intent.processor).toEqual(spec.processor);
+    stop.addEventListener("abort", signal, { once: true });
+    return process;
+  };
+  await bridge.invoke(capture.process("microphone"), true);
+  const bytes = new Uint8Array(10000);
+  recorder.ondataavailable?.({
+    data: { size: bytes.length, arrayBuffer: async () => bytes.buffer },
+  } as BlobEvent);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(process).toHaveBeenCalledTimes(2);
+  expect(process).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({ sequence: 0, mime: "audio/webm" }),
+  );
+  expect(process).toHaveBeenNthCalledWith(2, expect.objectContaining({ sequence: 1 }));
+  expect(deliver).toHaveBeenCalledTimes(2);
+  expect(deliver).toHaveBeenCalledWith(
+    expect.objectContaining({
+      name: "capture.result",
+      value: expect.objectContaining({ result: { energy: 7 } }),
+    }),
+    expect.any(Function),
+  );
+  expect(JSON.stringify(deliver.mock.calls)).not.toContain("bytesBase64");
+  state.visible = false;
+  bridge.recheck();
+  expect(signal).toHaveBeenCalledTimes(1);
+  expect(streams[0]?.stop).toHaveBeenCalledOnce();
+  bridge.dispose();
+});
+test("revocation while the module is busy discards the final result", async () => {
+  const { model, state, driver, bridge, deliver } = setup(false);
+  const spec = model.capture?.[0];
+  if (!spec) throw Error("missing declaration");
+  spec.processor = { layer: "speech", action: "speech.packet", purpose: "提取音频能量" };
+  const recorder = driver.record("microphone", {} as MediaStream);
+  driver.record = () => recorder;
+  let finish: () => void = () => {};
+  driver.prepare = async () => async () =>
+    new Promise((resolve) => {
+      finish = () => resolve({ energy: 5 });
+    });
+  await bridge.invoke(capture.process("microphone"), true);
+  recorder.ondataavailable?.({
+    data: { size: 1, arrayBuffer: async () => new ArrayBuffer(1) },
+  } as BlobEvent);
+  await vi.advanceTimersByTimeAsync(10);
+  state.allowed = false;
+  await vi.advanceTimersByTimeAsync(3000);
+  finish();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(deliver).toHaveBeenCalledWith(
+    expect.objectContaining({ name: "capture.ended" }),
+    expect.any(Function),
+  );
+  expect(JSON.stringify(deliver.mock.calls)).not.toContain("energy");
+  bridge.dispose();
+});

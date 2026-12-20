@@ -81,3 +81,9 @@ runuser -u daydream-builder -- test -w /run/daydream-build/compiler.sock
 确认 `journalctl -u daydream-builder.service` 中出现 `Build coordinator ready`。由独立造梦者提交固定修订，核对来源和摘要，验证未上架候选无法进入大厅。每位造梦者最多拥有 10 个排队或在建任务。通过 `jobs` 获取阶段、尝试次数和本次 `runId`，在造梦空间原任务详情取消，或调用 `cancelBuild(dream, id, runId)`。过期取消不得影响重新排队的任务。来源读取阶段上限 45 秒，编译上限 20 秒，90 秒过期的失联租约最多自动领取 3 次，耗尽后显示超时。排错后重新提交会重新验证资格和来源。每个阶段的凭据只对同一酒店、同一旅者、梦境、来源、修订、本轮尝试及对应快照有效。旧进程、重复结果和换包不能推进当前任务。
 
 对经授权的候选显式执行发布，再从旅者客户端打开。关闭签名服务后，新任务保持排队，旧版继续按已发布记录和签名校验。配置错误或编译服务不可用时先排查服务状态并重新提交，禁止回退到 API 进程加载私钥。
+
+## 可选 Rust 源码构建
+
+默认允许提交 WASM，不安装 Rust 编译节点。酒店后台在梦境编译方式下分别开启或关闭两条路径，造梦空间展示节点状态与构建详情。SDK 的 daydream source DIRECTORY 命令将 local 或 cloud 下带有 Cargo.lock 的 src/lib.rs 及可选 src/bindings.rs 生成源码输入 dream.json。请在专用工作副本操作，该命令会更新 dream.json 和 dream.source.lock.json。只有显式提交并在造梦空间申请构建才进入酒店流水线。禁止直接把源码清单当作可运行的梦境发布。daydream build 保留预编译 WASM 路径。
+
+节点部署、隔离配置、依赖来源、故障诊断与验收见独立的 daydream-rust-node-linux-x64 包内 README.md。BUILDER_RUST_SOCKET 仅配置于签名协调器，绝不向 API 或用户开放。

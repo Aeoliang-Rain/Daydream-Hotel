@@ -1,0 +1,16 @@
+[Unit]
+Description=Private Daydream Rust compiler channel
+
+[Socket]
+ListenStream=/run/daydream-rust/compiler.sock
+Accept=yes
+SocketUser=root
+SocketGroup=daydream-builder
+SocketMode=0660
+DirectoryMode=0755
+MaxConnections=4
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

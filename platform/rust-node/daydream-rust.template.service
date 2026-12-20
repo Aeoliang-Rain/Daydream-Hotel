@@ -1,0 +1,32 @@
+[Unit]
+Description=Compile a single Rust module in an offline namespace
+
+[Service]
+Type=exec
+User=daydream-rust
+Group=daydream-rust
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ExecStart=/usr/bin/python3 -I /opt/daydream/rust/worker.py /opt/daydream/rust/kit
+UMask=0077
+RuntimeMaxSec=20
+LimitCORE=0
+KillMode=control-group
+TasksMax=48
+MemoryMax=1G
+MemorySwapMax=0
+CPUQuota=150%
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/tmp:rw,nodev,nosuid,noexec,size=72M,mode=1777
+InaccessiblePaths=-/etc/daydream -/run/credentials

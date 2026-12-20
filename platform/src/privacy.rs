@@ -299,7 +299,7 @@ pub(crate) async fn run(
     // edition can also lazily start its first cloud read after publication.
     let session = sess.operation;
     t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&session,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
-    // Paired readers never inherit another reader's login choice. Bind the
+    // The login ledger validates the selected tool and its private proof. Bind the
     // run and every poll to one exact object and a native-only random nonce.
     let (reader, tool_label) = if let Some(tool) = data.get("pairedReader") {
         if sess.web || data.get("source").is_some() {
@@ -345,7 +345,7 @@ pub(crate) async fn run(
     } else {
         (String::new(), None)
     };
-    let login_allowed = reader.is_empty() && login_allowed && auth["visit"] == session;
+    let login_allowed = login_allowed && auth["visit"] == session;
     if cmd == "startPrivacyRun" {
         let source = if tool_label.is_some() {
             if let Some(existing)=t.query_opt("SELECT id FROM cloud_run WHERE actor=$1 AND dream=$2

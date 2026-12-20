@@ -36,7 +36,13 @@ type Usage = {
   references: number;
   reclaimable: number;
   target: string | null;
-  previewCache: { bytes: number; entries: number; maxBytes: number };
+  previewCache: {
+    bytes: number;
+    entries: number;
+    maxBytes: number;
+    generated?: number;
+    hits?: number;
+  };
   metrics: {
     database?: number;
     bytes: number;
@@ -740,6 +746,15 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
       </div>
       <small>
         数据库分项包含在整库统计内。身份服务、独立仓库、异机备份和系统其他用量尚无独立计量。高清预览只占内存，基础缩略图与原件一起保留。
+      </small>
+      <small>
+        已缓存 {cache.entries} 份高清预览，上限 {bytes(cache.maxBytes)}。
+        {cache.generated != null && cache.hits != null && (
+          <>
+            本次服务启动后生成 {cache.generated} 次，复用 {cache.hits} 次。
+          </>
+        )}
+        存储空间紧张时暂停缓存新预览，达到保留水位时只返回基础缩略图。
       </small>
       <div className="row">
         <Button disabled={busy || !cache.entries} onClick={() => void action("purgePreview")}>

@@ -94,6 +94,10 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
             .take(40)
             .collect::<String>()
     };
+    #[cfg(windows)]
+    if let Some(name) = c.automation.selected_label() {
+        reply["loginTool"] = json!(name);
+    }
     if let Some(id) = c.choices.begin() {
         let product = match s.product.as_str() {
             "admin" => "白日梦酒店后台",
@@ -105,8 +109,15 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
             .unwrap_or_default();
         let name = label(reply["name"].as_str().unwrap_or_default());
         let user = label(reply["id"].as_str().unwrap_or_default());
+        #[cfg(any(windows, target_os = "android"))]
+        let tool = c.automation.selected_label();
+        #[cfg(not(any(windows, target_os = "android")))]
+        let tool: Option<String> = None;
+        let scope = tool
+            .map(|name| format!("含另行授权的{name}。请核对编号。"))
+            .unwrap_or_else(|| "不包含 AI。".into());
         let summary = format!(
-            "{product} · {origin}\n旅者 {name} · {user}\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认，不包含 AI。"
+            "{product} · {origin}\n旅者 {name} · {user}\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}"
         );
         let s = std::sync::Arc::downgrade(s);
         tokio::spawn(async move {
@@ -351,20 +362,31 @@ mod dialog {
         let mut t = Template(Vec::new(), 0);
         t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
         t.long(0);
-        for n in [5, 0, 0, 306, 193, 0, 0] {
+        let extra = if summary.contains("配对号") { 74 } else { 0 };
+        for n in [5, 0, 0, 306, 193 + extra, 0, 0] {
             t.word(n)
         }
         t.text("本次登录的本机权限");
         t.word(10);
         t.text("MS Shell Dlg 2");
-        t.control(100, [14, 12, 278, 78], 0x80, summary);
+        t.control(100, [14, 12, 278, 78 + extra], 0x80, summary);
         let checkbox = WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
-        t.control(101, [14, 93, 278, 21], checkbox, "自动允许本地隐私数据读取");
-        t.control(102, [14, 117, 278, 21], checkbox, "自动允许设备权限");
-        t.control(2, [112, 153, 88, 25], WS_TABSTOP.0, "保持关闭");
+        t.control(
+            101,
+            [14, 93 + extra, 278, 21],
+            checkbox,
+            "自动允许本地隐私数据读取",
+        );
+        t.control(
+            102,
+            [14, 117 + extra, 278, 21],
+            checkbox,
+            "自动允许设备权限",
+        );
+        t.control(2, [112, 153 + extra, 88, 25], WS_TABSTOP.0, "保持关闭");
         t.control(
             1,
-            [207, 153, 85, 25],
+            [207, 153 + extra, 85, 25],
             WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
             "继续",
         );

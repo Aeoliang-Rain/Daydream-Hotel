@@ -14,10 +14,17 @@ def run(*args, **options):
     subprocess.run(args, check=True, **options)
 
 
-def package(output):
+def package(output, cli):
     base = Path(__file__).resolve().parent
     # Explicit source list. Never distribute a developer's target directory or local config.
     files = {
+        "pulse/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
+        "pulse": ("examples/pulse", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
+                                     "local/Cargo.lock", "manifest.json"]),
+        "pulse/docs": ("sdk", ["capture.md"]),
+        "scan/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
+        "scan": ("examples/scan", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
+                                   "local/Cargo.lock", "manifest.json", "README.md"]),
         "radio/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
         "radio": ("examples/radio", ["frontend/regular.ts", "frontend/large.ts",
                   "shared/controls.ts", "local/src/lib.rs", "local/Cargo.toml",
@@ -33,6 +40,12 @@ def package(output):
         "": (".", ["README.md"]),
     }
     with ZipFile(output, "w") as z:
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = Path(tmp) / "api"
+            run("node", cli, "bind", base/"examples/scan", generated)
+            for dest in ("frontend/bindings.ts", "local/src/bindings.rs", "actions.json"):
+                z.writestr(ZipInfo("scan/"+dest), (generated/Path(dest).name).read_bytes(),
+                           compress_type=ZIP_DEFLATED)
         for dest, (source, paths) in files.items():
             for item in paths:
                 data = (base / source / item).read_bytes()
@@ -55,6 +68,34 @@ def build(archive, cli, base):
     data.append(compile_guest(base, "relay", "field_notes", artifact="notes"))
     data.append(compile_guest(base, "relay", "cloud_points", layer="cloud", artifact="points"))
     project = base / "relay"
+    run("node", cli, "build", project, cwd=base)
+    run("node", cli, "verify", project, cwd=base)
+    data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    project = base / "scan"
+    run("node", cli, "bind", project, base/"regenerated", cwd=base)
+    for dest in ("frontend/bindings.ts", "local/src/bindings.rs", "actions.json"):
+        if (base/"regenerated"/Path(dest).name).read_bytes() != (project/dest).read_bytes():
+            sys.exit("Generated binding drift")
+    data.append(compile_guest(base, "scan", "sample_scan"))
+    run("node", cli, "build", project, cwd=base)
+    run("node", cli, "verify", project, cwd=base)
+    run("node", Path(__file__).resolve().parent/"check-scan.mjs", project, cwd=base)
+    data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    # Submit sources in a separate copy. The creator must be able to keep a
+    # runnable build and a reviewable, non-executable node input side by side.
+    source = base / "submission"
+    shutil.copytree(project, source, ignore=shutil.ignore_patterns("*.wasm", "dream*.json", "target"))
+    run("node", cli, "source", source, cwd=base)
+    raw = (source / "dream.json").read_bytes()
+    report = (source / "dream.source.lock.json").read_bytes()
+    track = json.loads(report)
+    if (track["sourceSha256"] != hashlib.sha256(raw).hexdigest()
+            or track["rustLayers"] != ["scan"]
+            or json.loads(raw)["layers"]["scan"]["kind"] != "rust"):
+        sys.exit("Invalid Rust source submission")
+    data.extend([raw, report])
+    project = base / "pulse"
+    data.append(compile_guest(base, "pulse", "sample_pulse"))
     run("node", cli, "build", project, cwd=base)
     run("node", cli, "verify", project, cwd=base)
     data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
@@ -81,7 +122,7 @@ def compile_guest(base, name, output, layer="local", artifact=None):
 
 if __name__ == "__main__":
     output, executable = [Path(name).resolve() for name in sys.argv[1:]]
-    package(output)
+    package(output, executable)
     with tempfile.TemporaryDirectory() as tmp:
         a = build(output, executable, Path(tmp)/"project")
         b = build(output, executable, Path(tmp)/"other-path")
@@ -97,5 +138,10 @@ if __name__ == "__main__":
                     "notes": json.loads(a[7]),
                     "relayLocalWasm": hashlib.sha256(a[8]).hexdigest(),
                     "relayCloudWasm": hashlib.sha256(a[9]).hexdigest(),
-                    "relay": json.loads(a[11])}
+                    "relay": json.loads(a[11]),
+                    "scanWasm": hashlib.sha256(a[12]).hexdigest(),
+                    "scan": json.loads(a[14]),
+                    "scanSource": json.loads(a[16]),
+                    "pulseWasm": hashlib.sha256(a[17]).hexdigest(),
+                    "pulse": json.loads(a[19])}
         output.with_suffix(".json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

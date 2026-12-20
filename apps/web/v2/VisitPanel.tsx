@@ -11,10 +11,16 @@ const options = [
 
 export function VisitPanel({ account }: { account: Account }) {
   const [choices, setChoices] = useState<LoginChoices>();
+  const [tool, setTool] = useState<string>();
   const [problem, setProblem] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, change] = useState(0);
   const version = useRef(0);
+  useEffect(() => {
+    const refresh = () => change((n) => n + 1);
+    window.addEventListener("hotel-login-tool", refresh);
+    return () => window.removeEventListener("hotel-login-tool", refresh);
+  }, []);
   useEffect(() => {
     if (busy) return;
     const seq = revision;
@@ -23,17 +29,20 @@ export function VisitPanel({ account }: { account: Account }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function load() {
       try {
-        const me = await rpc<Account>("me", {}, guard.signal);
+        const me = await rpc<Account & { loginTool?: string }>("me", {}, guard.signal);
         if (guard.signal.aborted || seq !== version.current) return;
         if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
           throw Error("UNVERIFIED_SESSION");
         setProblem(false);
         setChoices(me.loginChoices);
+        setTool(native && typeof me.loginTool === "string" ? me.loginTool : undefined);
         if (me.loginChoices.pending) timer = setTimeout(load, 1200);
+        else if (native && me.loginTool) timer = setTimeout(load, 7500);
       } catch {
         if (guard.signal.aborted || seq !== version.current) return;
         setChoices(undefined);
         setProblem(true);
+        setTool(undefined);
       }
     }
     void load();
@@ -60,7 +69,15 @@ export function VisitPanel({ account }: { account: Account }) {
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许">
       <h3>本次登录的自动允许</h3>
-      <p>仅免除已有权限范围内的重复询问。系统权限仍需单独确认，当前未包含 AI。</p>
+      <p>仅免除已有权限范围内的重复询问。系统权限仍需单独确认。</p>
+      {choices &&
+        (tool ? (
+          <p>
+            本次登录已选 <bdi>{tool}</bdi>。仍需分别授予操作范围，其他工具不会继承。
+          </p>
+        ) : (
+          <p>当前未包含 AI。</p>
+        ))}
       {options.map(([key, label]) => {
         const available = native || key === "cloudPrivacy";
         const pending = key !== "cloudPrivacy" && choices?.pending;

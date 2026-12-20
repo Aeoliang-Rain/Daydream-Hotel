@@ -1,5 +1,6 @@
 import type { Program, ViewModel } from "../../../platform/sdk/src/program";
 export const tasks = {
+  requestMicrophone: "申请前台录音",
   open: "打开",
   read: "读取公开控件",
   control: "操作公开控件",
@@ -46,7 +47,15 @@ export function validate(task: Task, account: string) {
   const i = task.input;
   ensure(plain(i) && Object.hasOwn(tasks, task.kind));
   const keys = (...names: string[]) => Object.keys(i).every((k) => names.includes(k));
-  if (task.kind === "open") {
+  if (task.kind === "requestMicrophone") {
+    ensure(
+      keys("purpose", "automatic") &&
+        typeof i.purpose === "string" &&
+        i.purpose.trim().length > 0 &&
+        i.purpose.length <= 320 &&
+        typeof i.automatic === "boolean",
+    );
+  } else if (task.kind === "open") {
     // More routes require an independently verified declaration. Root has no parameters.
     ensure(
       keys("path", "params") &&

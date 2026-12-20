@@ -3,22 +3,28 @@
 use super::*;
 
 async fn call(s: &Shared, a: &Action, command: &str, data: &Value) -> Outcome<Value> {
-    let req = {
+    let (req, automatic) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(stale)?;
         valid(c, a)?;
         let cookie = c.session.as_ref().ok_or_else(stale)?;
         let privacy = c.privacy.as_ref().ok_or_else(denied)?;
-        c.http
-            .post(format!("{}/client/rpc", c.entry))
+        let mut body = data.clone();
+        let mut req = c.http.post(format!("{}/client/rpc", c.entry));
+        let mut automatic = false;
+        if let (Some(proof), Some(visit)) = (c.automation.proof(&a.key), &c.visit) {
+            req = req.header("x-hotel-visit", visit.clone());
+            body["pairedReader"]["loginProof"] = json!(proof);
+            automatic = true;
+        }
+        let req = req
             .header(header::COOKIE, combine(&c.routing, cookie)?)
             .header("origin", &c.entry)
             .header("x-daydream", "4")
-            // Send only the native privacy guard to the pinned hotel. Do
-            // not forward the login preapproval receipt of another reader.
             .header("x-hotel-privacy", privacy.guard.clone())
             .timeout(Duration::from_secs(8))
-            .json(&json!({"command":command,"data":data}))
+            .json(&json!({"command":command,"data":body}));
+        (req, automatic)
     };
     let response = req.send().await.map_err(|_| upstream())?;
     if !response.status().is_success() {
@@ -26,7 +32,11 @@ async fn call(s: &Shared, a: &Action, command: &str, data: &Value) -> Outcome<Va
     }
     let value = parse(response).await?;
     let lock = s.connection.lock().await;
-    valid(lock.as_ref().ok_or_else(stale)?, a)?;
+    let c = lock.as_ref().ok_or_else(stale)?;
+    valid(c, a)?;
+    if automatic && c.visit.is_none() {
+        return Err(stale());
+    }
     Ok(value)
 }
 

@@ -78,6 +78,12 @@ ALTER TABLE build_job ADD COLUMN IF NOT EXISTS binding text;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS lease text;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS phase text;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS finished timestamptz;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS build_recipe jsonb;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS build_failure text;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS allow_wasm boolean NOT NULL DEFAULT true;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS allow_rust boolean NOT NULL DEFAULT false;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS build_revision bigint NOT NULL DEFAULT 1;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS rust_seen timestamptz;
 -- Jobs queued before attempt credentials existed require a new authorization.
 UPDATE build_job SET status='blocked',finished=clock_timestamp(),claimed=NULL
  WHERE status IN ('queued','building') AND binding IS NULL;
@@ -368,4 +374,30 @@ CREATE INDEX IF NOT EXISTS secure_timeline ON secure_message(room,n);
 -- New signed programs cannot inherit the sessions of a legacy library.
 ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS protocol integer NOT NULL DEFAULT 4;
 ALTER TABLE secure_consent ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '';
+-- Trust challenges also advance for pending devices. Only actual delivery
+-- membership changes may rotate an encrypted conversation's sender channel.
+ALTER TABLE traveler ADD COLUMN IF NOT EXISTS secure_revision bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS secure_consent_device ON secure_consent(device);
+CREATE OR REPLACE FUNCTION secure_device_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF (NEW.state='trusted') IS DISTINCT FROM (TG_OP='UPDATE' AND OLD.state='trusted') THEN
+   UPDATE traveler SET secure_revision=secure_revision+1 WHERE id=NEW.traveler_id;
+   IF NEW.state='revoked' THEN
+     DELETE FROM secure_consent WHERE device=NEW.id;
+     DELETE FROM secure_prekey WHERE device=NEW.id;
+   END IF;
+ END IF;
+ RETURN NEW;
+END
+$$;
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='device_identity'::regclass AND tgname='secure_device_change') THEN
+   DELETE FROM secure_consent c USING device_identity d WHERE d.id=c.device AND d.state='revoked';
+   DELETE FROM secure_prekey k USING device_identity d WHERE d.id=k.device AND d.state='revoked';
+   CREATE TRIGGER secure_device_change AFTER INSERT OR UPDATE OF state ON device_identity
+     FOR EACH ROW EXECUTE FUNCTION secure_device_change();
+ END IF;
+END
+$$;
 COMMIT;

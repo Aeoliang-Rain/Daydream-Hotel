@@ -33,14 +33,23 @@ const tools = [
   ],
   [
     "invoke",
-    "Call one approved action, scoped object query or public view operation. For an object send exactly the selection from discover. Wait for the traveler to review any privacy prompt. Use a new request UUID. Never automatically replay an uncertain result.",
+    "Call one approved action, scoped object query or public view operation. For an object send exactly the selection from discover. Wait for the traveler to review any privacy prompt. Use a new request UUID. Never automatically replay an uncertain result. requestMicrophone accepts only {}. It checks system restrictions and asks for manual action in the foreground. It cannot start recording or return audio. Never retry a declined request.",
     schema(
       {
         request: idType,
         dream: idType,
         kind: {
           type: "string",
-          enum: ["invoke", "open", "read", "control", "visual", "point", "object"],
+          enum: [
+            "invoke",
+            "open",
+            "read",
+            "control",
+            "visual",
+            "point",
+            "object",
+            "requestMicrophone",
+          ],
         },
         input: { type: "object" },
         name: { type: "string" },

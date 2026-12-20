@@ -277,7 +277,7 @@ struct Package {
     requirements: Requirements,
 }
 impl Package {
-    fn validate(&self) -> Res<()> {
+    fn validate(&self, build_input: bool) -> Res<()> {
         require(
             self.format == FORMAT
                 && self.sdk == 5
@@ -339,6 +339,9 @@ impl Package {
                         && !s.contains("sourceMappingURL")
                         && !s.contains("-----BEGIN PRIVATE KEY")
                 }),
+                "rust" if build_input => {
+                    layer.role != "frontend" && crate::builder::rust::valid(&bytes)
+                }
                 "wasm" => layer.role != "frontend" && bytes.starts_with(b"\0asm\x01\0\0\0"),
                 _ => false,
             };
@@ -358,7 +361,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("compute.") && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -444,12 +447,31 @@ pub(crate) fn uses_content(manifest: &Value) -> bool {
         .is_some_and(|caps| caps.iter().any(|c| c == "content.read"))
 }
 pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
+    parse(bytes, false)
+}
+pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     require(bytes.len() <= MAX)?;
     let pkg: Package = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
-    pkg.validate()?;
+    pkg.validate(build_input)?;
     let data: Value = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
-    functions::validate(&data)?;
+    if build_input {
+        // Validate the future cloud ABI declarations. This projection is
+        // never returned, persisted, signed, or passed to the runtime.
+        let mut preview = data.clone();
+        for layer in preview["layers"]
+            .as_object_mut()
+            .ok_or(MISSING)?
+            .values_mut()
+        {
+            if layer["kind"] == "rust" {
+                layer["kind"] = json!("wasm");
+            }
+        }
+        functions::validate(&preview)?;
+    } else {
+        functions::validate(&data)?;
+    }
     crate::network::validate(&data)?;
     crate::push::validate(&data)?;
     crate::clipboard::validate(&data)?;

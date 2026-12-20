@@ -405,7 +405,7 @@ impl Actor<'_> {
         Ok(json!({"ticket":ticket,"expires":expires}))
     }
     async fn roster(&self, t: &Transaction<'_>, room: Uuid, rev: i64) -> Res<Group> {
-        let rows=t.query("SELECT d.id,d.signing,d.exchange,d.traveler_id FROM secure_member m
+        let rows=t.query("SELECT d.id,d.signing,d.exchange,d.traveler_id,u.secure_revision FROM secure_member m
             JOIN traveler u ON u.id=m.account AND u.enabled JOIN device_identity d ON d.traveler_id=m.account AND d.state='trusted'
             WHERE m.room=$1 AND m.admitted ORDER BY d.id LIMIT 129 FOR SHARE OF d",&[&room]).await?;
         if rows.is_empty() || rows.len() > 128 {
@@ -415,7 +415,15 @@ impl Actor<'_> {
         if !devices.contains(&self.identity) {
             return Err(TRUST);
         }
-        let roster = digest(&serde_json::to_vec(&json!([rev, devices])).map_err(|_| BAD)?);
+        // AB -> ABC -> AB must not resume AB's previous sender channel.
+        // Keep untouched rooms compatible until the first device change.
+        let revisions: Vec<i64> = rows.iter().map(|row| row.get("secure_revision")).collect();
+        let membership = if revisions.iter().all(|n| *n == 0) {
+            json!([rev, devices])
+        } else {
+            json!([rev, devices, revisions])
+        };
+        let roster = digest(&serde_json::to_vec(&membership).map_err(|_| BAD)?);
         let ctx = json!({"app":self.app,"session":room,"epoch":self.generation.to_string(),"roster":roster});
         let channel = channel_identifier(&ctx.to_string()).map_err(|_| BAD)?;
         Ok(Group {

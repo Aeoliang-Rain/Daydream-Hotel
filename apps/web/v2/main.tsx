@@ -46,6 +46,7 @@ import "./art/daydream.css";
 import "./hotel.css";
 import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
+import { BuildPolicy } from "./BuildPolicy";
 import { ConnectorSettings, FunctionSettings } from "./CloudPanel";
 import { DeviceRecovery, Devices } from "./Devices";
 import { EditionPolicy } from "./EditionPolicy";
@@ -282,6 +283,7 @@ function Admin({ run, account }: { run: Run; account: Account }) {
       <Reports admin run={run} />
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
+      <BuildPolicy run={run} />
       <PolicyPanel product="admin" run={run} />
       <ProtocolPanel run={run} refresh={refresh} />
       <EditionPolicy apps={apps} run={run} refresh={refresh} />
@@ -433,6 +435,7 @@ function Hotel() {
             PROTOCOL_INCOMPATIBLE: "当前宿主不支持此通信协议，请检查客户端更新。",
             MANIFEST_INCOMPATIBLE: "请更新客户端以支持此清单格式。",
             VERSION_REVOKED: "此版本已撤销，请在大厅查看可用版本。",
+            UNKNOWN_PACKAGE: "此版本已下架或不可用。请返回梦境大厅刷新，查看是否有可用版本。",
             UPDATE_REQUIRED: "梦境需要更新，请先保存草稿。",
             SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
             WINDOW_REQUIRED: "此梦境需要独立窗口，请允许弹出窗口并重试。",

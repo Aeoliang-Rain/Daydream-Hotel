@@ -14,12 +14,17 @@
     "push.md",
     "clipboard.md",
     "location.md",
+    "compute.md",
     "capture.md"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./guest": {
+      "types": "./dist/guest.d.ts",
+      "import": "./dist/guest.js"
     },
     "./agent": {
       "types": "./dist/agent.d.ts",

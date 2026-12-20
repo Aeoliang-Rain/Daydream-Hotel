@@ -44,3 +44,42 @@ Node.js 使用 `import { localAgent } from "@daydream/sdk/agent"`。调用 `loca
 调用 `discover` 检查 `object`。非空时，用 `kind: "object"`、新的请求 UUID 和原样的 `input: catalog.object` 调用 `invoke`。工具不能替换对象、检索词、操作或修订号。`get` 返回内容和修订号，`preview` 返回文字的前 80 个字符，`search` 仅返回是否命中已批准的文字，`changed` 仅比较已批准的修订号。后两项返回布尔值字段 `matched` 和 `changed`。没有后台订阅或免检查的结果缓存。
 
 登录后新配对的工具不继承旅者登录时选择的免提醒。首次需要提醒时，请旅者在“旅者档案 → 自动化授权”里查看待处理请求。单次只作用于本次请求，本次运行绑定当前配对及梦境运行。不再问仍需匹配相同的可信读取方，撤销配对后新工具不可沿用。工具不能启动确认、选择答案或获取提示内容。最多等待两分钟，工具可取消，超时后先查询状态。审计与回执不含读取结果。
+
+### 登录时选择一个可信工具
+
+这一步可选。Windows 旅者客户端默认不配对。连接酒店后，先点「登录时配对 AI（可选）」，再用该页给出的端口启动本机工具，在三分钟内核对完整配对号并选中它。同名工具可能来自不同进程。认证窗口和本机确认窗口会再次显示所选工具，请核对编号，不认识就取消登录。
+
+登录前工具没有梦境或账号权限。登录完成后，在「自动化授权」逐项核对梦境、资源、操作和期限。只有该连接在另行授权的范围内可使用本次登录勾选的云端隐私读取、本地隐私读取或设备权限。三项默认关闭，可以分别关闭或全部关闭。登录后新配对、同名工具、切换账号、静默恢复和重启都不会继承。工具不得代替旅者作答。
+
+需要先后读取不同资源时，选择有期限的授权。完成第一项后，由旅者点「结束当前授权，重新选择范围」再授权下一项。旧授权立即失效。用单次授权完成操作后配对就会结束，不能继续沿用。撤销、取消或响应中断时先查回执，避免重复调用。
+
+### 请求前台录音
+
+仅当已打开的梦境在默认前端声明了麦克风用途，旅者才能给登录时所选工具单独授权一次「申请前台录音」。在 `discover` 的 `views` 中看到 `requestMicrophone` 后，用新的请求 UUID、该梦境 UUID、`kind: "requestMicrophone"` 和空对象 `input: {}` 调用 `invoke`。请旅者把该梦境保持在前台。请求只检查系统权限并交由旅者处理，工具不会取得媒体流、音频文件或设备凭据。
+
+| 返回状态 | 接下来的操作 |
+| --- | --- |
+| `USER_GESTURE_REQUIRED` | 如需录音，由旅者自行在梦境中开始并完成系统确认。此状态不代表已开始录音。 |
+| `DECLINED` | 旅者拒绝，停止请求。 |
+| `SYSTEM_DENIED` | 系统或浏览器已拒绝，停止请求。 |
+| `UNAVAILABLE` | 没有可用的媒体接口或无法核验权限，不尝试绕过检查。 |
+
+## Windows 造梦空间本地编译
+
+安装与本机对应的 studio-rust-1.100.1 工具包后，造梦者可在梦境调试中查看本机端口。工具只在回环地址请求配对，使用 SDK 的 studioAgent 接口。不能用 Git、旅者或云端凭据调用这一入口。
+
+```ts
+import { studioAgent } from "@daydream/sdk/agent";
+import { readFile } from "node:fs/promises";
+
+const client = studioAgent(port, "Build Helper");
+const source = await readFile("dream.json", "utf8");
+const { pairing } = await client.pair();
+// 在工具中仅展示配对码，等待造梦者核对并授权。
+await waitForUserApproval(pairing);
+const { package: candidate, trial } = await client.compile(source, {
+  name: "notes.list", input: {}, state: { lines: [] }
+});
+```
+
+这里的 port 由用户提供，waitForUserApproval 是工具自己的等待交互。第二个参数是可选的隔离试跑输入。输入必须是用户在造梦空间选中的同一份 UTF-8 文件内容。授权限一次、最长十分钟，不能自动重试。未完成时可以使用 client.revoke() 或从界面撤销。所有凭据仅由 SDK 保存在进程内，不能写入项目、命令行或日志。切换或退出账号后必须重新配对。编译与试跑均不能读取真实旅者数据、访问系统能力、执行外部脚本或发布梦境。

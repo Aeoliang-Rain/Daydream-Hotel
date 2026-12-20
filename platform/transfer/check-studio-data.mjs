@@ -1,8 +1,8 @@
-import { fixtureSource } from "../verify-source.mjs";
 // Imported by check-recovery.mjs on a disposable PG17 cluster only.
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, randomBytes, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fixtureSource } from "../verify-source.mjs";
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const json = (b) => Buffer.from(JSON.stringify(b));
 const sort = (v) =>
@@ -418,6 +418,9 @@ export async function verifyStudio({
   });
   const fixed = await commit(fix.id, await review(fix.id));
   assert.equal((await content(second, fixed.epoch)).records[0].data.rating, 1);
+  const priorPoint = { dream, point: fixed.guard, scope: "dream" };
+  const priorReview = await studio("inspect", priorPoint, 200, "carol");
+  assert(priorReview.plan && priorReview.changes > 0);
   const undo = { from: 2, to: 1, steps: [{ op: "stateBoolean", field: "state", target: "read" }] };
   const reverse = await edition("2.0.1", undo);
   const back = await migrate({ ...undo, package: reverse.digest });
@@ -429,15 +432,78 @@ export async function verifyStudio({
   console.log(
     "Studio: signed joint activation, denied undeclared rules, rollback after injected abort, safe retry, forced old-client update, stale epoch, forward repair and reverse migration OK",
   );
+  const incompatible = { dream, point: fixed.guard, scope: "dream" };
+  const beforeBlocks = await points();
+  const blocked = await studio("inspect", incompatible, 200, "carol");
+  assert.equal(blocked.schemaBlockCount, 1);
+  assert.deepEqual(blocked.schemaBlocks, [{ dream, version: reverse.version, requiredSchema: 2 }]);
+  assert(!blocked.plan);
+  const forced = await studio(
+    "restore",
+    { ...incompatible, confirm: priorReview.plan, confirmScope: "dream" },
+    409,
+    "carol",
+  );
+  assert.equal(forced.error, "DATA_MIGRATION_REQUIRED");
+  const all = { point: fixed.guard, scope: "hotel" };
+  const full = await rpc("inspect", all, "admin");
+  assert.deepEqual(full.schemaBlocks, blocked.schemaBlocks);
+  assert(!full.plan);
+  await rpc("restore", { ...all, confirmScope: "hotel", confirm: "forged" }, "admin", 409);
+  await db.query("UPDATE traveler SET name='new name' WHERE id=$1", [carol]);
+  const person = await rpc(
+    "inspect",
+    { scope: "traveler", traveler: carol, point: fixed.guard },
+    "admin",
+  );
+  assert.equal(person.schemaBlockCount, undefined);
+  assert(person.plan);
+  assert.equal(await points(), beforeBlocks);
+  assert.equal((await read()).schema, 1);
+  assert.equal((await read()).currentDigest, reverse.digest);
+  console.log(
+    "Studio: conflicting schema requires version with schema 2 for app and hotel; owner traveler unaffected, zero side effects",
+  );
+  assert.equal(person.profiles, 1);
+  await rpc(
+    "restore",
+    {
+      scope: "traveler",
+      traveler: carol,
+      point: fixed.guard,
+      confirmScope: "traveler",
+      confirm: person.plan,
+    },
+    "admin",
+  );
+  assert.equal((await one("SELECT name FROM traveler WHERE id=$1", [carol])).name, "C");
+  assert.equal((await read()).currentDigest, reverse.digest);
+  assert.equal((await read()).schema, 1);
+  const revoke = { dream, base: reverse.digest, digest: second.digest, policy: "revoke" };
+  await rpc("restrictEdition", revoke, "admin");
+  await content(second, rev.epoch, {}, 410);
   const targetPoint = { dream, point: changed.guard, scope: "dream" };
   const plan3 = await studio("inspect", targetPoint, 200, "carol");
-  await studio(
+  const recovered = await studio(
     "restore",
     { ...targetPoint, confirm: plan3.plan, confirmScope: "dream" },
     200,
     "carol",
   );
   const live = await read();
+  assert.equal(live.currentDigest, reverse.digest);
+  const freshEpoch = +(await one("SELECT epoch FROM hotel_instance")).epoch;
+  assert(freshEpoch > rev.epoch);
+  await content(reverse, rev.epoch, {}, 409);
+  await content(second, freshEpoch, {}, 410);
+  await content(first, freshEpoch, {}, 409);
+  await approve(reverse);
+  const reloaded = await content(reverse, freshEpoch);
+  assert.equal(reloaded.schema, 1);
+  assert.equal(reloaded.records.length, 3);
+  console.log(
+    "Studio: compatible point from earlier package restored, active digest retained, stale epoch and revoked edition denied",
+  );
   assert.equal(live.schema, 1);
   assert.equal(live.records, 3);
   assert.equal((await read({ dream: other })).records, 2);
@@ -448,5 +514,19 @@ export async function verifyStudio({
   );
   console.log(
     "Studio: app guard recovery by non-admin creator kept other app and member progress intact",
+  );
+  const fullGuard = { scope: "hotel", point: recovered.guard };
+  const allowed = await rpc("inspect", fullGuard, "admin");
+  assert(allowed.plan && !allowed.schemaBlockCount);
+  await rpc("restore", { ...fullGuard, confirm: allowed.plan, confirmScope: "hotel" }, "admin");
+  assert.equal((await read()).currentDigest, reverse.digest);
+  const fullEpoch = +(await one("SELECT epoch FROM hotel_instance")).epoch;
+  assert(fullEpoch > freshEpoch);
+  await content(second, fullEpoch, {}, 410);
+  await content(reverse, freshEpoch, {}, 409);
+  await approve(reverse);
+  assert.equal((await content(reverse, fullEpoch)).records[0].data.rating, 1);
+  console.log(
+    "Studio: owner profile restored independently, compatible hotel rollback restored content but kept current code and revocations",
   );
 }

@@ -428,7 +428,8 @@ pub(super) async fn handle(
         let details = l
             .request
             .as_ref()
-            .map(|(instance, product, _)| json!({"hotel":instance,"client":product}));
+            .map(|(instance, product, _)| json!({"hotel":instance,"client":product,
+                "tool":l.tool.as_ref().map(|t|json!({"pair":t.pair,"name":t.name}))}));
         let r = send(g, l, Method::GET, "/auth/v1/users/register", h, None, None).await?;
         if r.status() != StatusCode::OK {
             return Ok(Some(

@@ -1,0 +1,606 @@
+//! Cooperative device computations. A task owns explicit serialized state,
+//! never guest linear memory, a journal, a device grant or an OS file handle.
+//! At most one unacknowledged result can be held per stream.
+use super::*;
+const UNKNOWN: &str = "TASK_CLOSED";
+const BAD: &str = "INVALID_INPUT";
+const BUFFER: &str = "COMPUTE_BUFFER";
+const MAX_STEPS: u64 = 8192;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Bounds {
+    slots: usize,
+    memory: u64,
+    buffer: usize,
+    time: u64,
+    idle: Duration,
+    input: usize,
+    output: usize,
+}
+impl Bounds {
+    fn parse(v: &Value) -> Self {
+        let cap = |key: &str, high| {
+            if v.is_null() {
+                high
+            } else {
+                v[key].as_u64().unwrap_or(0).min(high)
+            }
+        };
+        Self {
+            slots: cap("computeSlots", 8) as usize,
+            memory: cap("computeMemoryMiB", 16),
+            buffer: cap("computeBuffer", 262144) as usize,
+            time: cap("computeTimeMs", 30000),
+            idle: Duration::from_millis(cap("computeIdleMs", 300000)),
+            input: cap("computeInput", 16384) as usize,
+            output: cap("computeOutput", 65536) as usize,
+        }
+    }
+    fn report(self) -> Value {
+        json!({"slots":self.slots,"memoryMiB":self.memory,"bufferBytes":self.buffer,
+            "timeMs":self.time,"idleMs":self.idle.as_millis() as u64,"inputBytes":self.input,
+            "outputBytes":self.output,"fuel":FUEL,"stepLimit":MAX_STEPS})
+    }
+}
+struct Task {
+    processor: Value,
+    mode: String,
+    touched: Instant,
+    state: Vec<u8>,
+    pending: Vec<u8>,
+    version: u64,
+    steps: u64,
+    used: u64,
+    runtime: Duration,
+    paused: bool,
+}
+impl Task {
+    fn size(&self) -> usize {
+        self.state.len() + self.pending.len()
+    }
+    fn view(&self, id: &str) -> Value {
+        json!({"id":id,"mode":self.mode,"steps":self.steps,"revision":self.version,
+            "fuelUsed":self.used,"elapsedMicros":self.runtime.as_micros() as u64,
+            "paused":self.paused,"ready":!self.pending.is_empty(),"bytes":self.size()})
+    }
+}
+pub(super) struct Tasks {
+    limits: Bounds,
+    work: BTreeMap<String, Task>,
+}
+impl Tasks {
+    pub(super) fn new(v: &Value) -> Self {
+        Self {
+            limits: Bounds::parse(v),
+            work: BTreeMap::new(),
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        self.work.clear()
+    }
+    // The hotel may deny one input device while the underlying local module
+    // remains authorized. Retire all matching foreground/background processors.
+    pub(super) fn revoke_capture(&mut self, probe: &Value) {
+        self.work.retain(|_, t| {
+            t.processor.is_null()
+                || t.processor["source"] != probe["source"]
+                || t.processor["device"] != probe["device"]
+        });
+    }
+    pub(super) fn expire(&mut self) {
+        self.work
+            .retain(|_, t| t.touched.elapsed() < self.limits.idle)
+    }
+    pub(super) fn sync(&mut self, v: &Value) {
+        let next = Bounds::parse(v);
+        if next != self.limits {
+            self.clear();
+            self.limits = next;
+        }
+        self.expire()
+    }
+    fn size(&self) -> usize {
+        self.work.values().map(Task::size).sum()
+    }
+}
+fn length(value: &Value) -> Result<usize> {
+    Ok(serde_json::to_vec(value).map_err(|_| BAD)?.len())
+}
+impl Running {
+    // The same counters cover stateless invocations, task steps and delegated
+    // calls. Creating or pausing a task does not reset the action budget.
+    pub(super) fn charge(&mut self, a: &Value, start: Instant) -> Result<()> {
+        for (k, max) in [
+            ("", 180),
+            (
+                text(a, "name")?,
+                a["maxCalls"].as_u64().ok_or(INVALID)?.min(180),
+            ),
+        ] {
+            let rate = self.rates.entry(k.into()).or_insert((start, 0));
+            if rate.0.elapsed() >= Duration::from_secs(60) {
+                *rate = (start, 0)
+            }
+            if rate.1 >= max {
+                return Err("RATE_LIMIT");
+            }
+            rate.1 += 1;
+        }
+        Ok(())
+    }
+    fn enough(&self) -> bool {
+        let b = self.tasks.limits;
+        b.slots > 0
+            && b.time > 0
+            && self.machine.is_some()
+            && self.package["requirements"]["memoryMiB"]
+                .as_u64()
+                .is_some_and(|m| m <= b.memory)
+    }
+    pub(super) fn check_step(&self, input: &Value, task: bool) -> Result<()> {
+        if !self.enough() || (!task && self.tasks.work.len() >= self.tasks.limits.slots) {
+            return Err(LIMIT);
+        }
+        if length(input)? > self.tasks.limits.input {
+            return Err("INPUT_LIMIT");
+        }
+        Ok(())
+    }
+    pub(super) fn check_result(&self, output: &Value, start: Instant) -> Result<()> {
+        let b = self.tasks.limits;
+        if start.elapsed() > Duration::from_millis(b.time) {
+            return Err("EXECUTION_TIMEOUT");
+        }
+        if length(output)? > b.output {
+            return Err("RESULT_LIMIT");
+        }
+        Ok(())
+    }
+    pub(super) fn capture_scope(&self, v: &Value) -> Result<Option<Value>> {
+        let Some(processing) = v.get("processing") else {
+            return Ok(None);
+        };
+        let device = text(processing, "device")?;
+        let background = processing["background"].as_bool().ok_or(DENIED)?;
+        let declaration = self.package["capture"]
+            .as_array()
+            .ok_or(DENIED)?
+            .iter()
+            .find(|d| {
+                d["device"] == device
+                    && d["layer"] == self.selected
+                    && d["processor"]["layer"] == self.module
+                    && (!background || d["background"] == true)
+            })
+            .ok_or(DENIED)?;
+        let name = text(&declaration["processor"], "action")?;
+        if !self
+            .actions()
+            .any(|a| a["name"] == name && a["permission"] == "compute" && a["version"] == 1)
+        {
+            return Err(DENIED);
+        }
+        match text(v, "operation")? {
+            "compute.load" if v["input"]["mode"] == "session" => {}
+            "compute.step"
+                if v["input"]["name"] == name
+                    && v["input"]["version"] == 1
+                    && v["input"]["input"]["sequence"] == v["input"]["step"] => {}
+            _ => return Err(DENIED),
+        }
+        Ok(Some(
+            json!({"source":self.selected,"processor":self.module,"device":device,"background":background}),
+        ))
+    }
+    pub(super) fn compute(&mut self, v: &Value) -> Result<Value> {
+        let processor = self.capture_scope(v)?.unwrap_or(Value::Null);
+        let op = text(v, "operation")?;
+        let input = &v["input"];
+        let b = self.tasks.limits;
+        if !input.is_object() || length(input)? > 18432 {
+            return Err(BAD);
+        }
+        self.tasks.expire();
+        if op == "compute.status" && input.get("id").is_none() {
+            return Ok(json!({"limits":b.report(),"active":self.tasks.work.len(),
+                "bytes":self.tasks.size(),"available":self.enough() && self.journal.is_none(),
+                "module":self.module,"digest":self.package["layers"][&self.module]["sha256"]}));
+        }
+        if self.journal.is_some() || !self.enough() {
+            return Err(LIMIT);
+        }
+        if op == "compute.load" {
+            let mode = text(input, "mode")?;
+            if !matches!(mode, "session" | "stream") {
+                return Err(BAD);
+            }
+            if self.tasks.work.len() >= b.slots || b.buffer < 2 + self.tasks.size() {
+                return Err(LIMIT);
+            }
+            if !self.actions().any(|a| a["permission"] == "compute") {
+                return Err(DENIED);
+            }
+            let id = key();
+            let task = Task {
+                processor,
+                mode: mode.to_owned(),
+                touched: Instant::now(),
+                state: b"{}".to_vec(),
+                pending: vec![],
+                version: 0,
+                steps: 0,
+                used: 0,
+                runtime: Duration::ZERO,
+                paused: false,
+            };
+            let result = task.view(&id);
+            self.tasks.work.insert(id, task);
+            return Ok(result);
+        }
+        if op == "compute.run" {
+            return self.step(input, None);
+        }
+        let id = text(input, "id")?;
+        if op == "compute.cancel" || op == "compute.release" {
+            self.tasks.work.remove(id).ok_or(UNKNOWN)?;
+            return Ok(json!({"closed":true}));
+        }
+        if self.tasks.work.get(id).ok_or(UNKNOWN)?.processor != processor {
+            return Err(DENIED);
+        }
+        if op == "compute.step" {
+            return self.step(input, Some(id));
+        }
+        let t = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
+        match op {
+            "compute.status" => return Ok(t.view(id)),
+            "compute.pause" => t.paused = true,
+            "compute.resume" => t.paused = false,
+            "compute.read" => {
+                if t.paused {
+                    return Err("TASK_PAUSED");
+                }
+                if t.mode != "stream" || t.pending.is_empty() {
+                    return Err("NOT_READY");
+                }
+                if input["step"] != t.steps {
+                    return Err("STEP_CONFLICT");
+                }
+                let result = serde_json::from_slice(&t.pending).map_err(|_| INVALID)?;
+                t.pending = Vec::new();
+                t.touched = Instant::now();
+                return Ok(result);
+            }
+            _ => return Err(DENIED),
+        }
+        t.touched = Instant::now();
+        Ok(t.view(id))
+    }
+    fn step(&mut self, command: &Value, id: Option<&str>) -> Result<Value> {
+        let a = self
+            .actions()
+            .find(|a| {
+                a["name"] == command["name"]
+                    && a["version"] == command["version"]
+                    && a["permission"] == "compute"
+            })
+            .cloned()
+            .ok_or(DENIED)?;
+        let input = &command["input"];
+        if !matches(&a["input"], input) {
+            return Err(BAD);
+        }
+        self.check_step(input, id.is_some())?;
+        let slots = &self.tasks.work;
+        let (state, version) = if let Some(id) = id {
+            let task = slots.get(id).ok_or(UNKNOWN)?;
+            if task.paused {
+                return Err("TASK_PAUSED");
+            }
+            if task.steps >= MAX_STEPS {
+                return Err(LIMIT);
+            }
+            if !task.pending.is_empty() {
+                return Err("BACKPRESSURE");
+            }
+            if command["step"] != task.steps {
+                return Err("STEP_CONFLICT");
+            }
+            (
+                serde_json::from_slice(&task.state).map_err(|_| INVALID)?,
+                task.version,
+            )
+        } else {
+            (json!({}), 0)
+        };
+        let start = Instant::now();
+        self.charge(&a, start)?;
+        let (out, fuel) = self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({
+            "name":a["name"],"version":a["version"],"input":input,"state":state,"revision":version
+        })))?;
+        self.check_result(&out, start)?;
+        if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
+            return Err("EXECUTION_TIMEOUT");
+        }
+        if let Some(err) = out["error"].as_str() {
+            if !includes(&a["errors"], err) {
+                return Err("INVALID_OUTPUT");
+            }
+            return Ok(json!({"error":err}));
+        }
+        if !matches(&a["output"], &out["value"]) || out.get("media").is_some() {
+            return Err("INVALID_OUTPUT");
+        }
+        let next = out.get("state");
+        if next.is_some_and(|s| !s.is_object() || a["sideEffect"] == "none") {
+            return Err("INVALID_OUTPUT");
+        }
+        let answer =
+            json!({"value":out["value"],"fuel":fuel,"revision":version+u64::from(next.is_some())});
+        let Some(id) = id else { return Ok(answer) };
+        let total = self.tasks.size();
+        let task = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
+        let state = next
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| INVALID)?;
+        let state_size = state.as_ref().map_or(task.state.len(), Vec::len);
+        let pending = if task.mode == "stream" {
+            serde_json::to_vec(&answer).map_err(|_| INVALID)?
+        } else {
+            vec![]
+        };
+        if state_size > 32768
+            || total - task.size() + state_size + pending.len() > self.tasks.limits.buffer
+        {
+            return Err(BUFFER);
+        }
+        if let Some(data) = state {
+            task.state = data;
+            task.version += 1
+        }
+        task.pending = pending;
+        task.steps += 1;
+        task.used += fuel;
+        task.runtime += start.elapsed();
+        task.touched = Instant::now();
+        if task.mode == "stream" {
+            Ok(task.view(id))
+        } else {
+            Ok(json!({"task":task.view(id),"result":answer}))
+        }
+    }
+}
+
+pub(super) fn collect_idle(lease: std::sync::Weak<Mutex<Running>>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(run) = lease.upgrade() else { break };
+            if let Ok(mut guard) = run.try_lock() {
+                guard.tasks.expire();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn limits(slots: u64) -> Value {
+        json!({"computeSlots":slots,"computeMemoryMiB":8,"computeBuffer":12000,
+            "computeInput":2048,"computeOutput":2048,"computeIdleMs":1200,"computeTimeMs":1000})
+    }
+    async fn attach() -> (Sessions, Value) {
+        let runs = Sessions::default();
+        let mut notes: Value =
+            serde_json::from_slice(include_bytes!("examples/notes/dream.json")).unwrap();
+        notes["requirements"]
+            .as_object_mut()
+            .unwrap()
+            .remove("localState");
+        notes["resources"] = json!([]);
+        let mut reply = json!({"result":notes,"epoch":3,"computeLimits":limits(2)});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        ctx["session"] = reply["local"]["session"].clone();
+        ctx["owner"] = reply["local"]["owner"].clone();
+        ctx["method"] = json!("attach");
+        ctx["frontend"] = json!("main");
+        let first = runs.call(ctx.clone()).await.unwrap();
+        ctx["channel"] = first["channel"].clone();
+        ctx["method"] = json!("compute");
+        (runs, ctx)
+    }
+    async fn call(runs: &Sessions, ctx: &Value, op: &str, args: Value) -> Result<Value> {
+        let mut body = ctx.clone();
+        body["operation"] = json!(format!("compute.{op}"));
+        body["input"] = args;
+        let probe = runs.probe(&body)?.unwrap();
+        assert!(probe.get("input").is_none() && probe.get("operation").is_none());
+        runs.call(body).await
+    }
+    #[tokio::test]
+    async fn independent_tasks_stream_pressure_pause_and_release() {
+        let (r, c) = attach().await;
+        let list = json!({"name":"notes.list","version":1,"input":{}});
+        let mut append = json!({"name":"notes.append","version":1,"input":{"text":"only here"}});
+        let status = call(&r, &c, "status", json!({})).await.unwrap();
+        assert_eq!(status["limits"]["slots"], 2);
+        assert_eq!(
+            call(&r, &c, "run", append.clone()).await.unwrap()["value"]["lines"],
+            json!(["only here"])
+        );
+        assert_eq!(
+            call(&r, &c, "run", list.clone()).await.unwrap()["value"]["lines"],
+            json!([])
+        );
+        let stream = call(&r, &c, "load", json!({"mode":"stream"}))
+            .await
+            .unwrap();
+        let id = &stream["id"];
+        let session = call(&r, &c, "load", json!({"mode":"session"}))
+            .await
+            .unwrap();
+        assert_ne!(id, &session["id"]);
+        assert_eq!(
+            call(&r, &c, "load", json!({"mode":"session"})).await,
+            Err(LIMIT)
+        );
+        append["id"] = id.clone();
+        append["step"] = json!(0);
+        let sent = call(&r, &c, "step", append.clone()).await.unwrap();
+        assert_eq!(sent["ready"], true);
+        assert!(sent.get("value").is_none());
+        assert_eq!(
+            call(&r, &c, "step", append.clone()).await,
+            Err("BACKPRESSURE")
+        );
+        call(&r, &c, "pause", json!({"id":id})).await.unwrap();
+        let read = json!({"id":id,"step":1});
+        assert_eq!(call(&r, &c, "read", read.clone()).await, Err("TASK_PAUSED"));
+        call(&r, &c, "resume", json!({"id":id})).await.unwrap();
+        assert_eq!(
+            call(&r, &c, "read", read.clone()).await.unwrap()["value"]["lines"],
+            json!(["only here"])
+        );
+        assert_eq!(call(&r, &c, "read", read).await, Err("NOT_READY"));
+        assert_eq!(call(&r, &c, "step", append).await, Err("STEP_CONFLICT"));
+        let mut query = list;
+        query["id"] = session["id"].clone();
+        query["step"] = json!(0);
+        assert_eq!(
+            call(&r, &c, "step", query).await.unwrap()["result"]["value"]["lines"],
+            json!([])
+        );
+        let (other, account) = attach().await;
+        assert_eq!(
+            call(&other, &account, "status", json!({"id":id})).await,
+            Err(UNKNOWN)
+        );
+        call(&r, &c, "cancel", json!({"id":id})).await.unwrap();
+        assert_eq!(call(&r, &c, "status", json!({"id":id})).await, Err(UNKNOWN));
+        call(&r, &c, "release", json!({"id":session["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(call(&r, &c, "status", json!({})).await.unwrap()["bytes"], 0);
+    }
+    #[tokio::test]
+    async fn stale_policy_timeout_boundaries_and_attachment() {
+        let (r, c) = attach().await;
+        let stream = call(&r, &c, "load", json!({"mode":"stream"}))
+            .await
+            .unwrap();
+        let mut body = json!({"id":stream["id"],"step":0,"name":"notes.append","version":1,"input":{"text":"x".repeat(2200)}});
+        assert_eq!(call(&r, &c, "step", body.clone()).await, Err("INPUT_LIMIT"));
+        body["input"] = json!({"text":"test"});
+        body["name"] = json!("admin");
+        assert_eq!(call(&r, &c, "step", body.clone()).await, Err(DENIED));
+        let mut policy = json!({"epoch":3,"computeLimits":limits(0)});
+        r.accepted("check", &c, &mut policy).await.unwrap();
+        assert_eq!(
+            call(&r, &c, "load", json!({"mode":"session"})).await,
+            Err(LIMIT)
+        );
+        policy["computeLimits"] = limits(2);
+        policy["computeLimits"]["computeBuffer"] = json!(10);
+        r.accepted("check", &c, &mut policy).await.unwrap();
+        assert_eq!(
+            call(&r, &c, "status", json!({"id":stream["id"]})).await,
+            Err(UNKNOWN)
+        );
+        let t = call(&r, &c, "load", json!({"mode":"session"}))
+            .await
+            .unwrap();
+        body["id"] = t["id"].clone();
+        body["name"] = json!("notes.append");
+        assert_eq!(call(&r, &c, "step", body).await, Err(BUFFER));
+        assert_eq!(
+            call(&r, &c, "status", json!({"id":t["id"]})).await.unwrap()["steps"],
+            0
+        );
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert_eq!(
+            call(&r, &c, "status", json!({"id":t["id"]})).await,
+            Err(UNKNOWN)
+        );
+        let mut detach = c.clone();
+        detach["method"] = json!("detach");
+        r.call(detach).await.unwrap();
+        assert_eq!(call(&r, &c, "status", json!({})).await, Err(DENIED));
+    }
+}
+
+#[cfg(test)]
+mod processor_integration {
+    use super::*;
+
+    #[tokio::test]
+    async fn processor_packets_require_session_declaration_and_lease() {
+        let runs = Sessions::default();
+        let program: Value =
+            serde_json::from_slice(include_bytes!("examples/pulse/dream.json")).unwrap();
+        let mut response = json!({"result":program,"epoch":7});
+        let mut request =
+            json!({"dream":key(),"digest":"pulse-package","epoch":7,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &request, &mut response)
+            .await
+            .unwrap();
+        request["method"] = json!("attach");
+        request["frontend"] = json!("main");
+        request["owner"] = response["local"]["owner"].clone();
+        request["session"] = response["local"]["session"].clone();
+        request["channel"] = runs.call(request.clone()).await.unwrap()["channel"].clone();
+        request["method"] = json!("compute");
+        request["operation"] = json!("compute.load");
+        request["input"] = json!({"mode":"session"});
+        request["processing"] = json!({"device":"camera","background":false});
+        assert_eq!(runs.probe(&request), Err(DENIED));
+        request["processing"] = json!({"device":"microphone","background":true});
+        assert_eq!(runs.probe(&request), Err(DENIED));
+        request["processing"]["background"] = json!(false);
+        let probe = runs.probe(&request).unwrap().unwrap();
+        assert_eq!(
+            probe["captureProbe"],
+            json!({"source":"main","processor":"meter","device":"microphone","background":false})
+        );
+        let mut checked = json!({"epoch":7,"result":{"allowed":true}});
+        runs.accepted("check", &probe, &mut checked).await.unwrap();
+        let mut ordinary = request.clone();
+        ordinary.as_object_mut().unwrap().remove("processing");
+        let sibling = runs.call(ordinary.clone()).await.unwrap();
+        ordinary["operation"] = json!("compute.status");
+        ordinary["input"] = json!({"id":sibling["id"]});
+        let original = request.clone();
+        let task = runs.call(request.clone()).await.unwrap();
+        request["operation"] = json!("compute.step");
+        request["input"] = json!({"id":task["id"],"step":0,"name":"meter.packet","version":1,
+            "input":{"bytesBase64":"YWJj","sequence":0,"mime":"audio/webm"}});
+        assert_eq!(runs.probe(&request).unwrap().unwrap(), probe);
+        let mut unscoped = request.clone();
+        unscoped.as_object_mut().unwrap().remove("processing");
+        assert_eq!(runs.call(unscoped).await, Err(DENIED));
+        let measured = runs.call(request.clone()).await.unwrap();
+        assert_eq!(
+            measured["result"]["value"],
+            json!({"packets":1,"size":3,"total":3})
+        );
+        assert!(!measured.to_string().contains("YWJj"));
+        request["input"]["step"] = json!(1);
+        request["input"]["input"]["sequence"] = json!(1);
+        let mut refused = json!({"epoch":7,"result":{"allowed":false}});
+        assert_eq!(
+            runs.accepted("check", &probe, &mut refused).await,
+            Err(DENIED)
+        );
+        assert_eq!(runs.call(request.clone()).await, Err(UNKNOWN));
+        assert_eq!(runs.call(ordinary.clone()).await.unwrap()["id"], sibling["id"]);
+        runs.accepted("check", &probe, &mut checked).await.unwrap();
+        assert_eq!(runs.call(request.clone()).await, Err(UNKNOWN));
+        let fresh = runs.call(original).await.unwrap();
+        assert_ne!(fresh["id"], task["id"]);
+        assert_eq!(runs.call(ordinary).await.unwrap()["id"], sibling["id"]);
+        request["digest"] = json!("replacement");
+        assert_eq!(runs.probe(&request), Err(CLOSED));
+    }
+}

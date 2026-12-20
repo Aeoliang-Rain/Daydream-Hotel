@@ -82,6 +82,15 @@ export function useCapturePrompt(title: string) {
           <DialogContent>
             <p>
               用途 · <bdi>{pending.intent.purpose}</bdi>
+              {pending.intent.processor && (
+                <>
+                  <br />
+                  交给本机模块 <bdi>{pending.intent.processor.layer}</bdi>{" "}
+                  处理，梦境前端接收处理结果。
+                  <br />
+                  模块用途 · <bdi>{pending.intent.processor.purpose}</bdi>
+                </>
+              )}
             </p>
             <p>
               {pending.intent.background
@@ -197,7 +206,7 @@ export function captureDriver(
       (device === "screen"
         ? typeof navigator.mediaDevices?.getDisplayMedia === "function"
         : typeof navigator.mediaDevices?.getUserMedia === "function"),
-    verify: async ({ device, background }, signal) => {
+    verify: async ({ device, background, processor }, signal) => {
       const out = await rpc<{
         epoch: number;
         result?: { allowed?: boolean; automaticDevice?: boolean };
@@ -206,7 +215,11 @@ export function captureDriver(
         {
           ...context,
           validationOnly: true,
-          captureProbe: { source, ...captureScope(device, background) },
+          captureProbe: {
+            source,
+            ...captureScope(device, background),
+            ...(processor ? { processor: processor.layer } : {}),
+          },
         },
         signal,
       );

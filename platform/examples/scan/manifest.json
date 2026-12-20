@@ -1,0 +1,105 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "scan": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": ["scan.begin", "scan.step", "scan.cancel"]
+    },
+    "scan": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/scan.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "scan.begin",
+      "layer": "scan",
+      "version": 1,
+      "audience": ["ui"],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": ["UNSUPPORTED", "FILE_LIMIT", "NO_TASK", "BAD_FILE"],
+      "timeoutMs": 1500,
+      "maxCalls": 45,
+      "input": {
+        "file": "string"
+      },
+      "output": {
+        "total": "integer",
+        "done": "integer",
+        "lines": "integer",
+        "active": "boolean"
+      }
+    },
+    {
+      "name": "scan.step",
+      "layer": "scan",
+      "version": 1,
+      "audience": ["ui"],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": ["UNSUPPORTED", "FILE_LIMIT", "NO_TASK", "BAD_FILE"],
+      "timeoutMs": 1500,
+      "maxCalls": 45,
+      "input": {},
+      "output": {
+        "total": "integer",
+        "done": "integer",
+        "lines": "integer",
+        "active": "boolean"
+      }
+    },
+    {
+      "name": "scan.cancel",
+      "layer": "scan",
+      "version": 1,
+      "audience": ["ui"],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": false,
+      "cancelable": true,
+      "errors": ["UNSUPPORTED", "FILE_LIMIT", "NO_TASK", "BAD_FILE"],
+      "timeoutMs": 1500,
+      "maxCalls": 45,
+      "input": {},
+      "output": {
+        "total": "integer",
+        "done": "integer",
+        "lines": "integer",
+        "active": "boolean"
+      }
+    }
+  ],
+  "resources": [],
+  "requirements": {
+    "platforms": ["windows", "android", "web"],
+    "devices": ["desktop", "phone", "tablet"],
+    "windows": ["fullscreen", "split", "window"],
+    "inputAny": ["touch", "pointer", "pen"],
+    "orientation": ["portrait", "landscape"],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": ["fileRead"],
+    "optional": []
+  }
+}

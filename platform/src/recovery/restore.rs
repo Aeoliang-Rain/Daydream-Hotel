@@ -1,4 +1,5 @@
 use super::*;
+use crate::hotel::studio_data;
 use futures_util::{TryStreamExt, pin_mut};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::{Row, RowStream, types::ToSql};
@@ -31,10 +32,75 @@ impl Impact {
     }
 }
 
+// A business rollback restores content, never executable code or a previous
+// publication policy. Check the live edition again at confirmation. Traveler
+// recovery never selects @content rows, even for the owner of the dream.
+#[derive(Default)]
+struct StructureReview {
+    roots: BTreeMap<Uuid, (Uuid, Option<String>)>,
+    blocked: usize,
+    examples: Vec<Value>,
+}
+
+impl StructureReview {
+    async fn inspect(&mut self, t: &Transaction<'_>, h: &mut Sha256) -> Res<()> {
+        for (app, (owner, target)) in &self.roots {
+            let row = t
+                .query_opt(
+                    "SELECT d.owner_id, d.current_digest, e.version, e.manifest->'dataMigrations',
+                    b.payload, b.replica
+                 FROM dream d LEFT JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest
+                 LEFT JOIN record_blob b ON b.digest=$2
+                 WHERE d.id=$1 FOR SHARE OF d",
+                    &[app, target],
+                )
+                .await?
+                .ok_or(MISSING)?;
+            if row.get::<_, Uuid>(0) != *owner {
+                return Err(MISSING);
+            }
+            let active: Option<&str> = row.get(1);
+            h.update(serde_json::to_vec(&(app, active)).unwrap());
+            if active.is_none() {
+                // A withdrawn edition remains unavailable. Any future publish
+                // must validate the restored schema before it can go live.
+                continue;
+            }
+            let version = row.get::<_, Option<&str>>(2).ok_or(MISSING)?;
+            let manifest = json!({"dataMigrations": row.get::<_, Option<Value>>(3)});
+            let schema = if let Some(hash) = target {
+                let bytes = history::verified(
+                    hash,
+                    row.get::<_, Option<Vec<u8>>>(4).ok_or(MISSING)?,
+                    row.get::<_, Option<Vec<u8>>>(5).ok_or(MISSING)?,
+                )?;
+                let meta: Value = serde_json::from_slice(&bytes).map_err(|_| MISSING)?;
+                meta["schema"]
+                    .as_i64()
+                    .and_then(|s| i32::try_from(s).ok())
+                    .filter(|s| *s > 0)
+                    .ok_or(MISSING)?
+            } else {
+                // The point predates the first dataset.
+                1
+            };
+            if !studio_data::compatible(&manifest, schema) {
+                self.blocked += 1;
+                if self.examples.len() < 32 {
+                    self.examples
+                        .push(json!({"dream":app,"version":version,"requiredSchema":schema}));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Group a sealed message with its media and a shared document with its attachments.
 // An administrator cannot choose two different outcomes for one logical object.
 async fn impacts(
     rows: RowStream,
+    structure: &mut StructureReview,
     h: &mut Sha256,
 ) -> Res<(BTreeMap<String, Impact>, BTreeSet<i64>, usize, usize)> {
     let mut total = 0;
@@ -77,6 +143,13 @@ async fn impacts(
                             .insert(p.as_str().and_then(|s| s.parse().ok()).ok_or(MISSING)?);
                     }
                 }
+            }
+            None if r.get::<_, &str>(2) == "@content/root" => {
+                let std::collections::btree_map::Entry::Vacant(entry) = structure.roots.entry(app)
+                else {
+                    return Err(MISSING);
+                };
+                entry.insert((owner, previous.map(str::to_owned)));
             }
             None => (),
         }
@@ -208,7 +281,9 @@ pub(crate) async fn run(
             [&cutoff as &(dyn ToSql + Sync), &user, &app],
         )
         .await?;
-    let (conflicts, mut skipped, total, files) = impacts(rows, &mut h).await?;
+    let mut structure = StructureReview::default();
+    let (conflicts, mut skipped, total, files) = impacts(rows, &mut structure, &mut h).await?;
+    structure.inspect(t, &mut h).await?;
     let protected = skipped.len();
     let changes = profiles.len() + total - protected;
     let plan = format!("{:x}", h.finalize());
@@ -216,7 +291,11 @@ pub(crate) async fn run(
         let mut result = json!({"changes":changes,"protected":protected,"profiles":profiles.len(),"conflictCount":conflicts.len(),
             "files":files,
             "conflicts":[],"requiresAdmin":!operator && !conflicts.is_empty()});
-        if !operator && !conflicts.is_empty() {
+        if structure.blocked > 0 {
+            result["schemaBlockCount"] = json!(structure.blocked);
+            result["schemaBlocks"] = json!(structure.examples);
+        }
+        if structure.blocked > 0 || (!operator && !conflicts.is_empty()) {
             return Ok(result);
         }
         if operator {
@@ -235,6 +314,9 @@ pub(crate) async fn run(
         result["plan"] = json!(token);
         result["expiresIn"] = json!(120);
         return Ok(result);
+    }
+    if structure.blocked > 0 {
+        return Err(studio_data::INCOMPATIBLE);
     }
     if cmd != "restore" || changes == 0 || v["confirmScope"] != v["scope"] {
         return Err(REVIEW);

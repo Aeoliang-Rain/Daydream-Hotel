@@ -5,6 +5,7 @@ use crate::{
 };
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 const BAD: Fault = Fault(400, "INVALID_FILE");
@@ -244,6 +245,43 @@ type PreviewSlot = tokio::sync::Mutex<Option<(Uuid, Vec<u8>)>>;
 static PREVIEWS: std::sync::LazyLock<[PreviewSlot; 16]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(None)));
 
+static GENERATED: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewMode {
+    Thumbnail,
+    Temporary,
+    Cache,
+}
+
+fn preview_mode(free: u64, pending: u64, reserve: u64, warning: u64) -> PreviewMode {
+    let remaining = free.saturating_sub(pending);
+    if remaining <= reserve {
+        PreviewMode::Thumbnail
+    } else if remaining <= warning.max(reserve.saturating_add(CHUNK as u64)) {
+        // Allow a one-off view but do not immediately repopulate a cache
+        // evicted by the cleanup worker. Include active upload reservations.
+        PreviewMode::Temporary
+    } else {
+        PreviewMode::Cache
+    }
+}
+
+async fn preview_capacity(t: &Transaction<'_>, disk: &Volume) -> Res<PreviewMode> {
+    let Some((free, reserve)) = disk.status().await? else {
+        // Unknown S3 quota does not imply exhaustion. This is a RAM-only cache.
+        return Ok(PreviewMode::Cache);
+    };
+    let pending = reclamation::reserved(t).await?;
+    Ok(preview_mode(
+        free,
+        pending,
+        reserve,
+        disk.capacity().1.unwrap_or(reserve),
+    ))
+}
+
 pub async fn cache_status() -> Value {
     purge_preview(true).await
 }
@@ -261,21 +299,29 @@ pub async fn purge_preview(dry_run: bool) -> Value {
         }
     }
     json!({"kind":"memory","bytes":bytes,"entries":entries,
+        "generated":GENERATED.load(Ordering::Relaxed),"hits":HITS.load(Ordering::Relaxed),
         "maxBytes":PREVIEWS.len()*CHUNK,"released":if dry_run {0} else {bytes}})
 }
-async fn preview(disk: &Volume, file: Uuid, chunks: &[Row], kind: &str) -> Res<Vec<u8>> {
-    let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()].lock().await;
+async fn preview(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    file: Uuid,
+    chunks: &[Row],
+    kind: &str,
+    mode: PreviewMode,
+) -> Res<Vec<u8>> {
+    let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
+        .lock()
+        .await;
     if let Some((id, data)) = slot.as_ref()
         && *id == file
     {
+        HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(data.clone());
     }
     let bytes = render(disk, chunks, kind, 1280).await?;
-    if disk
-        .status()
-        .await?
-        .is_none_or(|(n, r)| n > r.saturating_add(CHUNK as u64))
-    {
+    GENERATED.fetch_add(1, Ordering::Relaxed);
+    if mode == PreviewMode::Cache && preview_capacity(t, disk).await? == PreviewMode::Cache {
         *slot = Some((file, bytes.clone()))
     }
     Ok(bytes)
@@ -295,20 +341,21 @@ pub(super) async fn fetch(
         return Err(MISSING);
     }
     let kind: &str = row.get(0);
-    let part = match v["variant"].as_str().unwrap_or("original") {
-        "original" => index(v)?,
-        "thumbnail" => -1,
-        "preview" if kind.starts_with("image/") => {
-            if disk.status().await?.is_some_and(|(available,reserve)| available<=reserve) { -1 } else { -2 }
+    let (part, mode) = match v["variant"].as_str().unwrap_or("original") {
+        "original" => (index(v)?, None),
+        "thumbnail" => (-1, None),
+        "preview" if kind.starts_with("image/") => match preview_capacity(t, disk).await? {
+            PreviewMode::Thumbnail => (-1, None),
+            mode => (-2, Some(mode)),
         },
         _ => return Err(BAD),
     };
-    let bytes = if part == -2 {
+    let bytes = if let Some(mode) = mode {
         let pieces = parts(t, file).await?;
         if sum(&pieces) != row.get::<_, &str>(3) {
             return Err(CORRUPT);
         }
-        preview(disk, file, &pieces, kind).await?
+        preview(t, disk, file, &pieces, kind, mode).await?
     } else {
         let chunk = t
             .query_opt(
@@ -728,4 +775,20 @@ pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value>
     Ok(
         json!({"previewCache":cache_status().await,"reclamation":reclamation::status(t).await?,"backend":disk.kind(),"sampled":now(),"total":total,"warning":warning,"available":available,"free":free.map(|s|s.0),"reserve":free.map(|s|s.1),"files":r.get::<_,i64>(0),"logical":r.get::<_,i64>(1),"physical":r.get::<_,i64>(2),"thumbnails":r.get::<_,i64>(3),"groups":areas.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>(),"tables":tables.into_iter().map(|p|p.get::<_,Value>(0)).collect::<Vec<_>>()}),
     )
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn outstanding_uploads_and_recovery_margin() {
+        let m = CHUNK as u64;
+        let mode = |free, pending| preview_mode(free, pending, 2 * m, 5 * m);
+        assert_eq!(mode(9 * m, u64::MAX), PreviewMode::Thumbnail);
+        assert_eq!(mode(9 * m, 7 * m), PreviewMode::Thumbnail);
+        assert_eq!(mode(9 * m, 6 * m), PreviewMode::Temporary);
+        assert_eq!(mode(9 * m, 4 * m), PreviewMode::Temporary);
+        assert_eq!(mode(9 * m, 4 * m - 1), PreviewMode::Cache);
+        assert_eq!(preview_mode(3 * m, 0, 2 * m, 2 * m), PreviewMode::Temporary);
+    }
 }

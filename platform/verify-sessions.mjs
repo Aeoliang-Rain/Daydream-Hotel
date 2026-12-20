@@ -241,6 +241,12 @@ export async function verifySessions(args) {
   await a.exec("send", photo.v, 409);
   const tail = await deliver(`after-revocation-${uuid()}`);
   assert.notEqual(tail.v.context.roster, photo.v.context.roster);
+  assert.notEqual(tail.v.context.roster, original.v.context.roster);
+  assert.equal(decrypt(b, (await list(b, receive))[0]), text);
+  assert.equal(
+    (await db.query("select 1 from secure_consent where device=$1", [c.device])).rowCount,
+    0,
+  );
   assert((await list(b, receive)).some((x) => x.message === tail.id));
   assert.equal(
     (

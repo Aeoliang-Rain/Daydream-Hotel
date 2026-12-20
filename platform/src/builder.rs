@@ -156,6 +156,16 @@ pub async fn verify(
     Ok(m)
 }
 mod isolated;
+pub(crate) mod rust;
+pub(crate) fn compile_source(bytes: &[u8]) -> Res<Value> {
+    if bytes.len() > program::MAX {
+        return Err(invalid());
+    }
+    if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["format"] == program::FORMAT) {
+        return program::parse(bytes, true);
+    }
+    compile(bytes)
+}
 pub use isolated::compiler;
 pub async fn start() {
     for key in [
@@ -191,6 +201,7 @@ pub async fn start() {
         AND NOT has_column_privilege('traveler','creator','UPDATE')
         AND NOT has_column_privilege('dream','current_digest','UPDATE')
         AND NOT has_column_privilege('build_job','published','UPDATE')
+        AND NOT has_column_privilege('hotel_instance','allow_rust','UPDATE')
         AND NOT has_column_privilege('forge_policy','mode','UPDATE')
         AND NOT has_table_privilege('journal','SELECT')
         AND NOT has_schema_privilege(current_schema(),'CREATE')
@@ -232,6 +243,9 @@ pub async fn start() {
     assert!((1..=4).contains(&workers), "BUILDER_WORKERS must be 1–4");
     let key = std::sync::Arc::new(key);
     let mut tasks = tokio::task::JoinSet::new();
+    if env::var_os("BUILDER_RUST_SOCKET").is_some() {
+        tasks.spawn(rust::monitor(pool.clone()));
+    }
     for _ in 0..workers {
         let (pool, key, forge, sources) =
             (pool.clone(), key.clone(), forge.clone(), sources.clone());

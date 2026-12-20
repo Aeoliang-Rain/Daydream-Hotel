@@ -160,7 +160,20 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub(crate) trait Journal: Send + Sync {
     fn read(&self, key: &str) -> Result<(u64, Value)>;
     fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
+    fn read_file(&self, _key: &str) -> Result<(Value, Vec<u8>)> {
+        Err("LOCAL_STORAGE_UNAVAILABLE")
+    }
+    fn replace_file(
+        &self,
+        _key: &str,
+        _previous: Option<&str>,
+        _next: Option<(&Value, &[u8])>,
+    ) -> Result<()> {
+        Err("LOCAL_STORAGE_UNAVAILABLE")
+    }
 }
+#[path = "local_attachments.rs"]
+mod local_attachments;
 #[path = "local_objects.rs"]
 mod local_objects;
 type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
@@ -169,8 +182,10 @@ pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>, Arc<Mutex<delegat
 struct Running {
     _capacity: OwnedSemaphorePermit,
     machine: Option<Machine>,
+    tasks: computation::Tasks,
     choices: BTreeSet<String>,
     objects: Option<Arc<dyn Journal>>,
+    transfer: Option<local_attachments::Transfer>,
     journal: Option<(String, Arc<dyn Journal>)>,
     completed: BTreeSet<Uuid>,
     session: String,
@@ -287,6 +302,8 @@ impl Running {
             _capacity: capacity,
             machine,
             objects,
+            transfer: None,
+            tasks: computation::Tasks::new(&body["computeLimits"]),
             choices: BTreeSet::new(),
             completed: BTreeSet::new(),
             session: key(),
@@ -395,6 +412,8 @@ impl Running {
                 self.channel = key();
                 self.selected = id.into();
                 self.choices.clear();
+                self.transfer = None;
+                self.tasks.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
@@ -406,11 +425,14 @@ impl Running {
                 self.channel = key();
                 self.selected.clear();
                 self.choices.clear();
+                self.transfer = None;
+                self.tasks.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
                 Ok(json!({}))
             }
+            "compute" if v["channel"] == self.channel && !self.selected.is_empty() => self.compute(v),
             "resource" => self.access_object(v, permit),
             "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => {
                 if let Some(scope) = self.request(v)? {
@@ -471,18 +493,10 @@ impl Running {
             return Err("REATTACH_REQUIRED");
         }
         let start = Instant::now();
-        for (k, max) in [
-            ("", 180),
-            (name, a["maxCalls"].as_u64().ok_or(INVALID)?.min(180)),
-        ] {
-            let rate = self.rates.entry(k.into()).or_insert((start, 0));
-            if rate.0.elapsed() >= Duration::from_secs(60) {
-                *rate = (start, 0)
-            }
-            if rate.1 >= max {
-                return Err("RATE_LIMIT");
-            }
-            rate.1 += 1;
+        self.charge(a,start)?;
+        if a["permission"]=="compute" {
+            self.tasks.expire();
+            self.check_step(&v["input"],false)?;
         }
         if self.protected.is_some() {
             let (key, store) = self.journal.as_ref().ok_or(DENIED)?;
@@ -494,6 +508,7 @@ impl Running {
             self.state = state;
         }
         let (result,used)=self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
+        if a["permission"]=="compute" { self.check_result(&result,start)?; }
         if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
             return Err("EXECUTION_TIMEOUT");
         }
@@ -561,6 +576,8 @@ impl Sessions {
                     active.owner=key();
                     active.selected.clear();
                     active.choices.clear();
+                    active.transfer = None;
+                    active.tasks.clear();
                     active.running=false;
                     active.completed.clear();
                     active.history.clear();
@@ -578,12 +595,34 @@ impl Sessions {
         if !active.selected.is_empty() || request["digest"]!=active.hash ||
            request["hostSdkVersion"]!=active.host_sdk || response["epoch"]!=active.epoch ||
            response["result"]!=active.package { return false }
+        active.tasks.sync(&response["computeLimits"]);
         active.checked=Instant::now();
         response["local"]=json!({"session":active.session,"owner":active.owner});
         drop(active);
         drop(sessions);
         if let Ok(mut broker)=self.2.lock(){broker.opened(request,response);}
         true
+    }
+    // Capture refusals share their HTTP status with revocation of local
+    // compute. Return a clean, session-derived base check to disambiguate.
+    #[allow(dead_code)]
+    pub(crate) fn revoke_capture(&self, request: &Value) -> Option<Value> {
+        let id = request["dream"].as_str()?;
+        let map = self.0.lock().ok()?;
+        let mut run = map.get(id)?.lock().ok()?;
+        let probe = request.get("captureProbe")?;
+        if request["digest"] != run.hash || request["epoch"] != run.epoch
+            || probe["source"] != run.selected || run.selected.is_empty()
+            || !matches!(probe["device"].as_str(), Some("microphone" | "camera" | "screen"))
+        {
+            return None;
+        }
+        run.tasks.revoke_capture(probe);
+        Some(json!({
+            "dream":id,"digest":run.hash,"epoch":run.epoch,"version":run.package["version"],
+            "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk,
+            "validationOnly":true
+        }))
     }
     pub(crate) fn forget(&self, dream: &Value) {
         if let (Ok(mut broker),Some(id))=(self.2.lock(),dream.as_str()){broker.close(id);}
@@ -610,12 +649,19 @@ impl Sessions {
                 return Ok(());
             };
             let mut active = run.lock().map_err(|_| CLOSED)?;
+            if let Some(probe) = request.get("captureProbe")
+                && response["result"]["allowed"] != true
+            {
+                active.tasks.revoke_capture(probe);
+                return Err(DENIED);
+            }
             if request["digest"] == active.hash {
                 if response["epoch"] != active.epoch {
                     drop(active);
                     sessions.remove(id);
                     return Err("DATA_GENERATION_CHANGED");
                 }
+                active.tasks.sync(&response["computeLimits"]);
                 active.checked = Instant::now();
             }
             return Ok(());
@@ -635,6 +681,7 @@ impl Sessions {
         }
         let mut context = request.clone();
         context["epoch"] = response["epoch"].clone();
+        context["computeLimits"] = response["computeLimits"].clone();
         let permit = slot().await?;
         let package = meta.clone();
         let storage = self.1.clone();
@@ -649,7 +696,9 @@ impl Sessions {
             return Err("SESSION_LIMIT");
         }
         response["local"] = json!({"session":run.session,"owner":run.owner});
-        sessions.insert(id.into(), Arc::new(Mutex::new(run)));
+        let run = Arc::new(Mutex::new(run));
+        computation::collect_idle(Arc::downgrade(&run));
+        sessions.insert(id.into(), run);
         drop(sessions);
         self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
         Ok(())
@@ -666,14 +715,17 @@ impl Sessions {
         run.identity(v)?;
         match v["method"].as_str() {
             Some("attach") if v["owner"] == run.owner => {}
-            Some("invoke" | "resource")
+            Some("invoke" | "resource" | "compute")
                 if v["channel"] == run.channel && !run.selected.is_empty() => {}
             _ => return Err(DENIED),
         }
-        Ok(Some(
-            json!({"dream":id,"digest":run.hash,"version":run.package["version"],
-            "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk}),
-        ))
+        let mut probe=json!({"dream":id,"digest":run.hash,"version":run.package["version"],
+            "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk});
+        if v["method"]=="compute" && let Some(scope)=run.capture_scope(v)? {
+            probe["epoch"]=json!(run.epoch);
+            probe["captureProbe"]=scope;
+        }
+        Ok(Some(probe))
     }
     #[allow(dead_code)]
     pub(crate) fn disclosure(&self, v: &Value) -> Result<Option<Value>> {
@@ -714,6 +766,11 @@ impl Sessions {
         tokio::task::spawn_blocking(move || {
             let _permit = capacity;
             let answer = run.lock().map_err(|_| CLOSED)?.handle(&v, permit)?;
+            if v["method"] == "resource"
+                && let Some(ticket) = answer["transfer"].as_str()
+            {
+                local_attachments::expire(&run, ticket);
+            }
             if !registry
                 .0
                 .lock()
@@ -730,6 +787,8 @@ impl Sessions {
     }
 }
 
+#[path = "computation.rs"]
+mod computation;
 #[path = "delegated.rs"]
 #[allow(dead_code)] // Also compiled by the Web service without native connectors.
 mod delegated;

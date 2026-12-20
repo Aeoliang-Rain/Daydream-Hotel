@@ -39,6 +39,13 @@ INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES
 (NULL,'captureBackgroundCamera','disabled','[]'),
 (NULL,'captureBackgroundScreen','disabled','[]') ON CONFLICT DO NOTHING;
 INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'locationBackground','disabled','[]') ON CONFLICT DO NOTHING;
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_slots int CHECK(compute_slots BETWEEN 0 AND 8);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_memory_mib int CHECK(compute_memory_mib BETWEEN 0 AND 16);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_buffer int CHECK(compute_buffer BETWEEN 0 AND 262144);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_time_ms int CHECK(compute_time_ms BETWEEN 0 AND 30000);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_idle_ms int CHECK(compute_idle_ms BETWEEN 1000 AND 300000);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_input int CHECK(compute_input BETWEEN 0 AND 16384);
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS compute_output int CHECK(compute_output BETWEEN 0 AND 65536);
 ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS clipboard_bytes int CHECK(clipboard_bytes BETWEEN 0 AND 8388608);
 INSERT INTO sdk_subject(dream,kind,id,label)
 SELECT dream,'role',r,r::text FROM sdk_membership CROSS JOIN LATERAL unnest(roles) r

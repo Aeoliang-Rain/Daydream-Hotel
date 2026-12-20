@@ -34,6 +34,8 @@ mod transfer;
 mod git;
 #[cfg(windows)]
 mod community;
+#[cfg(windows)]
+mod studio_build;
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -361,6 +363,8 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
     })
 }
 struct Pending {
+    #[cfg(any(windows,target_os="android"))]
+    tool: Option<automation::login::Candidate>,
     login: approval::Login,
     state: String,
     credential: String,
@@ -542,6 +546,8 @@ async fn login(
     if c.pending.is_some() || c.session.is_some() {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
+    #[cfg(any(windows,target_os="android"))]
+    let tool = c.automation.bind_login(v.get("pairing"))?;
     let tunnel = c.tunnel && mode == "internal";
     let mut start = c
         .http
@@ -550,6 +556,12 @@ async fn login(
         .header("origin", &c.entry)
         .header("x-daydream", "4")
         .header("x-loopback-port", s.port);
+    #[cfg(any(windows,target_os="android"))]
+    if let Some(candidate) = &tool {
+        let mut header = HeaderValue::from_str(&candidate.header()).map_err(|_| bad())?;
+        header.set_sensitive(true);
+        start = start.header("x-hotel-login-tool", header)
+    }
     if tunnel {
         start = start.header("x-identity-transport", "tunnel")
     }
@@ -597,6 +609,8 @@ async fn login(
         None
     };
     c.pending = Some(Pending {
+        #[cfg(any(windows,target_os="android"))]
+        tool,
         login: approval::Login {
             internal: mode == "internal",
             tunnel: mode == "internal" && (tunnel || cfg!(windows)),
@@ -691,7 +705,7 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     c.network=Default::default();
     #[cfg(any(windows, target_os = "android"))]
     {
-        c.automation = Default::default();
+        c.automation.complete_login(pending.tool);
     }
     c.session = Some(session);
     c.visit = visit;
@@ -825,6 +839,37 @@ fn probe_request(c: &Connection, cookie: &str, probe: &Value) -> Outcome<reqwest
         .header("origin", &c.entry)
         .header("x-daydream", "4")
         .json(&json!({"command":"check","data":probe})))
+}
+// A policy 403 can mean either the device or the whole program was
+// disabled. Only keep a run when the hotel still accepts its exact package.
+// This repeats a read-only base check, never the denied operation.
+async fn only_capture_refused(
+    c: &Connection, cookie: &str, status: StatusCode, check: &Value, failure: &Value,
+) -> bool {
+    if status != StatusCode::FORBIDDEN
+        || !matches!(failure["error"].as_str(),
+            Some("CAPABILITY_DISABLED" | "POLICY_DENIED" | "APPROVAL_REQUIRED"))
+    {
+        return false;
+    }
+    let Some(base) = c.runs.revoke_capture(check) else {
+        return false;
+    };
+    let Ok(request) = probe_request(c, cookie, &base) else {
+        return false;
+    };
+    let Ok(reply) = request.timeout(Duration::from_secs(4)).send().await else {
+        return false;
+    };
+    if !reply.status().is_success() {
+        return false;
+    }
+    let Ok(mut checked) = parse(reply).await else {
+        return false;
+    };
+    matches!(checked["state"].as_str(), Some("CURRENT" | "UPDATE_AVAILABLE"))
+        && checked["epoch"] == base["epoch"]
+        && c.runs.accepted("check", &base, &mut checked).await.is_ok()
 }
 #[cfg(any(windows, target_os = "android"))]
 async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
@@ -1025,7 +1070,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
             let mut answer = parse(response).await?;
             if !status.is_success() {
-                if status.is_client_error() {
+                if status.is_client_error()
+                    && !only_capture_refused(c, cookie, status, &check, &answer).await
+                {
                     #[cfg(any(windows, target_os = "android"))]
                     profiles::offline::denied(&c.binding, &check).await?;
                     c.runs.forget(&check["dream"])
@@ -1083,6 +1130,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     let cmd = body["command"].as_str().ok_or_else(bad)?;
     #[cfg(any(windows, target_os = "android"))]
     let initial_verification = c.binding.owner.is_none();
+    if body["data"].get("pairedReader").is_some() {
+        return Err(fail(StatusCode::FORBIDDEN,"AUTOMATION_DENIED"));
+    }
     let reconnect = cmd == "me" && body["data"]["reconnect"] == true;
     let mut request = c.http.post(format!("{}/client/rpc", c.entry));
     if let Some(session) = &c.privacy {
@@ -1189,7 +1239,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
             }
-        } else if matches!(cmd, "check" | "open") && status.is_client_error() {
+        } else if matches!(cmd, "check" | "open") && status.is_client_error()
+            && !(cmd == "check"
+                && only_capture_refused(c, cookie, status, &body["data"], &value).await)
+        {
             #[cfg(any(windows, target_os = "android"))]
             profiles::offline::denied(&c.binding, &body["data"]).await?;
             c.runs.forget(&body["data"]["dream"]);
@@ -1354,6 +1407,8 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
     let router = Router::new();
     #[cfg(windows)]
     let router = router
+        .route("/client/studio-build",post(studio_build::native))
+        .route("/agent/v1/studio-build",post(studio_build::agent))
         .route("/client/forge-ui", post(community::launch))
         .route("/client/git", post(git::console))
         .route("/git/{owner}/{repo}/info/refs",get(git::transport))
@@ -1368,6 +1423,7 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
         .route("/client/push", post(push::listen))
         .route("/client/versions", get(editions::upgrade))
         .route("/client/reminders",post(reminders::handle))
+        .route("/client/login-tools", post(automation::login::console))
         .route("/client/automation", post(automation::console))
         .route("/agent/v1", post(automation::client))
         .route("/client/accounts", post(profiles::handle))

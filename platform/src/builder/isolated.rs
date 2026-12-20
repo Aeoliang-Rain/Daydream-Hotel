@@ -82,8 +82,12 @@ async fn exchange(
 }
 #[cfg(unix)]
 fn socket() -> Res<std::path::PathBuf> {
+    socket_for("BUILDER_COMPILE_SOCKET")
+}
+#[cfg(unix)]
+pub(super) fn socket_for(key: &str) -> Res<std::path::PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let path = std::path::PathBuf::from(env::var_os("BUILDER_COMPILE_SOCKET").ok_or(BROKEN)?);
+    let path = std::path::PathBuf::from(env::var_os(key).ok_or(BROKEN)?);
     let file = std::fs::symlink_metadata(&path).map_err(broken)?;
     let dir = std::fs::symlink_metadata(path.parent().ok_or(BROKEN)?).map_err(broken)?;
     if !path.is_absolute()

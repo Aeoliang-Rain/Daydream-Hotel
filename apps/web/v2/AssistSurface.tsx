@@ -13,6 +13,7 @@ import { type Task, ensure, tasks, validate } from "./AssistProtocol";
 import { foreground, viewSession } from "./AssistVisual";
 import { post, windowsClient } from "./connection";
 import "./AssistSurface.css";
+import { microphoneHandoff } from "./AssistMicrophone";
 
 type Props = {
   account: Account;
@@ -170,7 +171,10 @@ export function AssistSurface(props: Props) {
         ensure(title || task.kind === "open");
         window.clearTimeout(dismiss);
         show({ caller: task.caller, title: title ?? task.dream, kind: task.kind });
-        result = await session.run(task, account.id, guard, actions.current.open, consent);
+        if (task.kind === "requestMicrophone") {
+          session.invalidate();
+          result = await microphoneHandoff(task, guard, consent);
+        } else result = await session.run(task, account.id, guard, actions.current.open, consent);
         await guard();
       } catch {
         result = null;
@@ -244,6 +248,7 @@ export function AssistSurface(props: Props) {
                 : notice && (
                     <>
                       <bdi>{notice.caller}</bdi> · {tasks[notice.kind]} · <bdi>{notice.title}</bdi>
+                      {notice.kind === "requestMicrophone" && " · 只检查系统状态，不会开启麦克风。"}
                     </>
                   ))}
         </output>
@@ -262,18 +267,27 @@ export function AssistSurface(props: Props) {
         <DialogSurface data-assist-question="">
           {question && (
             <DialogBody>
-              <DialogTitle>允许填入这个草稿？</DialogTitle>
+              <DialogTitle>
+                {notice?.kind === "requestMicrophone" ? "接收这次录音请求？" : "允许填入这个草稿？"}
+              </DialogTitle>
               <DialogContent>
-                <p>
-                  <bdi>{notice?.caller}</bdi> 请求在「<bdi>{notice?.title}</bdi>
-                  」的空白输入框中填入下方文字。请核对内容，填入后由你手动处理。自动化将停止读取或操作该页面。
-                </p>
+                {notice?.kind === "requestMicrophone" ? (
+                  <p>
+                    <bdi>{notice.caller}</bdi> 想请你在「<bdi>{notice.title}</bdi>
+                    」中亲自录音。接受后不会开启麦克风。开始录音仍需你在梦境中操作并通过系统权限检查，工具无法取得音频。梦境声明的用途如下。
+                  </p>
+                ) : (
+                  <p>
+                    <bdi>{notice?.caller}</bdi> 请求在「<bdi>{notice?.title}</bdi>
+                    」的空白输入框中填入下方文字。请核对内容，填入后由你手动处理。自动化将停止读取或操作该页面。
+                  </p>
+                )}
                 <pre className="assistText">{question.value}</pre>
               </DialogContent>
               <DialogActions>
                 <Button onClick={() => question.answer(false)}>取消</Button>
                 <Button appearance="primary" onClick={(e) => question.answer(e.isTrusted)}>
-                  仅填入本次草稿
+                  {notice?.kind === "requestMicrophone" ? "我会自行操作" : "仅填入本次草稿"}
                 </Button>
               </DialogActions>
             </DialogBody>

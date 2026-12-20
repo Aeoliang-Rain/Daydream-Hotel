@@ -88,7 +88,12 @@ export interface Program {
   };
 }
 export type LocalBinding = { session: string; owner: string };
-export type Invocation = { name: string; version: number; input: Record<string, unknown> };
+export type Invocation = {
+  name: string;
+  version: number;
+  input: Record<string, unknown>;
+  temporaryFile?: true;
+};
 /** Protocol 5 request for current authenticated limits. Returned fields are
  * in bytes, milliseconds or counts. A missing value is not a grant. */
 export function limitsRequest(): Invocation {
@@ -151,6 +156,7 @@ export async function verifyProgram(program: Program, digest: string) {
   if (
     program.actions.some(
       (a) =>
+        a.name.startsWith("compute.") ||
         a.name.startsWith("net.") ||
         a.name.startsWith("capture.") ||
         a.name.startsWith("location.") ||

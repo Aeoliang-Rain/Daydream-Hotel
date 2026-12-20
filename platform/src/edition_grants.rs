@@ -14,6 +14,9 @@ fn same_or_narrower(before: &Value, after: &Value, cap: &str) -> bool {
     };
     match cap {
         "localCompute" => {
+            if !covers("capture", &|s| s.get("processor").is_some()) {
+                return false;
+            }
             after["layers"].as_object().is_some_and(|layers| {
                 layers
                     .iter()

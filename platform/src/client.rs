@@ -598,6 +598,15 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
     };
     let handle = secret();
     let web = !h.contains_key("x-loopback-port");
+    let tool=if let Some(raw)=h.get("x-hotel-login-tool"){
+        if web || s.product!="traveler" || s.identity.is_none() || raw.as_bytes().len()>512 || h.get_all("x-hotel-login-tool").iter().count()!=1 {
+            return Err(Fault(403,"LOGIN_TOOL_DENIED"));
+        }
+        let bytes=URL_SAFE_NO_PAD.decode(raw.as_bytes()).map_err(|_|Fault(400,"INVALID_LOGIN_TOOL"))?;
+        let selected:visit::LoginTool=serde_json::from_slice(&bytes).map_err(|_|Fault(400,"INVALID_LOGIN_TOOL"))?;
+        if !selected.valid(){return Err(Fault(400,"INVALID_LOGIN_TOOL"));}
+        Some(selected)
+    } else {None};
     let mut browser = None;
     if web && let Ok(old) = cookie(&h, &s.name("session")) {
         let id = digest(old.as_bytes());
@@ -650,7 +659,7 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>) -> 
             .http
             .post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web}))
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web,"tool":tool}))
             .send()
             .await?
             .error_for_status()?
@@ -984,6 +993,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     if cmd == "local" {
         if !local {
             return Err(Fault(403, "OPERATION_DENIED"));
+        }
+        // Local device packets stay in the native host. A remote web
+        // deployment must never be offered as the device processor.
+        if v["data"].get("processing").is_some() {
+            return Err(Fault(403, "NATIVE_REQUIRED"));
         }
         if let Some(check) = runs.probe(&v["data"]).map_err(failure)? {
             let response = s.rpc(&actor, "check", check.clone()).await?;

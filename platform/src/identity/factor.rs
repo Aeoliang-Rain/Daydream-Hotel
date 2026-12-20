@@ -179,7 +179,7 @@ pub(super) fn complete(
             .1;
         let operation = visit::operation(*instance, product, nonce, &code);
         if ui.cloud {
-            *l.verified.lock().unwrap() = Some(visit::receipt(key, &operation));
+            *l.verified.lock().unwrap() = Some(visit::receipt_for(key, &operation, l.tool.as_ref()));
         }
         approval::complete(g, l, &operation, &mut response)?;
     }
