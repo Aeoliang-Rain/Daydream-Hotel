@@ -304,7 +304,12 @@ pub(crate) async fn preferences(
             .await?;
             None
         };
-        return Ok(json!({"cleared":true,"discardSyncKey":true,"syncKeyVersion":key_version}));
+        return Ok(json!({
+            "cleared": true,
+            "discardSyncKey": true,
+            "objectId": object.to_string(),
+            "syncKeyVersion": key_version,
+        }));
     }
     let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated,'package',p.package,'localDigest',p.local_digest)
         FROM cloud_preference p JOIN cloud_object o ON o.object_id=p.object_id JOIN dream d ON d.id=o.dream CROSS JOIN hotel_instance h
@@ -538,6 +543,7 @@ pub(crate) async fn run(
     } else {
         None
     };
+    let mut sync_mode = "once";
     if read && db["classification"] == "private" && !login_allowed {
         let sess = interactive.as_ref().ok_or(SESSION)?;
         let tool;
@@ -570,13 +576,19 @@ pub(crate) async fn run(
                 && saved_pkg.as_deref() == Some(package)
                 && saved_local.as_deref() == Some(local_digest)
         });
-        let remembered = permanent_matches
-            || t.query_opt(
+        let run_remembered = !permanent_matches
+            && t.query_opt(
                 "SELECT 1 FROM cloud_run_preference WHERE run=$1 AND object_id=$2 AND revision=$3",
                 &[&run, &object, &revision],
             )
             .await?
             .is_some();
+        if permanent_matches {
+            sync_mode = "remember";
+        } else if run_remembered {
+            sync_mode = "running";
+        }
+        let remembered = permanent_matches || run_remembered;
         if !remembered {
             let chunks = is_folder
                 && (op["command"] == "fileRead" || (encrypted && op["command"] == "vaultGet"))
@@ -652,11 +664,15 @@ pub(crate) async fn run(
                         json!({"state":"pending","id":prompt,"expires":expires,"url":format!("{}/_ddh/privacy/{prompt}",sess.origin),"mode":sess.mode,"transport":sess.transport}),
                     );
                 }
-                Some("once") => {}
+                Some("once") => {
+                    sync_mode = "once";
+                }
                 Some("running") => {
+                    sync_mode = "running";
                     t.execute("INSERT INTO cloud_run_preference VALUES($1,$2,$3) ON CONFLICT(run,object_id) DO UPDATE SET revision=excluded.revision",&[&run,&object,&revision]).await?;
                 }
                 Some("remember") => {
+                    sync_mode = "remember";
                     t.execute(
                         "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch,package,local_digest) VALUES($1,$2,$3,$4,$5,$6,$7)
                          ON CONFLICT(actor,object_id) DO UPDATE SET revision=excluded.revision,trust=excluded.trust,epoch=excluded.epoch,package=excluded.package,local_digest=excluded.local_digest,updated=now()",
@@ -720,11 +736,208 @@ pub(crate) async fn run(
     {
         let sk = crate::mls::active_sync_key(t, master_key, uid, object).await?;
         out["syncKey"] = json!({
+            "objectId": object.to_string(),
+            "localDigest": local_digest,
+            "mode": sync_mode,
             "version": sk.key_version,
             "keyB64": STANDARD.encode(sk.as_bytes()),
         });
     }
     Ok(out)
+}
+
+/// Auto-sync pull for cloud private databases and folders (`V28` / `S3.12`):
+/// Encrypts every owned record and folder file on the hotel server using the
+/// per-object ephemeral sync key (`active_sync_key` + `SyncObjectKey::seal_item`)
+/// WITHOUT triggering any privacy prompt and WITHOUT releasing plaintext or keys.
+/// The client caches only ciphertext until explicit cloud privacy consent releases
+/// that single object's sync key via `privacyRead`.
+pub(crate) async fn sync_pull(
+    t: &Transaction<'_>,
+    scope: (Uuid, Uuid, Uuid, i64),
+    disk: &Volume,
+    m: &Value,
+    data: &Value,
+    sync_key: Option<&[u8; 32]>,
+) -> Res<Value> {
+    let (instance, uid, app, epoch) = scope;
+    if data["epoch"] != epoch {
+        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+    }
+    let master_key = sync_key.ok_or(Fault(409, "SYNC_KEY_UNAVAILABLE"))?;
+    let local_digest = m["layers"]
+        .as_object()
+        .and_then(|o| o.iter().find(|(_, l)| l["role"] == "local"))
+        .and_then(|(_, l)| l["sha256"].as_str())
+        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?;
+    let filter_resource = data.get("resource").and_then(Value::as_str);
+    let mut objects = Vec::new();
+    let resources = m["resources"].as_array().ok_or(BAD)?;
+    for db in resources {
+        if db["location"] != "cloud"
+            || db["access"] != "owner"
+            || db["classification"] != "private"
+            || db["encrypted"] == true
+            || db["encryption"] == "server_password_wrapped"
+        {
+            continue;
+        }
+        let Some(res_id) = db["id"].as_str() else {
+            continue;
+        };
+        if let Some(target) = filter_resource
+            && target != res_id
+        {
+            continue;
+        }
+        let Some(kind) = db["kind"].as_str() else {
+            continue;
+        };
+        if !matches!(kind, "database" | "folder") {
+            continue;
+        }
+        let Some(obj_row) = t
+            .query_opt(
+                "SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",
+                &[&app, &res_id, &db["privacy"]],
+            )
+            .await?
+        else {
+            continue;
+        };
+        let object_id: Uuid = obj_row.get(0);
+        let sk = crate::mls::active_sync_key(t, master_key, uid, object_id).await?;
+        let mut packets = Vec::new();
+        if kind == "database" {
+            let rows = t
+                .query(
+                    "SELECT m.id, m.collection, m.alias, j.change_id, b.payload
+                     FROM managed_item m
+                     JOIN LATERAL (
+                         SELECT change_id, digest FROM journal
+                         WHERE traveler_id=$1 AND dream_id=$2 AND k=m.ledger
+                         ORDER BY change_id DESC LIMIT 1
+                     ) j ON true
+                     JOIN record_blob b ON b.digest=j.digest
+                     WHERE m.dream=$2 AND m.resource=$3 AND m.owner=$1
+                     ORDER BY m.id LIMIT 128",
+                    &[&uid, &app, &res_id],
+                )
+                .await?;
+            for r in rows {
+                let item_uuid: Uuid = r.get(0);
+                let collection: String = r.get(1);
+                let alias: Option<String> = r.get(2);
+                let change_id: i64 = r.get(3);
+                let payload: Vec<u8> = r.get(4);
+                let item_id = if collection.is_empty() {
+                    alias.clone().unwrap_or_else(|| item_uuid.to_string())
+                } else {
+                    format!("{collection}/{item_uuid}")
+                };
+                let parsed: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                let clear = serde_json::to_vec(&json!({
+                    "kind": "record",
+                    "id": item_uuid,
+                    "collection": collection,
+                    "alias": alias,
+                    "value": parsed,
+                }))
+                .map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+                if clear.len() > 768 * 1024 {
+                    continue;
+                }
+                let pkt = sk
+                    .seal_item(
+                        daydream_device::sync_cipher::SyncItemScope {
+                            instance_id: instance.to_string(),
+                            user_id: uid.to_string(),
+                            dream_id: app.to_string(),
+                            object_id: object_id.to_string(),
+                            key_version: sk.key_version,
+                            item_id,
+                            revision: u64::try_from(change_id.max(1)).unwrap_or(1),
+                        },
+                        &clear,
+                    )
+                    .map_err(|_| Fault(500, "SYNC_SEAL_FAILED"))?;
+                packets.push(json!(pkt));
+            }
+        } else {
+            let files = t
+                .query(
+                    "SELECT a.id, a.name, a.kind, a.bytes, a.expected, a.epoch
+                     FROM visible_attachment a
+                     JOIN cloud_folder f ON f.file_id=a.id
+                     WHERE a.traveler_id=$1 AND a.dream_id=$2 AND f.object_id=$3
+                     ORDER BY a.id LIMIT 64",
+                    &[&uid, &app, &object_id],
+                )
+                .await?;
+            for f in files {
+                let file_id: Uuid = f.get(0);
+                let name: String = f.get(1);
+                let mime: String = f.get(2);
+                let bytes_len: i32 = f.get(3);
+                let expected: String = f.get(4);
+                let file_epoch: i64 = f.get(5);
+                if bytes_len <= 0 || bytes_len > 512 * 1024 {
+                    continue;
+                }
+                let chunks = t
+                    .query(
+                        "SELECT hash, object_key FROM attachment_chunk
+                         WHERE file_id=$1 AND part>=0 ORDER BY part",
+                        &[&file_id],
+                    )
+                    .await?;
+                let mut content = Vec::with_capacity(bytes_len as usize);
+                for ch in chunks {
+                    let h: String = ch.get(0);
+                    let k: String = ch.get(1);
+                    content.extend_from_slice(&disk.read(&k, &h).await?);
+                }
+                let clear = serde_json::to_vec(&json!({
+                    "kind": "file",
+                    "id": file_id,
+                    "name": name,
+                    "mime": mime,
+                    "bytes": content.len(),
+                    "checksum": expected,
+                    "dataB64": STANDARD.encode(&content),
+                }))
+                .map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+                let pkt = sk
+                    .seal_item(
+                        daydream_device::sync_cipher::SyncItemScope {
+                            instance_id: instance.to_string(),
+                            user_id: uid.to_string(),
+                            dream_id: app.to_string(),
+                            object_id: object_id.to_string(),
+                            key_version: sk.key_version,
+                            item_id: file_id.to_string(),
+                            revision: u64::try_from(file_epoch.max(1)).unwrap_or(1),
+                        },
+                        &clear,
+                    )
+                    .map_err(|_| Fault(500, "SYNC_SEAL_FAILED"))?;
+                packets.push(json!(pkt));
+            }
+        }
+        objects.push(json!({
+            "objectId": object_id,
+            "resource": res_id,
+            "kind": kind,
+            "keyVersion": sk.key_version,
+            "localDigest": local_digest,
+            "items": packets,
+        }));
+    }
+    Ok(json!({
+        "epoch": epoch,
+        "dream": app,
+        "objects": objects,
+    }))
 }
 
 // The gateway proves both its own identity and the operation attached to

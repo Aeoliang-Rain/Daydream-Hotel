@@ -2,8 +2,9 @@
 use super::*;
 use super::mls::{MlsDevice, MlsMemberIdentity, MAX_SNAPSHOT_BYTES};
 use super::password_wrap::{
-    PasswordWrapScope, PasswordWrappedKey,
-    wrap_key_with_password, unwrap_key_with_password,
+    PasswordSealedPayload, PasswordWrapScope, PasswordWrappedKey,
+    open_payload_with_password, seal_payload_with_password,
+    unwrap_key_with_password, wrap_key_with_password,
 };
 use super::sync_cipher::{SyncCiphertext, SyncItemScope, SyncObjectKey};
 use aes_gcm::{
@@ -706,6 +707,45 @@ impl DeviceVault {
         let key = unwrap_key_with_password(&password, &wrapped, &scope)?;
 
         Ok(key.to_vec())
+    }
+
+    #[wasm_bindgen(js_name = passwordSealPayload)]
+    pub fn password_seal_payload(
+        &self,
+        password: Vec<u8>,
+        scope: &str,
+        plaintext: Vec<u8>,
+    ) -> Result<String> {
+        let password = Zeroizing::new(password);
+        let plaintext = Zeroizing::new(plaintext);
+        require(
+            !password.is_empty() && password.len() <= 1024 && plaintext.len() <= 1_048_576,
+            Error::Invalid,
+        )?;
+        wire(&seal_payload_with_password(
+            &password,
+            self.password_scope(scope)?,
+            &plaintext,
+        )?)
+    }
+
+    #[wasm_bindgen(js_name = passwordOpenPayload)]
+    pub fn password_open_payload(
+        &self,
+        password: Vec<u8>,
+        sealed: &str,
+        scope: &str,
+    ) -> Result<Vec<u8>> {
+        let password = Zeroizing::new(password);
+        require(
+            !password.is_empty() && password.len() <= 1024 && sealed.len() <= 2_097_152,
+            Error::Invalid,
+        )?;
+        let sealed: PasswordSealedPayload =
+            serde_json::from_str(sealed).map_err(|_| Error::Invalid)?;
+        let scope = self.password_scope(scope)?;
+        let plain = open_payload_with_password(&password, &sealed, &scope)?;
+        Ok(plain.to_vec())
     }
 
     #[wasm_bindgen(js_name = syncSealItem)]

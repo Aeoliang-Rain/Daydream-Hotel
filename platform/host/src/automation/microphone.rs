@@ -37,7 +37,7 @@ pub(super) fn task(c: &Connection, a: &Action) -> Outcome<Value> {
     if c.automation.proof(&a.key).is_none() || !data["purpose"].is_string() || a.args != json!({}) {
         return Err(denied());
     }
-    Ok(json!({"purpose":data["purpose"],"automatic":c.choices.allows_device()}))
+    Ok(json!({"purpose":data["purpose"],"automatic":c.choices.allows_local_permission(crate::login_policy::LoginPermission::ForegroundMicrophone)}))
 }
 pub(super) fn valid(c: &Connection, id: &str) -> bool {
     c.automation
@@ -47,7 +47,10 @@ pub(super) fn valid(c: &Connection, id: &str) -> bool {
         .is_some_and(|v| {
             v.job["kind"] != KIND
                 || (c.automation.proof(&v.grant).is_some()
-                    && v.job["input"]["automatic"] == c.choices.allows_device()
+                    && v.job["input"]["automatic"]
+                        == c.choices.allows_local_permission(
+                            crate::login_policy::LoginPermission::ForegroundMicrophone,
+                        )
                     && c.automation.grant(&v.grant).is_ok_and(|(_, g)| {
                         source(c, &g.scope.binding)["purpose"] == v.job["input"]["purpose"]
                     }))

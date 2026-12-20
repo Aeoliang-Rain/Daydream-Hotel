@@ -16,6 +16,42 @@ const presetLabels: Record<string, string> = {
   script: "脚本（含 AI）",
   custom: "自定义",
 };
+
+const permissionLabels: Record<string, string> = {
+  notifications: "通知（普通）",
+  backgroundRun: "后台运行（普通）",
+  foregroundCamera: "前台摄像（普通）",
+  foregroundMicrophone: "前台麦克风（普通）",
+  singleLocation: "单次定位（普通）",
+  clipboardWrite: "写入剪贴板（普通）",
+  cloudPrivacyRead: "云端隐私读取（高风险）",
+  localPrivacyRead: "本地隐私读取（高风险）",
+  backgroundCamera: "后台摄像（高风险）",
+  backgroundMicrophone: "后台麦克风（高风险）",
+  screenCapture: "屏幕采集（高风险）",
+  continuousLocation: "连续定位（高风险）",
+  clipboardRead: "读取剪贴板（高风险）",
+  lanAndLocalhost: "局域网与本机服务（高风险）",
+  plaintextNetwork: "明文 HTTP/WS 网络（高风险）",
+  outboundNetwork: "对外联网（高风险）",
+  keyExport: "密钥导出（高风险）",
+  payment: "付费与扣费（高风险）",
+  destructiveDelete: "不可逆删除（高风险）",
+  outboundSend: "代为对外发送（高风险）",
+  crossDreamDelegation: "跨梦境委托（高风险）",
+  studioPublish: "造梦空间发布与上架（高风险）",
+};
+
+const retentionLabels: ReadonlyArray<
+  readonly [keyof NonNullable<LoginChoices["retention"]>, string]
+> = [
+  ["rememberAccount", "记住账号"],
+  ["retainLocalData", "保留本地数据"],
+  ["keepLoggedIn", "保持登录"],
+  ["autoLogin", "自动登录"],
+  ["backgroundOnline", "后台在线"],
+  ["retainDeviceKeys", "保留设备密钥"],
+];
 export function VisitPanel({ account }: { account: Account }) {
   const [choices, setChoices] = useState<LoginChoices>();
   const [tool, setTool] = useState<string>();
@@ -88,7 +124,15 @@ export function VisitPanel({ account }: { account: Account }) {
       </p>
       {activePreset && (
         <p aria-live="polite">
-          当前预设：<strong>{activePreset}</strong>
+          当前预设：<strong>{activePreset}</strong>（仅限本次登录）
+        </p>
+      )}
+      {choices?.retention && (
+        <p aria-label="本次登录的账号保留方式">
+          保留方式：
+          {retentionLabels
+            .map(([k, lbl]) => `${lbl}${choices.retention?.[k] ? "开启" : "关闭"}`)
+            .join(" · ")}
         </p>
       )}
       {choices &&
@@ -101,15 +145,22 @@ export function VisitPanel({ account }: { account: Account }) {
         ))}
       {granular.length > 0 && (
         <div className="stack" aria-label="已预选权限清单">
-          {granular.map((cap) => (
-            <div key={cap} className="visitOption">
-              <span>{cap}</span>
-              <span>已开启</span>
-              <Button size="small" aria-label={`关闭 ${cap}`} onClick={() => void close(cap)}>
-                关闭
-              </Button>
-            </div>
-          ))}
+          {granular.map((cap) => {
+            const capLabel = permissionLabels[cap] ?? cap;
+            return (
+              <div key={cap} className="visitOption">
+                <span>{capLabel}</span>
+                <span>已开启</span>
+                <Button
+                  size="small"
+                  aria-label={`关闭 ${capLabel}`}
+                  onClick={() => void close(cap)}
+                >
+                  关闭
+                </Button>
+              </div>
+            );
+          })}
         </div>
       )}
       {options.map(([key, label]) => {

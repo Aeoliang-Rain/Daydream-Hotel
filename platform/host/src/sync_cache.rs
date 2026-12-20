@@ -9,8 +9,8 @@
 //!   object_id, version)`; evicted and zeroized on `discard_object`, `local_digest` change,
 //!   version rotation, `discard_dream`, `discard_all`, or cache drop.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use daydream_device::sync_cipher::SyncObjectKey;
-use serde_json::Value;
+use daydream_device::sync_cipher::{SyncCiphertext, SyncObjectKey};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -77,9 +77,26 @@ struct CachedSyncKey {
     key: Zeroizing<[u8; 32]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SyncPacketKey {
+    instance: String,
+    user: String,
+    dream: String,
+    resource: String,
+}
+
+#[derive(Clone, Debug)]
+struct CachedSyncObject {
+    object_id: String,
+    local_digest: String,
+    key_version: u64,
+    packets: Vec<SyncCiphertext>,
+}
+
 #[derive(Default)]
 pub struct SyncKeyCache {
     entries: BTreeMap<SyncKeyScope, CachedSyncKey>,
+    packets: BTreeMap<SyncPacketKey, CachedSyncObject>,
     seq: u64,
 }
 
@@ -275,6 +292,11 @@ impl SyncKeyCache {
                 && scope.dream == dream
                 && user.is_none_or(|u| scope.user == u))
         });
+        self.packets.retain(|k, _| {
+            !(k.instance == instance
+                && k.dream == dream
+                && user.is_none_or(|u| k.user == u))
+        });
         before - self.entries.len()
     }
 
@@ -282,10 +304,144 @@ impl SyncKeyCache {
     pub fn discard_all(&mut self) -> usize {
         let count = self.entries.len();
         self.entries.clear();
+        self.packets.clear();
         count
     }
 
-    /// Processes host RPC traffic for `endPrivacyRun`, `forgetPrivacy` (`discardSyncKey`),
+    /// Stores server-sealed `SyncCiphertext` packets from `syncPull` WITHOUT decrypting
+    /// or populating any derived plaintext index.
+    pub fn store_pulled_objects(
+        &mut self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        objects: &[Value],
+    ) {
+        for obj in objects {
+            let Some(object_id) = obj["objectId"].as_str().filter(|s| valid_field(s)) else {
+                continue;
+            };
+            let Some(resource) = obj["resource"].as_str().filter(|s| valid_field(s)) else {
+                continue;
+            };
+            let Some(local_digest) = obj["localDigest"].as_str().filter(|s| valid_field(s)) else {
+                continue;
+            };
+            let Some(key_version) = obj["keyVersion"].as_u64().filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(items) = obj["items"].as_array() else {
+                continue;
+            };
+            let mut parsed = Vec::with_capacity(items.len().min(256));
+            for item in items.iter().take(256) {
+                if let Ok(pkt) = serde_json::from_value::<SyncCiphertext>(item.clone())
+                    && pkt.scope.instance_id == instance
+                    && pkt.scope.user_id == user
+                    && pkt.scope.dream_id == dream
+                    && pkt.scope.object_id == object_id
+                    && pkt.scope.key_version == key_version
+                {
+                    parsed.push(pkt);
+                }
+            }
+            let pk = SyncPacketKey {
+                instance: instance.to_owned(),
+                user: user.to_owned(),
+                dream: dream.to_owned(),
+                resource: resource.to_owned(),
+            };
+            self.packets.insert(
+                pk,
+                CachedSyncObject {
+                    object_id: object_id.to_owned(),
+                    local_digest: local_digest.to_owned(),
+                    key_version,
+                    packets: parsed,
+                },
+            );
+        }
+    }
+
+    /// Exports only encrypted `SyncCiphertext` envelopes for offline/restart persistence
+    /// (zero plaintext, zero keys).
+    pub fn export_dream_packets(&self, instance: &str, user: &str, dream: &str) -> Value {
+        let objects: Vec<Value> = self
+            .packets
+            .iter()
+            .filter(|(k, _)| k.instance == instance && k.user == user && k.dream == dream)
+            .map(|(k, v)| {
+                json!({
+                    "objectId": v.object_id,
+                    "resource": k.resource,
+                    "localDigest": v.local_digest,
+                    "keyVersion": v.key_version,
+                    "items": v.packets,
+                })
+            })
+            .collect();
+        json!({"objects": objects})
+    }
+
+    /// Opens cached server-sealed `SyncCiphertext` packets ONLY when the caller has
+    /// an authorized `SyncObjectKey` matching the exact `(instance, user, dream,
+    /// local_digest, object_id, key_version)` (either cached in `SyncKeyCache` or
+    /// supplied for immediate one-shot consumption).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cached_object(
+        &self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        resource: &str,
+        local_digest: &str,
+        run_id: Option<&str>,
+        once_key: Option<(u64, Zeroizing<[u8; 32]>)>,
+    ) -> Result<Value, &'static str> {
+        let pk = SyncPacketKey {
+            instance: instance.to_owned(),
+            user: user.to_owned(),
+            dream: dream.to_owned(),
+            resource: resource.to_owned(),
+        };
+        let Some(cached) = self.packets.get(&pk) else {
+            return Err("SYNC_CACHE_EMPTY");
+        };
+        if cached.local_digest != local_digest {
+            return Err("SYNC_KEY_REQUIRED");
+        }
+        let scope = SyncKeyScope::new(instance, user, dream, local_digest, &cached.object_id);
+        let object_key = if let Some((ver, raw)) = once_key {
+            if ver != cached.key_version {
+                return Err("SYNC_KEY_REQUIRED");
+            }
+            SyncObjectKey::from_raw(&cached.object_id, ver, *raw).map_err(|_| "SYNC_KEY_REQUIRED")?
+        } else {
+            self.get_object_key(&scope, cached.key_version, run_id)
+                .ok_or("SYNC_KEY_REQUIRED")?
+        };
+        let mut decrypted = Vec::with_capacity(cached.packets.len());
+        for pkt in &cached.packets {
+            let plain = object_key
+                .open_item(pkt)
+                .map_err(|_| "SYNC_CIPHERTEXT_CORRUPT")?;
+            let val: Value =
+                serde_json::from_slice(&plain).map_err(|_| "SYNC_CIPHERTEXT_CORRUPT")?;
+            decrypted.push(json!({
+                "itemId": pkt.scope.item_id,
+                "revision": pkt.scope.revision,
+                "value": val,
+            }));
+        }
+        Ok(json!({
+            "objectId": cached.object_id,
+            "resource": resource,
+            "keyVersion": cached.key_version,
+            "items": decrypted,
+        }))
+    }
+
+    /// Processes host RPC traffic for `syncPull`, `endPrivacyRun`, `forgetPrivacy` (`discardSyncKey`),
     /// and approved `privacyRead` responses carrying `syncKey`.
     pub(crate) fn observe_rpc(
         &mut self,
@@ -295,6 +451,16 @@ impl SyncKeyCache {
         data: &Value,
         value: &Value,
     ) {
+        if cmd == "syncPull" {
+            if let (Some(u), Some(dream), Some(objects)) = (
+                user,
+                data["dream"].as_str(),
+                value["objects"].as_array(),
+            ) {
+                self.store_pulled_objects(instance, u, dream, objects);
+            }
+            return;
+        }
         if cmd == "endPrivacyRun" {
             if let Some(run_id) = data["run"].as_str() {
                 self.discard_run(run_id);
@@ -707,5 +873,131 @@ mod tests {
         );
         assert!(cache.get(&rem_scope, 1, None).is_none());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn sync_pull_store_and_open_cached_enforces_consent_isolation_tamper_and_rotation() {
+        let mut cache = SyncKeyCache::new();
+        let diary_v1 = SyncObjectKey::generate("obj-diary", 1).unwrap();
+        let health_v1 = SyncObjectKey::generate("obj-health", 1).unwrap();
+        let diary_pkt = diary_v1
+            .seal_item(
+                SyncItemScope {
+                    instance_id: "inst-1".into(),
+                    user_id: "user-1".into(),
+                    dream_id: "dream-1".into(),
+                    object_id: "obj-diary".into(),
+                    key_version: 1,
+                    item_id: "day1".into(),
+                    revision: 1,
+                },
+                br#"{"kind":"record","value":"sunny-secret"}"#,
+            )
+            .unwrap();
+        let health_pkt = health_v1
+            .seal_item(
+                SyncItemScope {
+                    instance_id: "inst-1".into(),
+                    user_id: "user-1".into(),
+                    dream_id: "dream-1".into(),
+                    object_id: "obj-health".into(),
+                    key_version: 1,
+                    item_id: "sleep1".into(),
+                    revision: 1,
+                },
+                br#"{"kind":"record","value":"8h-sleep"}"#,
+            )
+            .unwrap();
+
+        // Client B receives encrypted syncPull before any privacy consent (zero plaintext!).
+        let pull_reply = json!({
+            "epoch": 1,
+            "dream": "dream-1",
+            "objects": [
+                {"objectId": "obj-diary", "resource": "diary", "localDigest": "dig-1", "keyVersion": 1, "items": [diary_pkt]},
+                {"objectId": "obj-health", "resource": "health", "localDigest": "dig-1", "keyVersion": 1, "items": [health_pkt]}
+            ]
+        });
+        cache.observe_rpc("inst-1", Some("user-1"), "syncPull", &json!({"dream": "dream-1"}), &pull_reply);
+
+        // Before consent, neither object can be decrypted.
+        assert_eq!(
+            cache.open_cached_object("inst-1", "user-1", "dream-1", "diary", "dig-1", Some("run-1"), None).unwrap_err(),
+            "SYNC_KEY_REQUIRED"
+        );
+        assert_eq!(
+            cache.open_cached_object("inst-1", "user-1", "dream-1", "health", "dig-1", Some("run-1"), None).unwrap_err(),
+            "SYNC_KEY_REQUIRED"
+        );
+
+        // Consent approved ONLY for diary (running mode).
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "privacyRead",
+            &json!({"dream": "dream-1", "digest": "pkg-1", "run": "run-1", "resource": "diary"}),
+            &json!({
+                "state": "approved",
+                "value": {},
+                "syncKey": {
+                    "objectId": "obj-diary",
+                    "localDigest": "dig-1",
+                    "mode": "running",
+                    "version": 1,
+                    "keyB64": STANDARD.encode(diary_v1.as_bytes()),
+                }
+            }),
+        );
+        let opened_diary = cache
+            .open_cached_object("inst-1", "user-1", "dream-1", "diary", "dig-1", Some("run-1"), None)
+            .unwrap();
+        assert_eq!(opened_diary["items"][0]["value"]["value"], "sunny-secret");
+        // Health remains unreadable even though diary was approved!
+        assert_eq!(
+            cache.open_cached_object("inst-1", "user-1", "dream-1", "health", "dig-1", Some("run-1"), None).unwrap_err(),
+            "SYNC_KEY_REQUIRED"
+        );
+        // Supplying diary key directly to open health fails ciphertext authentication!
+        assert_eq!(
+            cache.open_cached_object(
+                "inst-1",
+                "user-1",
+                "dream-1",
+                "health",
+                "dig-1",
+                Some("run-1"),
+                Some((1, Zeroizing::new(*diary_v1.as_bytes()))),
+            )
+            .unwrap_err(),
+            "SYNC_CIPHERTEXT_CORRUPT"
+        );
+
+        // Export encrypted packets (zero plaintext), simulate restart, tamper ciphertext -> SYNC_CIPHERTEXT_CORRUPT.
+        let exported = cache.export_dream_packets("inst-1", "user-1", "dream-1");
+        assert!(!exported.to_string().contains("sunny-secret"));
+        let mut tampered_export = exported.clone();
+        tampered_export["objects"][0]["items"][0]["ciphertextB64"] = json!(STANDARD.encode(b"tampered-bytes"));
+        let mut restarted = SyncKeyCache::new();
+        restarted.store_pulled_objects("inst-1", "user-1", "dream-1", tampered_export["objects"].as_array().unwrap());
+        assert_eq!(
+            restarted.open_cached_object(
+                "inst-1",
+                "user-1",
+                "dream-1",
+                "diary",
+                "dig-1",
+                None,
+                Some((1, Zeroizing::new(*diary_v1.as_bytes()))),
+            )
+            .unwrap_err(),
+            "SYNC_CIPHERTEXT_CORRUPT"
+        );
+
+        // endPrivacyRun discards running key -> SYNC_KEY_REQUIRED again.
+        cache.observe_rpc("inst-1", Some("user-1"), "endPrivacyRun", &json!({"dream": "dream-1", "run": "run-1"}), &json!({"closed": true}));
+        assert_eq!(
+            cache.open_cached_object("inst-1", "user-1", "dream-1", "diary", "dig-1", Some("run-1"), None).unwrap_err(),
+            "SYNC_KEY_REQUIRED"
+        );
     }
 }

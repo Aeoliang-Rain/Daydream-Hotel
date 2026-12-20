@@ -36,7 +36,12 @@ const mlsOperations = new Set([
   "mlsLeaveLocal",
 ]);
 
-const passwordOperations = new Set(["passwordWrapKey", "passwordUnwrapKey"]);
+const passwordOperations = new Set([
+  "passwordWrapKey",
+  "passwordUnwrapKey",
+  "passwordSealPayload",
+  "passwordOpenPayload",
+]);
 const syncOperations = new Set(["syncSealItem", "syncOpenItem"]);
 
 function epoch(value) {
@@ -120,6 +125,20 @@ function performSecureDeviceOperation(device, op, a) {
       return device.passwordUnwrapKey(
         bytes(a.password, 1024, 1),
         JSON.stringify(a.wrapped),
+        JSON.stringify(a.scope),
+      );
+    case "passwordSealPayload":
+      return JSON.parse(
+        device.passwordSealPayload(
+          bytes(a.password, 1024, 1),
+          JSON.stringify(a.scope),
+          bytes(a.plaintext, 1048576),
+        ),
+      );
+    case "passwordOpenPayload":
+      return device.passwordOpenPayload(
+        bytes(a.password, 1024, 1),
+        JSON.stringify(a.sealed),
         JSON.stringify(a.scope),
       );
     case "syncSealItem":
@@ -377,6 +396,7 @@ self.onmessage = ({ data }) => {
         value instanceof Uint8Array &&
         (data.op === "mlsExportSecret" ||
           data.op === "passwordUnwrapKey" ||
+          data.op === "passwordOpenPayload" ||
           data.op === "syncOpenItem")
       ) {
         try {
@@ -393,6 +413,7 @@ self.onmessage = ({ data }) => {
       if (passwordOperations.has(data?.op)) {
         wipe(data?.args?.password);
         wipe(data?.args?.dataKey);
+        wipe(data?.args?.plaintext);
       }
       if (syncOperations.has(data?.op)) {
         wipe(data?.args?.keyBytes);

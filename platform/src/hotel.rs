@@ -729,7 +729,7 @@ async fn api(
     http_status = status;
     payload
  },
- "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -1004,7 +1004,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     }
     let protocol: i32 = row.get(1);
     let function = matches!(cmd, "functionAccess" | "allowFunction" | "callFunction");
-    if (matches!(cmd,"backgroundRun"|"records"|"notifications"|"network"|"studioContent") || function || cloud) && protocol != 5 {
+    if (matches!(cmd,"backgroundRun"|"records"|"notifications"|"network"|"studioContent"|"syncPull") || function || cloud) && protocol != 5 {
         return Err(Fault(403, "UNDECLARED_OPERATION"));
     }
     if protocol == 5 {
@@ -1016,7 +1016,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
         // A fifth-generation program cannot inherit direct access to an
         // earlier library's private data by reusing its local app UUID.
-        if !function && !cloud && !matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "sealed" | "studioContent") {
+        if !function && !cloud && !matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "sealed" | "studioContent" | "syncPull") {
             return Err(Fault(403, "UNDECLARED_OPERATION"));
         }
     }
@@ -1054,7 +1054,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let mut offline = None;
     let guarded=protected_resources(&manifest).next().is_some();
     let mut local_compute = false;
-    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "studioContent") {
+    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "studioContent" | "syncPull") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
             &[&uid, &app],
@@ -1138,6 +1138,17 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             }
             let result=secure::run(t,(s.instance,&s.volume), (uid,app,h,epoch), &data["sealed"], Some((&manifest,field(data,"source",64)?))).await?;
             return Ok(json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":result}));
+        }
+        if cmd == "syncPull" {
+            return privacy::sync_pull(
+                t,
+                (s.instance, uid, app, epoch),
+                &s.volume,
+                &manifest,
+                data,
+                s.sync_key.as_ref(),
+            )
+            .await;
         }
         if cloud {
             return privacy::run(

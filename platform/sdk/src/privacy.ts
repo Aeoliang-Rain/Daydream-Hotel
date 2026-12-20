@@ -9,7 +9,43 @@ export type CloudPrompt = {
   url: string;
   expires: number;
 };
-export type CloudDecision<T> = { state: "approved"; value: T } | CloudPrompt;
+export type SyncCiphertext = {
+  format: "daydream.autosync/1";
+  scope: {
+    instanceId: string;
+    userId: string;
+    dreamId: string;
+    objectId: string;
+    keyVersion: number;
+    itemId: string;
+    revision: number;
+  };
+  nonceB64: string;
+  ciphertextB64: string;
+};
+export type SyncPulledObject = {
+  objectId: string;
+  resource: string;
+  kind: "database" | "folder";
+  keyVersion: number;
+  localDigest: string;
+  items: SyncCiphertext[];
+};
+export type SyncPullResult = {
+  epoch: number;
+  dream: string;
+  objects: SyncPulledObject[];
+};
+export type SyncKeyGrant = {
+  objectId: string;
+  localDigest: string;
+  mode: "once" | "running" | "remember";
+  version: number;
+  keyB64: string;
+};
+export type CloudDecision<T> =
+  | { state: "approved"; value: T; syncKey?: SyncKeyGrant }
+  | CloudPrompt;
 export type CloudPreference = {
   object: string;
   resource: string;
@@ -18,6 +54,39 @@ export type CloudPreference = {
   updated: string;
   declaration: { purpose: string; contents: string[]; revision: number };
 };
+
+export function pullEncryptedSync(call: Transport, context: RecordContext, resource?: string) {
+  const { dream, digest, version, epoch, hostSdkVersion } = context;
+  return call<SyncPullResult>("syncPull", {
+    dream,
+    digest,
+    version,
+    epoch,
+    hostSdkVersion,
+    sdk: 5,
+    protocolVersion: 5,
+    manifestVersion: 1,
+    ...(resource ? { resource } : {}),
+  });
+}
+
+export function readCachedSync(
+  call: Transport,
+  args: {
+    dream: string;
+    resource: string;
+    localDigest: string;
+    run?: string;
+    syncKey?: Pick<SyncKeyGrant, "version" | "keyB64">;
+  },
+) {
+  return call<{
+    objectId: string;
+    resource: string;
+    keyVersion: number;
+    items: { itemId: string; revision: number; value: unknown }[];
+  }>("syncCachedRead", args);
+}
 
 export function cloudPreferences(call: Transport) {
   return {

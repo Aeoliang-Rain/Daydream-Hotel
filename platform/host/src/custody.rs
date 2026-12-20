@@ -577,7 +577,8 @@ where
     {
         return Err(CustodyError::Unavailable);
     }
-    let create_mode = op == "passwordWrapKeyPrompt";
+    let create_mode = matches!(op, "passwordWrapKeyPrompt" | "passwordSealPayloadPrompt");
+    let payload_mode = matches!(op, "passwordSealPayloadPrompt" | "passwordOpenPayloadPrompt");
     let summary = if create_mode {
         let (scope, _) = parse_validated_password_scope(args, instance, user)?;
         format!(
@@ -623,16 +624,40 @@ where
     }
     if create_mode {
         let (_, canonical_scope_json) = parse_validated_password_scope(args, instance, user)?;
-        let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
         let mut pw = secret;
-        let wrapped_json = vault
-            .password_wrap_key(
-                std::mem::take(&mut *pw),
-                std::mem::take(&mut *data_key),
-                &canonical_scope_json,
-            )
-            .map_err(|_| CustodyError::Unavailable)?;
-        serde_json::from_str(&wrapped_json).map_err(|_| CustodyError::Unavailable)
+        if payload_mode {
+            let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 0, 1_048_576, true)?;
+            let sealed_json = vault
+                .password_seal_payload(
+                    std::mem::take(&mut *pw),
+                    &canonical_scope_json,
+                    std::mem::take(&mut *plaintext),
+                )
+                .map_err(|_| CustodyError::Unavailable)?;
+            serde_json::from_str(&sealed_json).map_err(|_| CustodyError::Unavailable)
+        } else {
+            let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
+            let wrapped_json = vault
+                .password_wrap_key(
+                    std::mem::take(&mut *pw),
+                    std::mem::take(&mut *data_key),
+                    &canonical_scope_json,
+                )
+                .map_err(|_| CustodyError::Unavailable)?;
+            serde_json::from_str(&wrapped_json).map_err(|_| CustodyError::Unavailable)
+        }
+    } else if payload_mode {
+        perform_password_open_payload_with_password(
+            &vault,
+            &path,
+            label,
+            instance,
+            user,
+            args,
+            Some(secret),
+            now_unix,
+            seal,
+        )
     } else {
         perform_password_unwrap_with_password(
             &vault,
@@ -645,6 +670,76 @@ where
             now_unix,
             seal,
         )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_password_open_payload_with_password<F>(
+    vault: &DeviceVault,
+    vault_path: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    args: &Value,
+    supplied_password: Option<Zeroizing<Vec<u8>>>,
+    now_unix: u64,
+    seal: &F,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    if !args["sealed"].is_object() {
+        return Err(CustodyError::Unavailable);
+    }
+    let (_parsed_scope, canonical_scope_json) =
+        parse_validated_password_scope(args, instance, user)?;
+    let key = guard_scope_key(instance, user, &canonical_scope_json);
+    let guard_file = guard_path(vault_path);
+    let mut guards = load_guard_map(&guard_file, label, seal)?;
+    if let Some(existing) = guards.get(&key)
+        && existing.check_allowed(now_unix).is_err()
+    {
+        return Err(CustodyError::PasswordLocked {
+            retry_after_secs: existing.locked_until_unix.saturating_sub(now_unix),
+        });
+    }
+    let mut password = match supplied_password {
+        Some(secret) => {
+            if secret.is_empty() || secret.len() > 1024 {
+                return Err(CustodyError::Unavailable);
+            }
+            secret
+        }
+        None => secret_bytes(args, "password", "passwordB64", 1, 1024, false)?,
+    };
+    match vault.password_open_payload(
+        std::mem::take(&mut *password),
+        &args["sealed"].to_string(),
+        &canonical_scope_json,
+    ) {
+        Ok(raw) => {
+            let plain = Zeroizing::new(raw);
+            if let Some(entry) = guards.get_mut(&key)
+                && (entry.consecutive_failures != 0 || entry.locked_until_unix != 0)
+            {
+                entry.record_success();
+                save_guard_map(&guard_file, label, &guards, seal)?;
+            }
+            let text = String::from_utf8(plain.to_vec()).map_err(|_| CustodyError::Unavailable)?;
+            Ok(json!({ "text": text, "bytes": base64::engine::general_purpose::STANDARD.encode(&*plain) }))
+        }
+        Err(_) => {
+            if !guards.contains_key(&key) && guards.len() >= MAX_GUARD_ENTRIES {
+                guards.retain(|_, g| g.consecutive_failures > 0 || g.locked_until_unix > now_unix);
+                if guards.len() >= MAX_GUARD_ENTRIES {
+                    return Err(CustodyError::Unavailable);
+                }
+            }
+            let entry = guards.entry(key).or_default();
+            let _ = entry.record_failure(now_unix);
+            save_guard_map(&guard_file, label, &guards, seal)?;
+            Err(CustodyError::Unavailable)
+        }
     }
 }
 
@@ -671,6 +766,10 @@ fn is_mls_or_password_op(op: &str) -> bool {
             | "passwordUnwrapKey"
             | "passwordWrapKeyPrompt"
             | "passwordUnwrapKeyPrompt"
+            | "passwordSealPayload"
+            | "passwordOpenPayload"
+            | "passwordSealPayloadPrompt"
+            | "passwordOpenPayloadPrompt"
     )
 }
 
@@ -893,8 +992,15 @@ pub(super) async fn handle(
         return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
     }
     let local_only = (v["op"] == "status" && v["args"]["location"] == "local")
-        || (matches!(v["op"].as_str(), Some("storageSeal" | "storageOpen"))
-            && v["args"]["context"]["location"] == "local");
+        || (matches!(
+            v["op"].as_str(),
+            Some(
+                "storageSeal"
+                    | "storageOpen"
+                    | "passwordSealPayloadPrompt"
+                    | "passwordOpenPayloadPrompt"
+            )
+        ) && (v["args"]["context"]["location"] == "local" || v["args"]["location"] == "local"));
     let me = if local_only {
         // The account was verified above against the active host binding.
         // Offline use never unlocks cloud envelopes or permits enrollment.
@@ -932,7 +1038,12 @@ pub(super) async fn handle(
     let instance = c.instance.clone();
     let prompted_password = matches!(
         v["op"].as_str(),
-        Some("passwordWrapKeyPrompt" | "passwordUnwrapKeyPrompt")
+        Some(
+            "passwordWrapKeyPrompt"
+                | "passwordUnwrapKeyPrompt"
+                | "passwordSealPayloadPrompt"
+                | "passwordOpenPayloadPrompt"
+        )
     );
     if prompted_password {
         if v["args"].get("password").is_some() || v["args"].get("passwordB64").is_some() {
@@ -1736,6 +1847,87 @@ mod tests {
         .unwrap();
         let got: Vec<u8> = serde_json::from_value(recovered).unwrap();
         assert_eq!(got, data_key);
+
+        // 6. Full V44 payload lifecycle via passwordSealPayloadPrompt / passwordOpenPayloadPrompt:
+        // create -> cancel aborts -> seal -> wrong password lockout -> unlock returns exact plaintext.
+        let payload_scope = json!({
+            "instanceId": instance,
+            "userId": user,
+            "dreamId": "dream-v44-full",
+            "resourceId": "secret-vault",
+            "keyVersion": 1,
+        });
+        let seal_req = json!({
+            "op": "passwordSealPayloadPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "location": "local",
+                "scope": payload_scope,
+                "plaintextB64": base64::engine::general_purpose::STANDARD.encode(br#"{"title":"diary","body":"v44-top-secret"}"#),
+            }
+        });
+        // Cancel during create produces PasswordCancelled (zero write).
+        assert_eq!(
+            perform_prompted_password_op(&root, &label, &instance, &user, &seal_req, 3000, &crypt, |_, create| {
+                assert!(create);
+                None
+            })
+            .unwrap_err(),
+            CustodyError::PasswordCancelled
+        );
+        // Confirmed create produces daydream.pwstorage/1 with zero plaintext.
+        let sealed_payload = perform_prompted_password_op(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &seal_req,
+            3001,
+            &crypt,
+            |_, create| {
+                assert!(create);
+                Some(Zeroizing::new(b"v44-user-password".to_vec()))
+            },
+        )
+        .unwrap();
+        assert_eq!(sealed_payload["format"], "daydream.pwstorage/1");
+        assert!(!sealed_payload.to_string().contains("v44-top-secret"));
+
+        // Unlock after restart reads back exact plaintext, while wrong password increments persistent guard.
+        let open_req = json!({
+            "op": "passwordOpenPayloadPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "location": "local",
+                "scope": payload_scope,
+                "sealed": sealed_payload,
+            }
+        });
+        assert_eq!(
+            perform_prompted_password_op(&root, &label, &instance, &user, &open_req, 3002, &crypt, |_, create| {
+                assert!(!create);
+                Some(Zeroizing::new(b"wrong-pass".to_vec()))
+            })
+            .unwrap_err(),
+            CustodyError::Unavailable
+        );
+        let opened = perform_prompted_password_op(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &open_req,
+            3003,
+            &crypt,
+            |_, create| {
+                assert!(!create);
+                Some(Zeroizing::new(b"v44-user-password".to_vec()))
+            },
+        )
+        .unwrap();
+        assert_eq!(opened["text"], r#"{"title":"diary","body":"v44-top-secret"}"#);
 
         let _ = fs::remove_dir_all(root);
     }

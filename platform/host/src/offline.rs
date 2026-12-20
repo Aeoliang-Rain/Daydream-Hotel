@@ -401,6 +401,15 @@ impl Vault {
         })
     }
     pub(crate) fn save_vault_rule(&self, data:Value)->Result<()>{self.save("vault-policy",data)}
+    pub(crate) fn save_sync_packets(&self, app: &str, data: Value) -> Result<()> {
+        self.save(&format!("sync-packets-{app}"), data)
+    }
+    pub(crate) fn load_sync_packets(&self, app: &str) -> Result<Option<Value>> {
+        self.load(&format!("sync-packets-{app}"))
+    }
+    pub(crate) fn forget_sync_packets(&self, app: &str) -> Result<()> {
+        self.forget(&format!("sync-packets-{app}"))
+    }
     fn save(&self, name: &str, data: Value) -> Result<()> {
         let path = self.file(name)?;
         let body = Zeroizing::new(

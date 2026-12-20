@@ -296,6 +296,12 @@ pub(crate) async fn run(
     data: &Value,
 ) -> Res<Value> {
     let db = data["resource"].as_str().ok_or(BAD)?;
+    if m["resources"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped"))
+    {
+        return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
+    }
     let resource = m["resources"]
         .as_array()
         .and_then(|a| a.iter().find(|r| r["id"] == db && r["schema"].is_object()))
@@ -344,6 +350,12 @@ async fn context<'a>(
         return Err(BAD);
     }
     let db = data["resource"].as_str().ok_or(BAD)?;
+    if m["resources"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped"))
+    {
+        return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
+    }
     let resource = m["resources"]
         .as_array()
         .and_then(|a| a.iter().find(|r| r["id"] == db && r["schema"].is_object()))

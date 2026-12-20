@@ -140,6 +140,121 @@ impl LoginPermission {
         Self::ClipboardWrite,
     ];
 
+    pub const HIGH_RISK_LOCAL_PERMISSIONS: &'static [Self] = &[
+        Self::LocalPrivacyRead,
+        Self::BackgroundCamera,
+        Self::BackgroundMicrophone,
+        Self::ScreenCapture,
+        Self::ContinuousLocation,
+        Self::ClipboardRead,
+        Self::LanAndLocalhost,
+        Self::PlaintextNetwork,
+        Self::OutboundNetwork,
+        Self::KeyExport,
+    ];
+
+    pub const ALL_LOCAL_PERMISSIONS: &'static [Self] = &[
+        Self::Notifications,
+        Self::BackgroundRun,
+        Self::ForegroundCamera,
+        Self::ForegroundMicrophone,
+        Self::SingleLocation,
+        Self::ClipboardWrite,
+        Self::LocalPrivacyRead,
+        Self::BackgroundCamera,
+        Self::BackgroundMicrophone,
+        Self::ScreenCapture,
+        Self::ContinuousLocation,
+        Self::ClipboardRead,
+        Self::LanAndLocalhost,
+        Self::PlaintextNetwork,
+        Self::OutboundNetwork,
+        Self::KeyExport,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Notifications => "通知",
+            Self::BackgroundRun => "后台运行",
+            Self::ForegroundCamera => "前台摄像",
+            Self::ForegroundMicrophone => "前台麦克风",
+            Self::SingleLocation => "单次定位",
+            Self::ClipboardWrite => "写入剪贴板",
+            Self::CloudPrivacyRead => "云端隐私读取",
+            Self::LocalPrivacyRead => "本地隐私读取",
+            Self::BackgroundCamera => "后台摄像",
+            Self::BackgroundMicrophone => "后台麦克风",
+            Self::ScreenCapture => "屏幕采集",
+            Self::ContinuousLocation => "连续定位",
+            Self::ClipboardRead => "读取剪贴板",
+            Self::LanAndLocalhost => "局域网与本机服务",
+            Self::PlaintextNetwork => "明文 HTTP/WS 网络",
+            Self::OutboundNetwork => "对外联网",
+            Self::KeyExport => "密钥导出",
+            Self::Payment => "付费与扣费",
+            Self::DestructiveDelete => "不可逆删除",
+            Self::OutboundSend => "代为对外发送",
+            Self::CrossDreamDelegation => "跨梦境委托",
+            Self::StudioPublish => "造梦空间发布与上架",
+        }
+    }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Notifications => "notifications",
+            Self::BackgroundRun => "backgroundRun",
+            Self::ForegroundCamera => "foregroundCamera",
+            Self::ForegroundMicrophone => "foregroundMicrophone",
+            Self::SingleLocation => "singleLocation",
+            Self::ClipboardWrite => "clipboardWrite",
+            Self::CloudPrivacyRead => "cloudPrivacyRead",
+            Self::LocalPrivacyRead => "localPrivacyRead",
+            Self::BackgroundCamera => "backgroundCamera",
+            Self::BackgroundMicrophone => "backgroundMicrophone",
+            Self::ScreenCapture => "screenCapture",
+            Self::ContinuousLocation => "continuousLocation",
+            Self::ClipboardRead => "clipboardRead",
+            Self::LanAndLocalhost => "lanAndLocalhost",
+            Self::PlaintextNetwork => "plaintextNetwork",
+            Self::OutboundNetwork => "outboundNetwork",
+            Self::KeyExport => "keyExport",
+            Self::Payment => "payment",
+            Self::DestructiveDelete => "destructiveDelete",
+            Self::OutboundSend => "outboundSend",
+            Self::CrossDreamDelegation => "crossDreamDelegation",
+            Self::StudioPublish => "studioPublish",
+        }
+    }
+
+    pub fn from_wire_name(raw: &str) -> Result<Self, &'static str> {
+        Self::reject_forbidden_name(raw)?;
+        match raw {
+            "notifications" => Ok(Self::Notifications),
+            "backgroundRun" => Ok(Self::BackgroundRun),
+            "foregroundCamera" => Ok(Self::ForegroundCamera),
+            "foregroundMicrophone" => Ok(Self::ForegroundMicrophone),
+            "singleLocation" => Ok(Self::SingleLocation),
+            "clipboardWrite" => Ok(Self::ClipboardWrite),
+            "cloudPrivacyRead" => Ok(Self::CloudPrivacyRead),
+            "localPrivacyRead" => Ok(Self::LocalPrivacyRead),
+            "backgroundCamera" => Ok(Self::BackgroundCamera),
+            "backgroundMicrophone" => Ok(Self::BackgroundMicrophone),
+            "screenCapture" => Ok(Self::ScreenCapture),
+            "continuousLocation" => Ok(Self::ContinuousLocation),
+            "clipboardRead" => Ok(Self::ClipboardRead),
+            "lanAndLocalhost" => Ok(Self::LanAndLocalhost),
+            "plaintextNetwork" => Ok(Self::PlaintextNetwork),
+            "outboundNetwork" => Ok(Self::OutboundNetwork),
+            "keyExport" => Ok(Self::KeyExport),
+            "payment" => Ok(Self::Payment),
+            "destructiveDelete" => Ok(Self::DestructiveDelete),
+            "outboundSend" => Ok(Self::OutboundSend),
+            "crossDreamDelegation" => Ok(Self::CrossDreamDelegation),
+            "studioPublish" => Ok(Self::StudioPublish),
+            _ => Err("UNKNOWN_LOGIN_PERMISSION"),
+        }
+    }
+
     pub fn risk(self) -> PermissionRisk {
         match self {
             Self::Notifications

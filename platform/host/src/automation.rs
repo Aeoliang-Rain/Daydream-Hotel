@@ -132,7 +132,9 @@ impl Action {
         match self.name.as_str() {
             "object" if self.args["cloud"] == true => c.visit.is_some(),
             "object" => c.choices.allows_private(),
-            microphone::KIND => c.choices.allows_device(),
+            microphone::KIND => c
+                .choices
+                .allows_local_permission(crate::login_policy::LoginPermission::ForegroundMicrophone),
             _ => false,
         }
     }

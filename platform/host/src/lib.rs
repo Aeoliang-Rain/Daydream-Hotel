@@ -1147,6 +1147,53 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         .into_response());
     }
     #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler" && body["command"] == "syncCachedRead" {
+        let dream = body["data"]["dream"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+            .ok_or_else(bad)?
+            .to_string();
+        let resource = body["data"]["resource"].as_str().ok_or_else(bad)?;
+        let local_digest = body["data"]["localDigest"].as_str().ok_or_else(bad)?;
+        let run_id = body["data"]["run"].as_str();
+        let owner = connection_owner(c).ok_or_else(signed_out)?.to_owned();
+        if let Some(vault) = c.binding.vault()
+            && let Ok(Some(saved)) = vault.load_sync_packets(&dream)
+            && let Some(objects) = saved["objects"].as_array()
+        {
+            c.sync_keys
+                .store_pulled_objects(&c.instance, &owner, &dream, objects);
+        }
+        let once_key = if let Some(sk) = body["data"].get("syncKey").filter(|v| v.is_object()) {
+            let ver = sk["version"].as_u64().filter(|&v| v > 0).ok_or_else(bad)?;
+            let key_b64 = sk["keyB64"].as_str().ok_or_else(bad)?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(key_b64)
+                .map_err(|_| bad())?;
+            if decoded.len() != 32 {
+                return Err(bad());
+            }
+            let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+            raw.copy_from_slice(&decoded);
+            Some((ver, raw))
+        } else {
+            None
+        };
+        let opened = c
+            .sync_keys
+            .open_cached_object(
+                &c.instance,
+                &owner,
+                &dream,
+                resource,
+                local_digest,
+                run_id,
+                once_key,
+            )
+            .map_err(|code| fail(StatusCode::CONFLICT, code))?;
+        return Ok(with_connection(c.disconnected, Json(opened).into_response()));
+    }
+    #[cfg(any(windows, target_os = "android"))]
     if s.product == "traveler"
         && matches!(
             body["command"].as_str(),
@@ -1158,6 +1205,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         let out = profiles::offline::dispatch(&c.binding, &cmd, data).await?;
         return Ok(Json(out).into_response());
     }
+    let mut close_login_scope: Option<String> = None;
     if body["command"] == "closeLoginChoice" {
         let scope = body["data"]["scope"].as_str().ok_or_else(bad)?;
         match scope {
@@ -1168,8 +1216,20 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             "cloudPrivacy" | "all" => {
                 c.choices.close(scope);
                 c.sync_keys.discard_all();
+                close_login_scope = Some(scope.to_owned());
             }
-            _ => return Err(bad()),
+            other => {
+                let perm = login_policy::LoginPermission::from_wire_name(other)
+                    .map_err(|_| bad())?;
+                c.choices.close(other);
+                if perm.authority() == login_policy::PermissionAuthority::Local {
+                    return Ok(Json(json!({"closed":other})).into_response());
+                }
+                if perm == login_policy::LoginPermission::CloudPrivacyRead {
+                    c.sync_keys.discard_all();
+                }
+                close_login_scope = Some(other.to_owned());
+            }
         }
     }
     if body["command"]=="peer" && s.product=="traveler" {
@@ -1418,9 +1478,23 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 && let Some(result) = value["result"].as_object_mut()
             {
                 // The hotel reports policy. Only the verified native login can
-                // waive a foreground device prompt. A system grant is separate.
-                let automatic = c.binding.owner.is_some() && !c.disconnected
-                    && c.choices.allows_device() && result.get("allowed") == Some(&Value::Bool(true));
+                // waive the matching per-capability prompt. A system grant is separate.
+                let allowed_by_login = if let Some(cap) = body["data"].get("captureProbe") {
+                    let dev = cap["device"].as_str().unwrap_or_default();
+                    let bg = cap["background"] == true;
+                    c.choices.allows_capture(dev, bg)
+                } else if let Some(loc) = body["data"].get("locationProbe") {
+                    let continuous = loc["continuous"] == true
+                        || loc["background"] == true
+                        || matches!(loc["mode"].as_str(), Some("continuous" | "watch"));
+                    c.choices.allows_location(continuous)
+                } else {
+                    false
+                };
+                let automatic = c.binding.owner.is_some()
+                    && !c.disconnected
+                    && allowed_by_login
+                    && result.get("allowed") == Some(&Value::Bool(true));
                 result.insert("automaticDevice".into(), Value::Bool(automatic));
             }
             if matches!(cmd, "open" | "check") {
@@ -1604,7 +1678,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             value["disconnected"] = json!(c.disconnected);
             choices::confirm(&s, c, &mut value);
         } else if body["command"] == "closeLoginChoice" {
-            c.visit = None;
+            if matches!(close_login_scope.as_deref(), Some("all")) {
+                c.visit = None;
+            }
         }
     }
     if from_server && status.is_success() && s.product == "traveler" {
@@ -1621,6 +1697,26 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             &body["data"],
             &value,
         );
+        #[cfg(any(windows, target_os = "android"))]
+        if cmd == "syncPull"
+            && let (Some(u), Some(dream), Some(vault)) = (
+                owner.as_deref(),
+                body["data"]["dream"].as_str(),
+                c.binding.vault(),
+            )
+        {
+            let snapshot = c.sync_keys.export_dream_packets(&c.instance, u, dream);
+            let _ = vault.save_sync_packets(dream, snapshot);
+        }
+        #[cfg(any(windows, target_os = "android"))]
+        if matches!(cmd, "revoke" | "legalWithdraw")
+            && let (Some(dream), Some(vault)) = (
+                body["data"]["dream"].as_str(),
+                c.binding.vault(),
+            )
+        {
+            let _ = vault.forget_sync_packets(dream);
+        }
         approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
     }
     Ok(with_connection(

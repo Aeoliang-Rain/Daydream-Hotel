@@ -33,7 +33,23 @@ type Host = {
   current: (local: boolean) => Promise<Handle | null>;
   operation: <T>(op: string, generation: string, args: unknown) => Promise<T>;
   resized: Resize;
+  /** True on native Windows/Android hosts where custody handles isolated password modals directly. */
+  nativePasswordPrompt?: boolean;
+  /** Trusted host-level password modal for standalone Web (never exposed to guest workers). */
+  passwordPrompt?: (mode: "create" | "unlock", resource: Resource) => Promise<Uint8Array | null>;
 };
+type PasswordSealedEnvelope = {
+  format: "daydream.pwstorage/1";
+  wrappedKey: Record<string, unknown>;
+  nonceB64: string;
+  ciphertextB64: string;
+};
+function bytesToBase64(bytes: Uint8Array) {
+  let out = "";
+  for (let n = 0; n < bytes.length; n += 8192)
+    out += String.fromCharCode(...bytes.subarray(n, n + 8192));
+  return btoa(out);
+}
 const invalid = () => Error("ENCRYPTED_OBJECT_MISMATCH");
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const fingerprint = async (value: Uint8Array<ArrayBuffer>) =>
@@ -88,6 +104,9 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
           "NO_DEVICE",
           "EPHEMERAL_IDENTITY",
           "CLOSED",
+          "PASSWORD_CANCELLED",
+          "PASSWORD_LOCKED",
+          "PASSWORD_WRAPPED_UNREADABLE",
         ].includes(reason)
       )
         throw Error(reason);
@@ -117,12 +136,83 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
       checksum: null,
     };
   }
+  function passwordScope(resource: Resource) {
+    return {
+      instanceId: account.instance,
+      userId: account.id,
+      dreamId: identity.dream,
+      resourceId: resource.id,
+      keyVersion: 1,
+    };
+  }
+  async function wrapPasswordPayload(here: Handle, resource: Resource, text: string) {
+    if (resource.encryption !== "server_password_wrapped") return text;
+    const pwScope = passwordScope(resource);
+    const plainBytes = new TextEncoder().encode(text);
+    if (host.nativePasswordPrompt) {
+      const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayloadPrompt", {
+        deviceId: here.device.deviceId,
+        location: resource.location,
+        scope: pwScope,
+        plaintextB64: bytesToBase64(plainBytes),
+      });
+      return JSON.stringify(sealed);
+    }
+    if (!host.passwordPrompt) throw Error("PASSWORD_PROMPT_REQUIRED");
+    const secret = await host.passwordPrompt("create", resource);
+    if (!secret || secret.length === 0) throw Error("PASSWORD_CANCELLED");
+    try {
+      const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayload", {
+        scope: pwScope,
+        password: secret,
+        plaintext: plainBytes,
+      });
+      return JSON.stringify(sealed);
+    } finally {
+      secret.fill(0);
+    }
+  }
+  async function unwrapPasswordPayload(here: Handle, resource: Resource, text: string) {
+    if (resource.encryption !== "server_password_wrapped") return text;
+    let parsed: PasswordSealedEnvelope;
+    try {
+      parsed = JSON.parse(text) as PasswordSealedEnvelope;
+    } catch {
+      throw Error("ENCRYPTED_OBJECT_UNREADABLE");
+    }
+    if (!parsed || parsed.format !== "daydream.pwstorage/1")
+      throw Error("ENCRYPTED_OBJECT_UNREADABLE");
+    const pwScope = passwordScope(resource);
+    if (host.nativePasswordPrompt) {
+      const reply = await device<{ text: string }>(here, "passwordOpenPayloadPrompt", {
+        deviceId: here.device.deviceId,
+        location: resource.location,
+        scope: pwScope,
+        sealed: parsed,
+      });
+      return reply.text;
+    }
+    if (!host.passwordPrompt) throw Error("PASSWORD_PROMPT_REQUIRED");
+    const secret = await host.passwordPrompt("unlock", resource);
+    if (!secret || secret.length === 0) throw Error("PASSWORD_CANCELLED");
+    try {
+      const raw = await device<Uint8Array>(here, "passwordOpenPayload", {
+        scope: pwScope,
+        password: secret,
+        sealed: parsed,
+      });
+      return new TextDecoder().decode(raw);
+    } finally {
+      secret.fill(0);
+    }
+  }
   async function seal(resource: Resource, object: string, value: unknown) {
     fields(resource, object, "local");
     const here = await current(true);
     const context = scope(resource, object, crypto.randomUUID(), null);
     const targets = [{ device: here.device, admission: here.device.deviceId }];
-    return device<Packet>(here, "storageSeal", { context, targets, text: stringify(value) });
+    const text = await wrapPasswordPayload(here, resource, stringify(value));
+    return device<Packet>(here, "storageSeal", { context, targets, text });
   }
   async function open(resource: Resource, object: string, sealed: unknown) {
     fields(resource, object, "local");
@@ -138,7 +228,8 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
       issuer: here.device,
       author: here.device,
     };
-    const text = await device<string>(here, "storageOpen", { context, delivery });
+    const outer = await device<string>(here, "storageOpen", { context, delivery });
+    const text = await unwrapPasswordPayload(here, resource, outer);
     return JSON.parse(text) as unknown;
   }
   function cloud(session: Cloud) {
@@ -197,10 +288,11 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
           context.checksum = await fingerprint(new TextEncoder().encode(hashes.join("\n")));
           payload = JSON.parse(packed.describe(context.file));
         }
+        const text = await wrapPasswordPayload(here, resource, stringify(payload));
         const packet = await device<Packet>(here, "storageSeal", {
           context,
           targets,
-          text: stringify(payload),
+          text,
         });
         return await send<{ revision: string }>(resource, here, "vaultPut", { item, packet });
       } catch (error) {
@@ -244,7 +336,8 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
         revision,
         ownerMember,
       );
-      const text = await device<string>(here, "storageOpen", { context, delivery });
+      const outer = await device<string>(here, "storageOpen", { context, delivery });
+      const text = await unwrapPasswordPayload(here, resource, outer);
       if (resource.kind === "database")
         return { revision: context.revision, value: JSON.parse(text) as unknown };
       if (!context.file) throw invalid();

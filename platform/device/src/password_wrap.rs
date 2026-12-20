@@ -254,6 +254,72 @@ impl UnlockGuard {
     }
 }
 
+const PAYLOAD_AAD_DOMAIN: &[u8] = b"daydream-pwstorage-v1\0";
+const MAX_PASSWORD_PAYLOAD_BYTES: usize = 1_048_576;
+
+/// Complete password-protected storage envelope (`V44`):
+/// random 256-bit data key wrapped with Argon2id + AES-256-GCM (`wrapped_key`),
+/// paired with the payload encrypted under that data key and bound to `scope`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PasswordSealedPayload {
+    pub format: String,
+    pub wrapped_key: PasswordWrappedKey,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+pub fn seal_payload_with_password(
+    password: &[u8],
+    scope: PasswordWrapScope,
+    plaintext: &[u8],
+) -> Result<PasswordSealedPayload> {
+    require(plaintext.len() <= MAX_PASSWORD_PAYLOAD_BYTES, Error::Invalid)?;
+    let data_key = random::<32>()?;
+    let wrapped_key = wrap_key_with_password(password, &data_key, scope.clone())?;
+    let nonce_bytes = random::<12>()?;
+    let aad = input(PAYLOAD_AAD_DOMAIN, &scope)?;
+    let cipher = Aes256Gcm::new_from_slice(data_key.as_ref()).map_err(|_| Error::Invalid)?;
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(*nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Invalid)?;
+    Ok(PasswordSealedPayload {
+        format: "daydream.pwstorage/1".into(),
+        wrapped_key,
+        nonce_b64: encode(&*nonce_bytes),
+        ciphertext_b64: encode(&ciphertext),
+    })
+}
+
+pub fn open_payload_with_password(
+    password: &[u8],
+    sealed: &PasswordSealedPayload,
+    expected_scope: &PasswordWrapScope,
+) -> Result<Zeroizing<Vec<u8>>> {
+    require(sealed.format == "daydream.pwstorage/1", Error::Untrusted)?;
+    let data_key = unwrap_key_with_password(password, &sealed.wrapped_key, expected_scope)?;
+    let nonce_bytes = decode::<12>(&sealed.nonce_b64)?;
+    let ciphertext = bounded(&sealed.ciphertext_b64, MAX_PASSWORD_PAYLOAD_BYTES + 64)?;
+    let aad = input(PAYLOAD_AAD_DOMAIN, expected_scope)?;
+    let cipher = Aes256Gcm::new_from_slice(data_key.as_ref()).map_err(|_| Error::Invalid)?;
+    let plain = cipher
+        .decrypt(
+            &Nonce::from(nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Integrity)?;
+    Ok(Zeroizing::new(plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +381,31 @@ mod tests {
         g.record_success();
         assert_eq!(g.consecutive_failures, 0);
         assert!(g.check_allowed(2001).is_ok());
+    }
+
+    #[test]
+    fn seal_and_open_payload_roundtrip_and_tamper_checks() {
+        let scope = sample_scope();
+        let sealed = seal_payload_with_password(
+            b"strong-passphrase-44",
+            scope.clone(),
+            br#"{"note":"v44-secret-entry"}"#,
+        )
+        .unwrap();
+        assert_eq!(sealed.format, "daydream.pwstorage/1");
+        assert!(!sealed.ciphertext_b64.contains("v44-secret-entry"));
+        let plain =
+            open_payload_with_password(b"strong-passphrase-44", &sealed, &scope).unwrap();
+        assert_eq!(&*plain, br#"{"note":"v44-secret-entry"}"#);
+        assert_eq!(
+            open_payload_with_password(b"wrong-pass", &sealed, &scope).unwrap_err(),
+            Error::Integrity
+        );
+        let mut tampered = sealed.clone();
+        tampered.ciphertext_b64 = encode(b"corrupted-ciphertext-bytes");
+        assert_eq!(
+            open_payload_with_password(b"strong-passphrase-44", &tampered, &scope).unwrap_err(),
+            Error::Integrity
+        );
     }
 }

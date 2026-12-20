@@ -17,14 +17,21 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
  * Isolated native modal dialog for local privacy consent and local permission confirmation.
  * Runs in its own process (:localconsent) with FLAG_SECURE and zero WebView / JS bridge.
  *
  * Mode "read" (default): EXTRA_CHOICE 0 = cancel, 1 = 单次, 2 = 单运行, 3 = 永久（危险：不再问）.
- * Mode "login": RESULT_CANCELED + EXTRA_CHOICE -1 = cancel/rollback,
- *               RESULT_OK + EXTRA_CHOICE 0..=3 = confirmed local permission bitmask.
+ * Mode "login": RESULT_CANCELED = cancel/rollback,
+ *               RESULT_OK + EXTRA_DECISION_JSON = structured { retention, localAllowed } JSON.
  */
 public final class LocalConsentActivity extends Activity {
     public static final String EXTRA_TITLE = "title";
@@ -34,6 +41,37 @@ public final class LocalConsentActivity extends Activity {
     public static final String EXTRA_REQUEST_ID = "requestId";
     public static final String EXTRA_TIMEOUT_MS = "timeoutMs";
     public static final String EXTRA_PASSWORD = "password";
+    public static final String EXTRA_REQUEST_JSON = "requestJson";
+    public static final String EXTRA_DECISION_JSON = "decisionJson";
+
+    private static final String[][] NORMAL_LOCAL_PERMS = new String[][] {
+        {"notifications", "通知"},
+        {"backgroundRun", "后台运行"},
+        {"foregroundCamera", "前台摄像"},
+        {"foregroundMicrophone", "前台麦克风"},
+        {"singleLocation", "单次定位"},
+        {"clipboardWrite", "写入剪贴板"},
+    };
+    private static final String[][] HIGH_RISK_LOCAL_PERMS = new String[][] {
+        {"localPrivacyRead", "本地隐私读取"},
+        {"backgroundCamera", "后台摄像"},
+        {"backgroundMicrophone", "后台麦克风"},
+        {"screenCapture", "屏幕采集"},
+        {"continuousLocation", "连续定位"},
+        {"clipboardRead", "读取剪贴板"},
+        {"lanAndLocalhost", "局域网与本机服务"},
+        {"plaintextNetwork", "明文 HTTP/WS 网络"},
+        {"outboundNetwork", "对外联网"},
+        {"keyExport", "密钥导出"},
+    };
+    private static final String[][] RETENTION_FIELDS = new String[][] {
+        {"rememberAccount", "记住账号"},
+        {"retainLocalData", "保留本地数据与缓存"},
+        {"keepLoggedIn", "保持登录状态"},
+        {"autoLogin", "下次自动登录"},
+        {"backgroundOnline", "允许后台保持在线"},
+        {"retainDeviceKeys", "保留本机设备密钥"},
+    };
 
     public static final String MODE_READ = "read";
     public static final String MODE_LOGIN = "login";
@@ -202,15 +240,136 @@ public final class LocalConsentActivity extends Activity {
             actions.addView(submit);
             root.addView(actions);
         } else if (loginMode) {
-            CheckBox localPrivacy = new CheckBox(this);
-            localPrivacy.setText("自动允许本地隐私数据读取");
-            localPrivacy.setFilterTouchesWhenObscured(true);
-            bodyBox.addView(localPrivacy);
+            String requestJson = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_JSON) : null;
+            JSONObject reqObj = parseJsonObject(requestJson);
+            if (reqObj == null) {
+                finishWithResult(RESULT_CANCELED, -1);
+                return;
+            }
+            String reqSummary = reqObj.optString("summary", summaryText);
+            body.setText(reqSummary);
+            String initialPreset = presetLabel(reqObj.optString("preset", "personal"));
+            JSONObject initRetention = reqObj.optJSONObject("retention");
+            if (initRetention == null) {
+                initRetention = new JSONObject();
+            }
+            Set<String> initLocalAllowed = new LinkedHashSet<>();
+            JSONArray localArr = reqObj.optJSONArray("localAllowed");
+            if (localArr != null) {
+                for (int i = 0; i < localArr.length(); i++) {
+                    String item = localArr.optString(i, "");
+                    if (!item.isEmpty()) {
+                        initLocalAllowed.add(item);
+                    }
+                }
+            }
+            JSONArray cloudArr = reqObj.optJSONArray("cloudAllowed");
+            StringBuilder cloudSummary = new StringBuilder();
+            if (cloudArr != null && cloudArr.length() > 0) {
+                for (int i = 0; i < cloudArr.length(); i++) {
+                    if (i > 0) cloudSummary.append("、");
+                    cloudSummary.append(cloudArr.optString(i, ""));
+                }
+            } else {
+                cloudSummary.append("无（仅普通登录）");
+            }
 
-            CheckBox devicePerm = new CheckBox(this);
-            devicePerm.setText("自动允许设备权限");
-            devicePerm.setFilterTouchesWhenObscured(true);
-            bodyBox.addView(devicePerm);
+            TextView statusBadge = new TextView(this);
+            statusBadge.setTextSize(14f);
+            statusBadge.setPadding(0, pad / 2, 0, pad / 4);
+            statusBadge.setText("当前预设：" + initialPreset + "　·　云端已确认（只读）：" + cloudSummary);
+            bodyBox.addView(statusBadge);
+
+            TextView retHeading = new TextView(this);
+            retHeading.setText("账号保留方式（修改任一项即切换为自定义）");
+            retHeading.setTextSize(14f);
+            retHeading.setPadding(0, pad / 2, 0, pad / 4);
+            bodyBox.addView(retHeading);
+
+            Map<String, CheckBox> retBoxes = new LinkedHashMap<>();
+            for (String[] entry : RETENTION_FIELDS) {
+                CheckBox cb = new CheckBox(this);
+                cb.setText(entry[1]);
+                cb.setChecked(initRetention.optBoolean(entry[0], false));
+                cb.setFilterTouchesWhenObscured(true);
+                retBoxes.put(entry[0], cb);
+                bodyBox.addView(cb);
+            }
+
+            TextView normalHeading = new TextView(this);
+            normalHeading.setText("普通本机 SDK 能力（仅脚本预设默认开启）");
+            normalHeading.setTextSize(14f);
+            normalHeading.setPadding(0, pad / 2, 0, pad / 4);
+            bodyBox.addView(normalHeading);
+
+            Map<String, CheckBox> permBoxes = new LinkedHashMap<>();
+            for (String[] entry : NORMAL_LOCAL_PERMS) {
+                CheckBox cb = new CheckBox(this);
+                cb.setText(entry[1]);
+                cb.setChecked(initLocalAllowed.contains(entry[0]));
+                cb.setFilterTouchesWhenObscured(true);
+                permBoxes.put(entry[0], cb);
+                bodyBox.addView(cb);
+            }
+
+            TextView highHeading = new TextView(this);
+            highHeading.setText("高风险本机权限（所有预设默认关闭）");
+            highHeading.setTextSize(14f);
+            highHeading.setPadding(0, pad / 2, 0, pad / 4);
+            bodyBox.addView(highHeading);
+
+            for (String[] entry : HIGH_RISK_LOCAL_PERMS) {
+                CheckBox cb = new CheckBox(this);
+                cb.setText(entry[1]);
+                cb.setChecked(initLocalAllowed.contains(entry[0]));
+                cb.setFilterTouchesWhenObscured(true);
+                permBoxes.put(entry[0], cb);
+                bodyBox.addView(cb);
+            }
+
+            final JSONObject baselineRet = initRetention;
+            final String cloudDisplay = cloudSummary.toString();
+            Runnable syncState = () -> {
+                CheckBox rem = retBoxes.get("rememberAccount");
+                CheckBox data = retBoxes.get("retainLocalData");
+                CheckBox stay = retBoxes.get("keepLoggedIn");
+                CheckBox auto = retBoxes.get("autoLogin");
+                CheckBox keys = retBoxes.get("retainDeviceKeys");
+                if (rem != null && !rem.isChecked()) {
+                    if (data != null) data.setChecked(false);
+                    if (stay != null) stay.setChecked(false);
+                    if (auto != null) auto.setChecked(false);
+                    if (keys != null) keys.setChecked(false);
+                }
+                if (stay != null && !stay.isChecked() && auto != null) {
+                    auto.setChecked(false);
+                }
+                boolean unchanged = true;
+                for (String[] entry : RETENTION_FIELDS) {
+                    CheckBox cb = retBoxes.get(entry[0]);
+                    if (cb != null && cb.isChecked() != baselineRet.optBoolean(entry[0], false)) {
+                        unchanged = false;
+                        break;
+                    }
+                }
+                if (unchanged) {
+                    for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
+                        if (item.getValue().isChecked() != initLocalAllowed.contains(item.getKey())) {
+                            unchanged = false;
+                            break;
+                        }
+                    }
+                }
+                statusBadge.setText(
+                        "当前预设：" + (unchanged ? initialPreset : "自定义")
+                                + "　·　云端已确认（只读）：" + cloudDisplay);
+            };
+            for (CheckBox cb : retBoxes.values()) {
+                cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
+            }
+            for (CheckBox cb : permBoxes.values()) {
+                cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
+            }
 
             scroll.addView(bodyBox);
             LinearLayout.LayoutParams bodyParams =
@@ -233,8 +392,26 @@ public final class LocalConsentActivity extends Activity {
             confirm.setText("确认继续");
             confirm.setFilterTouchesWhenObscured(true);
             confirm.setOnClickListener(v -> {
-                int mask = (localPrivacy.isChecked() ? 1 : 0) | (devicePerm.isChecked() ? 2 : 0);
-                finishWithResult(RESULT_OK, mask);
+                syncState.run();
+                try {
+                    JSONObject retentionOut = new JSONObject();
+                    for (String[] entry : RETENTION_FIELDS) {
+                        CheckBox cb = retBoxes.get(entry[0]);
+                        retentionOut.put(entry[0], cb != null && cb.isChecked());
+                    }
+                    JSONArray permsOut = new JSONArray();
+                    for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
+                        if (item.getValue().isChecked()) {
+                            permsOut.put(item.getKey());
+                        }
+                    }
+                    JSONObject decision = new JSONObject();
+                    decision.put("retention", retentionOut);
+                    decision.put("localAllowed", permsOut);
+                    finishWithLoginDecision(decision.toString());
+                } catch (JSONException err) {
+                    finishWithResult(RESULT_CANCELED, -1);
+                }
             });
             actions.addView(confirm);
             root.addView(actions);
@@ -281,6 +458,42 @@ public final class LocalConsentActivity extends Activity {
 
         timeoutTask = () -> finishWithResult(RESULT_CANCELED, cancelChoice);
         handler.postDelayed(timeoutTask, timeoutMs);
+    }
+
+    private static JSONObject parseJsonObject(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return new JSONObject(raw);
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private static String presetLabel(String preset) {
+        if ("temporary".equals(preset)) return "临时";
+        if ("incognito".equals(preset)) return "无痕";
+        if ("script".equals(preset)) return "脚本";
+        if ("custom".equals(preset)) return "自定义";
+        return "个人";
+    }
+
+    private void finishWithLoginDecision(String decisionJson) {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        if (timeoutTask != null) {
+            handler.removeCallbacks(timeoutTask);
+        }
+        Intent data = new Intent();
+        data.putExtra(EXTRA_DECISION_JSON, decisionJson);
+        if (requestId != null) {
+            data.putExtra(EXTRA_REQUEST_ID, requestId);
+        }
+        setResult(RESULT_OK, data);
+        finish();
     }
 
     private Intent buildResultIntent(int choice) {

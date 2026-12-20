@@ -218,6 +218,7 @@ public final class HotelActivity extends Activity {
     }
     private static final int LOCAL_CONSENT_REQUEST = 0x4448;
     private static final int LOCAL_PASSWORD_REQUEST = 0x4449;
+    private static final int LOCAL_LOGIN_REQUEST = 0x444A;
     private static final class PendingConsent {
         final String requestId;
         final boolean privacy;
@@ -232,6 +233,23 @@ public final class HotelActivity extends Activity {
         }
         void complete(int choice) {
             result.set(choice);
+            done.countDown();
+        }
+        void cancel() {
+            done.countDown();
+        }
+    }
+    private static final class PendingLoginDecision {
+        final String requestId;
+        final long until;
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        volatile String decisionJson;
+        PendingLoginDecision(String requestId, long until) {
+            this.requestId = requestId;
+            this.until = until;
+        }
+        void complete(String json) {
+            this.decisionJson = json;
             done.countDown();
         }
         void cancel() {
@@ -256,6 +274,7 @@ public final class HotelActivity extends Activity {
         }
     }
     private volatile PendingConsent pendingConsent;
+    private volatile PendingLoginDecision pendingLoginDecision;
     private volatile PendingPassword pendingPassword;
 
     // Called by Rust host via JNI only; password never enters WebView JS.
@@ -326,7 +345,55 @@ public final class HotelActivity extends Activity {
 
     // Called by a Rust worker after the hotel confirmed the traveler identity.
     // Launches the isolated :localconsent process with FLAG_SECURE and zero JS bridge.
-    private static int chooseForLogin(String summary){return ask(summary,false);}
+    @SuppressWarnings("deprecation")
+    private static String chooseForLoginJson(String requestJson) {
+        HotelActivity activity = owner;
+        if (activity == null || requestJson == null ||
+                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return null;
+        }
+        long until = android.os.SystemClock.elapsedRealtime() + 118000;
+        PendingLoginDecision pending = new PendingLoginDecision(UUID.randomUUID().toString(), until);
+        try {
+            while (owner == activity && !activity.foreground &&
+                    android.os.SystemClock.elapsedRealtime() < until) {
+                Thread.sleep(150);
+            }
+            activity.runOnUiThread(() -> {
+                if (activity != owner || !activity.foreground || activity.isDestroyed() ||
+                        activity.isFinishing() || activity.pendingLoginDecision != null ||
+                        android.os.SystemClock.elapsedRealtime() >= until ||
+                        pending.done.getCount() == 0) {
+                    pending.cancel();
+                    return;
+                }
+                activity.pendingLoginDecision = pending;
+                long remain = Math.max(1000L, until - android.os.SystemClock.elapsedRealtime());
+                Intent intent = new Intent(activity, LocalConsentActivity.class)
+                        .putExtra(LocalConsentActivity.EXTRA_MODE, LocalConsentActivity.MODE_LOGIN)
+                        .putExtra(LocalConsentActivity.EXTRA_TITLE, "本次登录的本机权限确认")
+                        .putExtra(LocalConsentActivity.EXTRA_REQUEST_JSON, requestJson)
+                        .putExtra(LocalConsentActivity.EXTRA_REQUEST_ID, pending.requestId)
+                        .putExtra(LocalConsentActivity.EXTRA_TIMEOUT_MS, remain);
+                try {
+                    activity.startActivityForResult(intent, LOCAL_LOGIN_REQUEST);
+                } catch (RuntimeException unavailable) {
+                    if (activity.pendingLoginDecision == pending) activity.pendingLoginDecision = null;
+                    pending.cancel();
+                }
+            });
+            boolean finished = pending.done.await(
+                    Math.max(0L, until - android.os.SystemClock.elapsedRealtime()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+            return finished ? pending.decisionJson : null;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            if (activity.pendingLoginDecision == pending) activity.pendingLoginDecision = null;
+            pending.cancel();
+        }
+    }
     private static int chooseForRead(String summary){return ask(summary,true);}
     @SuppressWarnings("deprecation")
     private static int ask(String summary, boolean privacy) {
@@ -396,6 +463,22 @@ public final class HotelActivity extends Activity {
                 byte[] secret = data.getByteArrayExtra(LocalConsentActivity.EXTRA_PASSWORD);
                 if (secret != null && secret.length > 0 && secret.length <= 1024) {
                     current.complete(secret);
+                    return;
+                }
+            }
+            current.cancel();
+            return;
+        }
+        if (requestCode == LOCAL_LOGIN_REQUEST) {
+            PendingLoginDecision current = pendingLoginDecision;
+            pendingLoginDecision = null;
+            if (current == null) return;
+            if (resultCode == RESULT_OK && data != null &&
+                    current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
+                    android.os.SystemClock.elapsedRealtime() < current.until) {
+                String json = data.getStringExtra(LocalConsentActivity.EXTRA_DECISION_JSON);
+                if (json != null && !json.isEmpty() && json.length() <= 16384) {
+                    current.complete(json);
                     return;
                 }
             }

@@ -676,12 +676,18 @@ async function gateway(env, id, disable = false, operation = null) {
     const parseJsonSafe = async (res) => {
       const text = await res.text();
       if (!text.trim()) {
-        return { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE", status: res.status };
+        return {
+          error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE",
+          status: res.status,
+        };
       }
       try {
         return JSON.parse(text);
       } catch {
-        return { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE", status: res.status };
+        return {
+          error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE",
+          status: res.status,
+        };
       }
     };
     if (operation) {
@@ -820,7 +826,9 @@ async function takeover(dest, builder, oldPoints) {
     const text = await r.text();
     let v;
     try {
-      v = text.trim() ? JSON.parse(text) : { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+      v = text.trim()
+        ? JSON.parse(text)
+        : { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
     } catch {
       v = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
     }
@@ -876,7 +884,14 @@ async function takeover(dest, builder, oldPoints) {
       assert.equal((await call("inspect", request)).changes, 0);
     }
     await verifyBilling(dest.hotel);
-    const after = await call("points");
+    // R11 V47 adds a 5-second startup grace period before the background
+    // automatic checkpoint tick runs so logins are never blocked at boot.
+    let after = await call("points");
+    for (let i = 0; i < 60; i++) {
+      if (after.some((x) => x.automatic && !oldPoints.includes(x.id))) break;
+      await pause(250);
+      after = await call("points");
+    }
     assert(after.some((x) => x.id === fresh));
     assert(after.some((x) => x.automatic && !oldPoints.includes(x.id)));
     console.log(
@@ -1055,7 +1070,10 @@ try {
   approve("witness");
   save(config, { ...read(config), package: taskWitness });
   const taskApproval = run("witness", src.env);
-  await src.hotel.query("UPDATE background_choice SET blocked=true,revision=gen_random_uuid(),pending_until=NULL WHERE actor=$1", [actor]);
+  await src.hotel.query(
+    "UPDATE background_choice SET blocked=true,revision=gen_random_uuid(),pending_until=NULL WHERE actor=$1",
+    [actor],
+  );
   const quarantine = join(work, "restore");
   const restore = {
     ...common,

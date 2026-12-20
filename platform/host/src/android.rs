@@ -217,11 +217,30 @@ pub(super) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()
     }
     result.unwrap_or(false).then_some(()).ok_or(())
 }
-pub(super) fn choose(message: &str) -> Result<i32, ()> {
-    match dialog(message, "chooseForLogin")? {
-        choice @ 0..=3 => Ok(choice),
-        _ => Ok(crate::choices::CANCELLED),
+pub(super) fn choose_login(request_json: &str) -> Result<Option<String>, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let result: jni::errors::Result<Option<String>> = env.with_local_frame(6, |env| {
+        let req = env.new_string(request_json)?;
+        let raw = env
+            .call_static_method(
+                class,
+                "chooseForLoginJson",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&req)],
+            )?
+            .l()?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let s = JString::from(raw);
+        Ok(Some(env.get_string(&s).map(String::from)?))
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
     }
+    result.map_err(|_| ())
 }
 pub(super) fn private(message: &str) -> Result<i32, ()> {
     match dialog(message, "chooseForRead")? {

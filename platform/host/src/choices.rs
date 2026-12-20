@@ -4,11 +4,31 @@ use crate::login_policy::{
     AccountRetention, HandshakeState, LoginPermission, LoginPreset, PermissionAuthority,
     UnifiedLoginPolicy,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 pub(super) const CANCELLED: i32 = -1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LocalLoginRequest {
+    pub summary: String,
+    pub product: String,
+    pub preset: LoginPreset,
+    pub retention: AccountRetention,
+    pub cloud_allowed: BTreeSet<LoginPermission>,
+    pub local_allowed: BTreeSet<LoginPermission>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LocalLoginDecision {
+    pub retention: AccountRetention,
+    pub local_allowed: BTreeSet<LoginPermission>,
+}
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -72,6 +92,7 @@ pub(super) struct Choices {
     privacy: bool,
     device: bool,
     denied: [bool; 2],
+    denied_local: BTreeSet<LoginPermission>,
     policy: Option<UnifiedLoginPolicy>,
     handshake: Option<HandshakeState>,
 }
@@ -142,6 +163,7 @@ impl Choices {
         self.shown = true;
         Some(id)
     }
+    #[cfg(test)]
     fn finish(&mut self, id: uuid::Uuid, result: i32) {
         if !self.shown || !self.pending.is_some_and(|(op, _)| op == id) {
             return;
@@ -153,10 +175,113 @@ impl Choices {
         self.privacy = result & 1 == 1 && !self.denied[0];
         self.device = result & 2 == 2 && !self.denied[1];
     }
+    pub(super) fn finish_decision(
+        &mut self,
+        id: uuid::Uuid,
+        decision: LocalLoginDecision,
+    ) -> Result<UnifiedLoginPolicy, &'static str> {
+        if !self.shown || !self.pending.is_some_and(|(op, _)| op == id) {
+            return Err("IGNORED");
+        }
+        let (_, until) = self.pending.take().unwrap();
+        if until <= Instant::now() {
+            return Err("LOCAL_CONFIRM_TIMEOUT");
+        }
+        if decision.retention.validate().is_err()
+            || decision
+                .local_allowed
+                .iter()
+                .any(|p| p.authority() != PermissionAuthority::Local)
+        {
+            return Err("LOCAL_CONFIRM_CANCELLED");
+        }
+        let mut finalized = match &self.policy {
+            Some(p) => p.clone(),
+            None => UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler")
+                .map_err(|_| "LOCAL_CONFIRM_CANCELLED")?,
+        };
+        finalized
+            .set_retention(decision.retention)
+            .map_err(|_| "LOCAL_CONFIRM_CANCELLED")?;
+        for &perm in LoginPermission::ALL_LOCAL_PERMISSIONS {
+            let blocked = self.denied_local.contains(&perm)
+                || (perm == LoginPermission::LocalPrivacyRead && self.denied[0])
+                || (perm != LoginPermission::LocalPrivacyRead && self.denied[1]);
+            let enabled = decision.local_allowed.contains(&perm) && !blocked;
+            finalized
+                .set_local_permission(perm, enabled)
+                .map_err(|_| "LOCAL_CONFIRM_CANCELLED")?;
+        }
+        self.apply_unified_policy(finalized.clone());
+        Ok(finalized)
+    }
+    pub(super) fn staged_request(&self, summary: String) -> LocalLoginRequest {
+        if let Some(HandshakeState::AwaitingLocalConfirmation { staged_policy, .. }) = &self.handshake
+        {
+            return LocalLoginRequest {
+                summary,
+                product: staged_policy.product.clone(),
+                preset: staged_policy.preset,
+                retention: staged_policy.retention,
+                cloud_allowed: staged_policy.cloud_allowed.clone(),
+                local_allowed: staged_policy.local_allowed.clone(),
+            };
+        }
+        if let Some(p) = &self.policy {
+            return LocalLoginRequest {
+                summary,
+                product: p.product.clone(),
+                preset: p.preset,
+                retention: p.retention,
+                cloud_allowed: p.cloud_allowed.clone(),
+                local_allowed: p.local_allowed.clone(),
+            };
+        }
+        LocalLoginRequest {
+            summary,
+            product: "traveler".into(),
+            preset: LoginPreset::Personal,
+            retention: AccountRetention::for_preset(LoginPreset::Personal),
+            cloud_allowed: BTreeSet::new(),
+            local_allowed: BTreeSet::new(),
+        }
+    }
+    #[cfg(test)]
     pub(super) fn complete_staged_confirmation(
         &mut self,
         id: uuid::Uuid,
         result: i32,
+        now_secs: u64,
+    ) -> HandshakeResolution {
+        let decision = if !(0..=3).contains(&result) {
+            None
+        } else {
+            let retention = match &self.handshake {
+                Some(HandshakeState::AwaitingLocalConfirmation { staged_policy, .. }) => {
+                    staged_policy.retention
+                }
+                _ => AccountRetention::for_preset(LoginPreset::Personal),
+            };
+            let mut local_allowed = BTreeSet::new();
+            if result & 1 == 1 {
+                local_allowed.insert(LoginPermission::LocalPrivacyRead);
+            }
+            if result & 2 == 2 {
+                for &perm in LoginPermission::NORMAL_SDK_PERMISSIONS {
+                    local_allowed.insert(perm);
+                }
+            }
+            Some(LocalLoginDecision {
+                retention,
+                local_allowed,
+            })
+        };
+        self.complete_staged_decision(id, decision, now_secs)
+    }
+    pub(super) fn complete_staged_decision(
+        &mut self,
+        id: uuid::Uuid,
+        decision: Option<LocalLoginDecision>,
         now_secs: u64,
     ) -> HandshakeResolution {
         if !self.shown || !self.pending.is_some_and(|(op, _)| op == id) {
@@ -170,7 +295,20 @@ impl Choices {
                 reason: "LOCAL_CONFIRM_TIMEOUT",
             };
         }
-        if !(0..=3).contains(&result) {
+        let Some(decision) = decision else {
+            let sid = self.cancel_local_confirmation(None);
+            return HandshakeResolution::RolledBack {
+                cloud_session_to_revoke: sid,
+                reason: "LOCAL_CONFIRM_CANCELLED",
+            };
+        };
+        // Local confirmation may NEVER supply a cloud permission or invalid retention.
+        if decision.retention.validate().is_err()
+            || decision
+                .local_allowed
+                .iter()
+                .any(|p| p.authority() != PermissionAuthority::Local)
+        {
             let sid = self.cancel_local_confirmation(None);
             return HandshakeResolution::RolledBack {
                 cloud_session_to_revoke: sid,
@@ -178,8 +316,16 @@ impl Choices {
             };
         }
         let Some(state) = self.handshake.take() else {
-            self.privacy = result & 1 == 1 && !self.denied[0];
-            self.device = result & 2 == 2 && !self.denied[1];
+            self.privacy = decision
+                .local_allowed
+                .contains(&LoginPermission::LocalPrivacyRead)
+                && !self.denied[0]
+                && !self.denied_local.contains(&LoginPermission::LocalPrivacyRead);
+            self.device = decision.local_allowed.iter().any(|p| {
+                *p != LoginPermission::LocalPrivacyRead
+                    && !self.denied[1]
+                    && !self.denied_local.contains(p)
+            });
             return HandshakeResolution::Ignored;
         };
         let HandshakeState::AwaitingLocalConfirmation {
@@ -190,11 +336,27 @@ impl Choices {
             return HandshakeResolution::Ignored;
         };
         let mut finalized = staged_policy.clone();
-        let allow_privacy = result & 1 == 1 && !self.denied[0];
-        let allow_device = result & 2 == 2 && !self.denied[1];
-        let _ = finalized.set_local_permission(LoginPermission::LocalPrivacyRead, allow_privacy);
-        for &perm in LoginPermission::NORMAL_SDK_PERMISSIONS {
-            let _ = finalized.set_local_permission(perm, allow_device);
+        if finalized.set_retention(decision.retention).is_err() {
+            self.handshake = Some(state);
+            let sid = self.cancel_local_confirmation(None);
+            return HandshakeResolution::RolledBack {
+                cloud_session_to_revoke: sid,
+                reason: "LOCAL_CONFIRM_CANCELLED",
+            };
+        }
+        for &perm in LoginPermission::ALL_LOCAL_PERMISSIONS {
+            let blocked = self.denied_local.contains(&perm)
+                || (perm == LoginPermission::LocalPrivacyRead && self.denied[0])
+                || (perm != LoginPermission::LocalPrivacyRead && self.denied[1]);
+            let enabled = decision.local_allowed.contains(&perm) && !blocked;
+            if finalized.set_local_permission(perm, enabled).is_err() {
+                self.handshake = Some(state);
+                let sid = self.cancel_local_confirmation(None);
+                return HandshakeResolution::RolledBack {
+                    cloud_session_to_revoke: sid,
+                    reason: "LOCAL_CONFIRM_CANCELLED",
+                };
+            }
         }
         match state.confirm_local(finalized, now_secs) {
             Ok(active @ HandshakeState::Active { .. }) => {
@@ -212,12 +374,19 @@ impl Choices {
                         cloud_session_to_revoke,
                         reason,
                         ..
-                    } => (cloud_session_to_revoke.clone().filter(|s| !s.is_empty()), *reason),
+                    } => (
+                        cloud_session_to_revoke
+                            .clone()
+                            .filter(|s| !s.is_empty()),
+                        *reason,
+                    ),
                     _ => unreachable!(),
                 };
                 self.privacy = false;
                 self.device = false;
                 self.denied = [true, true];
+                self.denied_local
+                    .extend(LoginPermission::ALL_LOCAL_PERMISSIONS.iter().copied());
                 self.policy = None;
                 self.handshake = Some(rolled);
                 HandshakeResolution::RolledBack {
@@ -242,17 +411,26 @@ impl Choices {
             }
         }
     }
-    pub(super) fn close(&mut self, scope: &str) {
+    pub(super) fn close(&mut self, scope: &str) -> bool {
+        let mut matched = false;
         if matches!(scope, "all" | "localPrivacy") {
+            matched = true;
             self.privacy = false;
             self.denied[0] = true;
+            self.denied_local.insert(LoginPermission::LocalPrivacyRead);
             if let Some(p) = &mut self.policy {
                 p.revoke(LoginPermission::LocalPrivacyRead);
             }
         }
         if matches!(scope, "all" | "device") {
+            matched = true;
             self.device = false;
             self.denied[1] = true;
+            for &perm in LoginPermission::ALL_LOCAL_PERMISSIONS {
+                if perm != LoginPermission::LocalPrivacyRead {
+                    self.denied_local.insert(perm);
+                }
+            }
             if let Some(p) = &mut self.policy {
                 let to_remove: Vec<LoginPermission> = p
                     .local_allowed
@@ -265,44 +443,145 @@ impl Choices {
                 }
             }
         }
-        if scope == "all"
-            && let Some(p) = &mut self.policy
-        {
-            p.revoke_all();
+        if scope == "cloudPrivacy" {
+            matched = true;
+            if let Some(p) = &mut self.policy {
+                p.revoke(LoginPermission::CloudPrivacyRead);
+            }
+        }
+        if scope == "all" {
+            matched = true;
+            if let Some(p) = &mut self.policy {
+                p.revoke_all();
+            }
+        }
+        if !matched && let Ok(perm) = LoginPermission::from_wire_name(scope) {
+            matched = true;
+            if perm.authority() == PermissionAuthority::Local {
+                self.denied_local.insert(perm);
+                if perm == LoginPermission::LocalPrivacyRead {
+                    self.privacy = false;
+                    self.denied[0] = true;
+                }
+            }
+            if let Some(p) = &mut self.policy {
+                p.revoke(perm);
+                self.sync_derived_flags();
+            } else if perm != LoginPermission::LocalPrivacyRead
+                && perm.authority() == PermissionAuthority::Local
+            {
+                let any_left = LoginPermission::NORMAL_SDK_PERMISSIONS
+                    .iter()
+                    .any(|p| !self.denied_local.contains(p));
+                if !any_left {
+                    self.device = false;
+                    self.denied[1] = true;
+                }
+            }
         }
         if self.denied == [true, true] {
             self.pending = None;
         }
+        matched
+    }
+    fn sync_derived_flags(&mut self) {
+        if let Some(p) = &self.policy {
+            self.privacy = p.local_allowed.contains(&LoginPermission::LocalPrivacyRead)
+                && !self.denied[0]
+                && !self.denied_local.contains(&LoginPermission::LocalPrivacyRead);
+            self.device = p.local_allowed.iter().any(|perm| {
+                perm.authority() == PermissionAuthority::Local
+                    && *perm != LoginPermission::LocalPrivacyRead
+                    && !self.denied[1]
+                    && !self.denied_local.contains(perm)
+            });
+        }
+    }
+    pub(super) fn allows_local_permission(&self, perm: LoginPermission) -> bool {
+        if perm.authority() != PermissionAuthority::Local
+            || self.pending.is_some()
+            || self.denied_local.contains(&perm)
+        {
+            return false;
+        }
+        if perm == LoginPermission::LocalPrivacyRead {
+            if self.denied[0] {
+                return false;
+            }
+            return self
+                .policy
+                .as_ref()
+                .map_or(self.privacy, |p| p.local_allowed.contains(&perm));
+        }
+        if self.denied[1] {
+            return false;
+        }
+        if let Some(p) = &self.policy {
+            p.local_allowed.contains(&perm)
+        } else {
+            self.device && LoginPermission::NORMAL_SDK_PERMISSIONS.contains(&perm)
+        }
     }
     pub(super) fn allows_private(&self) -> bool {
-        self.privacy
+        self.allows_local_permission(LoginPermission::LocalPrivacyRead)
     }
-    /// Only for the app prompt of an already permitted, foreground request.
-    /// A system grant, the active user gesture and capability policy are
-    /// independent checks. No permission is transferred to another agent.
+    /// Checks whether a specific foreground/background capture request is pre-allowed
+    /// by the user's per-permission Stage 2 login policy.
+    pub(super) fn allows_capture(&self, device: &str, background: bool) -> bool {
+        let perm = match (device, background) {
+            ("camera", false) => LoginPermission::ForegroundCamera,
+            ("camera", true) => LoginPermission::BackgroundCamera,
+            ("microphone", false) => LoginPermission::ForegroundMicrophone,
+            ("microphone", true) => LoginPermission::BackgroundMicrophone,
+            ("screen", _) => LoginPermission::ScreenCapture,
+            _ => return false,
+        };
+        self.allows_local_permission(perm)
+    }
+    /// Checks whether a single-shot or continuous location request is pre-allowed.
+    pub(super) fn allows_location(&self, continuous: bool) -> bool {
+        self.allows_local_permission(if continuous {
+            LoginPermission::ContinuousLocation
+        } else {
+            LoginPermission::SingleLocation
+        })
+    }
+    /// Legacy aggregate check retained for callers that only query whether any
+    /// non-privacy local device permission is active.
     pub(super) fn allows_device(&self) -> bool {
-        self.pending.is_none() && self.device && !self.denied[1]
+        if self.pending.is_some() || self.denied[1] {
+            return false;
+        }
+        if let Some(p) = &self.policy {
+            p.local_allowed.iter().any(|perm| {
+                perm.authority() == PermissionAuthority::Local
+                    && *perm != LoginPermission::LocalPrivacyRead
+                    && !self.denied_local.contains(perm)
+            })
+        } else {
+            self.device
+        }
     }
     pub(super) fn status(&self, cloud: bool) -> Value {
-        json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.allows_device(),
+        json!({"cloudPrivacy":cloud,"localPrivacy":self.allows_private(),"device":self.allows_device(),
           "pending":self.pending.is_some_and(|(_,until)|until>Instant::now())})
     }
     pub(super) fn apply_unified_policy(&mut self, policy: UnifiedLoginPolicy) {
-        self.privacy = policy
-            .local_allowed
-            .contains(&LoginPermission::LocalPrivacyRead)
-            && !self.denied[0];
-        self.device = policy.local_allowed.iter().any(|p| {
-            p.authority() == PermissionAuthority::Local
-                && !matches!(p, LoginPermission::LocalPrivacyRead)
-        }) && !self.denied[1];
         self.policy = Some(policy);
+        self.sync_derived_flags();
     }
     pub(super) fn policy_summary(&self, cloud: bool) -> Value {
         let mut v = self.status(cloud);
         if let Some(p) = &self.policy {
             v["preset"] = json!(p.preset);
-            v["localAllowed"] = json!(p.local_allowed);
+            v["retention"] = json!(p.retention);
+            let local_allowed: Vec<LoginPermission> = p
+                .local_allowed
+                .iter()
+                .copied()
+                .filter(|perm| !self.denied_local.contains(perm))
+                .collect();
+            v["localAllowed"] = json!(local_allowed);
             if !p.cloud_allowed.is_empty() {
                 v["cloudAllowed"] = json!(p.cloud_allowed);
             }
@@ -403,10 +682,44 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
     )
 }
 
+#[cfg(test)]
 pub(super) async fn resolve_staged_confirmation(
     s: &super::Shared,
     id: uuid::Uuid,
     answer: i32,
+    now_secs: u64,
+) -> HandshakeResolution {
+    let decision = if !(0..=3).contains(&answer) {
+        None
+    } else {
+        let retention = {
+            let guard = s.connection.lock().await;
+            guard
+                .as_ref()
+                .map(|c| c.choices.staged_request(String::new()).retention)
+                .unwrap_or_else(|| AccountRetention::for_preset(LoginPreset::Personal))
+        };
+        let mut local_allowed = BTreeSet::new();
+        if answer & 1 == 1 {
+            local_allowed.insert(LoginPermission::LocalPrivacyRead);
+        }
+        if answer & 2 == 2 {
+            for &perm in LoginPermission::NORMAL_SDK_PERMISSIONS {
+                local_allowed.insert(perm);
+            }
+        }
+        Some(LocalLoginDecision {
+            retention,
+            local_allowed,
+        })
+    };
+    resolve_staged_decision(s, id, decision, now_secs).await
+}
+
+pub(super) async fn resolve_staged_decision(
+    s: &super::Shared,
+    id: uuid::Uuid,
+    decision: Option<LocalLoginDecision>,
     now_secs: u64,
 ) -> HandshakeResolution {
     let (resolution, revoke_target) = {
@@ -420,7 +733,7 @@ pub(super) async fn resolve_staged_confirmation(
         let fallback_session = staged.session.clone();
         let resolution = current
             .choices
-            .complete_staged_confirmation(id, answer, now_secs);
+            .complete_staged_decision(id, decision, now_secs);
         match &resolution {
             HandshakeResolution::Confirmed { policy } => {
                 let staged = current.staged.take().unwrap();
@@ -475,13 +788,14 @@ pub(super) fn begin_staged_confirmation(
 ) {
     if let Some(id) = c.choices.begin() {
         let summary = format_summary(s, c, me_preview);
+        let request = c.choices.staged_request(summary);
         let weak = std::sync::Arc::downgrade(s);
         tokio::spawn(async move {
-            let answer = tokio::task::spawn_blocking(move || ask(&summary))
+            let decision = tokio::task::spawn_blocking(move || ask_login(&request))
                 .await
-                .unwrap_or(CANCELLED);
+                .unwrap_or(None);
             if let Some(shared) = weak.upgrade() {
-                let _ = resolve_staged_confirmation(&shared, id, answer, now_unix()).await;
+                let _ = resolve_staged_decision(&shared, id, decision, now_unix()).await;
             }
         });
     }
@@ -494,11 +808,12 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
     }
     if let Some(id) = c.choices.begin() {
         let summary = format_summary(s, c, reply);
+        let request = c.choices.staged_request(summary);
         let weak = std::sync::Arc::downgrade(s);
         tokio::spawn(async move {
-            let answer = tokio::task::spawn_blocking(move || ask(&summary))
+            let decision = tokio::task::spawn_blocking(move || ask_login(&request))
                 .await
-                .unwrap_or(CANCELLED);
+                .unwrap_or(None);
             if let Some(shared) = weak.upgrade() {
                 let revoke_target = {
                     let mut guard = shared.connection.lock().await;
@@ -506,10 +821,38 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
                         if current.staged.is_some() {
                             drop(guard);
                             let _ =
-                                resolve_staged_confirmation(&shared, id, answer, now_unix()).await;
+                                resolve_staged_decision(&shared, id, decision, now_unix()).await;
                             return;
                         }
-                        if !(0..=3).contains(&answer) {
+                        if let Some(chosen) = decision {
+                            match current.choices.finish_decision(id, chosen) {
+                                Ok(policy) => {
+                                    #[cfg(any(windows, target_os = "android"))]
+                                    {
+                                        current.binding.policy = policy.retention.into();
+                                    }
+                                    #[cfg(not(any(windows, target_os = "android")))]
+                                    let _ = policy;
+                                    None
+                                }
+                                Err("IGNORED") => None,
+                                Err(_) => {
+                                    let sid = current
+                                        .choices
+                                        .cancel_local_confirmation(current.session.take());
+                                    current.visit = None;
+                                    current.privacy = None;
+                                    sid.map(|cookie| {
+                                        (
+                                            current.http.clone(),
+                                            current.entry.clone(),
+                                            current.routing.clone(),
+                                            cookie,
+                                        )
+                                    })
+                                }
+                            }
+                        } else {
                             let sid = current
                                 .choices
                                 .cancel_local_confirmation(current.session.take());
@@ -523,9 +866,6 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
                                     cookie,
                                 )
                             })
-                        } else {
-                            current.choices.finish(id, answer);
-                            None
                         }
                     } else {
                         None
@@ -572,16 +912,306 @@ pub(super) fn prompt_password_unlock(summary: &str) -> Option<zeroize::Zeroizing
     dialog::password_unlock(summary)
 }
 #[cfg(target_os = "android")]
-fn ask(summary: &str) -> i32 {
-    super::android::choose(summary).unwrap_or(CANCELLED)
+fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
+    let encoded = serde_json::to_string(request).ok()?;
+    let raw = super::android::choose_login(&encoded).ok()??;
+    serde_json::from_str::<LocalLoginDecision>(&raw).ok()
 }
 #[cfg(not(any(windows, target_os = "android")))]
-fn ask(_: &str) -> i32 {
-    0
+fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
+    Some(LocalLoginDecision {
+        retention: request.retention,
+        local_allowed: request.local_allowed.clone(),
+    })
 }
 #[cfg(windows)]
-fn ask(summary: &str) -> i32 {
-    dialog::show(summary)
+fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
+    if std::env::var_os("DAYDREAM_NATIVE_WIN32_DIALOG").is_none()
+        && let Ok(result) = isolated_modal::show_login(request)
+    {
+        return result;
+    }
+    dialog::show_login(request)
+}
+
+#[cfg(any(windows, test))]
+mod isolated_modal {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn html_escape(input: &str) -> String {
+        input
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+    }
+
+    pub(super) fn render_html(req: &LocalLoginRequest, action_path: &str, csrf: &str) -> String {
+        let cloud_text = if req.cloud_allowed.is_empty() {
+            "无（仅普通登录）".to_owned()
+        } else {
+            req.cloud_allowed
+                .iter()
+                .map(|p| p.label_zh())
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let retention_items = [
+            ("rememberAccount", "记住账号", req.retention.remember_account),
+            ("retainLocalData", "保留本地数据与缓存", req.retention.retain_local_data),
+            ("keepLoggedIn", "保持登录状态", req.retention.keep_logged_in),
+            ("autoLogin", "下次自动登录", req.retention.auto_login),
+            ("backgroundOnline", "允许后台保持在线", req.retention.background_online),
+            ("retainDeviceKeys", "保留本机设备密钥", req.retention.retain_device_keys),
+        ];
+        let mut retention_html = String::new();
+        for (name, label, checked) in retention_items {
+            let ck = if checked { " checked" } else { "" };
+            retention_html.push_str(&format!(
+                "<label class=\"row\"><input type=\"checkbox\" name=\"ret_{name}\" id=\"ret_{name}\" value=\"1\"{ck}><span>{label}</span></label>\n"
+            ));
+        }
+        let mut normal_html = String::new();
+        for &perm in LoginPermission::NORMAL_SDK_PERMISSIONS {
+            let wire = perm.wire_name();
+            let ck = if req.local_allowed.contains(&perm) {
+                " checked"
+            } else {
+                ""
+            };
+            normal_html.push_str(&format!(
+                "<label class=\"row\"><input type=\"checkbox\" name=\"perm\" value=\"{wire}\"{ck}><span>{}</span></label>\n",
+                perm.label_zh()
+            ));
+        }
+        let mut high_html = String::new();
+        for &perm in LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS {
+            let wire = perm.wire_name();
+            let ck = if req.local_allowed.contains(&perm) {
+                " checked"
+            } else {
+                ""
+            };
+            high_html.push_str(&format!(
+                "<label class=\"row warn\"><input type=\"checkbox\" name=\"perm\" value=\"{wire}\"{ck}><span>{}</span></label>\n",
+                perm.label_zh()
+            ));
+        }
+        let preset_name = preset_label(req.preset);
+        let init_json = serde_json::to_string(&json!({
+            "preset": req.preset,
+            "retention": req.retention,
+            "localAllowed": req.local_allowed,
+        }))
+        .unwrap_or_else(|_| "{}".into());
+        format!(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>白日梦酒店 · 本次登录的本机权限确认</title>\
+<style>\
+:root{{color-scheme:light dark;font-family:\"Segoe UI\",\"Noto Sans SC\",sans-serif;}}\
+body{{margin:0;padding:18px;background:Canvas;color:CanvasText;line-height:1.5;}}\
+main{{max-width:620px;margin:0 auto;}}\
+h1{{font-size:18px;margin:0 0 8px;}}\
+pre.summary{{white-space:pre-wrap;font-family:inherit;background:Field;border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:0 0 12px;}}\
+.badge{{display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid GrayText;font-weight:600;}}\
+fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:10px 0;}}\
+legend{{font-weight:600;padding:0 6px;}}\
+.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;}}\
+.row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
+.actions{{display:flex;justify-content:flex-end;gap:10px;margin-top:14px;}}\
+button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important;}}}}\
+</style></head><body><main>\
+<h1>本次登录的本机权限确认（第二段隔离确认）</h1>\
+<p>当前预设：<span id=\"presetBadge\" class=\"badge\" aria-live=\"polite\">{preset_name}</span>　·　第一段云端已确认（只读）：<strong>{}</strong></p>\
+<pre class=\"summary\">{}</pre>\
+<form method=\"post\" action=\"{action_path}\" id=\"f\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+<fieldset><legend>账号保留方式（修改任一项将切换为自定义）</legend><div class=\"grid\">{retention_html}</div></fieldset>\
+<fieldset><legend>普通本机 SDK 能力（仅脚本预设默认开启）</legend><div class=\"grid\">{normal_html}</div></fieldset>\
+<fieldset><legend>高风险本机权限（所有预设默认关闭）</legend><div class=\"grid\">{high_html}</div></fieldset>\
+<p id=\"hint\" aria-live=\"polite\">登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。</p>\
+<div class=\"actions\">\
+<button type=\"submit\" name=\"action\" value=\"cancel\">取消登录</button>\
+<button type=\"submit\" name=\"action\" value=\"confirm\" autofocus>确认继续</button>\
+</div></form>\
+<script>const INIT={init_json};const f=document.getElementById('f');const b=document.getElementById('presetBadge');\
+const rem=document.getElementById('ret_rememberAccount');const data=document.getElementById('ret_retainLocalData');\
+const stay=document.getElementById('ret_keepLoggedIn');const auto=document.getElementById('ret_autoLogin');\
+const keys=document.getElementById('ret_retainDeviceKeys');\
+function sync(){{if(!rem.checked){{data.checked=false;stay.checked=false;auto.checked=false;keys.checked=false;}}\
+if(!stay.checked){{auto.checked=false;}}\
+const perms=[...f.querySelectorAll('input[name=perm]:checked')].map(e=>e.value).sort();\
+const initPerms=(INIT.localAllowed||[]).slice().sort();\
+const sameRet=rem.checked===INIT.retention.rememberAccount&&data.checked===INIT.retention.retainLocalData&&\
+stay.checked===INIT.retention.keepLoggedIn&&auto.checked===INIT.retention.autoLogin&&\
+document.getElementById('ret_backgroundOnline').checked===INIT.retention.backgroundOnline&&keys.checked===INIT.retention.retainDeviceKeys;\
+const samePerm=perms.length===initPerms.length&&perms.every((v,i)=>v===initPerms[i]);\
+b.textContent=(sameRet&&samePerm)?'{preset_name}':'自定义';}}\
+f.addEventListener('change',sync);</script></main></body></html>",
+            html_escape(&cloud_text),
+            html_escape(&req.summary)
+        )
+    }
+
+    pub(super) fn parse_post(
+        body: &str,
+        expected_csrf: &str,
+    ) -> Result<Option<LocalLoginDecision>, &'static str> {
+        let mut csrf = None;
+        let mut action = None;
+        let mut retention = AccountRetention {
+            remember_account: false,
+            retain_local_data: false,
+            keep_logged_in: false,
+            auto_login: false,
+            background_online: false,
+            retain_device_keys: false,
+        };
+        let mut local_allowed = BTreeSet::new();
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            match k.as_ref() {
+                "csrf" => csrf = Some(v.into_owned()),
+                "action" => action = Some(v.into_owned()),
+                "ret_rememberAccount" => retention.remember_account = v == "1",
+                "ret_retainLocalData" => retention.retain_local_data = v == "1",
+                "ret_keepLoggedIn" => retention.keep_logged_in = v == "1",
+                "ret_autoLogin" => retention.auto_login = v == "1",
+                "ret_backgroundOnline" => retention.background_online = v == "1",
+                "ret_retainDeviceKeys" => retention.retain_device_keys = v == "1",
+                "perm" => {
+                    let perm = LoginPermission::from_wire_name(&v)?;
+                    if perm.authority() != PermissionAuthority::Local {
+                        return Err("CLOUD_PERMISSION_IMMUTABLE_LOCALLY");
+                    }
+                    local_allowed.insert(perm);
+                }
+                _ => {}
+            }
+        }
+        if csrf.as_deref() != Some(expected_csrf) {
+            return Err("CSRF_MISMATCH");
+        }
+        if action.as_deref() != Some("confirm") {
+            return Ok(None);
+        }
+        if !retention.remember_account {
+            retention.retain_local_data = false;
+            retention.keep_logged_in = false;
+            retention.auto_login = false;
+            retention.retain_device_keys = false;
+        }
+        if !retention.keep_logged_in {
+            retention.auto_login = false;
+        }
+        retention.validate()?;
+        Ok(Some(LocalLoginDecision {
+            retention,
+            local_allowed,
+        }))
+    }
+
+    #[cfg(windows)]
+    fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Cache-Control: no-store\r\n\
+X-Frame-Options: DENY\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn show_login(req: &LocalLoginRequest) -> Result<Option<LocalLoginDecision>, ()> {
+        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|v| std::path::PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
+            .find(|v| v.is_file())
+            .ok_or(())?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ())?;
+        let port = listener.local_addr().map_err(|_| ())?.port();
+        listener.set_nonblocking(true).map_err(|_| ())?;
+        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let path = format!("/_ddh/local-confirm/{token}");
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let profile = std::env::temp_dir().join(format!("ddh-local-confirm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&profile).map_err(|_| ())?;
+        let mut child = std::process::Command::new(edge)
+            .args([
+                "--inprivate",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--window-size=680,760",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--app={url}"))
+            .spawn()
+            .map_err(|_| {
+                let _ = std::fs::remove_dir_all(&profile);
+            })?;
+        let html = render_html(req, &path, &csrf);
+        let deadline = Instant::now() + Duration::from_secs(118);
+        let mut outcome: Option<LocalLoginDecision> = None;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    if first_line.starts_with(&format!("GET {path} HTTP/")) {
+                        write_response(&mut stream, "200 OK", &html);
+                    } else if first_line.starts_with(&format!("POST {path} HTTP/")) {
+                        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        match parse_post(body, &csrf) {
+                            Ok(decision) => {
+                                outcome = decision;
+                                write_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "<!doctype html><meta charset=\"utf-8\"><p>已收到本机确认结果，可关闭窗口。</p><script>window.close();</script>",
+                                );
+                                break;
+                            }
+                            Err(_) => {
+                                write_response(&mut stream, "403 Forbidden", "Invalid request");
+                            }
+                        }
+                    } else {
+                        write_response(&mut stream, "404 Not Found", "Not found");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&profile);
+        Ok(outcome)
+    }
 }
 #[cfg(windows)]
 mod dialog {
@@ -623,7 +1253,7 @@ mod dialog {
             self.word(id);
             self.word(0xffff);
             self.word(match id {
-                100 | 304 => 0x82,
+                100 | 304 | 440 | 451..=453 => 0x82,
                 105 | 301 | 302 => 0x81,
                 _ => 0x80,
             });
@@ -631,74 +1261,365 @@ mod dialog {
             self.word(0);
         }
     }
-    #[test]
-    fn native_dialog_starts_empty_and_maps_both_checkboxes() {
-        // The dialog closes synchronously during initialization, before display.
-        unsafe extern "system" fn exercise(
-            window: HWND,
-            msg: u32,
-            param: WPARAM,
-            l: LPARAM,
-        ) -> isize {
-            // SAFETY: only test-owned controls of this thread's new dialog.
-            unsafe {
-                if msg == WM_INITDIALOG {
-                    for (id, mask) in [(101, 1), (102, 2)] {
-                        if SendDlgItemMessageW(window, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0
-                        {
-                            let _ = EndDialog(window, 0);
-                            return 1;
-                        }
-                        if l.0 & mask != 0 {
-                            SendDlgItemMessageW(window, id, BM_SETCHECK, WPARAM(1), LPARAM(0));
-                        }
-                    }
-                    return events(
-                        window,
-                        WM_COMMAND,
-                        WPARAM(if l.0 == 7 { 2 } else { 1 }),
-                        LPARAM(0),
-                    );
-                }
-                events(window, msg, param, l)
-            }
-        }
-        for value in [0, 1, 2, 3, 7] {
-            assert_eq!(
-                open("本机权限测试", Some(exercise), value),
-                if value == 7 { super::CANCELLED } else { value as i32 }
+    struct LoginDialogState<'a> {
+        request: &'a super::LocalLoginRequest,
+        decision: Option<super::LocalLoginDecision>,
+    }
+
+    fn set_check(window: HWND, id: i32, checked: bool) {
+        // SAFETY: valid dialog handle and control id.
+        unsafe {
+            SendDlgItemMessageW(
+                window,
+                id,
+                BM_SETCHECK,
+                WPARAM(usize::from(checked)),
+                LPARAM(0),
             );
         }
     }
-    unsafe extern "system" fn events(window: HWND, msg: u32, param: WPARAM, _: LPARAM) -> isize {
-        // SAFETY: the system supplies a live handle on the owning UI thread.
+
+    fn is_checked(window: HWND, id: i32) -> bool {
+        // SAFETY: valid dialog handle and control id.
+        unsafe { SendDlgItemMessageW(window, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
+    }
+
+    fn read_login_decision(window: HWND) -> super::LocalLoginDecision {
+        let mut retention = super::AccountRetention {
+            remember_account: is_checked(window, 401),
+            retain_local_data: is_checked(window, 402),
+            keep_logged_in: is_checked(window, 403),
+            auto_login: is_checked(window, 404),
+            background_online: is_checked(window, 405),
+            retain_device_keys: is_checked(window, 406),
+        };
+        if !retention.remember_account {
+            retention.retain_local_data = false;
+            retention.keep_logged_in = false;
+            retention.auto_login = false;
+            retention.retain_device_keys = false;
+        }
+        if !retention.keep_logged_in {
+            retention.auto_login = false;
+        }
+        let mut local_allowed = std::collections::BTreeSet::new();
+        for (idx, &perm) in super::LoginPermission::NORMAL_SDK_PERMISSIONS
+            .iter()
+            .enumerate()
+        {
+            if is_checked(window, 411 + idx as i32) {
+                local_allowed.insert(perm);
+            }
+        }
+        for (idx, &perm) in super::LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS
+            .iter()
+            .enumerate()
+        {
+            if is_checked(window, 421 + idx as i32) {
+                local_allowed.insert(perm);
+            }
+        }
+        super::LocalLoginDecision {
+            retention,
+            local_allowed,
+        }
+    }
+
+    fn sync_login_controls(window: HWND, req: &super::LocalLoginRequest) {
+        if !is_checked(window, 401) {
+            for id in [402, 403, 404, 406] {
+                set_check(window, id, false);
+            }
+        }
+        if !is_checked(window, 403) {
+            set_check(window, 404, false);
+        }
+        let current = read_login_decision(window);
+        let unchanged =
+            current.retention == req.retention && current.local_allowed == req.local_allowed;
+        let label = format!(
+            "当前预设：{}（修改任一保留项或权限即转为自定义）",
+            if unchanged {
+                super::preset_label(req.preset)
+            } else {
+                "自定义"
+            }
+        );
+        let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 string for static label id 440.
+        unsafe {
+            let _ = SetDlgItemTextW(window, 440, windows::core::PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    unsafe extern "system" fn login_events(
+        window: HWND,
+        msg: u32,
+        param: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
+        // SAFETY: state pointer is stack-pinned for the entire synchronous DialogBoxIndirectParamW call.
         unsafe {
             match msg {
                 WM_INITDIALOG => {
-                    if SetTimer(Some(window), 1, 110000, None) == 0 {
-                        let _ = EndDialog(window, super::CANCELLED as isize);
+                    SetWindowLongPtrW(window, GWLP_USERDATA, lparam.0);
+                    if SetTimer(Some(window), 1, 118_000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                        return 1;
+                    }
+                    let ptr = lparam.0 as *const LoginDialogState<'_>;
+                    if let Some(state) = ptr.as_ref() {
+                        let r = state.request.retention;
+                        for (id, val) in [
+                            (401, r.remember_account),
+                            (402, r.retain_local_data),
+                            (403, r.keep_logged_in),
+                            (404, r.auto_login),
+                            (405, r.background_online),
+                            (406, r.retain_device_keys),
+                        ] {
+                            set_check(window, id, val);
+                        }
+                        for (idx, &perm) in super::LoginPermission::NORMAL_SDK_PERMISSIONS
+                            .iter()
+                            .enumerate()
+                        {
+                            set_check(
+                                window,
+                                411 + idx as i32,
+                                state.request.local_allowed.contains(&perm),
+                            );
+                        }
+                        for (idx, &perm) in super::LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS
+                            .iter()
+                            .enumerate()
+                        {
+                            set_check(
+                                window,
+                                421 + idx as i32,
+                                state.request.local_allowed.contains(&perm),
+                            );
+                        }
+                        sync_login_controls(window, state.request);
                     }
                     return 1;
                 }
                 WM_CLOSE | WM_TIMER => {
-                    let _ = EndDialog(window, super::CANCELLED as isize);
+                    let _ = EndDialog(window, 0);
                 }
-                WM_COMMAND if param.0 & 0xffff == 2 => {
-                    let _ = EndDialog(window, super::CANCELLED as isize);
-                }
-                WM_COMMAND if param.0 & 0xffff == 1 => {
-                    let checked = |id| {
-                        isize::from(
-                            SendDlgItemMessageW(window, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
-                                == 1,
-                        )
-                    };
-                    let _ = EndDialog(window, checked(101) + 2 * checked(102));
+                WM_COMMAND => {
+                    let id = (param.0 & 0xffff) as i32;
+                    if id == 2 {
+                        let _ = EndDialog(window, 0);
+                    } else if id == 1 {
+                        let ptr = GetWindowLongPtrW(window, GWLP_USERDATA)
+                            as *mut LoginDialogState<'_>;
+                        if let Some(state) = ptr.as_mut() {
+                            let decision = read_login_decision(window);
+                            if decision.retention.validate().is_ok() {
+                                state.decision = Some(decision);
+                                let _ = EndDialog(window, 1);
+                            }
+                        } else {
+                            let _ = EndDialog(window, 0);
+                        }
+                    } else if (401..=430).contains(&id) {
+                        let ptr = GetWindowLongPtrW(window, GWLP_USERDATA)
+                            as *const LoginDialogState<'_>;
+                        if let Some(state) = ptr.as_ref() {
+                            sync_login_controls(window, state.request);
+                        }
+                    } else {
+                        return 0;
+                    }
                 }
                 _ => return 0,
             }
         }
         1
+    }
+
+    pub(super) fn show_login(
+        request: &super::LocalLoginRequest,
+    ) -> Option<super::LocalLoginDecision> {
+        run_login_dialog(request, Some(login_events))
+    }
+
+    fn run_login_dialog(
+        request: &super::LocalLoginRequest,
+        handler: DLGPROC,
+    ) -> Option<super::LocalLoginDecision> {
+        let mut state = LoginDialogState {
+            request,
+            decision: None,
+        };
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [29, 0, 0, 396, 338, 0, 0] {
+            t.word(n);
+        }
+        t.text("本次登录的本机权限确认");
+        t.word(9);
+        t.text("MS Shell Dlg 2");
+        t.control(
+            100,
+            [12, 8, 372, 46],
+            0x80,
+            &request.summary.replace('\n', "\r\n"),
+        );
+        t.control(
+            440,
+            [12, 56, 372, 14],
+            0x80,
+            &format!("当前预设：{}", super::preset_label(request.preset)),
+        );
+        let checkbox = WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
+        t.control(451, [12, 74, 372, 12], 0x80, "账号保留方式：");
+        for (idx, title) in [
+            "记住账号",
+            "保留本地数据",
+            "保持登录",
+            "自动登录",
+            "后台在线",
+            "保留设备密钥",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let col = (idx % 3) as u16;
+            let row = (idx / 3) as u16;
+            t.control(
+                401 + idx as u16,
+                [14 + col * 124, 88 + row * 16, 120, 14],
+                checkbox,
+                title,
+            );
+        }
+        t.control(
+            452,
+            [12, 124, 372, 12],
+            0x80,
+            "普通本机 SDK 能力（仅脚本预设默认开启）：",
+        );
+        for (idx, &perm) in super::LoginPermission::NORMAL_SDK_PERMISSIONS
+            .iter()
+            .enumerate()
+        {
+            let col = (idx % 3) as u16;
+            let row = (idx / 3) as u16;
+            t.control(
+                411 + idx as u16,
+                [14 + col * 124, 138 + row * 16, 120, 14],
+                checkbox,
+                perm.label_zh(),
+            );
+        }
+        t.control(
+            453,
+            [12, 174, 372, 12],
+            0x80,
+            "高风险本机权限（所有预设默认关闭）：",
+        );
+        for (idx, &perm) in super::LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS
+            .iter()
+            .enumerate()
+        {
+            let col = (idx % 2) as u16;
+            let row = (idx / 2) as u16;
+            t.control(
+                421 + idx as u16,
+                [14 + col * 184, 188 + row * 16, 180, 14],
+                checkbox,
+                perm.label_zh(),
+            );
+        }
+        t.control(2, [196, 304, 88, 24], WS_TABSTOP.0, "取消登录");
+        t.control(
+            1,
+            [292, 304, 92, 24],
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            "确认继续",
+        );
+        // SAFETY: aligned DLGTEMPLATE with exact 29 items and stack-pinned LoginDialogState.
+        let code = unsafe {
+            DialogBoxIndirectParamW(
+                None,
+                t.0.as_ptr().cast(),
+                None,
+                handler,
+                LPARAM(&mut state as *mut LoginDialogState<'_> as isize),
+            )
+        };
+        if code == 1 { state.decision } else { None }
+    }
+
+    #[test]
+    fn native_login_dialog_preserves_per_item_permissions_and_script_minus_mic() {
+        // Headless exercise: Script preset starts with 6 normal SDK perms ON and 10 high-risk OFF.
+        // Unchecking ONLY ForegroundMicrophone (414) keeps the other 5 normal perms ON and all 10 high-risk OFF.
+        unsafe extern "system" fn uncheck_mic(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            // SAFETY: synchronously verifies checkbox states before closing test dialog.
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    login_events(window, msg, param, lparam);
+                    for id in 411..=416 {
+                        assert!(is_checked(window, id), "normal perm {id} should start checked for Script");
+                    }
+                    for id in 421..=430 {
+                        assert!(!is_checked(window, id), "high-risk perm {id} must start unchecked");
+                    }
+                    // Uncheck ONLY ForegroundMicrophone (414)
+                    set_check(window, 414, false);
+                    login_events(window, WM_COMMAND, WPARAM(414), LPARAM(0));
+                    return login_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                }
+                login_events(window, msg, param, lparam)
+            }
+        }
+        unsafe extern "system" fn cancel_dialog(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    login_events(window, msg, param, lparam);
+                    return login_events(window, WM_COMMAND, WPARAM(2), LPARAM(0));
+                }
+                login_events(window, msg, param, lparam)
+            }
+        }
+        let policy = super::UnifiedLoginPolicy::from_preset(super::LoginPreset::Script, "traveler").unwrap();
+        let req = super::LocalLoginRequest {
+            summary: "本机权限逐项测试".into(),
+            product: "traveler".into(),
+            preset: policy.preset,
+            retention: policy.retention,
+            cloud_allowed: policy.cloud_allowed,
+            local_allowed: policy.local_allowed,
+        };
+        let decision = run_login_dialog(&req, Some(uncheck_mic)).expect("confirmed");
+        assert!(!decision.local_allowed.contains(&super::LoginPermission::ForegroundMicrophone));
+        for perm in [
+            super::LoginPermission::Notifications,
+            super::LoginPermission::BackgroundRun,
+            super::LoginPermission::ForegroundCamera,
+            super::LoginPermission::SingleLocation,
+            super::LoginPermission::ClipboardWrite,
+        ] {
+            assert!(decision.local_allowed.contains(&perm), "expected {perm:?} still enabled");
+        }
+        for &perm in super::LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS {
+            assert!(!decision.local_allowed.contains(&perm));
+        }
+        assert!(run_login_dialog(&req, Some(cancel_dialog)).is_none());
     }
     unsafe extern "system" fn private_event(
         window: HWND,
@@ -791,53 +1712,6 @@ mod dialog {
             );
         }
     }
-    pub(super) fn show(summary: &str) -> i32 {
-        open(summary, Some(events), 0)
-    }
-    fn open(summary: &str, handler: DLGPROC, init: isize) -> i32 {
-        let mut t = Template(Vec::new(), 0);
-        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
-        t.long(0);
-        let extra = if summary.contains("配对号") { 74 } else { 0 };
-        for n in [5, 0, 0, 306, 207 + extra, 0, 0] {
-            t.word(n)
-        }
-        t.text("本次登录的本机权限");
-        t.word(10);
-        t.text("MS Shell Dlg 2");
-        t.control(100, [14, 12, 278, 92 + extra], 0x80, summary);
-        let checkbox = WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
-        t.control(
-            101,
-            [14, 107 + extra, 278, 21],
-            checkbox,
-            "自动允许本地隐私数据读取",
-        );
-        t.control(
-            102,
-            [14, 131 + extra, 278, 21],
-            checkbox,
-            "自动允许设备权限",
-        );
-        t.control(2, [112, 167 + extra, 88, 25], WS_TABSTOP.0, "取消登录");
-        t.control(
-            1,
-            [207, 167 + extra, 85, 25],
-            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
-            "确认继续",
-        );
-        // SAFETY: aligned, complete DLGTEMPLATE and five items, with
-        // NUL-terminated UTF-16 strings. The Vec outlives the modal loop.
-        let result = unsafe {
-            DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(init))
-        };
-        if (0..=3).contains(&result) {
-            result as i32
-        } else {
-            super::CANCELLED
-        }
-    }
-
     struct PasswordDialogState {
         create: bool,
         password: Option<zeroize::Zeroizing<Vec<u8>>>,
@@ -1286,5 +2160,226 @@ mod tests {
         assert_eq!(summary["cloudPrivacy"], true);
         assert_eq!(summary["preset"], "custom");
         assert!(summary["localAllowed"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+
+    #[test]
+    fn script_minus_microphone_and_single_item_edits_and_revocation() {
+        // Minimal reproducer from R11 Plan §A:
+        // Start with Script preset (6 normal SDK perms ON, all high-risk & privacy OFF),
+        // uncheck ONLY ForegroundMicrophone -> other 5 remain ON, preset transitions to Custom.
+        let op = uuid::Uuid::new_v4();
+        let mut c = Choices::stage_handshake(
+            op,
+            "traveler",
+            "__Host-ddh-traveler-session=script-minus-mic".into(),
+            LoginPreset::Script,
+            AccountRetention::for_preset(LoginPreset::Script),
+            BTreeSet::new(),
+            1000,
+            120,
+        )
+        .unwrap();
+        assert_eq!(c.begin(), Some(op));
+        let req = c.staged_request("脚本减麦克风测试".into());
+        assert_eq!(req.preset, LoginPreset::Script);
+        assert_eq!(req.local_allowed.len(), 6);
+        let mut edited = req.local_allowed.clone();
+        assert!(edited.remove(&LoginPermission::ForegroundMicrophone));
+        let res = c.complete_staged_decision(
+            op,
+            Some(LocalLoginDecision {
+                retention: req.retention,
+                local_allowed: edited,
+            }),
+            1010,
+        );
+        let HandshakeResolution::Confirmed { policy } = res else {
+            panic!("expected Confirmed, got {res:?}");
+        };
+        assert_eq!(policy.preset, LoginPreset::Custom);
+        assert!(!c.allows_local_permission(LoginPermission::ForegroundMicrophone));
+        assert!(!c.allows_capture("microphone", false));
+        assert!(!c.allows_capture("microphone", true));
+        assert!(c.allows_capture("camera", false));
+        assert!(!c.allows_capture("camera", true));
+        assert!(!c.allows_capture("screen", false));
+        assert!(c.allows_location(false));
+        assert!(!c.allows_location(true));
+        assert!(c.allows_local_permission(LoginPermission::Notifications));
+        assert!(c.allows_local_permission(LoginPermission::BackgroundRun));
+        assert!(c.allows_local_permission(LoginPermission::ClipboardWrite));
+        assert!(!c.allows_private());
+        for &perm in LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS {
+            assert!(!c.allows_local_permission(perm));
+        }
+
+        // Revoking a single local permission turns off ONLY that one permission.
+        assert!(c.close("notifications"));
+        assert!(!c.allows_local_permission(LoginPermission::Notifications));
+        assert!(c.allows_capture("camera", false));
+        assert!(c.allows_location(false));
+        assert!(c.allows_local_permission(LoginPermission::BackgroundRun));
+        assert!(c.allows_local_permission(LoginPermission::ClipboardWrite));
+        assert!(c.allows_device());
+
+        // Policy summary exposes exact retention & remaining 4 localAllowed items.
+        let summary = c.policy_summary(false);
+        assert_eq!(summary["preset"], "custom");
+        assert_eq!(summary["retention"]["rememberAccount"], true);
+        let items: Vec<&str> = summary["localAllowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert!(!items.contains(&"notifications"));
+        assert!(!items.contains(&"foregroundMicrophone"));
+        assert!(items.contains(&"foregroundCamera"));
+        assert!(items.contains(&"singleLocation"));
+
+        // Modifying ONLY retention over Personal switches preset to Custom.
+        let op2 = uuid::Uuid::new_v4();
+        let mut c2 = Choices::stage_handshake(
+            op2,
+            "traveler",
+            "__Host-ddh-traveler-session=ret-only".into(),
+            LoginPreset::Personal,
+            AccountRetention::for_preset(LoginPreset::Personal),
+            BTreeSet::new(),
+            2000,
+            120,
+        )
+        .unwrap();
+        assert_eq!(c2.begin(), Some(op2));
+        let mut ret2 = AccountRetention::for_preset(LoginPreset::Personal);
+        ret2.auto_login = false;
+        let HandshakeResolution::Confirmed { policy: p2 } = c2.complete_staged_decision(
+            op2,
+            Some(LocalLoginDecision {
+                retention: ret2,
+                local_allowed: BTreeSet::new(),
+            }),
+            2005,
+        ) else {
+            panic!("expected Confirmed");
+        };
+        assert_eq!(p2.preset, LoginPreset::Custom);
+        assert!(!p2.retention.auto_login);
+        assert!(p2.local_allowed.is_empty());
+
+        // Enabling ONLY LocalPrivacyRead over Personal switches preset to Custom,
+        // keeps all other 15 local perms OFF and cloud_allowed unchanged.
+        let op3 = uuid::Uuid::new_v4();
+        let mut c3 = Choices::stage_handshake(
+            op3,
+            "traveler",
+            "__Host-ddh-traveler-session=priv-only".into(),
+            LoginPreset::Personal,
+            AccountRetention::for_preset(LoginPreset::Personal),
+            BTreeSet::new(),
+            3000,
+            120,
+        )
+        .unwrap();
+        assert_eq!(c3.begin(), Some(op3));
+        let mut only_priv = BTreeSet::new();
+        only_priv.insert(LoginPermission::LocalPrivacyRead);
+        let HandshakeResolution::Confirmed { policy: p3 } = c3.complete_staged_decision(
+            op3,
+            Some(LocalLoginDecision {
+                retention: AccountRetention::for_preset(LoginPreset::Personal),
+                local_allowed: only_priv,
+            }),
+            3005,
+        ) else {
+            panic!("expected Confirmed");
+        };
+        assert_eq!(p3.preset, LoginPreset::Custom);
+        assert!(c3.allows_private());
+        assert!(!c3.allows_device());
+        assert!(p3.cloud_allowed.is_empty());
+
+        // Attempting to smuggle a cloud permission via Stage 2 local confirmation rolls back!
+        let op4 = uuid::Uuid::new_v4();
+        let mut c4 = Choices::stage_handshake(
+            op4,
+            "traveler",
+            "__Host-ddh-traveler-session=smuggle-cloud".into(),
+            LoginPreset::Personal,
+            AccountRetention::for_preset(LoginPreset::Personal),
+            BTreeSet::new(),
+            4000,
+            120,
+        )
+        .unwrap();
+        assert_eq!(c4.begin(), Some(op4));
+        let mut smuggled = BTreeSet::new();
+        smuggled.insert(LoginPermission::Payment);
+        assert_eq!(
+            c4.complete_staged_decision(
+                op4,
+                Some(LocalLoginDecision {
+                    retention: AccountRetention::for_preset(LoginPreset::Personal),
+                    local_allowed: smuggled,
+                }),
+                4005,
+            ),
+            HandshakeResolution::RolledBack {
+                cloud_session_to_revoke: Some("__Host-ddh-traveler-session=smuggle-cloud".into()),
+                reason: "LOCAL_CONFIRM_CANCELLED",
+            }
+        );
+    }
+
+    #[test]
+    fn isolated_modal_renders_and_parses_granular_permissions_and_rejects_csrf_and_cloud_smuggling() {
+        let base = UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+        let req = LocalLoginRequest {
+            summary: "白日梦酒店 · 隔离弹窗测试".into(),
+            product: "traveler".into(),
+            preset: base.preset,
+            retention: base.retention,
+            cloud_allowed: BTreeSet::new(),
+            local_allowed: base.local_allowed,
+        };
+        let html = isolated_modal::render_html(&req, "/_ddh/local-confirm/tok", "csrf123");
+        assert!(html.contains("当前预设：<span id=\"presetBadge\""));
+        assert!(html.contains("value=\"foregroundMicrophone\" checked"));
+        assert!(html.contains("value=\"localPrivacyRead\">"));
+        assert!(!html.contains("value=\"localPrivacyRead\" checked"));
+        assert!(html.contains("aria-live=\"polite\""));
+
+        // Confirm Script minus ForegroundMicrophone
+        let body = "csrf=csrf123&action=confirm&ret_rememberAccount=1&ret_retainLocalData=1&ret_keepLoggedIn=1&ret_autoLogin=1&ret_backgroundOnline=1&ret_retainDeviceKeys=1&perm=notifications&perm=backgroundRun&perm=foregroundCamera&perm=singleLocation&perm=clipboardWrite";
+        let decision = isolated_modal::parse_post(body, "csrf123")
+            .unwrap()
+            .expect("confirmed");
+        assert!(!decision.local_allowed.contains(&LoginPermission::ForegroundMicrophone));
+        assert_eq!(decision.local_allowed.len(), 5);
+        assert!(decision.retention.auto_login);
+
+        // Cancel returns Ok(None)
+        assert!(
+            isolated_modal::parse_post("csrf=csrf123&action=cancel", "csrf123")
+                .unwrap()
+                .is_none()
+        );
+        // Wrong CSRF rejected
+        assert_eq!(
+            isolated_modal::parse_post(body, "other-csrf").unwrap_err(),
+            "CSRF_MISMATCH"
+        );
+        // Cloud permission or forbidden capability smuggled via POST rejected
+        assert_eq!(
+            isolated_modal::parse_post("csrf=csrf123&action=confirm&perm=studioPublish", "csrf123")
+                .unwrap_err(),
+            "CLOUD_PERMISSION_IMMUTABLE_LOCALLY"
+        );
+        assert_eq!(
+            isolated_modal::parse_post("csrf=csrf123&action=confirm&perm=strongVault", "csrf123")
+                .unwrap_err(),
+            "FORBIDDEN_PREALLOW_CAPABILITY"
+        );
     }
 }

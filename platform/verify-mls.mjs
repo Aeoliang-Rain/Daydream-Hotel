@@ -4,27 +4,43 @@
 // and async verifyPoint polling/cancellation against a live hotel + PostgreSQL.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, createHmac, generateKeyPairSync, randomBytes, sign, randomUUID as uuid } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  randomUUID as uuid,
+} from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { testPort } from "./transfer/test-port.mjs";
-import { fixtureSource, sourceFixture } from "./verify-source.mjs";
 import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
+import { fixtureSource, sourceFixture } from "./verify-source.mjs";
 
 const dbUrl = process.env.TEST_DATABASE_URL;
-assert(dbUrl && /^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/\w+$/.test(dbUrl), "TEST_DATABASE_URL required");
+assert(
+  dbUrl && /^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/\w+$/.test(dbUrl),
+  "TEST_DATABASE_URL required",
+);
 const hotelBin = resolve(process.env.HOTEL_BIN ?? process.argv[2] ?? "hotel");
-const deviceDist = resolve(process.env.DEVICE_DIST ?? fileURLToPath(new URL("./device/dist/device", import.meta.url)));
-const { default: init, DeviceVault } = await import(pathToFileURL(join(deviceDist, "device.js")).href);
+const deviceDist = resolve(
+  process.env.DEVICE_DIST ?? fileURLToPath(new URL("./device/dist/device", import.meta.url)),
+);
+const { default: init, DeviceVault } = await import(
+  pathToFileURL(join(deviceDist, "device.js")).href
+);
 await init({ module_or_path: readFileSync(join(deviceDist, "device_bg.wasm")) });
 
 const root = mkdtempSync(join(tmpdir(), "ddh-mls-"));
 const instance = uuid();
-const keys = Object.fromEntries(["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]));
+const keys = Object.fromEntries(
+  ["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
+);
 const syncKey = randomBytes(32).toString("base64url");
 const visitKeyRaw = randomBytes(32);
 const builder = generateKeyPairSync("ed25519");
@@ -39,7 +55,14 @@ const hash = (x) => createHash("sha256").update(x).digest("hex");
 const pack = JSON.stringify;
 const nowSec = () => BigInt(Math.floor(Date.now() / 1000));
 
-async function rpc(command, data = {}, product = "traveler", status = 200, subject = "alice", extra = {}) {
+async function rpc(
+  command,
+  data = {},
+  product = "traveler",
+  status = 200,
+  subject = "alice",
+  extra = {},
+) {
   const res = await fetch(`${hotel}/v2`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-hotel-key": keys[product] },
@@ -64,14 +87,24 @@ async function rpc(command, data = {}, product = "traveler", status = 200, subje
     } catch {
       if (res.ok) throw Error(`${command} returned invalid JSON: ${text.slice(0, 120)}`);
       value = {
-        error: res.status === 408 ? "REQUEST_TIMEOUT" : res.status === 502 || res.status === 503 ? "UPSTREAM_UNAVAILABLE" : "REQUEST_FAILED",
+        error:
+          res.status === 408
+            ? "REQUEST_TIMEOUT"
+            : res.status === 502 || res.status === 503
+              ? "UPSTREAM_UNAVAILABLE"
+              : "REQUEST_FAILED",
       };
     }
   } else if (res.ok) {
     throw Error(`${command} returned empty 2xx body`);
   } else {
     value = {
-      error: res.status === 408 ? "REQUEST_TIMEOUT" : res.status === 502 || res.status === 503 ? "UPSTREAM_UNAVAILABLE" : "REQUEST_FAILED",
+      error:
+        res.status === 408
+          ? "REQUEST_TIMEOUT"
+          : res.status === 502 || res.status === 503
+            ? "UPSTREAM_UNAVAILABLE"
+            : "REQUEST_FAILED",
     };
   }
   assert.ok([status].flat().includes(res.status), `${command} got ${res.status}: ${text}`);
@@ -114,7 +147,9 @@ try {
   let ready = false;
   for (let i = 0; i < 100; i++) {
     if (child.exitCode !== null) throw Error(`hotel exited early: ${child.exitCode}`);
-    ready = await fetch(`${hotel}/ready`).then((r) => r.ok).catch(() => false);
+    ready = await fetch(`${hotel}/ready`)
+      .then((r) => r.ok)
+      .catch(() => false);
     if (ready) break;
     await delay(100);
   }
@@ -122,17 +157,39 @@ try {
 
   // Seed admin/studio/travelers and courier protocol-5 dream (local layer "bridge" has secure flags)
   await registry.setup();
-  await db.query("insert into traveler(subject,name,operator,creator) values('alice','alice',true,true),('bob','bob',false,false),('outsider','outsider',false,false)");
+  await db.query(
+    "insert into traveler(subject,name,operator,creator) values('alice','alice',true,true),('bob','bob',false,false),('outsider','outsider',false,false)",
+  );
   await readyAccounts(db, true);
-  const pkg = JSON.parse(readFileSync(new URL("./examples/courier/dream.json", import.meta.url), "utf8"));
-  const { packageManifestDigest: digest } = JSON.parse(readFileSync(new URL("./examples/courier/dream.lock.json", import.meta.url), "utf8"));
+  const pkg = JSON.parse(
+    readFileSync(new URL("./examples/courier/dream.json", import.meta.url), "utf8"),
+  );
+  const { packageManifestDigest: digest } = JSON.parse(
+    readFileSync(new URL("./examples/courier/dream.lock.json", import.meta.url), "utf8"),
+  );
   const sourceURL = fixtureSource(db, "courier");
-  const { id: dream } = await rpc("create", { slug: "courier", title: "云上信使", summary: "MLS测试", category: "生活", source: sourceURL }, "studio", 200, "alice");
+  const { id: dream } = await rpc(
+    "create",
+    { slug: "courier", title: "云上信使", summary: "MLS测试", category: "生活", source: sourceURL },
+    "studio",
+    200,
+    "alice",
+  );
   const revision = hash("courier").slice(0, 40);
-  const sig = sign(null, Buffer.from(["ddh-program-v1", instance, dream, revision, sourceURL, digest].join("\n")), builder.privateKey);
+  const sig = sign(
+    null,
+    Buffer.from(["ddh-program-v1", instance, dream, revision, sourceURL, digest].join("\n")),
+    builder.privateKey,
+  );
   await rpc("queue", { dream, revision }, "studio", 200, "alice");
-  await db.query("insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)", [dream, digest, pkg.version, revision, pkg, sig]);
-  await db.query("update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3", [digest, dream, revision]);
+  await db.query(
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
+    [dream, digest, pkg.version, revision, pkg, sig],
+  );
+  await db.query(
+    "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
+    [digest, dream, revision],
+  );
   await prepareEditionTerms(db);
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 200, "alice");
 
@@ -154,14 +211,43 @@ try {
     const device = uuid();
     const vault = new DeviceVault(instance, user, device);
     const identity = JSON.parse(vault.publicIdentity());
-    const proof = await rpc("beginDevice", { action: "enroll", signer: device, target: identity }, "traveler", 200, subject);
+    const proof = await rpc(
+      "beginDevice",
+      { action: "enroll", signer: device, target: identity },
+      "traveler",
+      200,
+      subject,
+    );
     const signature = vault.attest(pack(proof), "enroll", pack(identity), nowSec());
-    const confirmed = await rpc("confirmDevice", { nonce: proof.nonce, signature }, "traveler", 200, subject);
+    const confirmed = await rpc(
+      "confirmDevice",
+      { nonce: proof.nonce, signature },
+      "traveler",
+      200,
+      subject,
+    );
     if (approver) {
       assert.equal(confirmed.state, "pending");
-      const approveProof = await rpc("beginDevice", { action: "approve", signer: approver.device, target: identity }, "traveler", 200, subject);
-      const approveSig = approver.vault.attest(pack(approveProof), "approve", pack(identity), nowSec());
-      const approved = await rpc("confirmDevice", { nonce: approveProof.nonce, signature: approveSig }, "traveler", 200, subject);
+      const approveProof = await rpc(
+        "beginDevice",
+        { action: "approve", signer: approver.device, target: identity },
+        "traveler",
+        200,
+        subject,
+      );
+      const approveSig = approver.vault.attest(
+        pack(approveProof),
+        "approve",
+        pack(identity),
+        nowSec(),
+      );
+      const approved = await rpc(
+        "confirmDevice",
+        { nonce: approveProof.nonce, signature: approveSig },
+        "traveler",
+        200,
+        subject,
+      );
       assert.equal(approved.state, "trusted");
     } else {
       assert.equal(confirmed.state, "trusted");
@@ -174,10 +260,22 @@ try {
   const bob2 = await enroll("bob", bob); // Bob's 2nd device (2 travelers / 3 devices)
   const ctx = { ...baseCtx, epoch: alice.epoch };
   const mlsCall = (cmd, actor, payload = {}, status = 200, source = "bridge") =>
-    rpc(cmd, { ...ctx, source, mls: { deviceId: actor.device, ...payload } }, "traveler", status, actor.subject);
+    rpc(
+      cmd,
+      { ...ctx, source, mls: { deviceId: actor.device, ...payload } },
+      "traveler",
+      status,
+      actor.subject,
+    );
 
   // 1. Reject frontend role calling MLS directly
-  await mlsCall("mlsPublishKeyPackages", alice, { packagesB64: [JSON.parse(alice.vault.mlsGenerateKeyPackage()).packageB64] }, 403, "main");
+  await mlsCall(
+    "mlsPublishKeyPackages",
+    alice,
+    { packagesB64: [JSON.parse(alice.vault.mlsGenerateKeyPackage()).packageB64] },
+    403,
+    "main",
+  );
 
   // 2. Publish & atomic KeyPackage claim + exhaustion (409 MLS_KEY_PACKAGE_EXHAUSTED)
   const bobKp1 = JSON.parse(bob.vault.mlsGenerateKeyPackage());
@@ -193,36 +291,57 @@ try {
   const bob2Kp = JSON.parse(bob2.vault.mlsGenerateKeyPackage());
   await mlsCall("mlsPublishKeyPackages", bob2, { packagesB64: [bob2Kp.packageB64] });
   await rpc("me", {}, "traveler", 200, "outsider");
-  await rpc("mlsClaimKeyPackage", { ...ctx, mls: { deviceId: bob2.device, targetDevice: bob.device } }, "traveler", 403, "outsider");
+  await rpc(
+    "mlsClaimKeyPackage",
+    { ...ctx, mls: { deviceId: bob2.device, targetDevice: bob.device } },
+    "traveler",
+    403,
+    "outsider",
+  );
 
   // 4. Create group at epoch 0 & verify forward secrecy + S1.9 historyMode
   const groupId = uuid();
   const gidB64 = Buffer.from(groupId, "utf8").toString("base64");
   const g0 = JSON.parse(alice.vault.mlsCreateGroup(gidB64));
-  const ct0 = alice.vault.mlsEncryptApplication(gidB64, new TextEncoder().encode("secret-before-bob"), new Uint8Array());
-  const created = (await mlsCall("mlsCreateGroup", alice, { groupId, treeHash: g0.treeHashHex })).result;
+  const ct0 = alice.vault.mlsEncryptApplication(
+    gidB64,
+    new TextEncoder().encode("secret-before-bob"),
+    new Uint8Array(),
+  );
+  const created = (await mlsCall("mlsCreateGroup", alice, { groupId, treeHash: g0.treeHashHex }))
+    .result;
   assert.equal(created.epoch, 0);
 
   // Add Bob -> epoch 1 (historyMode: "after_join")
   const addBob = JSON.parse(alice.vault.mlsPrepareAddMember(gidB64, claimed.packageB64));
-  const sub1 = (await mlsCall("mlsSubmitCommit", alice, {
-    groupId,
-    expectedEpoch: 0,
-    commitB64: addBob.commitB64,
-    nextTreeHash: addBob.nextTreeHashHex,
-    addedDevices: [{ travelerId: bob.user, deviceId: bob.device, historyMode: "after_join" }],
-    removedDevices: [],
-    welcomeB64: addBob.welcomeB64,
-  })).result;
+  const sub1 = (
+    await mlsCall("mlsSubmitCommit", alice, {
+      groupId,
+      expectedEpoch: 0,
+      commitB64: addBob.commitB64,
+      nextTreeHash: addBob.nextTreeHashHex,
+      addedDevices: [{ travelerId: bob.user, deviceId: bob.device, historyMode: "after_join" }],
+      removedDevices: [],
+      welcomeB64: addBob.welcomeB64,
+    })
+  ).result;
   assert.equal(sub1.epoch, 1);
-  const g1 = JSON.parse(alice.vault.mlsConfirmPendingCommit(gidB64, addBob.commitB64, 1n, addBob.nextTreeHashHex));
+  const g1 = JSON.parse(
+    alice.vault.mlsConfirmPendingCommit(gidB64, addBob.commitB64, 1n, addBob.nextTreeHashHex),
+  );
 
   // Bob fetches & acks Welcome: first denied while e2eeRead defaults to disabled,
   // then succeeds once admin enables e2eeRead policy; verify forward secrecy (cannot decrypt epoch 0)
   const deniedWelcome = await mlsCall("mlsFetchWelcomes", bob, {}, 403);
   assert.equal(deniedWelcome.error, "MLS_ACCESS_DENIED");
   const { revision: policyRev } = await rpc("sdkPolicy", {}, "admin", 200, "alice");
-  await rpc("setSdkPolicy", { revision: policyRev, cap: "e2eeRead", mode: "open", rules: [] }, "admin", 200, "alice");
+  await rpc(
+    "setSdkPolicy",
+    { revision: policyRev, cap: "e2eeRead", mode: "open", rules: [] },
+    "admin",
+    200,
+    "alice",
+  );
   const welcomes = (await mlsCall("mlsFetchWelcomes", bob)).result.welcomes;
   assert.equal(welcomes.length, 1);
   const bobG1 = JSON.parse(bob.vault.mlsJoinFromWelcome(welcomes[0].welcomeB64, gidB64, 1n));
@@ -233,58 +352,98 @@ try {
 
   // 5. Concurrent commit conflict -> HTTP 409 MLS_EPOCH_CONFLICT with missingCommits
   const bobLoser = JSON.parse(bob.vault.mlsPrepareSelfUpdate(gidB64));
-  const claimed2 = (await mlsCall("mlsClaimKeyPackage", alice, { targetDevice: bob2.device })).result;
+  const claimed2 = (await mlsCall("mlsClaimKeyPackage", alice, { targetDevice: bob2.device }))
+    .result;
   const addBob2 = JSON.parse(alice.vault.mlsPrepareAddMember(gidB64, claimed2.packageB64));
-  const sub2 = (await mlsCall("mlsSubmitCommit", alice, {
-    groupId,
-    expectedEpoch: 1,
-    commitB64: addBob2.commitB64,
-    nextTreeHash: addBob2.nextTreeHashHex,
-    addedDevices: [{ travelerId: bob2.user, deviceId: bob2.device, historyMode: "current_snapshot" }],
-    removedDevices: [],
-    welcomeB64: addBob2.welcomeB64,
-  })).result;
+  const sub2 = (
+    await mlsCall("mlsSubmitCommit", alice, {
+      groupId,
+      expectedEpoch: 1,
+      commitB64: addBob2.commitB64,
+      nextTreeHash: addBob2.nextTreeHashHex,
+      addedDevices: [
+        { travelerId: bob2.user, deviceId: bob2.device, historyMode: "current_snapshot" },
+      ],
+      removedDevices: [],
+      welcomeB64: addBob2.welcomeB64,
+    })
+  ).result;
   assert.equal(sub2.epoch, 2);
-  const g2 = JSON.parse(alice.vault.mlsConfirmPendingCommit(gidB64, addBob2.commitB64, 2n, addBob2.nextTreeHashHex));
+  const g2 = JSON.parse(
+    alice.vault.mlsConfirmPendingCommit(gidB64, addBob2.commitB64, 2n, addBob2.nextTreeHashHex),
+  );
 
-  const conflict = await mlsCall("mlsSubmitCommit", bob, {
-    groupId,
-    expectedEpoch: 1,
-    commitB64: bobLoser.commitB64,
-    nextTreeHash: bobLoser.nextTreeHashHex,
-    addedDevices: [],
-    removedDevices: [],
-  }, 409);
+  const conflict = await mlsCall(
+    "mlsSubmitCommit",
+    bob,
+    {
+      groupId,
+      expectedEpoch: 1,
+      commitB64: bobLoser.commitB64,
+      nextTreeHash: bobLoser.nextTreeHashHex,
+      addedDevices: [],
+      removedDevices: [],
+    },
+    409,
+  );
   assert.equal(conflict.error, "MLS_EPOCH_CONFLICT");
   assert.equal(conflict.currentEpoch, 2);
   assert.equal(conflict.missingCommits.length, 1);
   assert.equal(conflict.missingCommits[0].epoch, 2);
   // Discard losing commit, replay winning commit, converge treeHash
   bob.vault.mlsDiscardPendingCommit(gidB64, bobLoser.commitB64);
-  const bobG2 = JSON.parse(bob.vault.mlsProcessCommit(gidB64, conflict.missingCommits[0].commitB64, conflict.missingCommits[0].treeHash));
+  const bobG2 = JSON.parse(
+    bob.vault.mlsProcessCommit(
+      gidB64,
+      conflict.missingCommits[0].commitB64,
+      conflict.missingCommits[0].treeHash,
+    ),
+  );
   assert.equal(bobG2.treeHashHex, g2.treeHashHex);
 
   // Verify S1.9 history_mode rows & zero plaintext in DB
-  const modes = (await db.query("SELECT device_id, history_mode FROM mls_group_member WHERE group_id=$1 ORDER BY joined_epoch", [groupId])).rows;
-  assert.deepEqual(modes.map((r) => r.history_mode), ["approved_history", "after_join", "current_snapshot"]);
+  const modes = (
+    await db.query(
+      "SELECT device_id, history_mode FROM mls_group_member WHERE group_id=$1 ORDER BY joined_epoch",
+      [groupId],
+    )
+  ).rows;
+  assert.deepEqual(
+    modes.map((r) => r.history_mode),
+    ["approved_history", "after_join", "current_snapshot"],
+  );
 
   // 6. Removal secrecy: Alice removes Bob -> Bob denied from fetchCommits & post-removal ciphertext
-  const bobMlsId = { instanceId: bob.identity.instanceId, userId: bob.identity.userId, deviceId: bob.identity.deviceId };
+  const bobMlsId = {
+    instanceId: bob.identity.instanceId,
+    userId: bob.identity.userId,
+    deviceId: bob.identity.deviceId,
+  };
   const rmBob = JSON.parse(alice.vault.mlsPrepareRemoveMember(gidB64, pack(bobMlsId)));
-  const sub3 = (await mlsCall("mlsSubmitCommit", alice, {
-    groupId,
-    expectedEpoch: 2,
-    commitB64: rmBob.commitB64,
-    nextTreeHash: rmBob.nextTreeHashHex,
-    addedDevices: [],
-    removedDevices: [bob.device],
-  })).result;
+  const sub3 = (
+    await mlsCall("mlsSubmitCommit", alice, {
+      groupId,
+      expectedEpoch: 2,
+      commitB64: rmBob.commitB64,
+      nextTreeHash: rmBob.nextTreeHashHex,
+      addedDevices: [],
+      removedDevices: [bob.device],
+    })
+  ).result;
   assert.equal(sub3.epoch, 3);
   alice.vault.mlsConfirmPendingCommit(gidB64, rmBob.commitB64, 3n, rmBob.nextTreeHashHex);
-  const ct3 = alice.vault.mlsEncryptApplication(gidB64, new TextEncoder().encode("post-removal-secret"), new Uint8Array());
+  const ct3 = alice.vault.mlsEncryptApplication(
+    gidB64,
+    new TextEncoder().encode("post-removal-secret"),
+    new Uint8Array(),
+  );
   assert.throws(() => bob.vault.mlsDecryptApplication(gidB64, ct3));
   await mlsCall("mlsFetchCommits", bob, { groupId, afterEpoch: 0 }, 403);
-  const commitDump = (await db.query("SELECT encode(commit_bytes, 'hex') AS h FROM mls_commit_log")).rows.map((r) => r.h).join("");
+  const commitDump = (
+    await db.query("SELECT encode(commit_bytes, 'hex') AS h FROM mls_commit_log")
+  ).rows
+    .map((r) => r.h)
+    .join("");
   assert(!commitDump.includes(Buffer.from("post-removal-secret").toString("hex")));
 
   // 7. Async verifyPoint enqueue + concurrent dedup + status + cancel smoke test
@@ -302,7 +461,12 @@ try {
   await rpc("cancelVerifyPoint", { jobId: vj.jobId }, "admin", 200, "alice");
 
   // 8. Check privacy schema columns & prompt poll endpoint
-  const cols = (await db.query("SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name='cloud_preference'", [schema])).rows.map((r) => r.column_name);
+  const cols = (
+    await db.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name='cloud_preference'",
+      [schema],
+    )
+  ).rows.map((r) => r.column_name);
   assert(cols.includes("package") && cols.includes("local_digest"));
   const promptPoll = await rpc("checkPrivacyPrompt", { prompt: uuid() }, "traveler", 200, "alice");
   assert.equal(promptPoll.state, "expired");
@@ -319,7 +483,9 @@ try {
           )
         : v;
   const syncSrc = Buffer.from("export function view(){return{title:'S',text:'T',actions:[]}}");
-  const bridgeSrc = Buffer.from("export function connect(){return{ready:true}}export function invoke(c){return{allow:true,call:c}}");
+  const bridgeSrc = Buffer.from(
+    "export function connect(){return{ready:true}}export function invoke(c){return{allow:true,call:c}}",
+  );
   const syncPkg = {
     format: "daydream.dream/1",
     protocolVersion: 5,
@@ -372,6 +538,16 @@ try {
         privacy: { purpose: "本人记录每日睡眠时长", contents: ["睡眠时长"], revision: 1 },
         schema: { version: 1, kv: true },
       },
+      {
+        id: "pwvault",
+        kind: "database",
+        location: "cloud",
+        label: "密码日记仓",
+        access: "owner",
+        encrypted: true,
+        encryption: "server_password_wrapped",
+        classification: "ordinary",
+      },
     ],
     requirements: {
       platforms: ["windows", "android", "web"],
@@ -398,7 +574,13 @@ try {
   const syncSourceUrl = fixtureSource(db, "sync-e2e");
   const { id: syncDream } = await rpc(
     "create",
-    { slug: "sync-e2e", title: "同步加密测试", summary: "V28测试", category: "生活", source: syncSourceUrl },
+    {
+      slug: "sync-e2e",
+      title: "同步加密测试",
+      summary: "V28测试",
+      category: "生活",
+      source: syncSourceUrl,
+    },
     "studio",
     200,
     "alice",
@@ -406,7 +588,9 @@ try {
   const syncRev = hash("sync-e2e").slice(0, 40);
   const syncSig = sign(
     null,
-    Buffer.from(["ddh-program-v1", instance, syncDream, syncRev, syncSourceUrl, syncDigest].join("\n")),
+    Buffer.from(
+      ["ddh-program-v1", instance, syncDream, syncRev, syncSourceUrl, syncDigest].join("\n"),
+    ),
     builder.privateKey,
   );
   await rpc("queue", { dream: syncDream, revision: syncRev }, "studio", 200, "alice");
@@ -419,8 +603,20 @@ try {
     [syncDigest, syncDream, syncRev],
   );
   await prepareEditionTerms(db, rpc, syncDream, syncDigest, "alice", "alice");
-  await rpc("publish", { dream: syncDream, digest: syncDigest, policy: "compatible" }, "studio", 200, "alice");
-  await rpc("allowProgram", { dream: syncDream, digest: syncDigest, allow: ["localCompute", "read", "write"] }, "traveler", 200, "alice");
+  await rpc(
+    "publish",
+    { dream: syncDream, digest: syncDigest, policy: "compatible" },
+    "studio",
+    200,
+    "alice",
+  );
+  await rpc(
+    "allowProgram",
+    { dream: syncDream, digest: syncDigest, allow: ["localCompute", "read", "write"] },
+    "traveler",
+    200,
+    "alice",
+  );
   const syncCtx = {
     dream: syncDream,
     digest: syncDigest,
@@ -473,16 +669,88 @@ try {
     origin,
     transport: "direct",
   };
-  const visitExtra = { interactive: true, visit: visitOp, visitReceipt, visitExpires, privacySession };
+  const visitExtra = {
+    interactive: true,
+    visit: visitOp,
+    visitReceipt,
+    visitExpires,
+    privacySession,
+  };
   const meWithV2 = await rpc("me", { legal }, "traveler", 200, "alice", visitExtra);
   assert.equal(meWithV2.loginChoices.preset, "custom");
   assert.equal(meWithV2.loginChoices.cloudPrivacy, true);
   assert.deepEqual(meWithV2.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
 
-  const runRes = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", { visit: visitOp, privacySession });
+  const runRes = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", {
+    visit: visitOp,
+    privacySession,
+  });
+  // Client A writes REAL business records into BOTH private cloud DBs (diary & health)
+  await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "diary",
+      operation: {
+        kind: "commit",
+        request: uuid(),
+        actions: [{ kind: "kvSet", key: "day1", value: "sunny-diary-secret" }],
+      },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "health",
+      operation: {
+        kind: "commit",
+        request: uuid(),
+        actions: [{ kind: "kvSet", key: "day1", value: "sleep-8h-secret" }],
+      },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+
+  // Client B pulls auto-sync encrypted items WITHOUT any privacy session / prompt!
+  const pulledV1 = await rpc("syncPull", syncCtx, "traveler", 200, "alice");
+  const pulledJsonV1 = JSON.stringify(pulledV1);
+  assert(
+    !pulledJsonV1.includes("sunny-diary-secret"),
+    "syncPull must never expose diary plaintext",
+  );
+  assert(!pulledJsonV1.includes("sleep-8h-secret"), "syncPull must never expose health plaintext");
+  assert(!pulledJsonV1.includes("keyB64"), "syncPull must never release sync keys");
+  const pulledDiaryV1 = pulledV1.objects.find((o) => o.resource === "diary");
+  const pulledHealthV1 = pulledV1.objects.find((o) => o.resource === "health");
+  assert.equal(pulledDiaryV1?.keyVersion, 1);
+  assert.equal(pulledHealthV1?.keyVersion, 1);
+  assert.equal(pulledDiaryV1.items.length, 1);
+  assert.equal(pulledHealthV1.items.length, 1);
+  // Password-wrapped resource must NEVER appear in server-side plaintext syncPull
+  assert(!pulledV1.objects.some((o) => o.resource === "pwvault"));
+
+  // Consent-gated privacyRead releases per-object syncKey with objectId + localDigest + mode + version
   const readDiary = await rpc(
     "privacyRead",
-    { ...syncCtx, run: runRes.run, request: uuid(), resource: "diary", operation: { kind: "kvGet", key: "day1" } },
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "diary",
+      operation: { kind: "kvGet", key: "day1" },
+    },
     "traveler",
     200,
     "alice",
@@ -490,11 +758,19 @@ try {
   );
   assert.equal(readDiary.state, "approved");
   assert.equal(readDiary.syncKey?.version, 1);
+  assert.equal(readDiary.syncKey?.objectId, pulledDiaryV1.objectId);
+  assert.equal(typeof readDiary.syncKey?.localDigest, "string");
   assert.equal(typeof readDiary.syncKey?.keyB64, "string");
 
   const readHealth = await rpc(
     "privacyRead",
-    { ...syncCtx, run: runRes.run, request: uuid(), resource: "health", operation: { kind: "kvGet", key: "day1" } },
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "health",
+      operation: { kind: "kvGet", key: "day1" },
+    },
     "traveler",
     200,
     "alice",
@@ -502,39 +778,84 @@ try {
   );
   assert.equal(readHealth.state, "approved");
   assert.equal(readHealth.syncKey?.version, 1);
+  assert.equal(readHealth.syncKey?.objectId, pulledHealthV1.objectId);
   assert.notEqual(readDiary.syncKey.keyB64, readHealth.syncKey.keyB64);
 
-  const objRows = (await db.query("SELECT resource, object_id FROM cloud_object WHERE dream=$1", [syncDream])).rows;
-  const diaryObjId = objRows.find((r) => r.resource === "diary").object_id;
-  const healthObjId = objRows.find((r) => r.resource === "health").object_id;
+  const diaryObjId = pulledDiaryV1.objectId;
+  const healthObjId = pulledHealthV1.objectId;
+  assert.notEqual(diaryObjId, healthObjId);
 
   const diaryKeyV1 = new Uint8Array(Buffer.from(readDiary.syncKey.keyB64, "base64"));
   const healthKeyV1 = new Uint8Array(Buffer.from(readHealth.syncKey.keyB64, "base64"));
-  const diaryScope1 = JSON.stringify({
-    instanceId: instance,
-    userId: alice.user,
-    dreamId: syncDream,
-    objectId: diaryObjId,
-    keyVersion: 1,
-    itemId: "day1",
-    revision: 1,
-  });
-  const sealedDiary1 = alice.vault.syncSealItem(diaryKeyV1, diaryScope1, new TextEncoder().encode("sunny-diary-secret"));
-  assert(!sealedDiary1.includes("sunny-diary-secret"));
-  assert.equal(new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV1, sealedDiary1)), "sunny-diary-secret");
-  // Object B key must NEVER decrypt Object A ciphertext
-  assert.throws(() => alice.vault.syncOpenItem(healthKeyV1, sealedDiary1));
+  // Decrypt SERVER-SEALED syncPull ciphertext for diary using diary's syncKey!
+  const openedDiaryV1 = JSON.parse(
+    new TextDecoder().decode(
+      alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledDiaryV1.items[0])),
+    ),
+  );
+  assert.equal(openedDiaryV1.value, "sunny-diary-secret");
+  // Object B key must NEVER decrypt Object A's server-sealed ciphertext!
+  assert.throws(() =>
+    alice.vault.syncOpenItem(healthKeyV1, JSON.stringify(pulledDiaryV1.items[0])),
+  );
+  // Object A key must NEVER decrypt Object B's server-sealed ciphertext!
+  assert.throws(() =>
+    alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledHealthV1.items[0])),
+  );
+  // Tampered server-sealed ciphertext must fail authentication!
+  const tamperedPkt = structuredClone(pulledDiaryV1.items[0]);
+  tamperedPkt.ciphertextB64 = Buffer.from("tampered-ciphertext-bytes").toString("base64");
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(tamperedPkt)));
 
-  // forgetPrivacy rotates sync key version and signals discardSyncKey: true
+  // forgetPrivacy rotates sync key version to v2 and signals discardSyncKey: true
   const forgot = await rpc("forgetPrivacy", { object: diaryObjId }, "traveler", 200, "alice");
   assert.equal(forgot.cleared, true);
   assert.equal(forgot.discardSyncKey, true);
+  assert.equal(forgot.objectId, diaryObjId);
   assert.equal(forgot.syncKeyVersion, 2);
 
-  // Subsequent read receives fresh v2 key; old v1 key cannot decrypt v2 ciphertext
+  // Subsequent server syncPull seals diary under keyVersion=2; old v1 key CANNOT decrypt it!
+  await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "diary",
+      operation: {
+        kind: "commit",
+        request: uuid(),
+        actions: [{ kind: "kvSet", key: "day2", value: "after-rotate-secret" }],
+      },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  const pulledV2 = await rpc(
+    "syncPull",
+    { ...syncCtx, resource: "diary" },
+    "traveler",
+    200,
+    "alice",
+  );
+  assert.equal(pulledV2.objects.length, 1);
+  assert.equal(pulledV2.objects[0].keyVersion, 2);
+  const v2Day2Pkt = pulledV2.objects[0].items.find((p) => p.scope.itemId === "day2");
+  assert(v2Day2Pkt, "day2 must be sealed under v2");
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(v2Day2Pkt)));
+
+  // Fresh consent releases v2 key which decrypts v2 server-sealed ciphertext!
   const readDiaryV2 = await rpc(
     "privacyRead",
-    { ...syncCtx, run: runRes.run, request: uuid(), resource: "diary", operation: { kind: "kvGet", key: "day1" } },
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "diary",
+      operation: { kind: "kvGet", key: "day2" },
+    },
     "traveler",
     200,
     "alice",
@@ -544,22 +865,140 @@ try {
   assert.equal(readDiaryV2.syncKey?.version, 2);
   assert.notEqual(readDiaryV2.syncKey.keyB64, readDiary.syncKey.keyB64);
   const diaryKeyV2 = new Uint8Array(Buffer.from(readDiaryV2.syncKey.keyB64, "base64"));
-  const diaryScope2 = JSON.stringify({
+  const openedDiaryV2 = JSON.parse(
+    new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV2, JSON.stringify(v2Day2Pkt))),
+  );
+  assert.equal(openedDiaryV2.value, "after-rotate-secret");
+
+  // Step #10: V44 real server_password_wrapped dream storage lifecycle
+  // 10a. Catalog flags passwordWrapped: true
+  const cat = await rpc("catalog", {}, "traveler", 200, "alice");
+  const syncCatalogEntry = cat.find((e) => e.id === syncDream);
+  assert.equal(syncCatalogEntry?.manifest?.passwordWrapped, true);
+  // 10b. Cloud records direct read on server_password_wrapped returns 403 PASSWORD_WRAPPED_UNREADABLE
+  const pwDirect = await rpc(
+    "records",
+    { ...syncCtx, resource: "pwvault", operation: { kind: "kvGet", key: "k" } },
+    "traveler",
+    403,
+    "alice",
+  );
+  assert.equal(pwDirect.error, "PASSWORD_WRAPPED_UNREADABLE");
+  // 10c. Seal payload via Argon2id passwordSealPayload -> store through vaultPrepare + vaultPut
+  const pwItemId = uuid();
+  const pwRevId = uuid();
+  const pwPrep = await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "pwvault",
+      operation: { command: "vaultPrepare", device: alice.device, item: pwItemId, parent: null },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  assert.equal(pwPrep.state, "approved");
+  assert.equal(pwPrep.security?.cloudFunctionReadable, false);
+  assert.equal(pwPrep.security?.backupDecryptable, false);
+  const pwScope = JSON.stringify({
     instanceId: instance,
     userId: alice.user,
     dreamId: syncDream,
-    objectId: diaryObjId,
-    keyVersion: 2,
-    itemId: "day2",
-    revision: 2,
+    resourceId: "pwvault",
+    keyVersion: 1,
   });
-  const sealedDiary2 = alice.vault.syncSealItem(diaryKeyV2, diaryScope2, new TextEncoder().encode("after-rotate-secret"));
-  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, sealedDiary2));
-  assert.equal(new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV2, sealedDiary2)), "after-rotate-secret");
-  assert(healthObjId !== diaryObjId);
+  const pwSealed = alice.vault.passwordSealPayload(
+    new TextEncoder().encode("v44-e2e-passphrase"),
+    pwScope,
+    new TextEncoder().encode(JSON.stringify({ secret: "v44-real-cloud-vault-body" })),
+  );
+  assert(!pwSealed.includes("v44-real-cloud-vault-body"));
+  const storageScope = {
+    instance,
+    owner: alice.user,
+    app: syncDream,
+    resource: "pwvault",
+    location: "cloud",
+    kind: "database",
+    item: pwItemId,
+    revision: pwRevId,
+    parent: null,
+    epoch: String(syncCtx.epoch),
+    file: null,
+    checksum: null,
+  };
+  const outerPacket = JSON.parse(
+    alice.vault.storageSeal(
+      JSON.stringify(storageScope),
+      JSON.stringify(pwPrep.value.targets),
+      pwSealed,
+    ),
+  );
+  const pwPut = await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "pwvault",
+      operation: { command: "vaultPut", device: alice.device, item: pwItemId, packet: outerPacket },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  assert.equal(pwPut.value.revision, pwRevId);
+  // Raw database record_blob contains zero plaintext (backup unreadable without password)
+  const rawBlobs = (await db.query("SELECT encode(payload, 'escape') AS txt FROM record_blob"))
+    .rows;
+  assert(!rawBlobs.some((r) => r.txt.includes("v44-real-cloud-vault-body")));
+  // Read back via vaultGet + storageOpen + passwordOpenPayload (wrong password fails; correct succeeds)
+  const pwGet = await rpc(
+    "privacyRead",
+    {
+      ...syncCtx,
+      run: runRes.run,
+      request: uuid(),
+      resource: "pwvault",
+      operation: { command: "vaultGet", device: alice.device, item: pwItemId },
+    },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  const recoveredOuter = alice.vault.storageOpen(
+    JSON.stringify(storageScope),
+    JSON.stringify(pwGet.value.delivery),
+  );
+  assert.equal(JSON.parse(recoveredOuter).format, "daydream.pwstorage/1");
+  assert.throws(() =>
+    alice.vault.passwordOpenPayload(
+      new TextEncoder().encode("wrong-pass"),
+      recoveredOuter,
+      pwScope,
+    ),
+  );
+  const recoveredInner = JSON.parse(
+    new TextDecoder().decode(
+      alice.vault.passwordOpenPayload(
+        new TextEncoder().encode("v44-e2e-passphrase"),
+        recoveredOuter,
+        pwScope,
+      ),
+    ),
+  );
+  assert.equal(recoveredInner.secret, "v44-real-cloud-vault-body");
 
   // Per-capability v2 revocation
-  await rpc("closeLoginChoice", { scope: "cloudPrivacyRead" }, "traveler", 200, "alice", { visit: visitOp });
+  await rpc("closeLoginChoice", { scope: "cloudPrivacyRead" }, "traveler", 200, "alice", {
+    visit: visitOp,
+  });
   const meAfterRevoke = await rpc("me", {}, "traveler", 200, "alice", { visit: visitOp });
   assert.equal(meAfterRevoke.loginChoices.cloudPrivacy, false);
 

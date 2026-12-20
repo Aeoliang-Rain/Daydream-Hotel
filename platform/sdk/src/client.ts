@@ -9,12 +9,21 @@ export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
 export type LoginMethod = "internal" | "external";
 export type LoginPolicy = { modes: LoginMethod[]; revision: number };
+export interface AccountRetention {
+  rememberAccount: boolean;
+  retainLocalData: boolean;
+  keepLoggedIn: boolean;
+  autoLogin: boolean;
+  backgroundOnline: boolean;
+  retainDeviceKeys: boolean;
+}
 export interface LoginChoices {
   cloudPrivacy: boolean;
   localPrivacy: boolean;
   device: boolean;
   pending?: boolean;
   preset?: string;
+  retention?: AccountRetention;
   cloudAllowed?: string[];
   localAllowed?: string[];
 }
