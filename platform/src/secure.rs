@@ -95,7 +95,7 @@ pub async fn run(
     let (protocol, source) = if let Some((manifest, source)) = program {
         let layer = &manifest["layers"][source];
         let flags = layer["secure"].as_array().ok_or(DENIED)?;
-        if layer["role"] != "frontend" || flags.is_empty() {
+        if layer["role"] != "local" || flags.is_empty() {
             return Err(DENIED);
         }
         let permits = |name: &str| flags.iter().any(|f| f == name);

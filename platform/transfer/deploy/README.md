@@ -17,7 +17,7 @@ umask 077
 R=/srv/daydream/install
 A=/srv/daydream/incoming
 install -d -m 700 "$R"
-python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.2.1
+python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.0
 python3 -I release.py "$R" verify
 python3 -I release.py "$R" activate --expect empty --target "$RELEASE_ID"
 python3 -I release.py "$R" verify

@@ -20,7 +20,15 @@ function encode(buf: ArrayBuffer) {
 export type StoragePrompt = { kind: "storage"; resource: Resource; object: string } & (
   | { action: "pick"; choose: (file: File) => void }
   | { action: "preview"; file: PrivateFile }
-  | { action: "share" | "remove"; revision: string }
+  | { action: "share"; revision: string; member?: string }
+  | { action: "remove"; revision: string }
+  | {
+      action: "membership";
+      revision: string;
+      member: string;
+      history: "future" | "current" | "history" | "revoke";
+      historyWindow?: [number, number];
+    }
 );
 async function localFile(
   store: Store,
@@ -98,13 +106,55 @@ export async function encryptedAction(
     throw Error("OPERATION_DENIED");
   const cloud = session && store.cloud(session);
   const base = { kind: "storage", resource: item, object } as const;
-  if (kind === "share" || kind === "remove") {
-    if (!revision || (kind === "share" && !cloud)) throw Error("INVALID_OBJECT");
+  const { member, ownerMember, history } = op;
+  if (ownerMember !== undefined && (kind !== "preview" || !cloud || !uuid(ownerMember)))
+    throw Error("INVALID_OBJECT");
+  if (kind === "membership") {
+    if (
+      !cloud ||
+      !revision ||
+      !uuid(member) ||
+      (history !== "future" &&
+        history !== "current" &&
+        history !== "history" &&
+        history !== "revoke")
+    )
+      throw Error("INVALID_OBJECT");
+    let historyWindow: [number, number] | undefined;
+    const range = op.historyWindow;
+    if (range !== undefined) {
+      if (
+        history !== "history" ||
+        !Array.isArray(range) ||
+        range.length !== 2 ||
+        !Number.isSafeInteger(range[0]) ||
+        !Number.isSafeInteger(range[1]) ||
+        range[0] < 0 ||
+        range[0] >= range[1] ||
+        range[1] > 253402300800000
+      )
+        throw Error("INVALID_OBJECT");
+      historyWindow = [range[0], range[1]];
+    }
+    if (!(await store.prompt({ ...base, action: kind, revision, member, history, historyWindow })))
+      throw Error("CANCELLED");
+    return cloud.manage(item, object, member, history, {
+      historyWindow,
+      expectedRevision: revision,
+    });
+  }
+  if (kind === "share") {
+    if (!cloud || !revision || (member !== undefined && !uuid(member)))
+      throw Error("INVALID_OBJECT");
+    if (!(await store.prompt({ ...base, action: kind, revision, member })))
+      throw Error("CANCELLED");
+    return cloud.share(item, object, revision, member);
+  }
+  if (kind === "remove") {
+    if (!revision) throw Error("INVALID_OBJECT");
     if (!(await store.prompt({ ...base, action: kind, revision }))) throw Error("CANCELLED");
     if (!cloud) return local(item.id, { kind: "remove", object, revision });
-    return kind === "share"
-      ? cloud.share(item, object, revision)
-      : cloud.remove(item, object, revision);
+    return cloud.remove(item, object, revision);
   }
   if (item.kind !== "folder") throw Error("INVALID_OBJECT");
   if (kind === "pick") {
@@ -128,7 +178,7 @@ export async function encryptedAction(
   try {
     let current: string;
     if (cloud) {
-      const result = await cloud.get(item, object, revision);
+      const result = await cloud.get(item, object, revision, ownerMember);
       current = result.revision;
       file = result.value as PrivateFile;
     } else {

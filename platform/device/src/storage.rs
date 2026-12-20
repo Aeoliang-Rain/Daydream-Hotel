@@ -136,6 +136,12 @@ impl StorageScope {
 struct AccessChange {
     member: String,
     history: String,
+    #[serde(
+        default,
+        rename = "historyWindow",
+        skip_serializing_if = "Option::is_none"
+    )]
+    history_window: Option<[i64; 2]>,
     epoch: String,
     counter: String,
 }
@@ -148,6 +154,12 @@ impl StorageBody {
                     change.history.as_str(),
                     "future" | "current" | "history" | "revoke"
                 )
+                && change.history_window.is_none_or(|[from, until]| {
+                    change.history == "history"
+                        && from >= 0
+                        && from < until
+                        && until <= 253_402_300_800_000
+                })
                 && change.epoch.parse::<u64>().is_ok()
                 && change.counter.parse::<u64>().is_ok(),
             Error::Invalid,

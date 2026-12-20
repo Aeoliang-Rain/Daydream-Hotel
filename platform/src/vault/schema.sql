@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS encrypted_recipient(
     PRIMARY KEY(owner,object_id,item,actor),
     CHECK (owner<>actor)
 );
+-- A missing range keeps the original three scopes. Both bounds are UTC
+-- milliseconds, applied only to historical revisions of this one item.
+ALTER TABLE encrypted_recipient ADD COLUMN IF NOT EXISTS history_from_ms bigint;
+ALTER TABLE encrypted_recipient ADD COLUMN IF NOT EXISTS history_until_ms bigint;
 -- Only immutable version metadata is indexed. Payloads and initial device
 -- envelopes live in the existing journal and retain its redundancy.
 CREATE TABLE IF NOT EXISTS encrypted_edition(

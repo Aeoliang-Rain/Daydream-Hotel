@@ -1046,6 +1046,7 @@ export function Workspace({
               }
               if (!current()) throw Error("CLOSED");
               const next = await start(entry, t.notes);
+              if (!current()) throw Error("CLOSED");
               if (next.epoch !== t.epoch) {
                 set((prev) => prev.map((item) => (item === t ? next : item)));
                 return;

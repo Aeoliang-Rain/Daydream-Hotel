@@ -91,7 +91,17 @@ fn enabled(pkg: &Value, source: &str, op: &str, scope: &str) -> bool {
             r["id"] == scope && includes(&r["layers"], source)
         }),
         s if s.starts_with("secure.") => {
-            let flags = &front["secure"];
+            let Some(flags) = front["requires"].as_object().and_then(|req| {
+                req.iter().find_map(|(id, iface)| {
+                    let local = &pkg["layers"][id];
+                    (local["role"] == "local"
+                        && local["interface"] == *iface
+                        && local["secure"].as_array().is_some_and(|a| !a.is_empty()))
+                    .then(|| &local["secure"])
+                })
+            }) else {
+                return false;
+            };
             match s {
                 "secure.sessions.open" => {
                     matches!(scope, "read" | "send") && includes(flags, scope)
@@ -209,8 +219,8 @@ mod tests {
     fn grant_is_specific_to_receiver_service_and_caller() {
         let mut m = json!({
             "layers":{
-                "ui":{"role":"frontend","allow":["sample.fetch"],"requires":{"fetcher":1},"secure":["read"]},
-                "fetcher":{"role":"local","sha256":"checked","interface":1,"services":[
+                "ui":{"role":"frontend","allow":["sample.fetch"],"requires":{"fetcher":1}},
+                "fetcher":{"role":"local","sha256":"checked","interface":1,"secure":["read"],"services":[
                     {"source":"ui","action":"sample.fetch","operation":"net.request","scope":"forecast","purpose":"查询手选城市天气"}
                 ]}
             },

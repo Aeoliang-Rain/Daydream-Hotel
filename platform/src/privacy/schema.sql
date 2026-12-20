@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS cloud_preference(
     revision bigint NOT NULL, trust text NOT NULL, epoch bigint NOT NULL,
     updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(actor,object_id)
 );
+ALTER TABLE cloud_preference ADD COLUMN IF NOT EXISTS package text;
+ALTER TABLE cloud_preference ADD COLUMN IF NOT EXISTS local_digest text;
 CREATE TABLE IF NOT EXISTS cloud_run_preference(
     run uuid NOT NULL REFERENCES cloud_run ON DELETE CASCADE,
     object_id uuid NOT NULL REFERENCES cloud_object(object_id), revision bigint NOT NULL,

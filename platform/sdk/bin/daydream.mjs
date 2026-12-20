@@ -83,6 +83,10 @@ function describe(pkg) {
       ["frontend", "local", "cloud"].includes(layer.role) && ["js", "wasm"].includes(layer.kind),
       "INVALID_LAYER",
     );
+    demand(
+      !layer.secure?.length || layer.role === "local",
+      "LAYER_DEPENDENCY_DENIED",
+    );
     const bytes = Buffer.from(layer.body, "base64url");
     demand(
       bytes.toString("base64url") === layer.body && digest(bytes) === layer.sha256,
@@ -92,7 +96,7 @@ function describe(pkg) {
       const target = pkg.layers[id];
       demand(
         target?.interface === n &&
-          ((layer.role === "frontend" && ["local", "cloud"].includes(target.role)) ||
+          ((layer.role === "frontend" && target.role === "local") ||
             (layer.role === "local" && target.role === "cloud")),
         "LAYER_DEPENDENCY_DENIED",
       );
@@ -185,6 +189,22 @@ function describe(pkg) {
     demand(validVerification(r), "INVALID_VAULT_POLICY");
     demand(validResourcePrivacy(r), "PRIVACY_DESCRIPTION_REQUIRED");
   }
+  const layers = Object.values(pkg.layers);
+  const hasLocal = layers.filter((layer) => layer.role === "local").length >= 1;
+  const needsPermission =
+    layers.some((layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length) ||
+    pkg.resources.length > 0 ||
+    (pkg.connections?.length ?? 0) > 0 ||
+    (pkg.notifications?.length ?? 0) > 0 ||
+    (pkg.clipboard?.length ?? 0) > 0 ||
+    (pkg.members?.length ?? 0) > 0 ||
+    (pkg.location?.length ?? 0) > 0 ||
+    (pkg.capture?.length ?? 0) > 0 ||
+    (pkg.background?.length ?? 0) > 0 ||
+    pkg.requirements.required.length > 0 ||
+    pkg.requirements.optional.length > 0 ||
+    pkg.actions.some((a) => a.permission !== "navigate");
+  demand(!needsPermission || hasLocal, "LOCAL_BACKEND_REQUIRED");
   const size = Buffer.byteLength(JSON.stringify(pkg));
   demand(size <= 768 * 1024, "PACKAGE_TOO_LARGE");
   return {

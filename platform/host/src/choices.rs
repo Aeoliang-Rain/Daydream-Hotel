@@ -12,6 +12,7 @@ pub(super) struct Choices {
     privacy: bool,
     device: bool,
     denied: [bool; 2],
+    policy: Option<crate::login_policy::UnifiedLoginPolicy>,
 }
 impl Choices {
     pub(super) fn interactive() -> Self {
@@ -67,6 +68,63 @@ impl Choices {
     pub(super) fn status(&self, cloud: bool) -> Value {
         json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.allows_device(),
           "pending":self.pending.is_some_and(|(_,until)|until>Instant::now())})
+    }
+    #[allow(dead_code)]
+    pub(super) fn apply_unified_policy(
+        &mut self,
+        policy: crate::login_policy::UnifiedLoginPolicy,
+    ) {
+        self.privacy = policy
+            .local_allowed
+            .contains(&crate::login_policy::LoginPermission::LocalPrivacyRead)
+            && !self.denied[0];
+        self.device = policy
+            .local_allowed
+            .iter()
+            .any(|p| p.authority() == crate::login_policy::PermissionAuthority::Local && !matches!(p, crate::login_policy::LoginPermission::LocalPrivacyRead))
+            && !self.denied[1];
+        self.policy = Some(policy);
+    }
+    #[allow(dead_code)]
+    pub(super) fn policy_summary(&self, cloud: bool) -> Value {
+        let mut v = self.status(cloud);
+        if let Some(p) = &self.policy {
+            v["preset"] = json!(p.preset);
+            v["localAllowed"] = json!(p.local_allowed);
+        }
+        v
+    }
+    #[allow(dead_code)]
+    pub(super) fn cancel_local_confirmation(
+        &mut self,
+        cloud_session_id: Option<String>,
+    ) -> Option<String> {
+        let mut state = crate::login_policy::HandshakeState::AwaitingLocalConfirmation {
+            cloud_session_id: cloud_session_id.unwrap_or_default(),
+            chosen_preset: self
+                .policy
+                .as_ref()
+                .map(|p| p.preset)
+                .unwrap_or(crate::login_policy::LoginPreset::Personal),
+            cloud_granted: self
+                .policy
+                .as_ref()
+                .map(|p| p.cloud_allowed.clone())
+                .unwrap_or_default(),
+            expires_at_secs: 0,
+        };
+        let outcome = state.cancel_or_timeout_local();
+        self.pending = None;
+        self.privacy = false;
+        self.device = false;
+        self.denied = [true, true];
+        self.policy = None;
+        match outcome {
+            crate::login_policy::HandshakeOutcome::RolledBack {
+                cloud_session_to_revoke,
+            } => cloud_session_to_revoke.filter(|s| !s.is_empty()),
+            _ => None,
+        }
     }
 }
 pub(super) fn private(summary: &str) -> i32 {
@@ -318,7 +376,7 @@ mod dialog {
             WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
             &summary.replace('\n', "\r\n"),
         );
-        for (i, title) in ["单次", "本次运行（前端）", "不再问（后端）"]
+        for (i, title) in ["单次", "单运行", "永久（危险：不再问）"]
             .into_iter()
             .enumerate()
         {

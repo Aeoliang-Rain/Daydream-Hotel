@@ -200,6 +200,34 @@ export async function verifyProgram(program: Program, digest: string) {
     Object.values(program.layers).filter((layer) => layer.role === "local").length !== 1
   )
     throw Error("INVALID_LOCAL_STATE");
+  const allLayers = Object.values(program.layers);
+  for (const layer of allLayers) {
+    if (layer.secure?.length && layer.role !== "local") throw Error("LAYER_DEPENDENCY_DENIED");
+    for (const [id, iface] of Object.entries(layer.requires)) {
+      const target = program.layers[id];
+      if (
+        target?.interface !== iface ||
+        !((layer.role === "frontend" && target.role === "local") ||
+          (layer.role === "local" && target.role === "cloud"))
+      )
+        throw Error("LAYER_DEPENDENCY_DENIED");
+    }
+  }
+  const hasLocal = allLayers.filter((layer) => layer.role === "local").length >= 1;
+  const needsPermission =
+    allLayers.some((layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length) ||
+    program.resources.length > 0 ||
+    (program.connections?.length ?? 0) > 0 ||
+    (program.notifications?.length ?? 0) > 0 ||
+    (program.clipboard?.length ?? 0) > 0 ||
+    (program.members?.length ?? 0) > 0 ||
+    (program.location?.length ?? 0) > 0 ||
+    (program.capture?.length ?? 0) > 0 ||
+    (program.background?.length ?? 0) > 0 ||
+    program.requirements.required.length > 0 ||
+    program.requirements.optional.length > 0 ||
+    program.actions.some((a) => a.permission !== "navigate");
+  if (needsPermission && !hasLocal) throw Error("LOCAL_BACKEND_REQUIRED");
   if (!program.resources.every(validVerification)) throw Error("INVALID_VAULT_POLICY");
   if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
   if (!validBackground(program)) throw Error("INVALID_BACKGROUND");

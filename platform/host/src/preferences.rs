@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(read(json!({})).unwrap(), json!({}));
         for (name, v) in [
             ("../outside", "yes"),
-            ("ddh.traveler.notice.0.2.1", "yes"),
+            ("ddh.traveler.notice.0.3.0", "yes"),
             ("ddh.motion", "abc"),
         ] {
             assert!(read(json!({"name":name,"value":v})).is_err());

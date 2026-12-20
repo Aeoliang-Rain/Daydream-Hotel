@@ -13,7 +13,7 @@ export const normal = {
 };
 const temporary = { ...normal, cache: false, stay: false, auto: false, keepOnline: false };
 const privateMode = { ...temporary, remember: false, keys: false };
-const presets = { normal, temporary, privateMode };
+const presets = { normal, script: normal, temporary, privateMode };
 type Settings = typeof normal;
 const captions: Record<keyof Settings, string> = {
   remember: "保留账号和酒店入口",
@@ -23,7 +23,13 @@ const captions: Record<keyof Settings, string> = {
   keepOnline: "关窗后保持在线",
   keys: "保留设备身份与加密密钥",
 };
-const names = { normal: "普通", temporary: "临时", privateMode: "无痕", custom: "自定义" };
+const names = {
+  normal: "个人",
+  temporary: "临时",
+  privateMode: "无痕",
+  script: "脚本（含 AI）",
+  custom: "自定义",
+};
 function preset(v: Settings) {
   return (
     (Object.keys(presets) as (keyof typeof presets)[]).find((k) =>

@@ -363,3 +363,342 @@ pub async fn periodic(t: &Transaction<'_>, disk: &Volume) -> Res<()> {
     }
     Ok(())
 }
+
+fn job_json(r: &tokio_postgres::Row) -> Value {
+    let status: String = r.get(2);
+    let problem: Option<String> = r.get(5);
+    let done = matches!(status.as_str(), "completed" | "failed" | "cancelled");
+    json!({
+        "jobId": r.get::<_, Uuid>(0),
+        "point": r.get::<_, Uuid>(1),
+        "status": status,
+        "pending": !done,
+        "checked": r.get::<_, i64>(3),
+        "repairs": r.get::<_, i64>(4),
+        "problem": problem,
+        "valid": status == "completed" && problem.is_none(),
+        "started": r.get::<_, i64>(6),
+        "updated": r.get::<_, i64>(7),
+        "finished": r.get::<_, Option<i64>>(8),
+    })
+}
+
+const JOB_SELECT: &str = "SELECT id, point, status, checked, repairs, problem,
+  floor(extract(epoch from started))::bigint,
+  floor(extract(epoch from updated))::bigint,
+  floor(extract(epoch from finished))::bigint
+  FROM verify_job";
+
+/// Enqueues (or deduplicates an active) auditable background verification job for `point`.
+/// Completes in milliseconds without scanning objects inside the HTTP transaction.
+pub async fn start_verify_job(
+    t: &Transaction<'_>,
+    actor: Option<Uuid>,
+    point: Uuid,
+) -> Res<Value> {
+    let exists = t
+        .query_opt(&format!("{DIRECTORY} WHERE p.id=$1"), &[&point])
+        .await?;
+    if exists.is_none() {
+        return Err(Fault(404, "POINT_MISSING"));
+    }
+    if let Some(active) = t
+        .query_opt(
+            &format!("{JOB_SELECT} WHERE point=$1 AND status IN ('queued','running') LIMIT 1"),
+            &[&point],
+        )
+        .await?
+    {
+        return Ok(job_json(&active));
+    }
+    let row = t
+        .query_one(
+            "INSERT INTO verify_job(point, actor, status) VALUES($1, $2, 'queued')
+             RETURNING id, point, status, checked, repairs, problem,
+               floor(extract(epoch from started))::bigint,
+               floor(extract(epoch from updated))::bigint,
+               floor(extract(epoch from finished))::bigint",
+            &[&point, &actor],
+        )
+        .await?;
+    let info = job_json(&row);
+    t.execute(
+        "INSERT INTO event_log(actor,action,detail) VALUES($1,'verifyPointQueued',$2)",
+        &[&actor, &info],
+    )
+    .await?;
+    Ok(info)
+}
+
+pub async fn job_status(t: &Transaction<'_>, job_id: Uuid) -> Res<Value> {
+    let row = t
+        .query_opt(&format!("{JOB_SELECT} WHERE id=$1"), &[&job_id])
+        .await?
+        .ok_or(Fault(404, "VERIFY_JOB_NOT_FOUND"))?;
+    Ok(job_json(&row))
+}
+
+pub async fn cancel_job(t: &Transaction<'_>, actor: Uuid, job_id: Uuid) -> Res<Value> {
+    let row = t
+        .query_opt(
+            "UPDATE verify_job
+             SET status='cancelled', updated=clock_timestamp(), finished=clock_timestamp()
+             WHERE id=$1 AND status IN ('queued','running')
+             RETURNING id, point, status, checked, repairs, problem,
+               floor(extract(epoch from started))::bigint,
+               floor(extract(epoch from updated))::bigint,
+               floor(extract(epoch from finished))::bigint",
+            &[&job_id],
+        )
+        .await?;
+    let info = match row {
+        Some(r) => {
+            let v = job_json(&r);
+            t.execute(
+                "INSERT INTO event_log(actor,action,detail) VALUES($1,'cancelVerifyPoint',$2)",
+                &[&actor, &v],
+            )
+            .await?;
+            v
+        }
+        None => job_status(t, job_id).await?,
+    };
+    Ok(info)
+}
+
+/// Non-blocking replacement for `periodic`: enqueues at most one due checkpoint
+/// only when no verification job is currently active.
+pub async fn enqueue_periodic_if_idle(t: &Transaction<'_>) -> Res<Option<Uuid>> {
+    let busy = t
+        .query_opt(
+            "SELECT 1 FROM verify_job WHERE status IN ('queued','running') LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some();
+    if busy {
+        return Ok(None);
+    }
+    let row = t
+        .query_opt(
+            "SELECT p.id FROM (SELECT id FROM checkpoint UNION SELECT point FROM checkpoint_seal UNION SELECT point FROM checkpoint_mirror) p
+             LEFT JOIN checkpoint_health h ON h.point=p.id
+             WHERE h.checked IS NULL
+                OR ((h.problem IS NOT NULL OR NOT EXISTS (SELECT FROM checkpoint WHERE id=p.id)) AND h.checked < now() - interval '1 hour')
+                OR h.checked < now() - interval '1 day'
+             ORDER BY h.checked NULLS FIRST, p.id LIMIT 1",
+            &[],
+        )
+        .await?;
+    if let Some(r) = row {
+        let point: Uuid = r.get(0);
+        let created = start_verify_job(t, None, point).await?;
+        return Ok(created["jobId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok()));
+    }
+    Ok(None)
+}
+
+/// Executes at most ONE short-transaction batch (`batch_limit` objects) for either
+/// a targeted `job_id` or the oldest active `verify_job`.
+/// Releases both the DB connection and `pg_advisory_xact_lock_shared(208001)` at the end
+/// of every batch so concurrent logins and writes are never starved.
+pub async fn step_verify_job(
+    pool: &deadpool_postgres::Pool,
+    disk: &Volume,
+    target_job: Option<Uuid>,
+    batch_limit: i64,
+) -> Res<bool> {
+    let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+    let t = db.transaction().await?;
+    let job_row = match target_job {
+        Some(jid) => {
+            t.query_opt(
+                "SELECT id, point, actor, status, cutoff, last_user, last_app, last_key, checked, repairs
+                 FROM verify_job WHERE id=$1 AND status IN ('queued','running') FOR UPDATE SKIP LOCKED",
+                &[&jid],
+            )
+            .await?
+        }
+        None => {
+            t.query_opt(
+                "SELECT id, point, actor, status, cutoff, last_user, last_app, last_key, checked, repairs
+                 FROM verify_job WHERE status IN ('queued','running')
+                 ORDER BY started ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+                &[],
+            )
+            .await?
+        }
+    };
+    let Some(row) = job_row else {
+        t.commit().await?;
+        return Ok(false);
+    };
+    let job_id: Uuid = row.get(0);
+    let point: Uuid = row.get(1);
+    let actor: Option<Uuid> = row.get(2);
+    let status: String = row.get(3);
+    let cutoff: Option<i64> = row.get(4);
+    let mut last_user: Uuid = row.get(5);
+    let mut last_app: Uuid = row.get(6);
+    let mut last_key: String = row.get(7);
+    let mut checked: i64 = row.get(8);
+    let mut repairs: i64 = row.get(9);
+
+    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+        .await?;
+
+    // Phase 1: validate directory seals & root hash on the first step.
+    let active_cutoff = if status == "queued" || cutoff.is_none() {
+        t.batch_execute("SAVEPOINT scrub_init").await?;
+        match validate(&t, point).await {
+            Ok((c, r)) => {
+                t.batch_execute("RELEASE SAVEPOINT scrub_init").await?;
+                repairs += r as i64;
+                t.execute(
+                    "UPDATE verify_job SET status='running', cutoff=$2, repairs=$3, updated=clock_timestamp() WHERE id=$1",
+                    &[&job_id, &c, &repairs],
+                )
+                .await?;
+                c
+            }
+            Err(Fault(_, code)) => {
+                t.batch_execute("ROLLBACK TO SAVEPOINT scrub_init").await?;
+                t.batch_execute("RELEASE SAVEPOINT scrub_init").await?;
+                finish_job(&t, job_id, point, actor, Some(code), checked, repairs).await?;
+                t.commit().await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        cutoff.unwrap()
+    };
+
+    // Phase 2: verify one bounded keyset batch of objects.
+    let limit = batch_limit.clamp(1, 256);
+    t.batch_execute("SAVEPOINT scrub_batch").await?;
+    let batch_res: Res<usize> = async {
+        let rows = t
+            .query(
+                "WITH bound AS (
+                   SELECT DISTINCT ON(traveler_id,dream_id,k) change_id,traveler_id,dream_id,k,digest
+                   FROM journal WHERE change_id<=$1 AND (traveler_id,dream_id,k)>($2,$3,$4)
+                   ORDER BY traveler_id,dream_id,k,change_id DESC
+                 )
+                 SELECT j.change_id,j.traveler_id,j.dream_id,j.k,j.digest,b.payload,b.replica
+                 FROM bound j LEFT JOIN record_blob b USING(digest)
+                 WHERE j.digest IS NOT NULL
+                 ORDER BY j.traveler_id,j.dream_id,j.k LIMIT $5",
+                &[&active_cutoff, &last_user, &last_app, &last_key, &limit],
+            )
+            .await?;
+        let count = rows.len();
+        for r in &rows {
+            last_user = r.get(1);
+            last_app = r.get(2);
+            last_key = r.get(3);
+            let h: &str = r.get(4);
+            let (good, n) = heal(&t, h, r.get(5), r.get(6)).await?;
+            repairs += n as i64;
+            checked += 1;
+            if last_key.starts_with("@file/") {
+                repairs +=
+                    files::check_restore(&t, disk, last_user, last_app, &last_key, good).await?
+                        as i64;
+            }
+        }
+        Ok(count)
+    }
+    .await;
+
+    let more_work = match batch_res {
+        Ok(count) if (count as i64) < limit => {
+            t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
+            finish_job(&t, job_id, point, actor, None, checked, repairs).await?;
+            false
+        }
+        Ok(_) => {
+            t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
+            t.execute(
+                "UPDATE verify_job
+                 SET last_user=$2, last_app=$3, last_key=$4, checked=$5, repairs=$6, updated=clock_timestamp()
+                 WHERE id=$1",
+                &[&job_id, &last_user, &last_app, &last_key, &checked, &repairs],
+            )
+            .await?;
+            true
+        }
+        Err(Fault(_, code)) => {
+            t.batch_execute("ROLLBACK TO SAVEPOINT scrub_batch").await?;
+            t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
+            finish_job(&t, job_id, point, actor, Some(code), checked, repairs).await?;
+            false
+        }
+    };
+    t.commit().await?;
+    Ok(more_work)
+}
+
+async fn finish_job(
+    t: &Transaction<'_>,
+    job_id: Uuid,
+    point: Uuid,
+    actor: Option<Uuid>,
+    problem: Option<&str>,
+    checked: i64,
+    repairs: i64,
+) -> Res<()> {
+    let status = if problem.is_none() { "completed" } else { "failed" };
+    t.execute(
+        "UPDATE verify_job
+         SET status=$2, problem=$3, checked=$4, repairs=$5, updated=clock_timestamp(), finished=clock_timestamp()
+         WHERE id=$1",
+        &[&job_id, &status, &problem, &checked, &repairs],
+    )
+    .await?;
+    t.execute(
+        "INSERT INTO checkpoint_health(point,problem,repaired) VALUES($1,$2,$3)
+         ON CONFLICT(point) DO UPDATE SET checked=clock_timestamp(), problem=$2, repaired=checkpoint_health.repaired+$3",
+        &[&point, &problem, &repairs],
+    )
+    .await?;
+    let detail = json!({
+        "jobId": job_id,
+        "point": point,
+        "problem": problem,
+        "repairs": repairs,
+        "checked": checked,
+        "valid": problem.is_none(),
+    });
+    t.execute(
+        "INSERT INTO event_log(actor,action,detail) VALUES($1,'verifyPoint',$2)",
+        &[&actor, &detail],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Runs chunked batches for `job_id` up to `budget` (kept well below the 25s HTTP timeout).
+/// Small/medium checkpoints finish inline and return `status = "completed", valid = ...`;
+/// 100 GiB checkpoints return `status = "running", pending = true` while the background
+/// worker continues without ever triggering an empty HTTP 408 timeout.
+pub async fn advance_bounded(
+    pool: &deadpool_postgres::Pool,
+    disk: &Volume,
+    job_id: Uuid,
+    budget: std::time::Duration,
+) -> Res<Value> {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        if !step_verify_job(pool, disk, Some(job_id), 64).await? {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+    let t = db.transaction().await?;
+    let st = job_status(&t, job_id).await?;
+    t.commit().await?;
+    Ok(st)
+}

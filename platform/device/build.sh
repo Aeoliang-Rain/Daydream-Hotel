@@ -21,7 +21,7 @@ tar -xzf "$tmp/tool.tgz" -C "$tmp" --strip-components 1 "$pkg/wasm-bindgen$exe"
 manifest=platform/device/Cargo.toml
 cargo fetch --locked --manifest-path "$manifest"
 cargo test --locked --offline --manifest-path "$manifest"
-cargo build --release --locked --offline --target wasm32-unknown-unknown --manifest-path "$manifest"
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --release --locked --offline --target wasm32-unknown-unknown --manifest-path "$manifest"
 out=platform/device/dist/device
 mkdir -p "$out"
 "$tmp/wasm-bindgen$exe" --target web --no-typescript --out-name device --out-dir "$out" \

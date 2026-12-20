@@ -13,7 +13,11 @@ WITH objects AS MATERIALIZED (
              WHERE fp.file_id=a.id AND (am.member=ANY(fp.independent)
                OR (live.k IS NOT NULL AND am.member=ANY(fp.ceiling) AND am.member=ANY(mi.readers)))
           UNION SELECT er.actor FROM encrypted_edition ee JOIN encrypted_recipient er USING(owner,object_id,item)
-            WHERE ee.file_id=a.id),'{}') AS readers
+            WHERE ee.file_id=a.id AND (ee.change_id>er.boundary
+              OR (er.history='current' AND er.snapshot=ee.version)
+              OR (er.history='history' AND ((er.history_from_ms IS NULL AND er.history_until_ms IS NULL)
+                OR (ee.created>=to_timestamp(er.history_from_ms::double precision/1000)
+                AND ee.created<to_timestamp(er.history_until_ms::double precision/1000)))))),'{}') AS readers
     FROM attachment a JOIN legal_attachment_protection p ON p.id=a.id
     LEFT JOIN managed_file_permission policy ON policy.file_id=a.id
     LEFT JOIN secure_media sm ON sm.file_id=a.id

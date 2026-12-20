@@ -122,7 +122,20 @@ export async function post(
     body: JSON.stringify(data ?? {}),
     signal,
   });
-  const v = await response.json();
+  const text = await response.text();
+  // Preserve `any` return typing matching the previous `response.json()`.
+  // biome-ignore lint/suspicious/noExplicitAny: matches Fetch Response.json() contract
+  let v: any = {};
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object") v = parsed;
+    } catch {
+      if (response.ok) throw Error("INVALID_RESPONSE");
+    }
+  } else if (response.ok) {
+    throw Error("INVALID_RESPONSE");
+  }
   if (
     native &&
     path === "rpc" &&
@@ -131,8 +144,16 @@ export async function post(
   )
     connectivity(false);
   if (!response.ok) {
-    if (native && v.error === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
-    throw Error(v.error ?? "REQUEST_FAILED");
+    const code =
+      typeof v.error === "string"
+        ? v.error
+        : response.status === 408
+          ? "REQUEST_TIMEOUT"
+          : response.status === 502 || response.status === 503
+            ? "UPSTREAM_UNAVAILABLE"
+            : "REQUEST_FAILED";
+    if (native && code === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
+    throw Error(code);
   }
   if (native && path === "rpc" && (data as { command?: string })?.command === "me") {
     if (

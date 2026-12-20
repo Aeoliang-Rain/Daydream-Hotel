@@ -6,7 +6,7 @@ import { formatNotice, labels } from "./legal/statement";
 type Product = keyof typeof labels;
 const product = import.meta.env.VITE_PRODUCT as Product;
 const title = labels[product];
-const version = import.meta.env.VITE_BUILD_VERSION === "0.2.1-preview" ? "0.2.1-preview" : "0.2.1";
+const version = import.meta.env.VITE_BUILD_VERSION === "0.3.0-preview" ? "0.3.0-preview" : "0.3.0";
 if (!title) throw Error("Unknown product");
 document.title = version.endsWith("preview") ? `${title} Preview` : title;
 const key = `ddh.${product}.notice`;

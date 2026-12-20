@@ -7,7 +7,16 @@
       "role": "frontend",
       "version": "0.1.0",
       "interface": 1,
-      "requires": {}
+      "requires": {
+        "bridge": 1
+      }
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/bridge.js"
     }
   },
   "actions": [],
@@ -19,9 +28,17 @@
       "method": "GET",
       "purpose": "按市级站点获取天气预报",
       "url": "https://forecast.example.test/forecast",
-      "layers": ["main"],
-      "providers": ["developer", "instance", "traveler"],
-      "data": ["公开气象站编号"]
+      "layers": [
+        "main"
+      ],
+      "providers": [
+        "developer",
+        "instance",
+        "traveler"
+      ],
+      "data": [
+        "公开气象站编号"
+      ]
     },
     {
       "id": "report",
@@ -29,9 +46,17 @@
       "method": "POST",
       "purpose": "分段提交公开的天气记录",
       "url": "https://forecast.example.test/report",
-      "layers": ["main"],
-      "providers": ["developer", "instance", "traveler"],
-      "data": ["手动输入的天气记录"]
+      "layers": [
+        "main"
+      ],
+      "providers": [
+        "developer",
+        "instance",
+        "traveler"
+      ],
+      "data": [
+        "手动输入的天气记录"
+      ]
     },
     {
       "id": "bulletin",
@@ -39,9 +64,17 @@
       "method": "GET",
       "purpose": "接收实时气象公告",
       "url": "https://forecast.example.test/bulletin",
-      "layers": ["main"],
-      "providers": ["developer", "instance", "traveler"],
-      "data": ["公开气象站编号"]
+      "layers": [
+        "main"
+      ],
+      "providers": [
+        "developer",
+        "instance",
+        "traveler"
+      ],
+      "data": [
+        "公开气象站编号"
+      ]
     },
     {
       "id": "radar",
@@ -49,17 +82,44 @@
       "method": "GET",
       "purpose": "订阅天气雷达消息",
       "url": "wss://forecast.example.test/radar",
-      "layers": ["main"],
-      "providers": ["developer", "instance", "traveler"],
-      "data": ["公开气象站编号"]
+      "layers": [
+        "main"
+      ],
+      "providers": [
+        "developer",
+        "instance",
+        "traveler"
+      ],
+      "data": [
+        "公开气象站编号"
+      ]
     }
   ],
   "requirements": {
-    "platforms": ["windows", "android", "web"],
-    "devices": ["desktop", "phone", "tablet"],
-    "windows": ["fullscreen", "split", "window"],
-    "inputAny": ["touch", "pointer", "pen"],
-    "orientation": ["portrait", "landscape"],
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
     "minWidth": 240,
     "minHeight": 240,
     "preferredWidth": 720,

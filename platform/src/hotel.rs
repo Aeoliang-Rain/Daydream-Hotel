@@ -125,6 +125,9 @@ pub async fn start() {
     db.batch_execute(include_str!("studio_data/schema.sql"))
         .await
         .expect("studio data migration");
+    db.batch_execute(mls::SCHEMA)
+        .await
+        .expect("MLS delivery service migration");
     let instance: Uuid = required("HOTEL_ID").parse().expect("HOTEL_ID");
     db.execute(
         "INSERT INTO hotel_instance(id) VALUES ($1) ON CONFLICT DO NOTHING",
@@ -183,11 +186,24 @@ pub async fn start() {
     });
     let worker = state.clone();
     tokio::spawn(async move {
+        // Short boot grace period so startup logins never contend with checkpoint ticks.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         loop {
             if tick(&worker).await.is_err() {
                 eprintln!("checkpoint unavailable")
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let verifier = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        loop {
+            match seals::step_verify_job(&verifier.pool, &verifier.volume, None, 64).await {
+                Ok(true) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                Ok(false) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+            }
         }
     });
     let router = Router::new()
@@ -216,7 +232,7 @@ async fn tick(s: &Hotel) -> Res<()> {
     history::capture(&t, true).await?;
     t.commit().await?;
     let t = db.transaction().await?;
-    seals::periodic(&t, &s.volume).await?;
+    seals::enqueue_periodic_if_idle(&t).await?;
     t.commit().await?;
     if s.volume.kind() != "offline" {
         let t = db.transaction().await?;
@@ -308,7 +324,7 @@ async fn api(
     State(s): State<Arc<Hotel>>,
     headers: HeaderMap,
     Json(v): Json<Value>,
-) -> Res<Json<Value>> {
+) -> Res<axum::response::Response> {
     let product = field(&v, "product", 16)?;
     let key = APPS
         .iter()
@@ -324,7 +340,7 @@ async fn api(
     let cmd = field(&v, "command", 32)?;
     let data = &v["data"];
     if cmd=="watchEditions" && product=="traveler" {
-        return Ok(Json(edition_watch::listen(&s,subject,&v).await?));
+        return Ok(Json(edition_watch::listen(&s,subject,&v).await?).into_response());
     }
     let public = if product == "studio" && (cmd == "publish" || (cmd=="studioData" && data["op"]=="activate")) {
         s.sources.prepare(&s.pool,subject,cmd,data).await?
@@ -396,6 +412,7 @@ async fn api(
     {
         privacy::establish(&t, s.instance, uid, &v).await?;
     }
+    let mut http_status = StatusCode::OK;
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
@@ -405,7 +422,8 @@ async fn api(
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
- "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data).await?,
+ "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data,s.data_key.as_ref()).await?,
+ "checkPrivacyPrompt" if product=="traveler"=>privacy::check_prompt(&t,uid,data).await?,
  "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
  "pushDevice" if product=="traveler"||(operator&&data["op"]=="list")=>s.push.binding(&t,uid,&v).await?,
  "pushInbox" if product=="traveler"=>push::inbox(&t,uid,id(&v,"pushSession")?,data).await?,
@@ -569,7 +587,9 @@ async fn api(
  "setPointLock" if operator=>{
  if v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  seals::lock_point(&t,uid,data).await?},
- "verifyPoint" if operator=>seals::verify(&t,&s.volume,Some(uid),id(data,"point")?).await?,
+ "verifyPoint"|"startVerifyPoint" if operator=>seals::start_verify_job(&t,Some(uid),id(data,"point")?).await?,
+ "verifyPointStatus" if operator=>seals::job_status(&t,id(data,"jobId")?).await?,
+ "cancelVerifyPoint" if operator=>seals::cancel_job(&t,uid,id(data,"jobId")?).await?,
  "points" if operator||studio=>recovery::points(&t,uid,operator,data).await?,
  "recoveryDelegates"|"setRecoveryDelegate"|"recoverableDreams" if studio=>{
  if cmd=="setRecoveryDelegate"&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
@@ -638,6 +658,11 @@ async fn api(
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
+ cmd if product=="traveler" && mls::is_mls_command(cmd) => {
+    let (status, payload) = run_mls(&s, &t, uid, cmd, &v).await?;
+    http_status = status;
+    payload
+ },
  "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
@@ -692,7 +717,8 @@ async fn api(
                 result,
             )
             .await?,
-        ));
+        )
+        .into_response());
     }
     if cmd == "setStorageThresholds" {
         let committed = db.transaction().await?;
@@ -706,9 +732,21 @@ async fn api(
             Ok(value) => value,
             Err(_) => json!({"pending":true}),
         };
-        return Ok(Json(result));
+        return Ok(Json(result).into_response());
     }
-    Ok(Json(result))
+    if cmd == "verifyPoint" {
+        if let Some(job_id) = result["jobId"].as_str().and_then(|x| Uuid::parse_str(x).ok()) {
+            let bounded = seals::advance_bounded(
+                &s.pool,
+                &s.volume,
+                job_id,
+                std::time::Duration::from_secs(12),
+            )
+            .await?;
+            return Ok(Json(bounded).into_response());
+        }
+    }
+    Ok((http_status, Json(result)).into_response())
 }
 async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,publication:&builder::Publication,joint:bool)->Res<Value>{
  let dream=id(data,"dream")?;
@@ -769,6 +807,104 @@ async fn vault_policy(t:&Transaction<'_>)->Res<Value>{
 }
 fn protected_resources(m:&Value)->impl Iterator<Item=&Value>{
     m["resources"].as_array().into_iter().flatten().filter_map(|r|r.get("verification"))
+}
+async fn run_mls(
+    s: &Hotel,
+    t: &Transaction<'_>,
+    uid: Uuid,
+    cmd: &str,
+    envelope: &Value,
+) -> Res<(StatusCode, Value)> {
+    let data = &envelope["data"];
+    let app = id(data, "dream")?;
+    let h = field(data, "digest", 64)?;
+    let row = t
+        .query_opt(
+            "SELECT e.version,e.sdk,e.revoked,e.operator_hold,d.current_digest,
+             (SELECT epoch FROM hotel_instance),e.until_time<=clock_timestamp(),
+             b.published AND b.status='verified',(SELECT protocol_rules FROM hotel_instance)
+             FROM edition e JOIN dream d ON d.id=e.dream_id
+             JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
+             WHERE e.dream_id=$1 AND e.digest=$2 FOR SHARE OF d,e",
+            &[&app, &h],
+        )
+        .await?
+        .ok_or(Fault(409, "UPDATE_REQUIRED"))?;
+    let protocol: i32 = row.get(1);
+    if protocol != 5 {
+        return Err(Fault(403, "UNDECLARED_OPERATION"));
+    }
+    if row.get::<_, bool>(2)
+        || row.get::<_, Option<bool>>(6) == Some(true)
+        || row.get::<_, Option<bool>>(7) != Some(true)
+    {
+        return Err(Fault(409, "VERSION_REVOKED"));
+    }
+    if row.get::<_, Option<bool>>(3) == Some(true) {
+        return Err(Fault(409, "UPDATE_REQUIRED"));
+    }
+    if data.get("hostSdkVersion").is_none()
+        || data.get("protocolVersion").is_none()
+        || data.get("manifestVersion").is_none()
+    {
+        return Err(Fault(400, "MISSING_RUNTIME_CONTEXT"));
+    }
+    protocol_policy::check(s, row.get(8), protocol)?;
+    if data["protocolVersion"] != protocol {
+        return Err(Fault(409, "PROTOCOL_INCOMPATIBLE"));
+    }
+    if data["manifestVersion"] != LIBRARY_MANIFEST {
+        return Err(Fault(409, "MANIFEST_INCOMPATIBLE"));
+    }
+    if data["version"] != row.get::<_, String>(0) || data["sdk"] != protocol {
+        return Err(Fault(409, "SDK_INCOMPATIBLE"));
+    }
+    control::allowed(t, uid, Some(app), "open").await?;
+    legal::package(t, Some(uid), app, h).await?;
+    let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
+    let epoch: i64 = row.get(5);
+    if data["epoch"] != epoch {
+        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+    }
+    let open = t
+        .query_opt(
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
+            &[&uid, &app],
+        )
+        .await?
+        .is_some();
+    if !open {
+        return Err(Fault(403, "DENIED"));
+    }
+    let source = field(data, "source", 64)?;
+    let layer = &manifest["layers"][source];
+    let body = if data.get("mls").is_some_and(Value::is_object) {
+        &data["mls"]
+    } else {
+        data
+    };
+    let device = id(body, "deviceId")?;
+    let authorized_members: std::collections::HashSet<Uuid> = t
+        .query("SELECT account FROM app_member WHERE dream=$1 FOR SHARE", &[&app])
+        .await?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let read = control::allowed(t, uid, Some(app), "e2eeRead").await.is_ok();
+    let send = control::allowed(t, uid, Some(app), "e2eeSend").await.is_ok();
+    let access = mls::MlsAccess {
+        uid,
+        app,
+        device,
+        open,
+        read,
+        send,
+        authorized_members: &authorized_members,
+    };
+    match mls::handle_rpc(t, layer, cmd, body, &access).await? {
+        mls::MlsRpcOutcome::Ok(value) => Ok((StatusCode::OK, json!({"epoch": epoch, "result": value}))),
+        mls::MlsRpcOutcome::EpochConflict(value) => Ok((StatusCode::CONFLICT, value)),
+    }
 }
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let data = &envelope["data"];

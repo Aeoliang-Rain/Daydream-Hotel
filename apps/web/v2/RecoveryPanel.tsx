@@ -54,6 +54,16 @@ type Review = {
   conflicts: Conflict[];
 };
 type Choice = { choice: string; reason: string };
+type VerifyReply = {
+  jobId?: string;
+  point?: string;
+  status?: string;
+  pending?: boolean;
+  checked?: number;
+  repairs: number;
+  problem?: string | null;
+  valid: boolean;
+};
 const valid = (s: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 const date = (s: string) => new Date(s).toLocaleString();
@@ -294,6 +304,7 @@ export function History({
   const [busy, wait] = useState(false);
   const [nonce, refresh] = useState(0);
   const [failed, fail] = useState(false);
+  const [verifyJob, setVerifyJob] = useState<VerifyReply>();
   const [review, set] = useState<{ at: Point; value: Review }>();
   const { ask, dialog } = useDecision();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -302,6 +313,43 @@ export function History({
   const person = scope === "traveler" ? target : undefined;
   const invalid = (scope !== "hotel" && !valid(target)) || !!(from && to && from >= to);
   const reload = () => refresh((n) => n + 1);
+  useEffect(() => {
+    if (!verifyJob?.pending || !verifyJob.jobId) return;
+    const jobId = verifyJob.jobId;
+    const stop = new AbortController();
+    const timer = window.setInterval(() => {
+      rpc<VerifyReply>("verifyPointStatus", { jobId }, stop.signal)
+        .then((next) => {
+          if (stop.signal.aborted) return;
+          if (next.pending) {
+            setVerifyJob(next);
+            tell(
+              `正在校验恢复点（已核对 ${next.checked ?? 0} 项，已修复 ${next.repairs} 项）…`,
+            );
+          } else {
+            setVerifyJob(undefined);
+            tell(
+              next.status === "cancelled"
+                ? "已取消恢复点校验。"
+                : next.valid
+                  ? `恢复点校验通过，已修复 ${next.repairs} 项。`
+                  : "校验未通过。请核对存储连接并使用独立备份修复。",
+            );
+            reload();
+          }
+        })
+        .catch(() => {
+          if (!stop.signal.aborted) {
+            setVerifyJob(undefined);
+            tell("暂无法查询校验任务状态，请稍后刷新恢复点核对。");
+          }
+        });
+    }, 2000);
+    return () => {
+      stop.abort();
+      window.clearInterval(timer);
+    };
+  }, [verifyJob?.pending, verifyJob?.jobId]);
   useEffect(() => {
     const stop = new AbortController();
     list(undefined);
@@ -519,12 +567,19 @@ export function History({
                   </div>
                   {!dream && (
                     <Button
-                      disabled={busy}
+                      disabled={busy || Boolean(verifyJob?.pending)}
                       onClick={() =>
                         action(async () => {
-                          const r = await rpc<{ valid: boolean; repairs: number }>("verifyPoint", {
+                          const r = await rpc<VerifyReply>("verifyPoint", {
                             point: p.id,
                           });
+                          if (r.pending && r.jobId) {
+                            setVerifyJob({ ...r, point: p.id });
+                            tell(
+                              `校验任务已入队（已核对 ${r.checked ?? 0} 项，已修复 ${r.repairs} 项），正在后台继续…`,
+                            );
+                            return;
+                          }
                           tell(
                             r.valid
                               ? `恢复点校验通过，已修复 ${r.repairs} 项。`
@@ -535,6 +590,22 @@ export function History({
                       }
                     >
                       校验与修复
+                    </Button>
+                  )}
+                  {!dream && verifyJob?.pending && verifyJob.point === p.id && verifyJob.jobId && (
+                    <Button
+                      disabled={busy}
+                      onClick={() =>
+                        action(async () => {
+                          const jobId = verifyJob.jobId;
+                          await rpc("cancelVerifyPoint", { jobId });
+                          setVerifyJob(undefined);
+                          tell("已请求取消校验任务。");
+                          reload();
+                        })
+                      }
+                    >
+                      取消校验
                     </Button>
                   )}
                   {!dream && !p.guard && (

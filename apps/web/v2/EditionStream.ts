@@ -44,7 +44,7 @@ export function listenEditions(items: Subscriber[]) {
       const socket = new WebSocket(url);
       current = socket;
       socket.onopen = () => {
-        if (!closed) socket.send(result.ticket);
+        if (!closed && current === socket) socket.send(result.ticket);
       };
       socket.onmessage = (message) => {
         if (closed || socket !== current) return;
@@ -79,7 +79,9 @@ export function listenEditions(items: Subscriber[]) {
         }
       };
       socket.onclose = () => {
-        if (current === socket) retry();
+        if (current !== socket) return;
+        current = undefined;
+        retry();
       };
     } catch {
       retry();
@@ -112,7 +114,13 @@ function refresh() {
   });
 }
 export function watchEdition(binding: Binding, receive: Subscriber["receive"]) {
-  const subscriber = { binding, receive };
+  const subscriber: Subscriber = {
+    binding,
+    receive(event) {
+      // A sibling may close this dream while dispatching the same batch.
+      if (clients.has(subscriber)) receive(event);
+    },
+  };
   if (!clients.size) window.addEventListener("hotel-connection", refresh);
   clients.add(subscriber);
   refresh();

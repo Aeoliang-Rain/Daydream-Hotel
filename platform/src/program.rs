@@ -328,7 +328,7 @@ impl Package {
             require(
                 name(key)
                     && matches!(layer.role.as_str(), "frontend" | "local" | "cloud")
-                    && (layer.secure.is_empty() || (layer.role == "frontend"
+                    && (layer.secure.is_empty() || (layer.role == "local"
                         && options(&layer.secure, &["read", "send", "media", "members"])
                         && layer.secure.iter().any(|s| matches!(s.as_str(), "read" | "send"))
                         && (!layer.secure.iter().any(|s| s=="members") || layer.secure.iter().any(|s| s=="send"))))
@@ -361,7 +361,7 @@ impl Package {
                 let dest = self.layers.get(target).ok_or(Fault(400, "MISSING_LAYER"))?;
                 if !matches!(
                     (layer.role.as_str(), dest.role.as_str()),
-                    ("frontend", "local" | "cloud") | ("local", "cloud")
+                    ("frontend", "local") | ("local", "cloud")
                 ) || version != &dest.interface
                 {
                     return Err(Fault(400, "LAYER_DEPENDENCY_DENIED"));
@@ -427,10 +427,16 @@ impl Package {
                     .iter()
                     .find(|a| &a.name == operation)
                     .ok_or(MISSING)?;
+                let reachable = layer.requires.contains_key(&action.layer)
+                    || layer.requires.keys().any(|mid| {
+                        self.layers.get(mid).is_some_and(|m| {
+                            m.role == "local" && m.requires.contains_key(&action.layer)
+                        })
+                    });
                 require(
                     layer.role == "frontend"
                         && action.audience.iter().any(|n| n == "ui")
-                        && layer.requires.contains_key(&action.layer),
+                        && reachable,
                 )?;
             }
         }
@@ -438,6 +444,26 @@ impl Package {
         for r in &self.resources {
             require(ids.insert(&r.id))?;
             r.validate(count("cloud") > 0)?;
+        }
+        let has_local = count("local") >= 1;
+        let needs_permission = count("cloud") > 0
+            || !self.resources.is_empty()
+            || !self.connections.is_empty()
+            || !self.notifications.is_empty()
+            || !self.clipboard.is_empty()
+            || !self.members.is_empty()
+            || !self.location.is_empty()
+            || !self.capture.is_empty()
+            || !self.background.is_empty()
+            || !self.requirements.required.is_empty()
+            || !self.requirements.optional.is_empty()
+            || self
+                .layers
+                .values()
+                .any(|l| !l.secure.is_empty() || !l.imports.is_empty())
+            || self.actions.iter().any(|a| a.permission != "navigate");
+        if needs_permission && !has_local {
+            return Err(Fault(400, "LOCAL_BACKEND_REQUIRED"));
         }
         Ok(())
     }
@@ -602,9 +628,13 @@ mod tests {
         assert_eq!(check(&m).unwrap_err().1, "LAYER_DIGEST_MISMATCH");
     }
     #[test]
-    fn frontend_only_project_requires_owner_storage_without_compute() {
-        let package=compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
-        assert_eq!(features(&package), vec!["localState"]);
+    fn owner_storage_project_requires_local_backend() {
+        let mut package = compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
+        assert_eq!(features(&package), vec!["localCompute", "localState"]);
+        package["layers"].as_object_mut().unwrap().remove("bridge");
+        package["layers"]["main"]["requires"] = json!({});
+        package["layers"]["large"]["requires"] = json!({});
+        assert_eq!(check(&package).unwrap_err().1, "LOCAL_BACKEND_REQUIRED");
     }
     #[test]
     fn window_rules_are_restrictions_by_host_and_shape() {
@@ -631,10 +661,16 @@ mod tests {
         m["layers"]["main"]["body"] = json!("YQ");
         assert_eq!(check(&m).unwrap_err().1, "LAYER_DIGEST_MISMATCH");
         let mut m = example();
+        let mut local = m["layers"]["main"].clone();
+        local["role"] = json!("local");
+        local["requires"] = json!({"service":1});
         let mut cloud = m["layers"]["main"].clone();
         cloud["role"] = json!("cloud");
         m["layers"]["service"] = cloud;
         m["layers"]["main"]["requires"] = json!({"service":1});
+        assert_eq!(check(&m).unwrap_err().1, "LAYER_DEPENDENCY_DENIED");
+        m["layers"]["bridge"] = local;
+        m["layers"]["main"]["requires"] = json!({"bridge":1});
         check(&m).unwrap();
         let client = for_client(m.clone()).unwrap();
         assert!(client["layers"]["service"].get("body").is_none());
@@ -649,14 +685,30 @@ mod tests {
         m["layers"]["service"]["requires"] = json!({"main":1});
         assert!(check(&m).is_err());
         m["layers"]["service"]["requires"] = json!({});
-        m["layers"]["main"]["requires"] = json!({"service":2});
+        m["layers"]["main"]["requires"] = json!({"bridge":2});
         assert!(check(&m).is_err());
         m["layers"]["main"]["requires"] = json!({"no_handler":1});
         assert!(check(&m).is_err());
     }
     #[test]
+    fn zero_permission_proxy_rejects_missing_local_and_frontend_secure() {
+        let mut m = example();
+        m["layers"]["main"]["secure"] = json!(["read"]);
+        assert!(check(&m).is_err());
+        let mut m = example();
+        m["connections"] = json!([{"id":"api","protocol":"request","method":"GET","purpose":"读取公开天气信息","url":"https://example.test/api","layers":["main"],"providers":["developer"],"data":["公开编号"]}]);
+        assert_eq!(check(&m).unwrap_err().1, "LOCAL_BACKEND_REQUIRED");
+        let mut m = example();
+        m["requirements"]["required"] = json!(["fileRead"]);
+        assert_eq!(check(&m).unwrap_err().1, "LOCAL_BACKEND_REQUIRED");
+    }
+    #[test]
     fn description_and_encryption_are_independent() {
         let mut m = example();
+        let mut bridge = m["layers"]["main"].clone();
+        bridge["role"] = json!("local");
+        m["layers"]["bridge"] = bridge;
+        m["layers"]["main"]["requires"] = json!({"bridge":1});
         for (location, kind) in [
             ("local", "database"),
             ("local", "folder"),

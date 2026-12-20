@@ -15,7 +15,7 @@ assert options in ([], ["--emulator"])
 emulator = bool(options)
 abi = "x86_64" if emulator else "arm64-v8a"
 assert product in ("traveler", "admin")
-assert version in ("0.2.1", "0.2.1-preview")
+assert version in ("0.3.0", "0.3.0-preview")
 preview = version.endswith("-preview")
 package = "top.aeoliang.hotel" + (".admin" if product == "admin" else "") + (".preview" if preview else "")
 label = ("白日梦酒店后台" if product == "admin" else "白日梦酒店") + (" Preview" if preview else "")
@@ -37,7 +37,7 @@ aapt = executable(tools, "aapt2")
 inspect = executable(tools, "aapt")
 align = executable(tools, "zipalign")
 app_sources = source / "java/org/daydream/nativeapp"
-activities = {"HotelActivity": "true", "ApprovalActivity": "false", "LoginActivity": "false"}
+activities = {"HotelActivity": "true", "ApprovalActivity": "false", "LoginActivity": "false", "LocalConsentActivity": "false"}
 namespace = "org.daydream.nativeapp."
 ns = "{http://schemas.android.com/apk/res/android}"
 ET.register_namespace("android", ns[1:-1])

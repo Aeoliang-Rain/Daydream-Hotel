@@ -73,7 +73,7 @@ describe("client pairing guidance", () => {
         if (host === "android" && product === "studio") continue;
         for (const step of [-1, 0, 1, 2]) {
           const windows = host === "windows";
-          const prose = guidance(product, "0.2.1-preview", step, windows, "51413", windows);
+          const prose = guidance(product, "0.3.0-preview", step, windows, "51413", windows);
           const agent = windows && product === "traveler";
           const compile = windows && product === "studio";
           expect(prose.includes("daydream-agent")).toBe(agent);
@@ -92,18 +92,18 @@ describe("client pairing guidance", () => {
     }
   });
   it("prints only this native traveler port, including a reminder to recheck it", () => {
-    const text = guidance("traveler", "0.2.1-preview", 0, true, "51413");
+    const text = guidance("traveler", "0.3.0-preview", 0, true, "51413");
     expect(text).toContain("本机端口为 51413");
     expect(text).toContain("重启后");
     expect(text).toContain("配对编号末八位");
     expect(text).not.toMatch(/dhr1_|https?:|127\.0\.0\.1/i);
     for (const product of ["studio", "admin", "traveler"] as const) {
-      expect(guidance(product, "0.2.1-preview", 1, product !== "traveler", "51413")).not.toContain(
+      expect(guidance(product, "0.3.0-preview", 1, product !== "traveler", "51413")).not.toContain(
         "51413",
       );
     }
     for (const port of ["", "0", "65536", "1234/path", "localhost:51413", "5543\nBearer secret"]) {
-      expect(guidance("traveler", "0.2.1", 0, true, port)).not.toContain("本机端口为");
+      expect(guidance("traveler", "0.3.0", 0, true, port)).not.toContain("本机端口为");
     }
   });
 });

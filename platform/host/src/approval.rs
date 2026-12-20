@@ -227,6 +227,10 @@ pub(super) async fn present(
         channel,
         until: now + Duration::from_secs(ttl),
     });
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("promptId".to_owned(), json!(id));
+        obj.insert("fallbackPollSupported".to_owned(), json!(true));
+    }
     Ok(())
 }
 

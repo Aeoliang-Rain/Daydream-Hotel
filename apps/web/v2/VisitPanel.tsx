@@ -69,7 +69,7 @@ export function VisitPanel({ account }: { account: Account }) {
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许">
       <h3>本次登录的自动允许</h3>
-      <p>仅免除已有权限范围内的重复询问。系统权限仍需单独确认。</p>
+      <p>与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 / 自定义）。仅显示当前状态，修改或撤销需经更高层级管理界面确认，系统权限仍需单独确认。</p>
       {choices &&
         (tool ? (
           <p>

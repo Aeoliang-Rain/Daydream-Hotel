@@ -358,7 +358,11 @@ impl Object<'_> {
             return Ok(self.owner);
         }
         Ok(t.query_opt("SELECT admission FROM encrypted_recipient WHERE owner=$1 AND object_id=$2 AND item=$3
-        AND actor=$4 AND ($5>boundary OR history='history' OR (history='current' AND snapshot=$6)) FOR SHARE",
+        AND actor=$4 AND ($5>boundary OR (history='current' AND snapshot=$6)
+          OR (history='history' AND ((history_from_ms IS NULL AND history_until_ms IS NULL)
+            OR EXISTS(SELECT 1 FROM encrypted_edition e WHERE e.version=$6
+              AND e.created>=to_timestamp(history_from_ms::double precision/1000)
+              AND e.created<to_timestamp(history_until_ms::double precision/1000))))) FOR SHARE",
         &[&self.owner,&self.object,&self.item,&user,&version.number,&version.id]).await?.ok_or(DENIED)?.get(0))
     }
     async fn read(
@@ -413,7 +417,18 @@ impl Object<'_> {
     async fn manage(&self, t: &Transaction<'_>, op: &Value, version: &Version) -> Res<Value> {
         // A stolen bearer alone cannot add recipients to future device writes.
         let current = version.id;
-        let task = json!({"counter":version.acl_revision.to_string(),"epoch":self.epoch.to_string(),"member":op["member"],"history":op["history"]});
+        let mut task = json!({"counter":version.acl_revision.to_string(),"epoch":self.epoch.to_string(),"member":op["member"],"history":op["history"]});
+        let (from, until) = if let Some(range) = op.get("historyWindow") {
+            let [from, until]: [i64; 2] = serde_json::from_value(range.clone()).map_err(|_| INVALID)?;
+            if op["history"] != "history" || from < 0 || from >= until || until > 253_402_300_800_000 {
+                return Err(INVALID);
+            }
+            // A window can neither be added nor removed after device confirmation.
+            task["historyWindow"] = range.clone();
+            (Some(from), Some(until))
+        } else {
+            (None, None)
+        };
         let issuer = self.device(t, self.device, self.owner).await?;
         version
             .value
@@ -444,11 +459,11 @@ impl Object<'_> {
             if n >= 31 {
                 return Err(Fault(409, "ROSTER_LIMIT"));
             }
-            t.execute("INSERT INTO encrypted_recipient(owner,object_id,item,actor,history,snapshot,boundary) VALUES($1,$2,$3,$4,$5,$6,
-        (SELECT max(change_id) FROM encrypted_edition WHERE owner=$1 AND object_id=$2 AND item=$3))",
-        &[&self.owner,&self.object,&self.item,&actor,&history,&current]).await?;
+            t.execute("INSERT INTO encrypted_recipient(owner,object_id,item,actor,history,snapshot,boundary,history_from_ms,history_until_ms) VALUES($1,$2,$3,$4,$5,$6,
+        (SELECT max(change_id) FROM encrypted_edition WHERE owner=$1 AND object_id=$2 AND item=$3),$7,$8)",
+        &[&self.owner,&self.object,&self.item,&actor,&history,&current,&from,&until]).await?;
         }
-        t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'encryptedAccess',$2)",&[&self.owner,&json!({"object":self.object,"item":self.item,"member":op["member"],"history":history})]).await?;
+        t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'encryptedAccess',$2)",&[&self.owner,&json!({"object":self.object,"item":self.item,"member":op["member"],"history":history,"historyWindow":op["historyWindow"]})]).await?;
         Ok(json!({"changed":true}))
     }
     async fn delete(&self, t: &Transaction<'_>, revision: i64) -> Res<Value> {

@@ -7,7 +7,7 @@
       "version": "0.1.0",
       "interface": 1,
       "requires": {
-        "issuer": 1
+        "bridge": 1
       },
       "entry": "frontend/main.ts",
       "allow": [
@@ -20,6 +20,15 @@
       "interface": 1,
       "requires": {},
       "entry": "cloud/points.wasm"
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "issuer": 1
+      },
+      "entry": "local/bridge.js"
     }
   },
   "actions": [

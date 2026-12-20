@@ -257,6 +257,7 @@ pub(crate) async fn preferences(
     uid: Uuid,
     cmd: &str,
     data: &Value,
+    master_key: Option<&[u8; 32]>,
 ) -> Res<Value> {
     if cmd == "forgetPrivacy" {
         let object = id(data, "object")?;
@@ -272,12 +273,53 @@ pub(crate) async fn preferences(
             &[&uid, &object],
         )
         .await?;
-        return Ok(json!({"cleared":true}));
+        let key_version = if let Some(key) = master_key {
+            Some(crate::mls::rotate_sync_key(t, key, uid, object).await?)
+        } else {
+            t.execute(
+                "UPDATE sync_object_key SET revoked_at=clock_timestamp()
+                 WHERE actor=$1 AND object_id=$2 AND revoked_at IS NULL",
+                &[&uid, &object],
+            )
+            .await?;
+            None
+        };
+        return Ok(json!({"cleared":true,"discardSyncKey":true,"syncKeyVersion":key_version}));
     }
-    let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated)
+    let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated,'package',p.package,'localDigest',p.local_digest)
         FROM cloud_preference p JOIN cloud_object o ON o.object_id=p.object_id JOIN dream d ON d.id=o.dream CROSS JOIN hotel_instance h
         WHERE p.actor=$1 AND p.epoch=h.epoch AND p.revision=o.revision ORDER BY updated DESC LIMIT 500",&[&uid]).await?;
     Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()))
+}
+/// Read-only status poll used by external browser fallback wait panels.
+/// Never returns protected data contents or grants new permissions.
+pub(crate) async fn check_prompt(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    data: &Value,
+) -> Res<Value> {
+    let prompt = id(data, "prompt")?;
+    let row = t
+        .query_opt(
+            "SELECT p.choice, p.used, p.expires>clock_timestamp(), extract(epoch from p.expires)::bigint
+             FROM cloud_prompt p JOIN cloud_run r ON r.id=p.run
+             WHERE p.id=$1 AND r.actor=$2",
+            &[&prompt, &uid],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(json!({"state":"expired"}));
+    };
+    let choice: Option<String> = row.get(0);
+    let alive: bool = row.get(2);
+    let expires: i64 = row.get(3);
+    let state = match choice.as_deref() {
+        Some("cancel") => "cancelled",
+        Some("once" | "running" | "remember") => "approved",
+        None if alive => "pending",
+        _ => "expired",
+    };
+    Ok(json!({"state":state,"choice":choice,"expires":expires}))
 }
 pub(crate) async fn run(
     t: &Transaction<'_>,
@@ -352,6 +394,12 @@ pub(crate) async fn run(
     } else {
         (String::new(), None)
     };
+    let local_layer = m["layers"]
+        .as_object()
+        .and_then(|o| o.iter().find(|(_, l)| l["role"] == "local"));
+    let local_digest = local_layer
+        .and_then(|(_, l)| l["sha256"].as_str())
+        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?;
     let login_allowed = interactive.is_some() && login_allowed && auth["visit"] == session;
     if cmd == "startPrivacyRun" {
         let source = if tool_label.is_some() {
@@ -482,11 +530,32 @@ pub(crate) async fn run(
             sess.origin,
             sess.client,
             source,
-            frontend["sha256"]
+            frontend["sha256"],
+            local_digest
         ]));
         let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
-        let permanent=t.query_opt("SELECT trust FROM cloud_preference WHERE actor=$1 AND object_id=$2 AND epoch=$3 AND revision=$4 FOR SHARE",&[&uid,&object,&epoch,&revision]).await?.map(|r|r.get::<_,String>(0));
-        let remembered = permanent.as_deref() == Some(&trust)
+        let permanent = t
+            .query_opt(
+                "SELECT trust,package,local_digest FROM cloud_preference WHERE actor=$1 AND object_id=$2 AND epoch=$3 AND revision=$4 FOR SHARE",
+                &[&uid, &object, &epoch, &revision],
+            )
+            .await?
+            .map(|r| {
+                (
+                    r.get::<_, String>(0),
+                    r.get::<_, Option<String>>(1),
+                    r.get::<_, Option<String>>(2),
+                )
+            });
+        let upgraded = permanent
+            .as_ref()
+            .is_some_and(|(_, saved_pkg, _)| saved_pkg.as_deref() != Some(package));
+        let permanent_matches = permanent.as_ref().is_some_and(|(saved_trust, saved_pkg, saved_local)| {
+            saved_trust == &trust
+                && saved_pkg.as_deref() == Some(package)
+                && saved_local.as_deref() == Some(local_digest)
+        });
+        let remembered = permanent_matches
             || t.query_opt(
                 "SELECT 1 FROM cloud_run_preference WHERE run=$1 AND object_id=$2 AND revision=$3",
                 &[&run, &object, &revision],
@@ -548,7 +617,8 @@ pub(crate) async fn run(
                     .get(0);
                 let mut display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
                    "client":format!("{} · {}",if sess.web{"酒店 Web 客户端后端"}else{"酒店原生客户端后端"},sess.client),
-                   "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"trustChanged":permanent.is_some(),
+                   "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"localDigest":local_digest,
+                   "upgraded":upgraded,"trustChanged":permanent.is_some(),
                    "other":source!=m["defaultFrontend"],"clientVerified":false});
                 if let Some(action) = &own {
                     display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
@@ -569,8 +639,12 @@ pub(crate) async fn run(
                     t.execute("INSERT INTO cloud_run_preference VALUES($1,$2,$3) ON CONFLICT(run,object_id) DO UPDATE SET revision=excluded.revision",&[&run,&object,&revision]).await?;
                 }
                 Some("remember") => {
-                    t.execute("INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch) VALUES($1,$2,$3,$4,$5)
-                     ON CONFLICT(actor,object_id) DO UPDATE SET revision=excluded.revision,trust=excluded.trust,epoch=excluded.epoch,updated=now()",&[&uid,&object,&revision,&trust,&epoch]).await?;
+                    t.execute(
+                        "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch,package,local_digest) VALUES($1,$2,$3,$4,$5,$6,$7)
+                         ON CONFLICT(actor,object_id) DO UPDATE SET revision=excluded.revision,trust=excluded.trust,epoch=excluded.epoch,package=excluded.package,local_digest=excluded.local_digest,updated=now()",
+                        &[&uid, &object, &revision, &trust, &epoch, &package, &local_digest],
+                    )
+                    .await?;
                 }
                 _ => return Err(Fault(403, "PRIVACY_CANCELLED")),
             }

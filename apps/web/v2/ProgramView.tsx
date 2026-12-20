@@ -51,6 +51,7 @@ import { useSecureDialog } from "./SecurePanel";
 import { processStep } from "./ServiceBridge";
 import { labels } from "./ShelfCompatibility";
 import { withTemporaryFile } from "./TemporaryFile";
+import { restartWithDraft } from "./UpdateDraft";
 import { windowsClient } from "./connection";
 import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
 import { environment } from "./environment";
@@ -504,7 +505,6 @@ export function ProgramView({
     let running = false;
     let dirty = false;
     let forced: number | undefined;
-    let renewing = false;
     let subscribed = false;
     const background = backgroundBridge(program, selected, {
       platform: hostPlatform,
@@ -580,15 +580,16 @@ export function ProgramView({
     };
     document.addEventListener("visibilitychange", lifecycle);
     window.addEventListener("hotel-connection", lost);
-    let authorDraft: string | undefined;
+    let finishing: Promise<string | undefined> | undefined;
+    const reopen = restartWithDraft({
+      live: () => live,
+      input: () => input.current?.value,
+      renew: (draft) => actions.current.renew(draft),
+      failed: () => say("新版尚未就绪。请核对权限后重试，当前草稿仍在本窗口。"),
+    });
     restart.current = () => {
-      if (!live || renewing) return;
       window.clearTimeout(forced);
-      renewing = true;
-      void actions.current.renew(input.current?.value || authorDraft).catch(() => {
-        renewing = false;
-        if (live) say("新版尚未就绪。请核对权限后重试，当前草稿仍在本窗口。");
-      });
+      void reopen(finishing);
     };
     function end() {
       if (!live) return;
@@ -608,7 +609,7 @@ export function ProgramView({
       wait(false);
       // No new business commands. Give a subscribed idle frontend a
       // bounded opportunity to return plain text to the host, never a call.
-      const finishing =
+      finishing =
         subscribed && !running
           ? frontend
               .run(
@@ -627,7 +628,8 @@ export function ProgramView({
                   typeof result?.draft === "string" &&
                   result.draft.length <= 8000
                 )
-                  authorDraft = result.draft;
+                  return result.draft;
+                return undefined;
               })
           : undefined;
       if (finishing) void finishing.catch(() => {}).finally(dispose);
@@ -792,6 +794,31 @@ export function ProgramView({
       if (!call || (!opening && !fits())) return;
       privateSession.current = true;
       if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
+      const hasLocalLayer = Object.values(program.layers).some((l) => l.role === "local");
+      const isHostPermissionCall =
+        call.name.startsWith("background.") ||
+        call.name.startsWith("compute.") ||
+        call.name.startsWith("dream.") ||
+        call.name.startsWith("capture.") ||
+        call.name.startsWith("location.") ||
+        call.name.startsWith("members.") ||
+        call.name.startsWith("clipboard.") ||
+        call.name.startsWith("notifications.") ||
+        call.name.startsWith("net.") ||
+        call.name === "env.getLimits" ||
+        call.name === "records.request" ||
+        call.name === "content.request" ||
+        call.name.startsWith("secure.");
+      if (isHostPermissionCall && !hasLocalLayer) {
+        const out = (await frontend.run("receive", [
+          { name: call.name, value: { error: "LOCAL_BACKEND_REQUIRED" } },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!out || out.call) throw Error("INVALID_OUTPUT");
+        if (out.state !== undefined) state = out.state;
+        return;
+      }
       if (call.name.startsWith("background.")) {
         let value: unknown;
         try {

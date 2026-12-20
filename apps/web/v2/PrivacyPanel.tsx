@@ -27,7 +27,11 @@ function Preferences({ local }: { local: boolean }) {
         if (local) await rpc("forgetLocalPrivacy", { object });
         else await service.forget(object);
         list((current) => current?.filter((x) => x.object !== object));
-        report("已清除。若本次登录或前端运行仍有授权，会在其结束后恢复提醒。");
+        report(
+          local
+            ? "已清除。若本次登录或前端运行仍有授权，会在其结束后恢复提醒。"
+            : "已清除并通知酒店轮换同步密钥。本地同步密钥将在退出或重新核验时丢弃，已有资料保留。",
+        );
         return;
       }
       list(local ? await rpc<Preference[]>("localPrivacyPreferences") : await service.list());
@@ -80,24 +84,64 @@ export function PrivacyPanel() {
     </section>
   );
 }
-export type PendingApproval = { url?: string; cancel: () => void };
+export type PendingApproval = { url?: string; promptId?: string; cancel: () => void };
 export function Pending({ value }: { value: PendingApproval }) {
+  const [statusNote, setStatusNote] = useState("");
+  const [checking, setChecking] = useState(false);
+  async function copyLink() {
+    if (!value.url) return;
+    try {
+      await navigator.clipboard.writeText(value.url);
+      setStatusNote("已复制确认链接。");
+    } catch {
+      setStatusNote("无法自动复制，请长按或手动打开确认链接。");
+    }
+  }
+  async function checkStatus() {
+    if (!value.promptId || checking) return;
+    setChecking(true);
+    try {
+      const r = await rpc<{ state: string }>("checkPrivacyPrompt", { prompt: value.promptId });
+      setStatusNote(
+        r.state === "approved"
+          ? "已收到确认结果，正在继续读取…"
+          : r.state === "cancelled"
+            ? "本次操作已取消。"
+            : r.state === "expired"
+              ? "确认已过期，请重新发起。"
+              : "尚未收到确认结果，请先在独立浏览器页完成确认。",
+      );
+    } catch {
+      setStatusNote("暂无法核验确认状态，请稍后再试。");
+    } finally {
+      setChecking(false);
+    }
+  }
   return (
     <section aria-label="等待酒店授权" className="stack">
-      <output>请到酒店的独立授权页核对本次读取。</output>
+      <output>请在酒店独立授权页核对本次读取（单次 / 单运行 / 永久）。</output>
       <div className="row">
         {value.url && (
-          <a
-            href={value.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            referrerPolicy="no-referrer"
-          >
-            打开酒店授权页
-          </a>
+          <>
+            <a
+              href={value.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              referrerPolicy="no-referrer"
+            >
+              重新打开确认链接
+            </a>
+            <Button onClick={() => void copyLink()}>复制确认链接</Button>
+          </>
+        )}
+        {value.promptId && (
+          <Button disabled={checking} onClick={() => void checkStatus()}>
+            已在浏览器确认？点此核验状态
+          </Button>
         )}
         <Button onClick={value.cancel}>取消本次读取</Button>
       </div>
+      {statusNote && <output>{statusNote}</output>}
     </section>
   );
 }
@@ -109,8 +153,12 @@ function objectRequest(op: Record<string, unknown>) {
     typeof s === "string" &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
   if (!id(object)) throw Error("INVALID_OBJECT");
-  if (kind === "get" && (revision === undefined || id(revision)))
-    return { kind, object, revision } as const;
+  if (
+    kind === "get" &&
+    (revision === undefined || id(revision)) &&
+    (op.ownerMember === undefined || id(op.ownerMember))
+  )
+    return { kind, object, revision, ownerMember: op.ownerMember } as const;
   if (kind === "put" && value !== undefined && (parent == null || id(parent)))
     return { kind, object, parent: parent ?? null, value } as const;
   throw Error("INVALID_OBJECT");
@@ -198,7 +246,7 @@ export function resourceAccess(
         throw Error("PRIVACY_LOGIN_REQUIRED");
     }
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
-    publish({ url: native ? undefined : prompt.url, cancel: closeRequest });
+    publish({ url: native ? undefined : prompt.url, promptId: prompt.id, cancel: closeRequest });
   }
   function closeRequest() {
     abort.abort();
@@ -239,11 +287,13 @@ export function resourceAccess(
           (item.location === "cloud" ||
             operation.kind === "pick" ||
             operation.kind === "preview")) ||
+          operation.kind === "membership" ||
           operation.kind === "share" ||
           operation.kind === "remove");
       if (item.location === "local") {
         if (item.verification && !native) throw Error("VAULT_UNAVAILABLE");
         if (item.verification && !gesture) throw Error("VAULT_LOCKED");
+        if (operation.ownerMember !== undefined) throw Error("INVALID_OBJECT");
         const invoke = (id: string, args: unknown) =>
           local(id, args, Boolean(item.verification && gesture));
         if (!native || program.requirements.localState === item.id) throw Error("OPERATION_DENIED");
@@ -292,7 +342,7 @@ export function resourceAccess(
           const api = storage.cloud(session);
           return op.kind === "put"
             ? await api.put(item, op.object, op.value, op.parent)
-            : await api.get(item, op.object, op.revision);
+            : await api.get(item, op.object, op.revision, op.ownerMember);
         }
         if (item.kind === "folder" && operation.command === "fileShare") {
           await confirmAttachment(

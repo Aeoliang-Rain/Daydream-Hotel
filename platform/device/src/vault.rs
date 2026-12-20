@@ -1,5 +1,10 @@
 //! Only the trusted host loads this module. The SDK transports references, never this object.
 use super::*;
+use super::mls::{MlsDevice, MlsMemberIdentity, MAX_SNAPSHOT_BYTES};
+use super::password_wrap::{
+    PasswordWrapScope, PasswordWrappedKey,
+    wrap_key_with_password, unwrap_key_with_password,
+};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -14,6 +19,9 @@ const DOMAIN: &[u8] = b"daydream-device-store-v1\0";
 const MAX_KEYS: usize = 1024;
 const MAX_CHAINS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MLS_TAG: &[u8; 8] = b"DDMLS001";
+const MLS_HEADER: usize = MLS_TAG.len() + 4;
+const MAX_RECORD: usize = MAX_BYTES + MLS_HEADER + MAX_SNAPSHOT_BYTES + 28;
 
 fn parse<T: DeserializeOwned>(s: &str) -> Result<T> {
     require(s.len() <= 65536, Error::Invalid)?;
@@ -82,6 +90,7 @@ struct Challenge {
 #[wasm_bindgen]
 pub struct DeviceVault {
     pub(super) identity: Identity,
+    mls: MlsDevice,
     mail: mail::Mail,
     keys: OneTimeKeys,
     last_prekey: u32,
@@ -93,7 +102,7 @@ pub struct DeviceVault {
 impl DeviceVault {
     #[wasm_bindgen(constructor)]
     pub fn new(instance: &str, user: &str, device: &str) -> Result<DeviceVault> {
-        Ok(Self::init(Identity::generate(instance, user, device)?))
+        Self::init(Identity::generate(instance, user, device)?)
     }
     #[wasm_bindgen(js_name=publicIdentity)]
     pub fn public_identity(&self) -> Result<String> {
@@ -228,7 +237,17 @@ impl DeviceVault {
     // each vault and its outbox together before it releases any ciphertext.
     pub fn protect(&self, mut wrapping: Vec<u8>) -> Result<Vec<u8>> {
         let cipher = storage_cipher(&mut wrapping)?;
-        let mut buf = Zeroizing::new(Vec::with_capacity(self.length()?));
+        let snapshot = self.mls.export_snapshot()?;
+        require(
+            !snapshot.is_empty() && snapshot.len() <= MAX_SNAPSHOT_BYTES,
+            Error::Invalid,
+        )?;
+        let legacy = self.length()?;
+        let total = legacy
+            .checked_add(MLS_HEADER)
+            .and_then(|n| n.checked_add(snapshot.len()))
+            .ok_or(Error::Invalid)?;
+        let mut buf = Zeroizing::new(Vec::with_capacity(total));
         buf.extend_from_slice(self.identity.sign.as_ref());
         buf.extend_from_slice(self.identity.dh.as_ref());
         buf.extend(self.last_prekey.to_be_bytes());
@@ -243,6 +262,15 @@ impl DeviceVault {
             }
         }
         self.mail.store(&mut buf);
+        require(buf.len() <= MAX_BYTES, Error::Invalid)?;
+        buf.extend_from_slice(MLS_TAG);
+        buf.extend_from_slice(
+            &u32::try_from(snapshot.len())
+                .map_err(|_| Error::Invalid)?
+                .to_be_bytes(),
+        );
+        buf.extend_from_slice(snapshot.as_bytes());
+        require(buf.len() <= MAX_RECORD - 28, Error::Invalid)?;
         let nonce = *random::<12>()?;
         let mut out = nonce.to_vec();
         out.extend(
@@ -267,7 +295,7 @@ impl DeviceVault {
         let expected: Device = parse(public_identity)?;
         expected.active()?;
         require(
-            (28..=MAX_BYTES + 28).contains(&record.len()),
+            (28..=MAX_RECORD).contains(&record.len()),
             Error::Invalid,
         )?;
         let (nonce, sealed) = record.split_at(12);
@@ -292,7 +320,7 @@ impl DeviceVault {
             r.key()?,
         )?;
         require(expected == identity.device, Error::Integrity)?;
-        let mut vault = Self::init(identity);
+        let mut vault = Self::init(identity)?;
         vault.last_prekey = r.num()?;
         vault.keys.0 = r.map(MAX_KEYS, 1..=vault.last_prekey)?;
         for chains in [&mut vault.outgoing, &mut vault.incoming] {
@@ -308,20 +336,51 @@ impl DeviceVault {
         if !r.0.is_empty() {
             vault.mail = mail::Mail::load(&mut r)?;
         }
+        let legacy_len = bytes.len()
+            .checked_sub(r.0.len())
+            .ok_or(Error::Invalid)?;
+        require(legacy_len <= MAX_BYTES, Error::Invalid)?;
+        if !r.0.is_empty() {
+            require(r.take::<8>()? == *MLS_TAG, Error::Invalid)?;
+            let len = usize::try_from(r.num()?).map_err(|_| Error::Invalid)?;
+            require(
+                (1..=MAX_SNAPSHOT_BYTES).contains(&len) && r.0.len() == len,
+                Error::Invalid,
+            )?;
+            let snapshot = std::str::from_utf8(r.0).map_err(|_| Error::Invalid)?;
+            let mls = MlsDevice::import_snapshot(snapshot)?;
+            let owner = &vault.identity.device;
+            let identity = mls.identity();
+            require(
+                identity.instance_id == owner.instance_id
+                    && identity.user_id == owner.user_id
+                    && identity.device_id == owner.device_id,
+                Error::Integrity,
+            )?;
+            vault.mls = mls;
+            r.0 = &[];
+        }
         require(r.0.is_empty(), Error::Invalid)?;
         Ok(vault)
     }
 }
 impl DeviceVault {
-    fn init(identity: Identity) -> Self {
-        Self {
+    fn init(identity: Identity) -> Result<Self> {
+        let owner = &identity.device;
+        let mls = MlsDevice::generate(
+            &owner.instance_id,
+            &owner.user_id,
+            &owner.device_id,
+        )?;
+        Ok(Self {
             identity,
+            mls,
             mail: mail::Mail::default(),
             keys: OneTimeKeys::default(),
             last_prekey: 0,
             outgoing: BTreeMap::new(),
             incoming: BTreeMap::new(),
-        }
+        })
     }
     fn length(&self) -> Result<usize> {
         let mut n = 80 + 36 * self.keys.0.len() + self.mail.size();
@@ -373,5 +432,278 @@ impl Reader<'_> {
             )?;
         }
         Ok(out)
+    }
+}
+
+fn mls_gid(encoded: &str) -> Result<Vec<u8>> {
+    require(!encoded.is_empty() && encoded.len() <= 172, Error::Invalid)?;
+
+    let gid = STANDARD.decode(encoded).map_err(|_| Error::Invalid)?;
+
+    require(
+        !gid.is_empty() && gid.len() <= 128 && encode(&gid) == encoded,
+        Error::Invalid,
+    )?;
+
+    Ok(gid)
+}
+
+impl DeviceVault {
+    fn password_scope(&self, scope: &str) -> Result<PasswordWrapScope> {
+        let scope: PasswordWrapScope = parse(scope)?;
+        let owner = &self.identity.device;
+
+        require(
+            scope.instance_id == owner.instance_id
+                && scope.user_id == owner.user_id,
+            Error::Untrusted,
+        )?;
+
+        Ok(scope)
+    }
+
+    fn check_pending_output(
+        &self,
+        gid: &[u8],
+        commit_b64: &str,
+    ) -> Result<()> {
+        require(
+            self.mls.pending_bundle(gid)?.commit_b64 == commit_b64,
+            Error::Replay,
+        )
+    }
+}
+
+#[wasm_bindgen]
+impl DeviceVault {
+    #[wasm_bindgen(js_name = mlsGenerateKeyPackage)]
+    pub fn mls_generate_key_package(&mut self) -> Result<String> {
+        wire(&self.mls.generate_key_package()?)
+    }
+
+    #[wasm_bindgen(js_name = mlsCreateGroup)]
+    pub fn mls_create_group(&mut self, group_id_b64: &str) -> Result<String> {
+        wire(&self.mls.create_group(&mls_gid(group_id_b64)?)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsPrepareAddMember)]
+    pub fn mls_prepare_add_member(
+        &mut self,
+        group_id_b64: &str,
+        package_b64: &str,
+    ) -> Result<String> {
+        wire(&self.mls.prepare_add_member(
+            &mls_gid(group_id_b64)?,
+            package_b64,
+        )?)
+    }
+
+    #[wasm_bindgen(js_name = mlsPrepareRemoveMember)]
+    pub fn mls_prepare_remove_member(
+        &mut self,
+        group_id_b64: &str,
+        target: &str,
+    ) -> Result<String> {
+        let target: MlsMemberIdentity = parse(target)?;
+        wire(&self.mls.prepare_remove_member(
+            &mls_gid(group_id_b64)?,
+            &target,
+        )?)
+    }
+
+    #[wasm_bindgen(js_name = mlsPrepareSelfUpdate)]
+    pub fn mls_prepare_self_update(
+        &mut self,
+        group_id_b64: &str,
+    ) -> Result<String> {
+        wire(&self.mls.prepare_self_update(&mls_gid(group_id_b64)?)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsConfirmPendingCommit)]
+    pub fn mls_confirm_pending_commit(
+        &mut self,
+        group_id_b64: &str,
+        commit_b64: &str,
+        accepted_epoch: u64,
+        tree_hash: &str,
+    ) -> Result<String> {
+        let gid = mls_gid(group_id_b64)?;
+        self.check_pending_output(&gid, commit_b64)?;
+
+        let pending = self.mls.pending_bundle(&gid)?;
+
+        require(
+            pending.next_epoch == accepted_epoch
+                && pending.next_tree_hash_hex.eq_ignore_ascii_case(tree_hash),
+            Error::Integrity,
+        )?;
+
+        wire(&self.mls.confirm_pending_commit(&gid)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsDiscardPendingCommit)]
+    pub fn mls_discard_pending_commit(
+        &mut self,
+        group_id_b64: &str,
+        commit_b64: &str,
+    ) -> Result<()> {
+        let gid = mls_gid(group_id_b64)?;
+        self.check_pending_output(&gid, commit_b64)?;
+        self.mls.discard_pending_commit(&gid)
+    }
+
+    #[wasm_bindgen(js_name = mlsJoinFromWelcome)]
+    pub fn mls_join_from_welcome(
+        &mut self,
+        welcome_b64: &str,
+        expected_group_id_b64: &str,
+        expected_epoch: u64,
+    ) -> Result<String> {
+        let gid = mls_gid(expected_group_id_b64)?;
+        let mut candidate = MlsDevice::import_snapshot(
+            &self.mls.export_snapshot()?,
+        )?;
+
+        let summary = candidate.join_from_welcome(welcome_b64)?;
+
+        require(
+            summary.group_id_b64 == encode(&gid) && summary.epoch == expected_epoch,
+            Error::Integrity,
+        )?;
+
+        let result = wire(&summary)?;
+        self.mls = candidate;
+        Ok(result)
+    }
+
+    #[wasm_bindgen(js_name = mlsProcessCommit)]
+    pub fn mls_process_commit(
+        &mut self,
+        group_id_b64: &str,
+        commit_b64: &str,
+        tree_hash: &str,
+    ) -> Result<String> {
+        require(
+            tree_hash.len() == 64
+                && tree_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            Error::Invalid,
+        )?;
+
+        wire(&self.mls.process_commit_or_leave(
+            &mls_gid(group_id_b64)?,
+            commit_b64,
+            Some(tree_hash),
+        )?)
+    }
+
+    #[wasm_bindgen(js_name = mlsEncryptApplication)]
+    pub fn mls_encrypt_application(
+        &mut self,
+        group_id_b64: &str,
+        plaintext: Vec<u8>,
+        aad: &[u8],
+    ) -> Result<String> {
+        let plaintext = Zeroizing::new(plaintext);
+
+        self.mls.encrypt_application(
+            &mls_gid(group_id_b64)?,
+            &plaintext,
+            aad,
+        )
+    }
+
+    #[wasm_bindgen(js_name = mlsDecryptApplication)]
+    pub fn mls_decrypt_application(
+        &mut self,
+        group_id_b64: &str,
+        ciphertext_b64: &str,
+    ) -> Result<String> {
+        let mut message = self.mls.decrypt_application(
+            &mls_gid(group_id_b64)?,
+            ciphertext_b64,
+        )?;
+
+        let result = wire(&message);
+        message.plaintext_b64.zeroize();
+        result
+    }
+
+    #[wasm_bindgen(js_name = mlsExportSecret)]
+    pub fn mls_export_secret(
+        &self,
+        group_id_b64: &str,
+        label_bytes: &[u8],
+        context: &[u8],
+        len: u32,
+    ) -> Result<Vec<u8>> {
+        require((16..=64).contains(&len), Error::Invalid)?;
+
+        let secret = self.mls.export_secret(
+            &mls_gid(group_id_b64)?,
+            label_bytes,
+            context,
+            len as usize,
+        )?;
+
+        // Only the requested exporter result crosses the trusted Worker ABI.
+        Ok(secret.to_vec())
+    }
+
+    #[wasm_bindgen(js_name = mlsGroupSummary)]
+    pub fn mls_group_summary(&self, group_id_b64: &str) -> Result<String> {
+        wire(&self.mls.group_summary(&mls_gid(group_id_b64)?)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsLeaveLocal)]
+    pub fn mls_leave_local(&mut self, group_id_b64: &str) -> Result<()> {
+        self.mls.leave_local(&mls_gid(group_id_b64)?)
+    }
+
+    #[wasm_bindgen(js_name = passwordWrapKey)]
+    pub fn password_wrap_key(
+        &self,
+        password: Vec<u8>,
+        data_key: Vec<u8>,
+        scope: &str,
+    ) -> Result<String> {
+        let password = Zeroizing::new(password);
+        let data_key = Zeroizing::new(data_key);
+
+        require(
+            !password.is_empty() && password.len() <= 1024 && data_key.len() == 32,
+            Error::Invalid,
+        )?;
+
+        let key: &[u8; 32] = data_key.as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
+
+        wire(&wrap_key_with_password(
+            &password,
+            key,
+            self.password_scope(scope)?,
+        )?)
+    }
+
+    #[wasm_bindgen(js_name = passwordUnwrapKey)]
+    pub fn password_unwrap_key(
+        &self,
+        password: Vec<u8>,
+        wrapped: &str,
+        scope: &str,
+    ) -> Result<Vec<u8>> {
+        let password = Zeroizing::new(password);
+
+        require(
+            !password.is_empty() && password.len() <= 1024,
+            Error::Invalid,
+        )?;
+
+        let wrapped: PasswordWrappedKey = parse(wrapped)?;
+        let scope = self.password_scope(scope)?;
+
+        let key = unwrap_key_with_password(&password, &wrapped, &scope)?;
+
+        Ok(key.to_vec())
     }
 }

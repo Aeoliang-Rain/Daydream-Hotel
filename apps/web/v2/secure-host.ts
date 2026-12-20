@@ -536,7 +536,14 @@ export function programSessions(
   ui: Dialogs,
 ) {
   const layer = program.layers[source];
-  const flags = new Set(layer?.role === "frontend" ? layer.secure : []);
+  const localSecure =
+    layer?.role === "frontend"
+      ? Object.entries(layer.requires).find(([id, iface]) => {
+          const target = program.layers[id];
+          return target?.role === "local" && target.interface === iface && target.secure?.length;
+        })
+      : undefined;
+  const flags = new Set(localSecure ? program.layers[localSecure[0]]?.secure : []);
   const host = sealedHost(
     account,
     {

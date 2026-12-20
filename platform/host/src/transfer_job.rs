@@ -29,6 +29,9 @@ fn status(s: &Value) -> Result<bool> {
         _ => Err(BAD),
     }
 }
+fn is_retryable_transfer_error(err: &str) -> bool {
+    matches!(err, SSH | "REMOTE_UNAVAILABLE")
+}
 fn check(p: &Panel) -> Result<()> {
     p.active()?;
     match p.control.load(Ordering::Acquire) {
@@ -294,27 +297,58 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
                         return Result::Ok(reused);
                     };
                     let path = format!("/v1/blocks/{id}");
-                    match self.direction {
-                        Direction::Upload => {
-                            let data = verify_block(self.folder, id, *n)?;
-                            link.send("PUT", &path, data, 4096).await?;
+                    let mut attempts = 0u32;
+                    let block_reused = loop {
+                        check(p)?;
+                        let step: Result<u64> = match self.direction {
+                            Direction::Upload => {
+                                let data = verify_block(self.folder, id, *n)?;
+                                link.send("PUT", &path, data, 4096).await.map(|_| 0)
+                            }
+                            Direction::Download { stage, prior } => {
+                                if let Some(d) =
+                                    prior.and_then(|dir| verify_block(dir, id, *n).ok())
+                                {
+                                    ensure(d.len() == *n && hash(&d) == *id, BAD)?;
+                                    check(p)?;
+                                    let tmp = stage.join(Uuid::new_v4().to_string());
+                                    save(&tmp, &d)?;
+                                    fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                                    Ok(*n as u64)
+                                } else {
+                                    match link.send("GET", &path, vec![], *n).await {
+                                        Ok(data) => {
+                                            ensure(data.len() == *n && hash(&data) == *id, BAD)?;
+                                            check(p)?;
+                                            let tmp = stage.join(Uuid::new_v4().to_string());
+                                            save(&tmp, &data)?;
+                                            fs::rename(&tmp, self.folder.join(id))
+                                                .map_err(|_| IO)?;
+                                            Ok(0)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            }
+                        };
+                        match step {
+                            Ok(r) => break r,
+                            Err(e) if is_retryable_transfer_error(e) && attempts < 3 => {
+                                attempts += 1;
+                                let delay = Duration::from_millis((250 * attempts as u64).min(1500));
+                                controlled(p, async {
+                                    tokio::time::sleep(delay).await;
+                                    Ok(())
+                                })
+                                .await?;
+                                check(p)?;
+                                // Rebuild only the dropped worker channel using the same pinned session.
+                                *link = controlled(p, link.worker()).await?;
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Direction::Download { stage, prior } => {
-                            let data = if let Some(d) =
-                                prior.and_then(|dir| verify_block(dir, id, *n).ok())
-                            {
-                                reused += *n as u64;
-                                d
-                            } else {
-                                link.send("GET", &path, vec![], *n).await?
-                            };
-                            ensure(data.len() == *n && hash(&data) == *id, BAD)?;
-                            check(p)?;
-                            let tmp = stage.join(Uuid::new_v4().to_string());
-                            save(&tmp, &data)?;
-                            fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
-                        }
-                    }
+                    };
+                    reused += block_reused;
                     let mut done = completed.lock().map_err(|_| IO)?;
                     *done += *n as u64;
                     p.adjust(
@@ -485,4 +519,17 @@ pub(super) async fn restore(
     )?;
     link.send("POST", "/v1/finish", vec![], 0).await?;
     Ok(json!({"phase":"quarantined","result":i.summary()}))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn retryable_transfer_errors_exclude_terminal_conditions() {
+        assert!(is_retryable_transfer_error(SSH));
+        assert!(is_retryable_transfer_error("REMOTE_UNAVAILABLE"));
+        for err in [CANCELLED, "PAUSED", DENIED, EXPIRED, SPACE, BAD, "ACCOUNT_CHANGED"] {
+            assert!(!is_retryable_transfer_error(err), "must not retry {err}");
+        }
+    }
 }

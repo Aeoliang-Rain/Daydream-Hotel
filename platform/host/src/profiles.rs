@@ -43,6 +43,30 @@ impl Retention {
         Ok(self)
     }
 }
+impl From<Retention> for crate::login_policy::AccountRetention {
+    fn from(r: Retention) -> Self {
+        Self {
+            remember_account: r.remember,
+            retain_local_data: r.cache,
+            keep_logged_in: r.stay,
+            auto_login: r.auto,
+            background_online: r.background,
+            retain_device_keys: r.keys,
+        }
+    }
+}
+impl From<crate::login_policy::AccountRetention> for Retention {
+    fn from(r: crate::login_policy::AccountRetention) -> Self {
+        Self {
+            remember: r.remember_account,
+            cache: r.retain_local_data,
+            stay: r.keep_logged_in,
+            auto: r.auto_login,
+            background: r.background_online,
+            keys: r.retain_device_keys,
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Route {
     pub(super) entry: String,

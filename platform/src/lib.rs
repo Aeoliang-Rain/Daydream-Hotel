@@ -22,6 +22,7 @@ mod reclamation;
 mod recovery;
 mod records;
 pub mod seals;
+pub mod mls;
 mod secure;
 mod vault;
 #[path = "../tls_channel.rs"]

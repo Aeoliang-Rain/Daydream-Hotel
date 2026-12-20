@@ -72,13 +72,34 @@ export async function rpc<T>(
     redirect: "error",
     credentials: "same-origin",
   });
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error ?? "REQUEST_FAILED");
+  const text = await response.text();
+  let result: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object") result = parsed as Record<string, unknown>;
+    } catch {
+      if (response.ok) throw Error("INVALID_RESPONSE");
+    }
+  } else if (response.ok) {
+    throw Error("INVALID_RESPONSE");
+  }
+  if (!response.ok) {
+    const code =
+      typeof result.error === "string"
+        ? result.error
+        : response.status === 408
+          ? "REQUEST_TIMEOUT"
+          : response.status === 502 || response.status === 503
+            ? "UPSTREAM_UNAVAILABLE"
+            : "REQUEST_FAILED";
+    throw Error(code);
+  }
   if (command === "me" && typeof result.context === "string") {
     if (generation && generation !== result.context) throw Error("ACCOUNT_CHANGED");
     generation = result.context;
   }
-  return result;
+  return result as T;
 }
 export function client(call: Transport = rpc) {
   return {

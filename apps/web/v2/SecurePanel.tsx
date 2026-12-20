@@ -101,11 +101,17 @@ function ProtectedPanel({
       : info
         ? "完成"
         : p.kind === "storage"
-          ? p.action === "share"
-            ? "同步到可信设备"
-            : p.action === "remove"
-              ? "删除"
-              : "保存文件"
+          ? p.action === "membership"
+            ? p.history === "revoke"
+              ? "撤销授权"
+              : "确认授权"
+            : p.action === "share"
+              ? p.member
+                ? "分享此版本"
+                : "同步到可信设备"
+              : p.action === "remove"
+                ? "删除"
+                : "保存文件"
           : p.kind === "export"
             ? "导出明文"
             : p.kind === "authorize"
@@ -163,6 +169,40 @@ function ProtectedPanel({
                   <PrivatePreview file={p.file} />
                 </>
               )}
+              {p.action === "membership" && (
+                <>
+                  <p>
+                    对象 {p.object}
+                    <br />
+                    当前版本 {p.revision}
+                    <br />
+                    梦境成员 {p.member}
+                  </p>
+                  <p>
+                    {p.history === "revoke" ? (
+                      "停止该成员继续读取这个对象和获取新版本。"
+                    ) : p.history === "future" ? (
+                      "仅允许读取授权后新增的版本。"
+                    ) : p.history === "current" ? (
+                      "允许读取当前版本和后续版本，不包含更早的修订。"
+                    ) : p.historyWindow ? (
+                      <>
+                        允许读取以下时段内的历史修订和授权后新增的版本。
+                        <br />从 {new Date(p.historyWindow[0]).toISOString()} 起，到{" "}
+                        {new Date(p.historyWindow[1]).toISOString()} 之前（UTC）。
+                      </>
+                    ) : (
+                      "允许读取本对象所有可恢复的历史修订和后续版本。"
+                    )}
+                  </p>
+                  {p.history !== "revoke" && (
+                    <p>
+                      新版本可能包含较早写入的内容。已有版本需要逐一确认分享，缺少密钥时无法读取。
+                    </p>
+                  )}
+                  <p>本次选择会替换此前的授权。已解密或保存的副本无法远程收回。</p>
+                </>
+              )}
               {(p.action === "share" || p.action === "remove") && (
                 <>
                   <p>
@@ -171,9 +211,18 @@ function ProtectedPanel({
                     版本 {p.revision}
                   </p>
                   <p>
-                    {p.action === "share"
-                      ? "将这个版本的读取权限补发给此旅者当前的可信设备。已保存的副本无法远程收回。"
-                      : "删除此对象后可能无法通过回档找回。其他设备已保存的副本不会随之删除。"}
+                    {p.action === "share" ? (
+                      p.member ? (
+                        <>
+                          将此版本分享给梦境成员 {p.member}{" "}
+                          当前的可信设备。版本可能包含较早写入的内容。已保存的副本无法远程收回。
+                        </>
+                      ) : (
+                        "将这个版本的读取权限补发给此旅者当前的可信设备。已保存的副本无法远程收回。"
+                      )
+                    ) : (
+                      "删除此对象后可能无法通过回档找回。其他设备已保存的副本不会随之删除。"
+                    )}
                   </p>
                 </>
               )}

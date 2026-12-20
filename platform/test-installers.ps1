@@ -43,8 +43,8 @@ function Get-ProductEntries([string]$Name) {
 }
 function Test-InstalledHost($item) {
     $entries = @(Get-ProductEntries $item.name)
-    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -notlike '0.2.*') {
-        throw "Expected exactly one 0.2.x installation of $($item.name)"
+    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -notlike '0.3.*') {
+        throw "Expected exactly one 0.3.x installation of $($item.name)"
     }
     $stamp = Get-Content -LiteralPath (Join-Path $item.home BUILD)
     $product = Get-Content -LiteralPath (Join-Path $item.home product.txt)
@@ -69,10 +69,10 @@ foreach ($format in 'msi', 'exe') {
                 throw "Expected a clean runner for $name"
             }
             [pscustomobject]@{
-                product = $entry[0]; name = $name; version = "0.2.1$suffix"
+                product = $entry[0]; name = $name; version = "0.3.0$suffix"
                 home = $homeDir; exe = $entry[2] + $suffix + '.exe'
-                file = Join-Path $dist "$($entry[0])-win-x64-0.2.1$suffix.$format"
-                fixture = Join-Path $fixtures "$($entry[0])-win-x64-0.2.0$suffix.$format"
+                file = Join-Path $dist "$($entry[0])-win-x64-0.3.0$suffix.$format"
+                fixture = Join-Path $fixtures "$($entry[0])-win-x64-0.2.1$suffix.$format"
             }
         }
     }
@@ -82,7 +82,7 @@ foreach ($format in 'msi', 'exe') {
         if ($before.Count -ne 1 -or $before[0].DisplayVersion -notlike '0.2.*') {
             throw "Upgrade fixture did not install for $($item.name)"
         }
-        if ((Get-Content -LiteralPath (Join-Path $item.home BUILD))[1] -ne $item.version.Replace('0.2.1', '0.2.0')) {
+        if ((Get-Content -LiteralPath (Join-Path $item.home BUILD))[1] -ne $item.version.Replace('0.3.0', '0.2.1')) {
             throw "Unexpected starting payload for $($item.name)"
         }
     }

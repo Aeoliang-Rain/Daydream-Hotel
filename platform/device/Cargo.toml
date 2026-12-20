@@ -1,6 +1,6 @@
 [package]
 name = "daydream-device"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
@@ -10,12 +10,16 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes","alloc","zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 hmac = "0.12"
 hpke = { version = "0.13", default-features = false, features = ["alloc","x25519"] }
+mls-rs = { version = "0.58.2", default-features = false, features = ["std", "fast_serialize", "tree_index", "private_message", "out_of_order", "prior_epoch", "by_ref_proposal", "custom_proposal", "psk", "serde"] }
+mls-rs-core = { version = "0.27.0", default-features = false, features = ["std", "serde"] }
+mls-rs-crypto-rustcrypto = { version = "0.24.0", default-features = false, features = ["std", "browser"] }
 rand_core = "0.9"
 rand_chacha = "0.9"
 time = { version = "0.3", features = ["parsing", "formatting"] }

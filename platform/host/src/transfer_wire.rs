@@ -264,7 +264,7 @@ impl<'a> Link<'a> {
             "PermitLocalCommand=no",
             "ConnectTimeout=12",
             "ServerAliveInterval=15",
-            "ServerAliveCountMax=2",
+            "ServerAliveCountMax=6",
         ] {
             cmd.args(["-o", option]);
         }

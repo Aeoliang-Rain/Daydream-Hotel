@@ -7,10 +7,12 @@
       "version": "0.1.0",
       "interface": 1,
       "requires": {
-        "issuer": 1
+        "bridge": 1
       },
       "entry": "frontend/main.ts",
-      "allow": ["journey.advance"]
+      "allow": [
+        "journey.advance"
+      ]
     },
     "issuer": {
       "role": "cloud",
@@ -18,6 +20,15 @@
       "interface": 1,
       "requires": {},
       "entry": "cloud/tandem.wasm"
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "issuer": 1
+      },
+      "entry": "local/bridge.js"
     }
   },
   "actions": [
@@ -25,7 +36,9 @@
       "name": "journey.advance",
       "layer": "issuer",
       "version": 1,
-      "audience": ["ui"],
+      "audience": [
+        "ui"
+      ],
       "permission": "journey.advance",
       "sideEffect": "write",
       "risk": "medium",
@@ -54,7 +67,9 @@
         "operation": "merge",
         "resource": "itinerary",
         "table": "routes",
-        "fields": ["steps"]
+        "fields": [
+          "steps"
+        ]
       }
     }
   ],
@@ -93,11 +108,30 @@
     }
   ],
   "requirements": {
-    "platforms": ["windows", "android", "web"],
-    "devices": ["desktop", "phone", "tablet"],
-    "windows": ["fullscreen", "split", "window"],
-    "inputAny": ["touch", "pointer", "pen"],
-    "orientation": ["portrait", "landscape"],
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
     "minWidth": 240,
     "minHeight": 240,
     "preferredWidth": 720,

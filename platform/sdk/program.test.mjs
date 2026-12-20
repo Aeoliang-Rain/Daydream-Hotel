@@ -85,7 +85,7 @@ test("compile the standalone project, verify the whole combination and reject su
   await assert.rejects(verifyProgram(edit, digest), /LAYER_DIGEST_MISMATCH/);
   const leak = structuredClone(pkg);
   leak.layers.main.role = "cloud";
-  await assert.rejects(verifyProgram(leak, digest), /INVALID_PACKAGE/);
+  await assert.rejects(verifyProgram(leak, digest), /LOCAL_BACKEND_REQUIRED|INVALID_PACKAGE/);
 });
 
 test("assemble both frontends and a Rust module, verify every body and the lock", async () => {
@@ -126,7 +126,7 @@ test("only a declared module, source, action and operation may request a host se
       m.layers.compass.services.push(m.layers.compass.services[0]);
     },
     (m) => {
-      m.layers.main.secure = [];
+      m.layers.compass.secure = [];
     },
     (m) => {
       m.actions[0].audience.push("ai");
@@ -309,15 +309,15 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   assert.throws(() => verifyProject(root), /PACKAGE_DIGEST_MISMATCH/);
 });
 
-test("frontend-only private databases and folders reproduce without a guest backend", async () => {
+test("private databases and folders require a local backend layer", async () => {
   const dir = fileURLToPath(new URL("../examples/keepsake/", import.meta.url));
   const { pkg, report } = await compileProject(dir, web("esbuild"));
   assert.deepEqual(pkg, JSON.parse(readFileSync(`${dir}dream.json`, "utf8")));
   assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
   assert.equal(report.packageManifestDigest, verifyProject(dir).packageManifestDigest);
   assert.deepEqual(
-    Object.values(pkg.layers).map((x) => x.role),
-    ["frontend", "frontend"],
+    Object.values(pkg.layers).map((x) => x.role).sort(),
+    ["frontend", "frontend", "local"],
   );
   assert.deepEqual(
     pkg.resources.map((r) => r.kind),
@@ -367,11 +367,15 @@ test("privacy declarations checked during both compilation and verification of i
   const root = mkdtempSync(join(tmpdir(), "daydream-scope-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "frontend"));
+  mkdirSync(join(root, "local"));
   const put = (name, value) =>
     writeFileSync(join(root, name), typeof value === "string" ? value : JSON.stringify(value));
   put("frontend/main.ts", "export function view(){return {title:'test',text:'',actions:[]}}");
+  put("local/bridge.js", "export function handle(){return {ok:true}}");
   const m = read("manifest.json");
   m.entries.main.entry = "frontend/main.ts";
+  m.entries.main.requires = { bridge: 1 };
+  m.entries.bridge = { role: "local", version: "0.1.0", interface: 1, requires: {}, entry: "local/bridge.js" };
   const purpose = "查阅独立日记";
   const valid = { revision: 1, purpose, contents: ["日记正文", "填写日期"] };
   for (const location of ["cloud", "local"])
@@ -387,7 +391,7 @@ test("privacy declarations checked during both compilation and verification of i
       };
       m.resources = [resource];
       put("manifest.json", m);
-      await compileProject(root, web("esbuild"));
+      const { pkg: built } = await compileProject(root, web("esbuild"));
       resource.classification = "private";
       for (const privacy of [
         undefined,
@@ -407,7 +411,8 @@ test("privacy declarations checked during both compilation and verification of i
         resource.privacy = privacy;
         put("manifest.json", m);
         await assert.rejects(compileProject(root, web("esbuild")), /PRIVACY_DESCRIPTION_REQUIRED/);
-        const pkg = read("dream.json");
+        const pkg = structuredClone(read("dream.json"));
+        pkg.layers = built.layers;
         pkg.resources = m.resources;
         put("dream.json", pkg);
         put("dream.lock.json", read("dream.lock.json"));

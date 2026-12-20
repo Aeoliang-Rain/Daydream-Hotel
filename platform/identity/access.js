@@ -21,22 +21,58 @@ let busy = false;
 let passwordless = false;
 let view = "login";
 let visit;
+let selectedPreset = "personal";
+function resetCloudChoices() {
+  selectedPreset = "personal";
+  for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
+    r.checked = r.value === "personal";
+  }
+  byId("cloudPrivacy").checked = false;
+  for (const cb of document.querySelectorAll(".cloud-perm")) cb.checked = false;
+}
+function selectedCloudAllowed() {
+  const out = [];
+  if (byId("cloudPrivacy").checked) out.push("cloudPrivacyRead");
+  for (const cb of document.querySelectorAll(".cloud-perm")) {
+    if (cb.checked && !cb.closest("[hidden]")) out.push(cb.dataset.perm);
+  }
+  return out;
+}
+for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
+  r.addEventListener("change", () => {
+    if (!r.checked) return;
+    selectedPreset = r.value;
+    if (selectedPreset !== "custom") {
+      // High-risk cloud permissions are never pre-checked by any preset.
+      byId("cloudPrivacy").checked = false;
+      for (const cb of document.querySelectorAll(".cloud-perm")) cb.checked = false;
+    }
+  });
+}
+for (const cb of [byId("cloudPrivacy"), ...document.querySelectorAll(".cloud-perm")]) {
+  cb.addEventListener("change", () => {
+    selectedPreset = "custom";
+    const customRadio = document.querySelector('input[name="loginPreset"][value="custom"]');
+    if (customRadio) customRadio.checked = true;
+  });
+}
 function visitChoice() {
   const show = visit && view === "login" && !accountMode;
   byId("admission").hidden = !admission || accountMode || view !== "login";
   byId("cloudChoice").hidden = !show;
-  if (!show) byId("cloudPrivacy").checked = false;
+  byId("studioPublishRow").hidden = !(show && visit.client === "studio");
+  if (!show) resetCloudChoices();
   if (show) {
     const client = { traveler: "白日梦酒店", admin: "酒店后台", studio: "造梦空间" }[visit.client];
     const scope = visit.tool
       ? `还包括经你另行授权的 AI「${visit.tool.name}」（自报名称）。请核对配对号 ${visit.tool.pair}。若不是你的工具，请取消登录。其他工具和设备不会继承。`
       : "未包含 AI 或其他设备。";
     byId("visitScope").textContent =
-      `${location.host} · ${client}。仅限上方旅者账号本次登录，已有权限的梦境读取云端隐私数据时将不再询问。${scope}`;
+      `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限均默认不勾选，修改后自动转为自定义；本地保留方式与本地权限将在下一步由客户端独立确认，取消或超时将撤销本次云端登录。${scope}`;
   }
 }
 window.addEventListener("pageshow", () => {
-  byId("cloudPrivacy").checked = false;
+  resetCloudChoices();
 });
 let registrationOpen = false;
 let signupFields = {};
@@ -307,7 +343,7 @@ function promptConsent(out) {
   byId("accept").focus();
 }
 email.addEventListener("input", () => {
-  byId("cloudPrivacy").checked = false;
+  resetCloudChoices();
   if (consent) change("login");
 });
 function choose(list) {
@@ -445,7 +481,12 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       const data = { email: email.value.trim(), pow };
       if (view === "login") {
         if (accountMode) data.manage = true;
-        else if (visit && byId("cloudPrivacy").checked) data.cloudPrivacy = true;
+        else if (visit) {
+          const allowed = selectedCloudAllowed();
+          data.preset = selectedPreset;
+          data.cloudAllowed = allowed;
+          if (allowed.includes("cloudPrivacyRead")) data.cloudPrivacy = true;
+        }
         if (passwordless) data.passwordless = true;
         else data.password = password.value;
         if (consent && byId("accept").checked) data.consent = consent;

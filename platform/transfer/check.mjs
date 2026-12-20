@@ -192,8 +192,8 @@ function fixtures() {
     mkdirSync(join(assets, k), { recursive: true });
   for (const app of ["hotel", "admin", "studio", "traveler", "identity", "hotel-transfer"])
     save(join(application, app), `synthetic test fixture ${app}`);
-  save(join(application, "BUILD"), `commit=${revision}\nversion=0.2.1\nchannel=${channel}\n`);
-  save(join(assets, "legal/versions.json"), { terms: "0.2.1" });
+  save(join(application, "BUILD"), `commit=${revision}\nversion=0.3.0\nchannel=${channel}\n`);
+  save(join(assets, "legal/versions.json"), { terms: "0.3.0" });
   save(join(assets, "templates/deployment.json"), { channel });
   save(join(assets, "keys/rauthy.key"), randomBytes(32));
   save(join(assets, "keys/studio.key"), studioKey);

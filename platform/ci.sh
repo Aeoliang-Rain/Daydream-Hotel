@@ -22,7 +22,7 @@ mkdir -p "$sdk"
 npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.5.0.tgz"
 python3 platform/guest-kit.py "$out/daydream-guest-0.5.0.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 for product in traveler studio admin; do
-  for version in 0.2.1 0.2.1-preview; do
+  for version in 0.3.0 0.3.0-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
@@ -89,8 +89,8 @@ for channel in development stable; do
   cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
   cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
   cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"
-  printf 'commit=%s\nchannel=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
-  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.2.1-candidate.tar.gz" .
+  printf 'commit=%s\nchannel=%s\nversion=0.3.0\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.3.0-candidate.tar.gz" .
 done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
@@ -98,8 +98,8 @@ cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,routes.disabled.js
 cp builder-role.sql builder.md daydream-compiler.socket daydream-builder.service "$deploy/"
 # systemd requires @ in the installed template. Repository paths exclude it.
 install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"
-printf 'commit=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
-tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.2.1-candidate.tar.gz" .
+printf 'commit=%s\nversion=0.3.0\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
+tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.3.0-candidate.tar.gz" .
 # Optional isolated Rust node. Never mixed into the hotel runtime bundle.
 rustnode="$RUNNER_TEMP/rust-node"
 mkdir -p "$rustnode/src"

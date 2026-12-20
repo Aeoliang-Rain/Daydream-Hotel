@@ -14,6 +14,11 @@ function supported(p: Program, rule: ModuleService) {
   const { source, operation: name, scope } = rule;
   const front = p.layers[source];
   if (front?.role !== "frontend") return false;
+  const localSecure = Object.entries(front.requires).find(([id, iface]) => {
+    const layer = p.layers[id];
+    return layer?.role === "local" && layer.interface === iface && layer.secure?.length;
+  });
+  const secureFlags = localSecure ? p.layers[localSecure[0]]?.secure : undefined;
   switch (name) {
     case "net.request":
     case "net.status":
@@ -63,27 +68,27 @@ function supported(p: Program, rule: ModuleService) {
     case "notifications.listScheduled":
       return p.notifications?.some((r) => r.id === scope && r.layers.includes(source));
     case "secure.sessions.open":
-      return (scope === "read" || scope === "send") && front.secure?.includes(scope);
+      return (scope === "read" || scope === "send") && secureFlags?.includes(scope);
     case "secure.sessions.close":
     case "secure.sessions.watch":
     case "secure.devices.status":
     case "secure.devices.requestVerification":
-      return !scope && front.secure?.some((v) => v === "read" || v === "send");
+      return !scope && secureFlags?.some((v) => v === "read" || v === "send");
     case "secure.messages.read":
     case "secure.messages.list":
     case "secure.history.status":
-      return !scope && front.secure?.includes("read");
+      return !scope && secureFlags?.includes("read");
     case "secure.messages.send":
     case "secure.messages.retry":
     case "secure.messages.retract":
-      return !scope && front.secure?.includes("send");
+      return !scope && secureFlags?.includes("send");
     case "secure.members.self":
     case "secure.members.invite":
     case "secure.members.remove":
-      return !scope && front.secure?.includes("members");
+      return !scope && secureFlags?.includes("members");
     case "secure.attachments.prepare":
     case "secure.attachments.open":
-      return !scope && front.secure?.includes("media");
+      return !scope && secureFlags?.includes("media");
     default:
       return false;
   }

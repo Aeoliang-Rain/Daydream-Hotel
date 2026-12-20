@@ -400,7 +400,7 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   assert.equal(attempts.length, before + 1);
   assert(attempts.every((v) => v.url === "/charges"));
   const swapped = structuredClone(service);
-  swapped.version = "0.2.1";
+  swapped.version = "0.3.0";
   swapped.actions[0].cloud.target = endpoint.replace("connector.test", "unapproved.test");
   const changed = await publish(swapped, "50".repeat(32), ctx.digest);
   assert.deepEqual(

@@ -235,12 +235,23 @@ impl Running {
         };
         module_calls::validate(&meta)?;
         let mut modules = BTreeMap::new();
+        let mut has_js_local = false;
         for (id, layer) in meta["layers"]
             .as_object()
             .ok_or(INVALID)?
             .iter()
             .filter(|(_, v)| v["role"] == "local")
         {
+            if layer["kind"] == "js" {
+                let code = URL_SAFE_NO_PAD
+                    .decode(text(layer, "body")?)
+                    .map_err(|_| INVALID)?;
+                if layer["sha256"] != digest(&code) {
+                    return Err("INVALID_PACKAGE");
+                }
+                has_js_local = true;
+                continue;
+            }
             if layer["kind"] != "wasm" {
                 return Err("UNSUPPORTED_MODULE");
             }
@@ -259,7 +270,7 @@ impl Running {
             )?;
             modules.insert(id.clone(), LocalModule { machine, state: json!({}), revision: 0 });
         }
-        if (modules.is_empty() && objects.is_none())
+        if (modules.is_empty() && !has_js_local && objects.is_none())
             || (meta["requirements"]["localState"].is_string() && modules.len() != 1)
         {
             return Err(INVALID);

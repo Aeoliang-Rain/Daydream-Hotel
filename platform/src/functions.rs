@@ -186,8 +186,18 @@ fn declared<'a>(m: &'a Value, cmd: &str, data: &Value) -> Res<&'a Value> {
         .and_then(|a| a.iter().find(|x| x["name"] == name))
         .ok_or(DENIED)?;
     let key = a["layer"].as_str().ok_or(DENIED)?;
+    let target_iface = &m["layers"][key]["interface"];
+    let reachable = frontend["requires"][key] == *target_iface
+        || frontend["requires"].as_object().is_some_and(|req| {
+            req.iter().any(|(mid, iface)| {
+                let local = &m["layers"][mid];
+                local["role"] == "local"
+                    && local["interface"] == *iface
+                    && local["requires"][key] == *target_iface
+            })
+        });
     if frontend["role"] != "frontend"
-        || frontend["requires"][key] != m["layers"][key]["interface"]
+        || !reachable
         || frontend["allow"]
             .as_array()
             .is_none_or(|v| !v.iter().any(|n| n == name))

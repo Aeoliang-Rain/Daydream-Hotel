@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod approval;
 mod choices;
+pub mod login_policy;
 #[cfg(any(windows, target_os = "android"))]
 mod locker;
 #[cfg(any(windows, target_os = "android"))]

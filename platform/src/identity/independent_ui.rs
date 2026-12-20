@@ -27,6 +27,8 @@ const WORKER_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-
 pub(super) struct Screen {
     provider: bool,
     cloud: bool,
+    preset: String,
+    cloud_allowed: std::collections::BTreeSet<String>,
     factor: factor::Stage,
     closed: bool,
     manage: bool,
@@ -80,6 +82,9 @@ struct Credentials {
     manage: Option<bool>,
     #[serde(rename = "cloudPrivacy")]
     cloud: Option<bool>,
+    preset: Option<String>,
+    #[serde(rename = "cloudAllowed")]
+    cloud_allowed: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -562,7 +567,22 @@ pub(super) async fn handle(
     ui.factor
         .attach(&mut payload, &input.email, input.consent.as_deref())?;
     ui.manage = input.manage.unwrap_or(false);
-    ui.cloud = !ui.manage && input.cloud == Some(true) && l.request.is_some();
+    ui.cloud_allowed.clear();
+    ui.preset = "personal".to_owned();
+    if !ui.manage && let Some((_, product, _)) = l.request.as_ref() {
+        let preset = input.preset.as_deref().unwrap_or("personal");
+        if !visit::valid_preset(preset) {
+            return Err(deny());
+        }
+        ui.preset = preset.to_owned();
+        if let Some(items) = input.cloud_allowed.as_deref() {
+            ui.cloud_allowed = visit::validate_cloud_allowed(product, items).map_err(|_| deny())?;
+        }
+        if input.cloud == Some(true) {
+            ui.cloud_allowed.insert("cloudPrivacyRead".to_owned());
+        }
+    }
+    ui.cloud = !ui.manage && ui.cloud_allowed.contains("cloudPrivacyRead") && l.request.is_some();
     ui.passwordless = passwordless;
     for (k, v) in original.query_pairs() {
         match k.as_ref() {

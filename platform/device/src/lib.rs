@@ -21,6 +21,9 @@ mod message;
 
 pub use envelope::{Envelope, OneTimeKeys, PreKey};
 pub use message::{Chain, Message};
+pub mod mls;
+pub mod password_wrap;
+pub mod sync_cipher;
 
 type Key = Zeroizing<[u8; 32]>;
 type Secret = <X as Kem>::PrivateKey;

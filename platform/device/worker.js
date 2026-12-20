@@ -18,6 +18,113 @@ const failures = new Set([
   "REQUEST_CONFLICT",
 ]);
 const store = "identities";
+
+const mlsOperations = new Set([
+  "mlsGenerateKeyPackage",
+  "mlsCreateGroup",
+  "mlsPrepareAddMember",
+  "mlsPrepareRemoveMember",
+  "mlsPrepareSelfUpdate",
+  "mlsConfirmPendingCommit",
+  "mlsDiscardPendingCommit",
+  "mlsJoinFromWelcome",
+  "mlsProcessCommit",
+  "mlsEncryptApplication",
+  "mlsDecryptApplication",
+  "mlsExportSecret",
+  "mlsGroupSummary",
+  "mlsLeaveLocal",
+]);
+
+const passwordOperations = new Set(["passwordWrapKey", "passwordUnwrapKey"]);
+
+function epoch(value) {
+  if (!Number.isSafeInteger(value) || value < 0) throw "INVALID_RECORD";
+  return BigInt(value);
+}
+
+function bytes(value, max, min = 0) {
+  if (!(value instanceof Uint8Array) || value.byteLength < min || value.byteLength > max)
+    throw "INVALID_RECORD";
+  return value;
+}
+
+function stringArg(value, max) {
+  if (typeof value !== "string" || !value.length || value.length > max) throw "INVALID_RECORD";
+  return value;
+}
+
+function wipe(value) {
+  if (value instanceof Uint8Array) value.fill(0);
+}
+
+function performSecureDeviceOperation(device, op, a) {
+  const gid = () => stringArg(a.groupIdB64, 172);
+  const commit = () => stringArg(a.commitB64, 349528);
+  const tree = () => {
+    if (typeof a.treeHash !== "string" || !/^[a-fA-F0-9]{64}$/.test(a.treeHash))
+      throw "INVALID_RECORD";
+    return a.treeHash;
+  };
+  switch (op) {
+    case "mlsGenerateKeyPackage":
+      return JSON.parse(device.mlsGenerateKeyPackage());
+    case "mlsCreateGroup":
+      return JSON.parse(device.mlsCreateGroup(gid()));
+    case "mlsPrepareAddMember":
+      return JSON.parse(device.mlsPrepareAddMember(gid(), stringArg(a.packageB64, 87384)));
+    case "mlsPrepareRemoveMember":
+      return JSON.parse(device.mlsPrepareRemoveMember(gid(), JSON.stringify(a.target)));
+    case "mlsPrepareSelfUpdate":
+      return JSON.parse(device.mlsPrepareSelfUpdate(gid()));
+    case "mlsConfirmPendingCommit":
+      return JSON.parse(device.mlsConfirmPendingCommit(gid(), commit(), epoch(a.epoch), tree()));
+    case "mlsDiscardPendingCommit":
+      return device.mlsDiscardPendingCommit(gid(), commit());
+    case "mlsJoinFromWelcome":
+      return JSON.parse(
+        device.mlsJoinFromWelcome(stringArg(a.welcomeB64, 349528), gid(), epoch(a.epoch)),
+      );
+    case "mlsProcessCommit":
+      return JSON.parse(device.mlsProcessCommit(gid(), commit(), tree()));
+    case "mlsEncryptApplication":
+      return device.mlsEncryptApplication(
+        gid(),
+        bytes(a.plaintext, 1048576),
+        bytes(a.aad ?? new Uint8Array(), 65536),
+      );
+    case "mlsDecryptApplication":
+      return JSON.parse(device.mlsDecryptApplication(gid(), stringArg(a.ciphertextB64, 2796204)));
+    case "mlsExportSecret":
+      if (!Number.isSafeInteger(a.len) || a.len < 16 || a.len > 64) throw "INVALID_RECORD";
+      return device.mlsExportSecret(
+        gid(),
+        bytes(a.label, 255, 1),
+        bytes(a.context ?? new Uint8Array(), 65536),
+        a.len,
+      );
+    case "mlsGroupSummary":
+      return JSON.parse(device.mlsGroupSummary(gid()));
+    case "mlsLeaveLocal":
+      return device.mlsLeaveLocal(gid());
+    case "passwordWrapKey":
+      return JSON.parse(
+        device.passwordWrapKey(
+          bytes(a.password, 1024, 1),
+          bytes(a.dataKey, 32, 32),
+          JSON.stringify(a.scope),
+        ),
+      );
+    case "passwordUnwrapKey":
+      return device.passwordUnwrapKey(
+        bytes(a.password, 1024, 1),
+        JSON.stringify(a.wrapped),
+        JSON.stringify(a.scope),
+      );
+    default:
+      throw "UNKNOWN_OPERATION";
+  }
+}
 function open() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open("daydream-device-v1", 1);
@@ -184,6 +291,29 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
     vault = DeviceVault.resume(prior.identity, key, prior.protectedState);
     const owner = JSON.parse(vault.publicIdentity());
     if (owner.instanceId !== instance || owner.userId !== user) throw "DEVICE_CHANGED";
+    if (mlsOperations.has(op) || passwordOperations.has(op)) {
+      if (
+        !args ||
+        typeof args !== "object" ||
+        typeof args.deviceId !== "string" ||
+        args.deviceId !== owner.deviceId
+      )
+        throw "DEVICE_CHANGED";
+      let result;
+      let released = false;
+      try {
+        result = performSecureDeviceOperation(vault, op, args);
+        const protectedState = vault.protect(key);
+        await commit(db, scope, prior, { ...prior, protectedState });
+        released = true;
+        return result;
+      } finally {
+        if (!released) wipe(result);
+        wipe(args.password);
+        wipe(args.dataKey);
+        wipe(args.plaintext);
+      }
+    }
     // Immutable object operations never advance the messaging ratchet.
     if (["storageSeal", "storageOpen", "storageShare"].includes(op))
       return perform(vault, op, args);
@@ -232,10 +362,26 @@ self.onmessage = ({ data }) => {
       await ready;
       db = await open();
       const value = await execute(db, data);
-      self.postMessage({ id, ok: true, value });
+      if (
+        value instanceof Uint8Array &&
+        (data.op === "mlsExportSecret" || data.op === "passwordUnwrapKey")
+      ) {
+        try {
+          self.postMessage({ id, ok: true, value }, [value.buffer]);
+        } finally {
+          if (value.byteLength) value.fill(0);
+        }
+      } else {
+        self.postMessage({ id, ok: true, value });
+      }
     } catch (error) {
       self.postMessage({ id, ok: false, code: failures.has(error) ? error : "DEVICE_UNAVAILABLE" });
     } finally {
+      if (passwordOperations.has(data?.op)) {
+        wipe(data?.args?.password);
+        wipe(data?.args?.dataKey);
+      }
+      if (data?.op === "mlsEncryptApplication") wipe(data?.args?.plaintext);
       db?.close();
     }
   });

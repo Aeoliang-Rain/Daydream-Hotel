@@ -15,3 +15,31 @@
 - 管理员可分别限制 `memberDirectory`、`memberSelect` 和 `memberProfile`。角色和用户组不能扩大名录范围。首次上架与升级均遵循真实签名和权限检查。
 
 在独立的本机测试集群按 [回档测试准备](../src/recovery/README.md) 配置，再设置 `TRANSFER_MEMBERS=1`，运行 `node platform/transfer/check-recovery.mjs <酒店服务程序>`。本测试使用一次性账号和签名密钥，执行服务重启与同梦境升级。
+
+## 共享云端加密对象
+
+通过 `records.request` 的 `input` 指定已声明的 `resource` 和 `operation`。每次授权只涉及当前梦境中的一个 `object`。所有者先选择成员，再由可信宿主逐项确认。选人、授权和为特定版本补发密钥封装是三个独立操作。
+
+下面的操作允许读取 2026 年 1 月 1 日 UTC 当天的历史版本以及加入之后的新版本。变量分别使用对象 UUID、当前版本 UUID 和所选成员编号。
+
+```ts
+const operation = {
+  kind: "membership",
+  object,
+  revision,
+  member,
+  history: "history",
+  historyWindow: [1767225600000, 1767312000000]
+}
+```
+
+| `history` | 对当前对象的授权 |
+| --- | --- |
+| `future` | 只允许加入后的新版本 |
+| `current` | 还允许加入时的当前版本 |
+| `history` | 还允许可恢复的历史版本。可用 `historyWindow` 限定历史范围 |
+| `revoke` | 撤销授权。无法远程收回已读内容或已保存的副本 |
+
+`historyWindow` 使用酒店记录的版本创建时间，单位为 UTC 毫秒，包含起点、排除终点。两端必须是整数，起点非负且小于终点，终点不超过 253402300800000。仅 `history` 接受这个字段。省略窗口会允许全部可恢复历史。窗口不会限制加入后的新版本。若对象已更新，重新读取并请旅者重新确认，禁止自动放宽范围。
+
+获准读取旧版后，还需要有该版解密能力的所有者设备确认 `{ kind: "share", object, revision, member }`。接收者在加密记录 `get` 或加密文件 `preview` 中携带 `object`、`revision` 及所有者的梦境编号 `ownerMember`。没有可用密钥时保留密文并提示补发。不能把选人码当作成员编号，也不能将其他梦境的编号带入当前梦境。

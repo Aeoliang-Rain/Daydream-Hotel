@@ -7,17 +7,45 @@
       "role": "frontend",
       "version": "0.1.0",
       "interface": 1,
-      "requires": {}
+      "requires": {
+        "bridge": 1
+      }
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/bridge.js"
     }
   },
   "actions": [],
   "resources": [],
   "requirements": {
-    "platforms": ["windows", "android", "web"],
-    "devices": ["desktop", "phone", "tablet"],
-    "windows": ["fullscreen", "split", "window"],
-    "inputAny": ["touch", "pointer", "pen"],
-    "orientation": ["portrait", "landscape"],
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
     "minWidth": 240,
     "minHeight": 240,
     "preferredWidth": 720,
@@ -31,8 +59,14 @@
       "id": "timer",
       "label": "休息一下",
       "path": "/",
-      "layers": ["main"],
-      "kinds": ["instant", "scheduled", "remote"]
+      "layers": [
+        "main"
+      ],
+      "kinds": [
+        "instant",
+        "scheduled",
+        "remote"
+      ]
     }
   ]
 }

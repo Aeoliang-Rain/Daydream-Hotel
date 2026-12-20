@@ -271,16 +271,33 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
       item: string,
       member: string,
       history: "future" | "current" | "history" | "revoke",
+      options: { historyWindow?: readonly [number, number]; expectedRevision?: string } = {},
     ) {
       fields(resource, item, "cloud");
+      const window = options.historyWindow;
+      if (
+        window !== undefined &&
+        (history !== "history" ||
+          !Array.isArray(window) ||
+          window.length !== 2 ||
+          !window.every(Number.isSafeInteger) ||
+          window[0] < 0 ||
+          window[0] >= window[1] ||
+          window[1] > 253402300800000)
+      )
+        throw invalid();
+      const restriction = window ? { historyWindow: [window[0], window[1]] } : {};
       const here = await current(false);
       const { context, delivery, counter } = await fetch(resource, item, here);
-      const targets = { counter, epoch: String(identity.epoch), member, history };
+      if (options.expectedRevision !== undefined && context.revision !== options.expectedRevision)
+        throw Error("ENCRYPTED_OBJECT_CHANGED");
+      const targets = { counter, epoch: String(identity.epoch), member, history, ...restriction };
       const proof = await device<string>(here, "storageShare", { context, delivery, targets });
       return send<{ changed: boolean }>(resource, here, "vaultManage", {
         item,
         member,
         history,
+        ...restriction,
         proof,
       });
     }

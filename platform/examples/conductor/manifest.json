@@ -41,7 +41,9 @@
       "role": "frontend",
       "version": "0.1.0",
       "interface": 1,
-      "requires": {},
+      "requires": {
+        "bridge": 1
+      },
       "entry": "frontend/main.ts",
       "imports": [
         "music.status",
@@ -49,6 +51,13 @@
         "report.show",
         "report.inspect"
       ]
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/bridge.js"
     }
   }
 }

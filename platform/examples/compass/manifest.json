@@ -15,9 +15,6 @@
         "check.weather",
         "check.trust",
         "check.location"
-      ],
-      "secure": [
-        "read"
       ]
     },
     "compass": {
@@ -55,6 +52,9 @@
           "scope": "",
           "purpose": "确认能否使用粗略定位，不获取位置"
         }
+      ],
+      "secure": [
+        "read"
       ]
     }
   },

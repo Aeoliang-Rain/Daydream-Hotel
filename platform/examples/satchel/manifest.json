@@ -6,8 +6,17 @@
       "role": "frontend",
       "interface": 1,
       "version": "0.1.0",
-      "requires": {},
+      "requires": {
+        "bridge": 1
+      },
       "entry": "frontend/main.ts"
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/bridge.js"
     }
   },
   "actions": [],

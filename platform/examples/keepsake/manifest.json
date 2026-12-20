@@ -6,7 +6,9 @@
       "role": "frontend",
       "version": "0.1.0",
       "interface": 1,
-      "requires": {},
+      "requires": {
+        "bridge": 1
+      },
       "entry": "frontend/main.ts",
       "label": "随行匣"
     },
@@ -14,9 +16,18 @@
       "role": "frontend",
       "version": "0.1.0",
       "interface": 1,
-      "requires": {},
+      "requires": {
+        "bridge": 1
+      },
       "entry": "frontend/main.ts",
       "label": "随行匣大字"
+    },
+    "bridge": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/bridge.js"
     }
   },
   "actions": [],

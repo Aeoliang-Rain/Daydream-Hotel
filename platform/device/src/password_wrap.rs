@@ -1,0 +1,319 @@
+//! User-password re-encryption of storage keys (DEC-CoreReviewer-5b5d3af9-004 #13/#19).
+//!
+//! Security properties:
+//! - Uses RFC 9106 Argon2id (v0x13) with strict minimum cost floor (`m >= 65536 KiB`,
+//!   `t >= 3`, `p >= 1`) to resist offline brute-force and KDF downgrade attacks.
+//! - Wraps the 32-byte data key with AES-256-GCM bound to AAD containing
+//!   `(instanceId, userId, dreamId, resourceId, keyVersion, mCost, tCost, pCost, salt)`.
+//! - Passwords and derived KEKs are stored in `Zeroizing` buffers and scrubbed on drop.
+//! - Includes `UnlockGuard` anti-bruteforce exponential backoff / lockout tracker.
+//! - Password input MUST occur exclusively inside the trusted hotel local backend UI;
+//!   cloud functions and backups CANNOT decrypt data protected by a lost password.
+use super::*;
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use argon2::{Algorithm, Argon2, Params, Version};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub const MIN_M_COST_KIB: u32 = 65_536; // 64 MiB
+pub const MIN_T_COST: u32 = 3;
+pub const MIN_P_COST: u32 = 1;
+pub const MAX_M_COST_KIB: u32 = 524_288; // 512 MiB cap against DoS
+pub const MAX_T_COST: u32 = 16;
+pub const MAX_P_COST: u32 = 8;
+const AAD_DOMAIN: &[u8] = b"daydream-password-key-wrap-v1\0";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PasswordWrapScope {
+    pub instance_id: String,
+    pub user_id: String,
+    pub dream_id: String,
+    pub resource_id: String,
+    pub key_version: u32,
+}
+
+impl PasswordWrapScope {
+    fn validate(&self) -> Result<()> {
+        require(
+            label(&self.instance_id)
+                && label(&self.user_id)
+                && label(&self.dream_id)
+                && label(&self.resource_id)
+                && self.key_version > 0,
+            Error::Invalid,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PasswordWrappedKey {
+    pub format: String,
+    pub kdf: String,
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_key_b64: String,
+    pub scope: PasswordWrapScope,
+}
+
+fn check_params(m_cost_kib: u32, t_cost: u32, p_cost: u32, enforce_prod_floor: bool) -> Result<Params> {
+    if enforce_prod_floor {
+        require(
+            (MIN_M_COST_KIB..=MAX_M_COST_KIB).contains(&m_cost_kib)
+                && (MIN_T_COST..=MAX_T_COST).contains(&t_cost)
+                && (MIN_P_COST..=MAX_P_COST).contains(&p_cost),
+            Error::Untrusted,
+        )?;
+    } else {
+        require(
+            (8..=MAX_M_COST_KIB).contains(&m_cost_kib)
+                && (1..=MAX_T_COST).contains(&t_cost)
+                && (1..=MAX_P_COST).contains(&p_cost),
+            Error::Invalid,
+        )?;
+    }
+    Params::new(m_cost_kib, t_cost, p_cost, Some(32)).map_err(|_| Error::Invalid)
+}
+
+fn derive_kek(password: &[u8], salt: &[u8; 16], params: Params) -> Result<Zeroizing<[u8; 32]>> {
+    require(!password.is_empty() && password.len() <= 1024, Error::Invalid)?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut kek = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(password, salt, kek.as_mut())
+        .map_err(|_| Error::Invalid)?;
+    Ok(kek)
+}
+
+fn build_aad(
+    scope: &PasswordWrapScope,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt_b64: &str,
+) -> Result<Vec<u8>> {
+    input(
+        AAD_DOMAIN,
+        &serde_json::json!({
+            "instanceId": scope.instance_id,
+            "userId": scope.user_id,
+            "dreamId": scope.dream_id,
+            "resourceId": scope.resource_id,
+            "keyVersion": scope.key_version,
+            "mCostKib": m_cost_kib,
+            "tCost": t_cost,
+            "pCost": p_cost,
+            "saltB64": salt_b64,
+        }),
+    )
+}
+
+/// Wraps a 32-byte storage key with a user password using production Argon2id parameters.
+pub fn wrap_key_with_password(
+    password: &[u8],
+    data_key: &[u8; 32],
+    scope: PasswordWrapScope,
+) -> Result<PasswordWrappedKey> {
+    wrap_key_with_params(password, data_key, scope, MIN_M_COST_KIB, MIN_T_COST, MIN_P_COST, true)
+}
+
+fn wrap_key_with_params(
+    password: &[u8],
+    data_key: &[u8; 32],
+    scope: PasswordWrapScope,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    enforce_prod_floor: bool,
+) -> Result<PasswordWrappedKey> {
+    scope.validate()?;
+    let params = check_params(m_cost_kib, t_cost, p_cost, enforce_prod_floor)?;
+    let salt = random::<16>()?;
+    let nonce_bytes = random::<12>()?;
+    let kek = derive_kek(password, &salt, params)?;
+    let salt_b64 = encode(&*salt);
+    let aad = build_aad(&scope, m_cost_kib, t_cost, p_cost, &salt_b64)?;
+    let cipher = Aes256Gcm::new_from_slice(kek.as_ref()).map_err(|_| Error::Invalid)?;
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(*nonce_bytes),
+            Payload {
+                msg: data_key,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Invalid)?;
+    Ok(PasswordWrappedKey {
+        format: "daydream.pwdwrap/1".into(),
+        kdf: "argon2id-v19".into(),
+        m_cost_kib,
+        t_cost,
+        p_cost,
+        salt_b64,
+        nonce_b64: encode(&*nonce_bytes),
+        wrapped_key_b64: encode(&ciphertext),
+        scope,
+    })
+}
+
+/// Unwraps a 32-byte storage key using the user's password and verifies scope + KDF floor.
+pub fn unwrap_key_with_password(
+    password: &[u8],
+    wrapped: &PasswordWrappedKey,
+    expected_scope: &PasswordWrapScope,
+) -> Result<Zeroizing<[u8; 32]>> {
+    unwrap_key_internal(password, wrapped, expected_scope, true)
+}
+
+fn unwrap_key_internal(
+    password: &[u8],
+    wrapped: &PasswordWrappedKey,
+    expected_scope: &PasswordWrapScope,
+    enforce_prod_floor: bool,
+) -> Result<Zeroizing<[u8; 32]>> {
+    expected_scope.validate()?;
+    require(
+        wrapped.format == "daydream.pwdwrap/1"
+            && wrapped.kdf == "argon2id-v19"
+            && &wrapped.scope == expected_scope,
+        Error::Untrusted,
+    )?;
+    let params = check_params(
+        wrapped.m_cost_kib,
+        wrapped.t_cost,
+        wrapped.p_cost,
+        enforce_prod_floor,
+    )?;
+    let salt = decode::<16>(&wrapped.salt_b64)?;
+    let nonce_bytes = decode::<12>(&wrapped.nonce_b64)?;
+    let ciphertext = bounded(&wrapped.wrapped_key_b64, 64)?;
+    let kek = derive_kek(password, &salt, params)?;
+    let aad = build_aad(
+        expected_scope,
+        wrapped.m_cost_kib,
+        wrapped.t_cost,
+        wrapped.p_cost,
+        &wrapped.salt_b64,
+    )?;
+    let cipher = Aes256Gcm::new_from_slice(kek.as_ref()).map_err(|_| Error::Invalid)?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                &Nonce::from(nonce_bytes),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Integrity)?,
+    );
+    require(plain.len() == 32, Error::Integrity)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&plain);
+    Ok(out)
+}
+
+/// Anti-bruteforce backoff and lockout tracker enforced by the hotel local backend
+/// before invoking `unwrap_key_with_password`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnlockGuard {
+    pub consecutive_failures: u32,
+    pub locked_until_unix: u64,
+}
+
+impl UnlockGuard {
+    pub fn check_allowed(&self, now_unix: u64) -> Result<()> {
+        require(now_unix >= self.locked_until_unix, Error::Expired)
+    }
+
+    pub fn record_failure(&mut self, now_unix: u64) -> u64 {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay_secs = match self.consecutive_failures {
+            0..=2 => 0,
+            3 => 5,
+            4 => 15,
+            5 => 60,
+            6..=9 => 300,
+            _ => 900,
+        };
+        self.locked_until_unix = now_unix.saturating_add(delay_secs);
+        delay_secs
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until_unix = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_scope() -> PasswordWrapScope {
+        PasswordWrapScope {
+            instance_id: "inst-1".into(),
+            user_id: "user-1".into(),
+            dream_id: "dream-1".into(),
+            resource_id: "diary".into(),
+            key_version: 1,
+        }
+    }
+
+    #[test]
+    fn prod_argon2id_wrap_unwrap_and_tamper_checks() {
+        let key = [0x42u8; 32];
+        let scope = sample_scope();
+        let wrapped = wrap_key_with_password(b"correct-horse-battery", &key, scope.clone()).unwrap();
+        let recovered =
+            unwrap_key_with_password(b"correct-horse-battery", &wrapped, &scope).unwrap();
+        assert_eq!(*recovered, key);
+
+        // Wrong password fails integrity
+        assert_eq!(
+            unwrap_key_with_password(b"wrong-password", &wrapped, &scope).unwrap_err(),
+            Error::Integrity
+        );
+
+        // Wrong resource scope fails Untrusted
+        let mut other_scope = scope.clone();
+        other_scope.resource_id = "health".into();
+        assert_eq!(
+            unwrap_key_with_password(b"correct-horse-battery", &wrapped, &other_scope).unwrap_err(),
+            Error::Untrusted
+        );
+
+        // Downgraded weak KDF params rejected on production unwrap
+        let weak = wrap_key_with_params(b"pw", &key, scope.clone(), 1024, 1, 1, false).unwrap();
+        assert_eq!(
+            unwrap_key_with_password(b"pw", &weak, &scope).unwrap_err(),
+            Error::Untrusted
+        );
+    }
+
+    #[test]
+    fn unlock_guard_enforces_exponential_backoff_and_resets_on_success() {
+        let mut g = UnlockGuard::default();
+        assert!(g.check_allowed(1000).is_ok());
+        assert_eq!(g.record_failure(1000), 0);
+        assert_eq!(g.record_failure(1001), 0);
+        assert_eq!(g.record_failure(1002), 5);
+        assert_eq!(g.check_allowed(1006).unwrap_err(), Error::Expired);
+        assert!(g.check_allowed(1007).is_ok());
+        for _ in 0..7 {
+            g.record_failure(2000);
+        }
+        assert_eq!(g.locked_until_unix, 2900);
+        g.record_success();
+        assert_eq!(g.consecutive_failures, 0);
+        assert!(g.check_allowed(2001).is_ok());
+    }
+}

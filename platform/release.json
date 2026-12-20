@@ -1,6 +1,6 @@
 {
-  "softwareVersion": "0.2.1",
-  "previewVersion": "0.2.1-preview",
+  "softwareVersion": "0.3.0",
+  "previewVersion": "0.3.0-preview",
   "sdkVersion": "0.5.0",
   "protocolVersion": 5,
   "defaultProtocols": [5, 4],

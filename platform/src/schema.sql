@@ -256,6 +256,27 @@ CREATE TABLE IF NOT EXISTS checkpoint_health (
   point uuid PRIMARY KEY, checked timestamptz NOT NULL DEFAULT clock_timestamp(),
   problem text, repaired bigint NOT NULL DEFAULT 0
 );
+-- Resumable chunked checkpoint verification jobs (prevents 25s HTTP 408 on 100 GiB DR).
+CREATE TABLE IF NOT EXISTS verify_job (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  point uuid NOT NULL,
+  actor uuid REFERENCES traveler,
+  status text NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+  cutoff bigint,
+  last_user uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+  last_app uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+  last_key text NOT NULL DEFAULT '',
+  checked bigint NOT NULL DEFAULT 0,
+  repairs bigint NOT NULL DEFAULT 0,
+  problem text,
+  started timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated timestamptz NOT NULL DEFAULT clock_timestamp(),
+  finished timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS verify_job_active_point
+  ON verify_job(point) WHERE status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS verify_job_queue
+  ON verify_job(started ASC) WHERE status IN ('queued','running');
 CREATE TABLE IF NOT EXISTS damaged_material (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   found timestamptz NOT NULL DEFAULT clock_timestamp(),

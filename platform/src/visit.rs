@@ -3,7 +3,10 @@
 use super::*;
 use ring::hmac;
 use serde_json::Value;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+};
 use uuid::Uuid;
 
 pub(crate) const HEADER: &str = "x-hotel-cloud-receipt";
@@ -98,10 +101,72 @@ pub(crate) fn receipt_for(key: &hmac::Key, op: &str, tool: Option<&LoginTool>) -
         URL_SAFE_NO_PAD.encode(mac.as_ref())
     )
 }
+const FORBIDDEN_CAPABILITIES: &[&str] = &[
+    "login",
+    "reauth",
+    "deviceManagement",
+    "deviceEnroll",
+    "authManagement",
+    "permissionManagement",
+    "mandatoryUserConfirmation",
+    "strongVault",
+    "vaultStrong",
+];
+const CLOUD_CAPABILITIES: &[&str] = &[
+    "cloudPrivacyRead",
+    "payment",
+    "destructiveDelete",
+    "outboundSend",
+    "crossDreamDelegation",
+    "studioPublish",
+];
+pub(crate) fn valid_preset(preset: &str) -> bool {
+    matches!(
+        preset,
+        "personal" | "temporary" | "incognito" | "script" | "custom"
+    )
+}
+pub(crate) fn validate_cloud_allowed(product: &str, items: &[String]) -> Res<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for item in items {
+        if FORBIDDEN_CAPABILITIES
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(item))
+            || !CLOUD_CAPABILITIES.contains(&item.as_str())
+            || (item == "studioPublish" && product != "studio")
+        {
+            return Err(Fault(400, "INVALID_LOGIN_PERMISSION"));
+        }
+        out.insert(item.clone());
+    }
+    Ok(out)
+}
+pub(crate) fn receipt_v2(
+    key: &hmac::Key,
+    op: &str,
+    tool: Option<&LoginTool>,
+    preset: &str,
+    cloud_allowed: &BTreeSet<String>,
+) -> String {
+    let issued = clock();
+    let binding = tool.map(LoginTool::digest).unwrap_or_default();
+    let perms = cloud_allowed.iter().cloned().collect::<Vec<_>>().join(",");
+    let perms_b64 = URL_SAFE_NO_PAD.encode(perms.as_bytes());
+    let message = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
+    let tag = hmac::sign(key, message.as_bytes());
+    let mac = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    if binding.is_empty() {
+        format!("v2.{issued}.{preset}.{perms_b64}.{mac}")
+    } else {
+        format!("v2.{issued}.{binding}.{preset}.{perms_b64}.{mac}")
+    }
+}
 struct Choice {
     tool: Option<String>,
     uid: Uuid,
     product: String,
+    preset: String,
+    cloud_allowed: BTreeSet<String>,
     expires: u64,
     spent_until: u64,
     enabled: bool,
@@ -122,6 +187,16 @@ impl Ledger {
     // Only the private gateway's envelope may supply the operation and proof.
     // No entry is written for a missing, old or invalid grant.
     pub(crate) fn cloud(&self, v: &Value, uid: Uuid, product: &str, close: bool) -> bool {
+        self.allows(v, uid, product, "cloudPrivacyRead", close)
+    }
+    pub(crate) fn allows(
+        &self,
+        v: &Value,
+        uid: Uuid,
+        product: &str,
+        capability: &str,
+        close: bool,
+    ) -> bool {
         let (Some(key), Some(op)) = (&self.key, v["visit"].as_str()) else {
             return false;
         };
@@ -133,22 +208,65 @@ impl Ledger {
         };
         let time = clock();
         if let Some(value) = v["visitReceipt"].as_str() {
-            let Some((issued, mac)) = value.split_once('.') else {
-                return false;
-            };
-            let (tool, mac) = match mac.split_once('.') {
-                Some((digest, mac)) if digest.len() == 43 && product == "traveler" => {
-                    (Some(digest.to_owned()), mac)
-                }
-                Some(_) => return false,
-                None => (None, mac),
-            };
+            let (issued, tool, preset, cloud_allowed, message, mac) =
+                if let Some(rest) = value.strip_prefix("v2.") {
+                    let parts: Vec<&str> = rest.split('.').collect();
+                    let (issued, tool, preset, perms_b64, mac) = match parts.as_slice() {
+                        [issued, preset, perms_b64, mac] => {
+                            (*issued, None, *preset, *perms_b64, *mac)
+                        }
+                        [issued, binding, preset, perms_b64, mac]
+                            if binding.len() == 43 && product == "traveler" =>
+                        {
+                            (*issued, Some((*binding).to_owned()), *preset, *perms_b64, *mac)
+                        }
+                        _ => return false,
+                    };
+                    if !valid_preset(preset) {
+                        return false;
+                    }
+                    let Ok(perms_bytes) = URL_SAFE_NO_PAD.decode(perms_b64) else {
+                        return false;
+                    };
+                    let Ok(perms_str) = std::str::from_utf8(&perms_bytes) else {
+                        return false;
+                    };
+                    let parsed: Vec<String> = if perms_str.is_empty() {
+                        Vec::new()
+                    } else {
+                        perms_str.split(',').map(str::to_owned).collect()
+                    };
+                    let Ok(allowed) = validate_cloud_allowed(product, &parsed) else {
+                        return false;
+                    };
+                    let perms = allowed.iter().cloned().collect::<Vec<_>>().join(",");
+                    if perms != perms_str {
+                        return false;
+                    }
+                    let binding = tool.as_deref().unwrap_or_default();
+                    let msg = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
+                    (issued, tool, preset.to_owned(), allowed, msg, mac)
+                } else {
+                    let Some((issued, mac)) = value.split_once('.') else {
+                        return false;
+                    };
+                    let (tool, mac) = match mac.split_once('.') {
+                        Some((digest, mac)) if digest.len() == 43 && product == "traveler" => {
+                            (Some(digest.to_owned()), mac)
+                        }
+                        Some(_) => return false,
+                        None => (None, mac),
+                    };
+                    let msg = match tool.as_ref() {
+                        Some(binding) => format!("ddh.login-tool/1.{issued}.{op}.{binding}"),
+                        None => format!("{issued}.{op}"),
+                    };
+                    let mut allowed = BTreeSet::new();
+                    allowed.insert("cloudPrivacyRead".to_owned());
+                    (issued, tool, "custom".to_owned(), allowed, msg, mac)
+                };
             let (Ok(issued), Ok(tag)) = (issued.parse::<u64>(), URL_SAFE_NO_PAD.decode(mac)) else {
                 return false;
-            };
-            let message = match tool.as_ref() {
-                Some(binding) => format!("ddh.login-tool/1.{issued}.{op}.{binding}"),
-                None => format!("{issued}.{op}"),
             };
             if issued < self.started
                 || issued > time.saturating_add(5000)
@@ -171,6 +289,8 @@ impl Ledger {
                     tool,
                     uid,
                     product: product.to_owned(),
+                    preset,
+                    cloud_allowed,
                     expires: expires.min(time + 3600000),
                     spent_until: issued + 120001,
                     enabled: true,
@@ -185,15 +305,41 @@ impl Ledger {
         }
         if close || current.expires <= time {
             current.enabled = false;
+            current.cloud_allowed.clear();
         }
         if let Some(caller) = v["data"].get("pairedReader") {
             return current.enabled
+                && current.cloud_allowed.contains(capability)
                 && current
                     .tool
                     .as_deref()
                     .is_some_and(|expected| LoginTool::matches(caller, expected));
         }
-        current.enabled
+        current.enabled && current.cloud_allowed.contains(capability)
+    }
+    pub(crate) fn status(&self, op: &str, uid: Uuid, product: &str) -> Option<Value> {
+        let table = self.choices.lock().ok()?;
+        let entry = table.get(op)?;
+        if entry.uid != uid || entry.product != product || !entry.enabled || entry.expires <= clock() {
+            return None;
+        }
+        Some(json!({
+            "preset": entry.preset,
+            "cloudAllowed": entry.cloud_allowed,
+            "expires": entry.expires / 1000,
+        }))
+    }
+    pub(crate) fn revoke_one(&self, op: &str, uid: Uuid, product: &str, cap: &str) -> bool {
+        let Ok(mut table) = self.choices.lock() else {
+            return false;
+        };
+        let Some(entry) = table.get_mut(op) else {
+            return false;
+        };
+        if entry.uid != uid || entry.product != product {
+            return false;
+        }
+        entry.cloud_allowed.remove(cap)
     }
 }
 #[cfg(test)]
@@ -282,5 +428,44 @@ mod tests {
         assert!(!ledger.cloud(&envelope, actor, "admin", true));
         assert!(!ledger.cloud(&grant, actor, "admin", false));
         assert!(!ledger.cloud(&envelope, actor, "admin", false));
+    }
+    #[test]
+    fn v2_preset_receipts_enforce_studio_only_forbidden_and_per_item_revoke() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"v2 preset key");
+        let ledger = Ledger {
+            key: Some(key.clone()),
+            started: clock(),
+            choices: Mutex::default(),
+        };
+        let hotel = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+        assert!(validate_cloud_allowed("traveler", &["studioPublish".into()]).is_err());
+        assert!(validate_cloud_allowed("admin", &["studioPublish".into()]).is_err());
+        assert!(validate_cloud_allowed("studio", &["studioPublish".into()]).is_ok());
+        for bad in ["login", "deviceManagement", "authManagement", "strongVault"] {
+            assert!(validate_cloud_allowed("studio", &[bad.into()]).is_err());
+        }
+        let mut perms = BTreeSet::new();
+        perms.insert("cloudPrivacyRead".to_owned());
+        perms.insert("studioPublish".to_owned());
+        let op = operation(hotel, "studio", "n1", "c1");
+        let signed = receipt_v2(&key, &op, None, "script", &perms);
+        let req = json!({
+            "visit": op,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed,
+            "visitPreset": "script",
+            "visitCloudAllowed": ["cloudPrivacyRead", "studioPublish"],
+            "data": {}
+        });
+        assert!(ledger.allows(&req, actor, "studio", "studioPublish", false));
+        let mut poll = req.clone();
+        poll.as_object_mut().unwrap().remove("visitReceipt");
+        assert!(ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
+        assert!(ledger.revoke_one(&op, actor, "studio", "studioPublish"));
+        assert!(!ledger.allows(&poll, actor, "studio", "studioPublish", false));
+        assert!(ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
+        assert!(!ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", true));
+        assert!(!ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
     }
 }

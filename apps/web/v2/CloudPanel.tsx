@@ -19,6 +19,12 @@ export function cloudActions(program: Program, source?: string) {
   if (!ui || ui.role !== "frontend") return [];
   return program.actions.filter((a) => {
     const target = program.layers[a.layer];
+    const reachable =
+      target &&
+      Object.entries(ui.requires).some(([id, iface]) => {
+        const mid = program.layers[id];
+        return mid?.role === "local" && mid.interface === iface && mid.requires[a.layer] === target.interface;
+      });
     return (
       target?.role === "cloud" &&
       (a.cloud?.operation === "daily" ||
@@ -26,7 +32,7 @@ export function cloudActions(program: Program, source?: string) {
         a.cloud?.operation === "compute" ||
         a.cloud?.operation === "merge" ||
         (a.cloud?.operation === "connector" && a.sideEffect === "payment")) &&
-      ui.requires[a.layer] === target.interface &&
+      reachable &&
       ui.allow?.includes(a.name) &&
       a.audience.includes("ui")
     );

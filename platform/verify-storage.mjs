@@ -252,11 +252,46 @@ export async function verifyStorage(args) {
     /INVALID_ENCRYPTED_OBJECT/,
   );
   const cases = [];
-  for (const history of ["future", "current", "history"]) {
+  for (const history of ["future", "current", "history", "window"]) {
     const key = uuid();
     const first = await a.store.put(notes, key, { message: "first" });
     const saved = await a.store.put(notes, key, { message: "snapshot" }, first.revision);
-    await a.store.manage(notes, key, b.member, history);
+    if (history === "window") {
+      const { rows } = await db.query(
+        "SELECT floor(extract(epoch FROM created)*1000)::bigint AS stamp FROM encrypted_edition WHERE version IN ($1,$2) ORDER BY change_id",
+        [first.revision, saved.revision],
+      );
+      const stamp = Number(rows[1].stamp);
+      assert(stamp > Number(rows[0].stamp));
+      const options = { historyWindow: [stamp, stamp + 1], expectedRevision: saved.revision };
+      await assert.rejects(
+        a.store.manage(notes, key, b.member, "history", {
+          ...options,
+          expectedRevision: first.revision,
+        }),
+        /ENCRYPTED_OBJECT_CHANGED/,
+      );
+      await assert.rejects(a.store.manage(notes, key, b.member, "future", options));
+      await assert.rejects(
+        a.store.manage(notes, key, b.member, "history", { historyWindow: [stamp, stamp] }),
+      );
+      const checked = a.bridge.cloud({
+        request: async (name, op, request) => {
+          if (op.command === "vaultManage") {
+            const { historyWindow, ...broader } = op;
+            assert.deepEqual(historyWindow, options.historyWindow);
+            await assert.rejects(a.login.request(name, broader), /STORAGE_DENIED/);
+            await assert.rejects(
+              a.login.request(name, { ...op, historyWindow: [0, stamp + 1] }),
+              /STORAGE_DENIED/,
+            );
+          }
+          return a.login.request(name, op, request);
+        },
+      });
+      await checked.manage(notes, key, b.member, "history", options);
+      await assert.rejects(a.store.share(notes, key, first.revision, b.member), /STORAGE_DENIED/);
+    } else await a.store.manage(notes, key, b.member, history);
     if (history !== "future") await a.store.share(notes, key, saved.revision, b.member);
     if (history === "history") await a.store.share(notes, key, first.revision, b.member);
     cases.push({ key, first, saved, history });
@@ -264,6 +299,11 @@ export async function verifyStorage(args) {
   const { point } = await rpc("checkpoint", {}, "admin");
   for (const test of cases)
     test.later = await a.store.put(notes, test.key, { message: "later" }, test.saved.revision);
+  const selected = cases.find((test) => test.history === "window");
+  assert.equal(
+    (await b.store.get(notes, selected.key, selected.later.revision, a.member)).value.message,
+    "later",
+  );
   const review = { point, scope: "dream", dream: ctx.dream, confirmScope: "dream" };
   const before = await rpc("inspect", review, "admin");
   assert.equal(before.changes, cases.length);
@@ -351,6 +391,6 @@ export async function verifyStorage(args) {
     actor.peer.vault.free();
   }
   console.log(
-    "Encrypted storage: local JSON and file, vault restart, signed ACL replay denial, atomic attachment quota rollback, lost commit response, four privacy combinations, 3 history policies across real rollback, key recovery and revocation OK",
+    "Encrypted storage: local JSON and file, vault restart, signed ACL replay denial, atomic attachment quota rollback, lost commit response, four privacy combinations, 3 history policies and signed time range across real rollback, key recovery and revocation OK",
   );
 }
