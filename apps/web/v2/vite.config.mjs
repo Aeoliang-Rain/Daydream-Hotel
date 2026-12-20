@@ -38,6 +38,7 @@ function devOptions() {
     },
     proxy: {
       "/client": {
+        ws: true,
         target: `http://127.0.0.1:${port("DDH_CLIENT_PORT", { traveler: 4931, studio: 4932, admin: 4933 }[product])}`,
       },
     },
@@ -63,6 +64,7 @@ export default defineConfig(({ command }) => ({
     strictPort: true,
     proxy: {
       "/client": {
+        ws: true,
         target: `http://127.0.0.1:${{ traveler: 4931, studio: 4932, admin: 4933 }[product]}`,
       },
     },

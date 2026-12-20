@@ -11,7 +11,10 @@
     "automation.openapi.json",
     "automation.md",
     "peer.md",
-    "push.md"
+    "push.md",
+    "clipboard.md",
+    "location.md",
+    "capture.md"
   ],
   "exports": {
     ".": {

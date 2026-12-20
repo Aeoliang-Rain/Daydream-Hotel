@@ -14,6 +14,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { type DataProject, studioProjects } from "../../../platform/sdk/src/migration";
 import { ConnectorSettings } from "./CloudPanel";
 import { CreatorBuilds } from "./CreatorBuilds";
+import { CreatorGit } from "./CreatorGit";
 import { type Current, NewProject, type Run, dev } from "./CreatorSource";
 import { ListingPanel } from "./ListingPanel";
 import { MigrationPanel } from "./MigrationPanel";
@@ -42,7 +43,9 @@ export function Creator({
   const [issue, warn] = useState(false);
   const [opening, create] = useState<boolean>();
   const [id, pick] = useState("");
+  const [tools, allowTools] = useState(false);
   const [forge, enableForge] = useState<boolean>();
+  const [publicGitOrigin, registerOrigin] = useState<string>();
   const [tab, select] = useState<Section>("builds");
   const [loading, wait] = useState(true);
   const [notice, tell] = useState("");
@@ -64,6 +67,8 @@ export function Creator({
       assign(grants);
       set(rows);
       enableForge(state?.enabled);
+      allowTools(Boolean(state?.gitSupported));
+      registerOrigin(state?.publicGitOrigin);
       pick((prev) =>
         rows.some((v) => v.id === prev) || grants.some((v) => v.dream === prev)
           ? prev
@@ -120,13 +125,16 @@ export function Creator({
           </Button>
         )}
       </div>
+      {!debug && projects && <CreatorGit hotel={hotel} run={run} available={tools} />}
       {issue && !debug && <output>暂时无法读取受托项目。请核对连接并刷新。</output>}
       {loading && !projects && <output>正在读取项目清单…</output>}
       {!loading && !projects && <output>未能读取项目。请检查酒店连接后刷新。</output>}
       {!debug && forge === undefined && projects && (
         <output>暂时无法核实 Forgejo 的连接。仍可登记公开来源。</output>
       )}
-      {!debug && opening && <NewProject forge={!!forge} run={run} created={created} />}
+      {!debug && opening && (
+        <NewProject forge={!!forge} publicGitOrigin={publicGitOrigin} run={run} created={created} />
+      )}
       {notice && !project?.current_digest && !opening && !debug && <output>{notice}</output>}
       {project && (
         <section key={project.id} className="stack">

@@ -13,7 +13,7 @@ fn require(v: bool) -> Res<()> {
     if v { Ok(()) } else { Err(MISSING) }
 }
 fn label(s: &str, n: usize) -> bool {
-    !s.is_empty() && s.trim()==s && s.len()<=n && !s.chars().any(|c|c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+    !s.is_empty() && s.trim()==s && s.len()<=n && !s.chars().any(|c|c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
 }
 fn name(s: &str) -> bool {
     s.len() <= 64
@@ -86,8 +86,11 @@ fn fields(schema: &BTreeMap<String, String>) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Privacy {
+    #[serde(default)]
     purpose: String,
+    #[serde(default)]
     contents: Vec<String>,
+    #[serde(default)]
     revision: u32,
 }
 
@@ -99,7 +102,7 @@ fn concrete(text: &str) -> bool {
     let normalized: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
     !matches!(
         normalized.as_str(),
-        "个人信息"
+        "" | "个人信息"
             | "隐私数据"
             | "用户数据"
             | "用户信息"
@@ -265,6 +268,12 @@ struct Package {
     connections:Vec<crate::network::Service>,
     #[serde(default)]
     notifications:Vec<crate::push::Category>,
+    #[serde(default)]
+    clipboard:Vec<crate::clipboard::Declaration>,
+    #[serde(default)]
+    location:Vec<crate::location::Declaration>,
+    #[serde(default)]
+    capture:Vec<crate::capture::Declaration>,
     requirements: Requirements,
 }
 impl Package {
@@ -349,7 +358,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("dream.") && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !a.name.starts_with("notifications.") && !a.name.starts_with("capture.") && !a.name.starts_with("location.") && !a.name.starts_with("clipboard.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -359,7 +368,7 @@ impl Package {
                             l.role=="frontend" && self.default_frontend.as_ref()==Some(&a.layer) &&
                             a.audience==["dream"] && a.risk=="low" && a.side_effect=="none" &&
                             l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty() && l.requires.is_empty() &&
-                            self.connections.is_empty() && self.notifications.is_empty() && self.resources.is_empty()
+                            self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.resources.is_empty()
                         } else {l.role!="frontend"})
                     && options(&a.audience, &["ui", "ai", "dream", "local"])
                     && matches!(
@@ -443,6 +452,9 @@ pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     functions::validate(&data)?;
     crate::network::validate(&data)?;
     crate::push::validate(&data)?;
+    crate::clipboard::validate(&data)?;
+    crate::location::validate(&data)?;
+    crate::capture::validate(&data)?;
     Ok(data)
 }
 // A signature binds the hashes of *all* executable bodies. Keep private
@@ -556,6 +568,11 @@ mod tests {
                     json!(["用于优化体验"]),
                     json!(["topic_name"]),
                     json!(["日记库"]),
+                    json!(["用户 数据"]),
+                    json!(["???"]),
+                    json!(["内容分类","内容分类"]),
+                    json!(["用户邮箱test@example.invalid"]),
+                    json!(["日记正文\u{2028}"] ),
                     json!(["本人查询日记"]),
                 ] {
                     m["resources"][0]["privacy"] =

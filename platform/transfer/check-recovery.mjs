@@ -1,3 +1,4 @@
+import { sourceFixture } from "../verify-source.mjs";
 // Only disposable loopback databases. All secrets and actor identities are generated here.
 import { strict as assert } from "node:assert";
 import { fork, spawn } from "node:child_process";
@@ -30,6 +31,7 @@ const db = new pg.Client({ connectionString: url.href });
 await db.connect();
 const instance = uuid();
 const dataTest = process.env.TRANSFER_STUDIO_DATA === "1";
+const registry = dataTest ? await sourceFixture(db) : undefined;
 const dataKey = randomBytes(32).toString("base64url");
 const keys = Object.fromEntries(
   ["admin", "traveler", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
@@ -89,6 +91,7 @@ async function start(reserve = "0") {
       TMP: root,
       PATH: process.env.PATH,
       HOTEL_ID: instance,
+      PUBLIC_GIT_ORIGIN: registry?.origin,
       HOTEL_BIND: bind,
       KEY_ADMIN: keys.admin,
       KEY_STUDIO: keys.studio,
@@ -150,8 +153,10 @@ async function run() {
   const bob = (await rpc("me", {}, "traveler", 200, "bob")).id;
   const carol = (await rpc("me", {}, "studio", 200, "carol")).id;
   if (dataTest) {
+    await registry.setup();
     const { verifyStudio } = await import("./check-studio-data.mjs");
     await verifyStudio({
+      registry,
       db,
       rpc,
       studio,
@@ -631,6 +636,7 @@ try {
   await run();
 } finally {
   await stop();
+  registry?.close();
   backend?.kill();
   await db.end();
 }

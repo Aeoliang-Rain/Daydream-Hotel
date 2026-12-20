@@ -70,6 +70,9 @@ struct Profile {
     route: Route,
     session: Option<String>,
     policy: Retention,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<Value>,
 }
 impl Profile {
     fn view(&self, default: bool) -> Value {
@@ -295,6 +298,8 @@ pub(super) struct Binding {
     pub(super) owner: Option<String>,
     pub(super) generation: String,
     _lease: Option<File>,
+    #[cfg(windows)]
+    pub(super) git: git::Book,
 }
 impl Binding {
     pub(super) fn new(route: Route, v: &Value) -> Outcome<Self> {
@@ -311,6 +316,8 @@ impl Binding {
             owner: None,
             generation: Uuid::new_v4().to_string(),
             _lease: None,
+            #[cfg(windows)]
+            git: Default::default(),
         })
     }
     pub(super) fn verify(&self, h: &HeaderMap) -> Outcome<()> {
@@ -360,11 +367,15 @@ impl Binding {
                 route: self.route.clone(),
                 session: Some(cookie.into()),
                 policy: self.policy,
+                #[cfg(windows)]
+                git: None,
             };
             let expected = self
                 .expected
                 .as_ref()
                 .map(|r| (r.id.clone(), r.session.clone()));
+            #[cfg(windows)]
+            let studio = product == "studio";
             let (lease, account) = tokio::task::spawn_blocking(move || {
                 let lease = db.claim(&p.instance, &p.user)?;
                 if !p.policy.remember {
@@ -377,6 +388,10 @@ impl Binding {
                             && e.route.entry == p.route.entry
                     }) {
                         p.id = existing.id.clone();
+                        #[cfg(windows)]
+                        if studio && p.policy.stay && p.policy.cache {
+                            p.git = existing.git.clone();
+                        }
                     }
                     if let Some((ref id, ref previous)) = expected
                         && (p.id != *id || &b.record(id)?.session != previous)
@@ -391,7 +406,11 @@ impl Binding {
             .map_err(|_| unavailable())??;
             self._lease = Some(lease);
             self.expected = account;
-            self.owner = Some(user)
+            self.owner = Some(user);
+            #[cfg(windows)]
+            if studio && self.keeps_login() {
+                self.git = git::Book::restore(self.expected.as_ref().and_then(|p|p.git.clone()));
+            }
         }
         me["context"] = json!(self.generation);
         Ok(())
@@ -404,11 +423,28 @@ impl Binding {
     pub(super) fn profile_id(&self)->Option<&str>{
         self.expected.as_ref().map(|p|p.id.as_str())
     }
+    pub(crate) fn keeps_login(&self)->bool{
+        self.policy.remember && self.policy.cache && self.policy.stay && self.expected.as_ref().is_some_and(|p|p.session.is_some())
+    }
+    #[cfg(windows)]
+    pub(super) fn sync_git(&self) -> Outcome<()> {
+        if !self.keeps_login(){ return Ok(()) }
+        let profile = self.expected.as_ref().ok_or_else(changed)?;
+        let data = self.git.snapshot()?;
+        Store::open("studio")?.transaction(true, |b| {
+            let row=b.profiles.iter_mut().find(|r|r.id==profile.id && r.session==profile.session).ok_or_else(changed)?;
+            row.git=Some(data);
+            Ok(())
+        })
+    }
     fn borrowed_session(&self, cookie: &str) -> bool {
         self.owner.is_none()
             && self.expected.as_ref().and_then(|p| p.session.as_deref()) == Some(cookie)
     }
     pub(super) async fn expire(&self, product: &str) -> Outcome<()> {
+        self.expire_inner(product, false).await
+    }
+    async fn expire_inner(&self, product: &str, _explicit: bool) -> Outcome<()> {
         if let Some(p) = &self.expected {
             let id = p.id.clone();
             let cookie = p.session.clone();
@@ -419,6 +455,8 @@ impl Binding {
                     .find(|r| r.id == id && r.session == cookie)
                 {
                     row.session = None;
+                    #[cfg(windows)]
+                    if _explicit { row.git = None; }
                     if !row.policy.cache {
                         row.route = row.route.minimal();
                     }
@@ -454,7 +492,7 @@ pub(super) async fn release(c: &Connection, product: &str, explicit: bool) -> Ou
             return Ok(false);
         }
         if explicit && c.binding.owner.is_some() {
-            c.binding.expire(product).await?
+            c.binding.expire_inner(product, true).await?
         }
         if explicit || !c.binding.policy.stay || c.binding.owner.is_none() {
             return Ok(revoke(c, cookie).await.is_ok());
@@ -643,6 +681,8 @@ mod tests {
             },
             session: Some(format!("fake-test-session-{id}")),
             policy: Retention::default(),
+            #[cfg(windows)]
+            git: None,
         }
     }
     #[test]

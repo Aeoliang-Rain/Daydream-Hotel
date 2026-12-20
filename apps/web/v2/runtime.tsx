@@ -19,6 +19,7 @@ import {
   manifestVersion,
   sdkVersion,
   supportsLibrary,
+  verifyLibrary,
   windowPolicy,
 } from "../../../platform/sdk/src/index";
 import {
@@ -31,9 +32,13 @@ import type { PushItem } from "../../../platform/sdk/src/push";
 import { type Task, ensure } from "./AssistProtocol";
 import { AssistSurface } from "./AssistSurface";
 import { Attachments } from "./Attachments";
+import { CaptureIndicators } from "./CapturePrompt";
+import { watchEdition } from "./EditionStream";
 import { EncryptionDemo } from "./EncryptionDemo";
+import { LocationIndicators } from "./LocationPrompt";
 import { OfflineDownload } from "./Offline";
 import { ProgramView } from "./ProgramView";
+import { enter as enterNotification } from "./PushBridge";
 import { PushSurface } from "./PushSurface";
 import { useSecureDialog } from "./SecurePanel";
 import { assess, spaces } from "./ShelfCompatibility";
@@ -58,6 +63,7 @@ interface Library {
   books: { title: string; author: string }[];
 }
 export type Opened = {
+  recovered?: { owner: string; text: string };
   local?: LocalBinding;
   entry: Listing;
   data: Library | Program;
@@ -74,7 +80,7 @@ const identity = (entry: Listing) => ({
   digest: entry.digest,
   sdk: entry.manifest.sdk as Library["sdk"],
   hostSdkVersion: sdkVersion,
-  protocolVersion: entry.manifest.sdk,
+  protocolVersion: entry.manifest.sdk as number,
   manifestVersion,
 });
 export async function start(entry: Listing, notes: boolean) {
@@ -96,6 +102,7 @@ export async function start(entry: Listing, notes: boolean) {
     result.sdk !== entry.manifest.sdk
   )
     throw Error("INVALID_PACKAGE");
+  await verifyLibrary(result, entry.digest, entry.protocols);
   return { entry, data: result, notes, epoch };
 }
 function requirements(entry: Listing) {
@@ -237,11 +244,17 @@ function LibraryView({
   value,
   quit,
   renew,
-}: { account: Account; value: Opened; quit: () => void; renew: () => Promise<void> }) {
+}: {
+  account: Account;
+  value: Opened;
+  quit: () => void;
+  renew: (draft?: string) => Promise<void>;
+}) {
   const ref = useRef<HTMLElement>(null);
   const launchAccount = useRef(account);
   const { ui, dialog } = useSecureDialog(account, value.entry, ref);
   const [note, edit] = useState("");
+  const draft = useRef<string | undefined>(undefined);
   const [revision, set] = useState<number | null>(null);
   const [status, tell] = useState("");
   const [pending, wait] = useState(false);
@@ -262,7 +275,7 @@ function LibraryView({
       () => rpc("capabilities", { dream: value.entry.id }),
       rpc,
       async () => {
-        await callbacks.current.renew();
+        await callbacks.current.renew(draft.current);
         replacing = true;
       },
       () => {
@@ -285,6 +298,15 @@ function LibraryView({
       );
     sdk.app.onUpdateAvailable(notify);
     sdk.app.onUpdateRequired(notify);
+    const stopVersions = watchEdition({ ...identity(value.entry), epoch: value.epoch }, (event) => {
+      if (!live) return;
+      if (event.state === "DENIED" || event.state === "VERSION_REVOKED") {
+        host.close();
+      } else if (event.epoch !== value.epoch) {
+        set(null);
+        tell("数据已回档，请复制草稿后重新打开。");
+      } else host.notify(event);
+    });
     const check = () =>
       sdk.app.checkUpdate().catch((e) => {
         if (!live) return;
@@ -322,17 +344,19 @@ function LibraryView({
       live = false;
       host.close();
       handle.current = null;
+      stopVersions();
       stop();
       trace?.();
       clearInterval(id);
     };
-  }, [value, ui]);
+  }, [value.entry, value.epoch, value.notes, ui]);
 
   async function save() {
     if (!handle.current || revision === null || pending) return;
     wait(true);
     try {
       const result = await handle.current.records.write("reading-notes", note, revision);
+      draft.current = undefined;
       set(result.revision);
       tell("已保存");
     } catch (e) {
@@ -359,7 +383,13 @@ function LibraryView({
               ? "版本已过期，请复制草稿，30 秒后将重新打开。"
               : "有新版可用。"}
           </p>
-          <Button onClick={() => void handle.current?.app.restart().catch(() => {})}>
+          <Button
+            onClick={() =>
+              void handle.current?.app
+                .restart()
+                .catch(() => tell("新版尚未就绪，草稿仍保留在本窗口。"))
+            }
+          >
             重新打开
           </Button>
         </div>
@@ -388,6 +418,7 @@ function LibraryView({
               maxLength={8000}
               disabled={revision === null || pending}
               onChange={(e) => {
+                draft.current = e.target.value;
                 edit(e.target.value);
                 tell("");
               }}
@@ -728,6 +759,16 @@ export function Workspace({
         return;
       }
       forgetTarget();
+      if (native && target.id?.[14] === "8") {
+        const me = latest.current.me;
+        const item: PushItem = await post("reminders", { op: "redeem", ticket: target.id });
+        if (cancelled || latest.current.me !== me) return;
+        await openNotice(item);
+        if (cancelled || latest.current.me !== me) return;
+        enterNotification(me, item);
+        if (item.id) await rpc("pushInbox", { op: "ack", id: item.id });
+        return;
+      }
       const items = await rpc<Listing[]>("catalog");
       const item = items.find((x) => x.id === target.id);
       if (!item || !supported(item)) {
@@ -779,7 +820,7 @@ export function Workspace({
   }
   const launcher = { open, close: (id: string) => show(id, null) };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, n)));
-  return (
+  const content = (
     <div className="desk" ref={desk} data-full={full}>
       <PushSurface
         key={JSON.stringify([me.id, me.instance, me.context])}
@@ -939,6 +980,19 @@ export function Workspace({
             const id = t.entry.id;
             const out = outside.current.get(id);
             const surfaceMode = out || mocked ? "window" : full ? "fullscreen" : "split";
+            const owner = JSON.stringify([me.instance, me.id, me.context, id, t.epoch]);
+            const renew = async (text?: string) => {
+              const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+              if (!entry) throw Error("UNAVAILABLE");
+              if (entry.digest === t.entry.digest) throw Error("UNAVAILABLE");
+              const next = await start(entry, t.notes);
+              if (next.epoch !== t.epoch) {
+                set((prev) => prev.map((item) => (item === t ? next : item)));
+                return;
+              }
+              const recovered = text !== undefined ? { owner, text } : t.recovered;
+              set((prev) => prev.map((item) => (item === t ? { ...next, recovered } : item)));
+            };
             return (
               <Surface
                 key={id}
@@ -994,34 +1048,43 @@ export function Workspace({
                     onClick={() => show(id, null)}
                   />
                 </section>
+                {t.recovered?.owner === owner && (
+                  <aside className="panel" data-private="">
+                    <Field label="更新前的草稿 · 仅此窗口可见">
+                      <Textarea readOnly value={t.recovered.text} />
+                    </Field>
+                    <Button
+                      onClick={() =>
+                        set((prev) =>
+                          prev.map((item) =>
+                            item === t ? { ...item, recovered: undefined } : item,
+                          ),
+                        )
+                      }
+                    >
+                      清除草稿
+                    </Button>
+                  </aside>
+                )}
                 {t.data.format === "daydream.dream/1" ? (
                   <ProgramView
                     account={me}
-                    key={t.entry.digest}
+                    key={`${t.entry.digest}/${t.epoch}`}
                     entry={t.entry}
                     program={t.data}
                     peerOpen={openNotice}
                     local={t.local}
                     identity={{ ...identity(t.entry), epoch: t.epoch }}
                     quit={() => show(id, null)}
-                    renew={async () => {
-                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
-                      if (!entry) throw Error("UNAVAILABLE");
-                      const next = await start(entry, false);
-                      set((prev) => prev.map((item) => (item === t ? next : item)));
-                    }}
+                    renew={renew}
                   />
                 ) : (
                   <LibraryView
+                    key={`${t.entry.digest}/${t.epoch}`}
                     account={me}
                     value={t}
                     quit={() => show(id, null)}
-                    renew={async () => {
-                      const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
-                      if (!entry) throw Error("UNAVAILABLE");
-                      const next = await start(entry, t.notes);
-                      set((prev) => prev.map((item) => (item === t ? next : item)));
-                    }}
+                    renew={renew}
                   />
                 )}
               </Surface>
@@ -1029,6 +1092,13 @@ export function Workspace({
           })}
         </div>
       </aside>
+    </div>
+  );
+  return (
+    <div className="deviceStage">
+      {content}
+      <LocationIndicators account={me} />
+      <CaptureIndicators account={me} />
     </div>
   );
 }

@@ -17,8 +17,12 @@ use std::{
 use uuid::Uuid;
 #[path = "privacy/client.rs"]
 mod cloud_consent;
+#[path="client_editions.rs"]
+mod editions;
 #[path="push/listen.rs"]
 mod listen;
+#[path="git_relay.rs"]
+mod git;
 #[derive(Clone)]
 struct Session {
     push: Uuid,
@@ -425,6 +429,8 @@ pub async fn start(product: &'static str) {
     });
     let app = Router::new()
         .route("/client/info", get(info))
+        .route("/client/versions", get(editions::upgrade))
+        .route("/client/git", post(git::route))
         .route("/client/identity-tunnel", get(identity_tunnel))
         .route("/client/privacy-tunnel", get(cloud_consent::tunnel))
         .route("/client/privacy-activate", post(cloud_consent::activate))
@@ -923,6 +929,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         }
         Ok(())
     };
+    if cmd=="versionChannel" && local {
+        return editions::issue(s,id,actor,generation,v["data"]["bindings"].clone());
+    }
+    if cmd=="watchEditions" && (context.is_some() || s.product!="traveler") {
+        return Err(Fault(403,"OPERATION_DENIED"));
+    }
     let failure = |e| Fault(403, e);
     if cmd=="peer"{
         if !local{return Err(Fault(403,"OPERATION_DENIED"))}
@@ -971,7 +983,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         return listen::listen(s,id,actor).await
     }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
-    if matches!(cmd,"pushDevice"|"pushInbox"|"notifications") {
+    if matches!(cmd,"pushDevice"|"pushInbox"|"notifications"|"watchEditions") {
         still_active()?;
     }
     if matches!(

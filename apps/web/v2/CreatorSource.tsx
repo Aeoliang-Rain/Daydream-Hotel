@@ -1,6 +1,7 @@
 import { Button, Field, Input, Select, Textarea } from "@fluentui/react-components";
 import { useState } from "react";
 import { type Project, developer } from "../../../platform/sdk/src/developer";
+import { ReceiptField, parseReceipt } from "./CreatorIdentity";
 import { StudioKits } from "./StudioKits";
 import { rpc } from "./connection";
 
@@ -19,18 +20,22 @@ const fields = [
   ["summary", "简介", 500],
 ] as const;
 type Draft = Record<(typeof fields)[number][0] | "source", string>;
-function repository(value: string, local: boolean) {
+function repository(value: string, local: boolean, extra?: string) {
   const parts = value.split("/");
   if (parts.some((s) => s === "." || s === "..")) return false;
   const segment = (s: string) => /^[A-Za-z0-9._-]{1,100}$/.test(s);
   if (local) return parts.length === 2 && parts.every(segment);
-  if (!value.startsWith("https://github.com/")) return false;
+  const base = ["https://github.com", extra].find((site) => site && value.startsWith(`${site}/`));
+  if (!base) return false;
   const path = value
-    .slice("https://github.com/".length)
+    .slice(base.length + 1)
     .replace(/\/$/, "")
-    .replace(/\.git$/, "")
     .split("/");
+  const project = path[1]?.replace(/\.git$/, "");
   return (
+    !!project &&
+    project !== "." &&
+    project !== ".." &&
     path.every(segment) &&
     (path.length === 2 || (path[2] === "tree" && path[3] === "HEAD" && path.length > 4))
   );
@@ -39,9 +44,10 @@ const fits = (value: string, max: number) =>
   !!value.trim() && new TextEncoder().encode(value.trim()).length <= max;
 export function NewProject({
   forge,
+  publicGitOrigin,
   run,
   created,
-}: { forge: boolean; run: Run; created: (id: string) => Promise<void> }) {
+}: { forge: boolean; publicGitOrigin?: string; run: Run; created: (id: string) => Promise<void> }) {
   const [draft, edit] = useState<Draft>({
     title: "",
     slug: "",
@@ -49,13 +55,21 @@ export function NewProject({
     category: "",
     source: "",
   });
-  const [local, mode] = useState(false);
+  const [method, mode] = useState("github");
+  const [receiptText, enter] = useState("");
+  const local = method === "forgejo";
+  const importing = method === "import";
+  const receipt = parseReceipt(receiptText);
   const [busy, wait] = useState(false);
   const source = draft.source.trim();
-  const repo = repository(source, local) && fits(source, local ? 504 : 512) && (!local || forge);
+  const repo =
+    repository(source, local, publicGitOrigin) &&
+    fits(source, local ? 504 : 512) &&
+    (!local || forge);
+  const supported = publicGitOrigin ? `GitHub 或 ${publicGitOrigin}` : "GitHub";
   const ok = (field: (typeof fields)[number][0], max: number) =>
     fits(draft[field], max) && (field !== "slug" || /^[a-z0-9-]+$/.test(draft.slug));
-  const valid = repo && fields.every(([k, , n]) => ok(k, n));
+  const valid = (importing ? !!receipt : repo) && fields.every(([k, , n]) => ok(k, n));
   return (
     <form
       className="creatorForm stack"
@@ -65,10 +79,11 @@ export function NewProject({
         wait(true);
         run(async () => {
           try {
-            const result = await dev.create({
-              ...draft,
-              source: local ? `forgejo:${source}` : source,
-            });
+            const { title, slug, summary, category } = draft;
+            const result =
+              importing && receipt
+                ? await dev.importOrigin(receipt, { title, slug, summary, category })
+                : await dev.create({ ...draft, source: local ? `forgejo:${source}` : source });
             await created(result.id);
           } finally {
             wait(false);
@@ -120,54 +135,60 @@ export function NewProject({
           );
         })}
       </div>
-      {(forge || local) && (
-        <Field label="来源">
-          <Select
-            value={local ? "forgejo" : "github"}
-            disabled={busy}
-            onChange={(_, v) => {
-              mode(v.value === "forgejo");
-              edit({ ...draft, source: "" });
-            }}
-          >
-            <option value="github">公开 GitHub 仓库</option>
+      <Field label="来源">
+        <Select
+          value={method}
+          disabled={busy}
+          onChange={(_, v) => {
+            mode(v.value);
+            enter("");
+            edit({ ...draft, source: "" });
+          }}
+        >
+          <option value="github">公开仓库</option>
+          <option value="import">从其他酒店导入</option>
+          {(forge || local) && (
             <option disabled={!forge} value="forgejo">
               酒店 Forgejo 仓库
             </option>
-          </Select>
+          )}
+        </Select>
+      </Field>
+      {importing ? (
+        <ReceiptField text={receiptText} change={enter} busy={busy} />
+      ) : (
+        <Field
+          required
+          label={local ? "Forgejo 作者与仓库名" : "公开仓库地址"}
+          hint={
+            local
+              ? "只填写作者和仓库名。私有来源还须符合酒店的发布策略。"
+              : `支持 ${supported}。请在仓库根目录放置 dream.json，或在地址末尾添加 /tree/HEAD/目录。`
+          }
+          validationState={source && !repo ? "error" : "none"}
+          validationMessage={
+            source && !repo
+              ? local
+                ? "请按 作者/仓库名 填写，确认酒店已启用 Forgejo。"
+                : `请填写 ${supported} 的公开仓库地址，去掉令牌、查询参数和分支。`
+              : undefined
+          }
+        >
+          <Input
+            name="source"
+            required
+            disabled={busy}
+            maxLength={512}
+            autoComplete="off"
+            spellCheck={false}
+            value={draft.source}
+            placeholder={local ? "owner/project" : "https://github.com/owner/project"}
+            onChange={(_, v) => edit({ ...draft, source: v.value })}
+          />
         </Field>
       )}
-      <Field
-        required
-        label={local ? "Forgejo 作者与仓库名" : "公开 GitHub 仓库地址"}
-        hint={
-          local
-            ? "只填写作者和仓库名。私有来源还须符合酒店的发布策略。"
-            : "仓库根目录需有 dream.json。子目录可用 /tree/HEAD/目录，版本由构建时的提交摘要决定。"
-        }
-        validationState={source && !repo ? "error" : "none"}
-        validationMessage={
-          source && !repo
-            ? local
-              ? "请按 作者/仓库名 填写，确认酒店已启用 Forgejo。"
-              : "请使用公开 GitHub 仓库地址，去掉令牌、查询参数和分支。"
-            : undefined
-        }
-      >
-        <Input
-          name="source"
-          required
-          disabled={busy}
-          maxLength={512}
-          autoComplete="off"
-          spellCheck={false}
-          value={draft.source}
-          placeholder={local ? "owner/project" : "https://github.com/owner/project"}
-          onChange={(_, v) => edit({ ...draft, source: v.value })}
-        />
-      </Field>
       <Button appearance="primary" type="submit" disabled={!valid || busy}>
-        {busy ? "正在创建…" : "创建项目"}
+        {busy ? "正在创建…" : importing ? "导入梦境" : "创建项目"}
       </Button>
     </form>
   );

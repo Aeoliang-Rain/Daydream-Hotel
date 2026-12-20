@@ -1,6 +1,7 @@
-import { Button, Field, Input, Select } from "@fluentui/react-components";
+import { Button, Checkbox, Field, Input, Select } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
-import { type Build, developer } from "../../../platform/sdk/src/developer";
+import { type Build, type PrivacyCorrection, developer } from "../../../platform/sdk/src/developer";
+import { validResourcePrivacy } from "../../../platform/sdk/src/privacy-declaration";
 import type { Program } from "../../../platform/sdk/src/program";
 import { type Current, type Run, dev } from "./CreatorSource";
 import { useDecision } from "./Decision";
@@ -92,11 +93,21 @@ export function ManifestReview({ manifest: m }: { manifest: Release["manifest"] 
                   {r.kind === "folder" ? "文件夹" : "数据库"} ·{" "}
                   {r.classification === "private" ? "隐私" : "普通"}
                 </strong>
-                {r.privacy && (
-                  <>
-                    <p>用途 · {r.privacy.purpose}</p>
-                    <p>具体内容 · {r.privacy.contents.join("、")}</p>
-                  </>
+                {!validResourcePrivacy(r) ? (
+                  <p role="alert">请在源码中逐项说明隐私数据的用途和具体内容，修订后重新构建。</p>
+                ) : (
+                  r.privacy && (
+                    <>
+                      <p>用途 · {r.privacy.purpose}</p>
+                      <p>具体内容 · {r.privacy.contents.join("、")}</p>
+                      {r.schema?.kv && <p>存储方式 · 键值记录</p>}
+                      {Object.entries(r.schema?.tables ?? {}).map(([table, description]) => (
+                        <p key={table}>
+                          表 {table} · {Object.keys(description.columns ?? {}).join("、")}
+                        </p>
+                      ))}
+                    </>
+                  )
                 )}
                 <small>
                   编号 {r.id} · {r.encrypted ? "已声明加密" : "未声明加密"}
@@ -146,6 +157,62 @@ function differences(candidate: Release, current?: Release) {
   };
 }
 
+// Only the hotel can verify the durable scope history. A plausible typo
+// still requires an explicit review of this exact pair of signed packages.
+export function correctionReview(candidate: Release, previous?: Release) {
+  const notices: {
+    receipt: PrivacyCorrection;
+    label: string;
+    before: string[];
+    after: string[];
+    eligible: boolean;
+  }[] = [];
+  if (
+    previous?.manifest.format !== "daydream.dream/1" ||
+    candidate.manifest.format !== "daydream.dream/1"
+  )
+    return notices;
+  const current = previous.manifest.resources;
+  for (const next of candidate.manifest.resources) {
+    const old = current.find((r) => r.id === next.id && r.location === next.location);
+    if (!old?.privacy || !next.privacy || !validResourcePrivacy(next) || !validResourcePrivacy(old))
+      continue;
+    const before = old.privacy.contents;
+    const after = next.privacy.contents;
+    if (
+      old.privacy.revision < next.privacy.revision ||
+      (old.privacy.revision === next.privacy.revision &&
+        JSON.stringify(before) === JSON.stringify(after) &&
+        old.privacy.purpose === next.privacy.purpose)
+    )
+      continue;
+    let different = 0;
+    const eligible =
+      old.privacy.revision === next.privacy.revision &&
+      old.kind === next.kind &&
+      old.encrypted === next.encrypted &&
+      old.access === next.access &&
+      old.privacy.purpose === next.privacy.purpose &&
+      before.length === after.length &&
+      before.every((content, index) => {
+        const original = Array.from(content);
+        const changed = Array.from(after[index] ?? "");
+        if (original.length !== changed.length) return false;
+        different += changed.filter((char, i) => original[i] !== char).length;
+        return different <= 1;
+      }) &&
+      different === 1;
+    notices.push({
+      receipt: { resource: next.id, fromDigest: previous.digest, toDigest: candidate.digest },
+      label: next.label,
+      before,
+      after,
+      eligible,
+    });
+  }
+  return notices;
+}
+
 export function CreatorRelease({
   job,
   project,
@@ -161,6 +228,7 @@ export function CreatorRelease({
   const [error, failed] = useState(false);
   const [attempt, retry] = useState(0);
   const [busy, wait] = useState(false);
+  const [attested, mark] = useState<string[]>([]);
   const [note, announce] = useState("");
   const current = base === digest;
   const { ask, dialog } = useDecision();
@@ -171,6 +239,8 @@ export function CreatorRelease({
     const controller = new AbortController();
     const { signal } = controller;
     failed(false);
+    mark([]);
+    announce("");
     show(undefined);
     if (digest)
       Promise.all([
@@ -207,12 +277,39 @@ export function CreatorRelease({
         <Button onClick={() => retry((v) => v + 1)}>重新核验</Button>
       </div>
     );
-  if (!info) return <output>正在核验签名与版本…</output>;
+  if (
+    !info ||
+    info.candidate.digest !== digest ||
+    (!current && (info.previous?.digest ?? null) !== (base ?? null))
+  )
+    return <output>正在核验签名与版本…</output>;
   const { candidate, previous } = info;
   const delta = differences(candidate, previous);
+  const resources =
+    candidate.manifest.format === "daydream.dream/1" ? candidate.manifest.resources : [];
+  const corrections = correctionReview(candidate, previous);
+  const reviewed =
+    resources.every(validResourcePrivacy) &&
+    corrections.every(
+      ({ eligible, receipt }) => eligible && attested.includes(JSON.stringify(receipt)),
+    );
+  const privacyReview = resources.some((r) => r.classification === "private")
+    ? "发布前请确认声明与实际存储字段及文件内容一致，新增用途已独立存放，新增内容类别已更新声明修订号。"
+    : "";
+
   const name = job.published ? "重新发布" : "发布";
   const submit = async () => {
-    if (!timeOK() || !live.current || busy || current || !digest || job.revoked || debug) return;
+    if (
+      !reviewed ||
+      !timeOK() ||
+      !live.current ||
+      busy ||
+      current ||
+      !digest ||
+      job.revoked ||
+      debug
+    )
+      return;
     wait(true);
     const policy = base ? plan : "compatible";
     const limit = policy === "deadline" ? new Date(cutoff * 1000).toLocaleString() : "";
@@ -222,7 +319,7 @@ export function CreatorRelease({
     try {
       if (
         !(await ask(
-          `确认${name}「${project.title}」${candidate.manifest.version}？${source}提交 ${job.revision}，包摘要 ${digest}。`,
+          `确认${name}「${project.title}」${candidate.manifest.version}？${source}提交 ${job.revision}，包摘要 ${digest}。${privacyReview}`,
         )) ||
         !live.current
       )
@@ -237,11 +334,25 @@ export function CreatorRelease({
         base,
         policy,
         policy === "deadline" ? cutoff : undefined,
+        corrections.map((c) => c.receipt),
       );
       await changed();
     } catch (e) {
       if (e instanceof Error && e.message === "WRITE_CONFLICT") {
         announce("当前版本已变化。请刷新，重新核对版本和策略。");
+        return;
+      }
+      if (
+        e instanceof Error &&
+        [
+          "PRIVACY_REVISION_REQUIRED",
+          "PRIVACY_CORRECTION_REVIEW_REQUIRED",
+          "PRIVACY_CONTEXT_CHANGED",
+        ].includes(e.message)
+      ) {
+        announce(
+          "酒店未通过隐私修订核验。请对照已发布版本，新增内容类别需提高声明修订号，新增用途请独立存放。",
+        );
         return;
       }
       announce("发布状态未确认。请刷新项目并核对上架记录。");
@@ -273,6 +384,43 @@ export function CreatorRelease({
       ) : (
         !debug && (
           <>
+            {corrections.map(({ receipt, label, before, after, eligible }) => {
+              const key = JSON.stringify(receipt);
+              return (
+                <section key={key} className="creatorResource">
+                  <strong>
+                    核对隐私声明 · <bdi>{label}</bdi> · {receipt.resource}
+                  </strong>
+                  <p>
+                    原声明 · <bdi>{before.join("、")}</bdi>
+                  </p>
+                  <p>
+                    新声明 · <bdi>{after.join("、")}</bdi>
+                  </p>
+                  {eligible ? (
+                    <>
+                      <p>
+                        已有免问选择可能继续生效。新增内容类别必须提高隐私声明修订号，新增用途请独立存放。
+                      </p>
+                      <Checkbox
+                        disabled={busy}
+                        label={`我已核对「${label}」的两份清单，仅修正错字，实际数据范围没有变化`}
+                        checked={attested.includes(key)}
+                        onChange={(_, data) =>
+                          mark((old) =>
+                            data.checked === true ? [...old, key] : old.filter((k) => k !== key),
+                          )
+                        }
+                      />
+                    </>
+                  ) : (
+                    <p role="alert">
+                      此变更无法按错字修正发布。请检查声明修订号和用途，修改后重新构建。
+                    </p>
+                  )}
+                </section>
+              );
+            })}
             {base && (
               <>
                 <Field label="更新策略" hint={changes[plan][1]}>
@@ -300,7 +448,11 @@ export function CreatorRelease({
                 )}
               </>
             )}
-            <Button appearance="primary" disabled={busy || !timeOK()} onClick={() => run(submit)}>
+            <Button
+              appearance="primary"
+              disabled={!reviewed || busy || !timeOK()}
+              onClick={() => run(submit)}
+            >
               {name}
             </Button>
             {note && <output>{note}</output>}

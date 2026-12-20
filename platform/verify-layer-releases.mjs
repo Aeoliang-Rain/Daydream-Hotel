@@ -1,0 +1,92 @@
+// Exercise the real queue and signing key. A release changes the whole
+// graph atomically even when the version label stays the same.
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { verifyProgram } from "./sdk/dist/program.js";
+
+export async function verifyLayerReleases({ files, origin, dev, travel, build }) {
+  const source = `${origin}/example/library`;
+  const { id: dream } = await dev.create({
+    slug: "relay",
+    title: "旅途打卡簿",
+    category: "旅行",
+    summary: "设备记录与酒店积分",
+    source,
+  });
+  const original = JSON.parse(
+    readFileSync(new URL("./examples/relay/dream.json", import.meta.url)),
+  );
+  const revision = async (pkg, status) => {
+    const key = randomBytes(32).toString("hex");
+    files.set(key, pkg);
+    return build(dream, key, status);
+  };
+  const context = (digest) => ({
+    dream,
+    digest,
+    version: original.version,
+    sdk: 5,
+    protocolVersion: 5,
+    manifestVersion: 1,
+    hostSdkVersion: "0.5.0",
+  });
+  const consent = (digest) =>
+    travel("allowProgram", { dream, digest, allow: ["localCompute", "localState"] });
+  const open = async (digest) => {
+    const x = await travel("open", context(digest));
+    assert.ok(!x.result.layers.issuer.body);
+    await verifyProgram(x.result, digest);
+    return x;
+  };
+  const prior = await revision(original);
+  assert.equal(
+    prior,
+    JSON.parse(readFileSync(new URL("./examples/relay/dream.lock.json", import.meta.url)))
+      .packageManifestDigest,
+  );
+  await dev.publish(dream, prior, null, "compatible");
+  await consent(prior);
+  const baseline = await open(prior);
+  assert.equal(baseline.result.defaultFrontend, "main");
+  for (const layer of ["main", "brief", "issuer", "notebook"]) {
+    const broken = structuredClone(original);
+    broken.layers[layer].sha256 = "0".repeat(64);
+    await revision(broken, "invalid");
+  }
+  const incompatible = structuredClone(original);
+  incompatible.layers.brief.requires.issuer = 99;
+  await revision(incompatible, "invalid");
+  assert.deepEqual((await open(prior)).result, baseline.result);
+  const compact = structuredClone(original);
+  compact.defaultFrontend = "brief";
+  const next = await revision(compact);
+  assert.notEqual(prior, next);
+  await dev.publish(dream, next, prior, "compatible");
+  assert.equal((await travel("check", context(prior))).state, "UPDATE_AVAILABLE");
+  await consent(next);
+  assert.equal((await open(next)).result.defaultFrontend, "brief");
+  await dev.publish(dream, prior, next, "force");
+  const restored = await open(prior);
+  assert.equal(restored.epoch, baseline.epoch);
+  assert.deepEqual(restored.result, baseline.result);
+  const stale = {
+    ...context(next),
+    epoch: restored.epoch,
+    request: randomUUID(),
+    name: "points.claim",
+    version: original.version,
+    source: "brief",
+    input: {},
+  };
+  assert.equal((await travel("callFunction", stale, 409)).error, "UPDATE_REQUIRED");
+  const listing = (await travel("catalog", {})).filter((e) => e.id === dream);
+  assert.equal(listing.length, 1);
+  assert.equal(listing[0].digest, prior);
+  await dev.withdraw(dream, prior);
+  console.log(
+    "V30 real signatures: four tampered layers and incompatible frontend refused, same UUID and graph restored, displaced write rejected",
+    prior,
+    next,
+  );
+}

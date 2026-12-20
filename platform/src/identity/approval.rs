@@ -404,3 +404,30 @@ async fn submit(
         "<h1>{note}</h1><p>可以关闭此页，返回酒店。</p>"
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn confirmation_has_an_origin_but_no_referring_path() {
+        let response = super::render("<form method=\"post\"></form>".to_owned());
+        let csp = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'none'",
+            "script-src 'none'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(csp.split(';').any(|v| v.trim() == directive));
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let (head, _) = text.split_once("</head>").unwrap();
+        assert_eq!(head.matches("name=\"referrer\"").count(), 1);
+        assert!(head.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
+    }
+}

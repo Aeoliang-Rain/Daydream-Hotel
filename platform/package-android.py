@@ -71,7 +71,19 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     manifest = ET.parse(source / "AndroidManifest.xml")
     manifest.getroot().set("package", package)
     manifest.find("application").set(ns + "label", label)
-    if product != "traveler":
+    # Keep the standalone packager in sync with the traveler-only Gradle overlay.
+    permission_overlay = ET.parse(source.parent / "traveler/AndroidManifest.xml")
+    private_permissions = {"android.permission." + name for name in (
+        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "RECORD_AUDIO", "CAMERA")}
+    if product == "traveler":
+        for entry in permission_overlay.getroot():
+            if entry.tag == "uses-feature" and entry.get(ns + "required") == "false":
+                manifest.getroot().insert(0, entry)
+            elif entry.tag == "uses-permission" and entry.get(ns + "name") in private_permissions:
+                manifest.getroot().insert(0, entry)
+            else:
+                raise ValueError("Unexpected traveler permission or feature")
+    else:
         # The administration app does not request notification or boot access.
         for element in manifest.findall("uses-permission"):
             if element.get(ns+"name") in ("android.permission.POST_NOTIFICATIONS","android.permission.RECEIVE_BOOT_COMPLETED"):
@@ -125,6 +137,9 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     assert f"package: name='{package}' versionCode='{number}' versionName='{version}'".encode() in info
     assert b"launchable-activity: name='org.daydream.nativeapp.HotelActivity'" in info
     tree = run([inspect, "dump", "xmltree", output, "AndroidManifest.xml"], check=True, capture_output=True).stdout
+    for permission in private_permissions:
+        assert (permission.encode() in tree) == (product == "traveler"), permission
+    assert b"android.permission.ACCESS_BACKGROUND_LOCATION" not in tree
     with ZipFile(output) as archive:
         dex = archive.read("classes.dex")
         for short in activities:

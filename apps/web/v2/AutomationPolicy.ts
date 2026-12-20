@@ -10,25 +10,50 @@ export type Command = {
   sideEffect: "write" | "device" | "none";
   risk: string;
 };
+export type ObjectGrant = {
+  resource: string;
+  object: string;
+  mode: "get" | "preview" | "search" | "changed";
+  query?: string;
+  revision?: string;
+};
 export type Scope = {
+  object?: ObjectGrant;
   dream: string;
   digest: string;
   paused: boolean;
   once: boolean;
+  persistent?: boolean;
   perMinute: number;
   remaining: number;
   views: View[];
   actions: string[];
   active: string | null;
 };
-export type Tool = { id: string; caller: string; expiresIn: number; approval?: Scope };
+export type Tool = {
+  pendingRead?: string;
+  id: string;
+  caller: string;
+  expiresIn: number;
+  approval?: Scope;
+};
 export type History = { at: number; grant: string; operation: string; state: string };
-export type ListingState = { tools: Tool[]; history: History[] };
-export type Inspector = { epoch: number; actions: Command[] };
+export type ListingState = {
+  persistent?: boolean;
+  storageError?: boolean;
+  tools: Tool[];
+  history: History[];
+};
+export type Inspector = {
+  resources?: { id: string; label: string; classification: string }[] | null;
+  epoch: number;
+  actions: Command[];
+};
 export type Selection = {
+  object?: ObjectGrant;
   target: Listing;
   info: Inspector;
-  duration: "once" | "timed" | "session";
+  duration: "once" | "timed" | "session" | "persistent";
   minutes: number;
   rate: number;
   views: View[];
@@ -78,7 +103,22 @@ export function authorization(s: Selection) {
     throw Error("RATE");
   if (duration === "timed" && (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440))
     throw Error("MINUTES");
-  if (!views.length && !args.size) throw Error("EMPTY");
+  if (s.object) {
+    const o = s.object;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    if (args.size || views.length || duration === "persistent") throw Error("SEPARATE_OBJECT");
+    if (
+      !info.resources?.some((r) => r.id === o.resource) ||
+      !uuid.test(o.object) ||
+      /^[-0]+$/.test(o.object) ||
+      (o.mode === "changed" && !uuid.test(o.revision ?? "")) ||
+      (o.mode === "search" &&
+        (!o.query?.trim() ||
+          new TextEncoder().encode(o.query).length > 128 ||
+          /\p{C}/u.test(o.query)))
+    )
+      throw Error("OBJECT");
+  } else if (!views.length && !args.size) throw Error("EMPTY");
   if (views.includes("control") && !views.includes("read")) throw Error("READ");
   if (views.includes("point") && !views.includes("visual")) throw Error("VISUAL");
   if (duration === "once" && (views.includes("control") || views.includes("point")))
@@ -93,6 +133,7 @@ export function authorization(s: Selection) {
   if (actions.length !== args.size) throw Error("ARGS");
   return {
     ...targetFields(target),
+    ...(s.object ? { object: s.object } : {}),
     epoch: info.epoch,
     actions,
     views,
@@ -105,6 +146,8 @@ export const feedback: Record<string, string> = {
   ARGS: "请核对参数的字段、类型与长度。不要输入凭据或秘密信息。",
   RATE: "请设置每分钟 1 至 60 次。",
   MINUTES: "请输入 1 至 1440 分钟。",
+  SEPARATE_OBJECT: "读取对象需单独配对，请取消其他动作、画面权限和长期授权。",
+  OBJECT: "请核对本地资源、对象编号和查找条件。查找文字最多 128 字节。",
   EMPTY: "请至少选择一项授权。",
   READ: "操作控件需另选读取公开控件。请核对两项权限。",
   VISUAL: "按画面定位需另选获取公开画面。请核对两项权限。",

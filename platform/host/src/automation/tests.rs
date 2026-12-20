@@ -9,6 +9,7 @@ fn credentials(value: &str) -> HeaderMap {
 }
 fn scope(app: &str) -> Scope {
     Scope {
+        object: None,
         binding: json!({"dream":app,"epoch":9}),
         views: vec!["read".into()],
         actions: BTreeMap::from([(
@@ -348,4 +349,119 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
     );
     host.abort();
     issuer.abort();
+}
+
+#[test]
+fn one_call_expires_but_receipt_is_bound_to_request_and_secret() {
+    let mut hub = Hub::default();
+    let p = hub.pair(&json!({"caller":"one"})).unwrap();
+    let auth = credentials(p["credential"].as_str().unwrap());
+    let app = id();
+    let k = hub.identity(&auth).unwrap();
+    let q = json!({"request":id(),"kind":"invoke","name":"music.pause","version":1,"input":{"id":4},"dream":app});
+    hub.approve(
+        &json!({"duration":"once","id":k,"perMinute":1}),
+        scope(&app),
+    )
+    .unwrap();
+    let granted = hub.prepare(&k, &q, id()).unwrap();
+    let req = granted.request.clone();
+    hub.finish(&granted, true).unwrap();
+    assert!(hub.identity(&auth).is_err());
+    assert!(hub.prepare(&k, &q, id()).is_err());
+    assert_eq!(
+        hub.receipt(&auth, &req).unwrap(),
+        json!({"state":"completed"})
+    );
+    assert!(
+        hub.receipt(&credentials(&format!("dhr1_{}", "a".repeat(43))), &req)
+            .is_err()
+    );
+    assert!(hub.receipt(&auth, &id()).is_err());
+    hub.receipts.clear();
+    assert!(hub.receipt(&auth, &req).is_err());
+}
+#[test]
+fn cancelled_or_unconfirmed_work_is_not_resubmitted() {
+    let mut hub = Hub::default();
+    let p = hub.pair(&json!({"caller":"cancel"})).unwrap();
+    let auth = credentials(p["credential"].as_str().unwrap());
+    let app = id();
+    let k = hub.identity(&auth).unwrap();
+    let q = json!({"request":id(),"kind":"invoke","name":"music.pause","version":1,"input":{"id":4},"dream":app});
+    assert!(
+        hub.approve(
+            &json!({"duration":"persistent","id":k,"perMinute":10}),
+            scope(&app)
+        )
+        .is_err()
+    );
+    hub.approve(
+        &json!({"duration":"timed","seconds":2,"id":k,"perMinute":10}),
+        scope(&app),
+    )
+    .unwrap();
+    let mut granted = hub.prepare(&k, &q, id()).unwrap();
+    let req = granted.request.clone();
+    granted.until = Instant::now();
+    assert!(hub.finish(&granted, false).is_err());
+    assert_eq!(hub.receipt(&auth, &req).unwrap()["state"], "unknown");
+    assert!(hub.prepare(&k, &q, id()).is_err());
+    let mut next = q;
+    next["request"] = json!(id());
+    let action = hub.prepare(&k, &next, id()).unwrap();
+    hub.restrict(&k, "cancel").unwrap();
+    assert!(!action.lease.load(Ordering::Acquire));
+    assert!(hub.finish(&action, true).is_err());
+    assert!(hub.prepare(&k, &next, id()).is_err());
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(hub.identity(&auth).is_err());
+}
+
+#[test]
+fn object_reads_stay_bound_to_one_input_request_and_identity() {
+    let mut hub = Hub::default();
+    let pair = hub.pair(&json!({"caller":"Reader"})).unwrap();
+    let code = pair["pairing"].as_str().unwrap();
+    let app = id();
+    let input = json!({"resource":"letters","mode":"search","query":"first","object":id()});
+    let mut g = scope(&app);
+    g.views.clear();
+    g.actions.clear();
+    g.object = Some(json!({"selection":input}));
+    hub.approve(
+        &json!({"id":code,"duration":"timed","seconds":200,"perMinute":6}),
+        g,
+    )
+    .unwrap();
+    hub.detached = true;
+    let cmd = json!({"kind":"object","request":id(),"dream":app,"input":input});
+    for (k, v) in [
+        ("mode", "get"),
+        ("query", "other"),
+        ("object", &id()),
+        ("resource", "diary"),
+    ] {
+        let mut bad = cmd.clone();
+        bad["input"][k] = json!(v);
+        assert!(hub.prepare(code, &bad, id()).is_err());
+    }
+    let a = hub.prepare(code, &cmd, id()).unwrap();
+    assert!(hub.prepare(code, &cmd, id()).is_err());
+    let (tx, mut rx) = oneshot::channel();
+    hub.pending_reads.insert(
+        code.into(),
+        object::Pending {
+            id: id(),
+            start: tx,
+            until: a.until,
+        },
+    );
+    hub.restrict(code, "cancel").unwrap();
+    assert!(!a.lease.load(Ordering::Acquire));
+    assert!(hub.pending_reads.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert!(hub.finish(&a, true).is_err());
+    assert!(hub.prepare(code, &cmd, id()).is_err());
+    assert!(!hub.status()["history"].to_string().contains("first"));
 }

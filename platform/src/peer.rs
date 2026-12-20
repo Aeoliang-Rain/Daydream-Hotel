@@ -14,10 +14,15 @@ pub(super) async fn peer(
     let from = &probe["from"];
     let source = id(from, "dream")?;
     if source == target
+        || probe.get("chain").is_some()
+        || probe.get("delegationProbe").is_some()
         || probe["depth"] != 1
         || probe["origin"] != from["dream"]
         || from["epoch"] != epoch
         || from["sdk"] != 5
+        || from["protocolVersion"] != 5
+        || from["manifestVersion"] != 1
+        || from.get("depth").is_some()
         || from.get("delegationProbe").is_some()
         || from.get("origin").is_some()
         || from.get("chain").is_some()

@@ -1,6 +1,8 @@
 use super::*;
 #[path = "peer.rs"]
 mod peer;
+#[path="edition_watch.rs"]
+mod edition_watch;
 #[path = "listing.rs"]
 mod listing;
 #[path = "studio.rs"]
@@ -35,11 +37,15 @@ fn protocols(earlier: &str) -> Res<Vec<i32>> {
     versions.sort_unstable_by(|a, b| b.cmp(a));
     Ok(versions)
 }
+#[path="dream_identity.rs"]
+mod dream_identity;
 struct Hotel {
+    origins: dream_identity::Origins,
     data_key: Option<[u8; 32]>,
     visits: visit::Ledger,
     push: Arc<push::Adapters>,
     forge: Option<forge::Forge>,
+    sources: builder::Sources,
     protocols: Vec<i32>,
     volume: volume::Volume,
     pool: Pool,
@@ -73,7 +79,8 @@ pub async fn start() {
         .max_size(16)
         .build()
         .unwrap();
-    let db = pool.get().await.expect("PostgreSQL");
+    let mut db = pool.get().await.expect("PostgreSQL");
+    crate::legacy::migrate(&mut db).await.expect("legacy library publication");
     db.batch_execute(include_str!("schema.sql"))
         .await
         .expect("migration");
@@ -131,7 +138,8 @@ pub async fn start() {
         assert!(key.is_empty() || (key.len() >= 32 && !keys[..i].contains(key)))
     }
     let trusted = builder::trust();
-    builder::start(pool.clone(), instance, trusted.as_deref(), forge.clone());
+    let sources = builder::Sources::configure().expect("invalid PUBLIC_GIT_ORIGIN");
+    builder::start(pool.clone(), instance, trusted.as_deref(), forge.clone(), sources.clone());
     let volume = volume::Volume::configure(instance)
         .await
         .expect("file volume");
@@ -144,10 +152,12 @@ pub async fn start() {
     let push=Arc::new(push::Adapters::configure());
     push::start(pool.clone(),push.clone());
     let state = Arc::new(Hotel {
+        origins: dream_identity::Origins::load(instance,trusted.as_deref()).expect("invalid HOTEL_IMPORT_ORIGINS"),
         push,
         data_key,
         visits: visit::Ledger::new(),
         forge,
+        sources,
         protocols: protocols(&env::var("HOTEL_EARLIER_PROTOCOLS").unwrap_or_default())
             .expect("invalid protocol setting"),
         volume,
@@ -172,6 +182,7 @@ pub async fn start() {
         )
         .route("/ready", get(ready))
         .route("/v2", post(api))
+        .route("/private/git", post(git_proxy))
         .route("/private/cloud-approval", post(privacy_approval))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);
@@ -227,6 +238,24 @@ fn hash(raw: &str) -> bool {
     raw.bytes()
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
+async fn git_proxy(
+    State(s): State<Arc<Hotel>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Res<Response> {
+    static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
+    let _slot=SLOTS.try_acquire().map_err(|_|Fault(429,"GIT_LIMIT"))?;
+    let key = &s.keys[1];
+    if key.is_empty() {return Err(Fault(403,"GIT_DENIED"))}
+    check(&headers, "x-hotel-key", key)?;
+    let ticket = headers.get("x-hotel-git").filter(|x|x.len()<=8192).ok_or(Fault(403,"GIT_DENIED"))?;
+    let ticket:forge::git::Ticket=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket.as_bytes()).map_err(|_|Fault(403,"GIT_DENIED"))?)
+        .map_err(|_|Fault(403,"GIT_DENIED"))?;
+    if ticket.instance != s.instance {return Err(Fault(403,"GIT_DENIED"))}
+    let forge=forge::active(&s.forge)?;
+    let body = axum::body::to_bytes(request.into_body(),forge::git::LIMIT).await.map_err(|_|Fault(413,"GIT_LIMIT"))?;
+    forge.git(&s.pool,ticket,body).await
+}
 async fn privacy_approval(
     State(s): State<Arc<Hotel>>,
     headers: HeaderMap,
@@ -261,7 +290,15 @@ async fn api(
     let subject = field(&v, "subject", 512)?;
     let cmd = field(&v, "command", 32)?;
     let data = &v["data"];
-    let preflight = if product == "studio" && cmd=="studioData" && data["op"]=="activate" && let Some(forge)=&s.forge {
+    if cmd=="watchEditions" && product=="traveler" {
+        return Ok(Json(edition_watch::listen(&s,subject,data).await?));
+    }
+    let public = if product == "studio" && (cmd == "publish" || (cmd=="studioData" && data["op"]=="activate")) {
+        s.sources.prepare(&s.pool,subject,cmd,data).await?
+    } else { None };
+    let preflight = if public.is_some() {
+        None
+    } else if product == "studio" && cmd=="studioData" && data["op"]=="activate" && let Some(forge)=&s.forge {
         tokio::time::timeout(std::time::Duration::from_secs(12),studio_data::preflight(&s,forge,subject,data))
            .await.map_err(|_| Fault(503,"FORGE_UNAVAILABLE"))??
     } else if product == "studio"
@@ -280,6 +317,8 @@ async fn api(
     } else {
         None
     };
+    let publication = builder::Publication { forge: preflight, public };
+    let preflight = &publication.forge;
     let mut db = s.db().await?;
     let t = db.transaction().await?;
     let actor=t.query_opt("SELECT id,name,operator,creator,revision,favorites FROM traveler WHERE subject=$1 AND enabled FOR UPDATE",&[&subject]).await?.ok_or(Fault(403,"NOT_MEMBER"))?;
@@ -294,6 +333,7 @@ async fn api(
     let editing = matches!(
         cmd,
         "setSdkPolicy"
+            | "restrictEdition"
             | "setQuota"
             | "setMembership"
             | "decideAccess"
@@ -331,9 +371,13 @@ async fn api(
  "networkSettings"=>crate::network::configure(&t,uid,product,data).await?,
  "releaseNetwork" if product=="traveler"=>crate::network::release(&t,uid,data).await?,
  "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?,s.protocols.contains(&5).then_some((s.instance,s.trusted.as_deref()))).await?,
- "forgeState" if studio||operator=>match &s.forge{
-   Some(f)=> f.state(&t,s.instance,if studio{Some(uid)}else{None}).await?,
-   None=>json!({"enabled":false,"requests":[]})
+ "forgeState" if studio||operator=>{
+   let mut out=match &s.forge{
+     Some(f)=> f.state(&t,s.instance,if studio{Some(uid)}else{None}).await?,
+     None=>json!({"enabled":false,"requests":[]})
+   };
+   if let Some(site)=&s.sources.extra { out["publicGitOrigin"]=json!(site); }
+   out
  },
  "forgeMode"|"decideForge" if operator=>{
    let at=v["authenticated"].as_u64().ok_or(Fault(403,"REAUTH_REQUIRED"))?;
@@ -409,13 +453,14 @@ async fn api(
  json!({"revision":actor.get::<_,i64>(4)+1})},
  "review"|"deleteReview" if product=="traveler"=>listing::review(&t,uid,cmd=="deleteReview",data).await?,
  "reviews"=>listing::reviews(&t,uid,data).await?,
+ "originReceipt"|"importOrigin"|"renameDream" if studio=>dream_identity::manage(&s,&t,uid,cmd,data).await?,
  "projects" if studio=>list(t.query("SELECT to_jsonb(d) FROM dream d WHERE owner_id=$1 ORDER BY created DESC",&[&uid]).await?),
  "create" if studio=>{
  let slug=field(data,"slug",50)?;let raw=field(data,"source",512)?;
  let repo=if raw.starts_with("forgejo:"){
    forge::active(&s.forge)?;
    preflight.as_ref().filter(|e|e.view.owner==uid).map(|e|e.view.source.as_str()).ok_or(Fault(403,"SOURCE_DENIED"))?
- }else{builder::validate_source(raw)?;raw};
+ }else{s.sources.validate(raw)?;raw};
  if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'){return Err(Fault(400,"INVALID_SOURCE"))}
  let row=t.query_one("INSERT INTO dream(owner_id,slug,title,about,category,source) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",&[&uid,&slug,&field(data,"title",90)?,&field(data,"summary",500)?,&field(data,"category",48)?,&repo]).await?;
  json!({"id":row.get::<_,Uuid>(0)})},
@@ -424,7 +469,9 @@ async fn api(
  if !matches!(revision.len(),40|64)||!hash(revision){return Err(Fault(400,"INVALID_COMMIT"))}
  if t.query_one("SELECT count(*) FROM build_job j JOIN dream d ON d.id=j.dream_id WHERE d.owner_id=$1 AND j.status IN ('queued','building')",&[&uid]).await?.get::<_,i64>(0)>=10{return Err(Fault(429,"QUEUE_LIMIT"))}
  let dream=id(data,"dream")?;
- let source:String=t.query_opt("SELECT source FROM dream WHERE id=$1 AND owner_id=$2 FOR SHARE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?.get(0);
+ let owner=t.query_opt("SELECT source,origin FROM dream WHERE id=$1 AND owner_id=$2 FOR SHARE",&[&dream,&uid]).await?.ok_or(Fault(403,"DENIED"))?;
+ let source:String=owner.get(0);
+ dream_identity::check(&s,&t,uid,dream,owner.get(1),Some(revision),None).await?;
  let guard=if source.starts_with("forgejo:"){
    let entry=preflight.as_ref().filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
    Some(json!(forge::active(&s.forge)?.authorize(&t,s.instance,dream,uid,entry).await?))
@@ -441,8 +488,9 @@ async fn api(
     control::allowed(&t,uid,None,"publish").await?;
     studio::withdraw(&t,uid,data).await?
  },
- "studioData" if studio=>studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),preflight.as_ref()).await?,
- "publish" if studio=>publish_build(&s,&t,uid,data,preflight.as_ref(),false).await?,
+ "studioData" if studio=>studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication).await?,
+ "publish" if studio=>publish_build(&s,&t,uid,data,&publication,false).await?,
+ "editionHistory"|"restrictEdition" if operator=>edition_watch::manage(&t,uid,cmd,data).await?,
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
  "reviewCleanup"|"cleanStorage" if operator=>{
  if cmd=="cleanStorage"&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
@@ -546,6 +594,9 @@ async fn api(
         .await?;
     }
     t.commit().await?;
+    if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
+        edition_watch::changed();
+    }
     if cmd == "callFunction" {
         return Ok(Json(
             functions::settle(
@@ -573,20 +624,21 @@ async fn api(
     }
     Ok(Json(result))
 }
-async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,preflight:Option<&forge::Entry>,joint:bool)->Res<Value>{
+async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,publication:&builder::Publication,joint:bool)->Res<Value>{
  let dream=id(data,"dream")?;
  let h=field(data,"digest",64)?;
- let target=t.query_opt("SELECT current_digest,source FROM dream WHERE id=$1 AND (owner_id=$2 OR $3) FOR UPDATE",&[&dream,&uid,&joint]).await?.ok_or(Fault(403,"DENIED"))?;
+ let target=t.query_opt("SELECT current_digest,source,origin FROM dream WHERE id=$1 AND (owner_id=$2 OR $3) FOR UPDATE",&[&dream,&uid,&joint]).await?.ok_or(Fault(403,"DENIED"))?;
  let old:Option<String>=target.get(0);
  let source:String=target.get(1);
  if old.as_deref()!=data["base"].as_str(){return Err(Fault(409,"WRITE_CONFLICT"))}
- if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND status='verified' AND sdk=ANY($3)",&[&dream,&h,&s.protocols]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
+ if t.query_opt("SELECT 1 FROM edition e JOIN build_job b USING(dream_id,digest,revision) WHERE dream_id=$1 AND digest=$2 AND NOT revoked AND NOT operator_hold AND status='verified' AND sdk=ANY($3)",&[&dream,&h,&s.protocols]).await?.is_none(){return Err(Fault(409,"BUILD_REQUIRED"))}
  let manifest=builder::verify(t,s.trusted.as_deref(),s.instance,dream,h).await?;
+ dream_identity::check(s,t,uid,dream,target.get(2),None,Some(h)).await?;
  if !joint && manifest["dataMigrations"].as_array().is_some_and(|items| !items.is_empty()){
     let current=studio_data::current_schema(t,dream).await?;
     if !studio_data::compatible(&manifest,current){return Err(studio_data::INCOMPATIBLE)}
  }
- if manifest["sdk"]==5 {privacy::publish(t,dream,&manifest).await?; records::publish(t,dream,&manifest).await?;}
+ if manifest["sdk"]==5 {privacy::publish(t,dream,uid,&manifest,data).await?; records::publish(t,dream,&manifest).await?;}
  if old.as_deref()==Some(h){return Err(Fault(409,"ALREADY_CURRENT"))}
  let until=match data["policy"].as_str(){Some("compatible")=>None,Some("deadline")=>Some(data["until"].as_i64().filter(|n|*n>now() as i64&&*n<4102444800).ok_or(Fault(400,"DEADLINE"))?),Some("force"|"revoke")=>Some(now()as i64),_=>return Err(Fault(400,"POLICY"))};
  t.execute("UPDATE edition SET until_time=to_timestamp($3::bigint::double precision),revoked=revoked OR $4 WHERE dream_id=$1 AND digest=$2",&[&dream,&old,&until,&(data["policy"]=="revoke")]).await?;
@@ -597,11 +649,15 @@ async fn publish_build(s:&Hotel,t:&Transaction<'_>,uid:Uuid,data:&Value,prefligh
  }
  t.execute("UPDATE edition SET until_time=NULL WHERE dream_id=$1 AND digest=$2",&[&dream,&h]).await?;
  if source.starts_with("forgejo:"){
-   let entry=preflight.filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
+   let entry=publication.forge.as_ref().filter(|e|e.view.source==source).ok_or(Fault(403,"FORGE_DISABLED"))?;
    forge::active(&s.forge)?.publish(t,s.instance,uid,dream,h,entry).await?;
+ } else {
+   publication.public.as_ref().ok_or(Fault(409,"SOURCE_RECHECK_REQUIRED"))?
+       .confirm(t,dream,&source,h).await?;
  }
  t.execute("UPDATE build_job SET published=true WHERE dream_id=$1 AND digest=$2 AND status='verified'",&[&dream,&h]).await?;
  t.execute("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1",&[&dream,&h]).await?;
+ privacy::retire(t,dream,h,&manifest).await?;
  Ok(json!({"digest":h}))
 }
 
@@ -610,6 +666,13 @@ fn list(rows: Vec<tokio_postgres::Row>) -> Value {
 }
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let data = &envelope["data"];
+    // Delegation is a one-hop eligibility check. The probe is never
+    // an authority for reading resources or issuing other commands.
+    if (cmd != "check" && data.get("delegationProbe").is_some())
+        || ["chain", "origin", "depth"].iter().any(|k| data.get(k).is_some())
+    {
+        return Err(Fault(403, "DELEGATION_CHAIN_DENIED"));
+    }
     let cloud = matches!(
         cmd,
         "startPrivacyRun" | "endPrivacyRun" | "privacyRead" | "cancelPrivacy"
@@ -618,7 +681,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let h = field(data, "digest", 64)?;
     t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
         .await?;
-    let row=t.query_opt("SELECT e.version,e.sdk,e.revoked,e.until_time<=now(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published) FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e",&[&app,&h]).await?.ok_or(Fault(403,"UNKNOWN_PACKAGE"))?;
+    let row=t.query_opt("SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published) FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e",&[&app,&h]).await?.ok_or(Fault(403,"UNKNOWN_PACKAGE"))?;
     if !row.get::<_, bool>(7) || row.get::<_, bool>(2) {
         return Err(Fault(410, "VERSION_REVOKED"));
     }
@@ -669,6 +732,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         return Err(studio_data::INCOMPATIBLE)
     }
     let current: String = row.get(4);
+    if current != h && protocol == 5 {
+        privacy::reviews::previous(t, app, &current, &manifest).await?;
+    }
     let state = if current == h {
         "CURRENT"
     } else {
@@ -716,9 +782,18 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
                 control::allowed(t,uid,Some(app),"mediaPlayback").await?;
                 if !program::features(&manifest).contains(&"mediaPlayback"){return Err(Fault(403,"UNDECLARED_OPERATION"))}
             }
-            value=if cap=="dreamInvoke" && probe.get("from").is_some(){
+            value=if cap=="dreamInvoke"{
                 peer::peer(s,t,uid,app,epoch,&manifest,probe).await?
             }else{json!({"allowed":true,"cap":cap})};
+        } else if cmd=="check" && let Some(probe)=data.get("captureProbe"){
+            if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
+            value=crate::capture::check(t,uid,app,&manifest,probe).await?;
+        } else if cmd=="check" && let Some(probe)=data.get("locationProbe"){
+            if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
+            value=crate::location::check(t,uid,app,&manifest,probe).await?;
+        } else if cmd=="check" && let Some(probe)=data.get("clipboardProbe"){
+            if protocol!=5 || data["epoch"]!=epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"))}
+            value=crate::clipboard::check(t,uid,app,&manifest,probe).await?;
         } else if cmd=="check" && data["limits"]==true {
             if data["epoch"] != epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"));}
             value=control::effective_limits(t,uid,app).await?;
@@ -824,6 +899,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
     }
     let mut response = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value});
+    if cmd=="open" && protocol==5 && data["download"]!=true && response["result"]["resources"].as_array().is_some_and(|r| r.iter().any(|v|v["classification"]=="private" && v["location"]=="local")){
+        response["privacyCorrections"]=privacy::reviews::local(t,app,h).await?;
+    }
     if let Some(offer) = offline {
         response["offline"] = offer
     }

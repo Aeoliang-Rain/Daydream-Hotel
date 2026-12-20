@@ -3,7 +3,17 @@ export * from "./forge.js";
 export * from "./migration.js";
 export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
+export type OriginReceipt = {
+  instanceId: string;
+  immutableUpstreamAppId: string;
+  revision: string;
+  packageManifestDigest: string;
+  source: string;
+  format: "daydream.library/1" | "daydream.dream/1";
+  signature: string;
+};
 export type Project = {
+  origin?: OriginReceipt | null;
   id: string;
   slug: string;
   title: string;
@@ -25,10 +35,24 @@ export type Build = {
   created: string;
   published: boolean;
 };
+export type PrivacyCorrection = {
+  resource: string;
+  fromDigest: string;
+  toDigest: string;
+};
 export function developer(call: Transport) {
   return {
     forge: forge(call),
     projects: () => call<Project[]>("projects"),
+    originReceipt: (dream: string) => call<OriginReceipt>("originReceipt", { dream }),
+    importOrigin: (
+      receipt: OriginReceipt,
+      action:
+        | { title: string; slug: string; summary: string; category: string }
+        | { dream: string; base: string },
+    ) => call<{ id: string }>("importOrigin", { ...action, receipt }),
+    renameDream: (dream: string, base: string, slug: string) =>
+      call<{ id: string }>("renameDream", { dream, base, slug }),
     create: (data: {
       title: string;
       slug: string;
@@ -51,6 +75,15 @@ export function developer(call: Transport) {
       base: string | null,
       policy: "compatible" | "revoke" | "force" | "deadline",
       until?: number,
-    ) => call("publish", { dream, digest, base, policy, until }),
+      privacyCorrections?: readonly PrivacyCorrection[],
+    ) =>
+      call("publish", {
+        dream,
+        digest,
+        base,
+        policy,
+        until,
+        ...(privacyCorrections?.length ? { privacyCorrections } : {}),
+      }),
   };
 }

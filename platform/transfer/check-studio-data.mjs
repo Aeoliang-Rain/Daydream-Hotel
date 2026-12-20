@@ -1,3 +1,4 @@
+import { fixtureSource } from "../verify-source.mjs";
 // Imported by check-recovery.mjs on a disposable PG17 cluster only.
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, randomBytes, sign, randomUUID as uuid } from "node:crypto";
@@ -14,8 +15,8 @@ const sort = (v) =>
             .map((k) => [k, sort(v[k])]),
         )
       : v;
-const source = "https://github.com/example/book";
 export async function verifyStudio({
+  registry,
   db,
   rpc,
   studio,
@@ -27,6 +28,7 @@ export async function verifyStudio({
   start,
   stop,
 }) {
+  const source = fixtureSource(db, "book");
   const one = async (sql, p = []) => (await db.query(sql, p)).rows[0];
   const create = async (slug) =>
     (
@@ -325,6 +327,14 @@ export async function verifyStudio({
   const pending = await upload(raw, { dream: original, package: packaged.digest });
   const viewFirst = await review(pending, { dream: original });
   assert.equal(viewFirst.package, packaged.digest);
+  registry.serve("hidden");
+  await commit(pending, viewFirst, 502, { dream: original, confirmDream: original });
+  registry.serve("changed");
+  await commit(pending, viewFirst, 409, { dream: original, confirmDream: original });
+  const unchanged = await read({ dream: original });
+  assert(!unchanged.currentDigest && !unchanged.records);
+  registry.serve();
+  console.log("Unavailable or changed source blocks atomic activation without data changes");
   await commit(pending, viewFirst, 200, { dream: original, confirmDream: original });
   const deployed = await read({ dream: original });
   assert.equal(deployed.currentDigest, packaged.digest);

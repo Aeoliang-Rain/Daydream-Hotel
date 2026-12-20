@@ -1,0 +1,68 @@
+.deviceStage {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+.deviceStage > .desk {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+.deviceBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-inline: max(12px, var(--left-inset, 0px)) max(12px, var(--right-inset, 0px));
+  gap: 0 16px;
+  overflow: auto;
+  max-height: max(60px, 22dvh);
+  border-top: 2px solid var(--colorStatusSuccessBorder1);
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+}
+.deviceBar:last-child {
+  padding-bottom: var(--bottom-inset, env(safe-area-inset-bottom));
+}
+.captureBar {
+  border-color: var(--colorStatusDangerBorder1);
+}
+.deviceBar strong {
+  color: var(--colorStatusSuccessForeground1);
+}
+.captureBar strong {
+  color: var(--colorStatusDangerForeground1);
+}
+.deviceTask,
+.deviceStop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}
+.deviceStop {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--colorNeutralBackground1);
+}
+.deviceBar button {
+  flex-shrink: 0;
+}
+@media (pointer: coarse) {
+  .deviceBar button {
+    min-height: 44px;
+  }
+}
+@media (max-width: 720px) {
+  .deviceBar > div {
+    width: 100%;
+  }
+  .captureBar {
+    max-height: max(116px, 24dvh);
+  }
+}

@@ -116,6 +116,12 @@ async fn ssh_fixture() {
     let restore = t.action == "restore";
     let owner = (!restore).then(|| (t.instance.clone(), t.actor.clone()));
     t.validate(&key(), owner.as_ref()).unwrap();
+    let clean = || {
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!valid_id(&name.to_string_lossy()), "stale SSH directory");
+        }
+    };
     let client = root.join("ssh-test-key");
     let authority = t.host_key.clone();
     t.host_key = t.identity.clone();
@@ -128,6 +134,7 @@ async fn ssh_fixture() {
             "wrong host key accepted"
         );
     }
+    clean();
     t.host_key = authority;
     let local = Arc::new(Local {
         access: Mutex::new(Access::new("test")),
@@ -150,15 +157,77 @@ async fn ssh_fixture() {
     let mut conn = Link::open_at(&t, key(), &root, Some(&client))
         .await
         .unwrap();
-    let state = conn.status(false).await.unwrap();
     let folder = root.join("native-saved");
+    if !restore {
+        fs::create_dir(&folder).unwrap();
+    }
+    // Optional for large disposable packages. Interrupt after the first
+    // acknowledged block, explicitly reconnect or revoke on the control link.
+    if let Ok(mode) = std::env::var("DDH_SSH_INTERRUPT") {
+        let already_saved = folder.join(&t.package).exists();
+        let cancel = match mode.as_str() {
+            "pause" => false,
+            "cancel" => true,
+            _ => panic!("unsupported SSH test mode"),
+        };
+        let state = conn.status(false).await.unwrap();
+        p.begin().unwrap();
+        let transfer = async {
+            if restore {
+                job::restore(&t, &p, &mut conn, &root.join("export"), state).await
+            } else {
+                job::backup(&t, &p, &mut conn, &folder, state).await
+            }
+        };
+        let interrupt = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let status = p.status().unwrap();
+                if matches!(status["phase"].as_str(), Some("uploading" | "downloading"))
+                    && status["done"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0 && n < status["total"].as_u64().unwrap())
+                {
+                    assert!(!status.to_string().contains(&t.ticket));
+                    dispatch(
+                        p.clone(),
+                        json!({"action":if cancel {"cancel"} else {"pause"}}),
+                    )
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(transfer, interrupt)
+        })
+        .await
+        .unwrap();
+        p.stop();
+        assert_eq!(folder.join(&t.package).exists(), already_saved);
+        if cancel {
+            assert_eq!(result, Err(CANCELLED));
+            conn.revoke().await.unwrap();
+            assert!(conn.status(false).await.is_err());
+            drop(conn);
+            clean();
+            return;
+        }
+        assert_eq!(result, Err("PAUSED"));
+        drop(conn);
+        p.control.store(ACTIVE, Ordering::Release);
+        conn = Link::open_at(&t, key(), &root, Some(&client))
+            .await
+            .unwrap();
+    }
+    let state = conn.status(false).await.unwrap();
     if restore {
         let output = job::restore(&t, &p, &mut conn, &root.join("export"), state)
             .await
             .unwrap();
         assert_eq!(output["phase"], "quarantined");
     } else {
-        fs::create_dir(&folder).unwrap();
         p.control.store(PAUSE, Ordering::SeqCst);
         assert_eq!(
             job::backup(&t, &p, &mut conn, &folder, state).await,
@@ -175,4 +244,6 @@ async fn ssh_fixture() {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["checkpoints"], 5);
     }
+    drop(conn);
+    clean();
 }

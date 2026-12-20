@@ -53,22 +53,58 @@ fn io(e: std::io::Error) -> Fault {
         _ => OFF,
     }
 }
+// S3 may echo the requested object in Key or Resource. Read only
+// top-level service error fields. Unknown formats remain unavailable.
+fn quota_response(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    enum Reply {
+        Error {
+            #[serde(rename = "Code", default)]
+            code: String,
+            #[serde(rename = "Message", default)]
+            message: String,
+        },
+    }
+    fn quota_code(s: &str) -> bool {
+        matches!(
+            s.trim(),
+            "QuotaExceeded" | "XMinioStorageFull" | "InsufficientStorage"
+        )
+    }
+    fn quota_message(s: &str) -> bool {
+        let message = s.trim();
+        let message = message.strip_prefix("Forbidden: ").unwrap_or(message);
+        quota_code(message)
+            || [
+                "Bucket size quota is reached",
+                "Bucket object count quota is reached",
+                "Object quota is reached, maximum objects for this bucket:",
+            ]
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
+    }
+    let text = body.trim();
+    if text.starts_with('<') {
+        return match quick_xml::de::from_str::<Reply>(text) {
+            Ok(Reply::Error { code, message }) => quota_code(&code) || quota_message(&message),
+            Err(_) => false,
+        };
+    }
+    quota_message(text)
+}
 fn remote(e: object_store::Error) -> Fault {
     // Do not send endpoint details, object names or signed headers to the caller.
     if matches!(e, object_store::Error::NotFound { .. }) {
         return Fault(503, "CHUNK_MISSING");
     }
-    let text = e.to_string();
-    if [
-        "507 Insufficient Storage",
-        "QuotaExceeded",
-        "XMinioStorageFull",
-        "Bucket size quota is reached",
-        "Bucket object count quota is reached",
-        "InsufficientStorage",
-    ]
-    .iter()
-    .any(|k| text.contains(k))
+    // Garage also returns AccessDenied for bucket quotas. Match only the
+    // provider response, never the object path, request URL or a bare 403.
+    let Some(reply) = std::error::Error::source(&e)
+        .and_then(|source| source.downcast_ref::<object_store::RetryError>())
+    else {
+        return OFF;
+    };
+    if reply.status().is_some_and(|s| s.as_u16() == 507) || reply.body().is_some_and(quota_response)
     {
         FULL
     } else {
@@ -448,6 +484,75 @@ mod tests {
         assert!(prefix("ddh/test_b-1"));
         assert!(!valid("../chunk"));
     }
+    #[test]
+    fn quota_markers_in_echoed_paths_and_comments_are_ignored() {
+        for other in [
+            "<Key>QuotaExceeded</Key>",
+            "<Resource>/bucket/QuotaExceeded</Resource>",
+            "<Key><![CDATA[<Code>QuotaExceeded</Code>]]></Key>",
+            "<Resource><Message>Bucket size quota is reached</Message></Resource>",
+            "<!-- <Code>QuotaExceeded</Code> -->",
+        ] {
+            let body = format!(
+                "<Error><Code>AccessDenied</Code><Message>Forbidden</Message>{other}</Error>"
+            );
+            assert!(!quota_response(&body));
+        }
+        assert!(!quota_response("<Error><Code>QuotaExceeded"));
+        assert!(!quota_response("Access denied: /bucket/QuotaExceeded"));
+        assert!(!quota_response("<Other><Code>QuotaExceeded</Code></Other>"));
+        assert!(quota_response("<Error><Code>QuotaExceeded</Code></Error>"));
+        assert!(quota_response("InsufficientStorage"));
+    }
+    #[tokio::test]
+    async fn garage_quota_and_write_denial_remain_distinct() {
+        use axum::{Router, extract::Path, http::StatusCode, routing::put};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", socket.local_addr().unwrap());
+        async fn reject(Path(key): Path<String>) -> (StatusCode, String) {
+            let message = match key.rsplit('/').next().unwrap() {
+                "objects" => "Object quota is reached, maximum objects for this bucket: 1",
+                "bytes" => {
+                    "Bucket size quota is reached, maximum total size of objects for this bucket: 4"
+                }
+                "full" => return (StatusCode::INSUFFICIENT_STORAGE, String::new()),
+                _ => "Access denied",
+            };
+            let body = format!(
+                "<Error><Code>AccessDenied</Code><Message>Forbidden: {message}</Message><Key>QuotaExceeded</Key><Resource>/bucket/QuotaExceeded</Resource></Error>"
+            );
+            (StatusCode::FORBIDDEN, body)
+        }
+        let app = Router::new().route("/{*key}", put(reject));
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let s3 = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_bucket_name("quota-test")
+            .with_region("garage")
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        for key in ["objects", "bytes", "full", "denied", "QuotaExceeded"] {
+            let e = s3
+                .put(&Key::from(key), b"sample".to_vec().into())
+                .await
+                .unwrap_err();
+            let fault = remote(e);
+            if matches!(key, "denied" | "QuotaExceeded") {
+                assert_eq!((fault.0, fault.1), (503, "VOLUME_UNAVAILABLE"), "{key}");
+            } else {
+                assert_eq!((fault.0, fault.1), (507, "STORAGE_FULL"), "{key}");
+            }
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn local_integrity_and_reserve() {
         let instance = Uuid::new_v4();

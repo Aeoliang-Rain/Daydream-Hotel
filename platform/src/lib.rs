@@ -12,6 +12,9 @@ mod network;
 mod privacy;
 mod program;
 mod push;
+mod clipboard;
+mod capture;
+mod location;
 mod protection;
 mod reclamation;
 mod recovery;
@@ -40,6 +43,7 @@ pub mod client;
 mod control;
 pub mod history;
 pub mod hotel;
+mod legacy;
 pub mod identity;
 pub mod policy;
 // Never infer wire compatibility from the software version or the SDK package.

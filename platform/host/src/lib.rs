@@ -6,8 +6,12 @@ mod automation;
 mod network;
 #[cfg(any(windows, target_os = "android"))]
 mod push;
+#[cfg(any(windows, target_os = "android"))]
+mod editions;
 #[cfg(any(windows,target_os="android"))]
 mod reminders;
+#[cfg(windows)]
+pub use reminders::notification_target;
 #[cfg(any(windows, target_os = "android"))]
 mod custody;
 #[path = "../../device_runtime.rs"]
@@ -26,6 +30,8 @@ pub mod desktop;
 mod tls_channel;
 #[cfg(windows)]
 mod transfer;
+#[cfg(windows)]
+mod git;
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -597,7 +603,8 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         .collect::<Vec<_>>();
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(bad)?;
-    if states.len() != 1
+    if c.session.is_some()
+        || states.len() != 1
         || !c
             .pending
             .as_ref()
@@ -606,6 +613,17 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         return Err(signed_out());
     }
     let pending = c.pending.take().unwrap();
+    // Retire a cancelled operation at the hotel as well, without forwarding
+    // an ambiguous code or allowing any consent from this failed sign-in.
+    let mut codes = params.iter().filter(|(k, _)| k == "code");
+    let cancelled = params.iter().any(|(k, _)| k == "error")
+        || codes.next().is_none_or(|(_, v)| v.is_empty())
+        || codes.next().is_some();
+    let params = if cancelled {
+        vec![states[0].clone()]
+    } else {
+        params
+    };
     let res = c
         .http
         .get(format!("{}/client/callback", c.entry))
@@ -620,10 +638,17 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     if res.status() != StatusCode::SEE_OTHER {
         return Err(signed_out());
     }
-    c.visit = res
+    if cancelled || res.headers().get(header::LOCATION).is_some_and(|v| v == "/?cancelled") {
+        return Err(fail(StatusCode::UNAUTHORIZED, "LOGIN_CANCELLED"));
+    }
+    // Nothing in the active connection changes until the new cookie is valid.
+    let session = credential(&res, &format!("__Host-ddh-{}-session", s.product))?;
+    let visit = res
         .headers()
         .get("x-hotel-visit")
-        .filter(|v| v.as_bytes().len() == 43)
+        .filter(|v| v.as_bytes().len() == 43 && v.as_bytes().iter().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+        }))
         .cloned()
         .map(|mut v| {
             v.set_sensitive(true);
@@ -634,10 +659,8 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     {
         c.automation = Default::default();
     }
-    c.session = Some(credential(
-        &res,
-        &format!("__Host-ddh-{}-session", s.product),
-    )?);
+    c.session = Some(session);
+    c.visit = visit;
     c.privacy = approval::Session::receive(pending.login, res.headers());
     c.choices = choices::Choices::interactive();
     Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
@@ -794,7 +817,16 @@ async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
 }
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
-    if body["command"]=="pushListen" {return Err(bad())}
+    if body["command"]=="pushListen" || body["command"]=="watchEditions" {return Err(bad())}
+    #[cfg(any(windows, target_os = "android"))]
+    if body["command"]=="versionChannel" && s.product=="traveler" {
+        let lock=s.connection.lock().await;
+        let c=lock.as_ref().ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        if c.disconnected || c.session.is_none(){return Err(signed_out())}
+        drop(lock);
+        return editions::issue(s,h,body["data"]["bindings"].clone())
+    }
     if s.product == "traveler" && body["command"] == "netIO" {
         return network::dispatch(&s,&h,&body["data"]).await;
     }
@@ -972,6 +1004,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .call_approved(body["data"].clone(), permission)
             .await
             .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        #[cfg(windows)]
+        let answer={
+            let mut checked=answer;
+            automation::media::effect(c,&body["data"],&mut checked).await?;
+            checked
+        };
         return Ok(Json(answer).into_response());
     }
     #[cfg(windows)]
@@ -1000,6 +1038,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         && let Some(surfaces) = c.surfaces.as_mut()
     {
         surfaces.close(app);
+        c.automation.deck.stop(&app.to_string());
     }
     let cmd = body["command"].as_str().ok_or_else(bad)?;
     #[cfg(any(windows, target_os = "android"))]
@@ -1061,6 +1100,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     if s.product == "traveler" {
         #[cfg(any(windows, target_os = "android"))]
         if from_server && status.is_success() {
+            if cmd == "open" && let Some(vault) = c.binding.vault() {
+                vault.review_open(&body["data"], &value)
+                    .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+            }
             if cmd == "open" && body["data"]["download"] == true {
                 let summary =
                     profiles::offline::download(&c.binding, body["data"].clone(), value).await?;
@@ -1069,15 +1112,43 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             if cmd == "revoke" && body["data"]["cap"] == "open" {
                 profiles::offline::denied(&c.binding, &body["data"]).await?;
             }
+            if cmd == "check"
+                && body["data"]["validationOnly"] == true
+                && (body["data"].get("locationProbe").is_some() || body["data"].get("captureProbe").is_some())
+                && let Some(result) = value["result"].as_object_mut()
+            {
+                // The hotel reports policy. Only the verified native login can
+                // waive a foreground device prompt. A system grant is separate.
+                let automatic = c.binding.owner.is_some() && !c.disconnected
+                    && c.choices.allows_device() && result.get("allowed") == Some(&Value::Bool(true));
+                result.insert("automaticDevice".into(), Value::Bool(automatic));
+            }
             if matches!(cmd, "open" | "check") {
                 profiles::offline::refresh(&c.binding, &body["data"], &value).await?;
             }
         }
         if status.is_success() {
-            c.runs
-                .accepted(cmd, &body["data"], &mut value)
-                .await
-                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            #[cfg(windows)]
+            let resumed = if cmd == "open"
+                && let Some(app) = body["data"]["dream"].as_str()
+                && c.automation.deck.contains(app)
+            {
+                let ok = c.runs.resume_playing(&body["data"], &mut value);
+                if !ok {
+                    c.automation.deck.stop(app);
+                }
+                ok
+            } else {
+                false
+            };
+            #[cfg(not(windows))]
+            let resumed = false;
+            if !resumed {
+                c.runs
+                    .accepted(cmd, &body["data"], &mut value)
+                    .await
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            }
         } else if matches!(cmd, "check" | "open") && status.is_client_error() {
             #[cfg(any(windows, target_os = "android"))]
             profiles::offline::denied(&c.binding, &body["data"]).await?;
@@ -1149,6 +1220,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 && let Some(vault) = c.binding.vault()
             {
                 c.runs.bind(Arc::new(vault));
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if initial_verification && s.product == "traveler" {
+                c.automation.restore(&c.binding,cookie);
             }
             value["disconnected"] = json!(c.disconnected);
             choices::confirm(&s, c, &mut value);
@@ -1239,6 +1314,9 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
     let router = Router::new();
     #[cfg(windows)]
     let router = router
+        .route("/client/git", post(git::console))
+        .route("/git/{owner}/{repo}/info/refs",get(git::transport))
+        .route("/git/{owner}/{repo}/{service}",post(git::transport))
         .route("/client/transfer", post(transfer::handle))
         .route("/client/focus", post(focus));
     #[cfg(target_os = "android")]
@@ -1247,12 +1325,16 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
     let router = router
         .route("/client/shortcut", post(shortcut_file))
         .route("/client/push", post(push::listen))
+        .route("/client/versions", get(editions::upgrade))
         .route("/client/reminders",post(reminders::handle))
         .route("/client/automation", post(automation::console))
         .route("/agent/v1", post(automation::client))
         .route("/client/accounts", post(profiles::handle))
         .route("/client/device", post(custody::handle))
         .route("/client/preferences", post(preferences::handle));
+    #[cfg(windows)]
+    let router=router.route("/client/audio",post(automation::media::play))
+        .route("/client/playback",post(automation::media::manage));
     let router = router
         .route("/client/activate", post(activate))
         .route("/client/connect", post(connect))

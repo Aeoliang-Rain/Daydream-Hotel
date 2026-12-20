@@ -8,6 +8,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+mod ledger;
+#[cfg(windows)]
+pub(crate) mod media;
+mod object;
 type Fault = (StatusCode, Json<Value>);
 fn denied() -> Fault {
     fail(StatusCode::FORBIDDEN, "AUTOMATION_DENIED")
@@ -45,7 +49,14 @@ fn uuid(v: &Value, field: &str) -> Outcome<String> {
 
 #[derive(Default)]
 pub(super) struct Hub {
+    #[cfg(windows)]
+    pub(crate) deck: media::Deck,
     tools: BTreeMap<String, Tool>,
+    store: Option<ledger::Store>,
+    storage_error: bool,
+    receipts: VecDeque<ledger::Receipt>,
+    pending_reads: BTreeMap<String, object::Pending>,
+    session_reads: std::collections::BTreeSet<String>,
     views: VecDeque<Task>,
     history: VecDeque<Value>,
     last_pair: Option<Instant>,
@@ -59,10 +70,12 @@ struct Tool {
     until: Instant,
     grant: Option<Grant>,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Scope {
     binding: Value,
     actions: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object: Option<Value>,
     views: Vec<String>,
 }
 struct Grant {
@@ -72,6 +85,7 @@ struct Grant {
     frequency: usize,
     times: VecDeque<Instant>,
     once: bool,
+    expires: Option<u64>,
     seen: BTreeMap<String, String>,
     inflight: Option<String>,
 }
@@ -104,7 +118,7 @@ struct Action {
 fn capability(kind: &str) -> Outcome<&'static str> {
     Ok(match kind {
         "open" => "automationOpen",
-        "read" => "automationRead",
+        "read" | "object" => "automationRead",
         "control" => "automationControl",
         "visual" => "automationVisual",
         "point" => "automationPoint",
@@ -115,7 +129,17 @@ fn capability(kind: &str) -> Outcome<&'static str> {
 impl Hub {
     fn expire(&mut self) {
         let now = Instant::now();
-        self.tools.retain(|_, t| now < t.until);
+        let wall = seconds();
+        self.tools.retain(|_, t| {
+            now < t.until
+                && t.grant
+                    .as_ref()
+                    .and_then(|g| g.expires)
+                    .is_none_or(|when| wall < when)
+        });
+        self.pending_reads
+            .retain(|k, p| p.until > now && !p.start.is_closed() && self.tools.contains_key(k));
+        self.session_reads.retain(|k| self.tools.contains_key(k));
         self.views
             .retain(|v| v.expires > now && !v.tx.is_closed() && self.tools.contains_key(&v.grant));
     }
@@ -158,13 +182,7 @@ impl Hub {
     }
     fn identity(&mut self, h: &HeaderMap) -> Outcome<String> {
         self.expire();
-        let auth = h
-            .get(header::AUTHORIZATION)
-            .and_then(|a| a.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .filter(|s| s.len() == 48 && s.starts_with("dhr1_"))
-            .ok_or_else(denied)?;
-        let key = hash(auth.as_bytes());
+        let key = ledger::verifier(h)?;
         self.tools
             .iter()
             .find(|(_, t)| bool::from(key.as_bytes().ct_eq(t.key.as_bytes())))
@@ -185,12 +203,16 @@ impl Hub {
             if let Some(g)=&t.grant{
                 let used=g.times.iter().filter(|a|a.elapsed().as_secs()<60).count();
                 out["approval"]=json!({"dream":g.scope.binding["dream"],"digest":g.scope.binding["digest"],"paused":g.paused,
-                    "once":g.once,"perMinute":g.frequency,"remaining":g.frequency.saturating_sub(used),
+                    "once":g.once,"persistent":g.expires.is_some(),"perMinute":g.frequency,"remaining":g.frequency.saturating_sub(used),
                     "views":g.scope.views,"actions":g.scope.actions.keys().collect::<Vec<_>>(),"active":g.inflight});
+            }
+            if let Some(obj)=t.grant.as_ref().and_then(|g|g.scope.object.as_ref()){
+                out["approval"]["object"]=obj["selection"].clone();
+                if let Some(p)=self.pending_reads.get(k){out["pendingRead"]=json!(p.id)}
             }
             out
         }).collect();
-        json!({"tools":tools,"history":self.history,"viewsPaused":self.views_paused})
+        json!({"tools":tools,"history":self.history,"viewsPaused":self.views_paused,"persistent":self.store.is_some()&&!self.storage_error,"storageError":self.storage_error})
     }
     #[cfg(windows)]
     pub(super) fn start_views(&mut self) {
@@ -199,6 +221,7 @@ impl Hub {
     #[cfg(windows)]
     pub(super) fn end_views(&mut self) {
         self.detached = true;
+        self.deck.hide();
         let paused = self.views_paused;
         self.set_views_paused(true);
         self.views_paused = paused;
@@ -212,11 +235,12 @@ impl Hub {
         json!({"ok":true})
     }
     fn view_valid(&self, a: &Action) -> bool {
-        a.name == "invoke"
+        matches!(a.name.as_str(), "invoke" | "object")
             || (!self.views_paused && Arc::ptr_eq(&self.view_generation, &a.view_generation))
     }
     fn restrict(&mut self, key: &str, operation: &str) -> Outcome<Value> {
         self.expire();
+        let persistent = self.durable(key);
         if operation == "revoke" {
             self.tools.remove(key).ok_or_else(stale)?;
         } else {
@@ -234,11 +258,19 @@ impl Hub {
             g.live.store(false, Ordering::Release);
             g.paused = operation == "pause" || (operation == "cancel" && g.paused);
             g.live = Arc::new(AtomicBool::new(!g.paused));
-            if g.once && g.inflight.is_some() {
+            if g.once
+                && let Some(request) = g.inflight.clone()
+            {
+                self.remember(key, &request, "unknown");
                 self.tools.remove(key);
             }
         }
+        self.pending_reads.remove(key);
+        self.session_reads.remove(key);
         self.views.retain(|v| v.grant != key);
+        if persistent {
+            self.sync()?;
+        }
         self.log(key, operation, "ok");
         Ok(json!({"ok":true}))
     }
@@ -376,7 +408,7 @@ fn view_list(v: &Value) -> Outcome<Vec<String>> {
     for row in v.as_array().filter(|v| v.len() <= 6).ok_or_else(bad)? {
         let item = row.as_str().ok_or_else(bad)?;
         capability(item)?;
-        if item == "invoke" || scopes.iter().any(|k| k == item) {
+        if matches!(item, "invoke" | "object") || scopes.iter().any(|k| k == item) {
             return Err(bad());
         }
         scopes.push(item.to_owned());
@@ -404,17 +436,31 @@ async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Va
             return Err(stale());
         }
         if inspect {
-            return Ok(json!({"epoch":binding["epoch"],"actions":permitted_actions(c,&binding)}));
+            return Ok(
+                json!({"epoch":binding["epoch"],"actions":permitted_actions(c,&binding),"resources":object::sources(c,&binding)["resources"]}),
+            );
         }
         if d["epoch"] != binding["epoch"] {
             return Err(stale());
         }
         let views = view_list(&d["views"])?;
         let actions = action_map(c, &binding, &d["actions"])?;
-        if views.is_empty() && actions.is_empty() {
+        let object = object::scope(c, &binding, d)?;
+        if object.is_some()
+            && (!views.is_empty() || !actions.is_empty() || d["duration"] == "persistent")
+        {
+            return Err(denied());
+        }
+        if object.is_none() && views.is_empty() && actions.is_empty() {
             return Err(bad());
         }
         let mut checks = vec![];
+        if object.is_some() {
+            checks.push((
+                "automationRead",
+                probe(c, &binding, "automationRead", None)?,
+            ));
+        }
         for v in &views {
             let cap = capability(v)?;
             checks.push((cap, probe(c, &binding, cap, None)?));
@@ -427,6 +473,7 @@ async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Va
         }
         (
             Scope {
+                object,
                 binding,
                 actions,
                 views,
@@ -450,6 +497,14 @@ impl Hub {
     fn approve(&mut self, d: &Value, scope: Scope) -> Outcome<Value> {
         self.expire();
         let key = uuid(d, "id")?;
+        let persistent = d["duration"] == "persistent";
+        if persistent
+            && (self.store.is_none()
+                || self.storage_error
+                || self.tools.keys().filter(|k| self.durable(k)).count() >= 2)
+        {
+            return Err(fail(StatusCode::CONFLICT, "PERSISTENT_GRANT_UNAVAILABLE"));
+        }
         let t = self
             .tools
             .get_mut(&key)
@@ -468,7 +523,7 @@ impl Hub {
                     .filter(|s| (1..=86400).contains(s))
                     .ok_or_else(bad)?,
             ),
-            Some("session") => (false, 365 * 86400),
+            Some("session" | "persistent") => (false, 365 * 86400),
             _ => return Err(bad()),
         };
         if (once
@@ -488,9 +543,14 @@ impl Hub {
             frequency,
             times: VecDeque::new(),
             once,
+            expires: persistent.then(|| seconds() + life),
             seen: BTreeMap::new(),
             inflight: None,
         });
+        if persistent && let Err(e) = self.sync() {
+            self.tools.remove(&key);
+            return Err(e);
+        }
         self.log(&key, "authorize", "ok");
         Ok(json!({"ok":true}))
     }
@@ -523,7 +583,12 @@ impl Hub {
         {
             return Err(denied());
         }
-        if name == "invoke" {
+        if name == "object" {
+            let grant = g.scope.object.as_ref().ok_or_else(denied)?;
+            if grant["selection"] != args {
+                return Err(denied());
+            }
+        } else if name == "invoke" {
             let allowed = g.scope.actions.get(text(d, "name")?).ok_or_else(denied)?;
             if d["version"] != allowed["version"] || args != allowed["boundInput"] {
                 return Err(denied());
@@ -531,10 +596,10 @@ impl Hub {
         } else if !g.scope.views.contains(&name) {
             return Err(denied());
         }
-        if name != "invoke" && self.detached {
+        if !matches!(name.as_str(), "invoke" | "object") && self.detached {
             return Err(fail(StatusCode::CONFLICT, "FOREGROUND_REQUIRED"));
         }
-        if name != "invoke" && self.views_paused {
+        if !matches!(name.as_str(), "invoke" | "object") && self.views_paused {
             return Err(fail(StatusCode::FORBIDDEN, "AUTOMATION_VIEWS_PAUSED"));
         }
         if g.inflight.is_some() {
@@ -544,13 +609,15 @@ impl Hub {
             return Err(fail(StatusCode::CONFLICT, "REQUEST_ALREADY_USED"));
         }
         g.times.retain(|t| t.elapsed() < Duration::from_secs(60));
-        if g.times.len() >= g.frequency || g.seen.len() >= 8192 {
+        if g.times.len() >= g.frequency
+            || g.seen.len() >= if g.expires.is_some() { 4096 } else { 8192 }
+        {
             return Err(busy());
         }
         g.times.push_back(Instant::now());
         g.seen.insert(request.clone(), "pending".into());
         g.inflight = Some(request.clone());
-        Ok(Action {
+        let action = Action {
             key: key.into(),
             name,
             args,
@@ -560,10 +627,24 @@ impl Hub {
             scope: g.scope.clone(),
             lease: g.live.clone(),
             view_generation: self.view_generation.clone(),
-            until: t.until.min(Instant::now() + Duration::from_secs(30)),
-        })
+            until: t.until.min(
+                Instant::now()
+                    + Duration::from_secs(if g.scope.object.is_some() { 120 } else { 30 }),
+            ),
+        };
+        if self.durable(key)
+            && let Err(e) = self.sync()
+        {
+            if let Some(g) = self.tools.get_mut(key).and_then(|t| t.grant.as_mut()) {
+                g.inflight = None;
+                g.seen.insert(action.request.clone(), "interrupted".into());
+            }
+            return Err(e);
+        }
+        Ok(action)
     }
     fn finish(&mut self, a: &Action, success: bool) -> Outcome<()> {
+        self.pending_reads.remove(&a.key);
         let valid =
             self.view_valid(a) && a.until > Instant::now() && a.lease.load(Ordering::Acquire);
         let t = self.tools.get_mut(&a.key).ok_or_else(stale)?;
@@ -575,12 +656,17 @@ impl Hub {
         grant.inflight = None;
         let status = if valid && success {
             "completed"
+        } else if !valid || Instant::now() >= a.until {
+            "unknown"
         } else {
             "interrupted"
         };
         grant.seen.insert(a.request.clone(), status.to_owned());
         if grant.once {
+            self.remember(&a.key, &a.request, status);
             self.tools.remove(&a.key);
+        } else if self.durable(&a.key) {
+            self.sync()?;
         }
         self.log(&a.key, &a.name, status);
         valid.then_some(()).ok_or_else(stale)
@@ -667,7 +753,23 @@ pub(super) async fn console(
     let c = controls(&s, &h, &mut lock)?;
     Ok(Json(match op {
         "list" => c.automation.status(),
-        "pauseViews" | "resumeViews" => c.automation.set_views_paused(op == "pauseViews"),
+        "reviewObject" => {
+            let key = uuid(&d, "id")?;
+            let pending = c.automation.pending_reads.get(&key).ok_or_else(stale)?;
+            if d["pendingRead"] != pending.id || d.as_object().is_none_or(|m| m.len() != 3) {
+                return Err(stale());
+            }
+            let action = c.automation.pending_reads.remove(&key).ok_or_else(stale)?;
+            action.start.send(()).map_err(|_| stale())?;
+            json!({"opened":true})
+        }
+        "pauseViews" | "resumeViews" => {
+            let result = c.automation.set_views_paused(op == "pauseViews");
+            if c.automation.tools.keys().any(|k| c.automation.durable(k)) {
+                c.automation.sync()?;
+            }
+            result
+        }
         "revoke" | "pause" | "resume" | "cancel" => c.automation.restrict(&uuid(&d, "id")?, op)?,
         "takeView" | "validateView" | "answerView" => c.automation.views(&d)?,
         _ => return Err(bad()),
@@ -729,6 +831,15 @@ async fn discover(s: &Shared, key: &str) -> Outcome<Value> {
             ));
             actions.push(json!({"name":a["name"],"version":a["version"],"input":a["boundInput"],"schema":a["input"],"permission":a["permission"],"output":a["output"],"sideEffect":a["sideEffect"]}));
         }
+        if let Some(item) = &scope.object {
+            if object::sources(c, &scope.binding)["session"] != item["session"] {
+                return Err(stale());
+            }
+            checks.push((
+                "automationRead",
+                probe(c, &scope.binding, "automationRead", None)?,
+            ));
+        }
         for kind in &scope.views {
             let cap = capability(kind)?;
             checks.push((cap, probe(c, &scope.binding, cap, None)?));
@@ -737,7 +848,7 @@ async fn discover(s: &Shared, key: &str) -> Outcome<Value> {
             g.live.clone(),
             scope.binding["epoch"].clone(),
             checks,
-            json!({"dream":scope.binding["dream"],"actions":actions,"views":scope.views,"viewsPaused":c.automation.views_paused,"foreground":!c.automation.detached,"perMinute":g.frequency,"once":g.once,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()}),
+            json!({"dream":scope.binding["dream"],"actions":actions,"object":scope.object.as_ref().map(|o|&o["selection"]),"views":scope.views,"viewsPaused":c.automation.views_paused,"foreground":!c.automation.detached,"perMinute":g.frequency,"once":g.once,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()}),
         )
     };
     remote_checks(&epoch, checks).await?;
@@ -753,6 +864,9 @@ async fn discover(s: &Shared, key: &str) -> Outcome<Value> {
     Ok(out)
 }
 async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
+    if a.name == "object" {
+        return object::read(s, a).await;
+    }
     let cap = capability(&a.name)?;
     let intent = if a.name == "invoke" {
         Some(a.scope.actions.get(text(d, "name")?).ok_or_else(denied)?)
@@ -794,13 +908,20 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
         let (lease, until) = (a.lease.clone(), a.until);
         drop(lock);
         let result = runs
-            .perform(app, "ai", call, move || {
+            .perform(app.clone(), "ai", call, move || {
                 lease.load(Ordering::Acquire) && Instant::now() < until
             })
             .await
             .map_err(|code| fail(StatusCode::FORBIDDEN, code))?;
         if let Some(err) = result["error"].as_str() {
             return Ok(json!({"error":err}));
+        }
+        #[cfg(windows)]
+        if result["media"] == "pause" {
+            let mut guard = s.connection.lock().await;
+            if let Some(c) = guard.as_mut() {
+                c.automation.deck.invalidate(&app, &current["session"]);
+            }
         }
         return Ok(result["value"].clone());
     }
@@ -848,6 +969,9 @@ pub(super) async fn client(
     if op == "pair" && !h.contains_key(header::AUTHORIZATION) {
         return c.automation.pair(&d).map(Json);
     }
+    if op == "status" {
+        return c.automation.receipt(&h, &uuid(&d, "request")?).map(Json);
+    }
     let key = c.automation.identity(&h)?;
     match op {
         "discover" => {
@@ -862,11 +986,6 @@ pub(super) async fn client(
             tokio::spawn(transact(s, action, d))
                 .await
                 .map_err(|_| stale())?
-        }
-        "status" => {
-            let id = uuid(&d, "request")?;
-            let (_, g) = c.automation.grant(&key)?;
-            Ok(Json(json!({"state":g.seen.get(&id).ok_or_else(denied)?})))
         }
         "cancel" | "revoke" => c.automation.restrict(&key, op).map(Json),
         _ => Err(denied()),

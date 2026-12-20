@@ -1,6 +1,10 @@
 import { type DataMigration, validDataMigrations } from "./data-rules.js";
 
+import { validCapture } from "./capture.js";
+import { validClipboard } from "./clipboard.js";
+import { validLocation } from "./location.js";
 import { validPeerManifest } from "./peer.js";
+import { validResourcePrivacy } from "./privacy-declaration.js";
 export interface Layer {
   role: "frontend" | "local" | "cloud";
   version: string;
@@ -56,6 +60,9 @@ export interface Program {
   resources: Resource[];
   dataMigrations?: DataMigration[];
   connections?: import("./network.js").NetworkService[];
+  capture?: import("./capture.js").CaptureDeclaration[];
+  location?: import("./location.js").LocationDeclaration[];
+  clipboard?: import("./clipboard.js").ClipboardDeclaration[];
   notifications?: import("./push.js").NotificationCategory[];
   requirements: {
     windowRules?: {
@@ -87,7 +94,15 @@ export type Invocation = { name: string; version: number; input: Record<string, 
 export function limitsRequest(): Invocation {
   return { name: "env.getLimits", version: 1, input: {} };
 }
-export type Transition = { state?: unknown; call?: Invocation };
+export const appUpdates = {
+  check(subscribe = false): Invocation {
+    return { name: "app.checkUpdate", version: 1, input: { subscribe } };
+  },
+  restart(): Invocation {
+    return { name: "app.restart", version: 1, input: {} };
+  },
+};
+export type Transition = { state?: unknown; call?: Invocation; draft?: string };
 export type ViewModel = {
   input?: { label: string; limit: number; revision: number };
   size?: "normal" | "large";
@@ -127,12 +142,19 @@ export function bytes(layer: Layer) {
 export async function verifyProgram(program: Program, digest: string) {
   if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
     throw Error("INVALID_PACKAGE");
+  if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
+  if (!validCapture(program)) throw Error("INVALID_CAPTURE");
+  if (!validLocation(program)) throw Error("INVALID_LOCATION");
+  if (!validClipboard(program)) throw Error("INVALID_CLIPBOARD");
   if (!validPeerManifest(program)) throw Error("INVALID_DELEGATION");
   if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
   if (
     program.actions.some(
       (a) =>
         a.name.startsWith("net.") ||
+        a.name.startsWith("capture.") ||
+        a.name.startsWith("location.") ||
+        a.name.startsWith("clipboard.") ||
         a.name.startsWith("notifications.") ||
         ["content.request", "records.request", "env.getLimits"].includes(a.name),
     )

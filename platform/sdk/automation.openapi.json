@@ -102,6 +102,63 @@
                   {
                     "type": "object",
                     "properties": {
+                      "op": { "const": "invoke" },
+                      "kind": { "const": "object" },
+                      "request": { "type": "string", "format": "uuid" },
+                      "dream": { "type": "string", "format": "uuid" },
+                      "input": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": { "type": "string", "minLength": 1 },
+                              "object": { "type": "string", "format": "uuid" },
+                              "mode": { "const": "get" }
+                            },
+                            "required": ["resource", "object", "mode"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": { "type": "string", "minLength": 1 },
+                              "object": { "type": "string", "format": "uuid" },
+                              "mode": { "const": "preview" }
+                            },
+                            "required": ["resource", "object", "mode"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": { "type": "string", "minLength": 1 },
+                              "object": { "type": "string", "format": "uuid" },
+                              "mode": { "const": "search" },
+                              "query": { "type": "string", "minLength": 1, "maxLength": 128 }
+                            },
+                            "required": ["resource", "object", "mode", "query"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "resource": { "type": "string", "minLength": 1 },
+                              "object": { "type": "string", "format": "uuid" },
+                              "mode": { "const": "changed" },
+                              "revision": { "type": "string", "format": "uuid" }
+                            },
+                            "required": ["resource", "object", "mode", "revision"],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["op", "kind", "dream", "request", "input"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
                       "op": {
                         "const": "invoke"
                       },

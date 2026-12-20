@@ -15,11 +15,17 @@ import {
   targetFields,
   viewLabel,
 } from "./AutomationPolicy";
+import { ObjectDescription, ObjectSelector } from "./ObjectSelector";
 import { post, rpc, windowsClient } from "./connection";
 import "./AutomationPanel.css";
 type Operation = "revoke" | "pause" | "cancel" | "resume";
 const operations = { revoke: "撤销", pause: "暂停", resume: "恢复", cancel: "中止当前请求" };
-const term = { once: "单次请求（十分钟内）", timed: "限时", session: "本次客户端会话（最长一年）" };
+const term = {
+  once: "单次请求（十分钟内）",
+  timed: "限时",
+  session: "本次客户端会话（最长一年）",
+  persistent: "长期（最长一年，退出登录即失效）",
+};
 const actions = { none: "仅计算", write: "写入数据", device: "控制设备" };
 function human(code: string) {
   const value = {
@@ -27,6 +33,7 @@ function human(code: string) {
     ok: "成功",
     completed: "已完成",
     interrupted: "已中断",
+    unknown: "结果未明，请先核对",
     failed: "失败",
     denied: "已拒绝",
     authorize: "授权",
@@ -52,11 +59,13 @@ function reason(e: unknown) {
   );
 }
 function Approval({
+  persistent,
   tool,
   items,
   done,
   report,
 }: {
+  persistent: boolean;
   tool: Tool;
   items: Listing[];
   done: (approved: boolean) => void;
@@ -155,6 +164,7 @@ function Approval({
             {term[scope.duration]}
             {review.seconds ? ` ${review.seconds / 60} 分钟` : ""} · 每分钟最多 {scope.rate} 次
           </p>
+          {review.object && <ObjectDescription item={review.object} />}
           {review.views.length > 0 && (
             <ul>
               {review.views.map((v) => (
@@ -221,6 +231,7 @@ function Approval({
                 用于当前包 {scope.target.digest.slice(0, 12)}… 和数据代次 {scope.info.epoch}
                 。先在梦境详情中授权打开。请分别核对启动、声明动作与画面权限。
               </p>
+              <ObjectSelector scope={scope} patch={patch} />
               <fieldset>
                 <legend>声明动作</legend>
                 {!scope.info.actions.length && (
@@ -297,13 +308,21 @@ function Approval({
                   value={scope.duration}
                   onChange={(_, d) => patch({ duration: d.value as Selection["duration"] })}
                 >
-                  {Object.entries(term).map(([value, name]) => (
-                    <option key={value} value={value}>
-                      {name}
-                    </option>
-                  ))}
+                  {Object.entries(term)
+                    .filter(([key]) => key !== "persistent" || persistent)
+                    .map(([value, name]) => (
+                      <option key={value} value={value}>
+                        {name}
+                      </option>
+                    ))}
                 </Select>
               </Field>
+              {scope.duration === "persistent" && (
+                <p>
+                  重启后，使用同一台设备和已保存的登录时可继续使用。最多接受 4096
+                  次请求，随时可撤销。不会自动启动梦境。
+                </p>
+              )}
               {scope.duration === "timed" && (
                 <Field label="持续分钟数">
                   <Input
@@ -435,6 +454,11 @@ export function AutomationPanel({ account }: { account: Account }) {
         <code>daydream-agent {location.port} MyTool</code>。
         工具名称由对方提供，请在两边核对配对编号。只允许可信工具操作指定梦境，不要分享登录凭据。
       </p>
+      {state?.storageError && (
+        <output>
+          无法确认本机长期授权记录。请检查安全存储、磁盘空间和系统时间，恢复后核对授权。退出登录可使旧授权失效。
+        </output>
+      )}
       {account.disconnected && <output>已离线。恢复连接前无法批准请求。</output>}
       {error && <output>{error}</output>}
       {msg && <output>{msg}</output>}
@@ -442,6 +466,9 @@ export function AutomationPanel({ account }: { account: Account }) {
         <Approval
           key={active.id}
           tool={active}
+          persistent={
+            !!state?.persistent && state.tools.filter((t) => t.approval?.persistent).length < 2
+          }
           items={items}
           report={report}
           done={(v) => {
@@ -470,10 +497,34 @@ export function AutomationPanel({ account }: { account: Account }) {
                   {dream ? `${dream.title} · ${dream.version}` : "当前目录未匹配该版本"} · 包摘要{" "}
                   {g.digest.slice(0, 12)}…
                 </p>
+                {g.object && <ObjectDescription item={g.object} />}
+                {tool.pendingRead && (
+                  <Button
+                    appearance="primary"
+                    disabled={busy || account.disconnected}
+                    onClick={async () => {
+                      wait(true);
+                      try {
+                        await post("automation", {
+                          op: "reviewObject",
+                          id: tool.id,
+                          pendingRead: tool.pendingRead,
+                        });
+                      } catch (e) {
+                        fail(reason(e));
+                      } finally {
+                        wait(false);
+                        refresh((v) => v + 1);
+                      }
+                    }}
+                  >
+                    查看本地隐私请求
+                  </Button>
+                )}
                 <p>{[...g.views.map(viewLabel), ...g.actions.map(label)].join("、")}</p>
                 <p>
-                  {g.once ? "限一次请求" : "有效期内可重复请求"} · 每分钟最多 {g.perMinute} 次 ·
-                  当前可用 {g.remaining} 次
+                  {g.once ? "限一次请求" : g.persistent ? "长期授权" : "有效期内可重复请求"} ·
+                  每分钟最多 {g.perMinute} 次 · 当前可用 {g.remaining} 次
                 </p>
               </>
             )}

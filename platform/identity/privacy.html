@@ -2,6 +2,9 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<!-- Chromium sends Origin: null on a no-referrer form POST. Keep the signed
+     approval URL private while allowing the server to verify the exact origin. -->
+<meta name="referrer" content="strict-origin">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>酒店隐私授权 · 白日梦酒店</title>
 <style>

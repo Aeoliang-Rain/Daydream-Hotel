@@ -254,18 +254,6 @@ pub(crate) async fn tick(t: &Transaction<'_>, disk: &Volume) -> Res<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reserve_and_pending_uploads() {
-        assert_eq!(level(300, 150, 200, 99), "ready");
-        assert_eq!(level(300, 150, 200, 100), "warning");
-        assert_eq!(level(300, 150, 200, 150), "critical");
-        assert_eq!(level(0, 150, 200, u64::MAX), "critical");
-    }
-}
-
 fn thresholds(disk: &Volume) -> Res<Value> {
     let target = disk.target()?;
     let s = disk.thresholds().ok_or(Fault(409, "VOLUME_NOT_LOCAL"))?;
@@ -326,4 +314,16 @@ pub(crate) async fn configure(
     )
     .await?;
     Ok(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reserve_and_pending_uploads() {
+        assert_eq!(level(300, 150, 200, 99), "ready");
+        assert_eq!(level(300, 150, 200, 100), "warning");
+        assert_eq!(level(300, 150, 200, 150), "critical");
+        assert_eq!(level(0, 150, 200, u64::MAX), "critical");
+    }
 }

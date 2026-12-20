@@ -80,6 +80,7 @@ impl Login {
             c,
             app,
             json!({"op":"wake","owner":compact(&self.account),"app":compact(&app.to_string())}),
+            item,
         )
         .ok()
     }
@@ -210,6 +211,14 @@ mod tests {
                             Ok(Event::default().event("wake").data("1")),
                         ]))
                         .into_response(),
+                        (Some("notifications"), Some("status"))
+                            if body["data"]["category"] == "timer"
+                                && body["data"]["source"] == "main"
+                                && body["data"]["epoch"] == 7 =>
+                        {
+                            Json(json!({"scheduled":"AUTHORIZED","instant":"MUTED"}))
+                                .into_response()
+                        }
                         (Some("pushInbox"), Some("pull")) => {
                             Json(json!({"items":[expected]})).into_response()
                         }
@@ -279,9 +288,31 @@ mod tests {
         let pulled = login.inbox(json!({"op":"pull"})).await.unwrap();
         let job = login.authorize(&pulled["items"][0]).await.unwrap();
         assert_eq!(
-            job["target"],
-            format!("{app}.{}", crate::shortcut::tag(&hotel, guest))
+            job["_activation"]["account"],
+            json!([hotel, guest.to_string()]).to_string()
         );
+        assert_eq!(job["_activation"]["item"], event);
+        let state = s.connection.lock().await;
+        let c = state.as_ref().unwrap();
+        let verified =
+            activation::verify(c, c.session.as_ref().unwrap(), job["_activation"].clone())
+                .await
+                .unwrap();
+        assert_eq!(verified.0, event);
+        let cookie = c.session.as_ref().unwrap();
+        let mut view = event.clone();
+        view["source"] = json!("main");
+        let local = complete_job(c, app, json!({"op":"scheduled"}), &view).unwrap();
+        let mut scope = local["_activation"].clone();
+        let Json(scheduled) = activation::verify(c, cookie, scope.clone()).await.unwrap();
+        assert_eq!(scheduled["category"], "timer");
+        assert_eq!(scheduled["id"], "");
+        scope["kind"] = json!("instant");
+        assert!(activation::verify(c, cookie, scope.clone()).await.is_err());
+        scope["kind"] = json!("scheduled");
+        scope["query"]["epoch"] = json!(6);
+        assert!(activation::verify(c, cookie, scope).await.is_err());
+        drop(state);
         assert!(job.get("digest").is_none());
         let mut wrong = event.clone();
         wrong["epoch"] = json!(8);

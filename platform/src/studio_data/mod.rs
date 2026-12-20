@@ -296,7 +296,7 @@ pub(super) async fn execute(
     uid: Uuid,
     v: &Value,
     auth: Option<u64>,
-    forge: Option<&forge::Entry>,
+    publication: &builder::Publication,
 ) -> Res<Value> {
     let op = field(v, "op", 16)?;
     if op == "projects" {
@@ -350,7 +350,7 @@ pub(super) async fn execute(
         _ => {
             let task = Task::load(t, &a, v, key).await?;
             if matches!(op, "preview" | "activate") {
-                candidate::apply(s, t, &a, task, v, forge).await?
+                candidate::apply(s, t, &a, task, v, publication).await?
             } else {
                 task.operate(t, &a, key, op, v).await?
             }

@@ -23,6 +23,23 @@ CREATE TABLE IF NOT EXISTS cloud_run(
     FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest),
     UNIQUE(actor,dream,operation)
 );
+-- Private streams belong to the verified run and object. They must retire
+-- before a remembered choice or run is reused by a new caller. Pre-upgrade
+-- cursors without this binding cannot resume a private stream.
+DO $upgrade$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='managed_subscription'::regclass
+        AND attname='private_run' AND NOT attisdropped) THEN
+        -- Legacy subscriptions have no trustworthy object marker. Reset only
+        -- ephemeral streams for actor/dream pairs with an existing cloud run.
+        DELETE FROM managed_subscription s USING cloud_run r WHERE r.actor=s.actor AND r.dream=s.dream;
+        ALTER TABLE managed_subscription ADD COLUMN private_run uuid REFERENCES cloud_run ON DELETE CASCADE;
+    END IF;
+END;
+$upgrade$;
+ALTER TABLE managed_subscription ADD COLUMN IF NOT EXISTS private_object uuid REFERENCES cloud_object(object_id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS managed_private_streams ON managed_subscription(private_run,private_object) WHERE private_run IS NOT NULL;
+CREATE INDEX IF NOT EXISTS managed_private_objects ON managed_subscription(private_object,actor) WHERE private_object IS NOT NULL;
 CREATE TABLE IF NOT EXISTS cloud_preference(
     actor uuid NOT NULL REFERENCES traveler, object_id uuid NOT NULL REFERENCES cloud_object(object_id),
     revision bigint NOT NULL, trust text NOT NULL, epoch bigint NOT NULL,
@@ -45,5 +62,19 @@ CREATE TABLE IF NOT EXISTS cloud_prompt(
     UNIQUE(run,request)
 );
 CREATE INDEX IF NOT EXISTS cloud_expires ON cloud_run(expires);
+CREATE INDEX IF NOT EXISTS cloud_run_dream_package ON cloud_run(dream,package);
 CREATE INDEX IF NOT EXISTS cloud_prompt_expires ON cloud_prompt(expires);
+-- Keep the declaration lineage even when a resource leaves the manifest.
+CREATE TABLE IF NOT EXISTS privacy_extent(
+    dream uuid NOT NULL REFERENCES dream, location text NOT NULL, resource text NOT NULL,
+    package text NOT NULL, definition jsonb NOT NULL, baseline jsonb NOT NULL,
+    active boolean NOT NULL, PRIMARY KEY(dream,location,resource)
+);
+CREATE TABLE IF NOT EXISTS privacy_correction(
+    dream uuid NOT NULL REFERENCES dream, resource text NOT NULL, location text NOT NULL,
+    prior text NOT NULL, package text NOT NULL, reviewer uuid NOT NULL,
+    old_declaration jsonb NOT NULL, new_declaration jsonb NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(dream,package,location,resource)
+);
 COMMIT;

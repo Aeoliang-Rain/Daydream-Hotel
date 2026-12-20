@@ -102,6 +102,17 @@ struct Route {
     until: Instant,
 }
 fn binding(v: &Value) -> Result<Value> {
+    if ["chain", "origin", "depth", "delegationProbe"]
+        .iter().any(|k| v.get(k).is_some())
+    {
+        return Err(CHAIN);
+    }
+    if v.get("sdk").is_some_and(|p| p != 5)
+        || v.get("protocolVersion").is_some_and(|p| p != 5)
+        || v.get("manifestVersion").is_some_and(|p| p != 1)
+    {
+        return Err(DENIED);
+    }
     let dream = Uuid::parse_str(text(v, "dream")?).map_err(|_| DENIED)?;
     Ok(
         json!({"dream":dream.to_string(),"digest":text(v,"digest")?,"version":text(v,"version")?,
@@ -515,6 +526,16 @@ mod tests {
         let mut chain = grant(&route);
         chain["origin"] = json!(key());
         assert_eq!(runs.peer_probe(&chain).unwrap_err(), CHAIN);
+        for side in ["from", "to"] {
+            for field in ["origin", "chain", "depth", "delegationProbe"] {
+                let mut nested = grant(&route);
+                nested[side][field] = json!([key()]);
+                assert_eq!(runs.peer_probe(&nested).unwrap_err(), CHAIN);
+            }
+            let mut mismatch = grant(&route);
+            mismatch[side]["protocolVersion"] = json!(4);
+            assert_eq!(runs.peer_probe(&mismatch).unwrap_err(), DENIED);
+        }
         let mut cycle = grant(&route);
         cycle["to"] = source.clone();
         assert_eq!(runs.peer_probe(&cycle).unwrap_err(), CHAIN);

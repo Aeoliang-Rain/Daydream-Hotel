@@ -31,6 +31,27 @@ export type Action =
   | "notifyInstant"
   | "notifyScheduled"
   | "notifyRemote"
+  | "captureMicrophone"
+  | "captureCamera"
+  | "captureScreen"
+  | "captureBackgroundMicrophone"
+  | "captureBackgroundCamera"
+  | "captureBackgroundScreen"
+  | "locationOnce"
+  | "locationForeground"
+  | "locationBackground"
+  | "locationCoarse"
+  | "locationPrecise"
+  | "clipboardRead"
+  | "clipboardWrite"
+  | "clipboardReadText"
+  | "clipboardReadRich"
+  | "clipboardReadImage"
+  | "clipboardReadFile"
+  | "clipboardWriteText"
+  | "clipboardWriteRich"
+  | "clipboardWriteImage"
+  | "clipboardWriteFile"
   | "read"
   | "write"
   | "favorites"
@@ -52,6 +73,8 @@ export type RuntimeBudget = {
   recordsPerMinute?: number | null;
   functionsPerMinute?: number | null;
   uploadBytes?: number | null;
+  locationIntervalMs?: number | null;
+  clipboardBytes?: number | null;
   connections?: number | null;
   streams?: number | null;
   traffic?: number | null;

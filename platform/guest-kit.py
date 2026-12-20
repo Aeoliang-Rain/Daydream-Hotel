@@ -26,13 +26,17 @@ def package(output):
         "notes": ("examples/notes", ["frontend/main.ts", "local/src/lib.rs",
                   "local/Cargo.toml", "local/Cargo.lock", "manifest.json"]),
         "manual": ("examples/manual", ["frontend/main.ts", "manifest.json"]),
+        "relay/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
+        "relay": ("examples/relay", ["frontend/main.ts", "frontend/brief.ts", "manifest.json", "README.md"]),
+        "relay/local": ("examples/notes/local", ["src/lib.rs", "Cargo.toml", "Cargo.lock"]),
+        "relay/cloud": ("examples/points/cloud", ["src/lib.rs", "Cargo.toml", "Cargo.lock"]),
         "": (".", ["README.md"]),
     }
     with ZipFile(output, "w") as z:
         for dest, (source, paths) in files.items():
             for item in paths:
                 data = (base / source / item).read_bytes()
-                if item == "local/Cargo.toml":
+                if Path(item).name == "Cargo.toml":
                     data = data.replace(b"../../../sdk-rust", b"../sdk")
                 name = (Path(dest) / item).as_posix()
                 z.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
@@ -48,13 +52,19 @@ def build(archive, cli, base):
         run("node", cli, "build", project, cwd=base)
         run("node", cli, "verify", project, cwd=base)
         data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
+    data.append(compile_guest(base, "relay", "field_notes", artifact="notes"))
+    data.append(compile_guest(base, "relay", "cloud_points", layer="cloud", artifact="points"))
+    project = base / "relay"
+    run("node", cli, "build", project, cwd=base)
+    run("node", cli, "verify", project, cwd=base)
+    data.extend((project / name).read_bytes() for name in ("dream.json", "dream.lock.json"))
     return data
 
 
-def compile_guest(base, name, output):
+def compile_guest(base, name, output, layer="local", artifact=None):
     root = base / name
     sdk = root / "sdk"
-    target = base / ("build-" + name)
+    target = base / ("build-" + name + "-" + layer)
     cargo = Path(os.environ.get("CARGO_HOME", Path.home()/".cargo")).resolve()
     env = {key: val for key, val in os.environ.items()
            if not key.startswith("CARGO_PROFILE_") and key != "RUSTFLAGS"}
@@ -62,9 +72,9 @@ def compile_guest(base, name, output):
              ((cargo, "/cargo"), (sdk, "/sdk"), (root, "/project"))]
     flags.append("-Clink-arg=--threads=1")
     env.update(CARGO_TARGET_DIR=str(target), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
-    run("cargo", "build", "--manifest-path", root / "local/Cargo.toml", "--target",
+    run("cargo", "build", "--manifest-path", root / layer / "Cargo.toml", "--target",
         "wasm32-unknown-unknown", "--locked", "--release", env=env, cwd=base)
-    wasm = root / f"local/{name}.wasm"
+    wasm = root / layer / f"{artifact or name}.wasm"
     shutil.copyfile(target / f"wasm32-unknown-unknown/release/{output}.wasm", wasm)
     return wasm.read_bytes()
 
@@ -84,5 +94,8 @@ if __name__ == "__main__":
                     "wasm": hashlib.sha256(a[0]).hexdigest(),
                     "notesWasm": hashlib.sha256(a[1]).hexdigest(),
                     "manual": json.loads(a[3]), "radio": json.loads(a[5]),
-                    "notes": json.loads(a[7])}
+                    "notes": json.loads(a[7]),
+                    "relayLocalWasm": hashlib.sha256(a[8]).hexdigest(),
+                    "relayCloudWasm": hashlib.sha256(a[9]).hexdigest(),
+                    "relay": json.loads(a[11])}
         output.with_suffix(".json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

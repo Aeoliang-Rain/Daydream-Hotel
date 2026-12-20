@@ -14,8 +14,12 @@ import {
 } from "node:fs";
 import { join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validCapture } from "../dist/capture.js";
+import { validClipboard } from "../dist/clipboard.js";
 import { validDataMigrations } from "../dist/data-rules.js";
+import { validLocation } from "../dist/location.js";
 import { validPeerManifest } from "../dist/peer.js";
+import { validResourcePrivacy } from "../dist/privacy-declaration.js";
 
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const version = JSON.parse(
@@ -90,6 +94,18 @@ function describe(pkg) {
       );
     }
   }
+  demand(
+    validClipboard(pkg) && !pkg.actions.some((a) => a.name.startsWith("clipboard.")),
+    "INVALID_CLIPBOARD",
+  );
+  demand(
+    validCapture(pkg) && !pkg.actions.some((a) => a.name.startsWith("capture.")),
+    "INVALID_CAPTURE",
+  );
+  demand(
+    validLocation(pkg) && !pkg.actions.some((a) => a.name.startsWith("location.")),
+    "INVALID_LOCATION",
+  );
   demand(validPeerManifest(pkg), "INVALID_DELEGATION");
   demand(validDataMigrations(pkg.dataMigrations), "INVALID_MIGRATION");
   demand(!pkg.actions.some((a) => a.name === "content.request"), "INVALID_ACTION");
@@ -149,26 +165,7 @@ function describe(pkg) {
   for (const r of pkg.resources) {
     demand(!ids.has(r.id), "DUPLICATE_RESOURCE");
     ids.add(r.id);
-    if (r.classification === "ordinary" && !r.privacy) continue;
-    const p = r.privacy;
-    demand(
-      r.classification === "private" &&
-        p?.purpose?.trim() &&
-        Number.isInteger(p.revision) &&
-        p.revision > 0 &&
-        Array.isArray(p.contents) &&
-        p.contents.length > 0 &&
-        p.contents.every(
-          (x) =>
-            typeof x === "string" &&
-            x.trim() === x &&
-            [...x].length >= 3 &&
-            !/^(个人信息|隐私数据|用户信息|用于优化体验|[a-z0-9_.]+)$/i.test(x) &&
-            x !== p.purpose &&
-            x !== r.label,
-        ),
-      "PRIVACY_DESCRIPTION_REQUIRED",
-    );
+    demand(validResourcePrivacy(r), "PRIVACY_DESCRIPTION_REQUIRED");
   }
   const size = Buffer.byteLength(JSON.stringify(pkg));
   demand(size <= 768 * 1024, "PACKAGE_TOO_LARGE");

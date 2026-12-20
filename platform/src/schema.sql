@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS dream (
  source text NOT NULL, recommended boolean NOT NULL DEFAULT false,
  current_digest text, created timestamptz NOT NULL DEFAULT now(), published timestamptz
 );
+ALTER TABLE dream ADD COLUMN IF NOT EXISTS origin jsonb;
+CREATE UNIQUE INDEX IF NOT EXISTS dream_origin_identity ON dream
+ ((origin->>'instanceId'),(origin->>'immutableUpstreamAppId')) WHERE origin IS NOT NULL;
 CREATE TABLE IF NOT EXISTS edition(
  dream_id uuid REFERENCES dream, digest text NOT NULL, version text NOT NULL, revision text NOT NULL,
  sdk int NOT NULL, manifest jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false, until_time timestamptz,
@@ -65,6 +68,7 @@ CREATE TABLE IF NOT EXISTS program_grant(
  FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
 );
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS signature bytea;
+ALTER TABLE edition ADD COLUMN IF NOT EXISTS operator_hold boolean NOT NULL DEFAULT false;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS claimed timestamptz;
 CREATE INDEX IF NOT EXISTS next_job ON build_job(created) WHERE status IN ('queued','building');
 CREATE TABLE IF NOT EXISTS activity(

@@ -102,6 +102,29 @@ def target(node):
     proxy_request_buffering off;
   }}
   location / {{ return 404; }}"""
+    if node["product"] == "traveler":
+        # Restrict upgrades to this exact path. Only the first WebSocket
+        # frame carries the one-use ticket. Never forward session cookies.
+        body = f"""  location = {path}client/versions {{
+    if ($request_method != GET) {{ return 405; }}
+    if ($args != "") {{ return 400; }}
+    if ($http_upgrade !~* "^websocket$") {{ return 400; }}
+    proxy_pass http://127.0.0.1:{node["port"]}/client/versions;
+    proxy_http_version 1.1;
+    proxy_pass_request_headers off;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Host {host};
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Upgrade websocket;
+    proxy_set_header Connection upgrade;
+    proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
+    proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
+    proxy_read_timeout 75s;
+    proxy_buffering off;
+    proxy_cache off;
+  }}
+""" + body
     return server(node["origin"], body)
 
 

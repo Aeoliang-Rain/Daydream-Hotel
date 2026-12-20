@@ -12,13 +12,18 @@ export {
   type Invocation,
   type Transition,
   checkFields,
+  appUpdates,
   limitsRequest,
   supportsProgram,
   verifyProgram,
 } from "./program.js";
+export { verifyLibrary } from "./library.js";
 export * from "./records.js";
 export * from "./network.js";
 export * from "./push.js";
+export * from "./clipboard.js";
+export * from "./location.js";
+export * from "./capture.js";
 export * from "./peer.js";
 export * from "./content.js";
 export * from "./privacy.js";
@@ -128,6 +133,10 @@ export function evaluate(rules: Constraint[], env: Environment, caps: Capabiliti
   return { compatible: false, reasons: [...failures] };
 }
 export interface Update {
+  dream?: string;
+  digest?: string;
+  version?: string;
+  targetVersion?: string;
   state: "CURRENT" | "UPDATE_AVAILABLE" | "UPDATE_REQUIRED" | "VERSION_REVOKED";
   target: string;
   epoch: number;

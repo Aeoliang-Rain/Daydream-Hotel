@@ -1,3 +1,4 @@
+import { fixtureSource } from "./verify-source.mjs";
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -90,7 +91,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     "admin",
   );
   const pkg = fixture();
-  const source = "https://github.com/example/timetable";
+  const source = fixtureSource(db, "timetable");
   const { id: dream } = await rpc(
     "create",
     { slug: "timetable", title: "云间日程", summary: "整理日程与标签", category: "效率", source },

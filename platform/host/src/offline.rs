@@ -126,6 +126,30 @@ fn local_scope(request: &Value) -> Result<String> {
     ]);
     Ok(digest(&material))
 }
+// The server's review is necessary but not sufficient. The local backend
+// independently checks that the reviewed edit is limited to one character.
+fn limited_correction(prior: &Value, after: &Value) -> bool {
+    let (Some(a), Some(b)) = (prior["contents"].as_array(), after["contents"].as_array()) else {
+        return false;
+    };
+    if prior["purpose"] != after["purpose"]
+        || prior["revision"] != after["revision"]
+        || a.len() != b.len()
+    {
+        return false;
+    }
+    let mut edits = 0;
+    for (old, new) in a.iter().zip(b) {
+        let (Some(x), Some(y)) = (old.as_str(), new.as_str()) else {
+            return false;
+        };
+        if x.chars().count() != y.chars().count() {
+            return false;
+        }
+        edits += x.chars().zip(y.chars()).filter(|(l, r)| l != r).count();
+    }
+    edits == 1
+}
 fn trust(request: &Value) -> String {
     digest(&json!([
         request["frontend"],
@@ -181,6 +205,13 @@ impl Vault {
             .cloned()
             .ok_or(INVALID)
     }
+    pub(crate) fn already_allowed(&self, request: &Value) -> Result<bool> {
+        let key = local_scope(request)?;
+        Ok(self
+            .preferences()?
+            .get(&key)
+            .is_some_and(|row| row["trust"] == trust(request)))
+    }
     fn read_decision(&self, request: &Value, ask: impl FnOnce(&str) -> i32) -> Result<i32> {
         let key = local_scope(request)?;
         let remembered = self.preferences()?;
@@ -195,6 +226,63 @@ impl Vault {
             code @ 1..=3 => Ok(code),
             _ => Err("LOCAL_PRIVACY_CANCELLED"),
         }
+    }
+    // The hotel attests only to a packaging correction. It cannot set a
+    // preference. Keep the original local trust binding and epoch. If an
+    // earlier choice was cleared there is nothing to transfer.
+    pub(crate) fn review_open(&self, request: &Value, reply: &Value) -> Result<()> {
+        let Some(reviews) = reply["privacyCorrections"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(());
+        };
+        let _guard = self.db.lock("privacy.lock", false).map_err(|_| STORAGE)?;
+        let mut choices = self.preferences()?;
+        let mut updated = false;
+        for receipt in reviews {
+            if receipt["toDigest"] != request["digest"]
+                || receipt["fromDigest"] == request["digest"]
+                || !receipt["fromDigest"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                continue;
+            }
+            let Some(item) = reply["result"]["resources"].as_array().and_then(|rows| {
+                rows.iter().find(|r| {
+                    r["location"] == "local"
+                        && r["classification"] == "private"
+                        && r["id"] == receipt["resource"]
+                })
+            }) else {
+                continue;
+            };
+            let after = &item["privacy"];
+            let prior = &receipt["previous"];
+            if !limited_correction(prior, after) {
+                continue;
+            }
+            let mut scope =
+                json!({"dream":request["dream"],"epoch":reply["epoch"],"resource":item});
+            let key = local_scope(&scope)?;
+            scope["resource"]["privacy"] = prior.clone();
+            let old = local_scope(&scope)?;
+            if choices.contains_key(&key) {
+                continue;
+            }
+            if let Some(mut entry) = choices.remove(&old) {
+                entry["object"] = json!(key);
+                entry["label"] = item["label"].clone();
+                entry["declaration"] = after.clone();
+                choices.insert(key, entry);
+                updated = true;
+            }
+        }
+        if updated {
+            self.save("privacy-local", Value::Object(choices))?
+        }
+        Ok(())
     }
     pub(crate) fn remember_read(&self, request: &Value) -> Result<()> {
         let key = local_scope(request)?;
@@ -280,7 +368,7 @@ impl Vault {
         }
         Ok(self.db.dir.join(name))
     }
-    fn load(&self, name: &str) -> Result<Option<Value>> {
+    pub(crate) fn load(&self, name: &str) -> Result<Option<Value>> {
         let path = self.file(name)?;
         if path.is_symlink() {
             return Err(INVALID);
@@ -302,6 +390,14 @@ impl Vault {
             return Err(INVALID);
         }
         Ok(Some(value["data"].take()))
+    }
+    // Never silently keep an older, more permissive ledger after a
+    // failed replace. Unlink requires no additional data blocks. If the
+    // volume is read-only the caller must still report the storage fault.
+    pub(crate) fn save_grants(&self, name: &str, data: Value) -> Result<()> {
+        self.save(name, data).inspect_err(|_| {
+            let _ = self.forget(name);
+        })
     }
     fn save(&self, name: &str, data: Value) -> Result<()> {
         let path = self.file(name)?;
@@ -388,7 +484,10 @@ impl Vault {
         })
     }
     pub(crate) fn discard(&self, dream: &str) -> Result<()> {
-        let path = self.file(&format!("package-{dream}"))?;
+        self.forget(&format!("package-{dream}"))
+    }
+    fn forget(&self, name: &str) -> Result<()> {
+        let path = self.file(name)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -483,7 +582,13 @@ fn permissions(v: &Value) -> Vec<&'static str> {
     {
         p.push("mediaPlayback")
     }
-    if v["requirements"]["localState"].is_string() || v["resources"].as_array().is_some_and(|items|items.iter().any(|r|r["location"]=="local" && r["access"]=="owner")) {
+    if v["requirements"]["localState"].is_string()
+        || v["resources"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|r| r["location"] == "local" && r["access"] == "owner")
+        })
+    {
         p.push("localState")
     }
     p
@@ -643,6 +748,23 @@ mod tests {
     };
     fn key() -> String {
         Uuid::new_v4().to_string()
+    }
+    #[test]
+    fn failed_grant_update_invalidates_old_copy_only() {
+        let (vault, _, _) = fixture();
+        let name = "automation-v1";
+        vault.save("other", json!(true)).unwrap();
+        vault.save_grants(name, json!({"active":true})).unwrap();
+        assert!(vault.load(name).unwrap().is_some());
+        assert!(
+            vault
+                .save_grants(name, json!("x".repeat(1_500_001)))
+                .is_err()
+        );
+        assert!(vault.load(name).unwrap().is_none());
+        assert_eq!(vault.load("other").unwrap(), Some(json!(true)));
+        vault.forget("other").unwrap();
+        fs::remove_dir(vault.db.dir).unwrap();
     }
     fn fixture() -> (Vault, Value, Value) {
         make_fixture(false)
@@ -825,6 +947,52 @@ mod tests {
             }),
             Ok(1)
         );
+        let mut correction = renewed.clone();
+        correction["resource"]["privacy"]["contents"][1] = json!("记录日其");
+        assert_eq!(
+            fresh.read_decision(&correction, |_| 0),
+            Err("LOCAL_PRIVACY_CANCELLED")
+        );
+        let to = "b".repeat(64);
+        let notice = json!({"epoch":renewed["epoch"],"result":{"resources":[correction["resource"]]},
+            "privacyCorrections":[{"resource":correction["resource"]["id"],"fromDigest":"a".repeat(64),"toDigest":to,
+            "previous":renewed["resource"]["privacy"]}]});
+        let binding = json!({"dream":renewed["dream"],"digest":to});
+        fresh
+            .review_open(
+                &json!({"dream":renewed["dream"],"digest":"mismatch"}),
+                &notice,
+            )
+            .unwrap();
+        assert!(fresh.read_decision(&correction, |_| 0).is_err());
+        let mut invalid = notice.clone();
+        invalid["result"]["resources"][0]["privacy"]["contents"][1] = json!("旅行地点");
+        fresh.review_open(&binding, &invalid).unwrap();
+        assert_eq!(fresh.read_decision(&renewed, |_| 0), Ok(1));
+        fresh.review_open(&binding, &notice).unwrap();
+        assert_eq!(
+            fresh.read_decision(&correction, |_| panic!("reviewed correction")),
+            Ok(1)
+        );
+        let mut other_front = correction.clone();
+        other_front["frontendDigest"] = json!("other");
+        assert!(fresh.read_decision(&other_front, |_| 0).is_err());
+        correction["epoch"] = json!(99999);
+        assert_eq!(
+            fresh.read_decision(&correction, |_| 0),
+            Err("LOCAL_PRIVACY_CANCELLED")
+        );
+        let mut expanded = renewed.clone();
+        expanded["resource"]["privacy"]["revision"] = json!(2);
+        expanded["resource"]["privacy"]["contents"] =
+            json!(["日记正文", "记录日期", "日记心情标签"]);
+        assert_eq!(
+            fresh.read_decision(&expanded, |message| {
+                assert!(message.contains("日记心情标签"));
+                0
+            }),
+            Err("LOCAL_PRIVACY_CANCELLED")
+        );
         for path in ["/resource/id", "/dream", "/resource/privacy/contents/0"] {
             let mut other = renewed.clone();
             *other.pointer_mut(path).unwrap() = json!("另一份资料");
@@ -843,6 +1011,9 @@ mod tests {
                 .unwrap()["cleared"],
             true
         );
+        fresh.review_open(&binding, &notice).unwrap();
+        correction["epoch"] = renewed["epoch"].clone();
+        assert!(fresh.read_decision(&correction, |_| 0).is_err());
         assert!(fresh.read_decision(&scope, |_| 0).is_err());
         fs::remove_dir_all(vault.db.dir).unwrap();
     }

@@ -330,6 +330,8 @@ const fields: [keyof RuntimeBudget, string, number, number][] = [
   ["intervalMs", "最短订阅间隔（毫秒）", 250, 60000],
   ["recordsPerMinute", "每分钟记录操作数", 0, 10000000],
   ["functionsPerMinute", "每分钟云函数次数", 0, 10000000],
+  ["locationIntervalMs", "最短定位间隔（毫秒）", 1000, 600000],
+  ["clipboardBytes", "单次剪贴板上限（字节）", 0, 8388608],
   ["uploadBytes", "单个附件上限（字节）", 0, 1073741824],
   ["connections", "并发网络连接", 0, 4096],
   ["streams", "其中持续连接", 0, 4096],

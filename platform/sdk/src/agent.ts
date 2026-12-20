@@ -4,11 +4,20 @@ import { request } from "node:http";
 import type { Fields } from "./program.js";
 
 export type ViewOperation = "open" | "read" | "control" | "visual" | "point";
+export type ObjectSelection = { resource: string; object: string } & (
+  | { mode: "get" | "preview" }
+  | { mode: "search"; query: string }
+  | { mode: "changed"; revision: string }
+);
 export type Invoke = {
   dream: string;
   request: string;
   input: Record<string, unknown>;
-} & ({ kind: "invoke"; name: string; version: number } | { kind: ViewOperation });
+} & (
+  | { kind: "invoke"; name: string; version: number }
+  | { kind: ViewOperation }
+  | { kind: "object"; input: ObjectSelection }
+);
 export type GrantedCatalog = {
   dream: string;
   actions: {
@@ -21,6 +30,7 @@ export type GrantedCatalog = {
     sideEffect: string;
   }[];
   views: ViewOperation[];
+  object?: ObjectSelection | null;
   viewsPaused: boolean;
   foreground: boolean;
   perMinute: number;
@@ -101,10 +111,13 @@ export function localAgent(port: number, caller: string) {
           });
         },
       );
-      const timer = setTimeout(() => {
-        reject(failure("RESULT_UNKNOWN"));
-        req.destroy();
-      }, 35000);
+      const timer = setTimeout(
+        () => {
+          reject(failure("RESULT_UNKNOWN"));
+          req.destroy();
+        },
+        payload.op === "invoke" && payload.kind === "object" ? 125000 : 35000,
+      );
       req.once("close", () => clearTimeout(timer));
       req.once("error", (error: NodeJS.ErrnoException) =>
         reject(failure(error.code === "ECONNREFUSED" ? "CLIENT_UNAVAILABLE" : "RESULT_UNKNOWN")),

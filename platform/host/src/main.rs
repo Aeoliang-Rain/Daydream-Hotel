@@ -79,16 +79,35 @@ async fn main() -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn target_arg(args: &[String], product: &str, preview: bool) -> std::io::Result<Option<String>> {
+    parse_activation(args, product, preview, daydream_native::notification_target)
+}
+#[cfg(windows)]
+fn parse_activation(
+    args: &[String],
+    product: &str,
+    preview: bool,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> std::io::Result<Option<String>> {
     let invalid = || std::io::Error::other("Invalid shortcut");
-    let value = match args {
-        [option, id] if option == "--open-dream" => id.as_str(),
-        [option, uri] if option == "--notification" => {
+    let target = match args {
+        [option, id] if option == "--open-dream" && id.as_bytes().get(14) != Some(&b'8') => {
+            id.clone()
+        }
+        [option, uri] if option == "--notification" && product == "traveler" => {
             let prefix = if preview {
-                "daydream-hotel-preview://open/"
+                "daydream-hotel-preview://notice/"
             } else {
-                "daydream-hotel://open/"
+                "daydream-hotel://notice/"
             };
-            uri.strip_prefix(prefix).ok_or_else(invalid)?
+            let token = uri.strip_prefix(prefix).ok_or_else(invalid)?;
+            let parsed = token.parse::<uuid::Uuid>().map_err(|_| invalid())?;
+            if parsed.to_string() != token
+                || parsed.as_bytes()[6] >> 4 != 8
+                || parsed.as_bytes()[8] & 0xc0 != 0x80
+            {
+                return Err(invalid());
+            }
+            resolve(token).ok_or_else(invalid)?
         }
         _ if args
             .iter()
@@ -98,29 +117,42 @@ fn target_arg(args: &[String], product: &str, preview: bool) -> std::io::Result<
         }
         _ => return Ok(None),
     };
-    if product != "traveler" || !daydream_native::shortcut::valid_target(value) {
+    if product != "traveler" || !daydream_native::shortcut::valid_target(&target) {
         return Err(invalid());
     }
-    Ok(Some(value.to_owned()))
+    Ok(Some(target))
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn activation_is_bound_to_product_channel_and_canonical_target() {
-    let target = format!("{}.{}", uuid::Uuid::new_v4(), "d".repeat(64));
+    let ticket = "25c1675b-dcc6-8b7d-acbe-f080bc8c4f84";
+    let target = format!("{ticket}.{}", "d".repeat(64));
+    let resolve = |value: &str| (value == ticket).then(|| target.clone());
     for preview in [false, true] {
         let scheme = if preview {
             "daydream-hotel-preview"
         } else {
             "daydream-hotel"
         };
-        let raw = format!("{scheme}://open/{target}");
+        let raw = format!("{scheme}://notice/{ticket}");
         let args = ["--notification".into(), raw.clone()];
         assert_eq!(
-            target_arg(&args, "traveler", preview).unwrap().as_deref(),
+            parse_activation(&args, "traveler", preview, resolve)
+                .unwrap()
+                .as_deref(),
             Some(target.as_str())
         );
-        assert!(target_arg(&args, "traveler", !preview).is_err());
+        assert!(parse_activation(&args, "traveler", !preview, resolve).is_err());
+        assert!(
+            parse_activation(
+                &["--open-dream".into(), target.clone()],
+                "traveler",
+                preview,
+                resolve
+            )
+            .is_err()
+        );
         for product in ["studio", "admin"] {
             assert!(target_arg(&args, product, preview).is_err());
         }

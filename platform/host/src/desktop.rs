@@ -234,6 +234,7 @@ impl Window {
             return false;
         }
         c.privacy = None;
+        c.runs.end_window();
         c.automation.end_views();
         self.background = reminders::background(&self.local, c);
         true

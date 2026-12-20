@@ -9,7 +9,7 @@ pub(crate) use budget::{Unit, check_upload, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 33] = [
+const DREAM: [&str; 54] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -43,8 +43,29 @@ const DREAM: [&str; 33] = [
     "notifyInstant",
     "notifyScheduled",
     "notifyRemote",
+    "clipboardRead",
+    "clipboardWrite",
+    "clipboardReadText",
+    "clipboardReadRich",
+    "clipboardReadImage",
+    "clipboardReadFile",
+    "clipboardWriteText",
+    "clipboardWriteRich",
+    "clipboardWriteImage",
+    "clipboardWriteFile",
+    "captureMicrophone",
+    "captureCamera",
+    "captureScreen",
+    "captureBackgroundMicrophone",
+    "captureBackgroundCamera",
+    "captureBackgroundScreen",
+    "locationOnce",
+    "locationForeground",
+    "locationBackground",
+    "locationCoarse",
+    "locationPrecise",
 ];
-const OPS: [&str; 38] = [
+const OPS: [&str; 59] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -75,6 +96,27 @@ const OPS: [&str; 38] = [
     "notifyInstant",
     "notifyScheduled",
     "notifyRemote",
+    "clipboardRead",
+    "clipboardWrite",
+    "clipboardReadText",
+    "clipboardReadRich",
+    "clipboardReadImage",
+    "clipboardReadFile",
+    "clipboardWriteText",
+    "clipboardWriteRich",
+    "clipboardWriteImage",
+    "clipboardWriteFile",
+    "captureMicrophone",
+    "captureCamera",
+    "captureScreen",
+    "captureBackgroundMicrophone",
+    "captureBackgroundCamera",
+    "captureBackgroundScreen",
+    "locationOnce",
+    "locationForeground",
+    "locationBackground",
+    "locationCoarse",
+    "locationPrecise",
     "open",
     "read",
     "write",
@@ -427,6 +469,9 @@ pub async fn capabilities(
                 } else {
                     denied[cap]=json!("CONSENT_REQUIRED")
                 }
+            }
+            Ok(()) if cap.starts_with("clipboard") || cap.starts_with("location") || cap.starts_with("capture") => {
+                denied[cap]=json!("FOREGROUND_GESTURE_REQUIRED")
             }
             Ok(()) if cap.starts_with("net") => {
                 denied[cap] = json!("NETWORK_TARGET_CONSENT_REQUIRED")

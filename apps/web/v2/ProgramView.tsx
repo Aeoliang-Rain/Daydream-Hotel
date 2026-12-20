@@ -16,8 +16,15 @@ import type { RecordContext } from "../../../platform/sdk/src/records";
 import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
 import { type SurfaceOwner, ensure, localDisplay, viewState } from "./AssistProtocol";
 import { registerSurface } from "./AssistVisual";
+import { type CaptureEvent, captureBridge } from "./CaptureBridge";
+import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt";
+import { clipboardBridge, useClipboard } from "./ClipboardBridge";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
+import { watchEdition } from "./EditionStream";
+import { type LocationDriver, locationBridge } from "./LocationBridge";
+import { locationDriver, useLocationConsent } from "./LocationPrompt";
 import { readPublished } from "./MigrationReader";
+import { useNativePlayback } from "./NativePlayback";
 import { networkBridge } from "./NetworkIO";
 import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
 import { type Target, peerBridge, receiveVisits } from "./PeerBridge";
@@ -136,7 +143,7 @@ type Props = {
   local?: LocalBinding;
   identity: RecordContext & Record<string, unknown>;
   quit: () => void;
-  renew: () => Promise<void>;
+  renew: (draft?: string) => Promise<void>;
 };
 export function ProgramView({
   account,
@@ -160,6 +167,13 @@ export function ProgramView({
   const media =
     !!local &&
     program.actions.some((a) => a.permission === "media.control" && a.audience.includes("ui"));
+  const {
+    selection: sound,
+    selectTrack,
+    prepare: preparePCM,
+    transfer: deliverPCM,
+    controls: playback,
+  } = useNativePlayback(entry.id, media);
   useEffect(() => {
     if (!source) return;
     const player = new Audio(source);
@@ -177,7 +191,15 @@ export function ProgramView({
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const {
+    ask: askClipboard,
+    cancel: cancelClipboard,
+    dialog: clipboardDialog,
+  } = useClipboard(entry.title);
   const { ask: askNetwork, cancel: cancelNetwork, dialog: networkDialog } = useNetworkPrompt();
+  const { request: requestCapture, dialog: captureDialog } = useCapturePrompt(entry.title);
+  const { ask: askPosition, dialog: locationDialog } = useLocationConsent(entry.title);
+  const positionClock = useRef({ last: Number.NEGATIVE_INFINITY });
   const [pendingApproval, showApproval] = useState<PendingApproval>();
   const { ui: secureUi, dialog: secureDialog } = useSecureDialog(account, entry, surface);
   const [cloudNote, say] = useState("");
@@ -187,10 +209,11 @@ export function ProgramView({
   const [incompatible, explain] = useState("");
   const [busy, wait] = useState(true);
   const [update, offer] = useState("");
+  const restart = useRef<() => void>(() => {});
   const [retry, reset] = useState(0);
   const actions = useRef({ account, identity, quit, renew });
   actions.current = { account, identity, quit, renew };
-  const active = useRef<((id: string) => Promise<void>) | undefined>(undefined);
+  const active = useRef<((id: string, gesture: boolean) => Promise<void>) | undefined>(undefined);
   const privateSession = useRef(false);
   const display = useRef<SurfaceOwner["act"] | undefined>(undefined);
   useLayoutEffect(() => {
@@ -309,6 +332,68 @@ export function ProgramView({
       },
     );
     const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    const clipboard = clipboardBridge(
+      context,
+      program,
+      selected,
+      askClipboard,
+      cancelClipboard,
+      () =>
+        live &&
+        !blocked &&
+        fits() &&
+        node.isConnected &&
+        node.ownerDocument.visibilityState === "visible" &&
+        node.ownerDocument.hasFocus() &&
+        info.current().actualEnvironment.visible,
+      data,
+    );
+    const owner = actions.current.account;
+    const positionHost = locationDriver(
+      context,
+      owner,
+      entry.title,
+      node,
+      askPosition,
+      () =>
+        live &&
+        !blocked &&
+        actions.current.account.id === owner.id &&
+        actions.current.account.instance === owner.instance &&
+        actions.current.account.context === owner.context,
+      () => info.current().actualEnvironment.visible && fits(),
+      onPosition,
+    );
+    const capture = captureBridge(
+      program,
+      selected,
+      captureDriver(
+        context,
+        owner,
+        entry.title,
+        selected,
+        node,
+        requestCapture,
+        () =>
+          live &&
+          !blocked &&
+          actions.current.account.id === owner.id &&
+          actions.current.account.instance === owner.instance &&
+          actions.current.account.context === owner.context,
+        () => info.current().actualEnvironment.visible && fits(),
+        onHostEvent,
+      ),
+    );
+    const stopCapture = () => capture.stopAll();
+    const clearStop = onStopCaptures(owner, stopCapture);
+    const refreshCapture = () => capture.recheck();
+    const revokeCapture = () => capture.revokeDevice();
+    window.addEventListener("pagehide", stopCapture);
+    window.addEventListener("hotel-device-revoked", revokeCapture);
+    document.addEventListener("visibilitychange", refreshCapture);
+    const geo = locationBridge(program, selected, positionHost, positionClock.current);
+    const stopLocations = () => geo.stop();
+    window.addEventListener("pagehide", stopLocations);
     const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
     let stopVisits: (() => void) | undefined;
     const delegate = peerBridge(
@@ -319,16 +404,28 @@ export function ProgramView({
       selectFile,
       () => live && !blocked,
     );
+    let disposed = false;
     function dispose() {
+      if (disposed) return;
+      disposed = true;
       stopVisits?.();
       cancelFile();
       cancelNetwork();
+      clipboard.dispose();
+      window.removeEventListener("pagehide", stopLocations);
+      window.removeEventListener("pagehide", stopCapture);
+      window.removeEventListener("hotel-device-revoked", revokeCapture);
+      document.removeEventListener("visibilitychange", refreshCapture);
+      clearStop();
+      capture.dispose();
+      geo.dispose();
       network.dispose();
       data.close();
       storage.dispose();
       sessions.dispose();
       detach();
       frontend.close();
+      audio.current?.pause();
     }
     let link: { channel: string; actions: Action[] } | undefined;
     function detach() {
@@ -344,8 +441,70 @@ export function ProgramView({
     let running = false;
     let dirty = false;
     let forced: number | undefined;
-    function fail(e: unknown) {
+    let renewing = false;
+    let subscribed = false;
+    let authorDraft: string | undefined;
+    restart.current = () => {
+      if (!live || renewing) return;
+      window.clearTimeout(forced);
+      renewing = true;
+      void actions.current.renew(input.current?.value || authorDraft).catch(() => {
+        renewing = false;
+        if (live) say("新版尚未就绪。请核对权限后重试，当前草稿仍在本窗口。");
+      });
+    };
+    function end() {
       if (!live) return;
+      live = false;
+      window.clearTimeout(forced);
+      dispose();
+      actions.current.quit();
+    }
+    function requireUpdate() {
+      if (!live || blocked) return;
+      blocked = true;
+      forced = window.setTimeout(() => {
+        if (live) restart.current();
+      }, 30000);
+      offer("需要更新，30 秒后重新打开");
+      wait(false);
+      // No new business commands. Give a subscribed idle frontend a
+      // bounded opportunity to return plain text to the host, never a call.
+      const finishing =
+        subscribed && !running
+          ? frontend
+              .run(
+                "receive",
+                [
+                  { name: "app.updateRequired", value: { state: "UPDATE_REQUIRED" } },
+                  state,
+                  info.current(),
+                ],
+                500,
+              )
+              .then((v) => {
+                const result = v as { draft?: string; call?: unknown };
+                if (
+                  !result?.call &&
+                  typeof result?.draft === "string" &&
+                  result.draft.length <= 8000
+                )
+                  authorDraft = result.draft;
+              })
+          : undefined;
+      if (finishing) void finishing.catch(() => {}).finally(dispose);
+      else dispose();
+    }
+    function fail(e: unknown) {
+      if (!live || blocked) return;
+      if (e instanceof Error && e.message === "UPDATE_REQUIRED") {
+        requireUpdate();
+        return;
+      }
+      if (e instanceof Error && e.message === "VERSION_REVOKED") {
+        end();
+        return;
+      }
       dispose();
       report(
         e instanceof Error && e.message === "EXECUTION_TIMEOUT"
@@ -357,22 +516,17 @@ export function ProgramView({
       wait(false);
     }
     async function check() {
-      if (blocked || !live) return;
+      if (!live) return;
       try {
         const result = await rpc<{ state: string }>("check", actions.current.identity);
         if (!live) return;
-        if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
-        if (result.state === "VERSION_REVOKED") actions.current.quit();
+        if (!blocked && result.state === "UPDATE_AVAILABLE") offer("有新版本");
+        if (result.state === "VERSION_REVOKED") end();
       } catch (e) {
         if (!live) return;
         const code = e instanceof Error ? e.message : "";
         if (code === "UPDATE_REQUIRED") {
-          if (!blocked)
-            forced = window.setTimeout(() => {
-              if (live) void actions.current.renew().catch(fail);
-            }, 30000);
-          blocked = true;
-          offer("需要更新，30 秒后重新打开");
+          requireUpdate();
           return;
         }
         if (
@@ -390,10 +544,50 @@ export function ProgramView({
             "OFFLINE_EXPIRED",
           ].includes(code)
         )
-          actions.current.quit();
+          end();
       }
     }
-    async function transition(reply: unknown, opening = false) {
+    async function onHostEvent(
+      event: CaptureEvent | { name: "app.updateAvailable"; value: unknown },
+      valid: () => boolean,
+    ) {
+      const until = performance.now() + 1500;
+      while (running && valid()) {
+        if (performance.now() > until) throw Error("CAPTURE_OVERFLOW");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (!valid() || !live || blocked) return;
+      running = true;
+      try {
+        const args = [event, state, info.current()];
+        if (JSON.stringify(args).length > 65536) throw Error("RESULT_LIMIT");
+        const received = (await frontend.run("receive", args)) as Transition;
+        if (!valid() || !live || blocked) return;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+      } finally {
+        running = false;
+      }
+      if (live && !blocked && info.current().actualEnvironment.visible) await draw();
+    }
+    async function onPosition(event: Parameters<LocationDriver["event"]>[0]) {
+      if (!live || blocked || running) return;
+      running = true;
+      try {
+        const result = (await frontend.run("receive", [
+          event,
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!live || blocked) return;
+        if (!result || result.call) throw Error("INVALID_OUTPUT");
+        if (result.state !== undefined) state = result.state;
+      } finally {
+        running = false;
+      }
+      if (live && !blocked && info.current().actualEnvironment.visible) await draw();
+    }
+    async function transition(reply: unknown, opening = false, gesture = false) {
       if (!live || blocked) return;
       if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
       const { call, state: next } = reply as Transition;
@@ -401,6 +595,27 @@ export function ProgramView({
       if (!call || (!opening && !fits())) return;
       privateSession.current = true;
       if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
+      if (call.name === "app.checkUpdate" && call.version === 1) {
+        subscribed = call.input?.subscribe === true;
+        const result = await rpc<{ state: string; target: string; deadline: number | null }>(
+          "check",
+          context,
+        );
+        if (!live || blocked) return;
+        const { state: status, target, deadline } = result;
+        const out = (await frontend.run("receive", [
+          { name: call.name, value: { state: status, target, deadline } },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!out || out.call) throw Error("INVALID_OUTPUT");
+        if (out.state !== undefined) state = out.state;
+        return;
+      }
+      if (call.name === "app.restart" && call.version === 1 && gesture) {
+        restart.current();
+        return;
+      }
       if (call.name === "content.request") {
         if (opening || !selected) throw Error("OPERATION_DENIED");
         let value: unknown;
@@ -454,6 +669,9 @@ export function ProgramView({
       }
       if (
         call.name.startsWith("dream.") ||
+        call.name.startsWith("capture.") ||
+        call.name.startsWith("location.") ||
+        call.name.startsWith("clipboard.") ||
         call.name.startsWith("notifications.") ||
         call.name.startsWith("net.") ||
         call.name === "env.getLimits" ||
@@ -471,7 +689,12 @@ export function ProgramView({
         let value: unknown;
         try {
           if (call.name.startsWith("dream.")) value = await delegate(call);
-          else if (call.name.startsWith("notifications.")) {
+          else if (call.name.startsWith("capture.")) value = await capture.invoke(call, gesture);
+          else if (call.name.startsWith("location.")) value = await geo.invoke(call, gesture);
+          else if (call.name.startsWith("clipboard.")) {
+            if (call.name === "clipboard.read") privateSession.current = true;
+            value = await clipboard.invoke(call, gesture);
+          } else if (call.name.startsWith("notifications.")) {
             if (!selected) throw Error("OPERATION_DENIED");
             value = await invokeNotification(
               actions.current.account,
@@ -583,11 +806,21 @@ export function ProgramView({
         (opening && spec.sideEffect !== "none")
       )
         throw Error("OPERATION_DENIED");
-      if (spec.permission === "media.control" && !audio.current) {
+      if (spec.permission === "media.control" && !audio.current && !sound.current.playing) {
         notify("请先选择本机音频。");
         return;
       }
+      let pcm: ArrayBuffer | undefined;
+      if (spec.permission === "media.control" && sound.current.once && !sound.current.playing) {
+        try {
+          pcm = await preparePCM.current();
+        } catch {
+          return;
+        }
+      }
+      if (!live || blocked) return;
       const result = await rpc<{
+        outputGrant?: string;
         media?: "play" | "pause";
         value: unknown;
         revision: number;
@@ -599,12 +832,24 @@ export function ProgramView({
         method: "invoke",
         request: crypto.randomUUID(),
         name: spec.name,
+        continueOnce: !!pcm,
         version: spec.version,
         input: call.input,
       });
       if (!live || blocked) return;
       if (result.error || !checkFields(spec.output, result.value)) throw Error("INVALID_OUTPUT");
-      if (result.media && audio.current) {
+      if (result.media === "play" && pcm) {
+        audio.current?.pause();
+        if (!result.outputGrant) {
+          notify("当前无法在后台播放。");
+          return;
+        }
+        try {
+          await deliverPCM.current(context.dream, result.outputGrant, pcm);
+        } catch {
+          return;
+        }
+      } else if (result.media && audio.current) {
         const player = audio.current;
         if (result.media === "play") {
           try {
@@ -624,7 +869,7 @@ export function ProgramView({
       if (!received || received.call) throw Error("INVALID_OUTPUT");
       if (received.state !== undefined) state = received.state;
     }
-    async function draw(id?: string) {
+    async function draw(id?: string, gesture = false) {
       if (!live || blocked) return;
       if (id && !fits()) return;
       if (running) {
@@ -638,6 +883,8 @@ export function ProgramView({
         if (id) {
           await transition(
             await frontend.run("interact", [id, state, info.current(), input.current?.value ?? ""]),
+            false,
+            gesture,
           );
           if (!live || blocked) return;
         }
@@ -733,6 +980,7 @@ export function ProgramView({
         };
       active.current = draw;
       stop = info.listen(() => {
+        geo.tick();
         fits();
         void draw();
       });
@@ -811,6 +1059,35 @@ export function ProgramView({
         );
       }
     };
+    const unwatch = watchEdition(
+      { ...context, sdk: 5, protocolVersion: 5, manifestVersion: 1 },
+      (event) => {
+        if (!live) return;
+        if (event.state === "DENIED" || event.state === "VERSION_REVOKED") {
+          end();
+          return;
+        }
+        if (event.epoch !== context.epoch) {
+          blocked = true;
+          window.clearTimeout(forced);
+          dispose();
+          offer("需要重新打开，酒店数据已回档。请先复制草稿。");
+          return;
+        }
+        if (event.state === "UPDATE_REQUIRED") {
+          requireUpdate();
+          return;
+        }
+        if (!blocked && event.state === "UPDATE_AVAILABLE") {
+          offer("有新版本");
+          if (subscribed && !running)
+            void onHostEvent(
+              { name: "app.updateAvailable", value: event },
+              () => live && !blocked,
+            ).catch(fail);
+        }
+      },
+    );
     void start().catch(fail);
     const timer = window.setInterval(check, 30000);
     const redraw = () => void draw();
@@ -822,6 +1099,7 @@ export function ProgramView({
       active.current = undefined;
       stop?.();
       dispose();
+      unwatch();
       window.clearInterval(timer);
       window.removeEventListener("hotel-notification", redraw);
       window.removeEventListener("hotel-connection", check);
@@ -832,8 +1110,15 @@ export function ProgramView({
     selected,
     retry,
     local,
+    sound,
+    preparePCM,
+    deliverPCM,
     chargeOnce,
     secureUi,
+    requestCapture,
+    askPosition,
+    askClipboard,
+    cancelClipboard,
     askNetwork,
     cancelNetwork,
     selectFile,
@@ -886,6 +1171,9 @@ export function ProgramView({
         <PushCategories ctx={identity} />
       )}
       {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
+      {captureDialog}
+      {locationDialog}
+      {clipboardDialog}
       {networkDialog}
       {connectorDialog}
       {secureDialog}
@@ -915,6 +1203,7 @@ export function ProgramView({
                 notify("请选择音频文件。");
                 return;
               }
+              selectTrack(file);
               setTrack(file.name);
               choose(URL.createObjectURL(file));
               notify("");
@@ -922,13 +1211,12 @@ export function ProgramView({
           />
         </div>
       )}
+      {playback}
       {audioError && <output>{audioError}</output>}
       {update && (
         <div className="row">
           <output>{update}</output>
-          <Button onClick={() => void renew().catch(() => report("更新尚未完成。"))}>
-            重新打开
-          </Button>
+          <Button onClick={() => restart.current()}>重新打开</Button>
         </div>
       )}
       {error ? (
@@ -939,6 +1227,8 @@ export function ProgramView({
       ) : screen ? (
         <section
           data-public-display=""
+          onPasteCapture={(e) => e.preventDefault()}
+          onDropCapture={(e) => e.preventDefault()}
           onInputCapture={() => {
             privateSession.current = true;
           }}
@@ -963,7 +1253,7 @@ export function ProgramView({
               <Button
                 key={a.id}
                 disabled={!!incompatible || busy || update.startsWith("需要")}
-                onClick={() => void active.current?.(a.id)}
+                onClick={(e) => void active.current?.(a.id, e.nativeEvent.isTrusted)}
               >
                 {a.label}
               </Button>

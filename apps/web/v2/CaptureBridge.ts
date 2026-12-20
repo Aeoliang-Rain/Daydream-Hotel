@@ -1,0 +1,283 @@
+import {
+  type CaptureDeclaration,
+  type CapturePacket,
+  type CaptureDevice as Device,
+  captureScope,
+} from "../../../platform/sdk/src/capture";
+import type { Invocation, Program } from "../../../platform/sdk/src/program";
+
+export type Intent = Pick<CaptureDeclaration, "device" | "background" | "purpose">;
+type Decision = { allowed: boolean; automaticDevice?: boolean };
+export type CaptureEvent =
+  | { name: "capture.chunk"; value: CapturePacket }
+  | { name: "capture.ended"; value: { session: string; device: Device; reason: string } };
+// Some Android WebViews accept the default video settings and then stop
+// before the first packet. Choose the supported WebM encoder up front.
+// Never retry or reacquire the stream after an encoder or permission error.
+export function recordingOptions(
+  device: Device,
+  android: boolean,
+  supported: (type: string) => boolean,
+): MediaRecorderOptions {
+  if (device === "microphone") return { audioBitsPerSecond: 64000 };
+  const options: MediaRecorderOptions = { videoBitsPerSecond: 384000 };
+  const webm = "video/webm;codecs=vp8";
+  if (android && supported(webm)) options.mimeType = webm;
+  return options;
+}
+
+export interface CaptureDriver {
+  active(): boolean;
+  connected?(): boolean;
+  visible(): boolean;
+  foreground(): boolean;
+  available(intent: Intent): boolean;
+  verify(intent: Intent, signal: AbortSignal): Promise<Decision>;
+  request(intent: Intent, automatic: boolean, signal: AbortSignal): Promise<MediaStream>;
+  record(device: Device, s: MediaStream): MediaRecorder;
+  indicator(intent: Intent, track: MediaStreamTrack, stop: () => void): () => void;
+  deliver(event: CaptureEvent, valid: () => boolean): Promise<void>;
+}
+const close = (stream?: MediaStream) => {
+  for (const track of stream?.getTracks() ?? []) track.stop();
+};
+function fault(code: string): never {
+  throw Error(code);
+}
+function reason(error: unknown) {
+  if (error instanceof Error && /^[A-Z][A-Z_]+$/.test(error.message)) return error.message;
+  switch ((error as Error)?.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "DEVICE_PERMISSION_DENIED";
+    case "NotFoundError":
+    case "NotReadableError":
+      return "DEVICE_UNAVAILABLE";
+    default:
+      return "CAPTURE_STOPPED";
+  }
+}
+// One instance per verified dream frontend. Handles, prompts, streams and
+// buffered segments are discarded together on navigation/account change.
+export function captureBridge(program: Program, layer: string, driver: CaptureDriver) {
+  type Slot = {
+    session: string;
+    stop: (why: string) => void;
+    refresh: () => void;
+    automatic: boolean;
+    started: boolean;
+  };
+  const jobs = new Map<Device, Slot>();
+  let closed = false;
+  const alive = () => !closed && driver.active();
+  // An ended event contains no media. It also clears UI state after hiding the host.
+  const connected = () => !closed && (driver.connected?.() ?? driver.active());
+  function stopAll(why = "CAPTURE_STOPPED") {
+    for (const job of jobs.values()) job.stop(why);
+  }
+  async function start(intent: Intent) {
+    if (jobs.has(intent.device) || [...jobs.values()].some((v) => !v.started))
+      fault("CAPTURE_BUSY");
+    const session = crypto.randomUUID();
+    const hold = new AbortController();
+    const signal = hold.signal;
+    let stream: MediaStream | undefined;
+    let recorder: MediaRecorder | undefined;
+    let remove: (() => void) | undefined;
+    let chain = Promise.resolve();
+    let pending = 0;
+    let sequence = 0;
+    let deadline = 0;
+    let review: Promise<void> | undefined;
+    let background = false;
+    let reject: (e: Error) => void = () => {};
+    const cancelled = new Promise<never>((_, deny) => {
+      reject = deny;
+    });
+    const timeout = setTimeout(() => stop("CAPTURE_EXPIRED"), 90000);
+    const valid = () =>
+      !signal.aborted && alive() && (driver.visible() || (intent.background && slot.started));
+    const slot: Slot = { session, stop, refresh, automatic: false, started: false };
+    jobs.set(intent.device, slot);
+    function stop(why: string) {
+      if (signal.aborted) return;
+      jobs.delete(intent.device);
+      hold.abort();
+      clearTimeout(timeout);
+      clearInterval(timer);
+      remove?.();
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onerror = null;
+        recorder.onstop = null;
+        try {
+          if (recorder.state !== "inactive") recorder.stop();
+        } catch {}
+      }
+      close(stream);
+      if (!slot.started) reject(Error(why));
+      else if (connected())
+        void driver
+          .deliver(
+            { name: "capture.ended", value: { session, device: intent.device, reason: why } },
+            connected,
+          )
+          .catch(() => {});
+    }
+    async function verify() {
+      const result = await driver.verify(intent, signal);
+      if (!valid() || !result.allowed || (slot.automatic && result.automaticDevice !== true))
+        fault("CAPTURE_REVOKED");
+      deadline = performance.now() + 2500;
+    }
+    function refresh() {
+      if (!valid()) {
+        stop("CAPTURE_STOPPED");
+        return;
+      }
+      if (!slot.started) return;
+      const hidden = !driver.visible();
+      if (performance.now() > deadline + 2500) {
+        stop("CAPTURE_EXPIRED");
+        return;
+      }
+      if (!review && (background !== hidden || performance.now() >= deadline)) {
+        background = hidden;
+        review = verify()
+          .catch((e) => stop(reason(e)))
+          .finally(() => {
+            review = undefined;
+          });
+      }
+    }
+    async function begin() {
+      const check = await driver.verify(intent, signal);
+      if (!alive() || !driver.foreground() || !check.allowed || signal.aborted)
+        fault("FOREGROUND_REQUIRED");
+      // Background continuation requires separate explicit consent. Screen
+      // capture always needs the system chooser in a fresh user gesture.
+      slot.automatic =
+        check.automaticDevice === true && !intent.background && intent.device !== "screen";
+      const media = await driver.request(intent, slot.automatic, signal);
+      if (!alive() || !driver.visible() || signal.aborted) {
+        close(media);
+        fault("CAPTURE_STOPPED");
+      }
+      stream = media;
+      const [track] = media.getTracks();
+      if (
+        !track ||
+        media.getTracks().length !== 1 ||
+        track.readyState !== "live" ||
+        track.kind !== (intent.device === "microphone" ? "audio" : "video")
+      )
+        fault("DEVICE_UNAVAILABLE");
+      track.addEventListener("ended", () => stop("DEVICE_ENDED"), { once: true, signal });
+      remove = driver.indicator(intent, track, () => stop("CAPTURE_STOPPED"));
+      await verify();
+      if (!driver.visible() || signal.aborted) fault("CAPTURE_STOPPED");
+      const writer = driver.record(intent.device, media);
+      recorder = writer;
+      writer.onerror = () => stop("DEVICE_UNAVAILABLE");
+      writer.onstop = () => stop("DEVICE_ENDED");
+      writer.ondataavailable = ({ data }) => {
+        if (!data.size || signal.aborted) return;
+        pending += data.size;
+        if (pending > 1024 * 1024) {
+          stop("CAPTURE_OVERFLOW");
+          return;
+        }
+        chain = chain
+          .then(async () => {
+            if (signal.aborted) return;
+            const bytes = new Uint8Array(await data.arrayBuffer());
+            for (let i = 0; i < bytes.length; i += 12288) {
+              refresh();
+              await review;
+              if (!valid()) return;
+              const bytesBase64 = btoa(String.fromCharCode(...bytes.subarray(i, i + 12288)));
+              await driver.deliver(
+                {
+                  name: "capture.chunk",
+                  value: {
+                    session,
+                    device: intent.device,
+                    sequence: sequence++,
+                    mime: writer.mimeType,
+                    bytesBase64,
+                  },
+                },
+                valid,
+              );
+            }
+          })
+          .catch(() => stop("CAPTURE_OVERFLOW"))
+          .finally(() => {
+            pending -= data.size;
+          });
+      };
+      writer.start(500);
+      slot.started = true;
+      clearTimeout(timeout);
+
+      return { session, device: intent.device, mime: writer.mimeType };
+    }
+    const timer = setInterval(refresh, 200);
+    try {
+      return await Promise.race([begin(), cancelled]);
+    } catch (error) {
+      stop(reason(error));
+      throw Error(reason(error));
+    }
+  }
+  async function invoke(call: Invocation, gesture: boolean) {
+    if (!alive() || call.version !== 1) fault("SESSION_CLOSED");
+    const input = call.input;
+    if (call.name === "capture.stop") {
+      const slot = [...jobs.values()].find((s) => s.session === input.session);
+      if (!slot) fault("SESSION_CLOSED");
+      slot.stop("CAPTURE_STOPPED");
+      return { stopped: true };
+    }
+    const declaration = program.capture?.find(
+      (d) => d.layer === layer && d.device === input.device,
+    );
+    if (
+      !declaration ||
+      typeof input.background !== "boolean" ||
+      (!declaration.background && input.background) ||
+      Object.keys(input).some((k) => k !== "device" && k !== "background")
+    )
+      fault("UNDECLARED_OPERATION");
+    const intent = {
+      ...captureScope(declaration.device, input.background),
+      purpose: declaration.purpose,
+    };
+    if (call.name === "capture.status") {
+      if (!driver.available(intent)) return { supported: false };
+      const result = await driver.verify(intent, new AbortController().signal);
+      return {
+        supported: alive() && result.allowed === true,
+        active: jobs.get(intent.device)?.started === true,
+      };
+    }
+    if (call.name !== "capture.start" || !gesture || !driver.foreground())
+      fault("FOREGROUND_REQUIRED");
+    if (!driver.available(intent)) fault("DEVICE_UNAVAILABLE");
+    return start(intent);
+  }
+  return {
+    invoke,
+    recheck() {
+      for (const slot of jobs.values()) slot.refresh();
+    },
+    revokeDevice() {
+      for (const slot of jobs.values()) if (slot.automatic) slot.stop("CAPTURE_REVOKED");
+    },
+    stopAll,
+    dispose() {
+      closed = true;
+      stopAll();
+    },
+  };
+}

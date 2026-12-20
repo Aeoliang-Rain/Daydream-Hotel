@@ -7,6 +7,7 @@ import {
 } from "@fluentui/react-icons";
 import { useEffect, useRef, useState } from "react";
 import { developer } from "../../../platform/sdk/src/developer";
+import { CreatorIdentity } from "./CreatorIdentity";
 import { CreatorRelease, type Job } from "./CreatorRelease";
 import { type Current, type Run, dev, isRevision, sourceLabel } from "./CreatorSource";
 import { useDecision } from "./Decision";
@@ -18,7 +19,7 @@ const statuses: Record<string, [string, string]> = {
   building: ["构建中", "正在读取固定提交，并核对包与依赖。"],
   verified: ["已构建", ""],
   invalid: ["校验失败", "请修正 dream.json、版本组合和模块摘要后提交新版本。"],
-  duplicate: ["重复版本", "项目中已有相同版本或包。请核对已有构建。"],
+  duplicate: ["重复版本", "项目中已有相同包摘要。请核对已有构建。"],
   unavailable: ["来源暂不可用", "确认仓库可访问且固定提交下有 dream.json，稍后可重试。"],
   blocked: ["已阻止", "请核对发布权、来源许可与仓库读取权限后重新提交。"],
 };
@@ -31,7 +32,8 @@ export function CreatorBuilds({
   debug,
 }: { project: Current; run: Run; refresh: () => Promise<void>; debug: boolean }) {
   const { id, current_digest: base, source } = project;
-  const [revision, change] = useState("");
+  const [entered, change] = useState("");
+  const revision = project.origin?.revision ?? entered;
   const [jobs, list] = useState<Job[]>();
   const [failed, fail] = useState(false);
   const [notice, tell] = useState("");
@@ -141,6 +143,15 @@ export function CreatorBuilds({
           </div>
         </section>
       )}
+      {!debug && (
+        <CreatorIdentity
+          key={project.slug}
+          project={project}
+          run={run}
+          refresh={refresh}
+          tools={dev}
+        />
+      )}
       <section className="creatorBuildForm stack">
         <div>
           <h2>源码与构建</h2>
@@ -158,7 +169,11 @@ export function CreatorBuilds({
           <Field
             label="固定提交摘要"
             required
-            hint="完整的 40 或 64 位十六进制 Git 提交。"
+            hint={
+              project.origin
+                ? "来自上游签名。请在「身份与来源」中更新。"
+                : "完整的 40 或 64 位十六进制 Git 提交。"
+            }
             validationState={revision && !isRevision(revision) ? "error" : "none"}
           >
             <Input
@@ -167,6 +182,7 @@ export function CreatorBuilds({
               autoComplete="off"
               spellCheck={false}
               value={revision}
+              readOnly={!!project.origin}
               disabled={busy}
               onChange={(_, v) => change(v.value.trim().toLowerCase())}
               pattern="([a-f0-9]{40}|[a-f0-9]{64})"
@@ -243,7 +259,10 @@ export function CreatorBuilds({
                       )}
                       {statuses[j.status]?.[1] && <p>{statuses[j.status]?.[1]}</p>}
                       {["blocked", "unavailable"].includes(j.status) && (
-                        <Button disabled={busy} onClick={() => change(j.revision)}>
+                        <Button
+                          disabled={busy || !!project.origin}
+                          onClick={() => change(j.revision)}
+                        >
                           填入此提交
                         </Button>
                       )}

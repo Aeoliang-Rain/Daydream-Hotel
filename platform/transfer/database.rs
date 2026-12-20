@@ -501,7 +501,7 @@ pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
             } else {
                 match (v.name.as_str(), name.as_str()) {
                     ("hotel", "traveler") => "id,subject,enabled,operator,creator,trust_revision",
-                    ("hotel", "edition") => "dream_id,digest,revoked,until_time",
+                    ("hotel", "edition") => "dream_id,digest,revoked,until_time,operator_hold",
                     ("hotel", "secure_message") => "message_id,retracted",
                     _ => "*",
                 }

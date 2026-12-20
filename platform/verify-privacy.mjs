@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect } from "node:tls";
 import { cloudPreferences, startCloudSession } from "./sdk/dist/privacy.js";
+import { fixtureSource } from "./verify-source.mjs";
 
 function certificate() {
   const tmp = mkdtempSync(join(tmpdir(), "ddh-privacy-"));
@@ -121,6 +122,138 @@ function hash(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
+// Same traveler and same resource names, but a different signed package.
+// Even a valid object id and an active cursor in A convey no authority in B.
+async function verifyCompartments({
+  rpc,
+  db,
+  builder,
+  instance,
+  pkg,
+  ctx,
+  external,
+  reader,
+  currentStream,
+  id,
+}) {
+  const source = fixtureSource(db, "other-journal");
+  const { id: dream } = await rpc(
+    "create",
+    {
+      slug: "other-journal",
+      title: "另一间书房",
+      summary: "记录书目",
+      category: "生活",
+      source,
+    },
+    "studio",
+  );
+  const copy = structuredClone(pkg);
+  copy.resources = copy.resources.filter((r) => ["journal", "photos"].includes(r.id));
+  for (const resource of copy.resources) {
+    resource.privacy = undefined;
+    resource.classification = "ordinary";
+  }
+  const meta = structuredClone(copy);
+  for (const layer of Object.values(meta.layers)) layer.body = undefined;
+  const digest = hash(JSON.stringify(canonical(meta)));
+  assert.notEqual(digest, ctx.digest);
+  const revision = "1f".repeat(32);
+  const signature = sign(
+    null,
+    Buffer.from(["ddh-program-v1", instance, dream, revision, source, digest].join("\n")),
+    builder.privateKey,
+  );
+  await rpc("queue", { dream, revision }, "studio");
+  await db.query(
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
+    [dream, digest, copy.version, revision, copy, signature],
+  );
+  await db.query(
+    "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
+    [digest, dream, revision],
+  );
+  await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
+  await rpc("allowProgram", { dream, digest, allow: ["read", "write"] });
+  const target = { ...ctx, dream, digest };
+  assert.equal((await rpc("open", target)).epoch, ctx.epoch);
+  const { run } = await external.send("startPrivacyRun", { ...target, source: "main" });
+  const file = (fileId) => ({ command: "fileRead", id: fileId, part: 0 });
+  const data = (resource, operation) => ({ ...target, run, resource, operation, request: uuid() });
+  const send = (payload, status = 200, subject = "alice") =>
+    external.send("privacyRead", payload, status, subject);
+  const list = data("photos", { command: "fileList" });
+  assert.deepEqual((await send(list)).value, []);
+  const selection = { table: "entries" };
+  const watch = data("journal", { kind: "poll", selection, cursor: currentStream.cursor });
+  const write = {
+    kind: "commit",
+    request: uuid(),
+    actions: [{ kind: "kvSet", key: "first", value: "wrong owner" }],
+  };
+  // Capture only hashes, never fixture secrets or raw rows.
+  const snapshot = async () => {
+    const h = createHash("sha256");
+    for (const name of [
+      "managed_subscription",
+      "managed_item",
+      "managed_receipt",
+      "record_blob",
+      "attachment",
+      "cloud_folder",
+      "cloud_preference",
+      "grants_v2",
+      "program_grant",
+    ]) {
+      const rows = await db.query(`select to_jsonb(t)::text as value from ${name} t order by 1`);
+      h.update(name).update(JSON.stringify(rows.rows));
+    }
+    return h.digest("hex");
+  };
+  const before = await snapshot();
+  const rejected = async (payload, status, code, subject) => {
+    const result = await send(payload, status, subject);
+    assert.deepEqual(result, { error: code });
+  };
+  for (const fileId of [id, uuid()])
+    await rejected(data("photos", file(fileId)), 404, "FILE_NOT_FOUND");
+  await rejected(watch, 409, "SUBSCRIPTION_RESET");
+  await rejected({ ...watch, run: reader.run }, 409, "PRIVACY_CONTEXT_CHANGED");
+  await rejected({ ...data("photos", file(id)), digest: ctx.digest }, 403, "UNKNOWN_PACKAGE");
+  console.log(
+    "Cross-dream: valid and missing file identical 404, list empty, foreign cursor/run 409, mixed package 403",
+  );
+  const privateWrite = {
+    ...ctx,
+    run: reader.run,
+    resource: "journal",
+    operation: write,
+    request: uuid(),
+  };
+  await rejected(privateWrite, 403, "PRIVACY_LOGIN_REQUIRED", "bob");
+  await rejected({ ...privateWrite, run }, 409, "PRIVACY_CONTEXT_CHANGED");
+  await rejected({ ...privateWrite, digest }, 403, "UNKNOWN_PACKAGE");
+  await rejected({ ...privateWrite, epoch: ctx.epoch + 1 }, 409, "DATA_GENERATION_CHANGED");
+  const publicOnly = await rpc("records", privateWrite, "traveler", 403);
+  assert.equal(publicOnly.error, "PRIVACY_REQUIRED");
+  const ungranted = await rpc("records", privateWrite, "traveler", 403, "outside");
+  assert.equal(ungranted.error, "NOT_MEMBER");
+  const memberOnly = await rpc(
+    "records",
+    { ...target, resource: "journal", operation: write },
+    "traveler",
+    403,
+    "bob",
+  );
+  assert.deepEqual(memberOnly, { error: "DENIED" });
+  assert.equal(await snapshot(), before);
+  console.log(
+    "Identity: wrong actor, session, resource owner, digest and epoch denied. Data, files, subscriptions and grants unchanged",
+    before,
+  );
+  await external.send("endPrivacyRun", { ...target, run });
+}
+
 export async function verifyPrivacy({
   rpc,
   db,
@@ -199,7 +332,7 @@ export async function verifyPrivacy({
       }
     }
     assert(ready);
-    const source = "https://github.com/example/privacy-journal";
+    const source = fixtureSource(db, "privacy-journal");
     const { id: dream } = await rpc(
       "create",
       {
@@ -231,6 +364,10 @@ export async function verifyPrivacy({
       object("health", "健康记录", "整理健康记录", ["每日步数记录"]),
       object("photos", "日记照片", "回看日记照片", ["旅途照片原件"], "folder"),
       object("ids", "证件照片", "证件资料留存", ["身份资料图片"], "folder"),
+      {
+        ...object("drafts", "本地草稿", "离线收藏草稿", ["草稿图片原件", "填写日其"], "folder"),
+        location: "local",
+      },
     ];
     pkg.resources[0].schema.tables = {
       entries: { columns: { text: { type: "text", required: true } } },
@@ -255,7 +392,21 @@ export async function verifyPrivacy({
         "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
         [digest, dream, revision],
       );
-      await rpc("publish", { dream, digest, policy: "compatible", base: current }, "studio");
+      const payload = { dream, digest, policy: "compatible", base: current };
+      if (suffix === "8d") {
+        await rpc("publish", payload, "studio", 409);
+        const change = { resource: "journal", fromDigest: current, toDigest: digest };
+        await rpc(
+          "publish",
+          { ...payload, privacyCorrections: [{ ...change, fromDigest: digest }] },
+          "studio",
+          409,
+        );
+        payload.privacyCorrections = [change];
+        await rpc("publish", payload, "studio", 409); // local declaration also needs review
+        payload.privacyCorrections.push({ ...change, resource: "drafts" });
+      }
+      await rpc("publish", payload, "studio");
       current = digest;
       const ctx = {
         dream,
@@ -269,12 +420,33 @@ export async function verifyPrivacy({
       for (const subject of ["alice", "bob"]) {
         await rpc(
           "allowProgram",
-          { dream, digest, allow: ["read", "write"] },
+          {
+            dream,
+            digest,
+            allow: pkg.resources.some((r) => r.location === "local")
+              ? ["localState", "read", "write"]
+              : ["read", "write"],
+          },
           "traveler",
           200,
           subject,
         );
-        ctx.epoch = (await rpc("open", ctx, "traveler", 200, subject)).epoch;
+        const opened = await rpc("open", ctx, "traveler", 200, subject);
+        ctx.epoch = opened.epoch;
+        if (suffix === "8d") {
+          assert.deepEqual(opened.privacyCorrections, [
+            {
+              resource: "drafts",
+              fromDigest: payload.base,
+              toDigest: digest,
+              previous: {
+                purpose: "离线收藏草稿",
+                revision: 1,
+                contents: ["草稿图片原件", "填写日其"],
+              },
+            },
+          ]);
+        }
       }
       return ctx;
     };
@@ -325,6 +497,7 @@ export async function verifyPrivacy({
             ...extras,
           }),
         });
+        assert.equal(reply.headers.get("cache-control"), "no-store");
         const value = await reply.json();
         if (status === null) {
           if (!reply.ok) throw Error(value.error ?? "REQUEST_FAILED");
@@ -567,6 +740,18 @@ export async function verifyPrivacy({
       assert.fail("Cursor closure must never open a data prompt");
     });
     const currentStream = await reader.records("journal").subscribe({ table: "entries" });
+    await verifyCompartments({
+      rpc,
+      db,
+      builder,
+      instance,
+      pkg,
+      ctx,
+      external,
+      reader,
+      currentStream,
+      id,
+    });
     const cursorPresent = async () =>
       (
         await db.query("SELECT 1 FROM managed_subscription WHERE cursor_id=$1", [
@@ -582,6 +767,66 @@ export async function verifyPrivacy({
     await reader.close();
     await otherRun.close();
     await secondLogin.send("endCloudLogin");
+    const { verifyDerived } = await import("./verify-private-views.mjs");
+    await verifyDerived({ db, ctx, external, open, poll, read, decide, prefs, hash, rpc });
+    // A compatible release must not invalidate a still approved running
+    // edition, its outstanding prompt or its private subscription.
+    const prior = ctx;
+    const compatibleRun = (await open(external)).run;
+    const selection = { table: "entries" };
+    const observe = read(compatibleRun, "journal", { kind: "subscribe", selection });
+    await decide(await poll(observe), "once");
+    const priorStream = (await poll(observe)).value;
+    const waiting = read(compatibleRun);
+    const waitingPrompt = await poll(waiting);
+    pkg.version = "0.3.1-compat";
+    const newer = await publish("8b");
+    await decide(waitingPrompt, "running");
+    assert.equal((await poll(waiting)).value.value, "sample-secret");
+    assert.equal((await poll(read(compatibleRun))).value.value, "sample-secret");
+    await delay(priorStream.intervalMs + 20);
+    const ongoing = await poll(
+      read(compatibleRun, "journal", { kind: "poll", selection, cursor: priorStream.cursor }),
+    );
+    assert.equal(ongoing.value.reset, false);
+    // An older frontend may not need its first cloud read until after the
+    // compatible publication. It must be able to open a fresh scoped run.
+    const late = await open(other);
+    const lateRead = read(late.run);
+    const firstPrompt = await poll(lateRead, 200, other);
+    await decide(firstPrompt, "once", other.cookie);
+    assert.equal((await poll(lateRead, 200, other)).value.value, "sample-secret");
+    await rpc(
+      "publish",
+      { dream, digest: prior.digest, base: newer.digest, policy: "compatible" },
+      "studio",
+    );
+    current = prior.digest;
+    assert.equal((await poll(read(compatibleRun), 409)).error, "PRIVACY_CONTEXT_CHANGED");
+    assert.equal(
+      (
+        await db.query("SELECT 1 FROM managed_subscription WHERE cursor_id=$1", [
+          ongoing.value.cursor,
+        ])
+      ).rowCount,
+      0,
+    );
+    assert.equal((await poll(read((await open(external)).run))).state, "pending");
+    // The operator can terminate a previously compatible package while
+    // its browser prompt is pending. Neither its form nor its read can finish.
+    const older = await other.send("startPrivacyRun", { ...newer, source: "main" });
+    const restricted = { ...read(older.run), ...newer };
+    const finalPrompt = await poll(restricted, 200, other);
+    assert.equal(finalPrompt.state, "pending");
+    const restriction = { dream, digest: newer.digest, base: prior.digest };
+    await rpc("restrictEdition", { ...restriction, policy: "force" }, "admin");
+    assert.equal((await poll(restricted, 409, other)).error, "UPDATE_REQUIRED");
+    assert((await page(path(finalPrompt), { cookie: other.cookie })).status >= 400);
+    await rpc("restrictEdition", { ...restriction, policy: "revoke" }, "admin");
+    assert.equal((await poll(restricted, 410, other)).error, "VERSION_REVOKED");
+    console.log(
+      "Compatible publication preserved prompt, run, cursor and lazy start. Rollback cleared prior authority. Operator force and revoke invalidated pending reads.",
+    );
     const sdk = await startCloudSession(external.send, ctx, "main", async (p) => {
       await decide(p, "remember");
     });
@@ -589,13 +834,47 @@ export async function verifyPrivacy({
     await sdk.close();
     pkg.version = "0.3.2";
     pkg.resources[0].privacy.contents[1] = "写作日期记录";
+    pkg.resources.at(-1).privacy.contents[1] = "填写日期";
+    const initial = ctx;
     ctx = await publish("8d");
+    assert.equal(
+      (
+        await db.query(
+          "SELECT 1 FROM privacy_correction c JOIN dream d ON d.id=c.dream AND c.reviewer=d.owner_id WHERE c.prior=$1 AND c.package=$2 AND c.dream=$3",
+          [initial.digest, ctx.digest, dream],
+        )
+      ).rowCount,
+      2,
+    );
+    await rpc("open", initial, "traveler", 409);
+    const corrected = ctx;
     const next = await open(external);
     assert.equal((await poll(read(next.run))).state, "approved");
+    const oldCursor = (
+      await poll(
+        read(next.run, "journal", {
+          kind: "subscribe",
+          selection: { table: "entries" },
+        }),
+      )
+    ).value.cursor;
     pkg.version = "0.3.3";
     pkg.resources[0].privacy.revision = 2;
     pkg.resources[0].privacy.contents.push("日记心情标签");
     ctx = await publish("8e");
+    assert.equal(
+      (await db.query("SELECT 1 FROM managed_subscription WHERE cursor_id=$1", [oldCursor]))
+        .rowCount,
+      0,
+    );
+    assert.equal((await db.query("SELECT 1 FROM cloud_run WHERE id=$1", [next.run])).rowCount, 0);
+    await rpc("open", corrected, "traveler", 409);
+    await rpc(
+      "publish",
+      { dream, base: ctx.digest, digest: corrected.digest, policy: "compatible" },
+      "studio",
+      409,
+    );
     const changedScope = await open(external);
     const expanded = await poll(read(changedScope.run));
     assert.equal(expanded.state, "pending");
@@ -603,6 +882,20 @@ export async function verifyPrivacy({
     assert((await decide(expanded, "once")).includes("日记心情标签"));
     await rpc("revoke", { dream, cap: "read" });
     await poll(read(changedScope.run), 403);
+    const beforeRemoval = ctx;
+    pkg.resources.pop();
+    pkg.version = "0.3.4";
+    ctx = await publish("8f");
+    await rpc("open", beforeRemoval, "traveler", 409);
+    await rpc(
+      "publish",
+      { dream, base: ctx.digest, digest: beforeRemoval.digest, policy: "compatible" },
+      "studio",
+      409,
+    );
+    console.log(
+      "Privacy corrections: exact signed package pair, explicit local and cloud reviews, issuer, downgrade and re-add denial OK",
+    );
     const { verifyStorage } = await import("./verify-storage.mjs");
     await verifyStorage({ rpc, db, builder, instance, session, decide });
     console.log(

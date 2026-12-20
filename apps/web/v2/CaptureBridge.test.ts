@@ -1,0 +1,220 @@
+import { afterEach, expect, test, vi } from "vitest";
+import { type CaptureDevice, capture, captureScope } from "../../../platform/sdk/src/capture";
+import type { Program } from "../../../platform/sdk/src/program";
+import { type CaptureDriver, type Intent, captureBridge, recordingOptions } from "./CaptureBridge";
+const devices: CaptureDevice[] = ["microphone", "camera", "screen"];
+function setup(automatic = true) {
+  vi.useFakeTimers();
+  const streams: { device: string; stop: ReturnType<typeof vi.fn>; end: () => void }[] = [];
+  const prompts: { device: string; automatic: boolean }[] = [];
+  const indicators = new Set<string>();
+  const state = {
+    alive: true,
+    visible: true,
+    device: automatic,
+    allowed: true,
+    available: true,
+    denied: false,
+  };
+  const model = {
+    capture: devices.map((device) => ({
+      layer: "main",
+      ...captureScope(device, true),
+      purpose: "记录设备采集测试片段",
+    })),
+  } as Program;
+  const deliver = vi.fn(async () => {});
+  const verify = vi.fn(async () => ({ allowed: state.allowed, automaticDevice: state.device }));
+  const driver: CaptureDriver = {
+    active: () => state.alive,
+    visible: () => state.visible,
+    foreground: () => state.visible && state.alive,
+    available: () => state.available,
+    verify,
+    request: async ({ device }: Intent, automatic: boolean) => {
+      prompts.push({ device, automatic });
+      if (state.denied) throw new DOMException("denied", "NotAllowedError");
+      const events = new EventTarget();
+      const stop = vi.fn();
+      const track = Object.assign(events, {
+        kind: device === "microphone" ? "audio" : "video",
+        readyState: "live",
+        stop,
+      });
+      streams.push({ device, stop, end: () => events.dispatchEvent(new Event("ended")) });
+      return { getTracks: () => [track] } as unknown as MediaStream;
+    },
+    record: () =>
+      ({
+        state: "recording",
+        start: vi.fn(),
+        stop: vi.fn(),
+        mimeType: "audio/webm",
+      }) as unknown as MediaRecorder,
+    indicator: ({ device }) => {
+      indicators.add(device);
+      return () => indicators.delete(device);
+    },
+    deliver,
+  };
+  const bridge = captureBridge(model, "main", driver);
+  return { state, streams, prompts, indicators, verify, bridge, driver, model, deliver };
+}
+afterEach(() => {
+  vi.useRealTimers();
+});
+test("signed scope, app prompts and system grants remain distinct", async () => {
+  const { bridge, state, prompts, indicators, model, driver } = setup();
+  const mic = capture.start("microphone");
+  await expect(bridge.invoke(mic, false)).rejects.toThrow("FOREGROUND_REQUIRED");
+  await expect(captureBridge(model, "other", driver).invoke(mic, true)).rejects.toThrow(
+    "UNDECLARED_OPERATION",
+  );
+  state.available = false;
+  await expect(bridge.invoke(mic, true)).rejects.toThrow("DEVICE_UNAVAILABLE");
+  state.available = true;
+  state.allowed = false;
+  await expect(bridge.invoke(mic, true)).rejects.toThrow();
+  expect(prompts).toHaveLength(0);
+  state.allowed = true;
+  state.denied = true;
+  await expect(bridge.invoke(mic, true)).rejects.toThrow("DEVICE_PERMISSION_DENIED");
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(prompts).toEqual([{ device: "microphone", automatic: true }]);
+  expect(indicators.size).toBe(0);
+  state.denied = false;
+  await bridge.invoke(mic, true);
+  bridge.revokeDevice();
+  expect(indicators.size).toBe(0);
+  state.device = false;
+  await bridge.invoke(mic, true);
+  expect(prompts.at(-1)?.automatic).toBe(false);
+  bridge.revokeDevice();
+  expect(indicators.size).toBe(1);
+  bridge.dispose();
+});
+test("only individually approved background microphone survives a tab change", async () => {
+  const { bridge, state, prompts, indicators, streams } = setup();
+  await bridge.invoke(capture.start("camera"), true);
+  await bridge.invoke(capture.start("microphone", true), true);
+  await bridge.invoke(capture.start("screen"), true);
+  expect(prompts.map((p) => p.automatic)).toEqual([true, false, false]);
+  state.visible = false;
+  bridge.recheck();
+  expect([...indicators]).toEqual(["microphone"]);
+  expect(streams.map((s) => s.stop.mock.calls.length)).toEqual([1, 0, 1]);
+  await expect(bridge.invoke(capture.start("screen"), true)).rejects.toThrow("FOREGROUND_REQUIRED");
+  state.visible = true;
+  await vi.advanceTimersByTimeAsync(450);
+  expect([...indicators]).toEqual(["microphone"]);
+  await bridge.invoke(capture.start("screen"), true);
+  expect(prompts.filter((p) => p.device === "screen" && !p.automatic)).toHaveLength(2);
+  state.allowed = false;
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(indicators.size).toBe(0);
+  expect(streams.every((s) => s.stop.mock.calls.length === 1)).toBe(true);
+  bridge.dispose();
+});
+test("a late system decision cannot resurrect a stopped, switched or revoked session", async () => {
+  const { bridge, state, driver, indicators, streams } = setup();
+  const request = driver.request;
+  let finish: () => void = () => {};
+  driver.request = async (...args) => {
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return request(...args);
+  };
+  const queued = bridge.invoke(capture.start("microphone"), true);
+  await vi.advanceTimersByTimeAsync(1);
+  bridge.revokeDevice();
+  await expect(queued).rejects.toThrow("CAPTURE_REVOKED");
+  finish();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(streams[0]?.stop).toHaveBeenCalledOnce();
+  expect(indicators.size).toBe(0);
+  driver.request = request;
+  await bridge.invoke(capture.start("camera"), true);
+  streams.at(-1)?.end();
+  expect(indicators.size).toBe(0);
+  await bridge.invoke(capture.start("camera"), true);
+  state.alive = false;
+  await vi.advanceTimersByTimeAsync(200);
+  expect(indicators.size).toBe(0);
+  state.alive = true;
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(indicators.size).toBe(0);
+  bridge.dispose();
+});
+test("one-stop release includes all devices regardless of a previous explicit approval", async () => {
+  const { bridge, streams, indicators } = setup(false);
+  for (const device of devices) await bridge.invoke(capture.start(device, true), true);
+  bridge.stopAll();
+  expect(indicators.size).toBe(0);
+  expect(streams.every((s) => s.stop.mock.calls.length === 1)).toBe(true);
+  bridge.dispose();
+});
+test("hiding the hotel releases every track and clears session UI without sending media", async () => {
+  const { bridge, state, driver, indicators, deliver, streams } = setup();
+  driver.connected = () => true;
+  const mic = await bridge.invoke(capture.start("microphone", true), true);
+  state.alive = false;
+  bridge.recheck();
+  expect(streams[0]?.stop).toHaveBeenCalledOnce();
+  expect(indicators.size).toBe(0);
+  expect(deliver).toHaveBeenCalledExactlyOnceWith(
+    {
+      name: "capture.ended",
+      value: {
+        session: (mic as { session: string }).session,
+        device: "microphone",
+        reason: "CAPTURE_STOPPED",
+      },
+    },
+    expect.any(Function),
+  );
+  state.alive = true;
+  await bridge.invoke(capture.start("camera"), true);
+  driver.connected = () => false;
+  state.alive = false;
+  bridge.recheck();
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(streams[1]?.stop).toHaveBeenCalledOnce();
+  bridge.dispose();
+});
+test("global release also cancels an unresolved permission picker", async () => {
+  const { bridge, driver, streams, indicators } = setup();
+  await bridge.invoke(capture.start("microphone"), true);
+  const request = driver.request;
+  let finish: () => void = () => {};
+  driver.request = async (...args) => {
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return request(...args);
+  };
+  const pending = bridge.invoke(capture.start("screen"), true);
+  await vi.advanceTimersByTimeAsync(1);
+  bridge.stopAll();
+  await expect(pending).rejects.toThrow("CAPTURE_STOPPED");
+  finish();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(indicators.size).toBe(0);
+  expect(streams).toHaveLength(2);
+  expect(streams.every((s) => s.stop.mock.calls.length === 1)).toBe(true);
+  bridge.dispose();
+});
+
+test("Android requests VP8 only when available and preserves microphone defaults", () => {
+  const supported = vi.fn(() => true);
+  expect(recordingOptions("microphone", true, supported)).toEqual({ audioBitsPerSecond: 64000 });
+  expect(recordingOptions("camera", false, supported)).toEqual({ videoBitsPerSecond: 384000 });
+  expect(supported).not.toHaveBeenCalled();
+  for (const video of ["camera", "screen"] as const) {
+    expect(recordingOptions(video, true, supported)).toEqual({
+      mimeType: "video/webm;codecs=vp8",
+      videoBitsPerSecond: 384000,
+    });
+    expect(recordingOptions(video, true, () => false)).toEqual({ videoBitsPerSecond: 384000 });
+  }
+});

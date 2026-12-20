@@ -19,6 +19,10 @@ android {
         ndk { abiFilters 'arm64-v8a' }
     }
     sourceSets { main { assets.srcDirs = ["../../../apps/web/v2/dist/$product"] } }
+    if (product == 'traveler') {
+        sourceSets.debug.manifest.srcFile 'src/traveler/AndroidManifest.xml'
+        sourceSets.release.manifest.srcFile 'src/traveler/AndroidManifest.xml'
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 tasks.register('verifyAssets') {

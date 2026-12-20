@@ -149,15 +149,17 @@ pub(crate) async fn end(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Val
     Ok(json!({"closed":true}))
 }
 
-// The declaration revision covers content categories, not a cosmetic relabel.
-// The backing storage cannot move to a different purpose or classification.
-pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()> {
-    for resource in m["resources"]
-        .as_array()
-        .ok_or(BAD)?
-        .iter()
-        .filter(|r| r["location"] == "cloud")
-    {
+pub(crate) mod reviews;
+pub(crate) async fn publish(
+    t: &Transaction<'_>,
+    app: Uuid,
+    actor: Uuid,
+    m: &Value,
+    data: &Value,
+) -> Res<()> {
+    reviews::publish(t, app, actor, m, data).await?;
+    let resources = m["resources"].as_array().ok_or(BAD)?;
+    for resource in resources.iter().filter(|r| r["location"] == "cloud") {
         let name = text(resource, "id")?;
         let kind = text(resource, "kind")?;
         let encrypted = resource["encrypted"].as_bool().ok_or(BAD)?;
@@ -173,19 +175,10 @@ pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()
             {
                 return Err(CHANGED);
             }
-            if revision == prior && old != *declaration {
-                let a = old["contents"].as_array().ok_or(CHANGED)?;
-                let b = declaration["contents"].as_array().ok_or(CHANGED)?;
-                if a.len() != b.len()
-                    || a.iter().zip(b).any(|(x, y)| {
-                        let x = x.as_str().unwrap_or_default();
-                        let y = y.as_str().unwrap_or_default();
-                        x.chars().count() != y.chars().count()
-                            || x.chars().zip(y.chars()).filter(|(a, b)| a != b).count() > 1
-                    })
-                {
-                    return Err(Fault(409, "PRIVACY_REVISION_REQUIRED"));
-                }
+            if prior>0 && revision==prior && old!=*declaration &&
+                t.query_opt("SELECT 1 FROM privacy_correction WHERE dream=$1 AND resource=$2 AND location='cloud' AND package=$3 AND old_declaration=$4 AND new_declaration=$5",
+                    &[&app,&name,&text(data,"digest")?,&old,declaration]).await?.is_none() {
+                return Err(CHANGED)
             }
             if revision != prior {
                 let object: Uuid = row.get(4);
@@ -220,6 +213,44 @@ pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()
     }
     Ok(())
 }
+/// Called with the dream locked, after recording the outgoing deadlines.
+/// The incoming digest may have been active in the past. Its previous
+/// per-run authority must never be revived by a rollback. Running compatible
+/// editions retain their exact signed package, prompts and subscriptions.
+pub(crate) async fn retire(
+    t: &Transaction<'_>,
+    app: Uuid,
+    incoming: &str,
+    manifest: &Value,
+) -> Res<()> {
+    t.execute(
+        "DELETE FROM cloud_run r WHERE r.dream=$1 AND (
+        r.package=$2 OR r.expires<=clock_timestamp() OR NOT EXISTS (
+        SELECT 1 FROM edition e JOIN build_job b USING (dream_id,digest,revision)
+        WHERE e.dream_id=r.dream AND e.digest=r.package AND b.published AND b.status='verified'
+        AND NOT e.revoked AND (e.until_time IS NULL OR e.until_time>clock_timestamp())))",
+        &[&app, &incoming],
+    )
+    .await?;
+    let rows = t
+        .query(
+            "SELECT e.digest,jsonb_build_object('resources',e.manifest->'resources')
+        FROM edition e JOIN (SELECT DISTINCT package FROM cloud_run WHERE dream=$1) r
+        ON r.package=e.digest WHERE e.dream_id=$1",
+            &[&app],
+        )
+        .await?;
+    for row in rows {
+        if !reviews::compatible(&row.get(1), manifest) {
+            t.execute(
+                "DELETE FROM cloud_run WHERE dream=$1 AND package=$2",
+                &[&app, &row.get::<_, String>(0)],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
 pub(crate) async fn preferences(
     t: &Transaction<'_>,
     uid: Uuid,
@@ -235,6 +266,11 @@ pub(crate) async fn preferences(
         .await?;
         t.execute("DELETE FROM cloud_run_preference p USING cloud_run r WHERE p.run=r.id AND r.actor=$1 AND p.object_id=$2",&[&uid,&object]).await?;
         t.execute("DELETE FROM cloud_prompt p USING cloud_run r WHERE p.run=r.id AND r.actor=$1 AND p.object_id=$2",&[&uid,&object]).await?;
+        t.execute(
+            "DELETE FROM managed_subscription WHERE actor=$1 AND private_object=$2",
+            &[&uid, &object],
+        )
+        .await?;
         return Ok(json!({"cleared":true}));
     }
     let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated)
@@ -258,16 +294,9 @@ pub(crate) async fn run(
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
     let package = text(data, "digest")?;
-    let active: bool = t
-        .query_one(
-            "SELECT current_digest=$2 FROM dream WHERE id=$1",
-            &[&app, &package],
-        )
-        .await?
-        .get(0);
-    if !active {
-        return Err(CHANGED);
-    }
+    // hotel::run has locked and verified the exact package, its active
+    // deadline, schema and privacy compatibility. A compatible earlier
+    // edition can also lazily start its first cloud read after publication.
     let session = sess.operation;
     t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&session,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
     let login_allowed = login_allowed && auth["visit"] == session;
@@ -467,7 +496,24 @@ pub(crate) async fn run(
         )
         .await?
     } else {
-        records::authorized(t, uid, app, epoch, m, data).await?
+        // Scope private cursors here, after the reminder decision, so the
+        // caller cannot probe an old private subscription while pending.
+        let private = db["classification"] == "private";
+        let poll = op["kind"] == "poll";
+        if private && poll {
+            t.query_opt("SELECT 1 FROM managed_subscription WHERE cursor_id=$1 AND private_run=$2 AND private_object=$3 AND actor=$4 AND dream=$5 FOR UPDATE",
+                &[&id(op,"cursor")?, &run, &object, &uid, &app]).await?
+                .ok_or(Fault(409,"SUBSCRIPTION_RESET"))?;
+        }
+        let result = records::authorized(t, uid, app, epoch, m, data).await?;
+        if private && (poll || op["kind"] == "subscribe") {
+            let count=t.execute("UPDATE managed_subscription SET private_run=$1,private_object=$2 WHERE cursor_id=$3 AND actor=$4 AND dream=$5 AND private_run IS NULL",
+                &[&run,&object,&id(&result,"cursor")?,&uid,&app]).await?;
+            if count != 1 {
+                return Err(CHANGED);
+            }
+        }
+        result
     };
     Ok(json!({"state":"approved","value":result}))
 }
@@ -481,17 +527,26 @@ pub(crate) async fn gateway(t: &Transaction<'_>, payload: &Value, signature: &st
         return Err(EXPIRED);
     }
     let prompt = id(payload, "id")?;
-    let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.transport,p.display,o.dream FROM cloud_prompt p
+    let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.transport,p.display,o.dream,
+       jsonb_build_object('resources',e.manifest->'resources'),jsonb_build_object('resources',live.manifest->'resources')
+       FROM cloud_prompt p
        JOIN cloud_run r ON p.run=r.id JOIN cloud_object o ON p.object_id=o.object_id
        JOIN cloud_login l ON l.operation=r.operation AND l.actor=r.actor AND NOT l.ended AND l.expires>clock_timestamp()
-       JOIN dream d ON d.id=o.dream AND d.current_digest=r.package
+       JOIN dream d ON d.id=o.dream AND d.id=r.dream
+       JOIN edition live ON live.dream_id=d.id AND live.digest=d.current_digest
        JOIN traveler a ON a.id=r.actor AND a.enabled
-       JOIN edition e ON e.dream_id=d.id AND e.digest=r.package AND NOT e.revoked
+       JOIN edition e ON e.dream_id=d.id AND e.digest=r.package AND e.sdk=5 AND NOT e.revoked
+       AND (e.until_time IS NULL OR e.until_time>clock_timestamp())
+       JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
+       AND b.published AND b.status='verified'
        JOIN grants_v2 g ON g.traveler_id=r.actor AND g.dream_id=r.dream AND g.cap='open'
        CROSS JOIN hotel_instance h
        WHERE p.id=$1 AND p.choice IS NULL AND p.revision=o.revision AND p.login_revision=h.login_revision AND p.mode=ANY(h.login_modes)
        AND p.expires>clock_timestamp() AND r.expires>clock_timestamp() AND r.epoch=h.epoch
-       FOR UPDATE OF p",&[&prompt]).await?.ok_or(EXPIRED)?;
+       FOR SHARE OF d,e FOR UPDATE OF p",&[&prompt]).await?.ok_or(EXPIRED)?;
+    if !reviews::compatible(&row.get(6), &row.get(7)) {
+        return Err(EXPIRED);
+    }
     let actor: Uuid = row.get(0);
     let operation: String = row.get(1);
     let mode: String = row.get(2);

@@ -28,7 +28,10 @@ export type ForgeDecision =
   | { status: "approved"; scope: "until"; until: number }
   | { status: "rejected" | "revoked" };
 export type ForgePolicy = ForgeStamp & { enabled: true; mode: ForgeMode; requests: ForgeRequest[] };
-export type ForgeState = ForgePolicy | { enabled: false; requests: [] };
+export type ForgeState = (ForgePolicy | { enabled: false; requests: [] }) & {
+  publicGitOrigin?: string;
+  gitSupported?: boolean;
+};
 export function forge(call: Transport) {
   return {
     state: () => call<ForgeState>("forgeState"),

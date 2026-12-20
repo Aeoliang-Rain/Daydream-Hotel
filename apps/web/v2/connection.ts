@@ -68,6 +68,27 @@ export async function notificationStream(signal: AbortSignal) {
     throw Error("PUSH_DISABLED");
   return res.body;
 }
+export async function sendPlayback(dream: string, grant: string, pcm: ArrayBuffer) {
+  const expected = nativeContext;
+  const trusted = await session;
+  if (!trusted || !windowsClient || !expected || nativeContext !== expected)
+    throw Error("ACCOUNT_CHANGED");
+  const res = await fetch("./client/audio", {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-Daydream": "4",
+      "X-Native-Session": trusted.session,
+      "X-Daydream-Context": expected,
+      "X-Dream-Id": dream,
+      "X-Dream-Output": grant,
+    },
+    body: pcm,
+  });
+  if (!res.ok || nativeContext !== expected || !(await res.json()).playing)
+    throw Error("OUTPUT_UNAVAILABLE");
+}
 export async function post(
   path: string,
   data?: unknown,

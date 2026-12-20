@@ -95,17 +95,7 @@ impl Running {
         let operation = &v["operation"];
         let object = canonical_uuid(operation, "object")?.to_string();
         let app = Uuid::parse_str(text(v, "dream")?).map_err(|_| DENIED)?;
-        let key = digest(
-            &serde_json::to_vec(&json!([
-                "local-objects/1",
-                app.to_string(),
-                resource["id"],
-                resource["kind"],
-                resource["classification"],
-                resource["encrypted"]
-            ]))
-            .map_err(|_| INVALID)?,
-        );
+        let key = storage_key(&app.to_string(), resource)?;
         let store = self.objects.as_ref().ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
         let (rev, mut saved) = store.read(&key)?;
         let entries = saved.as_object_mut().ok_or("INVALID_LOCAL_DATA")?;
@@ -146,6 +136,91 @@ fn canonical_uuid(v: &Value, name: &str) -> Result<Uuid> {
         return Err(DENIED);
     }
     Ok(id)
+}
+
+// Only the trusted native automation broker can construct this request.
+// Never use the active frontend's channel or borrow its disclosure decisions.
+#[allow(dead_code)]
+impl Sessions {
+    pub(crate) fn object_sources(&self, binding: &Value) -> Result<Value> {
+        let map = self.0.lock().map_err(|_| CLOSED)?;
+        let r = map
+            .get(text(binding, "dream")?)
+            .ok_or(CLOSED)?
+            .lock()
+            .map_err(|_| CLOSED)?;
+        if binding["digest"] != r.hash || binding["epoch"] != r.epoch || r.objects.is_none() {
+            return Err(CLOSED);
+        }
+        let sources: Vec<_> = r.package["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row["location"] == "local"
+                    && row["access"] == "owner"
+                    && row["encrypted"] == false
+                    && matches!(row["kind"].as_str(), Some("database" | "folder"))
+                    && matches!(row["classification"].as_str(), Some("ordinary" | "private"))
+                    && row["id"] != r.package["requirements"]["localState"]
+            })
+            .collect();
+        Ok(json!({"session":r.session,"resources":sources}))
+    }
+
+    pub(crate) async fn object_result(
+        &self,
+        scope: Value,
+        valid: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Value> {
+        let runs = self.clone();
+        let permit = slot().await?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            let app = canonical_uuid(&scope, "dream")?.to_string();
+            let resource = &scope["resource"];
+            let object = canonical_uuid(&scope, "object")?.to_string();
+            let map = runs.0.lock().map_err(|_| CLOSED)?;
+            let r = map.get(&app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+            r.check(&scope)?;
+            if !valid()
+                || resource["encrypted"] != false
+                || resource["location"] != "local"
+                || resource["access"] != "owner"
+                || r.package["requirements"]["localState"] == resource["id"]
+                || !r.package["resources"]
+                    .as_array()
+                    .is_some_and(|items| items.contains(resource))
+            {
+                return Err(DENIED);
+            }
+            let (_, records) = r
+                .objects
+                .as_ref()
+                .ok_or(CLOSED)?
+                .read(&storage_key(&app, resource)?)?;
+            let row = records.get(&object).ok_or("NOT_FOUND")?;
+            if !valid() {
+                return Err(CLOSED);
+            }
+            Ok(row.clone())
+        })
+        .await
+        .map_err(|_| CLOSED)?
+    }
+}
+fn storage_key(app: &str, resource: &Value) -> Result<String> {
+    Ok(digest(
+        &serde_json::to_vec(&json!([
+            "local-objects/1",
+            app,
+            resource["id"],
+            resource["kind"],
+            resource["classification"],
+            resource["encrypted"]
+        ]))
+        .map_err(|_| INVALID)?,
+    ))
 }
 
 #[cfg(test)]

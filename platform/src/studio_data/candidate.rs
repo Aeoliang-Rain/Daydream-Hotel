@@ -189,7 +189,7 @@ pub(super) async fn apply(
     a: &Access,
     task: Task,
     v: &Value,
-    forge: Option<&forge::Entry>,
+    publication: &builder::Publication,
 ) -> Res<Value> {
     let apply = v["op"] == "activate";
     if apply && id(v, "confirmDream")? != a.app {
@@ -360,7 +360,7 @@ pub(super) async fn apply(
                 t,
                 a.actor,
                 &json!({"dream":a.app,"base":a.current,"digest":h,"policy":"force"}),
-                forge,
+                publication,
                 true,
             )
             .await?;

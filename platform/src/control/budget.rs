@@ -9,6 +9,8 @@ pub(crate) struct Runtime {
     pub records_per_minute: Option<i32>,
     pub functions_per_minute: Option<i32>,
     pub upload_bytes: Option<i32>,
+    pub location_interval_ms: Option<i32>,
+    pub clipboard_bytes: Option<i32>,
     pub connections: Option<i32>,
     pub streams: Option<i32>,
     pub traffic: Option<i32>,
@@ -21,6 +23,8 @@ impl Runtime {
             (self.records_per_minute, 0, 10_000_000),
             (self.functions_per_minute, 0, 10_000_000),
             (self.upload_bytes, 0, 1_073_741_824),
+            (self.location_interval_ms, 1000, 600_000),
+            (self.clipboard_bytes, 0, 8_388_608),
             (self.connections, 0, 4096),
             (self.streams, 0, 4096),
             (self.traffic, 0, 1_073_741_824),
@@ -47,25 +51,25 @@ pub(super) async fn set(
     } else {
         let b: Runtime = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
         b.validate()?;
-        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,connections,streams,traffic)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
+        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,connections,streams,traffic,clipboard_bytes,location_interval_ms)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
             interval_ms=excluded.interval_ms,records_per_minute=excluded.records_per_minute,
             functions_per_minute=excluded.functions_per_minute,upload_bytes=excluded.upload_bytes,
-            connections=excluded.connections,streams=excluded.streams,traffic=excluded.traffic",
-            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes,&b.connections,&b.streams,&b.traffic]).await?;
+            connections=excluded.connections,streams=excluded.streams,traffic=excluded.traffic,clipboard_bytes=excluded.clipboard_bytes,location_interval_ms=excluded.location_interval_ms",
+            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes,&b.connections,&b.streams,&b.traffic,&b.clipboard_bytes,&b.location_interval_ms]).await?;
     }
     Ok(json!({"scope":level,"target":who,"runtime":value}))
 }
 pub(super) async fn read(t: &Transaction<'_>, scope: Option<Uuid>, result: &mut Value) -> Res<()> {
     result["budgets"]=list(t.query("SELECT jsonb_build_object('scope',scope,'target',target,'runtime',
          jsonb_build_object('subscriptions',subscriptions,'intervalMs',interval_ms,'recordsPerMinute',records_per_minute,
-          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes,'connections',connections,'streams',streams,'traffic',traffic))
+          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes,'connections',connections,'streams',streams,'traffic',traffic,'clipboardBytes',clipboard_bytes,'locationIntervalMs',location_interval_ms))
         FROM sdk_budget WHERE ($1::uuid IS NULL AND scope<>'member') OR
          (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$1 AND member=target))
         ORDER BY scope,target LIMIT 1000",&[&scope]).await?);
     Ok(())
 }
-const BUDGET:&str="SELECT DISTINCT ON(scope) scope,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes FROM sdk_budget
+const BUDGET:&str="SELECT DISTINCT ON(scope) scope,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,clipboard_bytes,location_interval_ms FROM sdk_budget
     WHERE(scope='person' AND (target IS NULL OR target=$1))
        OR(scope='dream' AND (target IS NULL OR target=$2))
        OR(scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
@@ -86,6 +90,12 @@ pub(crate) async fn runtime(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<R
         b.records_per_minute = min(b.records_per_minute, r.get(3));
         b.functions_per_minute = min(b.functions_per_minute, r.get(4));
         b.upload_bytes = min(b.upload_bytes, r.get(5));
+        b.clipboard_bytes = min(b.clipboard_bytes, r.get(6));
+        b.location_interval_ms = b
+            .location_interval_ms
+            .into_iter()
+            .chain(r.get::<_, Option<i32>>(7))
+            .max();
     }
     Ok(b)
 }
@@ -253,7 +263,7 @@ async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool>
 pub(super) async fn snapshot(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<Value> {
     let sql=format!("WITH scoped AS ({BUDGET}), caps AS (
       SELECT * FROM scoped UNION ALL SELECT 'member',m.subscriptions,m.interval_ms,m.per_minute,
-      CASE WHEN f.enabled THEN f.per_minute ELSE 0 END,1073741824 FROM managed_policy m CROSS JOIN function_policy f
+      CASE WHEN f.enabled THEN f.per_minute ELSE 0 END,1073741824,8388608,1000 FROM managed_policy m CROSS JOIN function_policy f
     ), budget AS (
       SELECT c.*,
         CASE WHEN subscriptions IS NOT NULL THEN subscriptions-(SELECT count(*) FROM managed_subscription
@@ -270,7 +280,7 @@ pub(super) async fn snapshot(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<
       'subscriptions', min(subscriptions),'remainingSubscriptions',greatest(0,min(rem_subscriptions)),
       'recordsPerMinute',min(records_per_minute),'remainingRecordUnits',greatest(0,min(rem_records)),
       'functionsPerMinute',min(functions_per_minute),'remainingFunctions',greatest(0,min(rem_functions)),
-      'intervalMs',max(interval_ms),'uploadBytes',min(upload_bytes)
+      'intervalMs',max(interval_ms),'uploadBytes',min(upload_bytes),'clipboardBytes',min(clipboard_bytes),'locationIntervalMs',max(location_interval_ms)
     ) FROM budget");
     Ok(t.query_one(&sql, &[&user, &app]).await?.get(0))
 }

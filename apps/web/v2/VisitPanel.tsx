@@ -48,6 +48,8 @@ export function VisitPanel({ account }: { account: Account }) {
     setBusy(true);
     setChoices(undefined);
     try {
+      if (scope === "device" || scope === "all")
+        window.dispatchEvent(new Event("hotel-device-revoked"));
       await rpc("closeLoginChoice", { scope });
     } catch {
       setProblem(true);

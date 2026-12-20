@@ -56,8 +56,14 @@ impl Choices {
     pub(super) fn allows_private(&self) -> bool {
         self.privacy
     }
+    /// Only for the app prompt of an already permitted, foreground request.
+    /// A system grant, the active user gesture and capability policy are
+    /// independent checks. No permission is transferred to another agent.
+    pub(super) fn allows_device(&self) -> bool {
+        self.pending.is_none() && self.device && !self.denied[1]
+    }
     pub(super) fn status(&self, cloud: bool) -> Value {
-        json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.device,
+        json!({"cloudPrivacy":cloud,"localPrivacy":self.privacy,"device":self.allows_device(),
           "pending":self.pending.is_some_and(|(_,until)|until>Instant::now())})
     }
 }
@@ -384,15 +390,17 @@ mod tests {
             for bits in 0..4 {
                 let mut c = Choices::interactive();
                 let id = c.begin().unwrap();
+                assert!(!c.allows_device());
                 assert!(c.begin().is_none());
                 c.finish(id, bits);
                 assert_eq!(
                     c.status(cloud),
                     json!({"cloudPrivacy":cloud,"localPrivacy":bits&1==1,"device":bits&2==2,"pending":false})
                 );
+                assert_eq!(c.allows_device(), bits & 2 == 2);
                 c.close("device");
                 c.finish(id, 3);
-                assert!(!c.device);
+                assert!(!c.allows_device());
                 assert_eq!(c.privacy, bits & 1 == 1);
                 c.close("all");
                 assert!(!c.privacy && !c.device);

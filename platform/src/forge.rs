@@ -1,5 +1,6 @@
 //! Optional loopback Forgejo upstream. Pin each repository by service, numeric
 //! ID and canonical path. Read credentials are assigned to one hotel subject.
+pub(crate) mod git;
 use super::*;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::{Client, header};
@@ -14,6 +15,7 @@ pub(crate) struct Forge {
     service: Uuid,
     base: String,
     vault: Option<PathBuf>,
+    git_users: Option<PathBuf>,
     client: Client,
 }
 #[derive(Deserialize)]
@@ -106,6 +108,7 @@ impl Forge {
     ) -> Res<Option<Self>> {
         let Some(value) = env::var_os("FORGEJO_ENDPOINT") else {
             if env::var_os("FORGEJO_SERVICE_ID").is_some()
+                || env::var_os("FORGEJO_GIT_USERS").is_some()
                 || env::var_os("FORGEJO_READERS").is_some()
             {
                 return Err(invalid());
@@ -120,7 +123,9 @@ impl Forge {
             return Err(invalid());
         }
         let vault = env::var_os("FORGEJO_READERS").map(PathBuf::from);
-        if let Some(p) = &vault {
+        let git_users = env::var_os("FORGEJO_GIT_USERS").map(PathBuf::from);
+        if git_users.is_some() && git_users == vault {return Err(invalid())}
+        for p in vault.iter().chain(git_users.iter()) {
             if !p.is_absolute() || !p.is_dir() || p.is_symlink() {
                 return Err(invalid());
             }
@@ -147,6 +152,7 @@ impl Forge {
             service,
             base,
             vault,
+            git_users,
             client,
         }))
     }
@@ -513,7 +519,7 @@ impl Forge {
           ORDER BY p.generation DESC,(p.status='pending') DESC,p.requested DESC LIMIT 200",
           &[&instance,&self.service,&owner,&generation]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>();
         Ok(
-            json!({"enabled":true,"service":self.service,"mode":mode,"generation":generation,"requests":items}),
+            json!({"enabled":true,"gitSupported":self.git_users.is_some(),"service":self.service,"mode":mode,"generation":generation,"requests":items}),
         )
     }
     pub(crate) async fn change(

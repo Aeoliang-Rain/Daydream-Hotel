@@ -28,6 +28,18 @@ public final class HotelActivity extends Activity {
     private static native String start(String root, String product);
     private static native void stop();
     private WebView browser;
+    private LocationPermission location;
+    boolean activeHotel(WebView page) {
+        return owner == this && foreground && page == browser && !isFinishing() && !isDestroyed();
+    }
+    boolean trustedCapture(PermissionRequest request) {
+        return location != null && location.trusted(request.getOrigin().toString());
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == CaptureConsent.REQUEST) CaptureConsent.finish(this, permissions, results);
+        if (location != null && code == LocationPermission.REQUEST) location.finishRequest();
+    }
     // Keep asset replacement, Keystore access and native runtime startup off
     // the UI thread. Serialize teardown with startup across Activity recreation.
     private static final java.util.concurrent.Executor kernel =
@@ -357,6 +369,11 @@ public final class HotelActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        if ("traveler".equals(BuildConfig.PRODUCT)) {
+            s.setGeolocationEnabled(true);
+            location = new LocationPermission(this, browser, entry);
+            browser.setWebChromeClient(location);
+        }
         browser.setWebViewClient(new WebViewClient(){
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req){
                 Uri u=req.getUrl();
@@ -385,11 +402,21 @@ public final class HotelActivity extends Activity {
         setContentView(browser);
         browser.loadUrl(url);
     }
+    @Override protected void onStop(){
+        CaptureConsent.pause(this);
+        if (location != null) {
+            location.cancel();
+            browser.evaluateJavascript("window.dispatchEvent(new Event('hotel-stop-location'))", null);
+        }
+        super.onStop();
+    }
     @Override protected void onDestroy(){
+        CaptureConsent.release(this);
         if(owner==this) {
             owner=null;
             kernel.execute(HotelActivity::stop);
         }
+        if(location!=null) location.cancel();
         if(browser!=null){browser.stopLoading();browser.destroy();}
         super.onDestroy();
     }

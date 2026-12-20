@@ -17,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { exerciseFiles } from "./check-files.mjs";
 import { testPort } from "./transfer/test-port.mjs";
+import { fixtureSource, sourceFixture } from "./verify-source.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
@@ -56,6 +57,7 @@ let pushGateway;
 const hotel = `http://127.0.0.1:${preview ? 48541 : await isolatedPort()}`;
 const issuer = `http://127.0.0.1:${preview ? 48542 : await isolatedPort()}`;
 const db = new pg.Client({ connectionString: dbUrl });
+const registry = await sourceFixture(db);
 const instance = uuid();
 const keys = Object.fromEntries(
   ["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
@@ -238,6 +240,7 @@ try {
     hotel,
     {
       ...files,
+      PUBLIC_GIT_ORIGIN: registry.origin,
       ...connectors?.env,
       ...pushGateway?.config(connectors),
       DATABASE_URL: url.href,
@@ -249,6 +252,7 @@ try {
     },
     "/ready",
   );
+  await registry.setup();
   await db.query(
     "insert into traveler(subject,name,operator,creator) values ('alice','旅者',true,true),('bob','Bob',false,false)",
   );
@@ -266,7 +270,7 @@ try {
       summary: "阅读",
       category: "书籍",
       title: "书库",
-      source: "https://github.com/example/book",
+      source: fixtureSource(db, "book"),
     },
     "studio",
   );
@@ -290,13 +294,26 @@ try {
   const signature = sign(
     null,
     Buffer.from(
-      ["ddh-library-v1", instance, dream, revision, "https://github.com/example/book", digest].join(
-        "\n",
-      ),
+      ["ddh-library-v1", instance, dream, revision, fixtureSource(db, "book"), digest].join("\n"),
     ),
     builder.privateKey,
   );
   await db.query("update edition set signature=$1 where dream_id=$2", [signature, dream]);
+  assert.equal((await rpc("forgeState", {}, "studio")).publicGitOrigin, registry.origin);
+  for (const [mode, expected] of [
+    ["hidden", 502],
+    ["redirect", 502],
+    ["oversize", 400],
+    ["changed", 409],
+  ]) {
+    registry.serve(mode);
+    await rpc("publish", { dream, digest, policy: "compatible" }, "studio", expected);
+    assert.equal((await rpc("catalog")).length, 0);
+  }
+  registry.serve();
+  console.log(
+    "Public source unavailable, redirected, oversized and changed all stopped publication",
+  );
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
   assert.equal((await rpc("catalog")).length, 1);
   await rpc("favorites", { ids: [dream], revision: 0 });
@@ -559,12 +576,12 @@ try {
     const pkg = read("dream.json");
     const sum = read("dream.lock.json").packageManifestDigest;
     const source = points
-      ? "https://github.com/example/rewards"
+      ? fixtureSource(db, "rewards")
       : notes
-        ? "https://github.com/example/field-notes"
+        ? fixtureSource(db, "field-notes")
         : radio
-          ? "https://github.com/example/radio"
-          : "https://github.com/example/standalone-manual";
+          ? fixtureSource(db, "radio")
+          : fixtureSource(db, "standalone-manual");
     const revision = points
       ? "a4".repeat(32)
       : notes
@@ -615,6 +632,12 @@ try {
     await verifyNetwork({ rpc, db, builder, instance });
     const { verifyPush } = await import("./verify-push.mjs");
     await verifyPush({ rpc, db, builder, instance, pushGateway });
+    const { verifyClipboard } = await import("./verify-clipboard.mjs");
+    await verifyClipboard({ rpc, db, builder, instance });
+    const { verifyLocation } = await import("./verify-location.mjs");
+    await verifyLocation({ rpc, db, builder, instance });
+    const { verifyCapture } = await import("./verify-capture.mjs");
+    await verifyCapture({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");
@@ -770,7 +793,7 @@ try {
     await rpc("revoke", { dream, cap: "open" });
     // A distinct, signed package exercises tabs, docking and independent state
     // in the same preview as the single-book fixture above.
-    const source = "https://github.com/example/almanac";
+    const source = fixtureSource(db, "almanac");
     const { id: almanac } = await rpc(
       "create",
       {
@@ -895,6 +918,8 @@ try {
         body: JSON.stringify(data),
       });
     }
+    const { verifyEditions } = await import("./verify-editions.mjs");
+    await verifyEditions({ db, rpc, builder, instance, app, alice, session, send });
     const { verifyPushStream } = await import("./verify-push.mjs");
     await verifyPushStream({ db, alice, session, send });
     const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
@@ -1059,6 +1084,7 @@ try {
     );
   }
 } finally {
+  registry.close();
   connectors?.close();
   if (vite) await vite.close();
   for (const child of children.reverse())

@@ -33,12 +33,15 @@ const tools = [
   ],
   [
     "invoke",
-    "Call one approved action or public view operation. Use a new request UUID. Never automatically replay an uncertain result.",
+    "Call one approved action, scoped object query or public view operation. For an object send exactly the selection from discover. Wait for the traveler to review any privacy prompt. Use a new request UUID. Never automatically replay an uncertain result.",
     schema(
       {
         request: idType,
         dream: idType,
-        kind: { type: "string", enum: ["invoke", "open", "read", "control", "visual", "point"] },
+        kind: {
+          type: "string",
+          enum: ["invoke", "open", "read", "control", "visual", "point", "object"],
+        },
         input: { type: "object" },
         name: { type: "string" },
         version: { type: "integer", minimum: 1 },

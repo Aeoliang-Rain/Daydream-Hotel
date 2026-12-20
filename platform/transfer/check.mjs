@@ -162,7 +162,7 @@ const using = async (baseUrl, name, empty) => {
       }
       if (empty)
         await db.query(
-          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy",
+          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy; DELETE FROM push_channel",
         );
     } else if (services) {
       await tables(db, scope, empty);
@@ -232,6 +232,43 @@ async function seed(db, store, builder) {
   ).rows[0].id;
   await db.query("INSERT INTO build_source VALUES ($1,$2,$3)", [job, hash(raw), raw]);
   await db.query("UPDATE dream SET current_digest=$1", [sum]);
+  // A live visit and per-run choices are transient. A saved object choice
+  // may travel in the backup but must never apply in a new epoch.
+  const operation = hash(uuid());
+  const run = uuid();
+  const objectId = uuid();
+  await db.query("INSERT INTO app_member(dream,account) VALUES($1,$2) ON CONFLICT DO NOTHING", [
+    dream,
+    actor,
+  ]);
+  await db.query(
+    "INSERT INTO cloud_login(operation,actor,bound,expires) VALUES($1,$2,$3,now()+interval '1 hour')",
+    [operation, actor, hash(uuid())],
+  );
+  await db.query(
+    "INSERT INTO cloud_run(id,actor,dream,package,source,operation,epoch,expires) VALUES($1,$2,$3,$4,'main',$5,1,now()+interval '1 hour')",
+    [run, actor, dream, sum, operation],
+  );
+  await db.query(
+    "INSERT INTO cloud_object(dream,resource,kind,object_id,declaration,revision,encrypted) VALUES($1,'legacyDiary','database',$2,$3,1,false)",
+    [dream, objectId, { purpose: "旅行回顾", contents: ["日记正文"], revision: 1 }],
+  );
+  await db.query(
+    "INSERT INTO managed_subscription(actor,dream,scope,generation,known,private_run,private_object) VALUES($1,$2,$3,1,'{}',$4,$5)",
+    [actor, dream, hash(uuid()), run, objectId],
+  );
+  await db.query("INSERT INTO cloud_run_preference(run,object_id,revision) VALUES($1,$2,1)", [
+    run,
+    objectId,
+  ]);
+  await db.query(
+    "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch) VALUES($1,$2,1,$3,1)",
+    [actor, objectId, hash(uuid())],
+  );
+  await db.query(
+    "INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision) VALUES($1,$2,$3,$4,'external','direct','{}',1,1)",
+    [run, uuid(), objectId, hash(uuid())],
+  );
   await db.query("INSERT INTO device_challenge VALUES ($1,$2,'{}',1,now());", [actor, uuid()]);
   await db.query("INSERT INTO restore_review VALUES ($1,'preflight','obsolete',now())", [actor]);
   const original = object(store, randomBytes(1024));
@@ -651,7 +688,13 @@ async function takeover(dest, builder, oldPoints) {
       if ((await fetch(`http://${bind}/ready`).catch(() => null))?.ok) break;
       await pause(100);
     }
-    assert.equal((await call("me")).id, actor);
+    const restoredActor = await call("me");
+    assert.equal(restoredActor.id, actor);
+    assert.deepEqual(restoredActor.loginChoices, {
+      cloudPrivacy: false,
+      localPrivacy: false,
+      device: false,
+    });
     for (const point of oldPoints) {
       const result = await call("verifyPoint", { point });
       assert.equal(result.valid, true);
@@ -908,6 +951,31 @@ try {
   assert.equal((await dest.hotel.query("SELECT * FROM checkpoint_mirror")).rowCount, 5);
   assert.equal((await dest.hotel.query("SELECT * FROM device_challenge")).rowCount, 0);
   assert.equal((await dest.hotel.query("SELECT * FROM restore_review")).rowCount, 0);
+  for (const name of [
+    "cloud_login",
+    "cloud_run",
+    "cloud_prompt",
+    "cloud_run_preference",
+    "managed_subscription",
+  ]) {
+    assert.equal((await dest.hotel.query(`SELECT 1 FROM ${name}`)).rowCount, 0);
+  }
+  assert.equal(
+    (await dest.hotel.query("SELECT 1 FROM cloud_preference WHERE actor=$1 AND epoch=1", [actor]))
+      .rowCount,
+    1,
+  );
+  assert.equal(
+    (
+      await dest.hotel.query(
+        "SELECT 1 FROM cloud_preference p JOIN hotel_instance h ON p.epoch=h.epoch",
+      )
+    ).rowCount,
+    0,
+  );
+  console.log(
+    "Restored privacy: discarded visits, prompts, active choices and subscriptions. Old object consent fenced by epoch",
+  );
   assert.equal((await dest.rauthy.query("SELECT * FROM sessions")).rowCount, 0);
   if (services) await verifyProfiles(work, dest, quarantine);
   else assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);

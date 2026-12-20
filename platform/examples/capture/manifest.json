@@ -1,0 +1,49 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "entry": "frontend/main.ts",
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {}
+    }
+  },
+  "actions": [],
+  "resources": [],
+  "requirements": {
+    "platforms": ["windows", "android", "web"],
+    "devices": ["desktop", "phone", "tablet"],
+    "windows": ["fullscreen", "split", "window"],
+    "inputAny": ["touch", "pointer", "pen"],
+    "orientation": ["portrait", "landscape"],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": []
+  },
+  "capture": [
+    {
+      "layer": "main",
+      "device": "microphone",
+      "background": true,
+      "purpose": "验证媒体片段计数和会话结束，不保存采集内容"
+    },
+    {
+      "layer": "main",
+      "device": "camera",
+      "background": true,
+      "purpose": "验证媒体片段计数和会话结束，不保存采集内容"
+    },
+    {
+      "layer": "main",
+      "device": "screen",
+      "background": true,
+      "purpose": "验证媒体片段计数和会话结束，不保存采集内容"
+    }
+  ]
+}

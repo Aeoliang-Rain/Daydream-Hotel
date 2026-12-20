@@ -78,6 +78,49 @@ test("assemble both frontends and a Rust module, verify every body and the lock"
   await assert.rejects(verifyProgram(pkg, report.packageManifestDigest), /LAYER_DIGEST_MISMATCH/);
 });
 
+test("relay keeps device notes out of hotel calls and binds both modules to one package", async () => {
+  const dir = fileURLToPath(new URL("../examples/relay/", import.meta.url));
+  const { pkg, report } = await compileProject(dir, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${dir}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
+  for (const [name, source] of [
+    ["notebook", "notes/local/notes.wasm"],
+    ["issuer", "points/cloud/points.wasm"],
+  ]) {
+    const original = readFileSync(new URL(`../examples/${source}`, import.meta.url));
+    assert.equal(pkg.layers[name].body, original.toString("base64url"));
+  }
+  const digest = report.packageManifestDigest;
+  await assert.rejects(verifyProgram(pkg, digest), /INVALID_PACKAGE/);
+  const { body: _body, ...descriptor } = pkg.layers.issuer;
+  pkg.layers.issuer = descriptor;
+  await verifyProgram(pkg, digest);
+  pkg.layers.issuer.sha256 = pkg.layers.notebook.sha256;
+  await assert.rejects(verifyProgram(pkg, digest), /PACKAGE_DIGEST_MISMATCH/);
+
+  const brief = await import("../examples/relay/frontend/brief.ts");
+  assert.deepEqual(pkg.layers.brief.allow, ["notes.list", "points.claim"]);
+  const viewState = { lines: ["yesterday", "today"] };
+  assert.equal(brief.connect().call.name, "notes.list");
+  assert.equal(brief.interact("claim", viewState).call.name, "points.claim");
+  assert.equal(brief.interact("save", viewState).call, undefined);
+  assert.match(brief.view(viewState).text, /today/);
+  assert.doesNotMatch(brief.view(viewState).text, /yesterday/);
+  const ui = await import("../examples/relay/frontend/main.ts");
+  assert.equal(ui.connect().call.name, "notes.list");
+  const note = "local note";
+  const state = { lines: [note], revision: 7, notice: "" };
+  const { call } = ui.interact("claim", state, {}, "unsaved draft");
+  assert.deepEqual(call, { name: "points.claim", version: 1, input: {} });
+  const stamp = { day: "2026-01-02", balance: 20, amount: 10, awarded: true };
+  const after = ui.receive({ name: call.name, value: stamp }, state).state;
+  assert.deepEqual(after, { ...state, stamp });
+  assert.equal(ui.view(after).input.revision, 7);
+  assert.deepEqual(ui.interact("remove-0", after).call.input, { index: 0, revision: 7 });
+  const next = { name: "notes.remove", revision: 8, value: { lines: [], notice: "" } };
+  assert.deepEqual(ui.receive(next, after).state, { ...next.value, revision: 8, stamp });
+});
+
 test("reject undeclared imports, indirect role crossing, opaque privacy and inconsistent lock", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "daydream-compiler-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -204,4 +247,63 @@ test("approved peers reuse the same signed player action and cannot declare a fo
   assert.equal(validPeerManifest(conductor), false);
   radio.layers.player.imports = ["report.show"];
   assert.equal(validPeerManifest(radio), false);
+});
+
+test("privacy declarations checked during both compilation and verification of imported packages", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "daydream-scope-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "frontend"));
+  const put = (name, value) =>
+    writeFileSync(join(root, name), typeof value === "string" ? value : JSON.stringify(value));
+  put("frontend/main.ts", "export function view(){return {title:'test',text:'',actions:[]}}");
+  const m = read("manifest.json");
+  m.entries.main.entry = "frontend/main.ts";
+  const purpose = "查阅独立日记";
+  const valid = { revision: 1, purpose, contents: ["日记正文", "填写日期"] };
+  for (const location of ["cloud", "local"])
+    for (const kind of ["database", "folder"]) {
+      const resource = {
+        location,
+        kind,
+        classification: "ordinary",
+        access: "owner",
+        id: "diary",
+        label: "旅行日记",
+        encrypted: false,
+      };
+      m.resources = [resource];
+      put("manifest.json", m);
+      await compileProject(root, web("esbuild"));
+      resource.classification = "private";
+      for (const privacy of [
+        undefined,
+        { purpose, revision: 1 },
+        ...[
+          "",
+          "  ",
+          "用户信息",
+          "私人数据",
+          "???",
+          "用于优化体验",
+          "owner_email",
+          "sample@demo.invalid",
+          "1234567890",
+        ].map((x) => ({ ...valid, contents: [x] })),
+      ]) {
+        resource.privacy = privacy;
+        put("manifest.json", m);
+        await assert.rejects(compileProject(root, web("esbuild")), /PRIVACY_DESCRIPTION_REQUIRED/);
+        const pkg = read("dream.json");
+        pkg.resources = m.resources;
+        put("dream.json", pkg);
+        put("dream.lock.json", read("dream.lock.json"));
+        assert.throws(() => verifyProject(root), /PRIVACY_DESCRIPTION_REQUIRED/);
+        await assert.rejects(verifyProgram(pkg, "unused"), /PRIVACY_DESCRIPTION_REQUIRED/);
+      }
+      resource.privacy = valid;
+      put("manifest.json", m);
+      const { pkg, report } = await compileProject(root, web("esbuild"));
+      await verifyProgram(pkg, report.packageManifestDigest);
+      assert.deepEqual(pkg.resources[0].privacy, valid);
+    }
 });

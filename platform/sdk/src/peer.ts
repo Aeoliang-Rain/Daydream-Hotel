@@ -45,6 +45,9 @@ export function validPeerManifest(p: import("./program.js").Program) {
       !Object.keys(layer.requires).length &&
       !p.resources.length &&
       !p.connections?.length &&
+      !p.capture?.length &&
+      !p.location?.length &&
+      !p.clipboard?.length &&
       !p.notifications?.length
     );
   });

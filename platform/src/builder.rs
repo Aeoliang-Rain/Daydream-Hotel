@@ -93,57 +93,12 @@ pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     serde_json::to_value(m).map_err(|_| invalid())
 }
 
-fn origin(source: &str, rev: &str) -> Res<String> {
-    let url = web_url(source)?;
-    let path = url.path().trim_matches('/').trim_end_matches(".git");
-    let (repo, folder) = match path.split_once("/tree/HEAD/") {
-        None => (path, String::new()),
-        Some((name, sub)) => (name, format!("{sub}/")),
-    };
-    if url.host_str() != Some("github.com")
-        || url.port().is_some()
-        || url.scheme() != "https"
-        || repo.split('/').count() != 2
-        || !path.split('/').all(|s| {
-            !s.is_empty()
-                && s.len() <= 100
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && s != "."
-                && s != ".."
-        })
-        || !matches!(rev.len(), 40 | 64)
-        || !rev
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        return Err(Fault(400, "INVALID_SOURCE"));
-    }
-    Ok(format!(
-        "https://raw.githubusercontent.com/{repo}/{rev}/{folder}dream.json"
-    ))
-}
-pub fn validate_source(s: &str) -> Res<()> {
-    origin(s, &"0".repeat(40)).map(|_| ())
-}
-async fn fetch(http: &reqwest::Client, source: &str, revision: &str) -> Res<(Value, Vec<u8>)> {
-    let mut response = http.get(origin(source, revision)?).send().await?;
-    if response.status() != 200 {
-        return Err(Fault(502, "SOURCE_NOT_AVAILABLE"));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() + buf.len() > program::MAX {
-            return Err(invalid());
-        }
-        buf.extend_from_slice(&chunk)
-    }
-    Ok((compile(&buf)?, buf))
-}
+mod source;
+pub(crate) use source::{Publication, Sources};
 fn message(instance: Uuid, app: Uuid, revision: &str, source: &str, hash: &str) -> Vec<u8> {
     format!("ddh-library-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}").into_bytes()
 }
-fn signed_message(
+pub(crate) fn signed_message(
     m: &Value,
     instance: Uuid,
     app: Uuid,
@@ -157,7 +112,7 @@ fn signed_message(
     }
     message(instance, app, revision, source, hash)
 }
-fn validate(public: &[u8], signature: &[u8], bytes: &[u8]) -> Res<()> {
+pub(crate) fn validate(public: &[u8], signature: &[u8], bytes: &[u8]) -> Res<()> {
     UnparsedPublicKey::new(&ED25519, public)
         .verify(bytes, signature)
         .map_err(|_| Fault(409, "UNVERIFIED_BUILD"))
@@ -200,7 +155,13 @@ pub async fn verify(
     )?;
     Ok(m)
 }
-pub(crate) fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>, forge: Option<forge::Forge>) {
+pub(crate) fn start(
+    pool: Pool,
+    instance: Uuid,
+    trust: Option<&[u8]>,
+    forge: Option<forge::Forge>,
+    sources: Sources,
+) {
     let Some(path) = env::var_os("BUILDER_PRIVATE_FILE") else {
         return;
     };
@@ -211,27 +172,47 @@ pub(crate) fn start(pool: Pool, instance: Uuid, trust: Option<&[u8]>, forge: Opt
         trust,
         "pinned builder key required"
     );
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .user_agent("Daydream-Artifact-Builder/3")
-        .build()
-        .unwrap();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = next(&pool, instance, &key, &http, &forge).await {
+            if let Err(e) = next(&pool, instance, &key, &sources, &forge).await {
                 eprintln!("Build queue: {}", e.1)
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
+// The local and cloud runtime share the same ABI. Compile all backend layers
+// before signing. This checks imports, exports and resource limits without
+// executing guest instructions or holding database locks.
+async fn validate_modules(m: &Value) -> Res<()> {
+    if m["format"] != program::FORMAT {
+        return Ok(());
+    }
+    let mib = m["requirements"]["memoryMiB"].as_u64().unwrap_or_default();
+    for layer in m["layers"].as_object().ok_or_else(invalid)?.values() {
+        if layer["role"] == "frontend" {
+            continue;
+        }
+        let encoded = layer["body"].as_str().ok_or_else(invalid)?.to_owned();
+        if layer["kind"] != "wasm"
+            || !tokio::task::spawn_blocking(move || {
+                URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .is_ok_and(|bytes| device_runtime::Machine::compile(&bytes, mib).is_ok())
+            })
+            .await
+            .unwrap_or(false)
+        {
+            return Err(Fault(400, "INVALID_MODULE"));
+        }
+    }
+    Ok(())
+}
 async fn next(
     pool: &Pool,
     instance: Uuid,
     key: &Ed25519KeyPair,
-    http: &reqwest::Client,
+    sources: &Sources,
     forge: &Option<forge::Forge>,
 ) -> Res<()> {
     let db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
@@ -258,30 +239,15 @@ async fn next(
             _ => Err(Fault(403, "FORGE_DISABLED")),
         }
     } else {
-        fetch(http, &source, &rev).await
-    };
-    // Run once per build, before taking DB locks or signing. Validate
-    // exports and resource limits without executing guest instructions.
-    if let Ok((m, _)) = &fetched
-        && m["format"] == program::FORMAT
-        && let Some(layer) = m["layers"]
-            .as_object()
-            .and_then(|x| x.values().find(|l| l["role"] == "local"))
-    {
-        let encoded = layer["body"].as_str().unwrap_or_default().to_owned();
-        let mib = m["requirements"]["memoryMiB"].as_u64().unwrap_or_default();
-        let valid = layer["kind"] == "wasm"
-            && tokio::task::spawn_blocking(move || {
-                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-                URL_SAFE_NO_PAD
-                    .decode(encoded)
-                    .is_ok_and(|bytes| device_runtime::Machine::compile(&bytes, mib).is_ok())
-            })
+        sources
+            .read(&source, &rev)
             .await
-            .unwrap_or(false);
-        if !valid {
-            fetched = Err(Fault(400, "INVALID_MODULE"));
-        }
+            .and_then(|raw| Ok((compile(&raw)?, raw)))
+    };
+    if let Ok((m, _)) = &fetched
+        && let Err(error) = validate_modules(m).await
+    {
+        fetched = Err(error);
     }
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
@@ -304,10 +270,12 @@ async fn next(
             control::lock(&t, false).await?;
             if let Err(e) = control::allowed(&t, owner, None, "queue").await {
                 fetched = Err(e);
-            } else if t
-                .query_opt(
-                    "SELECT 1 FROM dream WHERE id=$1 AND owner_id=$2 AND source=$3 FOR SHARE",
-                    &[&app, &owner, &source],
+            } else if let Ok((manifest, _)) = &fetched
+                && t.query_opt(
+                    "SELECT 1 FROM dream WHERE id=$1 AND owner_id=$2 AND source=$3
+                     AND (origin IS NULL OR (origin->>'revision'=$4 AND origin->>'packageManifestDigest'=$5
+                          AND origin->>'source'=$3)) FOR SHARE",
+                    &[&app, &owner, &source, &rev, &program::package_digest(manifest)?],
                 )
                 .await?
                 .is_none()
@@ -355,6 +323,23 @@ async fn next(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn signing_checks_the_abi_of_every_executable_backend() {
+        let m = compile(include_bytes!("../examples/relay/dream.json")).unwrap();
+        validate_modules(&m).await.unwrap();
+        for name in ["notebook", "issuer"] {
+            // A valid Wasm header and matching hash do not provide the hotel ABI.
+            let header = b"\0asm\x01\0\0\0";
+            let mut bad = m.clone();
+            bad["layers"][name]["body"] = json!(URL_SAFE_NO_PAD.encode(header));
+            bad["layers"][name]["sha256"] = json!(digest(header));
+            let parsed = compile(&serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(matches!(
+                validate_modules(&parsed).await,
+                Err(Fault(400, "INVALID_MODULE"))
+            ));
+        }
+    }
     #[test]
     fn signed_protocol_four_remains_byte_compatible() {
         let f: Value =
@@ -443,12 +428,15 @@ mod tests {
             "https://github.com/a/b?q=1",
             "https://github.com/a/b/c",
         ] {
-            assert!(validate_source(repo).is_err())
+            assert!(source::raw_url(None, repo, &"0".repeat(40)).is_err())
         }
-        assert!(validate_source("https://github.com/owner/book.git").is_ok());
+        assert!(
+            source::raw_url(None, "https://github.com/owner/book.git", &"0".repeat(40)).is_ok()
+        );
         let rev = "a".repeat(64);
         assert_eq!(
-            origin(
+            source::raw_url(
+                None,
                 "https://github.com/owner/name/tree/HEAD/examples/library",
                 &rev
             )

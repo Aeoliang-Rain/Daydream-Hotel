@@ -40,15 +40,44 @@ fn check(p: &Panel) -> Result<()> {
 fn local_verify(p: &Panel, root: &Path, index: &Index) -> Result<()> {
     let blocks = root.join("blocks");
     ensure(meta(&blocks)?.is_dir(), IO)?;
-    let mut done = 0;
     let bytes = index.size();
-    for (id, n) in &index.blocks {
-        check(p)?;
-        verify_block(&blocks, id, *n)?;
-        done += *n as u64;
-        p.adjust("checking", done, bytes);
-    }
-    check(p)
+    let readers = worker_count(bytes, MAX_READERS);
+    let pending = Mutex::new(index.blocks.iter());
+    let completed = Mutex::new(0u64);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let read = || -> Result<()> {
+        while !failed.load(Ordering::Acquire) {
+            check(p)?;
+            let item = pending.lock().map_err(|_| IO)?.next();
+            let Some((id, n)) = item else {
+                break;
+            };
+            if let Err(error) = verify_block(&blocks, id, *n) {
+                failed.store(true, Ordering::Release);
+                return Err(error);
+            }
+            let mut done = completed.lock().map_err(|_| IO)?;
+            *done += *n as u64;
+            p.adjust("checking", *done, bytes);
+        }
+        check(p)
+    };
+    // Keep the preflight barrier before PUT /v1/index. Bounded readers overlap
+    // first opens of newly copied files on Windows, never the upload itself.
+    std::thread::scope(|scope| {
+        let mut threads = Vec::with_capacity(readers - 1);
+        for _ in 1..readers {
+            let Ok(thread) = std::thread::Builder::new().spawn_scoped(scope, read) else {
+                break;
+            };
+            threads.push(thread);
+        }
+        let mut result = read();
+        for thread in threads {
+            result = result.and(thread.join().unwrap_or(Err(IO)));
+        }
+        result
+    })
 }
 impl Job {
     pub fn prepare(p: &Panel, action: &str, proof: &str, package: Option<&str>) -> Result<Self> {
@@ -136,9 +165,7 @@ impl Job {
             }
         };
         if result == Err(CANCELLED) {
-            link.send("POST", "/v1/cancel", vec![], 0)
-                .await
-                .map_err(|_| "REVOKE_UNCONFIRMED")?;
+            link.revoke().await?;
             p.selection()?.ticket = None;
             return Ok(json!({"phase":"revoked"}));
         }
@@ -175,6 +202,177 @@ fn capacity_counts_new_blocks_and_denies_shortfall() {
     assert_eq!(reserve(124, 123), Err(SPACE));
     assert_eq!(reserve(124, 124), Ok(()));
 }
+
+// stdio on Windows OpenSSH is particularly slow for large uploads.
+// Amortize handshakes and keep small / mostly resumed jobs on one link.
+// The control channel remains idle during parallel I/O so cancellation
+// never has to reuse an abandoned HTTP body or a failed worker.
+const MAX_UPLOADS: u64 = 8;
+const MAX_DOWNLOADS: u64 = 4;
+const MAX_READERS: u64 = 8;
+fn worker_count(remaining: u64, max: u64) -> usize {
+    (remaining / (32 * 1024 * 1024)).clamp(1, max) as usize
+}
+
+#[test]
+fn bounded_channels_for_remaining_bytes_only() {
+    const MIB: u64 = 1024 * 1024;
+    for cap in [MAX_UPLOADS, MAX_DOWNLOADS, MAX_READERS] {
+        assert_eq!(worker_count(0, cap), 1);
+        assert_eq!(worker_count(64 * MIB - 1, cap), 1);
+        assert_eq!(worker_count(64 * MIB, cap), 2);
+        assert_eq!(worker_count(u64::MAX, cap), cap as usize);
+    }
+}
+
+enum Direction<'a> {
+    Upload,
+    Download {
+        stage: &'a Path,
+        prior: Option<&'a Path>,
+    },
+}
+struct Blocks<'a, K> {
+    panel: &'a Panel,
+    index: &'a Index,
+    known: &'a BTreeSet<K>,
+    folder: &'a Path,
+    direction: Direction<'a>,
+}
+// Dropping a worker drops its ssh.exe child too. Watch the control state
+// even when every worker is waiting for a handshake or a block.
+async fn controlled<T>(p: &Panel, task: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::pin!(task);
+    loop {
+        check(p)?;
+        tokio::select! {
+            result = &mut task => return result,
+            _ = tokio::time::sleep(Duration::from_millis(150)) => (),
+        }
+    }
+}
+
+impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
+    async fn transfer(&self, control: &mut Link<'_>) -> Result<u64> {
+        use futures_util::future::try_join_all;
+        let p = self.panel;
+        check(p)?;
+        let bytes = self.index.size();
+        let pending = self
+            .index
+            .blocks
+            .iter()
+            .filter(|(id, _)| !self.known.contains(id.as_str()));
+        let remaining = pending.clone().map(|(_, n)| *n as u64).sum::<u64>();
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let upload = matches!(self.direction, Direction::Upload);
+        let count = worker_count(remaining, if upload { MAX_UPLOADS } else { MAX_DOWNLOADS });
+        let mut workers = Vec::with_capacity(count);
+        // Keep unauthenticated connections below typical SSH startup caps.
+        while count > 1 && workers.len() < count {
+            let width = (count - workers.len()).min(4);
+            let open = try_join_all((0..width).map(|_| control.worker()));
+            workers.extend(controlled(p, open).await?);
+        }
+        let links: Vec<_> = if count == 1 {
+            vec![control]
+        } else {
+            workers.iter_mut().collect()
+        };
+        let queue = &Mutex::new(pending);
+        let completed = &Mutex::new(bytes - remaining);
+        let mut jobs = Vec::with_capacity(count);
+        for link in links {
+            jobs.push(async move {
+                let mut reused = 0u64;
+                loop {
+                    check(p)?;
+                    let item = queue.lock().map_err(|_| IO)?.next();
+                    let Some((id, n)) = item else {
+                        return Result::Ok(reused);
+                    };
+                    let path = format!("/v1/blocks/{id}");
+                    match self.direction {
+                        Direction::Upload => {
+                            let data = verify_block(self.folder, id, *n)?;
+                            link.send("PUT", &path, data, 4096).await?;
+                        }
+                        Direction::Download { stage, prior } => {
+                            let data = if let Some(d) =
+                                prior.and_then(|dir| verify_block(dir, id, *n).ok())
+                            {
+                                reused += *n as u64;
+                                d
+                            } else {
+                                link.send("GET", &path, vec![], *n).await?
+                            };
+                            ensure(data.len() == *n && hash(&data) == *id, BAD)?;
+                            check(p)?;
+                            let tmp = stage.join(Uuid::new_v4().to_string());
+                            save(&tmp, &data)?;
+                            fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                        }
+                    }
+                    let mut done = completed.lock().map_err(|_| IO)?;
+                    *done += *n as u64;
+                    p.adjust(
+                        if upload { "uploading" } else { "downloading" },
+                        *done,
+                        bytes,
+                    );
+                }
+            });
+        }
+        let batch = try_join_all(jobs);
+        let reused = if count > 1 {
+            controlled(p, batch).await?
+        } else {
+            batch.await?
+        };
+        check(p)?;
+        Ok(reused.into_iter().sum())
+    }
+}
+
+#[tokio::test]
+async fn stalled_workers_observe_pause_cancel_and_account_change() {
+    let local = Arc::new(crate::Local {
+        access: Mutex::new(crate::Access::new("owner")),
+        port: 1,
+        product: "admin".to_owned(),
+        connection: tokio::sync::Mutex::new(None),
+    });
+    let p = panel(&local, None).unwrap();
+    let pending = std::future::pending::<Result<()>>;
+    for (action, expected) in [("pause", "PAUSED"), ("cancel", CANCELLED)] {
+        p.begin().unwrap();
+        let interrupt = async {
+            tokio::task::yield_now().await;
+            dispatch(p.clone(), json!({"action":action})).await.unwrap();
+        };
+        let task = controlled(&p, pending());
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(task, interrupt)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(expected));
+        if action == "cancel" {
+            dispatch(p.clone(), json!({"action":"pause"}))
+                .await
+                .unwrap();
+            assert_eq!(check(&p), Err(CANCELLED));
+        }
+        p.stop();
+    }
+    p.begin().unwrap();
+    *local.access.lock().unwrap() = crate::Access::new("different");
+    assert_eq!(controlled(&p, async { Ok(()) }).await, Err(DENIED));
+    p.stop();
+}
+
 pub(super) async fn backup(
     t: &Ticket,
     p: &Panel,
@@ -212,7 +410,7 @@ pub(super) async fn backup(
         if blocks.join(id).try_exists().map_err(|_| IO)? {
             verify_block(&blocks, id, *n)?;
             remaining -= *n as u64;
-            verified.insert(id);
+            verified.insert(id.as_str());
         }
     }
     let space = free(folder)?;
@@ -225,30 +423,18 @@ pub(super) async fn backup(
         .first()
         .and_then(|v| v["package"].as_str())
         .map(|id| folder.join(id).join("blocks"));
-    let mut reused = 0u64;
-    for (id, n) in &i.blocks {
-        check(p)?;
-        if verified.contains(id) {
-            continue;
-        }
-        let data = if let Some(d) = prior
-            .as_ref()
-            .and_then(|root| verify_block(root, id, *n).ok())
-        {
-            reused += *n as u64;
-            d
-        } else {
-            link.send("GET", &format!("/v1/blocks/{id}"), vec![], *n)
-                .await?
-        };
-        ensure(data.len() == *n && hash(&data) == *id, BAD)?;
-        check(p)?;
-        let tmp = stage.join(Uuid::new_v4().to_string());
-        save(&tmp, &data)?;
-        fs::rename(&tmp, blocks.join(id)).map_err(|_| IO)?;
-        remaining -= *n as u64;
-        p.adjust("downloading", bytes - remaining, bytes);
+    let reused = Blocks {
+        panel: p,
+        index: &i,
+        known: &verified,
+        folder: &blocks,
+        direction: Direction::Download {
+            stage: &stage,
+            prior: prior.as_deref(),
+        },
     }
+    .transfer(link)
+    .await?;
     local_verify(p, &stage, &i)?;
     ensure(read(&stage.join("pending"), INDEX_LIMIT)? == raw, BAD)?;
     link.send("POST", "/v1/finish", vec![], 0).await?;
@@ -275,18 +461,19 @@ pub(super) async fn restore(
             received: BTreeSet<String>,
         }
         let known: Reply = serde_json::from_slice(&response).map_err(|_| BAD)?;
-        let bytes = i.size();
-        let mut done = 0;
-        for (id, n) in &i.blocks {
-            check(p)?;
-            if !known.received.contains(id) {
-                let data = verify_block(&root.join("blocks"), id, *n)?;
-                link.send("PUT", &format!("/v1/blocks/{id}"), data, 4096)
-                    .await?;
-            }
-            done += *n as u64;
-            p.adjust("uploading", done, bytes);
+        ensure(
+            known.received.iter().all(|id| i.blocks.contains_key(id)),
+            BAD,
+        )?;
+        Blocks {
+            panel: p,
+            index: &i,
+            known: &known.received,
+            folder: &root.join("blocks"),
+            direction: Direction::Upload,
         }
+        .transfer(link)
+        .await?;
     }
     p.adjust("restoring", 0, 0);
     let summary = finish_job(p, link, current).await?;

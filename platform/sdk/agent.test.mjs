@@ -176,3 +176,17 @@ test(
     );
   },
 );
+
+test("object invocations send just the authorized operation", async (t) => {
+  const f = await fixture(t);
+  const client = localAgent(f.port, "Reader");
+  await client.pair();
+  const q = {
+    dream: randomUUID(),
+    request: randomUUID(),
+    kind: "object",
+    input: { resource: "journal", object: randomUUID(), mode: "search", query: "夏日" },
+  };
+  await client.invoke({ ...q, allow: true });
+  assert.deepEqual(f.calls.at(-1), { op: "invoke", ...q });
+});

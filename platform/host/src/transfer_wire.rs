@@ -179,8 +179,10 @@ pub(super) struct Link<'a> {
     sender: http1::SendRequest<axum::body::Body>,
     _process: Child,
     session: &'a Ticket,
-    identity: Ed25519KeyPair,
-    _files: Files,
+    identity: Arc<Ed25519KeyPair>,
+    #[cfg(test)]
+    test_key: Option<PathBuf>,
+    files: Files,
 }
 struct Files {
     dir: PathBuf,
@@ -206,11 +208,12 @@ impl<'a> Link<'a> {
     }
     pub(super) async fn open_at(
         s: &'a Ticket,
-        key: Ed25519KeyPair,
+        key: impl Into<Arc<Ed25519KeyPair>>,
         root: &Path,
         #[cfg(test)] test_key: Option<&Path>,
     ) -> Result<Self> {
-        let dir = root.join(Uuid::new_v4().to_string());
+        let name = Uuid::new_v4();
+        let dir = root.join(name.to_string());
         fs::create_dir(&dir).map_err(|_| IO)?;
         let files = Files { dir };
         save(
@@ -228,13 +231,18 @@ impl<'a> Link<'a> {
             "SSH_NOT_INSTALLED",
         )?;
         let mut cmd = Command::new(executable);
-        cmd.current_dir(&files.dir)
+        // Windows locks a child's working directory until the process
+        // actually exits. Keep it off the per-channel cleanup path.
+        cmd.current_dir(root)
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .args(["-F", "none", "-T", "-a", "-x", "-i", "id.pub"]);
+            .args(["-F", "none", "-T", "-a", "-x", "-i"])
+            .arg(format!("{name}/id.pub"))
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={name}/hosts"));
         #[cfg(test)]
         if let Some(path) = test_key {
             ensure(
@@ -245,7 +253,6 @@ impl<'a> Link<'a> {
         }
         for option in [
             "HostKeyAlias=daydream-backup",
-            "UserKnownHostsFile=hosts",
             "GlobalKnownHostsFile=none",
             "StrictHostKeyChecking=yes",
             "UpdateHostKeys=no",
@@ -280,9 +287,31 @@ impl<'a> Link<'a> {
             sender,
             _process: process,
             session: s,
-            identity: key,
-            _files: files,
+            identity: key.into(),
+            #[cfg(test)]
+            test_key: test_key.map(Path::to_owned),
+            files,
         })
+    }
+    // Every worker uses its own pinned direct channel. Only the in-memory
+    // device key is shared, and each signed request gets its own nonce.
+    pub async fn worker(&self) -> Result<Self> {
+        let mut lane = Self::open_at(
+            self.session,
+            self.identity.clone(),
+            self.files.dir.parent().ok_or(IO)?,
+            #[cfg(test)]
+            self.test_key.as_deref(),
+        )
+        .await?;
+        lane.status(false).await?;
+        Ok(lane)
+    }
+    pub async fn revoke(&mut self) -> Result<()> {
+        self.send("POST", "/v1/cancel", vec![], 0)
+            .await
+            .map(|_| ())
+            .map_err(|_| "REVOKE_UNCONFIRMED")
     }
     pub async fn send(
         &mut self,

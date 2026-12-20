@@ -83,3 +83,27 @@ describe("client pairing guidance", () => {
     }
   });
 });
+
+it("keeps object consent separate from views and permanent grants", () => {
+  const object = {
+    resource: "journal",
+    object: "6e9b8cd4-9c2d-491b-b126-2e314aa250a3",
+    mode: "search" as const,
+    query: "冬天",
+  };
+  const s: Selection = {
+    ...grant,
+    args: new Map(),
+    object,
+    info: {
+      epoch: 1,
+      actions: [],
+      resources: [{ id: "journal", label: "日记", classification: "private" }],
+    },
+  };
+  expect(authorization(s).object).toEqual(object);
+  expect(() => authorization({ ...s, duration: "persistent" })).toThrow("SEPARATE_OBJECT");
+  expect(() => authorization({ ...s, views: ["read"] })).toThrow("SEPARATE_OBJECT");
+  expect(() => authorization({ ...s, object: { ...object, resource: "sleep" } })).toThrow("OBJECT");
+  expect(() => authorization({ ...s, object: { ...object, query: "" } })).toThrow("OBJECT");
+});

@@ -2,6 +2,9 @@
 //! document. The only visible text is a source identifier, never guest data.
 use super::*;
 use uuid::Uuid;
+mod activation;
+#[cfg(windows)]
+pub use activation::notification_target;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
@@ -25,13 +28,20 @@ fn target(owner: &str, app: Uuid) -> String {
         .collect();
     format!("{app}.{hash}")
 }
-async fn device(job: Value) -> Outcome<Json<Value>> {
+async fn device(mut job: Value) -> Outcome<Json<Value>> {
     tokio::task::spawn_blocking(move || {
+        let claim =
+            activation::register(&mut job).map_err(|_| fail(StatusCode::CONFLICT, UNAVAILABLE))?;
         #[cfg(windows)]
         let result = windows::apply(&job);
         #[cfg(target_os = "android")]
         let result = android::reminder(&job.to_string())
             .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|_| ()));
+        if let Some(path) = claim
+            && !result.as_ref().is_ok_and(|r| r.is_object())
+        {
+            activation::discard(&path);
+        }
         result
             .ok()
             .filter(|v| v.is_object())
@@ -74,6 +84,9 @@ pub(super) async fn handle(
         .ok_or_else(signed_out)?;
     c.binding.verify(&h)?;
     let op = v["op"].as_str().ok_or_else(bad)?;
+    if op == "redeem" {
+        return activation::redeem(c, &v).await;
+    }
     if matches!(op, "permission" | "status") {
         return device(json!({"op":op})).await;
     }
@@ -147,12 +160,37 @@ pub(super) async fn handle(
     if !valid {
         return Err(fail(StatusCode::FORBIDDEN, "NOTIFICATION_DENIED"));
     }
-    device(complete_job(c, app, job)?).await
+    device(complete_job(
+        c,
+        app,
+        job,
+        if op == "wake" { &value } else { &v },
+    )?)
+    .await
 }
-fn complete_job(c: &Connection, app: Uuid, mut job: Value) -> Outcome<Value> {
+fn complete_job(c: &Connection, app: Uuid, mut job: Value, item: &Value) -> Outcome<Value> {
     let account = owner(c)?;
     let user = c.binding.owner.as_deref().ok_or_else(signed_out)?;
-    job["target"] = json!(target(&account, app));
+    let mut query = json!({"op":"status"});
+    for field in [
+        "dream",
+        "digest",
+        "epoch",
+        "version",
+        "sdk",
+        "protocolVersion",
+        "hostSdkVersion",
+        "manifestVersion",
+        "category",
+        "source",
+    ] {
+        if let Some(v) = item.get(field) {
+            query[field] = v.clone();
+        }
+    }
+    let notice = json!({"dream":app.to_string(),"digest":item["digest"],"epoch":item["epoch"],"category":item["category"],"id":item["id"]});
+    job["_activation"] =
+        json!({"account":account,"entry":c.entry,"kind":job["op"],"query":query,"item":notice});
     job["id"] = json!(&compact(&Uuid::new_v4().to_string())[..12]);
     job["origin"] = json!(format!(
         "{} · {} · {}",

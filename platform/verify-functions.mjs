@@ -1,3 +1,4 @@
+import { fixtureSource } from "./verify-source.mjs";
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -437,7 +438,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   assert.equal(settings.enabled, false);
   assert.equal(settings.network, "off");
   await rpc("setFunctionPolicy", { ...settings, enabled: true }, "studio", 403);
-  const source = "https://github.com/example/cloud-points";
+  const source = fixtureSource(db, "cloud-points");
   const { id: dream } = await rpc(
     "create",
     {

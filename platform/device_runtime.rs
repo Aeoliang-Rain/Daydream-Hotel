@@ -548,6 +548,43 @@ impl Sessions {
     pub(crate) fn bind(&mut self, storage: Arc<dyn Journal>) {
         self.1 = Some(storage);
     }
+    // Destroy every frontend capability on window exit, even when the
+    // renderer crashed. Backends can only be reclaimed after a verified open.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn end_window(&self) {
+        if let Ok(mut p)=self.2.lock(){*p=delegated::Peers::default();}
+        if let Ok(sessions)=self.0.lock(){
+            for run in sessions.values(){
+                if let Ok(mut active)=run.lock(){
+                    active.channel=key();
+                    active.owner=key();
+                    active.selected.clear();
+                    active.choices.clear();
+                    active.running=false;
+                    active.completed.clear();
+                    active.history.clear();
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn resume_playing(&self, request:&Value, response:&mut Value)->bool{
+        let Some(id)=request["dream"].as_str() else {return false};
+        let Ok(sessions)=self.0.lock() else {return false};
+        let Some(run)=sessions.get(id) else {return false};
+        let Ok(mut active)=run.lock() else {return false};
+        if !active.selected.is_empty() || request["digest"]!=active.hash ||
+           request["hostSdkVersion"]!=active.host_sdk || response["epoch"]!=active.epoch ||
+           response["result"]!=active.package { return false }
+        active.checked=Instant::now();
+        response["local"]=json!({"session":active.session,"owner":active.owner});
+        drop(active);
+        drop(sessions);
+        if let Ok(mut broker)=self.2.lock(){broker.opened(request,response);}
+        true
+    }
     pub(crate) fn forget(&self, dream: &Value) {
         if let (Ok(mut broker),Some(id))=(self.2.lock(),dream.as_str()){broker.close(id);}
         if let (Ok(mut sessions), Some(k)) = (self.0.lock(), dream.as_str()) {

@@ -10,6 +10,7 @@ wasmparser = { version = "=0.228.0", default-features = false, features = ["std"
 wasmi = { version = "=2.0.6", default-features = false, features = ["std","validate","stable","extra-checks","portable-dispatch"] }
 daydream-device={path="device"}
 semver = "1"
+quick-xml = { version = "0.42", features = ["serialize"] }
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg","png","webp"] }
 flate2 = "=1.1.11"
@@ -17,7 +18,7 @@ fs2 = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs","tls12"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -48,6 +48,7 @@ import "./art/stage.css";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { ConnectorSettings, FunctionSettings } from "./CloudPanel";
 import { DeviceRecovery, Devices } from "./Devices";
+import { EditionPolicy } from "./EditionPolicy";
 import { ForgePanel } from "./ForgePanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { PrivacyPanel } from "./PrivacyPanel";
@@ -281,6 +282,7 @@ function Admin({ run, account }: { run: Run; account: Account }) {
       <DeviceRecovery key={account.id} account={account} />
       <ForgePanel run={run} />
       <PolicyPanel product="admin" run={run} />
+      <EditionPolicy apps={apps} run={run} refresh={refresh} />
       <h2>精选梦境</h2>
       {!apps.length && <p>暂无已上架的梦境。</p>}
       {apps.map((x) => (
@@ -436,6 +438,8 @@ function Hotel() {
             INVALID_POLICY: "请核对范围、编号和额度。",
             POLICY_DENIED: "酒店或梦境的访问规则不允许这项操作。",
             QUOTA_EXCEEDED: "记录存储额度不足。",
+            DEADLINE: "更新期限无效，请选择未来且早于原期限的时间。",
+            OLD_EDITION_REQUIRED: "请选择已发布的旧版梦境。",
             WRITE_CONFLICT: "数据已变化，请刷新后重试。",
             REAUTH_REQUIRED: "请重新登录后再执行此操作。",
             STALE_LOGIN_POLICY: "其他管理员已修改认证方式，请重新读取。",
@@ -443,9 +447,19 @@ function Hotel() {
             REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
             DENIED: "无权执行这项操作。",
             INVALID_SOURCE: "请核对仓库来源和项目资料。",
+            ORIGIN_DENIED: "无法核验导入资格或来源。请核对酒店信任设置、梦境创建者和公开状态。",
+            ORIGIN_CONFLICT: "请刷新项目，核对来源凭据、固定提交、包摘要和路由是否一致。",
+            INVALID_ORIGIN: "请提供完整的来源凭据，不要添加其他信息。",
+            SLUG_TAKEN: "该路由短名已被使用，请换一个。",
+            INVALID_SLUG: "路由短名仅支持小写英文字母、数字和短横线。",
+            UNVERIFIED_BUILD: "构建签名校验失败，请核对来源与签名公钥。",
             INVALID_COMMIT: "请提供完整的小写提交摘要。",
             FORGE_DISABLED: "酒店尚未启用 Forgejo。",
             FORGE_UNAVAILABLE: "暂时无法读取 Forgejo，请稍后再试。",
+            SOURCE_NOT_AVAILABLE: "无法匿名读取此提交，请核对仓库的公开状态后再试。",
+            SOURCE_CHANGED: "此提交的内容与构建时不同，请核对来源并重新构建。",
+            SOURCE_RECHECK_REQUIRED: "缺少构建时的源码记录，请用新提交重新构建。",
+            SOURCE_BUSY: "酒店正在核对其他来源，请稍后再试。",
             SOURCE_DENIED: "无法核实仓库身份或读取权限，请联系酒店管理员。",
             PRIVATE_APPROVAL_REQUIRED: "请先获得此梦境的私库发布许可。",
             PRIVATE_PUBLICATION_DENIED: "当前策略不允许此私库操作，请刷新许可。",

@@ -1,0 +1,220 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "notebook": 1,
+        "issuer": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": [
+        "notes.list",
+        "notes.append",
+        "notes.remove",
+        "points.claim"
+      ],
+      "label": "旅途打卡簿"
+    },
+    "notebook": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/notes.wasm"
+    },
+    "issuer": {
+      "role": "cloud",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "cloud/points.wasm"
+    },
+    "brief": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "notebook": 1,
+        "issuer": 1
+      },
+      "entry": "frontend/brief.ts",
+      "allow": [
+        "notes.list",
+        "points.claim"
+      ],
+      "label": "旅途速览"
+    }
+  },
+  "actions": [
+    {
+      "name": "notes.list",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    },
+    {
+      "name": "notes.append",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "text": "string"
+      },
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    },
+    {
+      "name": "notes.remove",
+      "layer": "notebook",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "compute",
+      "sideEffect": "write",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "index": "integer",
+        "revision": "integer"
+      },
+      "output": {
+        "lines": "strings",
+        "notice": "string"
+      }
+    },
+    {
+      "name": "points.claim",
+      "layer": "issuer",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "points.claim",
+      "sideEffect": "write",
+      "risk": "medium",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "FUNCTION_DISABLED",
+        "FUNCTION_CONSENT_REQUIRED",
+        "QUOTA_EXCEEDED",
+        "IDEMPOTENCY_CONFLICT",
+        "COMPUTE_LIMIT"
+      ],
+      "timeoutMs": 2000,
+      "maxCalls": 60,
+      "input": {},
+      "output": {
+        "amount": "integer",
+        "balance": "integer",
+        "day": "string",
+        "awarded": "boolean"
+      },
+      "cloud": {
+        "operation": "daily",
+        "resource": "ledger",
+        "amount": 10
+      }
+    }
+  ],
+  "resources": [
+    {
+      "id": "entries",
+      "kind": "database",
+      "label": "本机旅途记录",
+      "location": "local",
+      "access": "owner",
+      "classification": "ordinary",
+      "encrypted": false
+    },
+    {
+      "id": "ledger",
+      "kind": "database",
+      "label": "积分账户",
+      "access": "function",
+      "location": "cloud",
+      "encrypted": false,
+      "classification": "ordinary",
+      "schema": {
+        "version": 1,
+        "kv": true
+      }
+    }
+  ],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": [],
+    "offline": "online",
+    "localState": "entries"
+  }
+}

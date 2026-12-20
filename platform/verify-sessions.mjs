@@ -1,3 +1,4 @@
+import { fixtureSource } from "./verify-source.mjs";
 import assert from "node:assert/strict";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -11,7 +12,7 @@ const now = () => BigInt(Math.floor(Date.now() / 1000));
 const file = (path) => readFileSync(new URL(path, import.meta.url));
 const hash = (x) => createHash("sha256").update(x).digest("hex");
 export async function signedExample({ rpc, db, builder, instance }, name, title, slug = name) {
-  const sourceURL = `https://github.com/example/${slug}`;
+  const sourceURL = fixtureSource(db, slug);
   const { id: dream } = await rpc(
     "create",
     { slug, title, summary: "协议五独立梦境", category: "生活", source: sourceURL },

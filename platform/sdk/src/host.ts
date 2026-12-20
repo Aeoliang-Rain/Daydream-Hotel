@@ -60,7 +60,12 @@ export function bindHost(
   };
   const renew = () => {
     if (closed) return Promise.reject(Error("CLOSED"));
-    restarting ??= restart().finally(close);
+    // A refused upgrade must not destroy an unsaved draft. Keep the
+    // original blocked instance available for an explicit retry only.
+    restarting ??= restart().then(close, (error) => {
+      restarting = undefined;
+      throw error;
+    });
     return restarting;
   };
   function notify(u: Update) {
@@ -69,8 +74,9 @@ export function bindHost(
       close();
       return;
     }
-    if (blocked || last === u.state + u.target) return;
-    last = u.state + u.target;
+    const key = JSON.stringify([u.state, u.target, u.deadline]);
+    if (blocked || last === key) return;
+    last = key;
     if (u.state === "UPDATE_REQUIRED") {
       blocked = true;
       release();
@@ -120,20 +126,21 @@ export function bindHost(
     },
     restart: renew,
     async request<T>(cmd: FileCommand | "check" | "read" | "write" | "delete", args: unknown) {
-      if (closed || blocked) throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");
+      if (closed || (blocked && cmd !== "check"))
+        throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");
       if (![...fileCommands, "check", "read", "write", "delete"].includes(cmd))
         throw Error("DENIED");
       if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
       if (epoch === undefined && cmd !== "check") await bridge.request("check", {});
       if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
-      if (closed || blocked) throw Error("CLOSED");
+      if (closed || (blocked && cmd !== "check")) throw Error("CLOSED");
       try {
         const response = await call<Update & { result: T }>(cmd, {
           ...structuredClone(args as object),
           ...fixed,
           epoch,
         });
-        if (closed || blocked) throw Error("CLOSED");
+        if (closed || (blocked && cmd !== "check")) throw Error("CLOSED");
         if (epoch !== undefined && epoch !== response.epoch) throw Error("DATA_GENERATION_CHANGED");
         epoch = response.epoch;
         notify(response);

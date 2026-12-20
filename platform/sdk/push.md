@@ -50,7 +50,7 @@ export function interact(action: string, state: { due: number; reminderId: strin
 | `listScheduled`、`cancel` | 只操作本酒店、本账号、本梦境的系统计划。取消后可通过列表复查。 |
 | `send(category, member)` | 目标为本梦境的成员标识。跨账号接收需收件人明确允许该发送成员。`accepted` 只表示服务已接收请求，不透露收件人是否存在或是否同意。 |
 
-在酒店内从提醒进入时，宿主会将清单声明的 `{path, category}` 作为 `view(state, environment, notice)` 的第三个参数一次性提供。字段缺失时应打开默认页。Windows 系统激活和 Android 启动入口按酒店、旅者、梦境重新验证，当前仅定位到梦境。请勿根据提醒推断用户拥有数据访问权。
+从提醒进入时，宿主会将清单声明的 `{path, category}` 作为 `view(state, environment, notice)` 的第三个参数一次性提供。字段缺失时应打开默认页。Windows 和 Android 的系统通知使用一次性设备票据。点击后复核酒店、账号、当前包、授权和数据代次，校验成功后才交给梦境处理。需要联网重新核验。请勿根据提醒推断用户拥有数据访问权。
 
 ## 系统行为
 

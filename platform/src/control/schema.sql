@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS sdk_budget (
     CHECK(scope<>'member' OR target IS NOT NULL),
     UNIQUE NULLS NOT DISTINCT(scope,target)
 );
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS location_interval_ms int CHECK(location_interval_ms BETWEEN 1000 AND 600000);
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES
+(NULL,'captureBackgroundCamera','disabled','[]'),
+(NULL,'captureBackgroundScreen','disabled','[]') ON CONFLICT DO NOTHING;
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'locationBackground','disabled','[]') ON CONFLICT DO NOTHING;
+ALTER TABLE sdk_budget ADD COLUMN IF NOT EXISTS clipboard_bytes int CHECK(clipboard_bytes BETWEEN 0 AND 8388608);
 INSERT INTO sdk_subject(dream,kind,id,label)
 SELECT dream,'role',r,r::text FROM sdk_membership CROSS JOIN LATERAL unnest(roles) r
 UNION SELECT dream,'group',g,g::text FROM sdk_membership CROSS JOIN LATERAL unnest(groups) g
