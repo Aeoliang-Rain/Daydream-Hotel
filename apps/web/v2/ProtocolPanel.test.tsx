@@ -62,13 +62,11 @@ test("upgrade preview and dismiss do not change the hotel", async () => {
 });
 test("an explicit review is required and a held adapter cannot be pinned", async () => {
   await setup();
-  service
-    .mockResolvedValueOnce(preview)
-    .mockResolvedValueOnce({
-      current: 5,
-      revision: 9,
-      items: [{ protocol: 4, status: "held", available: true, enabled: false, pin: null }],
-    });
+  service.mockResolvedValueOnce(preview).mockResolvedValueOnce({
+    current: 5,
+    revision: 9,
+    items: [{ protocol: 4, status: "held", available: true, enabled: false, pin: null }],
+  });
   fireEvent.click(screen.getByText("安全停用"));
   const confirm = await screen.findByText("确认安全停用");
   expect(service).toHaveBeenCalledTimes(2);

@@ -86,7 +86,9 @@ done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
 cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,routes.disabled.json,routes.example.json} "$deploy/"
-cp builder-role.sql builder.md daydream-compiler.socket daydream-compiler@.service daydream-builder.service "$deploy/"
+cp builder-role.sql builder.md daydream-compiler.socket daydream-builder.service "$deploy/"
+# systemd requires @ in the installed template. Repository paths exclude it.
+install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"
 printf 'commit=%s\nversion=0.2.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
 tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.2.1-candidate.tar.gz" .
 cd "$out"

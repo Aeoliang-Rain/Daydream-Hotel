@@ -6,7 +6,10 @@ const boot =
 const secret = boot?.[1];
 export const desktopTarget = boot?.[2];
 export const native = Boolean(secret);
-export const windowsClient = native && !/Android/i.test(navigator.userAgent);
+// Live bindings. A boot fragment only requests activation. Never infer the native
+// platform from an emulated user agent, and do not enable desktop controls early.
+export let hostPlatform: "web" | "windows" | "android" = "web";
+export let windowsClient = false;
 if (native) history.replaceState(null, "", location.pathname);
 const session = secret
   ? fetch("/client/activate", {
@@ -14,10 +17,20 @@ const session = secret
       headers: { "X-Native-Session": secret },
       redirect: "error",
     })
-      .then(
-        async (r): Promise<{ session: string; initial: string; context?: string } | null> =>
-          r.ok ? r.json() : null,
-      )
+      .then(async (r): Promise<{ session: string; initial: string; context?: string } | null> => {
+        if (!r.ok) return null;
+        const result = await r.json();
+        if (
+          (result.platform !== "windows" && result.platform !== "android") ||
+          typeof result.session !== "string" ||
+          !result.session ||
+          typeof result.initial !== "string"
+        )
+          return null;
+        hostPlatform = result.platform;
+        windowsClient = hostPlatform === "windows";
+        return result;
+      })
       .catch(() => null)
   : undefined;
 let connected: boolean | undefined;

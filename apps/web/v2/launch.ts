@@ -1,5 +1,5 @@
 import type { Account, Listing } from "../../../platform/sdk/src/client";
-import { desktopTarget, native, post, windowsClient } from "./connection";
+import { desktopTarget, hostPlatform, native, post, windowsClient } from "./connection";
 
 export type Launcher = {
   open: (entry: Listing, notes: boolean, grants?: string[]) => Promise<void>;
@@ -65,7 +65,6 @@ const hint = async (me: Account) => {
 };
 const shortcut = /^#open=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.([0-9a-f]{64})$/;
 const storageKey = "ddh.open.pending";
-const mobile = native && !windowsClient;
 let requestId = "";
 let current = desktopTarget ? `#open=${desktopTarget}` : "";
 function remember() {
@@ -101,7 +100,7 @@ export function watch(fn: () => void) {
 }
 export async function requested(me: Account) {
   let target = current;
-  if (mobile) {
+  if (hostPlatform === "android") {
     const queue: { request?: string; target?: string } = await post("shortcut-request");
     if (!queue.request || !queue.target) return;
     requestId = queue.request;
@@ -151,7 +150,7 @@ export async function saveShortcut(entry: Listing, me: Account) {
   if (!canSave()) throw Error("SHORTCUT_UNAVAILABLE");
   if (native) {
     const result: { created: boolean } = await post("shortcut", { dream: entry.id });
-    if (mobile)
+    if (hostPlatform === "android")
       return result.created
         ? "已向系统桌面发出添加请求，请在系统中确认。"
         : "当前系统桌面不支持添加快捷方式。";

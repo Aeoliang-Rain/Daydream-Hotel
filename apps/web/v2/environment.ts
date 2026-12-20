@@ -1,9 +1,11 @@
 import type { Environment, Input, Rect, Snapshot } from "../../../platform/sdk/src/index";
 import { layoutFor, projection } from "./EnvironmentPreview";
-import { hotelReachable, native } from "./connection";
+import { hostPlatform, hotelReachable } from "./connection";
 
 const device = (win: Window) => {
+  if (hostPlatform === "windows") return "desktop";
   const mobile =
+    hostPlatform === "android" ||
     /Android|iPhone|iPad|Mobile/i.test(win.navigator.userAgent) ||
     (win.navigator.platform === "MacIntel" && win.navigator.maxTouchPoints > 1);
   if (!mobile) return "desktop";
@@ -16,7 +18,9 @@ const penSeen = new WeakSet<Document>();
 const density = "(pointer:coarse)";
 function inputs(win: Window, pen: boolean): Input[] {
   const inputs: Input[] = [];
-  if (win.matchMedia(coarse).matches) inputs.push("touch");
+  // Some Android WebViews report only a fine pointer while the touchscreen is
+  // also active. Keep the available inputs separate from the preferred density.
+  if (win.navigator.maxTouchPoints > 0 || win.matchMedia(coarse).matches) inputs.push("touch");
   if (win.matchMedia(precise).matches || !inputs.length) inputs.push("pointer");
   if (pen) inputs.push("pen");
   return inputs;
@@ -49,7 +53,7 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
       : null;
   const mode = slot?.dataset.mode;
   const actual: Environment = {
-    platform: native ? (/Android/i.test(navigator.userAgent) ? "android" : "windows") : "web",
+    platform: hostPlatform,
     device: device(win),
     layout: layoutFor(width),
     mode: doc !== document ? "window" : mode === "fullscreen" ? "fullscreen" : "split",

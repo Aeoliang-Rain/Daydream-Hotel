@@ -150,7 +150,10 @@ async fn activate(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>>
         .ok_or_else(signed_out)?;
     verify(&s, &h, boot)?;
     key.boot.take();
-    Ok(Json(json!({"session":key.ticket,"initial":key.initial,"context":context})))
+    Ok(Json(json!({
+        "session":key.ticket,"initial":key.initial,"context":context,
+        "platform":std::env::consts::OS
+    })))
 }
 fn check(s: &Local, h: &HeaderMap) -> Outcome<()> {
     verify(s, h, &s.access.lock().unwrap().ticket)
@@ -1420,6 +1423,7 @@ mod tests {
             h.insert("x-native-session", HeaderValue::from_str(&next).unwrap());
             let reply = activate(State(s.clone()), h.clone()).await.unwrap();
             assert_eq!(reply.0["initial"], "new");
+            assert_eq!(reply.0["platform"], std::env::consts::OS);
             assert!(activate(State(s.clone()), h.clone()).await.is_err());
             h.insert(
                 "x-native-session",
