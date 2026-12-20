@@ -56,6 +56,14 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
+struct StagedLogin {
+    operation_id: uuid::Uuid,
+    session: String,
+    visit: Option<reqwest::header::HeaderValue>,
+    privacy: Option<approval::Session>,
+    #[cfg(any(windows, target_os = "android"))]
+    tool: Option<automation::login::Candidate>,
+}
 struct Connection {
     disconnected: bool,
     choices: choices::Choices,
@@ -74,6 +82,7 @@ struct Connection {
     instance: String,
     http: reqwest::Client,
     pending: Option<Pending>,
+    staged: Option<StagedLogin>,
     tunnel: bool,
     session: Option<String>,
     modes: Vec<String>,
@@ -221,6 +230,53 @@ fn combine(routing: &str, credential: &str) -> Outcome<HeaderValue> {
     header.set_sensitive(true);
     Ok(header)
 }
+pub(crate) async fn revoke_cloud_session(
+    http: &reqwest::Client,
+    entry: &str,
+    routing: &str,
+    cookie: &str,
+) -> Outcome<()> {
+    let reply = http
+        .post(format!("{entry}/client/logout"))
+        .header(header::COOKIE, combine(routing, cookie)?)
+        .header("origin", entry)
+        .header("x-daydream", "4")
+        .send()
+        .await
+        .map_err(|_| upstream())?;
+    if !reply.status().is_success() && reply.status() != StatusCode::UNAUTHORIZED {
+        return Err(upstream());
+    }
+    Ok(())
+}
+async fn fetch_staged_me(
+    c: &Connection,
+    session: &str,
+    visit: Option<&HeaderValue>,
+    privacy: Option<&approval::Session>,
+) -> Value {
+    let Ok(cookie) = combine(&c.routing, session) else {
+        return Value::Null;
+    };
+    let mut req = c
+        .http
+        .post(format!("{}/client/rpc", c.entry))
+        .timeout(Duration::from_secs(4))
+        .header(header::COOKIE, cookie)
+        .header("origin", &c.entry)
+        .header("x-daydream", "4")
+        .json(&json!({"command":"me","data":{}}));
+    if let Some(p) = privacy {
+        req = req.header("x-hotel-privacy", p.guard.clone());
+    }
+    if let Some(v) = visit {
+        req = req.header("x-hotel-visit", v.clone());
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => parse(resp).await.unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
 async fn connect(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -231,7 +287,7 @@ async fn connect(
     check(&s, &h)?;
     if lock
         .as_ref()
-        .is_some_and(|v| v.session.is_some() || v.pending.is_some())
+        .is_some_and(|v| v.session.is_some() || v.pending.is_some() || v.staged.is_some())
     {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
@@ -362,6 +418,7 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         instance: instance.clone(),
         http,
         pending: None,
+        staged: None,
         choices: Default::default(),
         visit: None,
         privacy: None,
@@ -550,7 +607,7 @@ async fn login(
     if !c.modes.iter().any(|m| m == mode) {
         return Err(fail(StatusCode::FORBIDDEN, "AUTH_METHOD_DISABLED"));
     }
-    if c.pending.is_some() || c.session.is_some() {
+    if c.pending.is_some() || c.session.is_some() || c.staged.is_some() {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
     #[cfg(any(windows,target_os="android"))]
@@ -660,6 +717,7 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     let mut lock = s.connection.lock().await;
     let c = lock.as_mut().ok_or_else(bad)?;
     if c.session.is_some()
+        || c.staged.is_some()
         || states.len() != 1
         || !c
             .pending
@@ -710,15 +768,64 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
             v.set_sensitive(true);
             v
         });
-    c.network=Default::default();
+    let privacy = approval::Session::receive(pending.login, res.headers());
+    let me_preview = fetch_staged_me(c, &session, visit.as_ref(), privacy.as_ref()).await;
     #[cfg(any(windows, target_os = "android"))]
-    {
-        c.automation.complete_login(pending.tool);
+    let retention: login_policy::AccountRetention = c.binding.policy.into();
+    #[cfg(not(any(windows, target_os = "android")))]
+    let retention =
+        login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal);
+    let chosen_preset = choices::parse_preset(me_preview["loginChoices"]["preset"].as_str(), retention);
+    let mut cloud_granted = std::collections::BTreeSet::new();
+    if let Some(items) = me_preview["loginChoices"]["cloudAllowed"].as_array() {
+        for item in items {
+            if let Ok(perm) = serde_json::from_value::<login_policy::LoginPermission>(item.clone())
+                && perm.authority() == login_policy::PermissionAuthority::Cloud
+                && (!perm.studio_only() || s.product == "studio")
+            {
+                cloud_granted.insert(perm);
+            }
+        }
     }
-    c.session = Some(session);
-    c.visit = visit;
-    c.privacy = approval::Session::receive(pending.login, res.headers());
-    c.choices = choices::Choices::interactive();
+    if visit.is_some() && me_preview["loginChoices"]["cloudPrivacy"] == true {
+        cloud_granted.insert(login_policy::LoginPermission::CloudPrivacyRead);
+    }
+    let op_id = uuid::Uuid::new_v4();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let staged_choices = match choices::Choices::stage_handshake(
+        op_id,
+        &s.product,
+        session.clone(),
+        chosen_preset,
+        retention,
+        cloud_granted,
+        now_secs,
+        120,
+    ) {
+        Ok(staged) => staged,
+        Err(_) => {
+            let http = c.http.clone();
+            let entry = c.entry.clone();
+            let routing = c.routing.clone();
+            drop(lock);
+            let _ = revoke_cloud_session(&http, &entry, &routing, &session).await;
+            return Err(signed_out());
+        }
+    };
+    c.network = Default::default();
+    c.staged = Some(StagedLogin {
+        operation_id: op_id,
+        session,
+        visit,
+        privacy,
+        #[cfg(any(windows, target_os = "android"))]
+        tool: pending.tool,
+    });
+    c.choices = staged_choices;
+    choices::begin_staged_confirmation(&s, c, &me_preview);
     Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
 }
 #[cfg(windows)]
@@ -1504,16 +1611,12 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     #[cfg(not(any(windows, target_os = "android")))]
     {
         if let Some(c) = s.connection.lock().await.take()
-            && let Some(cookie) = c.session.or_else(|| c.pending.map(|v| v.credential))
+            && let Some(cookie) = c
+                .session
+                .or_else(|| c.staged.map(|v| v.session))
+                .or_else(|| c.pending.map(|v| v.credential))
         {
-            let _ = c
-                .http
-                .post(format!("{}/client/logout", c.entry))
-                .header(header::COOKIE, combine(&c.routing, &cookie)?)
-                .header("origin", &c.entry)
-                .header("x-daydream", "4")
-                .send()
-                .await;
+            let _ = revoke_cloud_session(&c.http, &c.entry, &c.routing, &cookie).await;
         }
         Ok(Json(json!({"ok":true})))
     }
@@ -1745,5 +1848,198 @@ mod tests {
             address("https://hotel.example/").unwrap(),
             "https://hotel.example"
         );
+    }
+
+    #[tokio::test]
+    async fn stage2_local_cancel_and_timeout_revoke_cloud_session_atomically() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let active_cloud = Arc::new(AtomicBool::new(true));
+        let revoked_cookie = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let active_for_logout = active_cloud.clone();
+        let revoked_for_logout = revoked_cookie.clone();
+        let active_for_rpc = active_cloud.clone();
+        let mock = Router::new()
+            .route(
+                "/client/logout",
+                post(move |h: HeaderMap| {
+                    let active = active_for_logout.clone();
+                    let revoked = revoked_for_logout.clone();
+                    async move {
+                        let cookie = h
+                            .get(header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        *revoked.lock().unwrap() = cookie;
+                        active.store(false, Ordering::SeqCst);
+                        Json(json!({"signedOut": true}))
+                    }
+                }),
+            )
+            .route(
+                "/client/rpc",
+                post(move || {
+                    let active = active_for_rpc.clone();
+                    async move {
+                        if active.load(Ordering::SeqCst) {
+                            (StatusCode::OK, Json(json!({"id": "user-1"})))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(json!({"error": "SIGNED_OUT"})))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let entry = format!("http://{addr}");
+        let session_cookie = format!("__Host-ddh-traveler-session={}", "a".repeat(43));
+
+        let make_state = |session_cookie: String, op_id: uuid::Uuid, now_secs: u64| {
+            let mut staged_choices = choices::Choices::stage_handshake(
+                op_id,
+                "traveler",
+                session_cookie.clone(),
+                login_policy::LoginPreset::Personal,
+                login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal),
+                std::collections::BTreeSet::new(),
+                now_secs,
+                60,
+            )
+            .unwrap();
+            assert_eq!(staged_choices.begin(), Some(op_id));
+            let conn = Connection {
+                disconnected: false,
+                choices: staged_choices,
+                privacy: None,
+                visit: None,
+                runs: Default::default(),
+                network: Default::default(),
+                #[cfg(any(windows, target_os = "android"))]
+                automation: Default::default(),
+                #[cfg(any(windows, target_os = "android"))]
+                binding: profiles::Binding::new(
+                    profiles::Route {
+                        entry: entry.clone(),
+                        proxy: String::new(),
+                        headers: Default::default(),
+                    },
+                    &json!({}),
+                )
+                .unwrap(),
+                #[cfg(windows)]
+                surfaces: None,
+                entry: entry.clone(),
+                routing: String::new(),
+                instance: uuid::Uuid::new_v4().to_string(),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                pending: None,
+                staged: Some(StagedLogin {
+                    operation_id: op_id,
+                    session: session_cookie,
+                    visit: None,
+                    privacy: None,
+                    #[cfg(any(windows, target_os = "android"))]
+                    tool: None,
+                }),
+                tunnel: false,
+                session: None,
+                modes: vec!["external".into()],
+                legal: Value::Null,
+            };
+            Arc::new(Local {
+                access: std::sync::Mutex::new(Access::new("restore")),
+                port: 54321,
+                product: "traveler".into(),
+                connection: Mutex::new(Some(conn)),
+            })
+        };
+
+        // 1. Cancel path: staged session discarded, cloud session revoked via /client/logout, me -> 401
+        let op1 = uuid::Uuid::new_v4();
+        let s1 = make_state(session_cookie.clone(), op1, 1000);
+        let res = choices::resolve_staged_confirmation(&s1, op1, choices::CANCELLED, 1010).await;
+        assert_eq!(
+            res,
+            choices::HandshakeResolution::RolledBack {
+                cloud_session_to_revoke: Some(session_cookie.clone()),
+                reason: "LOCAL_CONFIRM_CANCELLED",
+            }
+        );
+        {
+            let guard = s1.connection.lock().await;
+            let c = guard.as_ref().unwrap();
+            assert!(c.session.is_none(), "cancelled login must not commit session");
+            assert!(c.staged.is_none(), "staged login must be cleared on rollback");
+            assert!(matches!(
+                c.choices.handshake_state(),
+                Some(login_policy::HandshakeState::RolledBack {
+                    cloud_session_to_revoke: Some(sid),
+                    reason: "LOCAL_CONFIRM_CANCELLED",
+                    ..
+                }) if sid == &session_cookie
+            ));
+        }
+        assert_eq!(
+            revoked_cookie.lock().unwrap().as_deref(),
+            Some(session_cookie.as_str())
+        );
+        // Host me returns 401 SIGNED_OUT
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54321"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&s1.access.lock().unwrap().ticket).unwrap(),
+        );
+        let me_host = call(State(s1.clone()), h, Json(json!({"command":"me","data":{}}))).await;
+        assert_eq!(me_host.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        // Mock hotel me also returns 401 because /client/logout revoked the cloud session
+        let me_cloud = reqwest::Client::new()
+            .post(format!("{entry}/client/rpc"))
+            .json(&json!({"command":"me","data":{}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_cloud.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Timeout path: past deadline rolls back and revokes cloud session
+        active_cloud.store(true, Ordering::SeqCst);
+        *revoked_cookie.lock().unwrap() = None;
+        let op2 = uuid::Uuid::new_v4();
+        let s2 = make_state(session_cookie.clone(), op2, 2000);
+        let res2 = choices::resolve_staged_confirmation(&s2, op2, 3, 2065).await;
+        assert_eq!(
+            res2,
+            choices::HandshakeResolution::RolledBack {
+                cloud_session_to_revoke: Some(session_cookie.clone()),
+                reason: "LOCAL_CONFIRM_TIMEOUT",
+            }
+        );
+        assert_eq!(
+            revoked_cookie.lock().unwrap().as_deref(),
+            Some(session_cookie.as_str())
+        );
+        assert!(!active_cloud.load(Ordering::SeqCst));
+
+        // 3. Confirm path: commits staged session cleanly
+        active_cloud.store(true, Ordering::SeqCst);
+        *revoked_cookie.lock().unwrap() = None;
+        let op3 = uuid::Uuid::new_v4();
+        let s3 = make_state(session_cookie.clone(), op3, 3000);
+        let res3 = choices::resolve_staged_confirmation(&s3, op3, 2, 3010).await;
+        assert!(matches!(res3, choices::HandshakeResolution::Confirmed { .. }));
+        {
+            let guard = s3.connection.lock().await;
+            let c = guard.as_ref().unwrap();
+            assert_eq!(c.session.as_deref(), Some(session_cookie.as_str()));
+            assert!(c.staged.is_none());
+            assert!(c.choices.allows_device());
+            assert!(!c.choices.allows_private());
+        }
+        assert!(revoked_cookie.lock().unwrap().is_none());
+        assert!(active_cloud.load(Ordering::SeqCst));
+
+        srv.abort();
     }
 }

@@ -153,7 +153,15 @@ export async function post(
             ? "UPSTREAM_UNAVAILABLE"
             : "REQUEST_FAILED";
     if (native && code === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
-    throw Error(code);
+    const err = Error(code);
+    if (response.status === 409 && code === "MLS_EPOCH_CONFLICT") {
+      Object.assign(err, {
+        error: code,
+        currentEpoch: v.currentEpoch,
+        missingCommits: v.missingCommits,
+      });
+    }
+    throw err;
   }
   if (native && path === "rpc" && (data as { command?: string })?.command === "me") {
     if (

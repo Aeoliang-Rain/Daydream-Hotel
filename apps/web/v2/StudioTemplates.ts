@@ -17,8 +17,8 @@ import pointsGuest from "../../../platform/examples/points/cloud/src/lib.rs?raw"
 import pointsPackage from "../../../platform/examples/points/dream.json?raw";
 import pointsLock from "../../../platform/examples/points/dream.lock.json?raw";
 import pointsFrontend from "../../../platform/examples/points/frontend/main.ts?raw";
-import pointsManifest from "../../../platform/examples/points/manifest.json?raw";
 import pointsBridge from "../../../platform/examples/points/local/bridge.js?raw";
+import pointsManifest from "../../../platform/examples/points/manifest.json?raw";
 import guestCargo from "../../../platform/sdk-rust/Cargo.toml?raw";
 import guestLicense from "../../../platform/sdk-rust/LICENSE?raw";
 import guest from "../../../platform/sdk-rust/src/lib.rs?raw";

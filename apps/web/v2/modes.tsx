@@ -24,7 +24,9 @@ export function LoginMethods({
   const [accepted, accept] = useState<Receipt>();
   const legal = policy && accepted?.issue === policy.digest ? accepted : undefined;
   const ready = !!legal || (!policy && import.meta.env.VITE_PRODUCT === "admin");
-  const [progress, set] = useState<{ mode: Method; link?: string }>();
+  const [progress, set] = useState<{ mode: Method; link?: string; startedAt?: number }>();
+  const [waitNote, setWaitNote] = useState("");
+  const [checking, setChecking] = useState(false);
   const [busy, wait] = useState(false);
   const [pairing, select] = useState<string>();
   const [error, fail] = useState("");
@@ -96,7 +98,14 @@ export function LoginMethods({
       });
       if (response.mode !== mode) throw Error("METHOD");
       if (response.opened && native) {
-        set({ mode });
+        set({
+          mode,
+          link:
+            typeof response.authorize === "string" && response.authorize.startsWith("https://")
+              ? response.authorize
+              : undefined,
+          startedAt: Date.now(),
+        });
         return;
       }
       const url = new URL(response.authorize);
@@ -109,7 +118,7 @@ export function LoginMethods({
       if (mode === "internal" && !/^\/_ddh\/start\/[a-zA-Z0-9_-]{43}$/.test(url.pathname))
         throw Error("AUTH");
       if (native && mode === "internal") throw Error("NATIVE_AUTH_REQUIRED");
-      set({ mode, link: url.href });
+      set({ mode, link: url.href, startedAt: Date.now() });
     } catch {
       await post("logout").catch(() => {});
       fail("认证未能启动，请检查酒店连接和允许的认证方式。");
@@ -117,23 +126,67 @@ export function LoginMethods({
       wait(false);
     }
   }
-  if (progress)
+  if (progress) {
+    const remainingSec = progress.startedAt
+      ? Math.max(0, 300 - Math.floor((Date.now() - progress.startedAt) / 1000))
+      : undefined;
     return (
       <div className="stack">
         <output>
           {progress.mode === "internal"
             ? "请在隔离的认证窗口内完成登录。"
             : "请在系统浏览器内完成登录。"}
+          {remainingSec !== undefined ? `（剩余约 ${remainingSec} 秒）` : ""}
         </output>
-        {progress.link && (
-          <a href={progress.link} target="_blank" rel="noreferrer noopener">
-            打开认证窗口
-          </a>
-        )}
-        <p>核对窗口中的酒店地址。登录完成后即可回到这里。</p>
-        <Button onClick={cancel}>取消登录</Button>
+        <div className="row">
+          {progress.link && (
+            <>
+              <a href={progress.link} target="_blank" rel="noreferrer noopener">
+                重新打开确认链接
+              </a>
+              <Button
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(progress.link ?? "");
+                    setWaitNote("已复制确认链接。");
+                  } catch {
+                    setWaitNote("无法自动复制，请长按或手动打开确认链接。");
+                  }
+                }}
+              >
+                复制确认链接
+              </Button>
+            </>
+          )}
+          <Button
+            disabled={checking}
+            onClick={async () => {
+              setChecking(true);
+              setWaitNote("");
+              try {
+                const me = (await rpc("me")) as Account;
+                if (me?.id) {
+                  set(undefined);
+                  onChange(me);
+                } else {
+                  setWaitNote("尚未收到登录结果，请先在认证页完成确认。");
+                }
+              } catch {
+                setWaitNote("尚未完成认证或暂无法核验，请稍后重试。");
+              } finally {
+                setChecking(false);
+              }
+            }}
+          >
+            已在浏览器确认？点此核验状态
+          </Button>
+          <Button onClick={cancel}>取消登录</Button>
+        </div>
+        <p>核对窗口中的酒店地址。外置认证失败不会自动降级为内置界面。</p>
+        {waitNote && <output>{waitNote}</output>}
       </div>
     );
+  }
   return (
     <div className="stack">
       {policy ? (

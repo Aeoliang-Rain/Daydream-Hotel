@@ -316,7 +316,9 @@ test("private databases and folders require a local backend layer", async () => 
   assert.deepEqual(report, JSON.parse(readFileSync(`${dir}dream.lock.json`, "utf8")));
   assert.equal(report.packageManifestDigest, verifyProject(dir).packageManifestDigest);
   assert.deepEqual(
-    Object.values(pkg.layers).map((x) => x.role).sort(),
+    Object.values(pkg.layers)
+      .map((x) => x.role)
+      .sort(),
     ["frontend", "frontend", "local"],
   );
   assert.deepEqual(
@@ -375,7 +377,13 @@ test("privacy declarations checked during both compilation and verification of i
   const m = read("manifest.json");
   m.entries.main.entry = "frontend/main.ts";
   m.entries.main.requires = { bridge: 1 };
-  m.entries.bridge = { role: "local", version: "0.1.0", interface: 1, requires: {}, entry: "local/bridge.js" };
+  m.entries.bridge = {
+    role: "local",
+    version: "0.1.0",
+    interface: 1,
+    requires: {},
+    entry: "local/bridge.js",
+  };
   const purpose = "查阅独立日记";
   const valid = { revision: 1, purpose, contents: ["日记正文", "填写日期"] };
   for (const location of ["cloud", "local"])

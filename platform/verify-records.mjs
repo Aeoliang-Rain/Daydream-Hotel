@@ -28,6 +28,11 @@ function fixture() {
   const pkg = JSON.parse(
     readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
   );
+  const bridge = JSON.parse(
+    readFileSync(new URL("./examples/reminder/dream.json", import.meta.url), "utf8"),
+  ).layers.bridge;
+  pkg.layers.bridge = bridge;
+  pkg.layers.main.requires = { bridge: 1 };
   const title = { type: "text", required: true };
   const schema = {
     version: 1,
@@ -123,7 +128,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   };
   assert.equal((await rpc("catalog")).find((x) => x.id === dream).manifest.managedRecords, true);
   for (const u of ["alice", "bob"]) {
-    await rpc("allowProgram", { dream, digest: h, allow: ["read", "write"] }, "traveler", 200, u);
+    await rpc("allowProgram", { dream, digest: h, allow: ["localCompute", "read", "write"] }, "traveler", 200, u);
     ctx.epoch = (await rpc("open", ctx, "traveler", 200, u)).epoch;
   }
   const request = (operation, subject = "alice", status = 200, extras = {}) =>
@@ -399,7 +404,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   assert.equal((await rpc("permissions", { dream })).includes("read"), false);
   assert.equal((await rpc("capabilities", { dream })).available.includes("read"), false);
   await request(count, "alice", 403);
-  await rpc("allowProgram", { dream, digest: h, allow: ["read", "write"] });
+  await rpc("allowProgram", { dream, digest: h, allow: ["localCompute", "read", "write"] });
   await request({ kind: "poll", selection, cursor: old.cursor }, "alice", 409);
   const all = await request({ kind: "subscribe", selection: { table: "tasks" } });
   const single = await request({ kind: "subscribe", selection: { table: "tasks", id: task.id } });

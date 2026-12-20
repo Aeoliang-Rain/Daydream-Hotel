@@ -148,13 +148,13 @@ export async function validateSource(raw: string, lock?: string) {
         key(target) &&
           other &&
           other.interface === v &&
-          ((l.role === "frontend" && other.role !== "frontend") ||
+          ((l.role === "frontend" && other.role === "local") ||
             (l.role === "local" && other.role === "cloud")),
         "DEPENDENCIES",
       );
     }
     const content = bytes(l);
-    if (l.role === "frontend") {
+    if (l.role === "frontend" || (l.role === "local" && l.kind === "js")) {
       check(l.kind === "js");
       const source = new TextDecoder("utf-8", { fatal: true }).decode(content);
       check(
@@ -170,11 +170,21 @@ export async function validateSource(raw: string, lock?: string) {
       await invokeWorker(content, undefined, 16, 3000, new AbortController().signal);
     for (const name of l.allow ?? []) {
       const a = p.actions.find((x) => x.name === name);
+      const targetLayer = a ? p.layers[a.layer] : undefined;
+      const direct = a ? Object.hasOwn(l.requires, a.layer) : false;
+      const oneHop =
+        a && targetLayer?.role === "cloud"
+          ? Object.entries(l.requires).some(([mid, iface]) => {
+              const local = p.layers[mid];
+              return (
+                local?.role === "local" &&
+                local.interface === iface &&
+                local.requires[a.layer] === targetLayer.interface
+              );
+            })
+          : false;
       check(
-        a &&
-          l.role === "frontend" &&
-          Object.hasOwn(l.requires, a.layer) &&
-          a.audience.includes("ui"),
+        a && l.role === "frontend" && (direct || oneHop) && a.audience.includes("ui"),
         "DEPENDENCIES",
       );
     }

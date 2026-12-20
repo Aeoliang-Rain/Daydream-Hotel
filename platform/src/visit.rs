@@ -120,6 +120,9 @@ const CLOUD_CAPABILITIES: &[&str] = &[
     "crossDreamDelegation",
     "studioPublish",
 ];
+pub(crate) fn is_cloud_capability(cap: &str) -> bool {
+    CLOUD_CAPABILITIES.contains(&cap)
+}
 pub(crate) fn valid_preset(preset: &str) -> bool {
     matches!(
         preset,
@@ -165,7 +168,7 @@ struct Choice {
     tool: Option<String>,
     uid: Uuid,
     product: String,
-    preset: String,
+    preset: Option<String>,
     cloud_allowed: BTreeSet<String>,
     expires: u64,
     spent_until: u64,
@@ -245,7 +248,7 @@ impl Ledger {
                     }
                     let binding = tool.as_deref().unwrap_or_default();
                     let msg = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
-                    (issued, tool, preset.to_owned(), allowed, msg, mac)
+                    (issued, tool, Some(preset.to_owned()), allowed, msg, mac)
                 } else {
                     let Some((issued, mac)) = value.split_once('.') else {
                         return false;
@@ -263,7 +266,7 @@ impl Ledger {
                     };
                     let mut allowed = BTreeSet::new();
                     allowed.insert("cloudPrivacyRead".to_owned());
-                    (issued, tool, "custom".to_owned(), allowed, msg, mac)
+                    (issued, tool, None, allowed, msg, mac)
                 };
             let (Ok(issued), Ok(tag)) = (issued.parse::<u64>(), URL_SAFE_NO_PAD.decode(mac)) else {
                 return false;
@@ -323,11 +326,14 @@ impl Ledger {
         if entry.uid != uid || entry.product != product || !entry.enabled || entry.expires <= clock() {
             return None;
         }
-        Some(json!({
-            "preset": entry.preset,
+        let mut out = json!({
             "cloudAllowed": entry.cloud_allowed,
             "expires": entry.expires / 1000,
-        }))
+        });
+        if let Some(preset) = &entry.preset {
+            out["preset"] = json!(preset);
+        }
+        Some(out)
     }
     pub(crate) fn revoke_one(&self, op: &str, uid: Uuid, product: &str, cap: &str) -> bool {
         let Ok(mut table) = self.choices.lock() else {
@@ -336,7 +342,11 @@ impl Ledger {
         let Some(entry) = table.get_mut(op) else {
             return false;
         };
-        if entry.uid != uid || entry.product != product {
+        if entry.uid != uid
+            || entry.product != product
+            || !entry.enabled
+            || entry.expires <= clock()
+        {
             return false;
         }
         entry.cloud_allowed.remove(cap)
@@ -459,13 +469,50 @@ mod tests {
             "data": {}
         });
         assert!(ledger.allows(&req, actor, "studio", "studioPublish", false));
+        let st = ledger.status(&op, actor, "studio").unwrap();
+        assert_eq!(st["preset"], "script");
+        assert_eq!(st["cloudAllowed"], json!(["cloudPrivacyRead", "studioPublish"]));
         let mut poll = req.clone();
         poll.as_object_mut().unwrap().remove("visitReceipt");
         assert!(ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
         assert!(ledger.revoke_one(&op, actor, "studio", "studioPublish"));
+        let st_after = ledger.status(&op, actor, "studio").unwrap();
+        assert_eq!(st_after["preset"], "script");
+        assert_eq!(st_after["cloudAllowed"], json!(["cloudPrivacyRead"]));
         assert!(!ledger.allows(&poll, actor, "studio", "studioPublish", false));
         assert!(ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
         assert!(!ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", true));
+        assert!(ledger.status(&op, actor, "studio").is_none());
         assert!(!ledger.allows(&poll, actor, "studio", "cloudPrivacyRead", false));
+        assert!(!ledger.revoke_one(&op, actor, "studio", "cloudPrivacyRead"));
+
+        // Empty-permission v2 preset (e.g. temporary / incognito) still registers status without cloudPrivacyRead.
+        let op2 = operation(hotel, "traveler", "n2", "c2");
+        let empty = BTreeSet::new();
+        let signed2 = receipt_v2(&key, &op2, None, "temporary", &empty);
+        let req2 = json!({
+            "visit": op2,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed2,
+            "data": {}
+        });
+        assert!(!ledger.cloud(&req2, actor, "traveler", false));
+        let st2 = ledger.status(&op2, actor, "traveler").unwrap();
+        assert_eq!(st2["preset"], "temporary");
+        assert_eq!(st2["cloudAllowed"], json!([]));
+
+        // Legacy v1 receipt omits preset in status for backward compatibility.
+        let op3 = operation(hotel, "traveler", "n3", "c3");
+        let legacy = json!({
+            "visit": op3,
+            "visitExpires": now() + 60,
+            "visitReceipt": receipt(&key, &op3),
+            "data": {}
+        });
+        assert!(ledger.cloud(&legacy, actor, "traveler", false));
+        let st3 = ledger.status(&op3, actor, "traveler").unwrap();
+        assert!(st3.get("preset").is_none());
+        assert!(is_cloud_capability("studioPublish"));
+        assert!(!is_cloud_capability("login"));
     }
 }

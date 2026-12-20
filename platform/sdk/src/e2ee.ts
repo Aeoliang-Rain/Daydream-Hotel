@@ -111,10 +111,7 @@ export function encryption(bridge: { secure?: SecureRequest }) {
   });
 }
 
-export type MlsHistoryMode =
-  | "after_join"
-  | "current_snapshot"
-  | "approved_history";
+export type MlsHistoryMode = "after_join" | "current_snapshot" | "approved_history";
 
 export type MlsMemberIdentity = {
   instanceId: string;
@@ -202,10 +199,7 @@ export type MlsPrepared = {
 export type MlsCommitDriver = {
   prepare(): Promise<MlsPrepared>;
 
-  confirm(
-    bundle: MlsCommitBundle,
-    accepted: MlsAccepted,
-  ): Promise<MlsGroupSummary>;
+  confirm(bundle: MlsCommitBundle, accepted: MlsAccepted): Promise<MlsGroupSummary>;
 
   discard(bundle: MlsCommitBundle): Promise<void>;
 
@@ -213,9 +207,7 @@ export type MlsCommitDriver = {
 };
 
 function isEpoch(value: unknown): value is number {
-  return typeof value === "number"
-    && Number.isSafeInteger(value)
-    && value >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isTreeHash(value: unknown): value is string {
@@ -223,9 +215,7 @@ function isTreeHash(value: unknown): value is string {
 }
 
 function sameTree(left: string, right: string): boolean {
-  return isTreeHash(left)
-    && isTreeHash(right)
-    && left.toLowerCase() === right.toLowerCase();
+  return isTreeHash(left) && isTreeHash(right) && left.toLowerCase() === right.toLowerCase();
 }
 
 function isCommit(value: unknown): value is MlsCommit {
@@ -233,12 +223,14 @@ function isCommit(value: unknown): value is MlsCommit {
 
   const v = value as Partial<MlsCommit>;
 
-  return isEpoch(v.epoch)
-    && typeof v.actorDevice === "string"
-    && typeof v.commitB64 === "string"
-    && v.commitB64.length > 0
-    && v.commitB64.length <= 349528
-    && isTreeHash(v.treeHash);
+  return (
+    isEpoch(v.epoch) &&
+    typeof v.actorDevice === "string" &&
+    typeof v.commitB64 === "string" &&
+    v.commitB64.length > 0 &&
+    v.commitB64.length <= 349528 &&
+    isTreeHash(v.treeHash)
+  );
 }
 
 function conflictFrom(value: unknown): MlsEpochConflict | undefined {
@@ -247,20 +239,20 @@ function conflictFrom(value: unknown): MlsEpochConflict | undefined {
   const candidate = value as Partial<MlsEpochConflict>;
 
   if (
-    candidate.error !== "MLS_EPOCH_CONFLICT"
-    || !isEpoch(candidate.currentEpoch)
-    || !Array.isArray(candidate.missingCommits)
-    || candidate.missingCommits.length > 128
-    || !candidate.missingCommits.every(isCommit)
-  ) return undefined;
+    candidate.error !== "MLS_EPOCH_CONFLICT" ||
+    !isEpoch(candidate.currentEpoch) ||
+    !Array.isArray(candidate.missingCommits) ||
+    candidate.missingCommits.length > 128 ||
+    !candidate.missingCommits.every(isCommit)
+  )
+    return undefined;
 
   return candidate as MlsEpochConflict;
 }
 
 function groupIdB64(groupId: string): string {
-  if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(groupId)
-  ) throw Error("INVALID_MLS_GROUP");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(groupId))
+    throw Error("INVALID_MLS_GROUP");
 
   const hex = groupId.replaceAll("-", "");
   let binary = "";
@@ -276,27 +268,22 @@ function validateProposal(groupId: string, proposal: MlsPrepared): MlsSubmit {
   const { bundle: b, addedDevices = [], removedDevices = [] } = proposal;
 
   if (
-    b.groupIdB64 !== groupIdB64(groupId)
-    || !isEpoch(b.expectedEpoch)
-    || !isEpoch(b.nextEpoch)
-    || b.nextEpoch !== b.expectedEpoch + 1
-    || !isTreeHash(b.nextTreeHashHex)
-    || typeof b.commitB64 !== "string"
-    || !b.commitB64.length
-    || b.commitB64.length > 349528
-    || addedDevices.length > 1
-    || removedDevices.length > 256
-    || new Set(removedDevices).size !== removedDevices.length
-    || (addedDevices.length === 1) !== (b.welcomeB64 != null)
-    || (
-      b.welcomeB64 != null
-      && (
-        typeof b.welcomeB64 !== "string"
-        || !b.welcomeB64.length
-        || b.welcomeB64.length > 349528
-      )
-    )
-  ) throw Error("INVALID_MLS_PROPOSAL");
+    b.groupIdB64 !== groupIdB64(groupId) ||
+    !isEpoch(b.expectedEpoch) ||
+    !isEpoch(b.nextEpoch) ||
+    b.nextEpoch !== b.expectedEpoch + 1 ||
+    !isTreeHash(b.nextTreeHashHex) ||
+    typeof b.commitB64 !== "string" ||
+    !b.commitB64.length ||
+    b.commitB64.length > 349528 ||
+    addedDevices.length > 1 ||
+    removedDevices.length > 256 ||
+    new Set(removedDevices).size !== removedDevices.length ||
+    (addedDevices.length === 1) !== (b.welcomeB64 != null) ||
+    (b.welcomeB64 != null &&
+      (typeof b.welcomeB64 !== "string" || !b.welcomeB64.length || b.welcomeB64.length > 349528))
+  )
+    throw Error("INVALID_MLS_PROPOSAL");
 
   return {
     groupId,
@@ -309,73 +296,53 @@ function validateProposal(groupId: string, proposal: MlsPrepared): MlsSubmit {
   };
 }
 
-function createMlsClient(call: SecureRequest) {
+export function createMlsClient(call: SecureRequest) {
   const publishKeyPackages = (packagesB64: readonly string[]) => {
     if (
-      packagesB64.length < 1
-      || packagesB64.length > 32
-      || packagesB64.some(p => !p.length || p.length > 87384)
-    ) throw Error("INVALID_MLS_REQUEST");
+      packagesB64.length < 1 ||
+      packagesB64.length > 32 ||
+      packagesB64.some((p) => !p.length || p.length > 87384)
+    )
+      throw Error("INVALID_MLS_REQUEST");
 
-    return call<{ inserted: number; available: number }>(
-      "mlsPublishKeyPackages",
-      { packagesB64 },
-    );
+    return call<{ inserted: number; available: number }>("mlsPublishKeyPackages", { packagesB64 });
   };
 
   const claimKeyPackage = (targetDevice: string) =>
     call<MlsKeyPackage>("mlsClaimKeyPackage", { targetDevice });
 
   const createGroup = (groupId: string, treeHash: string) =>
-    call<MlsAccepted & { groupId: string }>(
-      "mlsCreateGroup",
-      { groupId, treeHash },
-    );
+    call<MlsAccepted & { groupId: string }>("mlsCreateGroup", { groupId, treeHash });
 
   const submitCommit = async (input: MlsSubmit): Promise<MlsAccepted> => {
-    const result = await call<MlsAccepted | MlsEpochConflict>(
-      "mlsSubmitCommit",
-      input,
-    );
+    const result = await call<MlsAccepted | MlsEpochConflict>("mlsSubmitCommit", input);
 
     const conflict = conflictFrom(result);
     if (conflict) throw conflict;
 
-    if (
-      !result
-      || !("epoch" in result)
-      || !isEpoch(result.epoch)
-      || !isTreeHash(result.treeHash)
-    ) throw Error("INVALID_MLS_RESPONSE");
+    if (!result || !("epoch" in result) || !isEpoch(result.epoch) || !isTreeHash(result.treeHash))
+      throw Error("INVALID_MLS_RESPONSE");
 
     return result;
   };
 
-  const fetchCommits = async (
-    groupId: string,
-    afterEpoch: number,
-  ): Promise<MlsCommit[]> => {
+  const fetchCommits = async (groupId: string, afterEpoch: number): Promise<MlsCommit[]> => {
     if (!isEpoch(afterEpoch)) throw Error("INVALID_MLS_EPOCH");
 
-    const result = await call<{ commits: MlsCommit[] }>(
-      "mlsFetchCommits",
-      { groupId, afterEpoch },
-    );
+    const result = await call<{ commits: MlsCommit[] }>("mlsFetchCommits", { groupId, afterEpoch });
 
     if (
-      !Array.isArray(result?.commits)
-      || result.commits.length > 128
-      || !result.commits.every(isCommit)
-    ) throw Error("INVALID_MLS_RESPONSE");
+      !Array.isArray(result?.commits) ||
+      result.commits.length > 128 ||
+      !result.commits.every(isCommit)
+    )
+      throw Error("INVALID_MLS_RESPONSE");
 
     return result.commits;
   };
 
   const fetchWelcomes = async (): Promise<MlsWelcome[]> => {
-    const result = await call<{ welcomes: MlsWelcome[] }>(
-      "mlsFetchWelcomes",
-      {},
-    );
+    const result = await call<{ welcomes: MlsWelcome[] }>("mlsFetchWelcomes", {});
 
     if (!Array.isArray(result?.welcomes) || result.welcomes.length > 64)
       throw Error("INVALID_MLS_RESPONSE");
@@ -383,31 +350,26 @@ function createMlsClient(call: SecureRequest) {
     return result.welcomes;
   };
 
-  const ackWelcome = (welcomeId: string) =>
-    call<Completion>("mlsAckWelcome", { welcomeId });
+  const ackWelcome = (welcomeId: string) => call<Completion>("mlsAckWelcome", { welcomeId });
 
-  async function commitWithRetry(
-    groupId: string,
-    driver: MlsCommitDriver,
-  ): Promise<MlsAccepted> {
+  async function commitWithRetry(groupId: string, driver: MlsCommitDriver): Promise<MlsAccepted> {
     const expectedGroup = groupIdB64(groupId);
 
-    async function confirm(
-      bundle: MlsCommitBundle,
-      accepted: MlsAccepted,
-    ): Promise<MlsAccepted> {
+    async function confirm(bundle: MlsCommitBundle, accepted: MlsAccepted): Promise<MlsAccepted> {
       if (
-        accepted.epoch !== bundle.nextEpoch
-        || !sameTree(accepted.treeHash, bundle.nextTreeHashHex)
-      ) throw Error("MLS_ACCEPTANCE_MISMATCH");
+        accepted.epoch !== bundle.nextEpoch ||
+        !sameTree(accepted.treeHash, bundle.nextTreeHashHex)
+      )
+        throw Error("MLS_ACCEPTANCE_MISMATCH");
 
       const summary = await driver.confirm(bundle, accepted);
 
       if (
-        summary.groupIdB64 !== expectedGroup
-        || summary.epoch !== accepted.epoch
-        || !sameTree(summary.treeHashHex, accepted.treeHash)
-      ) throw Error("MLS_CONFIRMATION_MISMATCH");
+        summary.groupIdB64 !== expectedGroup ||
+        summary.epoch !== accepted.epoch ||
+        !sameTree(summary.treeHashHex, accepted.treeHash)
+      )
+        throw Error("MLS_CONFIRMATION_MISMATCH");
 
       return accepted;
     }
@@ -463,10 +425,11 @@ function createMlsClient(call: SecureRequest) {
             if (summary === null) throw Error("MLS_MEMBER_REMOVED");
 
             if (
-              summary.groupIdB64 !== expectedGroup
-              || summary.epoch !== winning.epoch
-              || !sameTree(summary.treeHashHex, winning.treeHash)
-            ) throw Error("MLS_REPLAY_MISMATCH");
+              summary.groupIdB64 !== expectedGroup ||
+              summary.epoch !== winning.epoch ||
+              !sameTree(summary.treeHashHex, winning.treeHash)
+            )
+              throw Error("MLS_REPLAY_MISMATCH");
 
             cursor = winning.epoch;
           }

@@ -154,10 +154,9 @@ fn limited_correction(prior: &Value, after: &Value) -> bool {
 }
 fn trust(request: &Value) -> String {
     digest(&json!([
-        request["frontend"],
-        request["frontendDigest"],
         request["local"],
-        request["localDigest"]
+        request["localDigest"],
+        request["digest"]
     ]))
 }
 fn clean(v: &Value) -> String {
@@ -1081,11 +1080,30 @@ mod tests {
             fresh.read_decision(&scope, |_| panic!("already trusted")),
             Ok(1)
         );
-        let mut different = renewed.clone();
-        different["frontendDigest"] = json!("unrelated");
+        // Switching dream frontends without upgrading the dream keeps permanent preference valid.
+        let mut switched_frontend = renewed.clone();
+        switched_frontend["frontend"] = json!("large-print");
+        switched_frontend["frontendDigest"] = json!("unrelated-frontend-digest");
         assert_eq!(
-            fresh.read_decision(&different, |msg| {
+            fresh.read_decision(&switched_frontend, |_| panic!("frontend switch must stay trusted")),
+            Ok(1)
+        );
+        // Upgrading the local backend module invalidates permanent preference and re-prompts with upgrade notice.
+        let mut upgraded_local = renewed.clone();
+        upgraded_local["localDigest"] = json!("upgraded-local-module-digest");
+        assert_eq!(
+            fresh.read_decision(&upgraded_local, |msg| {
                 assert!(msg.contains("已变化"));
+                1
+            }),
+            Ok(1)
+        );
+        // Upgrading the dream package digest also invalidates permanent preference.
+        let mut upgraded_pkg = renewed.clone();
+        upgraded_pkg["digest"] = json!("upgraded-package-digest");
+        assert_eq!(
+            fresh.read_decision(&upgraded_pkg, |msg| {
+                assert!(msg.contains("已升级"));
                 1
             }),
             Ok(1)
@@ -1118,8 +1136,15 @@ mod tests {
             Ok(1)
         );
         let mut other_front = correction.clone();
+        other_front["frontend"] = json!("alt-frontend");
         other_front["frontendDigest"] = json!("other");
-        assert!(fresh.read_decision(&other_front, |_| 0).is_err());
+        assert_eq!(
+            fresh.read_decision(&other_front, |_| panic!("frontend switch after correction stays trusted")),
+            Ok(1)
+        );
+        let mut other_local = correction.clone();
+        other_local["localDigest"] = json!("other-local");
+        assert!(fresh.read_decision(&other_local, |_| 0).is_err());
         correction["epoch"] = json!(99999);
         assert_eq!(
             fresh.read_decision(&correction, |_| 0),

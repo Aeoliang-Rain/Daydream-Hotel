@@ -54,7 +54,24 @@ async function rpc(command, data = {}, product = "traveler", status = 200, subje
     }),
   });
   const text = await res.text();
-  const value = text ? JSON.parse(text) : {};
+  let value = {};
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object") value = parsed;
+    } catch {
+      if (res.ok) throw Error(`${command} returned invalid JSON: ${text.slice(0, 120)}`);
+      value = {
+        error: res.status === 408 ? "REQUEST_TIMEOUT" : res.status === 502 || res.status === 503 ? "UPSTREAM_UNAVAILABLE" : "REQUEST_FAILED",
+      };
+    }
+  } else if (res.ok) {
+    throw Error(`${command} returned empty 2xx body`);
+  } else {
+    value = {
+      error: res.status === 408 ? "REQUEST_TIMEOUT" : res.status === 502 || res.status === 503 ? "UPSTREAM_UNAVAILABLE" : "REQUEST_FAILED",
+    };
+  }
   assert.ok([status].flat().includes(res.status), `${command} got ${res.status}: ${text}`);
   return value;
 }
@@ -268,12 +285,16 @@ try {
   const commitDump = (await db.query("SELECT encode(commit_bytes, 'hex') AS h FROM mls_commit_log")).rows.map((r) => r.h).join("");
   assert(!commitDump.includes(Buffer.from("post-removal-secret").toString("hex")));
 
-  // 7. Async verifyPoint enqueue + status + cancel smoke test
+  // 7. Async verifyPoint enqueue + concurrent dedup + status + cancel smoke test
   await rpc("checkpoint", {}, "admin", 200, "alice");
   const pts = await rpc("points", { scope: "hotel" }, "admin", 200, "alice");
   assert(pts.length >= 1);
-  const vj = await rpc("startVerifyPoint", { point: pts[0].id }, "admin", 200, "alice");
+  const [vj, vjDup] = await Promise.all([
+    rpc("startVerifyPoint", { point: pts[0].id }, "admin", 200, "alice"),
+    rpc("startVerifyPoint", { point: pts[0].id }, "admin", 200, "alice"),
+  ]);
   assert(vj.jobId);
+  assert.equal(vjDup.jobId, vj.jobId);
   const st = await rpc("verifyPointStatus", { jobId: vj.jobId }, "admin", 200, "alice");
   assert.equal(st.jobId, vj.jobId);
   await rpc("cancelVerifyPoint", { jobId: vj.jobId }, "admin", 200, "alice");

@@ -27,6 +27,7 @@ for product in traveler studio admin; do
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
   for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
+  if [[ -d platform/device/dist/device/snippets ]]; then diff -ru platform/device/dist/device/snippets "$web/device/snippets"; fi
   test -s "$web/device/program.worker.js"
   if [[ "$product" == studio ]]; then test -s "$web/device/StudioWorker.js"; fi
   for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
@@ -78,6 +79,7 @@ for channel in development stable; do
         node check-builds.mjs "$dir"
       fi
       node verify-dream-identity.mjs "$dir"
+      node verify-mls.mjs "$dir/hotel"
       TRANSFER_STUDIO_DATA=1 node transfer/check-recovery.mjs "$dir/hotel"
       TRANSFER_STUDIO_DATA=0 node transfer/check-recovery.mjs "$dir/hotel"
       TRANSFER_STUDIO_DATA=0 TRANSFER_STORAGE=source-s3 node transfer/check-recovery.mjs "$dir/hotel"

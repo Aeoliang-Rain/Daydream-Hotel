@@ -176,6 +176,7 @@ async fn serve_package(package: Value) -> RunningHost {
         instance: id(),
         http: http.clone(),
         pending: None,
+        staged: None,
         tunnel: false,
         session: Some("hotel=local".into()),
         modes: vec![],

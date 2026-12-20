@@ -498,19 +498,7 @@ impl Binding {
 }
 
 async fn revoke(c: &Connection, cookie: &str) -> Outcome<()> {
-    let reply = c
-        .http
-        .post(format!("{}/client/logout", c.entry))
-        .header(header::COOKIE, combine(&c.routing, cookie)?)
-        .header("origin", &c.entry)
-        .header("x-daydream", "4")
-        .send()
-        .await
-        .map_err(|_| upstream())?;
-    if !reply.status().is_success() && reply.status() != StatusCode::UNAUTHORIZED {
-        return Err(upstream());
-    }
-    Ok(())
+    crate::revoke_cloud_session(&c.http, &c.entry, &c.routing, cookie).await
 }
 pub(super) async fn release(c: &Connection, product: &str, explicit: bool) -> Outcome<bool> {
     if let Some(cookie) = c.session.as_deref() {
@@ -525,6 +513,8 @@ pub(super) async fn release(c: &Connection, product: &str, explicit: bool) -> Ou
         if explicit || !c.binding.policy.stay || c.binding.owner.is_none() {
             return Ok(revoke(c, cookie).await.is_ok());
         }
+    } else if let Some(staged) = &c.staged {
+        return Ok(revoke(c, &staged.session).await.is_ok());
     } else if let Some(pending) = &c.pending {
         return Ok(revoke(c, &pending.credential).await.is_ok());
     }

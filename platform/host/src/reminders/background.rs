@@ -259,6 +259,7 @@ mod tests {
             instance: hotel.clone(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             pending: None,
+            staged: None,
             tunnel: false,
             session: Some("session=local".into()),
             modes: vec![],

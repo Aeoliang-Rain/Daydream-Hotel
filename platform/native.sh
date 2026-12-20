@@ -12,7 +12,7 @@ if [[ "$target" == windows ]]; then export CARGO_TARGET_DIR="$(pwd -W)/platform/
 out="$PWD/platform/host/dist"
 mkdir "$out"
 cargo fetch --manifest-path platform/host/Cargo.toml --locked
-cargo test --manifest-path platform/host/Cargo.toml --locked --offline
+cargo test --manifest-path platform/host/Cargo.toml --locked --offline -- --test-threads=1
 bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
 case "$target" in
@@ -42,6 +42,7 @@ for product in "${products[@]}"; do
     web="apps/web/v2/dist/$product"
     test -s "$web/device/program.worker.js"
     for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
+    if [[ -d platform/device/dist/device/snippets ]]; then diff -ru platform/device/dist/device/snippets "$web/device/snippets"; fi
     for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
     cp apps/web/v2/art/fonts/*txt LICENSE THIRD-PARTY-NOTICES.txt "$web/"
     cp apps/web/node_modules/three/LICENSE "$web/THREE-LICENSE.txt"

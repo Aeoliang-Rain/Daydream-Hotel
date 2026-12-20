@@ -402,6 +402,26 @@ pub async fn start_verify_job(
     if exists.is_none() {
         return Err(Fault(404, "POINT_MISSING"));
     }
+    let inserted = t
+        .query_opt(
+            "INSERT INTO verify_job(point, actor, status) VALUES($1, $2, 'queued')
+             ON CONFLICT (point) WHERE status IN ('queued','running') DO NOTHING
+             RETURNING id, point, status, checked, repairs, problem,
+               floor(extract(epoch from started))::bigint,
+               floor(extract(epoch from updated))::bigint,
+               floor(extract(epoch from finished))::bigint",
+            &[&point, &actor],
+        )
+        .await?;
+    if let Some(row) = inserted {
+        let info = job_json(&row);
+        t.execute(
+            "INSERT INTO event_log(actor,action,detail) VALUES($1,'verifyPointQueued',$2)",
+            &[&actor, &info],
+        )
+        .await?;
+        return Ok(info);
+    }
     if let Some(active) = t
         .query_opt(
             &format!("{JOB_SELECT} WHERE point=$1 AND status IN ('queued','running') LIMIT 1"),
@@ -411,23 +431,14 @@ pub async fn start_verify_job(
     {
         return Ok(job_json(&active));
     }
-    let row = t
-        .query_one(
-            "INSERT INTO verify_job(point, actor, status) VALUES($1, $2, 'queued')
-             RETURNING id, point, status, checked, repairs, problem,
-               floor(extract(epoch from started))::bigint,
-               floor(extract(epoch from updated))::bigint,
-               floor(extract(epoch from finished))::bigint",
-            &[&point, &actor],
+    let latest = t
+        .query_opt(
+            &format!("{JOB_SELECT} WHERE point=$1 ORDER BY started DESC LIMIT 1"),
+            &[&point],
         )
-        .await?;
-    let info = job_json(&row);
-    t.execute(
-        "INSERT INTO event_log(actor,action,detail) VALUES($1,'verifyPointQueued',$2)",
-        &[&actor, &info],
-    )
-    .await?;
-    Ok(info)
+        .await?
+        .ok_or(Fault(409, "CONFLICT"))?;
+    Ok(job_json(&latest))
 }
 
 pub async fn job_status(t: &Transaction<'_>, job_id: Uuid) -> Res<Value> {
@@ -500,6 +511,20 @@ pub async fn enqueue_periodic_if_idle(t: &Transaction<'_>) -> Res<Option<Uuid>> 
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepResult {
+    More,
+    Done,
+    Busy,
+}
+
+fn is_integrity_fault(code: &str) -> bool {
+    matches!(
+        code,
+        "POINT_CORRUPT" | "BLOB_CORRUPT" | "FILE_CORRUPT" | "POINT_MISSING" | "CHUNK_MISSING"
+    )
+}
+
 /// Executes at most ONE short-transaction batch (`batch_limit` objects) for either
 /// a targeted `job_id` or the oldest active `verify_job`.
 /// Releases both the DB connection and `pg_advisory_xact_lock_shared(208001)` at the end
@@ -509,7 +534,7 @@ pub async fn step_verify_job(
     disk: &Volume,
     target_job: Option<Uuid>,
     batch_limit: i64,
-) -> Res<bool> {
+) -> Res<StepResult> {
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
     let job_row = match target_job {
@@ -532,8 +557,38 @@ pub async fn step_verify_job(
         }
     };
     let Some(row) = job_row else {
+        let outcome = match target_job {
+            Some(jid) => {
+                let still_active = t
+                    .query_opt(
+                        "SELECT 1 FROM verify_job WHERE id=$1 AND status IN ('queued','running')",
+                        &[&jid],
+                    )
+                    .await?
+                    .is_some();
+                if still_active {
+                    StepResult::Busy
+                } else {
+                    StepResult::Done
+                }
+            }
+            None => {
+                let any_active = t
+                    .query_opt(
+                        "SELECT 1 FROM verify_job WHERE status IN ('queued','running') LIMIT 1",
+                        &[],
+                    )
+                    .await?
+                    .is_some();
+                if any_active {
+                    StepResult::Busy
+                } else {
+                    StepResult::Done
+                }
+            }
+        };
         t.commit().await?;
-        return Ok(false);
+        return Ok(outcome);
     };
     let job_id: Uuid = row.get(0);
     let point: Uuid = row.get(1);
@@ -563,12 +618,15 @@ pub async fn step_verify_job(
                 .await?;
                 c
             }
-            Err(Fault(_, code)) => {
+            Err(fault @ Fault(_, code)) => {
+                if !is_integrity_fault(code) {
+                    return Err(fault);
+                }
                 t.batch_execute("ROLLBACK TO SAVEPOINT scrub_init").await?;
                 t.batch_execute("RELEASE SAVEPOINT scrub_init").await?;
                 finish_job(&t, job_id, point, actor, Some(code), checked, repairs).await?;
                 t.commit().await?;
-                return Ok(false);
+                return Ok(StepResult::Done);
             }
         }
     } else {
@@ -612,11 +670,11 @@ pub async fn step_verify_job(
     }
     .await;
 
-    let more_work = match batch_res {
+    let outcome = match batch_res {
         Ok(count) if (count as i64) < limit => {
             t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
             finish_job(&t, job_id, point, actor, None, checked, repairs).await?;
-            false
+            StepResult::Done
         }
         Ok(_) => {
             t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
@@ -627,17 +685,20 @@ pub async fn step_verify_job(
                 &[&job_id, &last_user, &last_app, &last_key, &checked, &repairs],
             )
             .await?;
-            true
+            StepResult::More
         }
-        Err(Fault(_, code)) => {
+        Err(fault @ Fault(_, code)) => {
+            if !is_integrity_fault(code) {
+                return Err(fault);
+            }
             t.batch_execute("ROLLBACK TO SAVEPOINT scrub_batch").await?;
             t.batch_execute("RELEASE SAVEPOINT scrub_batch").await?;
             finish_job(&t, job_id, point, actor, Some(code), checked, repairs).await?;
-            false
+            StepResult::Done
         }
     };
     t.commit().await?;
-    Ok(more_work)
+    Ok(outcome)
 }
 
 async fn finish_job(
@@ -691,14 +752,53 @@ pub async fn advance_bounded(
 ) -> Res<Value> {
     let deadline = std::time::Instant::now() + budget;
     while std::time::Instant::now() < deadline {
-        if !step_verify_job(pool, disk, Some(job_id), 64).await? {
-            break;
+        match step_verify_job(pool, disk, Some(job_id), 64).await? {
+            StepResult::More => tokio::task::yield_now().await,
+            StepResult::Busy => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))).await;
+            }
+            StepResult::Done => break,
         }
-        tokio::task::yield_now().await;
     }
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
     let st = job_status(&t, job_id).await?;
     t.commit().await?;
     Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_fault_classifier_excludes_transient_db_and_volume_errors() {
+        for code in [
+            "POINT_CORRUPT",
+            "BLOB_CORRUPT",
+            "FILE_CORRUPT",
+            "POINT_MISSING",
+            "CHUNK_MISSING",
+        ] {
+            assert!(is_integrity_fault(code), "expected integrity fault: {code}");
+        }
+        for code in [
+            "DATABASE_UNAVAILABLE",
+            "CONFLICT",
+            "UNAVAILABLE",
+            "VOLUME_UNAVAILABLE",
+            "STORAGE_FULL",
+        ] {
+            assert!(
+                !is_integrity_fault(code),
+                "expected transient error, not integrity fault: {code}"
+            );
+        }
+        assert_ne!(StepResult::More, StepResult::Busy);
+        assert_ne!(StepResult::Busy, StepResult::Done);
+    }
 }

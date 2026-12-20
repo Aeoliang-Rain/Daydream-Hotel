@@ -96,6 +96,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
         instance: id(),
         http: http.clone(),
         pending: None,
+        staged: None,
         tunnel: false,
         session: Some("hotel=local".into()),
         modes: vec![],

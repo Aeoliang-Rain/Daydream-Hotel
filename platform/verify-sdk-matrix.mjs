@@ -22,7 +22,7 @@ async function pair(args, name) {
 export async function clipboardPair(args) {
   const samples = await pair(args, "clipboard");
   for (const ctx of samples) {
-    await args.rpc("allowProgram", { dream: ctx.dream, digest: ctx.digest, allow: [] });
+    await args.rpc("allowProgram", { dream: ctx.dream, digest: ctx.digest, allow: ["localCompute"] });
     const { epoch, result } = await args.rpc("open", ctx);
     await verifyProgram(result, ctx.digest);
     ctx.epoch = epoch;
@@ -238,8 +238,8 @@ async function privateBoundary(args, admin) {
     module_or_path: readFileSync(new URL("./device/dist/device/device_bg.wasm", import.meta.url)),
   });
   const [a, b] = await pair(args, "courier");
-  const user = await traveler(args, a, "matrixreader");
-  await user.call("allowProgram", { dream: b.dream, digest: b.digest, allow: [] });
+  const user = await traveler(args, a, "matrixreader", ["localCompute"]);
+  await user.call("allowProgram", { dream: b.dream, digest: b.digest, allow: ["localCompute"] });
   b.epoch = (await user.call("open", b)).epoch;
   const device = await user.add();
   const rev = async () => (await admin.get()).revision;
@@ -247,9 +247,12 @@ async function privateBoundary(args, admin) {
   const original = (await admin.get()).modes.find((item) => item.cap === cap)?.mode ?? "disabled";
   try {
     const left = await device.exec("create");
-    const right = await device.exec("create", {}, 200, b);
+    const right = await device.exec("create", {}, 200, { ...b, source: "bridge" });
     const begin = (ctx, session) =>
-      device.exec("begin", { session, permission: cap, purpose: "自测只读" }, 403, ctx);
+      device.exec("begin", { session, permission: cap, purpose: "自测只读" }, 403, {
+        ...ctx,
+        source: "bridge",
+      });
     await admin.set(await rev(), cap, "open", []);
     for (const [ctx, room] of [
       [a, left],
@@ -266,7 +269,7 @@ async function privateBoundary(args, admin) {
     const grant = await device.choose(left.session, "read");
     assert.deepEqual((await device.exec("list", grant)).items, []);
     await device.exec("send", grant, 403);
-    await device.exec("list", grant, 403, b);
+    await device.exec("list", grant, 403, { ...b, source: "bridge" });
     assert.equal((await begin(b, right.session)).error, "READER_NOT_APPROVED");
     await admin.trustReader(await rev(), a.dream, a.digest, false);
     await device.exec("list", grant, 403);

@@ -42,8 +42,17 @@ export function Policy({
   onChange,
   disabled,
 }: { value: Settings; onChange: (v: Settings) => void; disabled: boolean }) {
-  const [custom, edit] = useState(false);
-  const selected = custom ? "custom" : preset(value);
+  const [chosen, setChosen] = useState<keyof typeof names | undefined>(undefined);
+  const derived = preset(value);
+  const selected =
+    chosen === "custom"
+      ? "custom"
+      : chosen &&
+          (Object.keys(normal) as (keyof Settings)[]).every(
+            (key) => value[key] === presets[chosen][key],
+          )
+        ? chosen
+        : derived;
   return (
     <div className="stack">
       <Field label="在这台设备上">
@@ -52,7 +61,7 @@ export function Policy({
           value={selected}
           onChange={(e) => {
             const name = e.target.value as keyof typeof names;
-            edit(name === "custom");
+            setChosen(name);
             if (name !== "custom") onChange(presets[name]);
           }}
         >

@@ -16,22 +16,25 @@ fn receipt(challenge: &[u8], hash: &str, package: &str) -> [u8; 32] {
         .finalize()
         .into()
 }
+const FORBIDDEN_ENV: &[&str] = &[
+    "DATABASE_URL",
+    "BUILDER_PRIVATE_FILE",
+    "BUILDER_PUBLIC_KEY",
+    "HOTEL_DATA_KEY",
+    "HOTEL_SYNC_KEY",
+    "HOTEL_VISIT_KEY",
+    "KEY_ADMIN",
+    "KEY_TRAVELER",
+    "KEY_STUDIO",
+    "FORGEJO_READERS",
+    "FORGEJO_GIT_USERS",
+];
 pub async fn compiler() -> Res<()> {
     // Reject accidental injection of hotel credentials or signing configuration,
     // even if the process is invoked outside the production service manager.
-    if [
-        "DATABASE_URL",
-        "BUILDER_PRIVATE_FILE",
-        "BUILDER_PUBLIC_KEY",
-        "HOTEL_DATA_KEY",
-        "KEY_ADMIN",
-        "KEY_TRAVELER",
-        "KEY_STUDIO",
-        "FORGEJO_READERS",
-        "FORGEJO_GIT_USERS",
-    ]
-    .iter()
-    .any(|name| env::var_os(name).is_some())
+    if FORBIDDEN_ENV
+        .iter()
+        .any(|name| env::var_os(name).is_some())
     {
         return Err(BROKEN);
     }
@@ -181,5 +184,11 @@ mod tests {
                 accepted
             );
         }
+    }
+    #[test]
+    fn isolated_compiler_forbids_sync_and_visit_keys() {
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_SYNC_KEY"));
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_VISIT_KEY"));
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_DATA_KEY"));
     }
 }

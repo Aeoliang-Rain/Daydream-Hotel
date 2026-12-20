@@ -156,6 +156,10 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()
         for asset in ("device/worker.js", "device/device.js", "device/device_bg.wasm"):
             assert archive.read("assets/" + asset) == (Path(web) / asset).read_bytes()
+        for snippet in sorted((Path(web) / "device/snippets").rglob("*")):
+            if snippet.is_file():
+                rel = snippet.relative_to(Path(web)).as_posix()
+                assert archive.read("assets/" + rel) == snippet.read_bytes(), rel
         libraries = [name for name in archive.namelist() if name.startswith("lib/")]
         assert libraries == [f"lib/{abi}/libdaydream_native.so"]
         elf = archive.read(libraries[0])[:20]

@@ -1,7 +1,7 @@
 //! Cloud read decisions belong to the hotel and its isolated identity origin.
 //! A program may start, poll or cancel an operation but never approve one.
 use crate::{Fault, Res, control, digest, files, hotel::id, records, volume::Volume};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use ring::hmac;
 use serde_json::{Value, json};
 use tokio_postgres::Transaction;
@@ -48,6 +48,15 @@ fn text<'a>(v: &'a Value, k: &str) -> Res<&'a str> {
 }
 fn fingerprint(v: &Value) -> String {
     digest(v.to_string().as_bytes())
+}
+fn permanent_trust(
+    web: bool,
+    origin: &str,
+    client: &str,
+    local_digest: &str,
+    reader: &str,
+) -> String {
+    fingerprint(&json!([web, origin, client, local_digest, reader]))
 }
 
 struct Session<'a> {
@@ -274,7 +283,18 @@ pub(crate) async fn preferences(
         )
         .await?;
         let key_version = if let Some(key) = master_key {
-            Some(crate::mls::rotate_sync_key(t, key, uid, object).await?)
+            let exists = t
+                .query_opt(
+                    "SELECT 1 FROM cloud_object WHERE object_id=$1 FOR SHARE",
+                    &[&object],
+                )
+                .await?
+                .is_some();
+            if exists {
+                Some(crate::mls::rotate_sync_key(t, key, uid, object).await?)
+            } else {
+                None
+            }
         } else {
             t.execute(
                 "UPDATE sync_object_key SET revoked_at=clock_timestamp()
@@ -328,6 +348,7 @@ pub(crate) async fn run(
     m: &Value,
     auth: &Value,
     login_allowed: bool,
+    sync_key: Option<&[u8; 32]>,
 ) -> Res<Value> {
     let (instance, uid, app, epoch) = scope;
     let data = &auth["data"];
@@ -508,8 +529,9 @@ pub(crate) async fn run(
     // A reminder cannot substitute for a missing business permission.
     if !is_folder && t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Err(DENIED);}
     let object:Uuid=t.query_opt("SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",&[&app,&resource,&db["privacy"]]).await?.ok_or(CHANGED)?.get(0);
+    let is_paired_tool = tool_label.is_some();
     let own = if op["kind"] == "readOwn" {
-        if is_folder || encrypted || tool_label.is_some() {
+        if is_folder || encrypted || is_paired_tool {
             return Err(DENIED);
         }
         Some(crate::functions::own::prepare(t,scope,m,&source,data).await?)
@@ -525,14 +547,7 @@ pub(crate) async fn run(
         } else {
             &m["layers"][&source]
         };
-        let trust = fingerprint(&json!([
-            sess.web,
-            sess.origin,
-            sess.client,
-            source,
-            frontend["sha256"],
-            local_digest
-        ]));
+        let trust = permanent_trust(sess.web, sess.origin, sess.client, local_digest, &reader);
         let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
         let permanent = t
             .query_opt(
@@ -547,9 +562,9 @@ pub(crate) async fn run(
                     r.get::<_, Option<String>>(2),
                 )
             });
-        let upgraded = permanent
-            .as_ref()
-            .is_some_and(|(_, saved_pkg, _)| saved_pkg.as_deref() != Some(package));
+        let upgraded = permanent.as_ref().is_some_and(|(_, saved_pkg, saved_local)| {
+            saved_pkg.as_deref() != Some(package) || saved_local.as_deref() != Some(local_digest)
+        });
         let permanent_matches = permanent.as_ref().is_some_and(|(saved_trust, saved_pkg, saved_local)| {
             saved_trust == &trust
                 && saved_pkg.as_deref() == Some(package)
@@ -575,8 +590,9 @@ pub(crate) async fn run(
             } else {
                 None
             };
+            let prompt_trust = fingerprint(&json!([trust, source, frontend["sha256"]]));
             let fingerprint =
-                fingerprint(&json!([run, object, revision, trust, canonical, target]));
+                fingerprint(&json!([run, object, revision, prompt_trust, canonical, target]));
             let existing=t.query_opt("SELECT id,fingerprint,choice,used,expires>clock_timestamp(),extract(epoch from expires)::bigint,login_revision
                 FROM cloud_prompt WHERE run=$1 AND request=$2 FOR UPDATE",&[&run,&request]).await?;
             let (prompt, expires, choice) = if let Some(row) = existing {
@@ -652,6 +668,7 @@ pub(crate) async fn run(
                 .await?;
         }
     }
+    let is_own = own.is_some();
     let result = if let Some(action) = own {
         action.execute(t,scope,m,data).await?
     } else if encrypted {
@@ -689,7 +706,20 @@ pub(crate) async fn run(
         }
         result
     };
-    Ok(json!({"state":"approved","value":result}))
+    let mut out = json!({"state":"approved","value":result});
+    if read
+        && db["classification"] == "private"
+        && !is_own
+        && !is_paired_tool
+        && let Some(master_key) = sync_key
+    {
+        let sk = crate::mls::active_sync_key(t, master_key, uid, object).await?;
+        out["syncKey"] = json!({
+            "version": sk.key_version,
+            "keyB64": STANDARD.encode(sk.as_bytes()),
+        });
+    }
+    Ok(out)
 }
 
 // The gateway proves both its own identity and the operation attached to
@@ -763,4 +793,38 @@ pub(crate) async fn gateway(t: &Transaction<'_>, payload: &Value, signature: &st
     )
     .await?;
     Ok(json!({"saved":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permanent_trust_is_invariant_across_frontends_but_binds_local_backend_client_and_reader() {
+        let a = permanent_trust(false, "https://id.example.test", "native", "local_v1", "");
+        let b = permanent_trust(false, "https://id.example.test", "native", "local_v1", "");
+        assert_eq!(a, b);
+        // Changing local backend digest invalidates trust.
+        assert_ne!(
+            a,
+            permanent_trust(false, "https://id.example.test", "native", "local_v2", "")
+        );
+        // Changing client, origin, web mode, or paired automation reader invalidates trust.
+        assert_ne!(
+            a,
+            permanent_trust(false, "https://id.example.test", "other-client", "local_v1", "")
+        );
+        assert_ne!(
+            a,
+            permanent_trust(true, "https://id.example.test", "native", "local_v1", "")
+        );
+        assert_ne!(
+            a,
+            permanent_trust(false, "https://other.example.test", "native", "local_v1", "")
+        );
+        assert_ne!(
+            a,
+            permanent_trust(false, "https://id.example.test", "native", "local_v1", "tool-fp")
+        );
+    }
 }

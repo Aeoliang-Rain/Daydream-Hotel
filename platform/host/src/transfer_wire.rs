@@ -307,6 +307,9 @@ impl<'a> Link<'a> {
         lane.status(false).await?;
         Ok(lane)
     }
+    pub fn expires_at(&self) -> u64 {
+        self.session.expires_at
+    }
     pub async fn revoke(&mut self) -> Result<()> {
         self.send("POST", "/v1/cancel", vec![], 0)
             .await

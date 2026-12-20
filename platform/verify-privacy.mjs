@@ -175,7 +175,7 @@ async function verifyCompartments({
     [digest, dream, revision],
   );
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
-  await rpc("allowProgram", { dream, digest, allow: ["read", "write"] });
+  await rpc("allowProgram", { dream, digest, allow: ["localCompute", "read", "write"] });
   const target = { ...ctx, dream, digest };
   assert.equal((await rpc("open", target)).epoch, ctx.epoch);
   const { run } = await external.send("startPrivacyRun", { ...target, source: "main" });
@@ -348,6 +348,11 @@ export async function verifyPrivacy({
     const pkg = JSON.parse(
       readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
     );
+    const bridge = JSON.parse(
+      readFileSync(new URL("./examples/reminder/dream.json", import.meta.url), "utf8"),
+    ).layers.bridge;
+    pkg.layers.bridge = bridge;
+    pkg.layers.main.requires = { bridge: 1 };
     pkg.layers.large = { ...pkg.layers.main, label: "大字版" };
     const { installOwnReader, verifyOwnReader } = await import("./verify-read-own.mjs");
     const object = (id, label, purpose, contents, kind = "database") => ({
@@ -442,8 +447,8 @@ export async function verifyPrivacy({
             dream,
             digest,
             allow: pkg.resources.some((r) => r.location === "local")
-              ? ["localState", "read", "write"]
-              : ["read", "write"],
+              ? ["localCompute", "localState", "read", "write"]
+              : ["localCompute", "read", "write"],
           },
           "traveler",
           200,
@@ -522,7 +527,17 @@ export async function verifyPrivacy({
           }),
         });
         assert.equal(reply.headers.get("cache-control"), "no-store");
-        const value = await reply.json();
+        const text = await reply.text();
+        let value = {};
+        if (text) {
+          try {
+            value = JSON.parse(text);
+          } catch {
+            value = { error: reply.ok ? "INVALID_RESPONSE" : reply.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+          }
+        } else if (!reply.ok) {
+          value = { error: reply.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+        }
         if (status === null) {
           if (!reply.ok) throw Error(value.error ?? "REQUEST_FAILED");
           return value;
@@ -563,7 +578,15 @@ export async function verifyPrivacy({
       assert.equal(form.status, 200);
       assert.equal(form.headers["x-frame-options"], "DENY");
       assert.match(form.headers["content-security-policy"], /frame-ancestors 'none'/);
-      for (const term of ["单次", "本次运行（前端）", "不再问（后端）", "造梦者声明", "酒店服务端"])
+      for (const term of [
+        "单次",
+        "单运行",
+        "永久",
+        "不再问（危险：梦境升级或撤销后会失效）",
+        "唯一业务消费者（梦境本地后端）",
+        "造梦者声明",
+        "酒店服务端",
+      ])
         assert(form.body.includes(term));
       assert(!form.body.includes("sample-secret"));
       const csrf = form.body.match(/name="csrf" value="([^"]+)"/)[1];
@@ -643,9 +666,8 @@ export async function verifyPrivacy({
     });
     const { run: large } = await open(external, "large");
     const changed = read(large);
-    const consent = await decide(await poll(changed), "once");
-    assert(consent.includes("读取环境已更改"));
-    await poll(changed);
+    // R11 binds permanent consent to dream package & local backend digest, not frontend variant.
+    assert.equal((await poll(changed)).value.value, "sample-secret");
     await prefs.forget((await prefs.list())[0].object);
     assert.equal((await prefs.list()).length, 0);
     assert.equal((await poll(read(large))).state, "pending");
@@ -1007,7 +1029,13 @@ export async function verifyPrivacy({
     await rpc("open", initial, "traveler", 409);
     const corrected = ctx;
     const next = await open(external);
-    assert.equal((await poll(read(next.run))).state, "approved");
+    // R11: any dream upgrade invalidates permanent privacy consent and surfaces an upgrade warning.
+    const upgradeReq = read(next.run);
+    const promptUpgraded = await poll(upgradeReq);
+    assert.equal(promptUpgraded.state, "pending");
+    const upgradeForm = await decide(promptUpgraded, "remember");
+    assert(upgradeForm.includes("梦境已升级，请重新确认"));
+    assert.equal((await poll({ ...upgradeReq, prompt: promptUpgraded.id })).state, "approved");
     const oldCursor = (
       await poll(
         read(next.run, "journal", {

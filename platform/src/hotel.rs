@@ -51,6 +51,7 @@ struct Hotel {
     enrollment: Option<enrollment::Policy>,
     origins: dream_identity::Origins,
     data_key: Option<[u8; 32]>,
+    sync_key: Option<[u8; 32]>,
     visits: visit::Ledger,
     push: Arc<push::Adapters>,
     forge: Option<forge::Forge>,
@@ -146,6 +147,7 @@ pub async fn start() {
         "instance mismatch"
     );
     let data_key = studio_data::initialize(&db).await.expect("check HOTEL_DATA_KEY");
+    let sync_key = mls::sync_master_key().ok();
     let forge = forge::Forge::configure(&db, instance, false)
         .await
         .expect("invalid private Forgejo configuration");
@@ -173,6 +175,7 @@ pub async fn start() {
         origins: dream_identity::Origins::load(instance,trusted.as_deref()).expect("invalid HOTEL_IMPORT_ORIGINS"),
         push,
         data_key,
+        sync_key,
         visits: visit::Ledger::new(),
         forge,
         sources,
@@ -200,8 +203,15 @@ pub async fn start() {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         loop {
             match seals::step_verify_job(&verifier.pool, &verifier.volume, None, 64).await {
-                Ok(true) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-                Ok(false) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                Ok(seals::StepResult::More) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Ok(seals::StepResult::Busy) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                }
+                Ok(seals::StepResult::Done) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await
+                }
                 Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
             }
         }
@@ -422,7 +432,7 @@ async fn api(
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
- "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data,s.data_key.as_ref()).await?,
+ "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data,s.sync_key.as_ref()).await?,
  "checkPrivacyPrompt" if product=="traveler"=>privacy::check_prompt(&t,uid,data).await?,
  "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
  "pushDevice" if product=="traveler"||(operator&&data["op"]=="list")=>s.push.binding(&t,uid,&v).await?,
@@ -495,11 +505,61 @@ async fn api(
  let result=json!({"modes":modes,"revision":row.get::<_,i64>(0)});
  t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'setLoginPolicy',$2)",&[&uid,&result]).await?;
  result},
- "closeLoginChoice" if matches!(data["scope"].as_str(), Some("cloudPrivacy" | "all"))=>{
-     s.visits.cloud(&v,uid,product,true);
-     json!({"cloudPrivacy":false})
+ "closeLoginChoice" if data["scope"].as_str().is_some_and(|scope| {
+     matches!(scope, "all" | "cloudPrivacy" | "localPrivacy" | "device")
+         || visit::is_cloud_capability(scope)
+ }) => {
+     let scope = data["scope"].as_str().unwrap();
+     match scope {
+         "all" | "cloudPrivacy" => {
+             s.visits.cloud(&v, uid, product, true);
+             json!({"cloudPrivacy": false})
+         }
+         "localPrivacy" | "device" => {
+             let cloud_privacy = s.visits.cloud(&v, uid, product, false);
+             let mut out = json!({"cloudPrivacy": cloud_privacy, "closed": scope});
+             if let Some(op) = v["visit"].as_str()
+                 && let Some(st) = s.visits.status(op, uid, product)
+                 && let Some(preset) = st.get("preset")
+             {
+                 out["preset"] = preset.clone();
+                 out["cloudAllowed"] = st["cloudAllowed"].clone();
+             }
+             out
+         }
+         cap => {
+             if let Some(op) = v["visit"].as_str() {
+                 s.visits.revoke_one(op, uid, product, cap);
+             }
+             let cloud_privacy = s.visits.cloud(&v, uid, product, false);
+             let mut out = json!({"cloudPrivacy": cloud_privacy, "revoked": cap});
+             if let Some(op) = v["visit"].as_str()
+                 && let Some(st) = s.visits.status(op, uid, product)
+                 && let Some(preset) = st.get("preset")
+             {
+                 out["preset"] = preset.clone();
+                 out["cloudAllowed"] = st["cloudAllowed"].clone();
+             }
+             out
+         }
+     }
  },
- "me"=>json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":{"cloudPrivacy":s.visits.cloud(&v,uid,product,false),"localPrivacy":false,"device":false},"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL}),
+ "me" => {
+     let cloud_privacy = s.visits.cloud(&v, uid, product, false);
+     let mut login_choices = json!({
+         "cloudPrivacy": cloud_privacy,
+         "localPrivacy": false,
+         "device": false,
+     });
+     if let Some(op) = v["visit"].as_str()
+         && let Some(st) = s.visits.status(op, uid, product)
+         && let Some(preset) = st.get("preset")
+     {
+         login_choices["preset"] = preset.clone();
+         login_choices["cloudAllowed"] = st["cloudAllowed"].clone();
+     }
+     json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":login_choices,"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL})
+ },
  "legalRights"=>legal::rights::handle(&t,uid,operator,data,v["authenticated"].as_u64()).await?,
  "legalEditor"|"legalDraft"|"legalPublish"|"legalRead"|"legalAccept"|"legalChoice"|"legalWithdraw"=>legal::command(&s,&t,uid,operator,studio,cmd,data).await?,
  "listingDetails"=>listing::details(&t,uid,false,data).await?,
@@ -561,7 +621,12 @@ async fn api(
     studio::withdraw(&t,uid,data).await?
  },
  "studioData" if studio=>studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication).await?,
- "publish" if studio=>publish_build(&s,&t,uid,data,&publication,false).await?,
+ "publish" if studio=>{
+   if v["visit"].is_string() && !s.visits.allows(&v,uid,"studio","studioPublish",false) {
+     return Err(Fault(403,"LOGIN_PERMISSION_REQUIRED"));
+   }
+   publish_build(&s,&t,uid,data,&publication,false).await?
+ },
  "protocolPolicy"|"previewProtocol"|"setProtocol" if operator=>protocol_policy::manage(&s,&t,uid,cmd,&v).await?,
  "editionHistory"|"restrictEdition" if operator=>edition_watch::manage(&t,uid,cmd,data).await?,
  "recommend" if operator=>{let count=t.execute("UPDATE dream SET recommended=$2 WHERE id=$1 AND current_digest IS NOT NULL",&[&id(data,"dream")?,&data["enabled"].as_bool().ok_or(Fault(400,"INVALID_FIELD"))?]).await?;json!({"changed":count})},
@@ -1081,6 +1146,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
                 &manifest,
                 envelope,
                 s.visits.cloud(envelope, uid, "traveler", false),
+                s.sync_key.as_ref(),
             )
             .await;
         }

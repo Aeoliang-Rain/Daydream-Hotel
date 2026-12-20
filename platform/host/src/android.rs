@@ -218,10 +218,16 @@ pub(super) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()
     result.unwrap_or(false).then_some(()).ok_or(())
 }
 pub(super) fn choose(message: &str) -> Result<i32, ()> {
-    dialog(message, "chooseForLogin")
+    match dialog(message, "chooseForLogin")? {
+        choice @ 0..=3 => Ok(choice),
+        _ => Ok(crate::choices::CANCELLED),
+    }
 }
 pub(super) fn private(message: &str) -> Result<i32, ()> {
-    dialog(message, "chooseForRead")
+    match dialog(message, "chooseForRead")? {
+        choice @ 0..=3 => Ok(choice),
+        _ => Ok(0),
+    }
 }
 fn dialog(message: &str, method: &str) -> Result<i32, ()> {
     let app = APP.get().ok_or(())?;

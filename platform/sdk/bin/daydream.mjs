@@ -83,10 +83,7 @@ function describe(pkg) {
       ["frontend", "local", "cloud"].includes(layer.role) && ["js", "wasm"].includes(layer.kind),
       "INVALID_LAYER",
     );
-    demand(
-      !layer.secure?.length || layer.role === "local",
-      "LAYER_DEPENDENCY_DENIED",
-    );
+    demand(!layer.secure?.length || layer.role === "local", "LAYER_DEPENDENCY_DENIED");
     const bytes = Buffer.from(layer.body, "base64url");
     demand(
       bytes.toString("base64url") === layer.body && digest(bytes) === layer.sha256,
@@ -192,7 +189,9 @@ function describe(pkg) {
   const layers = Object.values(pkg.layers);
   const hasLocal = layers.filter((layer) => layer.role === "local").length >= 1;
   const needsPermission =
-    layers.some((layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length) ||
+    layers.some(
+      (layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length,
+    ) ||
     pkg.resources.length > 0 ||
     (pkg.connections?.length ?? 0) > 0 ||
     (pkg.notifications?.length ?? 0) > 0 ||

@@ -32,6 +32,198 @@ fn status(s: &Value) -> Result<bool> {
 fn is_retryable_transfer_error(err: &str) -> bool {
     matches!(err, SSH | "REMOTE_UNAVAILABLE")
 }
+
+#[derive(Clone, Copy, Debug)]
+struct RetryPolicy {
+    budget: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            budget: Duration::from_secs(30),
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+trait Channel: Sized + Send {
+    fn expires_at(&self) -> u64;
+    fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        data: Vec<u8>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    fn status(&mut self, start: bool) -> impl Future<Output = Result<Value>> + Send;
+    fn worker(&self) -> impl Future<Output = Result<Self>> + Send;
+}
+
+impl Channel for Link<'_> {
+    fn expires_at(&self) -> u64 {
+        Link::expires_at(self)
+    }
+    fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        data: Vec<u8>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        Link::send(self, method, path, data, limit)
+    }
+    fn status(&mut self, start: bool) -> impl Future<Output = Result<Value>> + Send {
+        Link::status(self, start)
+    }
+    fn worker(&self) -> impl Future<Output = Result<Self>> + Send {
+        Link::worker(self)
+    }
+}
+
+async fn sleep_controlled(p: &Panel, delay: Duration) -> Result<()> {
+    if delay.is_zero() {
+        return check(p);
+    }
+    controlled(p, async {
+        tokio::time::sleep(delay).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn wait_backoff(
+    p: &Panel,
+    expires_at: u64,
+    err: &'static str,
+    deadline: tokio::time::Instant,
+    backoff: &mut Duration,
+    policy: RetryPolicy,
+) -> Result<()> {
+    if !is_retryable_transfer_error(err) {
+        return Err(err);
+    }
+    check(p)?;
+    ensure(now() < expires_at, EXPIRED)?;
+    let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        return Err(err);
+    };
+    if remaining.is_zero() {
+        return Err(err);
+    }
+    let wait = (*backoff).min(remaining);
+    sleep_controlled(p, wait).await?;
+    *backoff = backoff.saturating_mul(2).min(policy.max_backoff);
+    Ok(())
+}
+
+async fn reconnect_with_budget<C: Channel>(
+    p: &Panel,
+    link: &mut C,
+    deadline: tokio::time::Instant,
+    backoff: &mut Duration,
+    policy: RetryPolicy,
+) -> Result<()> {
+    loop {
+        check(p)?;
+        ensure(now() < link.expires_at(), EXPIRED)?;
+        match controlled(p, link.worker()).await {
+            Ok(fresh) => {
+                *link = fresh;
+                return Ok(());
+            }
+            Err(e) => {
+                wait_backoff(p, link.expires_at(), e, deadline, backoff, policy).await?;
+            }
+        }
+    }
+}
+
+async fn status_with_reconnect<C: Channel>(
+    p: &Panel,
+    link: &mut C,
+    start: bool,
+    policy: RetryPolicy,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + policy.budget;
+    let mut backoff = policy.initial_backoff;
+    loop {
+        check(p)?;
+        ensure(now() < link.expires_at(), EXPIRED)?;
+        match controlled(p, link.status(start)).await {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                wait_backoff(p, link.expires_at(), e, deadline, &mut backoff, policy).await?;
+                reconnect_with_budget(p, link, deadline, &mut backoff, policy).await?;
+            }
+        }
+    }
+}
+
+async fn send_with_reconnect<C: Channel>(
+    p: &Panel,
+    link: &mut C,
+    method: &str,
+    path: &str,
+    data: &[u8],
+    limit: usize,
+    policy: RetryPolicy,
+) -> Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + policy.budget;
+    let mut backoff = policy.initial_backoff;
+    loop {
+        check(p)?;
+        ensure(now() < link.expires_at(), EXPIRED)?;
+        match controlled(p, link.send(method, path, data.to_vec(), limit)).await {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                wait_backoff(p, link.expires_at(), e, deadline, &mut backoff, policy).await?;
+                reconnect_with_budget(p, link, deadline, &mut backoff, policy).await?;
+            }
+        }
+    }
+}
+
+async fn open_worker_with_retry<C: Channel>(
+    p: &Panel,
+    control: &C,
+    policy: RetryPolicy,
+) -> Result<C> {
+    let deadline = tokio::time::Instant::now() + policy.budget;
+    let mut backoff = policy.initial_backoff;
+    loop {
+        check(p)?;
+        ensure(now() < control.expires_at(), EXPIRED)?;
+        match controlled(p, control.worker()).await {
+            Ok(worker) => return Ok(worker),
+            Err(e) => {
+                wait_backoff(p, control.expires_at(), e, deadline, &mut backoff, policy).await?;
+            }
+        }
+    }
+}
+
+async fn open_initial_link<'a>(
+    t: &'a Ticket,
+    p: &Panel,
+    policy: RetryPolicy,
+) -> Result<Link<'a>> {
+    let deadline = tokio::time::Instant::now() + policy.budget;
+    let mut backoff = policy.initial_backoff;
+    loop {
+        check(p)?;
+        ensure(now() < t.expires_at, EXPIRED)?;
+        let key = device()?;
+        match controlled(p, Link::open(t, key)).await {
+            Ok(link) => return Ok(link),
+            Err(e) => {
+                wait_backoff(p, t.expires_at, e, deadline, &mut backoff, policy).await?;
+            }
+        }
+    }
+}
 fn check(p: &Panel) -> Result<()> {
     p.active()?;
     match p.control.load(Ordering::Acquire) {
@@ -155,8 +347,9 @@ impl Job {
             .map_err(|_| IO)??;
         check(p)?;
         p.adjust("connecting", 0, 0);
-        let mut link = Link::open(&t, device()?).await?;
-        let current = link.status(false).await?;
+        let policy = RetryPolicy::default();
+        let mut link = open_initial_link(&t, p, policy).await?;
+        let current = status_with_reconnect(p, &mut link, false, policy).await?;
         let result = if cancel {
             Err(CANCELLED)
         } else {
@@ -175,15 +368,20 @@ impl Job {
         result
     }
 }
-async fn finish_job(p: &Panel, link: &mut Link<'_>, mut state: Value) -> Result<Value> {
+async fn finish_job<C: Channel>(
+    p: &Panel,
+    link: &mut C,
+    mut state: Value,
+    policy: RetryPolicy,
+    poll_interval: Duration,
+) -> Result<Value> {
     check(p)?;
     if state["phase"] == "waiting" {
-        state = link.status(true).await?;
+        state = status_with_reconnect(p, link, true, policy).await?;
     }
     while !status(&state)? {
-        check(p)?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        state = link.status(false).await?;
+        sleep_controlled(p, poll_interval).await?;
+        state = status_with_reconnect(p, link, false, policy).await?;
     }
     check(p)?;
     Ok(state["result"].clone())
@@ -256,7 +454,11 @@ async fn controlled<T>(p: &Panel, task: impl Future<Output = Result<T>>) -> Resu
 }
 
 impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
-    async fn transfer(&self, control: &mut Link<'_>) -> Result<u64> {
+    async fn transfer_with_policy<C: Channel>(
+        &self,
+        control: &mut C,
+        policy: RetryPolicy,
+    ) -> Result<u64> {
         use futures_util::future::try_join_all;
         let p = self.panel;
         check(p)?;
@@ -276,10 +478,10 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
         // Keep unauthenticated connections below typical SSH startup caps.
         while count > 1 && workers.len() < count {
             let width = (count - workers.len()).min(4);
-            let open = try_join_all((0..width).map(|_| control.worker()));
+            let open = try_join_all((0..width).map(|_| open_worker_with_retry(p, control, policy)));
             workers.extend(controlled(p, open).await?);
         }
-        let links: Vec<_> = if count == 1 {
+        let links: Vec<&mut C> = if count == 1 {
             vec![control]
         } else {
             workers.iter_mut().collect()
@@ -297,55 +499,34 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
                         return Result::Ok(reused);
                     };
                     let path = format!("/v1/blocks/{id}");
-                    let mut attempts = 0u32;
-                    let block_reused = loop {
-                        check(p)?;
-                        let step: Result<u64> = match self.direction {
-                            Direction::Upload => {
-                                let data = verify_block(self.folder, id, *n)?;
-                                link.send("PUT", &path, data, 4096).await.map(|_| 0)
-                            }
-                            Direction::Download { stage, prior } => {
-                                if let Some(d) =
-                                    prior.and_then(|dir| verify_block(dir, id, *n).ok())
-                                {
-                                    ensure(d.len() == *n && hash(&d) == *id, BAD)?;
-                                    check(p)?;
-                                    let tmp = stage.join(Uuid::new_v4().to_string());
-                                    save(&tmp, &d)?;
-                                    fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
-                                    Ok(*n as u64)
-                                } else {
-                                    match link.send("GET", &path, vec![], *n).await {
-                                        Ok(data) => {
-                                            ensure(data.len() == *n && hash(&data) == *id, BAD)?;
-                                            check(p)?;
-                                            let tmp = stage.join(Uuid::new_v4().to_string());
-                                            save(&tmp, &data)?;
-                                            fs::rename(&tmp, self.folder.join(id))
-                                                .map_err(|_| IO)?;
-                                            Ok(0)
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                            }
-                        };
-                        match step {
-                            Ok(r) => break r,
-                            Err(e) if is_retryable_transfer_error(e) && attempts < 3 => {
-                                attempts += 1;
-                                let delay = Duration::from_millis((250 * attempts as u64).min(1500));
-                                controlled(p, async {
-                                    tokio::time::sleep(delay).await;
-                                    Ok(())
-                                })
+                    let block_reused = match self.direction {
+                        Direction::Upload => {
+                            let data = verify_block(self.folder, id, *n)?;
+                            send_with_reconnect(p, link, "PUT", &path, &data, 4096, policy)
                                 .await?;
+                            0
+                        }
+                        Direction::Download { stage, prior } => {
+                            if let Some(d) =
+                                prior.and_then(|dir| verify_block(dir, id, *n).ok())
+                            {
+                                ensure(d.len() == *n && hash(&d) == *id, BAD)?;
                                 check(p)?;
-                                // Rebuild only the dropped worker channel using the same pinned session.
-                                *link = controlled(p, link.worker()).await?;
+                                let tmp = stage.join(Uuid::new_v4().to_string());
+                                save(&tmp, &d)?;
+                                fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                                *n as u64
+                            } else {
+                                let data =
+                                    send_with_reconnect(p, link, "GET", &path, &[], *n, policy)
+                                        .await?;
+                                ensure(data.len() == *n && hash(&data) == *id, BAD)?;
+                                check(p)?;
+                                let tmp = stage.join(Uuid::new_v4().to_string());
+                                save(&tmp, &data)?;
+                                fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                                0
                             }
-                            Err(e) => return Err(e),
                         }
                     };
                     reused += block_reused;
@@ -414,6 +595,27 @@ pub(super) async fn backup(
     folder: &Path,
     current: Value,
 ) -> Result<Value> {
+    backup_with(
+        t,
+        p,
+        link,
+        folder,
+        current,
+        RetryPolicy::default(),
+        Duration::from_millis(500),
+    )
+    .await
+}
+
+async fn backup_with<C: Channel>(
+    t: &Ticket,
+    p: &Panel,
+    link: &mut C,
+    folder: &Path,
+    current: Value,
+    policy: RetryPolicy,
+    poll_interval: Duration,
+) -> Result<Value> {
     check_local(folder)?;
     let destination = folder.join(&t.package);
     ensure(
@@ -421,9 +623,9 @@ pub(super) async fn backup(
         "DUPLICATE_PACKAGE",
     )?;
     p.adjust("snapshot", 0, 0);
-    let summary = finish_job(p, link, current).await?;
+    let summary = finish_job(p, link, current, policy, poll_interval).await?;
     ensure(summary["package"] == t.package, BAD)?;
-    let raw = link.send("GET", "/v1/index", vec![], INDEX_LIMIT).await?;
+    let raw = send_with_reconnect(p, link, "GET", "/v1/index", &[], INDEX_LIMIT, policy).await?;
     let authority = t.authority()?;
     let i = Index::parse(&raw, &authority)?;
     ensure(i.instance == t.instance && i.package == t.package, BAD)?;
@@ -467,11 +669,11 @@ pub(super) async fn backup(
             prior: prior.as_deref(),
         },
     }
-    .transfer(link)
+    .transfer_with_policy(link, policy)
     .await?;
     local_verify(p, &stage, &i)?;
     ensure(read(&stage.join("pending"), INDEX_LIMIT)? == raw, BAD)?;
-    link.send("POST", "/v1/finish", vec![], 0).await?;
+    send_with_reconnect(p, link, "POST", "/v1/finish", &[], 0, policy).await?;
     fs::rename(stage.join("pending"), stage.join("index.json")).map_err(|_| IO)?;
     fs::rename(stage, &destination).map_err(|_| IO)?;
     let mut summary = i.summary();
@@ -485,11 +687,33 @@ pub(super) async fn restore(
     root: &Path,
     current: Value,
 ) -> Result<Value> {
+    restore_with(
+        t,
+        p,
+        link,
+        root,
+        current,
+        RetryPolicy::default(),
+        Duration::from_millis(500),
+    )
+    .await
+}
+
+async fn restore_with<C: Channel>(
+    t: &Ticket,
+    p: &Panel,
+    link: &mut C,
+    root: &Path,
+    current: Value,
+    policy: RetryPolicy,
+    poll_interval: Duration,
+) -> Result<Value> {
     let (i, raw) = catalog(root, &t.authority()?)?;
     ensure(i.instance == t.instance && i.package == t.package, BAD)?;
     local_verify(p, root, &i)?;
     if current["phase"] == "waiting" {
-        let response = link.send("PUT", "/v1/index", raw, INDEX_LIMIT).await?;
+        let response =
+            send_with_reconnect(p, link, "PUT", "/v1/index", &raw, INDEX_LIMIT, policy).await?;
         #[derive(Deserialize)]
         struct Reply {
             received: BTreeSet<String>,
@@ -506,24 +730,26 @@ pub(super) async fn restore(
             folder: &root.join("blocks"),
             direction: Direction::Upload,
         }
-        .transfer(link)
+        .transfer_with_policy(link, policy)
         .await?;
     }
     p.adjust("restoring", 0, 0);
-    let summary = finish_job(p, link, current).await?;
+    let summary = finish_job(p, link, current, policy, poll_interval).await?;
     ensure(
         summary["quarantined"] == true
             && summary["target"] == json!(t.target)
             && summary["package"] == t.package,
         BAD,
     )?;
-    link.send("POST", "/v1/finish", vec![], 0).await?;
+    send_with_reconnect(p, link, "POST", "/v1/finish", &[], 0, policy).await?;
     Ok(json!({"phase":"quarantined","result":i.summary()}))
 }
 
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+
     #[test]
     fn retryable_transfer_errors_exclude_terminal_conditions() {
         assert!(is_retryable_transfer_error(SSH));
@@ -531,5 +757,389 @@ mod retry_tests {
         for err in [CANCELLED, "PAUSED", DENIED, EXPIRED, SPACE, BAD, "ACCOUNT_CHANGED"] {
             assert!(!is_retryable_transfer_error(err), "must not retry {err}");
         }
+    }
+
+    struct FaultState {
+        raw_index: Vec<u8>,
+        source_blocks: BTreeMap<String, Vec<u8>>,
+        uploaded_blocks: BTreeMap<String, Vec<u8>>,
+        upload_put_counts: BTreeMap<String, usize>,
+        faults: BTreeMap<String, VecDeque<&'static str>>,
+        worker_faults: VecDeque<&'static str>,
+        reconnects: usize,
+        finished: bool,
+        phase: String,
+        target: Option<String>,
+        package: String,
+    }
+
+    struct MockChannel {
+        expires: u64,
+        state: Arc<Mutex<FaultState>>,
+    }
+
+    impl Channel for MockChannel {
+        fn expires_at(&self) -> u64 {
+            self.expires
+        }
+        async fn send(
+            &mut self,
+            method: &str,
+            path: &str,
+            data: Vec<u8>,
+            _limit: usize,
+        ) -> Result<Vec<u8>> {
+            let mut st = self.state.lock().unwrap();
+            let fault_key = if path.starts_with("/v1/blocks/") {
+                format!("{method} /v1/blocks/*")
+            } else {
+                format!("{method} {path}")
+            };
+            if let Some(err) = st.faults.get_mut(&fault_key).and_then(|q| q.pop_front()) {
+                return Err(err);
+            }
+            if let Some(err) = st
+                .faults
+                .get_mut(&format!("{method} {path}"))
+                .and_then(|q| q.pop_front())
+            {
+                return Err(err);
+            }
+            match (method, path) {
+                ("GET", "/v1/index") => Ok(st.raw_index.clone()),
+                ("PUT", "/v1/index") => {
+                    ensure(data == st.raw_index, BAD)?;
+                    let received: Vec<String> = st.uploaded_blocks.keys().cloned().collect();
+                    Ok(serde_json::to_vec(&json!({"received": received})).unwrap())
+                }
+                ("PUT", p) if p.starts_with("/v1/blocks/") => {
+                    let id = p.strip_prefix("/v1/blocks/").unwrap().to_owned();
+                    ensure(hash(&data) == id, BAD)?;
+                    *st.upload_put_counts.entry(id.clone()).or_insert(0) += 1;
+                    st.uploaded_blocks.entry(id).or_insert(data);
+                    Ok(br#"{"received":true}"#.to_vec())
+                }
+                ("GET", p) if p.starts_with("/v1/blocks/") => {
+                    let id = p.strip_prefix("/v1/blocks/").unwrap();
+                    st.source_blocks.get(id).cloned().ok_or(BAD)
+                }
+                ("POST", "/v1/finish") => {
+                    st.finished = true;
+                    Ok(vec![])
+                }
+                _ => Err(BAD),
+            }
+        }
+        async fn status(&mut self, start: bool) -> Result<Value> {
+            let mut st = self.state.lock().unwrap();
+            let key = if start { "POST /v1/start" } else { "GET /v1/status" };
+            if let Some(err) = st.faults.get_mut(key).and_then(|q| q.pop_front()) {
+                return Err(err);
+            }
+            if start && st.phase == "waiting" {
+                st.phase = "working".into();
+            } else if !start && st.phase == "working" {
+                st.phase = "complete".into();
+            }
+            let result = if st.phase == "complete" {
+                json!({
+                    "package": st.package,
+                    "quarantined": st.target.is_some(),
+                    "target": st.target
+                })
+            } else {
+                Value::Null
+            };
+            Ok(json!({
+                "phase": st.phase,
+                "result": result
+            }))
+        }
+        async fn worker(&self) -> Result<Self> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.worker_faults.pop_front() {
+                return Err(err);
+            }
+            st.reconnects += 1;
+            Ok(Self {
+                expires: self.expires,
+                state: self.state.clone(),
+            })
+        }
+    }
+
+    fn test_archive(
+        action: &str,
+        target: Option<String>,
+    ) -> (Ticket, Vec<u8>, BTreeMap<String, Vec<u8>>) {
+        let authority_pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+        let device_pair = Ed25519KeyPair::from_seed_unchecked(&[31; 32]).unwrap();
+        let instance = Uuid::new_v4().to_string();
+        let package = Uuid::new_v4().to_string();
+        let mut source_blocks = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
+        for i in 0u8..6 {
+            let payload = vec![100 + i; 64 + i as usize * 17];
+            let id = hash(&payload);
+            sizes.insert(id.clone(), payload.len());
+            source_blocks.insert(id, payload);
+        }
+        let catalog: Vec<String> = source_blocks.keys().take(1).cloned().collect();
+        let index: Index = serde_json::from_value(json!({
+            "format": "daydream.transfer/1",
+            "instance": instance,
+            "package": package,
+            "started": now(),
+            "version": "0.3.0",
+            "revision": "local",
+            "channel": "local",
+            "checkpoints": 1,
+            "oldest": null,
+            "newest": null,
+            "catalog": catalog,
+            "blocks": sizes,
+        }))
+        .unwrap();
+        let msg = [
+            b"daydream/transfer/index/1\n".as_slice(),
+            &serde_json::to_vec(&index).unwrap(),
+        ]
+        .concat();
+        let raw_index = serde_json::to_vec(&json!({
+            "index": index,
+            "signature": B64.encode(authority_pair.sign(&msg)),
+        }))
+        .unwrap();
+        let ssh_pub = base64::engine::general_purpose::STANDARD.encode(
+            [
+                b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20".as_slice(),
+                &[32; 32],
+            ]
+            .concat(),
+        );
+        let ticket: Ticket = serde_json::from_value(json!({
+            "instance": instance,
+            "actor": Uuid::new_v4().to_string(),
+            "package": package,
+            "action": action,
+            "generation": Uuid::new_v4().to_string(),
+            "target": target,
+            "expiresAt": now() + 600,
+            "ticket": B64.encode([11; 32]),
+            "identity": ssh_pub,
+            "hostKey": ssh_pub,
+            "device": B64.encode(device_pair.public_key()),
+            "authority": B64.encode(authority_pair.public_key()),
+            "host": "backup.example",
+            "port": 22,
+            "gateway": 5440,
+            "user": "transfer",
+        }))
+        .unwrap();
+        (ticket, raw_index, source_blocks)
+    }
+
+    fn test_panel() -> (Arc<crate::Local>, Arc<Panel>) {
+        let local = Arc::new(crate::Local {
+            access: Mutex::new(crate::Access::new("owner")),
+            port: 1,
+            product: "admin".to_owned(),
+            connection: tokio::sync::Mutex::new(None),
+        });
+        let p = panel(&local, None).unwrap();
+        p.begin().unwrap();
+        (local, p)
+    }
+
+    #[tokio::test]
+    async fn dropped_channel_mid_transfer_recovers_backup_and_restore_without_loss_or_duplication() {
+        let fast = RetryPolicy {
+            budget: Duration::from_secs(5),
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        };
+        let poll = Duration::from_millis(5);
+
+        // 1. Restore (upload): drops on PUT /v1/index, mid-transfer block PUTs, worker reconnect, status, and finish
+        let target_id = Uuid::new_v4().to_string();
+        let (t_restore, raw_restore, blocks_restore) =
+            test_archive("restore", Some(target_id.clone()));
+        let restore_dir = std::env::temp_dir().join(format!("ddh-restore-retry-{}", Uuid::new_v4()));
+        fs::create_dir_all(restore_dir.join("blocks")).unwrap();
+        save(&restore_dir.join("index.json"), &raw_restore).unwrap();
+        for (id, data) in &blocks_restore {
+            save(&restore_dir.join("blocks").join(id), data).unwrap();
+        }
+        let mut restore_faults = BTreeMap::new();
+        restore_faults.insert("PUT /v1/index".into(), VecDeque::from(["REMOTE_UNAVAILABLE"]));
+        restore_faults.insert("PUT /v1/blocks/*".into(), VecDeque::from([SSH, "REMOTE_UNAVAILABLE"]));
+        restore_faults.insert("POST /v1/start".into(), VecDeque::from([SSH]));
+        restore_faults.insert("GET /v1/status".into(), VecDeque::from(["REMOTE_UNAVAILABLE"]));
+        restore_faults.insert("POST /v1/finish".into(), VecDeque::from([SSH]));
+        let restore_state = Arc::new(Mutex::new(FaultState {
+            raw_index: raw_restore,
+            source_blocks: BTreeMap::new(),
+            uploaded_blocks: BTreeMap::new(),
+            upload_put_counts: BTreeMap::new(),
+            faults: restore_faults,
+            worker_faults: VecDeque::from([SSH, "REMOTE_UNAVAILABLE"]),
+            reconnects: 0,
+            finished: false,
+            phase: "waiting".into(),
+            target: Some(target_id),
+            package: t_restore.package.clone(),
+        }));
+        let (_local1, p1) = test_panel();
+        let mut ch1 = MockChannel {
+            expires: t_restore.expires_at,
+            state: restore_state.clone(),
+        };
+        let out_restore = restore_with(
+            &t_restore,
+            &p1,
+            &mut ch1,
+            &restore_dir,
+            json!({"phase": "waiting"}),
+            fast,
+            poll,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_restore["phase"], "quarantined");
+        {
+            let st = restore_state.lock().unwrap();
+            assert!(st.finished);
+            assert_eq!(st.uploaded_blocks.len(), blocks_restore.len());
+            assert_eq!(st.uploaded_blocks, blocks_restore);
+            // Every block succeeded exactly once (failed attempts rejected before persisting)
+            assert!(st.upload_put_counts.values().all(|&c| c == 1));
+            assert_eq!(st.reconnects, 6);
+            assert!(st.worker_faults.is_empty());
+        }
+        p1.stop();
+        let _ = fs::remove_dir_all(&restore_dir);
+
+        // 2. Backup (download): drops on status, GET /v1/index, mid-transfer block GETs, worker reconnect, and finish
+        let (t_backup, raw_backup, blocks_backup) = test_archive("backup", None);
+        let backup_dir = std::env::temp_dir().join(format!("ddh-backup-retry-{}", Uuid::new_v4()));
+        fs::create_dir_all(&backup_dir).unwrap();
+        let mut backup_faults = BTreeMap::new();
+        backup_faults.insert("POST /v1/start".into(), VecDeque::from([SSH]));
+        backup_faults.insert("GET /v1/status".into(), VecDeque::from(["REMOTE_UNAVAILABLE"]));
+        backup_faults.insert("GET /v1/index".into(), VecDeque::from([SSH]));
+        backup_faults.insert("GET /v1/blocks/*".into(), VecDeque::from(["REMOTE_UNAVAILABLE", SSH]));
+        backup_faults.insert("POST /v1/finish".into(), VecDeque::from(["REMOTE_UNAVAILABLE"]));
+        let backup_state = Arc::new(Mutex::new(FaultState {
+            raw_index: raw_backup.clone(),
+            source_blocks: blocks_backup.clone(),
+            uploaded_blocks: BTreeMap::new(),
+            upload_put_counts: BTreeMap::new(),
+            faults: backup_faults,
+            worker_faults: VecDeque::from([SSH]),
+            reconnects: 0,
+            finished: false,
+            phase: "waiting".into(),
+            target: None,
+            package: t_backup.package.clone(),
+        }));
+        let (_local2, p2) = test_panel();
+        let mut ch2 = MockChannel {
+            expires: t_backup.expires_at,
+            state: backup_state.clone(),
+        };
+        let out_backup = backup_with(
+            &t_backup,
+            &p2,
+            &mut ch2,
+            &backup_dir,
+            json!({"phase": "waiting"}),
+            fast,
+            poll,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_backup["phase"], "saved");
+        let saved_pkg = backup_dir.join(&t_backup.package);
+        assert_eq!(fs::read(saved_pkg.join("index.json")).unwrap(), raw_backup);
+        let saved_blocks_dir = saved_pkg.join("blocks");
+        let mut saved_entries = 0usize;
+        for entry in fs::read_dir(&saved_blocks_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path()).unwrap();
+            assert_eq!(blocks_backup.get(&name), Some(&bytes));
+            saved_entries += 1;
+        }
+        assert_eq!(saved_entries, blocks_backup.len());
+        assert!(backup_state.lock().unwrap().finished);
+        assert_eq!(backup_state.lock().unwrap().reconnects, 6);
+        p2.stop();
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_respects_pause_cancel_expiry_and_budget() {
+        struct AlwaysDrop {
+            expires: u64,
+        }
+        impl Channel for AlwaysDrop {
+            fn expires_at(&self) -> u64 {
+                self.expires
+            }
+            async fn send(&mut self, _: &str, _: &str, _: Vec<u8>, _: usize) -> Result<Vec<u8>> {
+                Err(SSH)
+            }
+            async fn status(&mut self, _: bool) -> Result<Value> {
+                Err(SSH)
+            }
+            async fn worker(&self) -> Result<Self> {
+                Err("REMOTE_UNAVAILABLE")
+            }
+        }
+
+        // Expired ticket stops immediately
+        let (_local, p) = test_panel();
+        let mut expired = AlwaysDrop { expires: now() };
+        assert_eq!(
+            status_with_reconnect(&p, &mut expired, false, RetryPolicy::default()).await,
+            Err(EXPIRED)
+        );
+
+        // Pause interrupts backoff promptly
+        let mut live = AlwaysDrop { expires: now() + 600 };
+        let pause_panel = p.clone();
+        let pause_task = async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            pause_panel.control.store(PAUSE, Ordering::Release);
+        };
+        let (res, ()) = tokio::join!(
+            status_with_reconnect(&p, &mut live, false, RetryPolicy::default()),
+            pause_task
+        );
+        assert_eq!(res, Err("PAUSED"));
+
+        // Cancel interrupts backoff promptly
+        p.control.store(ACTIVE, Ordering::Release);
+        let cancel_panel = p.clone();
+        let cancel_task = async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_panel.control.store(STOP, Ordering::Release);
+        };
+        let (res, ()) = tokio::join!(
+            status_with_reconnect(&p, &mut live, false, RetryPolicy::default()),
+            cancel_task
+        );
+        assert_eq!(res, Err(CANCELLED));
+
+        // Exhausted budget returns last transient error
+        p.control.store(ACTIVE, Ordering::Release);
+        let tiny = RetryPolicy {
+            budget: Duration::from_millis(40),
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+        };
+        let res = status_with_reconnect(&p, &mut live, false, tiny).await;
+        assert!(matches!(res, Err(SSH) | Err("REMOTE_UNAVAILABLE")));
+        p.stop();
     }
 }

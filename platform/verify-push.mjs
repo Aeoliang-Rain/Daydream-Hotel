@@ -16,7 +16,7 @@ export async function verifyPush(args) {
     ]);
     const call = (command, data, status = 200) =>
       rpc(command, data, "traveler", status, subject, undefined, visit);
-    await call("allowProgram", { dream, digest, allow: [] });
+    await call("allowProgram", { dream, digest, allow: ["localCompute"] });
     ctx.epoch = (await call("open", ctx)).epoch;
     const uid = (await call("me")).id;
     const member = (
@@ -181,11 +181,21 @@ export async function verifyPushStream({ db, alice, session, send }) {
   const request = (command, data = {}) => send("rpc", session, alice.context, { command, data });
   const call = async (command, data) => {
     const r = await request(command, data);
-    const reply = await r.json();
+    const text = await r.text();
+    let reply = {};
+    if (text) {
+      try {
+        reply = JSON.parse(text);
+      } catch {
+        reply = { error: r.ok ? "INVALID_RESPONSE" : r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+      }
+    } else if (!r.ok) {
+      reply = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
     assert.equal(r.status, 200, `${command} ${reply.error ?? ""}`);
     return reply;
   };
-  await call("allowProgram", { dream: ctx.dream, digest: ctx.digest, allow: [] });
+  await call("allowProgram", { dream: ctx.dream, digest: ctx.digest, allow: ["localCompute"] });
   ctx.epoch = (await call("open", ctx)).epoch;
   const {
     rows: [{ member }],

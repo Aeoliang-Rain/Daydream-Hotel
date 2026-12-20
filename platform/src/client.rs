@@ -272,7 +272,7 @@ impl Site {
             res.headers()
                 .get(name)
                 .and_then(|v| v.to_str().ok())
-                .filter(|s| s.len() < 120)
+                .filter(|s| s.len() < 512)
                 .map(str::to_owned)
         };
         Some((proof(visit::HEADER), proof(privacy::ATTEST)))
@@ -877,7 +877,7 @@ async fn callback(
     session.legal_sequence=me["legalSequence"].as_i64().unwrap_or(0);
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
-    if me["loginChoices"]["cloudPrivacy"] != true {
+    if !has_active_visit(&me["loginChoices"]) {
         session.operation = None;
     } else if let Some(key) = guard {
         let mut header = HeaderValue::from_str(&key).map_err(|_| bad())?;
@@ -976,9 +976,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         {
             auth.operation = None;
         }
-        if cmd == "closeLoginChoice"
-            && matches!(v["data"]["scope"].as_str(), Some("all" | "cloudPrivacy"))
-        {
+        if cmd == "closeLoginChoice" && clears_visit_operation(v["data"]["scope"].as_str()) {
             current.auth.operation = None;
         }
         // Bind every in-flight response to the actual session generation.
@@ -1103,4 +1101,36 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         return Ok(Json(me).into_response());
     }
     Ok(response)
+}
+
+fn has_active_visit(choices: &Value) -> bool {
+    choices["cloudPrivacy"] == true
+        || choices["preset"].as_str().is_some_and(|s| !s.is_empty())
+        || choices["cloudAllowed"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+}
+
+fn clears_visit_operation(scope: Option<&str>) -> bool {
+    matches!(scope, Some("all" | "cloudPrivacy"))
+}
+
+#[cfg(test)]
+mod visit_tests {
+    use super::*;
+    #[test]
+    fn v2_preset_and_granular_capabilities_retain_visit_operation() {
+        assert!(!has_active_visit(&json!({"cloudPrivacy": false, "localPrivacy": false, "device": false})));
+        assert!(has_active_visit(&json!({"cloudPrivacy": true, "localPrivacy": false, "device": false})));
+        assert!(has_active_visit(&json!({"cloudPrivacy": false, "preset": "temporary", "cloudAllowed": []})));
+        assert!(has_active_visit(&json!({"cloudPrivacy": false, "preset": "incognito", "cloudAllowed": []})));
+        assert!(has_active_visit(&json!({"cloudPrivacy": false, "cloudAllowed": ["studioPublish"]})));
+        assert!(clears_visit_operation(Some("all")));
+        assert!(clears_visit_operation(Some("cloudPrivacy")));
+        assert!(!clears_visit_operation(Some("studioPublish")));
+        assert!(!clears_visit_operation(Some("cloudPrivacyRead")));
+        assert!(!clears_visit_operation(Some("payment")));
+        assert!(!clears_visit_operation(Some("localPrivacy")));
+        assert!(!clears_visit_operation(Some("device")));
+    }
 }

@@ -83,8 +83,14 @@ describe("client pairing guidance", () => {
           expect(prose.includes("automation.md")).toBe(agent || compile);
           expect(prose.includes("只提供逐步手动指引")).toBe(!agent && !compile);
           expect(prose).toContain("复制本提示词不授予任何权限");
+          expect(prose).toContain("完整酒店前端独立登录");
+          expect(prose).toContain("脚本");
+          expect(prose).toContain("更高层级受信界面");
+          expect(prose).toContain("不得越权、自授或代点");
           expect(prose).toContain("权限不足时停止操作");
-          expect(prose).not.toMatch(/dhr1_|https?:|127\.0\.0\.1|Bearer|Cookie|Token/i);
+          expect(prose).not.toMatch(
+            /dhr1_|https?:|127\.0\.0\.1|192\.168\.|Bearer|Cookie|Token|PRIVATE KEY|api[_-]?key|password/i,
+          );
         }
       }
       const marker = "A01_SENTINEL";

@@ -297,6 +297,50 @@ fn render(body: String) -> Response {
     response
 }
 
+fn render_prompt_body(d: &Value, token: &str) -> Res<String> {
+    let kind = if d["kind"] == "folder" {
+        "文件夹"
+    } else {
+        "数据库"
+    };
+    let trust = if d["upgraded"] == true {
+        "<p class=\"warn\">梦境已升级，请重新确认。升级后原有永久授权已失效，请重新核对梦境本地后端摘要。</p>"
+    } else if d["trustChanged"] == true {
+        "<p class=\"warn\">读取环境已更改。请重新核对当前客户端与梦境本地后端。</p>"
+    } else {
+        ""
+    };
+    let items = d["contents"]
+        .as_array()
+        .ok_or_else(deny)?
+        .iter()
+        .map(escape)
+        .collect::<Vec<_>>()
+        .join("、");
+    Ok(format!(
+        r#"<h1>即将读取隐私数据</h1>{trust}
+<p>「{}」申请由梦境本地后端读取云端{kind}「{}」，用于{}。请确认你信任当前客户端与梦境本地后端。</p>
+<dl><dt>造梦者声明 · 包含内容</dt><dd>{items}</dd>
+<dt>客户端</dt><dd>{} · 设备与客户端版本未经独立核验</dd>
+<dt>唯一业务消费者（梦境本地后端）</dt><dd>梦境本地后端<br><small>本地后端摘要 {}</small></dd>
+<dt>当前前端实例</dt><dd>{}（{}）<br><small>前端组件摘要 {}</small></dd>
+<dt>负责提醒</dt><dd>酒店服务端</dd></dl>
+<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}">
+<button name="choice" value="once">单次</button><button name="choice" value="running">单运行</button>
+<button name="choice" value="remember" class="danger" style="flex-basis:100%;border-color:#c62828;color:#c62828">永久</button>
+<p class="warn" style="flex-basis:100%;margin:0;font-size:13px;color:#c62828">不再问（危险：梦境升级或撤销后会失效）</p>
+<button name="choice" value="cancel" class="cancel">取消本次读取</button></form>"#,
+        escape(&d["title"]),
+        escape(&d["label"]),
+        escape(&d["purpose"]),
+        escape(&d["client"]),
+        escape(&d["localDigest"]),
+        escape(&d["frontend"]),
+        escape(&d["source"]),
+        escape(&d["sha256"])
+    ))
+}
+
 async fn page(
     State(g): State<Shared>,
     scope: Option<axum::Extension<Isolated>>,
@@ -315,47 +359,7 @@ async fn page(
         "choice",
         &json!([id, info["operation"], info["display"]]),
     );
-    let d = &info["display"];
-    let kind = if d["kind"] == "folder" {
-        "文件夹"
-    } else {
-        "数据库"
-    };
-    let trust = if d["trustChanged"] == true {
-        "<p class=\"warn\">读取环境已更改。请重新核对当前客户端与前端。</p>"
-    } else {
-        ""
-    };
-    let source = if d["other"] == true {
-        "替代前端，来源未独立核验"
-    } else {
-        "随梦境发布的默认前端"
-    };
-    let items = d["contents"]
-        .as_array()
-        .ok_or_else(deny)?
-        .iter()
-        .map(escape)
-        .collect::<Vec<_>>()
-        .join("、");
-    let body = format!(
-        r#"<h1>即将读取隐私数据</h1>{trust}
-<p>「{}」申请读取云端{kind}「{}」，用于{}。请确认你信任当前客户端和前端。</p>
-<dl><dt>造梦者声明 · 包含内容</dt><dd>{items}</dd>
-<dt>客户端</dt><dd>{} · 设备与客户端版本未经独立核验</dd>
-<dt>收到数据的前端</dt><dd>{}（{}） · {source}<br><small>包内组件摘要 {}</small></dd>
-<dt>负责提醒</dt><dd>酒店服务端</dd></dl>
-<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}">
-<button name="choice" value="once">单次</button><button name="choice" value="running">本次运行（前端）</button><button name="choice" value="remember">不再问（后端）</button>
-<button name="choice" value="cancel" class="cancel">取消本次读取</button></form>"#,
-        escape(&d["title"]),
-        escape(&d["label"]),
-        escape(&d["purpose"]),
-        escape(&d["client"]),
-        escape(&d["frontend"]),
-        escape(&d["source"]),
-        escape(&d["sha256"])
-    );
+    let body = render_prompt_body(&info["display"], &token)?;
     let mut out = render(body);
     if let Some(cookie) = set {
         out.headers_mut().append(header::SET_COOKIE, cookie);
@@ -429,5 +433,36 @@ mod tests {
         let (head, _) = text.split_once("</head>").unwrap();
         assert_eq!(head.matches("name=\"referrer\"").count(), 1);
         assert!(head.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
+    }
+
+    #[test]
+    fn prompt_renders_upgrade_warning_local_digest_and_three_r11_buttons() {
+        let display = serde_json::json!({
+            "title": "私密日记",
+            "label": "日记本",
+            "kind": "database",
+            "purpose": "同步个人记录",
+            "contents": ["日记正文", "<script>x</script>"],
+            "client": "酒店原生客户端后端 · desktop",
+            "frontend": "大字视图",
+            "source": "large",
+            "sha256": "fe_sha_123",
+            "localDigest": "local_backend_digest_abc",
+            "upgraded": true,
+            "trustChanged": true,
+            "other": true,
+        });
+        let html = super::render_prompt_body(&display, "csrf-tok").unwrap();
+        assert!(html.contains("梦境已升级，请重新确认"));
+        assert!(html.contains("local_backend_digest_abc"));
+        assert!(html.contains("唯一业务消费者（梦境本地后端）"));
+        assert!(!html.contains("替代前端"));
+        assert!(html.contains(r#"value="once">单次</button>"#));
+        assert!(html.contains(r#"value="running">单运行</button>"#));
+        assert!(html.contains(r#"value="remember""#));
+        assert!(html.contains(">永久</button>"));
+        assert!(html.contains("不再问（危险：梦境升级或撤销后会失效）"));
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
     }
 }

@@ -218,7 +218,17 @@ async function rpc(
       instance,
     }),
   });
-  const value = await r.json();
+  const text = await r.text();
+  let value = {};
+  if (text) {
+    try {
+      value = JSON.parse(text);
+    } catch {
+      value = { error: r.ok ? "INVALID_RESPONSE" : r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
+  } else if (!r.ok) {
+    value = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+  }
   assert.ok([status].flat().includes(r.status), `${command} ${r.status} ${JSON.stringify(value)}`);
   return value;
 }

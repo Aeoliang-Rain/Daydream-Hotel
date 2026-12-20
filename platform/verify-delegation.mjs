@@ -15,9 +15,9 @@ export async function verifyDelegation(args) {
     ctx.epoch = (await call("open", ctx)).epoch;
     return ctx;
   }
-  const start = await load("conductor", []);
+  const start = await load("conductor", ["localCompute"]);
   const report = await load("report", ["localCompute"]);
-  const journal = await load("tandem", ["read", "write"]);
+  const journal = await load("tandem", ["localCompute", "read", "write"]);
   const records = cloudRecords(call, journal, "itinerary");
   const table = "routes";
   const note = randomUUID();

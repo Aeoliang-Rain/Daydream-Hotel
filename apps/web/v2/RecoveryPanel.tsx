@@ -317,15 +317,15 @@ export function History({
     if (!verifyJob?.pending || !verifyJob.jobId) return;
     const jobId = verifyJob.jobId;
     const stop = new AbortController();
+    let failures = 0;
     const timer = window.setInterval(() => {
       rpc<VerifyReply>("verifyPointStatus", { jobId }, stop.signal)
         .then((next) => {
+          failures = 0;
           if (stop.signal.aborted) return;
           if (next.pending) {
             setVerifyJob(next);
-            tell(
-              `正在校验恢复点（已核对 ${next.checked ?? 0} 项，已修复 ${next.repairs} 项）…`,
-            );
+            tell(`正在校验恢复点（已核对 ${next.checked ?? 0} 项，已修复 ${next.repairs} 项）…`);
           } else {
             setVerifyJob(undefined);
             tell(
@@ -335,13 +335,17 @@ export function History({
                   ? `恢复点校验通过，已修复 ${next.repairs} 项。`
                   : "校验未通过。请核对存储连接并使用独立备份修复。",
             );
-            reload();
+            refresh((n) => n + 1);
           }
         })
         .catch(() => {
-          if (!stop.signal.aborted) {
+          if (stop.signal.aborted) return;
+          failures += 1;
+          if (failures >= 5) {
             setVerifyJob(undefined);
             tell("暂无法查询校验任务状态，请稍后刷新恢复点核对。");
+          } else {
+            tell(`查询校验进度波动（重试 ${failures}/5），任务仍在后台运行…`);
           }
         });
     }, 2000);
@@ -504,7 +508,7 @@ export function History({
                   action(async () => {
                     await rpc("checkpoint");
                     tell("已创建全酒店手动保护点。");
-                    reload();
+                    refresh((n) => n + 1);
                   })
                 }
               >
@@ -585,7 +589,7 @@ export function History({
                               ? `恢复点校验通过，已修复 ${r.repairs} 项。`
                               : "校验未通过。请核对存储连接并使用独立备份修复。",
                           );
-                          reload();
+                          refresh((n) => n + 1);
                         })
                       }
                     >
@@ -593,20 +597,26 @@ export function History({
                     </Button>
                   )}
                   {!dream && verifyJob?.pending && verifyJob.point === p.id && verifyJob.jobId && (
-                    <Button
-                      disabled={busy}
-                      onClick={() =>
-                        action(async () => {
-                          const jobId = verifyJob.jobId;
-                          await rpc("cancelVerifyPoint", { jobId });
-                          setVerifyJob(undefined);
-                          tell("已请求取消校验任务。");
-                          reload();
-                        })
-                      }
-                    >
-                      取消校验
-                    </Button>
+                    <>
+                      <progress
+                        aria-label="恢复点校验进度"
+                        style={{ width: "6rem", verticalAlign: "middle" }}
+                      />
+                      <Button
+                        disabled={busy}
+                        onClick={() =>
+                          action(async () => {
+                            const jobId = verifyJob.jobId;
+                            await rpc("cancelVerifyPoint", { jobId });
+                            setVerifyJob(undefined);
+                            tell("已请求取消校验任务。");
+                            refresh((n) => n + 1);
+                          })
+                        }
+                      >
+                        取消校验
+                      </Button>
+                    </>
                   )}
                   {!dream && !p.guard && (
                     <Button
@@ -626,7 +636,7 @@ export function History({
                             releaseManual: !!p.locked && !p.automatic,
                           });
                           tell(p.locked ? "已恢复自动分档。" : "已锁定恢复点。");
-                          reload();
+                          refresh((n) => n + 1);
                         })
                       }
                     >

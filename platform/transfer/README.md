@@ -129,6 +129,6 @@
 
 ## 0.3.0 内部恢复点与接管复验
 
-- 建立空白目标时，按与 `src/hotel.rs` 相同的顺序，在目标独占 schema 内执行同一构建的 `schema.sql`、`listing.sql`、`records/schema.sql`、`functions/schema.sql`、`privacy/schema.sql`、`vault/schema.sql` 和 `recovery/schema.sql`。清空空白模板自动创建的 `sdk_policy`、`managed_policy` 与 `function_policy` 种子行。此步骤只适用于刚新建的独立空目标，绝不能在现有酒店执行。恢复命令需要在事务内临时停用、再启用历史派生触发器的权限。用业务账号启动恢复目标前，确认其默认 schema 和连接参数只指向恢复库。
+- 建立空白目标时，按与 `src/hotel.rs` 相同的顺序，在目标独占 schema 内执行同一构建的 `schema.sql`、`listing.sql`、`records/schema.sql`、`functions/schema.sql`、`privacy/schema.sql`、`vault/schema.sql`、`mls/schema.sql` 和 `recovery/schema.sql`。清空空白模板自动创建的 `sdk_policy`、`managed_policy` 与 `function_policy` 种子行。此步骤只适用于刚新建的独立空目标，绝不能在现有酒店执行。恢复命令需要在事务内临时停用、再启用历史派生触发器的权限。用业务账号启动恢复目标前，确认其默认 schema 和连接参数只指向恢复库。
 - 新增旅者显示名和收藏的独立版本根、回档保护标记、历史去重回执、受托维护者、受管记录和加密版本索引及其权限修订。云端登录、运行期允许、待答提示、服务调用临时同意、设备与操作挑战、清理队列及旧磁盘水位不带入新机。核对独立撤权见证，见证不一致时保留隔离。已删除且无任何档位引用的文件允许分块回收，仍在使用或由恢复点保护的附件照常逐块核对。
 - 在上面的 `check.mjs` 专用测试环境额外设置 `TRANSFER_TEST_HOTEL` 为同版酒店可执行文件绝对路径，可验证源库拒绝连接、源对象离线后，目标库真实启动酒店服务，逐一校验五份历史清单，自动和手动创建恢复点，按旅者、梦境、全酒店执行回档并校验新保护点。脚本只允许在一次性集群内运行，身份和代码服务仍是结构夹具。此步骤不代替真实身份登录、仓库推送、生产切流或大容量跨机时限验收。另见[回档与容量专项](../src/recovery/README.md)。

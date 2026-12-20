@@ -8,7 +8,7 @@ export async function verifyLocation(args) {
   const ctx = await signedExample(args, "location", "定位授权试用");
   const { dream, digest } = ctx;
   const call = (command, data, status = 200) => rpc(command, data, "traveler", status, "alice");
-  await call("allowProgram", { dream, digest, allow: [] });
+  await call("allowProgram", { dream, digest, allow: ["localCompute"] });
   const { epoch, result } = await call("open", ctx);
   ctx.epoch = epoch;
   const row = result.location[0];

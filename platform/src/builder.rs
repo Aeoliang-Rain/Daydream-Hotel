@@ -167,17 +167,19 @@ pub(crate) fn compile_source(bytes: &[u8]) -> Res<Value> {
     compile(bytes)
 }
 pub use isolated::compiler;
+const FORBIDDEN_ENV: &[&str] = &[
+    "KEY_STUDIO",
+    "KEY_ADMIN",
+    "KEY_TRAVELER",
+    "HOTEL_DATA_KEY",
+    "HOTEL_SYNC_KEY",
+    "FORGEJO_GIT_USERS",
+    "FORGEJO_UI_KEY",
+    "HOTEL_VISIT_KEY",
+    "HOTEL_BIND",
+];
 pub async fn start() {
-    for key in [
-        "KEY_STUDIO",
-        "KEY_ADMIN",
-        "KEY_TRAVELER",
-        "HOTEL_DATA_KEY",
-        "FORGEJO_GIT_USERS",
-        "FORGEJO_UI_KEY",
-        "HOTEL_VISIT_KEY",
-        "HOTEL_BIND",
-    ] {
+    for key in FORBIDDEN_ENV {
         assert!(
             env::var_os(key).is_none(),
             "unrelated credentials configured for builder"
@@ -418,5 +420,11 @@ mod tests {
                 "https://raw.githubusercontent.com/owner/name/{rev}/examples/library/dream.json"
             )
         );
+    }
+    #[test]
+    fn forbidden_env_excludes_sync_and_visit_secrets() {
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_SYNC_KEY"));
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_VISIT_KEY"));
+        assert!(FORBIDDEN_ENV.contains(&"HOTEL_DATA_KEY"));
     }
 }

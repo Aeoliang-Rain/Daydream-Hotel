@@ -228,7 +228,7 @@ pub(super) async fn present(
         until: now + Duration::from_secs(ttl),
     });
     if let Some(obj) = result.as_object_mut() {
-        obj.insert("promptId".to_owned(), json!(id));
+        obj.insert("promptId".to_owned(), json!(id.to_string()));
         obj.insert("fallbackPollSupported".to_owned(), json!(true));
     }
     Ok(())

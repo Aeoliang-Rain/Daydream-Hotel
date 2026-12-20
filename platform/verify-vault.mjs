@@ -83,7 +83,7 @@ export async function verifyVault({ rpc, db, builder, instance }) {
     source: pkg.defaultFrontend,
   };
   await rpc("allowProgram", { dream, digest: h, allow: [] }, "traveler", 409);
-  await rpc("allowProgram", { dream, digest: h, allow: ["localState"] });
+  await rpc("allowProgram", { dream, digest: h, allow: ["localCompute", "localState"] });
   const opened = await rpc("open", ctx);
   assert.deepEqual(opened.vaultPolicy, timed);
   const strict = await set(timed, each.rule);

@@ -149,7 +149,17 @@ async function rpc(
       legalSequence,
     }),
   });
-  const out = await r.json();
+  const outText = await r.text();
+  let out = {};
+  if (outText) {
+    try {
+      out = JSON.parse(outText);
+    } catch {
+      out = { error: r.ok ? "INVALID_RESPONSE" : r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
+  } else if (!r.ok) {
+    out = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+  }
   assert(
     [status].flat().includes(r.status),
     `${command}: ${r.status} ${out.error || "unexpected success"}`,

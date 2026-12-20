@@ -55,7 +55,13 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
   const get = async (command, status) => {
     const res = await send("rpc", session, alice.context, { command, data: { bindings } });
     assert.equal(res.status, status);
-    return res.json();
+    const text = await res.text();
+    if (!text) return res.ok ? {} : { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { error: res.ok ? "INVALID_RESPONSE" : res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
   };
   await get("watchEditions", 403);
   const { ticket } = await get("versionChannel", 200);

@@ -87,7 +87,7 @@ export async function verifyMembers({
   const grant = async (pkg, user) =>
     rpc(
       "allowProgram",
-      { dream: pkg.dream, digest: pkg.digest, allow: ["read"] },
+      { dream: pkg.dream, digest: pkg.digest, allow: ["localCompute", "read"] },
       "traveler",
       200,
       user,

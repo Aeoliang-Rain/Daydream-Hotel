@@ -562,7 +562,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
     for (const actor of ["alice", "bob"]) {
       await rpc(
         "allowProgram",
-        { dream, digest: h, allow: managed ? ["read", "write"] : [] },
+        { dream, digest: h, allow: managed ? ["localCompute", "read", "write"] : ["localCompute"] },
         "traveler",
         200,
         actor,
@@ -636,7 +636,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   );
   assert.notEqual(second.dream, dream);
   assert.equal(second.digest, ctx.digest);
-  await rpc("allowProgram", { dream: second.dream, digest: second.digest, allow: [] });
+  await rpc("allowProgram", { dream: second.dream, digest: second.digest, allow: ["localCompute"] });
   second.epoch = (await rpc("open", second)).epoch;
   assert.equal((await operate(second, 403)).error, "FUNCTION_CONSENT_REQUIRED");
   for (const extra of [
@@ -737,6 +737,8 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   for (const r of [ctx, next]) await rpc("check", r, "traveler", 403);
   await studio("publish", { dream, digest: next.digest, policy: "compatible", base: null });
   assert.equal((await rpc("check", ctx, "traveler", 409)).error, "UPDATE_REQUIRED");
+  assert.equal((await rpc("check", next, "traveler", 403)).error, "CONSENT_REQUIRED");
+  await rpc("allowProgram", { dream, digest: next.digest, allow: ["localCompute"] });
   await rpc("check", next);
   console.log(
     "Studio: scoped jobs, signed metadata only, unpublished denial, concurrent withdrawal and explicit republish without previous versions OK",
@@ -766,7 +768,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   }
   await rpc("revoke", { dream, cap: "open" });
   await operate(changed, 403);
-  await rpc("allowProgram", { dream, digest: next.digest, allow: [] });
+  await rpc("allowProgram", { dream, digest: next.digest, allow: ["localCompute"] });
   await operate(changed, 403);
   await admin.save({ ...settings, revision: enabled.revision });
   assert.equal((await counts()).awards, 2);

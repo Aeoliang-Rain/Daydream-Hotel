@@ -14,6 +14,9 @@ export interface LoginChoices {
   localPrivacy: boolean;
   device: boolean;
   pending?: boolean;
+  preset?: string;
+  cloudAllowed?: string[];
+  localAllowed?: string[];
 }
 export interface Account {
   disconnected?: boolean;
@@ -93,7 +96,15 @@ export async function rpc<T>(
           : response.status === 502 || response.status === 503
             ? "UPSTREAM_UNAVAILABLE"
             : "REQUEST_FAILED";
-    throw Error(code);
+    const err = Error(code);
+    if (response.status === 409 && code === "MLS_EPOCH_CONFLICT") {
+      Object.assign(err, {
+        error: code,
+        currentEpoch: result.currentEpoch,
+        missingCommits: result.missingCommits,
+      });
+    }
+    throw err;
   }
   if (command === "me" && typeof result.context === "string") {
     if (generation && generation !== result.context) throw Error("ACCOUNT_CHANGED");

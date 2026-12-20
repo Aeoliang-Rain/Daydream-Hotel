@@ -15,7 +15,7 @@ export async function verifyNetwork(args) {
   for (const subject of users) {
     await db.query("INSERT INTO traveler(subject,name) VALUES ($1,$1)", [subject]);
     for (const { dream, digest } of [ctx, second]) {
-      await rpc("allowProgram", { dream, digest, allow: [] }, "traveler", 200, subject);
+      await rpc("allowProgram", { dream, digest, allow: ["localCompute"] }, "traveler", 200, subject);
     }
   }
   const endpoints = [

@@ -132,6 +132,15 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
     fn parse(wire: Result<String, daydream_device::Error>) -> Safe<Value> {
         serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())
     }
+    if is_mls_or_password_op(op) {
+        if !args.is_object() || args["deviceId"] != identity["deviceId"] {
+            return Err(());
+        }
+        let pending = perform_mls_or_password(&mut vault, op, args)?;
+        // Persist the updated MLS/vault state atomically before releasing any output or secret.
+        create(&path, label, &vault)?;
+        return pending.into_value();
+    }
     let result = match op {
         "attest" => {
             return vault
@@ -213,6 +222,210 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
     Ok(result)
 }
 
+const MAX_SAFE_EPOCH: u64 = 9_007_199_254_740_991;
+
+fn is_mls_or_password_op(op: &str) -> bool {
+    matches!(
+        op,
+        "mlsGenerateKeyPackage"
+            | "mlsCreateGroup"
+            | "mlsPrepareAddMember"
+            | "mlsPrepareRemoveMember"
+            | "mlsPrepareSelfUpdate"
+            | "mlsConfirmPendingCommit"
+            | "mlsDiscardPendingCommit"
+            | "mlsJoinFromWelcome"
+            | "mlsProcessCommit"
+            | "mlsEncryptApplication"
+            | "mlsDecryptApplication"
+            | "mlsExportSecret"
+            | "mlsGroupSummary"
+            | "mlsLeaveLocal"
+            | "passwordWrapKey"
+            | "passwordUnwrapKey"
+    )
+}
+
+enum PendingOutput {
+    Json(Value),
+    SecretJson(Zeroizing<String>),
+    SecretBytes(Zeroizing<Vec<u8>>),
+}
+
+impl PendingOutput {
+    fn into_value(self) -> Safe<Value> {
+        match self {
+            Self::Json(v) => Ok(v),
+            Self::SecretJson(raw) => serde_json::from_str(&raw).map_err(|_| ()),
+            Self::SecretBytes(bytes) => {
+                Ok(Value::Array(bytes.iter().map(|&b| Value::from(b)).collect()))
+            }
+        }
+    }
+}
+
+fn secret_bytes(
+    args: &Value,
+    name: &str,
+    b64_name: &str,
+    min: usize,
+    max: usize,
+    optional: bool,
+) -> Safe<Zeroizing<Vec<u8>>> {
+    if let Some(raw) = args.get(name).filter(|v| !v.is_null()) {
+        let arr = raw.as_array().ok_or(())?;
+        if !(min..=max).contains(&arr.len()) {
+            return Err(());
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(arr.len()));
+        for item in arr {
+            let byte = item.as_u64().filter(|&n| n <= 255).ok_or(())? as u8;
+            out.push(byte);
+        }
+        return Ok(out);
+    }
+    if let Some(raw) = args.get(b64_name).filter(|v| !v.is_null()) {
+        let text = raw.as_str().ok_or(())?;
+        let max_encoded = max.div_ceil(3).saturating_mul(4);
+        if text.len() > max_encoded {
+            return Err(());
+        }
+        let decoded = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|_| ())?,
+        );
+        if !(min..=max).contains(&decoded.len()) {
+            return Err(());
+        }
+        return Ok(decoded);
+    }
+    if optional && min == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    Err(())
+}
+
+fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> Safe<PendingOutput> {
+    let string_arg = |name: &str, max: usize| {
+        args[name]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= max)
+            .ok_or(())
+    };
+    let gid = || string_arg("groupIdB64", 172);
+    let commit = || string_arg("commitB64", 349_528);
+    let tree = || {
+        args["treeHash"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(())
+    };
+    let epoch = || args["epoch"].as_u64().filter(|&n| n <= MAX_SAFE_EPOCH).ok_or(());
+    let parse_json = |wire: Result<String, daydream_device::Error>| -> Safe<PendingOutput> {
+        let parsed: Value = serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())?;
+        Ok(PendingOutput::Json(parsed))
+    };
+    match op {
+        "mlsGenerateKeyPackage" => parse_json(vault.mls_generate_key_package()),
+        "mlsCreateGroup" => parse_json(vault.mls_create_group(gid()?)),
+        "mlsPrepareAddMember" => {
+            parse_json(vault.mls_prepare_add_member(gid()?, string_arg("packageB64", 87_384)?))
+        }
+        "mlsPrepareRemoveMember" => {
+            if !args["target"].is_object() {
+                return Err(());
+            }
+            parse_json(vault.mls_prepare_remove_member(gid()?, &args["target"].to_string()))
+        }
+        "mlsPrepareSelfUpdate" => parse_json(vault.mls_prepare_self_update(gid()?)),
+        "mlsConfirmPendingCommit" => parse_json(vault.mls_confirm_pending_commit(
+            gid()?,
+            commit()?,
+            epoch()?,
+            tree()?,
+        )),
+        "mlsDiscardPendingCommit" => {
+            vault
+                .mls_discard_pending_commit(gid()?, commit()?)
+                .map_err(|_| ())?;
+            Ok(PendingOutput::Json(Value::Null))
+        }
+        "mlsJoinFromWelcome" => parse_json(vault.mls_join_from_welcome(
+            string_arg("welcomeB64", 349_528)?,
+            gid()?,
+            epoch()?,
+        )),
+        "mlsProcessCommit" => parse_json(vault.mls_process_commit(gid()?, commit()?, tree()?)),
+        "mlsEncryptApplication" => {
+            let group = gid()?;
+            let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 0, 1_048_576, false)?;
+            let aad = secret_bytes(args, "aad", "aadB64", 0, 65_536, true)?;
+            let ct = vault
+                .mls_encrypt_application(group, std::mem::take(&mut *plaintext), &aad)
+                .map_err(|_| ())?;
+            Ok(PendingOutput::Json(Value::String(ct)))
+        }
+        "mlsDecryptApplication" => {
+            let raw = Zeroizing::new(
+                vault
+                    .mls_decrypt_application(gid()?, string_arg("ciphertextB64", 2_796_204)?)
+                    .map_err(|_| ())?,
+            );
+            Ok(PendingOutput::SecretJson(raw))
+        }
+        "mlsExportSecret" => {
+            let group = gid()?;
+            let len = args["len"]
+                .as_u64()
+                .filter(|&n| (16..=64).contains(&n))
+                .ok_or(())? as u32;
+            let label = secret_bytes(args, "label", "labelB64", 1, 255, false)?;
+            let context = secret_bytes(args, "context", "contextB64", 0, 65_536, true)?;
+            let secret = Zeroizing::new(
+                vault
+                    .mls_export_secret(group, &label, &context, len)
+                    .map_err(|_| ())?,
+            );
+            Ok(PendingOutput::SecretBytes(secret))
+        }
+        "mlsGroupSummary" => parse_json(vault.mls_group_summary(gid()?)),
+        "mlsLeaveLocal" => {
+            vault.mls_leave_local(gid()?).map_err(|_| ())?;
+            Ok(PendingOutput::Json(Value::Null))
+        }
+        "passwordWrapKey" => {
+            if !args["scope"].is_object() {
+                return Err(());
+            }
+            let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
+            let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
+            parse_json(vault.password_wrap_key(
+                std::mem::take(&mut *password),
+                std::mem::take(&mut *data_key),
+                &args["scope"].to_string(),
+            ))
+        }
+        "passwordUnwrapKey" => {
+            if !args["wrapped"].is_object() || !args["scope"].is_object() {
+                return Err(());
+            }
+            let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
+            let unwrapped = Zeroizing::new(
+                vault
+                    .password_unwrap_key(
+                        std::mem::take(&mut *password),
+                        &args["wrapped"].to_string(),
+                        &args["scope"].to_string(),
+                    )
+                    .map_err(|_| ())?,
+            );
+            Ok(PendingOutput::SecretBytes(unwrapped))
+        }
+        _ => Err(()),
+    }
+}
+
 async fn read_account(c: &Connection, cmd: &str) -> Outcome<Value> {
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
     let response = c
@@ -240,9 +453,9 @@ pub(super) async fn handle(
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     if s.product != "traveler"
-        || !matches!(
-            v["op"].as_str(),
-            Some(
+        || !v["op"].as_str().is_some_and(|op| {
+            matches!(
+                op,
                 "create"
                     | "status"
                     | "clear"
@@ -256,8 +469,8 @@ pub(super) async fn handle(
                     | "storageSeal"
                     | "storageOpen"
                     | "storageShare"
-            )
-        )
+            ) || is_mls_or_password_op(op)
+        })
     {
         return Err(bad());
     }
@@ -412,5 +625,307 @@ mod tests {
         assert!(read(json!({"op":"status"})).unwrap().is_null());
         fs::remove_file(p.with_extension("lock")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn native_custody_exposes_mls_lifecycle_and_password_wrap() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let instance = Uuid::new_v4().to_string();
+        let alice_user = Uuid::new_v4().to_string();
+        let bob_user = Uuid::new_v4().to_string();
+        let alice_label = tag("stable", "https://example.invalid", &instance, &alice_user);
+        let bob_label = tag("stable", "https://example.invalid", &instance, &bob_user);
+        let root = std::env::temp_dir().join(format!("device-mls-test-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+
+        let alice_call = |v: Value| local(&root, &alice_label, &instance, &alice_user, &v);
+        let bob_call = |v: Value| local(&root, &bob_label, &instance, &bob_user, &v);
+
+        let alice_state = alice_call(json!({"op":"create"})).unwrap();
+        let bob_state = bob_call(json!({"op":"create"})).unwrap();
+        let alice_gen = alice_state["generation"].as_str().unwrap().to_owned();
+        let bob_gen = bob_state["generation"].as_str().unwrap().to_owned();
+        let gid = STANDARD.encode(b"native-mls-room-1");
+
+        // Reject mismatched deviceId
+        assert!(
+            alice_call(json!({
+                "op": "mlsCreateGroup",
+                "generation": alice_gen,
+                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+            }))
+            .is_err()
+        );
+
+        // 1. Create group -> epoch 0 (persisted across reload)
+        let g0 = alice_call(json!({
+            "op": "mlsCreateGroup",
+            "generation": alice_gen,
+            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+        }))
+        .unwrap();
+        assert_eq!(g0["epoch"], 0);
+        let summary0 = alice_call(json!({
+            "op": "mlsGroupSummary",
+            "generation": alice_gen,
+            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+        }))
+        .unwrap();
+        assert_eq!(summary0["treeHashHex"], g0["treeHashHex"]);
+
+        // 2. Bob generates KeyPackage; Alice prepares + confirms AddMember -> epoch 1
+        let kp_bob = bob_call(json!({
+            "op": "mlsGenerateKeyPackage",
+            "generation": bob_gen,
+            "args": {"deviceId": bob_gen}
+        }))
+        .unwrap();
+        let add_bob = alice_call(json!({
+            "op": "mlsPrepareAddMember",
+            "generation": alice_gen,
+            "args": {"deviceId": alice_gen, "groupIdB64": gid, "packageB64": kp_bob["packageB64"]}
+        }))
+        .unwrap();
+        let g1 = alice_call(json!({
+            "op": "mlsConfirmPendingCommit",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "commitB64": add_bob["commitB64"],
+                "epoch": 1,
+                "treeHash": add_bob["nextTreeHashHex"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(g1["epoch"], 1);
+
+        // 3. Bob joins from Welcome -> converges to epoch 1
+        let bob_g1 = bob_call(json!({
+            "op": "mlsJoinFromWelcome",
+            "generation": bob_gen,
+            "args": {
+                "deviceId": bob_gen,
+                "groupIdB64": gid,
+                "welcomeB64": add_bob["welcomeB64"],
+                "epoch": 1
+            }
+        }))
+        .unwrap();
+        assert_eq!(bob_g1["treeHashHex"], g1["treeHashHex"]);
+
+        // 4. Application encrypt/decrypt + exportSecret agreement
+        let ct = alice_call(json!({
+            "op": "mlsEncryptApplication",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "plaintext": b"hello native mls".to_vec(),
+                "aad": b"room-aad".to_vec()
+            }
+        }))
+        .unwrap();
+        let dec = bob_call(json!({
+            "op": "mlsDecryptApplication",
+            "generation": bob_gen,
+            "args": {
+                "deviceId": bob_gen,
+                "groupIdB64": gid,
+                "ciphertextB64": ct
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            STANDARD.decode(dec["plaintextB64"].as_str().unwrap()).unwrap(),
+            b"hello native mls"
+        );
+        let sa = alice_call(json!({
+            "op": "mlsExportSecret",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "label": b"sync-key".to_vec(),
+                "context": b"ctx-1".to_vec(),
+                "len": 32
+            }
+        }))
+        .unwrap();
+        let sb = bob_call(json!({
+            "op": "mlsExportSecret",
+            "generation": bob_gen,
+            "args": {
+                "deviceId": bob_gen,
+                "groupIdB64": gid,
+                "labelB64": STANDARD.encode(b"sync-key"),
+                "contextB64": STANDARD.encode(b"ctx-1"),
+                "len": 32
+            }
+        }))
+        .unwrap();
+        assert_eq!(sa, sb);
+        assert_eq!(sa.as_array().unwrap().len(), 32);
+
+        // 5. SelfUpdate + DiscardPendingCommit + ProcessCommit + RemoveMember + LeaveLocal
+        let pending_upd = bob_call(json!({
+            "op": "mlsPrepareSelfUpdate",
+            "generation": bob_gen,
+            "args": {"deviceId": bob_gen, "groupIdB64": gid}
+        }))
+        .unwrap();
+        assert!(
+            bob_call(json!({
+                "op": "mlsDiscardPendingCommit",
+                "generation": bob_gen,
+                "args": {
+                    "deviceId": bob_gen,
+                    "groupIdB64": gid,
+                    "commitB64": pending_upd["commitB64"]
+                }
+            }))
+            .unwrap()
+            .is_null()
+        );
+        let alice_upd = alice_call(json!({
+            "op": "mlsPrepareSelfUpdate",
+            "generation": alice_gen,
+            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+        }))
+        .unwrap();
+        let g2 = alice_call(json!({
+            "op": "mlsConfirmPendingCommit",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "commitB64": alice_upd["commitB64"],
+                "epoch": 2,
+                "treeHash": alice_upd["nextTreeHashHex"]
+            }
+        }))
+        .unwrap();
+        let bob_g2 = bob_call(json!({
+            "op": "mlsProcessCommit",
+            "generation": bob_gen,
+            "args": {
+                "deviceId": bob_gen,
+                "groupIdB64": gid,
+                "commitB64": alice_upd["commitB64"],
+                "treeHash": g2["treeHashHex"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(bob_g2["treeHashHex"], g2["treeHashHex"]);
+
+        let rm_bob = alice_call(json!({
+            "op": "mlsPrepareRemoveMember",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "target": {
+                    "instanceId": instance,
+                    "userId": bob_user,
+                    "deviceId": bob_gen
+                }
+            }
+        }))
+        .unwrap();
+        let g3 = alice_call(json!({
+            "op": "mlsConfirmPendingCommit",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "groupIdB64": gid,
+                "commitB64": rm_bob["commitB64"],
+                "epoch": 3,
+                "treeHash": rm_bob["nextTreeHashHex"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(g3["epoch"], 3);
+        assert!(
+            bob_call(json!({
+                "op": "mlsLeaveLocal",
+                "generation": bob_gen,
+                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+            }))
+            .unwrap()
+            .is_null()
+        );
+        assert!(
+            bob_call(json!({
+                "op": "mlsGroupSummary",
+                "generation": bob_gen,
+                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+            }))
+            .is_err()
+        );
+
+        // 6. Password wrap / unwrap roundtrip + rejection on wrong password/scope
+        let data_key: Vec<u8> = (0u8..32).collect();
+        let scope = json!({
+            "instanceId": instance,
+            "userId": alice_user,
+            "dreamId": Uuid::new_v4().to_string(),
+            "resourceId": "diary",
+            "keyVersion": 1
+        });
+        let wrapped = alice_call(json!({
+            "op": "passwordWrapKey",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "password": b"correct horse battery staple".to_vec(),
+                "dataKey": data_key,
+                "scope": scope
+            }
+        }))
+        .unwrap();
+        let unwrapped = alice_call(json!({
+            "op": "passwordUnwrapKey",
+            "generation": alice_gen,
+            "args": {
+                "deviceId": alice_gen,
+                "passwordB64": STANDARD.encode(b"correct horse battery staple"),
+                "wrapped": wrapped,
+                "scope": scope
+            }
+        }))
+        .unwrap();
+        let got: Vec<u8> = serde_json::from_value(unwrapped).unwrap();
+        assert_eq!(got, data_key);
+        assert!(
+            alice_call(json!({
+                "op": "passwordUnwrapKey",
+                "generation": alice_gen,
+                "args": {
+                    "deviceId": alice_gen,
+                    "password": b"wrong-pass".to_vec(),
+                    "wrapped": wrapped,
+                    "scope": scope
+                }
+            }))
+            .is_err()
+        );
+        let mut wrong_scope = scope.clone();
+        wrong_scope["resourceId"] = json!("other");
+        assert!(
+            alice_call(json!({
+                "op": "passwordUnwrapKey",
+                "generation": alice_gen,
+                "args": {
+                    "deviceId": alice_gen,
+                    "password": b"correct horse battery staple".to_vec(),
+                    "wrapped": wrapped,
+                    "scope": wrong_scope
+                }
+            }))
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -207,15 +207,19 @@ export async function verifyProgram(program: Program, digest: string) {
       const target = program.layers[id];
       if (
         target?.interface !== iface ||
-        !((layer.role === "frontend" && target.role === "local") ||
-          (layer.role === "local" && target.role === "cloud"))
+        !(
+          (layer.role === "frontend" && target.role === "local") ||
+          (layer.role === "local" && target.role === "cloud")
+        )
       )
         throw Error("LAYER_DEPENDENCY_DENIED");
     }
   }
   const hasLocal = allLayers.filter((layer) => layer.role === "local").length >= 1;
   const needsPermission =
-    allLayers.some((layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length) ||
+    allLayers.some(
+      (layer) => layer.role === "cloud" || layer.secure?.length || layer.imports?.length,
+    ) ||
     program.resources.length > 0 ||
     (program.connections?.length ?? 0) > 0 ||
     (program.notifications?.length ?? 0) > 0 ||

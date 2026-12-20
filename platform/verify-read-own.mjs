@@ -60,7 +60,19 @@ export function installOwnReader(pkg, hash) {
     body: wasm.toString("base64url"),
     sha256: hash(wasm),
   };
-  pkg.layers.main.requires = { issuer: source.layers.issuer.interface };
+  if (pkg.layers.bridge?.role === "local") {
+    pkg.layers.bridge = {
+      ...pkg.layers.bridge,
+      requires: { ...pkg.layers.bridge.requires, issuer: source.layers.issuer.interface },
+    };
+    pkg.layers.main.requires = { bridge: pkg.layers.bridge.interface };
+  } else {
+    pkg.layers.bridge = {
+      ...source.layers.bridge,
+      requires: { issuer: source.layers.issuer.interface },
+    };
+    pkg.layers.main.requires = { bridge: source.layers.bridge.interface };
+  }
   pkg.layers.main.allow = [name];
   pkg.actions.push({
     ...source.actions[0],

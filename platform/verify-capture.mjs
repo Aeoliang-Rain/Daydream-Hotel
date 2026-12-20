@@ -6,7 +6,7 @@ export async function verifyCapture(args) {
   const ctx = await signedExample(args, "capture", "会话采集测试");
   const { dream, digest } = ctx;
   const call = (command, data, status = 200) => rpc(command, data, "traveler", status, "alice");
-  await call("allowProgram", { dream, digest, allow: [] });
+  await call("allowProgram", { dream, digest, allow: ["localCompute"] });
   const { epoch, result } = await call("open", ctx);
   ctx.epoch = epoch;
   const row = result.capture[0];

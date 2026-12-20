@@ -64,7 +64,15 @@ async function device(rpc, ctx, subject) {
       const response = await fetch(base + token, { method: "POST" });
       if (fault) throw fault;
       assert.equal(response.status, 200);
-      const result = await response.json();
+      const text = await response.text();
+      let result = {};
+      if (text) {
+        try {
+          result = JSON.parse(text);
+        } catch {
+          throw Error("INVALID_RESPONSE");
+        }
+      }
       if (result.error) throw Error(result.error);
       return result;
     } finally {
@@ -96,7 +104,7 @@ export async function verifyTandem(args) {
   for (const subject of ["alice", "bob"]) {
     await rpc(
       "allowProgram",
-      { dream, digest, allow: ["read", "write"] },
+      { dream, digest, allow: ["localCompute", "read", "write"] },
       "traveler",
       200,
       subject,

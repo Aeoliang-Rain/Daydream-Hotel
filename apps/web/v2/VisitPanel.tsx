@@ -9,6 +9,13 @@ const options = [
   ["device", "设备权限"],
 ] as const;
 
+const presetLabels: Record<string, string> = {
+  personal: "个人",
+  temporary: "临时",
+  incognito: "无痕",
+  script: "脚本（含 AI）",
+  custom: "自定义",
+};
 export function VisitPanel({ account }: { account: Account }) {
   const [choices, setChoices] = useState<LoginChoices>();
   const [tool, setTool] = useState<string>();
@@ -51,7 +58,7 @@ export function VisitPanel({ account }: { account: Account }) {
       guard.abort();
     };
   }, [busy, revision, account.id, account.instance]);
-  async function close(scope: (typeof options)[number][0] | "all") {
+  async function close(scope: string) {
     if (busy) return;
     version.current++;
     setBusy(true);
@@ -66,10 +73,24 @@ export function VisitPanel({ account }: { account: Account }) {
       setBusy(false);
     }
   }
+  const activePreset = choices?.preset
+    ? (presetLabels[choices.preset] ?? choices.preset)
+    : undefined;
+  const granular = Array.from(
+    new Set([...(choices?.cloudAllowed ?? []), ...(choices?.localAllowed ?? [])]),
+  );
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许">
       <h3>本次登录的自动允许</h3>
-      <p>与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 / 自定义）。仅显示当前状态，修改或撤销需经更高层级管理界面确认，系统权限仍需单独确认。</p>
+      <p>
+        与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 /
+        自定义）。修改或新增须经更高层级管理界面确认，系统权限仍需单独确认。
+      </p>
+      {activePreset && (
+        <p>
+          当前预设：<strong>{activePreset}</strong>
+        </p>
+      )}
       {choices &&
         (tool ? (
           <p>
@@ -78,6 +99,19 @@ export function VisitPanel({ account }: { account: Account }) {
         ) : (
           <p>当前未包含 AI。</p>
         ))}
+      {granular.length > 0 && (
+        <div className="stack" aria-label="已预选权限清单">
+          {granular.map((cap) => (
+            <div key={cap} className="visitOption">
+              <span>{cap}</span>
+              <span>已开启</span>
+              <Button size="small" aria-label={`关闭 ${cap}`} onClick={() => void close(cap)}>
+                关闭
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
       {options.map(([key, label]) => {
         const available = native || key === "cloudPrivacy";
         const pending = key !== "cloudPrivacy" && choices?.pending;

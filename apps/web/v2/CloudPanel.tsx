@@ -23,7 +23,11 @@ export function cloudActions(program: Program, source?: string) {
       target &&
       Object.entries(ui.requires).some(([id, iface]) => {
         const mid = program.layers[id];
-        return mid?.role === "local" && mid.interface === iface && mid.requires[a.layer] === target.interface;
+        return (
+          mid?.role === "local" &&
+          mid.interface === iface &&
+          mid.requires[a.layer] === target.interface
+        );
       });
     return (
       target?.role === "cloud" &&

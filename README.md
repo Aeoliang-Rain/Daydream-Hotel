@@ -22,6 +22,12 @@ pnpm dev
 
 在 http://localhost:5173 登录。开发种子的管理员为 `admin`，默认测试口令为 `daydream-dev-password`。生产禁止种子，按[部署说明](docs/deployment.md)配置首个管理员。用 `pnpm miniapp:new sample-tool` 试用 [MIT 模板](templates/miniapp-starter/LICENSE)。
 
+## 0.3.0 核心更新
+
+- 零权限代理边界：凡需权限的梦境请求须经梦境本地后端（`local` 层）发起，禁止 `frontend → cloud` 直连。
+- 5 项合一登录预设：账号保留方式与权限清单合为“个人 / 临时 / 无痕 / 脚本（含 AI）/ 自定义”，高风险与隐私默认关闭，本地取消原子回滚云端会话。
+- 标准端到端加密与自动同步加密：接入 RFC 9420 MLS（`mls-rs 0.58.2`）控制面与单对象同步密钥轮换，并支持可选 Argon2id 密码再加密。
+
 ## 文档和许可
 
 - [架构](docs/00-architecture-and-tech-stack.md)、[设计系统](docs/01-ui-design-system.md)、[接口与数据库](docs/02-api-and-database-spec.md)

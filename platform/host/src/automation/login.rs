@@ -11,6 +11,9 @@ impl Candidate {
     pub(crate) fn header(&self) -> String {
         URL_SAFE_NO_PAD.encode(json!({"pair":self.pair,"name":self.tool.label,"commitment":hash(self.proof.as_bytes())}).to_string())
     }
+    pub(crate) fn display_label(&self) -> String {
+        format!("AI「{}」（自报名称）· 配对号 {}", self.tool.label, self.pair)
+    }
 }
 struct Selected {
     pair: String,

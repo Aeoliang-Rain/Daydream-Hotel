@@ -300,7 +300,7 @@ export async function verifyStudio({
   const publish = (opts, code = 200) =>
     studio("publish", { dream, policy: "compatible", ...opts }, code, "carol");
   const approve = (pkg) =>
-    rpc("allowProgram", { dream, digest: pkg.digest, allow: ["read"] }, "traveler", 200, "bob");
+    rpc("allowProgram", { dream, digest: pkg.digest, allow: ["localCompute", "read"] }, "traveler", 200, "bob");
   const content = async (pkg, epoch, params = {}, code = 200) =>
     (
       await rpc(

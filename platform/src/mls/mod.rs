@@ -883,13 +883,47 @@ fn rpc_list<'a>(body: &'a Value, name: &str, max: usize) -> Res<&'a [Value]> {
     }
 }
 
-fn nonempty_secure(value: &Value) -> bool {
-    match value {
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-        _ => false,
+fn authorize_rpc(
+    layer: &Value,
+    cmd: &str,
+    body: &Value,
+    access: &MlsAccess<'_>,
+) -> Res<()> {
+    let flags = layer["secure"].as_array().ok_or(DENIED_MLS)?;
+    if layer.get("role").and_then(Value::as_str) != Some("local")
+        || flags.is_empty()
+        || !access.open
+        || !access.authorized_members.contains(&access.uid)
+    {
+        return Err(DENIED_MLS);
     }
+    let permits = |name: &str| flags.iter().any(|f| f.as_str() == Some(name));
+    let allowed = match cmd {
+        "mlsPublishKeyPackages" => {
+            (access.read || access.send) && (permits("read") || permits("send"))
+        }
+        "mlsClaimKeyPackage" => access.send && permits("send") && permits("members"),
+        "mlsCreateGroup" => access.send && permits("send"),
+        "mlsSubmitCommit" => {
+            let changes_members = body
+                .get("addedDevices")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || body
+                    .get("removedDevices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+            access.send && permits("send") && (!changes_members || permits("members"))
+        }
+        "mlsFetchCommits" | "mlsFetchWelcomes" | "mlsAckWelcome" => {
+            access.read && permits("read")
+        }
+        _ => return Err(BAD_MLS),
+    };
+    if !allowed {
+        return Err(DENIED_MLS);
+    }
+    Ok(())
 }
 
 pub(crate) async fn handle_rpc(
@@ -903,25 +937,7 @@ pub(crate) async fn handle_rpc(
         return Err(BAD_MLS);
     }
 
-    if layer.get("role").and_then(Value::as_str) != Some("local")
-        || !nonempty_secure(&layer["secure"])
-        || !access.open
-        || !access.authorized_members.contains(&access.uid)
-    {
-        return Err(DENIED_MLS);
-    }
-
-    let requires_send = matches!(
-        cmd,
-        "mlsPublishKeyPackages"
-            | "mlsClaimKeyPackage"
-            | "mlsCreateGroup"
-            | "mlsSubmitCommit"
-    );
-
-    if (requires_send && !access.send) || (!requires_send && !access.read) {
-        return Err(DENIED_MLS);
-    }
+    authorize_rpc(layer, cmd, body, access)?;
 
     if let Some(device) = body.get("deviceId") {
         let supplied = device.as_str()
@@ -1089,5 +1105,63 @@ mod tests {
         assert!(valid_tree_hash(&"a".repeat(64)));
         assert!(!valid_tree_hash(&"a".repeat(63)));
         assert!(!valid_tree_hash(&"z".repeat(64)));
+    }
+
+    #[test]
+    fn rpc_authorization_enforces_layer_flags_and_readonly_kp_publish() {
+        let uid = Uuid::new_v4();
+        let app = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let members: HashSet<Uuid> = [uid].into_iter().collect();
+        let read_only_access = MlsAccess {
+            uid,
+            app,
+            device,
+            open: true,
+            read: true,
+            send: false,
+            authorized_members: &members,
+        };
+        let send_only_access = MlsAccess {
+            uid,
+            app,
+            device,
+            open: true,
+            read: false,
+            send: true,
+            authorized_members: &members,
+        };
+        let read_layer = json!({"role": "local", "secure": ["read"]});
+        let send_layer = json!({"role": "local", "secure": ["send"]});
+        let full_layer = json!({"role": "local", "secure": ["read", "send", "members"]});
+        let frontend_layer = json!({"role": "frontend", "secure": ["read", "send", "members"]});
+        let empty_body = json!({});
+
+        // Read-only device + read-only local layer can publish KeyPackages and read, but cannot send/create/claim.
+        assert!(authorize_rpc(&read_layer, "mlsPublishKeyPackages", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&read_layer, "mlsFetchCommits", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&read_layer, "mlsFetchWelcomes", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&read_layer, "mlsAckWelcome", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&read_layer, "mlsCreateGroup", &empty_body, &read_only_access).is_err());
+        assert!(authorize_rpc(&read_layer, "mlsClaimKeyPackage", &empty_body, &read_only_access).is_err());
+        assert!(authorize_rpc(&read_layer, "mlsSubmitCommit", &empty_body, &read_only_access).is_err());
+
+        // Send-only layer without "members" allows createGroup and self-update commit, but rejects claim and add/remove commits.
+        assert!(authorize_rpc(&send_layer, "mlsCreateGroup", &empty_body, &send_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsPublishKeyPackages", &empty_body, &send_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsSubmitCommit", &json!({"addedDevices": [], "removedDevices": []}), &send_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsSubmitCommit", &json!({"addedDevices": [{}]}), &send_only_access).is_err());
+        assert!(authorize_rpc(&send_layer, "mlsSubmitCommit", &json!({"removedDevices": [Uuid::new_v4()]}), &send_only_access).is_err());
+        assert!(authorize_rpc(&send_layer, "mlsClaimKeyPackage", &empty_body, &send_only_access).is_err());
+        assert!(authorize_rpc(&send_layer, "mlsFetchCommits", &empty_body, &send_only_access).is_err());
+
+        // Full local layer with "members" allows claim and add/remove commits when access.send is true.
+        assert!(authorize_rpc(&full_layer, "mlsClaimKeyPackage", &empty_body, &send_only_access).is_ok());
+        assert!(authorize_rpc(&full_layer, "mlsSubmitCommit", &json!({"addedDevices": [{}]}), &send_only_access).is_ok());
+        assert!(authorize_rpc(&full_layer, "mlsSubmitCommit", &json!({"removedDevices": [Uuid::new_v4()]}), &send_only_access).is_ok());
+
+        // Frontend role is always rejected.
+        assert!(authorize_rpc(&frontend_layer, "mlsPublishKeyPackages", &empty_body, &read_only_access).is_err());
+        assert!(authorize_rpc(&frontend_layer, "mlsCreateGroup", &empty_body, &send_only_access).is_err());
     }
 }

@@ -246,7 +246,11 @@ export function resourceAccess(
         throw Error("PRIVACY_LOGIN_REQUIRED");
     }
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
-    publish({ url: native ? undefined : prompt.url, promptId: prompt.id, cancel: closeRequest });
+    publish({
+      url: prompt.mode === "external" ? prompt.url : undefined,
+      promptId: prompt.id,
+      cancel: closeRequest,
+    });
   }
   function closeRequest() {
     abort.abort();

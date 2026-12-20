@@ -548,7 +548,7 @@ export function programSessions(
     account,
     {
       sdk: 5,
-      source,
+      source: localSecure ? localSecure[0] : source,
       dream: identity.dream,
       digest: identity.digest,
       version: identity.version,

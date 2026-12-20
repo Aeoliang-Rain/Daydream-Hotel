@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import manual from "../../../platform/examples/manual/dream.json?raw";
 import manualLock from "../../../platform/examples/manual/dream.lock.json?raw";
+import reminder from "../../../platform/examples/reminder/dream.json?raw";
 import type { Program } from "../../../platform/sdk/src/program";
 import { validateSource } from "./StudioValidation";
 
@@ -55,7 +56,7 @@ describe("local Studio previews", () => {
     },
   );
   it("accepts specific descriptions but rejects an empty declaration", async () => {
-    const pkg = JSON.parse(manual) as Program;
+    const pkg = JSON.parse(reminder) as Program;
     pkg.resources = [
       {
         id: "notes",

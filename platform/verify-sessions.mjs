@@ -74,7 +74,7 @@ export async function traveler({ db, instance, rpc }, ctx, name, allow = []) {
     async function exec(action, v = {}, code = 200, context = {}) {
       const response = await call(
         "sealed",
-        { ...ctx, ...context, sealed: { action, device, ...v } },
+        { ...ctx, source: "bridge", ...context, sealed: { action, device, ...v } },
         code,
       );
       return response.error ? response : response.result;
@@ -104,8 +104,8 @@ export async function verifySessions(args) {
   const { rpc, db } = args;
   const ctx = await signedExample(args, "courier", "云上信使");
   assert.equal((await rpc("catalog")).find((x) => x.id === ctx.dream).manifest.secure, true);
-  const first = await traveler(args, ctx, "northcourier");
-  const second = await traveler(args, ctx, "southcourier");
+  const first = await traveler(args, ctx, "northcourier", ["localCompute"]);
+  const second = await traveler(args, ctx, "southcourier", ["localCompute"]);
   const a = await first.add();
   const b = await second.add();
   assert.equal(a.trust, "trusted");

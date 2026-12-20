@@ -216,108 +216,105 @@ public final class HotelActivity extends Activity {
             return true;
         } catch (RuntimeException rejected){ return false; }
     }
-    private android.app.AlertDialog scopeDialog;
+    private static final int LOCAL_CONSENT_REQUEST = 0x4448;
+    private static final class PendingConsent {
+        final String requestId;
+        final boolean privacy;
+        final long until;
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger result;
+        PendingConsent(String requestId, boolean privacy, long until) {
+            this.requestId = requestId;
+            this.privacy = privacy;
+            this.until = until;
+            this.result = new java.util.concurrent.atomic.AtomicInteger(privacy ? 0 : -1);
+        }
+        void complete(int choice) {
+            result.set(choice);
+            done.countDown();
+        }
+        void cancel() {
+            done.countDown();
+        }
+    }
+    private volatile PendingConsent pendingConsent;
 
     // Called by a Rust worker after the hotel confirmed the traveler identity.
-    // No JavaScript interface, account token, saved instance state or preference.
+    // Launches the isolated :localconsent process with FLAG_SECURE and zero JS bridge.
     private static int chooseForLogin(String summary){return ask(summary,false);}
     private static int chooseForRead(String summary){return ask(summary,true);}
-    private static int ask(String summary,boolean privacy) {
+    @SuppressWarnings("deprecation")
+    private static int ask(String summary, boolean privacy) {
+        int cancelled = privacy ? 0 : -1;
         HotelActivity activity = owner;
-        if (activity == null || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return 0;
+        if (activity == null || summary == null ||
+                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return cancelled;
+        }
         long until = android.os.SystemClock.elapsedRealtime() + 110000;
-        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.atomic.AtomicInteger result = new java.util.concurrent.atomic.AtomicInteger(0);
+        PendingConsent pending = new PendingConsent(UUID.randomUUID().toString(), privacy, until);
         try {
-            while (owner == activity && !activity.foreground && android.os.SystemClock.elapsedRealtime() < until) {
+            while (owner == activity && !activity.foreground &&
+                    android.os.SystemClock.elapsedRealtime() < until) {
                 Thread.sleep(150);
             }
             activity.runOnUiThread(() -> {
                 if (activity != owner || !activity.foreground || activity.isDestroyed() ||
-                        activity.isFinishing() || activity.scopeDialog != null ||
-                        android.os.SystemClock.elapsedRealtime() >= until || done.getCount() == 0) {
-                    done.countDown();
+                        activity.isFinishing() || activity.pendingConsent != null ||
+                        android.os.SystemClock.elapsedRealtime() >= until ||
+                        pending.done.getCount() == 0) {
+                    pending.cancel();
                     return;
                 }
-                android.widget.LinearLayout layout = new android.widget.LinearLayout(activity);
-                layout.setOrientation(android.widget.LinearLayout.VERTICAL);
-                int padding = Math.round(22 * activity.getResources().getDisplayMetrics().density);
-                layout.setPadding(padding, padding / 2, padding, 0);
-                TextView scope = new TextView(activity);
-                scope.setText(summary);
-                layout.addView(scope);
-                if(privacy){
-                    String[] names={"单次","本次运行（前端）","不再问（后端）"};
-                    for(int i=0;i<names.length;i++){
-                        int choice=i+1;
-                        android.widget.Button button=new android.widget.Button(activity);
-                        button.setText(names[i]);
-                        button.setFilterTouchesWhenObscured(true);
-                        button.setOnClickListener(v->{
-                           android.app.AlertDialog current=activity.scopeDialog;
-                           if(activity==owner && activity.foreground && current!=null && current.isShowing()
-                             && v.getRootView()==current.getWindow().getDecorView()
-                             && android.os.SystemClock.elapsedRealtime()<until){
-                                result.set(choice);
-                                current.dismiss();
-                           }
-                        });
-                        layout.addView(button);
-                    }
-                    android.widget.ScrollView content=new android.widget.ScrollView(activity);
-                    content.addView(layout);
-                    android.app.AlertDialog prompt=new android.app.AlertDialog.Builder(activity)
-                      .setTitle("即将读取本地隐私数据").setView(content).create();
-                    prompt.setOnDismissListener(d->{
-                        if(activity.scopeDialog==d)activity.scopeDialog=null;
-                        done.countDown();
-                    });
-                    activity.scopeDialog=prompt;
-                    prompt.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
-                    prompt.show();
-                    layout.postDelayed(()->{if(activity.scopeDialog==prompt)prompt.dismiss();},Math.max(0,until-android.os.SystemClock.elapsedRealtime()));
-                    return;
+                activity.pendingConsent = pending;
+                long remain = Math.max(1000L, until - android.os.SystemClock.elapsedRealtime());
+                Intent intent = new Intent(activity, LocalConsentActivity.class)
+                        .putExtra(LocalConsentActivity.EXTRA_MODE,
+                                privacy ? LocalConsentActivity.MODE_READ : LocalConsentActivity.MODE_LOGIN)
+                        .putExtra(LocalConsentActivity.EXTRA_TITLE,
+                                privacy ? "白日梦酒店 · 即将读取本地隐私数据" : "本次登录的本机权限")
+                        .putExtra(LocalConsentActivity.EXTRA_SUMMARY, summary)
+                        .putExtra(LocalConsentActivity.EXTRA_REQUEST_ID, pending.requestId)
+                        .putExtra(LocalConsentActivity.EXTRA_TIMEOUT_MS, remain);
+                try {
+                    activity.startActivityForResult(intent, LOCAL_CONSENT_REQUEST);
+                } catch (RuntimeException unavailable) {
+                    if (activity.pendingConsent == pending) activity.pendingConsent = null;
+                    pending.cancel();
                 }
-                android.widget.CheckBox local = new android.widget.CheckBox(activity);
-                android.widget.CheckBox device = new android.widget.CheckBox(activity);
-                local.setText("自动允许本地隐私数据读取");
-                device.setText("自动允许设备权限");
-                local.setFilterTouchesWhenObscured(true);
-                device.setFilterTouchesWhenObscured(true);
-                layout.addView(local);
-                layout.addView(device);
-                android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
-                scroll.addView(layout);
-                android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
-                        .setTitle("本次登录的本机权限")
-                        .setView(scroll)
-                        .setNegativeButton("保持关闭", null)
-                        .setPositiveButton("继续", (d, which) -> {
-                            if (activity == owner && activity.foreground && activity.scopeDialog == d &&
-                                    android.os.SystemClock.elapsedRealtime() < until) {
-                                result.set((local.isChecked() ? 1 : 0) | (device.isChecked() ? 2 : 0));
-                            }
-                        }).create();
-                dialog.setOnDismissListener(d -> {
-                    if (activity.scopeDialog == d) activity.scopeDialog = null;
-                    done.countDown();
-                });
-                activity.scopeDialog = dialog;
-                dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
-                dialog.show();
-                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
-                layout.postDelayed(() -> {
-                    if (activity.scopeDialog == dialog) dialog.dismiss();
-                }, Math.max(0, until - android.os.SystemClock.elapsedRealtime()));
             });
-            return done.await(Math.max(0, until - android.os.SystemClock.elapsedRealtime()),
-                    java.util.concurrent.TimeUnit.MILLISECONDS) ? result.get() : 0;
+            boolean finished = pending.done.await(
+                    Math.max(0L, until - android.os.SystemClock.elapsedRealtime()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!finished) return cancelled;
+            int choice = pending.result.get();
+            return (choice >= 0 && choice <= 3) ? choice : cancelled;
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            return 0;
+            return cancelled;
         } finally {
-            done.countDown();
+            if (activity.pendingConsent == pending) activity.pendingConsent = null;
+            pending.cancel();
         }
+    }
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != LOCAL_CONSENT_REQUEST) return;
+        PendingConsent current = pendingConsent;
+        pendingConsent = null;
+        if (current == null) return;
+        if (resultCode == RESULT_OK && data != null &&
+                current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
+                android.os.SystemClock.elapsedRealtime() < current.until) {
+            int choice = data.getIntExtra(LocalConsentActivity.EXTRA_CHOICE, current.privacy ? 0 : -1);
+            if (choice >= 0 && choice <= 3) {
+                current.complete(choice);
+                return;
+            }
+        }
+        current.cancel();
     }
     @Override protected void onResume() {
         super.onResume();
@@ -325,7 +322,6 @@ public final class HotelActivity extends Activity {
     }
     @Override protected void onPause() {
         foreground = false;
-        if (scopeDialog != null) scopeDialog.dismiss();
         super.onPause();
     }
     private NoticeGate.Launch launch;
@@ -424,6 +420,9 @@ public final class HotelActivity extends Activity {
         super.onStop();
     }
     @Override protected void onDestroy(){
+        PendingConsent current = pendingConsent;
+        pendingConsent = null;
+        if (current != null) current.cancel();
         CaptureConsent.release(this);
         if(owner==this) {
             owner=null;

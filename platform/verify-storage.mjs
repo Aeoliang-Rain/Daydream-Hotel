@@ -19,7 +19,7 @@ export async function verifyStorage(args) {
   );
   const promptLog = [];
   async function participant(name) {
-    const actor = await traveler(args, ctx, name, ["localState", "read", "write"]);
+    const actor = await traveler(args, ctx, name, ["localCompute", "localState", "read", "write"]);
     const member = (
       await db.query("SELECT member FROM app_member WHERE dream=$1 AND account=$2", [
         ctx.dream,

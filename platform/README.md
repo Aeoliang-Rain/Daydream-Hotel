@@ -167,3 +167,7 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 酒店可见会话与成员标识、设备公钥、操作时间、顺序、大小和收发关系。正文与图片在设备处理。密文文件沿用现有存储、保护、额度和回档机制，普通记录及附件接口不能用来读取它们。酒店备份不包含设备私钥。网页依赖可信的同源代码交付。设备被控制、修改宿主程序或使用系统录屏均超出此隔离范围。
 
 先按本页说明构建 SDK、设备模块和服务。在独立测试库运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-reader`。此开关只在测试入口为临时书库核准读取，正常预览保留关闭状态。另开终端运行 `python platform/check-sealed-ui.py`，需安装 Playwright 与 Chromium。可以用 `DDH_TEST_BROWSER=chrome` 选择 Chrome。使用全新临时库复验。检查两台模拟设备、明文读取和展示隔离、请求内容、刷新、图片预览、后台撤权与关闭按钮。另用不带预览参数的集成测试核对签名、批准版本、成员范围、并发重试、撤回和物理清理。
+
+## 0.3.0 标准 MLS（RFC 9420）控制面
+
+协议 5 新增 `/v2` MLS 控制面（`mlsPublishKeyPackages`、`mlsClaimKeyPackage`、`mlsCreateGroup`、`mlsSubmitCommit`、`mlsFetchCommits`、`mlsFetchWelcomes`、`mlsAckWelcome`），设备端由 `platform/device`（`mls-rs 0.58.2`，原生 + WASM）承担密钥状态、前向/移除保密与 `MLS_EPOCH_CONFLICT`（HTTP 409）丢弃-重放-重试收敛；`node platform/verify-mls.mjs <hotel-bin>` 可在一次性 PostgreSQL 17 上验证完整闭环。

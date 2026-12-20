@@ -18,7 +18,7 @@ export async function verifyPolicy(args) {
     accounts.push(user.id);
     await rpc(
       "allowProgram",
-      { dream, digest, allow: ["read", "write"] },
+      { dream, digest, allow: ["localCompute", "read", "write"] },
       "traveler",
       200,
       subject,

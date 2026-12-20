@@ -1,4 +1,18 @@
 import { type SecureRequest, encryption } from "./e2ee.js";
+export {
+  createMlsClient,
+  type MlsAccepted,
+  type MlsCommit,
+  type MlsCommitBundle,
+  type MlsCommitDriver,
+  type MlsEpochConflict,
+  type MlsGroupSummary,
+  type MlsHistoryMode,
+  type MlsMemberIdentity,
+  type MlsPrepared,
+  type MlsSubmit,
+  type MlsWelcome,
+} from "./e2ee.js";
 export type { Access, Session, Summary, DeviceState, Completion, Change } from "./e2ee.js";
 import { type FileCommand, attachments } from "./files.js";
 export { transferQueue, type Attachment, type UploadOptions } from "./files.js";

@@ -99,7 +99,17 @@ async function server(hotel, pins, work) {
       headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
       body: JSON.stringify({ instance: hotel.instance, subject, product, command, data }),
     });
-    const result = await reply.json();
+    const text = await reply.text();
+    let result = {};
+    if (text) {
+      try {
+        result = JSON.parse(text);
+      } catch {
+        result = { error: reply.ok ? "INVALID_RESPONSE" : reply.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+      }
+    } else if (!reply.ok) {
+      result = { error: reply.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
     assert.equal(reply.status, expected, `${command} ${reply.status} ${result.error}`);
     return result;
   }
