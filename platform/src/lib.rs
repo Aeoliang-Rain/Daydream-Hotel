@@ -8,6 +8,7 @@ pub mod devices;
 mod files;
 mod forge;
 mod functions;
+mod network;
 mod privacy;
 mod program;
 mod protection;

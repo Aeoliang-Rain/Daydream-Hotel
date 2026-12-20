@@ -9,7 +9,7 @@ pub(crate) use budget::{Unit, check_upload, enforce, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 22] = [
+const DREAM: [&str; 30] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -32,8 +32,16 @@ const DREAM: [&str; 22] = [
     "automationPoint",
     "dreamInvoke",
     "backgroundMedia",
+    "netPublic",
+    "netLan",
+    "netLocal",
+    "netPlain",
+    "netRequest",
+    "netStream",
+    "netSse",
+    "netSocket",
 ];
-const OPS: [&str; 27] = [
+const OPS: [&str; 35] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -53,6 +61,14 @@ const OPS: [&str; 27] = [
     "automationPoint",
     "dreamInvoke",
     "backgroundMedia",
+    "netPublic",
+    "netLan",
+    "netLocal",
+    "netPlain",
+    "netRequest",
+    "netStream",
+    "netSse",
+    "netSocket",
     "open",
     "read",
     "write",
@@ -147,7 +163,7 @@ pub async fn manage(
         let entries=list(t.query("SELECT jsonb_build_object('cap',cap,'mode',mode) FROM sdk_policy WHERE dream IS NULL ORDER BY cap",&[]).await?);
         let access=list(t.query("SELECT to_jsonb(a)-'actor' FROM sdk_access a WHERE $1 OR (target=$2 AND cap=ANY($3)) OR (target=$4 AND NOT cap=ANY($3)) ORDER BY changed DESC LIMIT 500",&[&admin,&scope,&&DREAM[..],&uid]).await?);
         let mut result =
-            json!({"revision":rev,"modes":entries,"access":access,"operations":OPS,"self":uid});
+            json!({"revision":rev,"modes":entries,"access":access,"operations":&OPS[..],"self":uid});
         if !admin && scope.is_none() {
             return Ok(result);
         }
@@ -371,6 +387,7 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
 }
 pub(crate) async fn effective_limits(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Value> {
     let mut report = budget::snapshot(t, uid, app).await?;
+    crate::network::expose(t, uid, app, &mut report).await?;
     let storage = limits(t, uid, app, false).await?;
     report["recordBytes"] = json!(storage.record);
     if let Some(limit) = storage.bytes {
@@ -398,6 +415,9 @@ pub async fn capabilities(
         match allowed(t, uid, Some(app), cap).await {
             Err(Fault(403, reason)) => denied[cap] = json!(reason),
             Err(e) => return Err(e),
+            Ok(()) if cap.starts_with("net") => {
+                denied[cap] = json!("NETWORK_TARGET_CONSENT_REQUIRED")
+            }
             Ok(()) if cap == "cloudCompute" => {
                 if let Some((instance, trusted)) = cloud
                     && available.contains(&"open")
@@ -431,7 +451,9 @@ pub async fn capabilities(
         .await?
         .get(0);
     let b = if available.contains(&"open") {
-        budget::snapshot(t, uid, app).await?
+        let mut active = budget::snapshot(t, uid, app).await?;
+        crate::network::expose(t, uid, app, &mut active).await?;
+        active
     } else {
         json!({})
     };

@@ -259,6 +259,8 @@ struct Package {
     resources: Vec<Resource>,
     #[serde(default)]
     data_migrations: Vec<Value>,
+    #[serde(default)]
+    connections:Vec<crate::network::Service>,
     requirements: Requirements,
 }
 impl Package {
@@ -274,7 +276,7 @@ impl Package {
                 && semver::Version::parse(&self.sdk_version).is_ok()
                 && (1..=10).contains(&self.layers.len())
                 && self.actions.len() <= 64
-                && self.resources.len() <= 32,
+                && self.resources.len() <= 32 && self.connections.len()<=16,
         )?;
         self.requirements.check()?;
         crate::hotel::studio_data::validate_rules(&self.data_migrations)?;
@@ -343,7 +345,7 @@ impl Package {
         for a in &self.actions {
             require(
                 name(&a.name)
-                    && !a.name.starts_with("secure.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
+                    && !a.name.starts_with("secure.") && !a.name.starts_with("net.") && !matches!(&*a.name, "records.request" | "content.request" | "env.getLimits")
                     && names.insert(&a.name)
                     && a.version > 0
                     && name(&a.permission)
@@ -431,6 +433,7 @@ pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
     let data: Value = serde_json::from_slice(bytes).map_err(|_| MISSING)?;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
     functions::validate(&data)?;
+    crate::network::validate(&data)?;
     Ok(data)
 }
 // A signature binds the hashes of *all* executable bodies. Keep private

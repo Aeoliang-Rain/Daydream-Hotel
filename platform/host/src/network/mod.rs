@@ -1,0 +1,309 @@
+//! Per-login connections. The gate makes authenticated hotel requests.
+//! Only the approved route, never the gate, is passed into transport.
+use super::*;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex as StdMutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::watch;
+use uuid::Uuid;
+#[path = "../../../src/network/target.rs"]
+mod target;
+mod transport;
+use transport::Transport;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const INVALID: &str = "NETWORK_INVALID_INPUT";
+const DENY: &str = "NETWORK_DENIED";
+const CLOSED: &str = "NETWORK_CLOSED";
+const FAILED: &str = "NETWORK_FAILED";
+const LIMIT: &str = "NETWORK_MESSAGE_LIMIT";
+
+#[derive(Default)]
+pub(super) struct Sessions {
+    state: Arc<Pool>,
+}
+#[derive(Default)]
+struct Pool {
+    closed: AtomicBool,
+    active: StdMutex<BTreeMap<Uuid, Arc<Slot>>>,
+}
+struct Slot {
+    gate: Gate,
+    stop: watch::Sender<bool>,
+    stream: Mutex<Option<Transport>>,
+    touched: StdMutex<Instant>,
+}
+struct Gate {
+    endpoint: String,
+    cookie: HeaderValue,
+    http: reqwest::Client,
+    probe: Value,
+}
+impl Gate {
+    fn new(c: &Connection, scope: &Value) -> Result<Self> {
+        let mut probe = json!({});
+        for field in [
+            "dream",
+            "version",
+            "sdk",
+            "protocolVersion",
+            "manifestVersion",
+            "hostSdkVersion",
+            "digest",
+            "epoch",
+            "source",
+            "service",
+            "provider",
+            "lease",
+        ] {
+            match scope.get(field) {
+                Some(v) if v.is_number() || v.as_str().is_some_and(|s| s.len() <= 160) => {
+                    probe[field] = v.clone()
+                }
+                _ => return Err(INVALID),
+            }
+        }
+        let cookie = combine(&c.routing, c.session.as_deref().ok_or(CLOSED)?).map_err(|_| DENY)?;
+        Ok(Self {
+            endpoint: c.entry.clone(),
+            cookie,
+            http: c.http.clone(),
+            probe,
+        })
+    }
+    async fn ask(&self, op: &str, bytes: usize) -> Result<Value> {
+        let mut body = self.probe.clone();
+        body["op"] = json!(op);
+        body["bytes"] = json!(bytes);
+        let command = if op == "release" {
+            "releaseNetwork"
+        } else {
+            "network"
+        };
+        let answer = self
+            .http
+            .post(format!("{}/client/rpc", self.endpoint))
+            .header(header::COOKIE, self.cookie.clone())
+            .header("origin", &self.endpoint)
+            .header("x-daydream", "4")
+            .json(&json!({"command":command,"data":body}))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|_| DENY)?;
+        let status = answer.status();
+        let v = parse(answer).await.map_err(|_| DENY)?;
+        if !status.is_success() {
+            return Err(match v["error"].as_str() {
+                Some("NETWORK_TRAFFIC_LIMIT") => "NETWORK_TRAFFIC_LIMIT",
+                Some("NETWORK_CONNECTION_LIMIT") => "NETWORK_CONNECTION_LIMIT",
+                _ => DENY,
+            });
+        }
+        Ok(v)
+    }
+}
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::SeqCst);
+        for slot in self.state.active.lock().unwrap().values() {
+            slot.stop.send_replace(true);
+        }
+    }
+}
+impl Slot {
+    fn new(gate: Gate) -> Arc<Self> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(Self {
+            gate,
+            stop,
+            stream: Mutex::new(None),
+            touched: StdMutex::new(Instant::now()),
+        })
+    }
+    async fn monitor(self: Arc<Self>, pool: Weak<Pool>, id: Uuid) {
+        let mut stop = self.stop.subscribe();
+        loop {
+            if *stop.borrow() || self.touched.lock().unwrap().elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            tokio::select! {
+                _=stop.changed()=>break,
+                _=tokio::time::sleep(Duration::from_millis(1500))=>()
+            }
+            if self.gate.ask("pulse", 0).await.is_err() {
+                break;
+            }
+        }
+        self.stop.send_replace(true);
+        if let Some(p) = pool.upgrade() {
+            p.active.lock().unwrap().remove(&id);
+        }
+        self.stream.lock().await.take();
+        let _ = self.gate.ask("release", 0).await;
+    }
+    async fn io(
+        self: &Arc<Self>,
+        op: &str,
+        data: &Value,
+        port: u16,
+        owner: &Arc<Pool>,
+        id: Uuid,
+    ) -> Result<Value> {
+        let mut closed = self.stop.subscribe();
+        if *closed.borrow() {
+            return Err(CLOSED);
+        }
+        *self.touched.lock().unwrap() = Instant::now();
+        let command = async {
+            let mut guard = self.stream.lock().await;
+            let text = match data.get("text") {
+                None => String::new(),
+                Some(v) => v
+                    .as_str()
+                    .filter(|x| x.len() <= 16384)
+                    .ok_or(LIMIT)?
+                    .to_owned(),
+            };
+            if op == "open" {
+                let route = self.gate.ask("claim", text.len()).await?;
+                // Start the watchdog only once the single-use grant has
+                // been consumed. Failed duplicate claims cannot close it.
+                tokio::spawn(self.clone().monitor(Arc::downgrade(owner), id));
+                let wire = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    Transport::open(&route, text, port, &self.gate.endpoint),
+                )
+                .await
+                .map_err(|_| FAILED)??;
+                self.gate.ask("pulse", 0).await?;
+                *guard = Some(wire);
+                return Ok(json!({"opened":true}));
+            }
+            let wire = guard.as_mut().ok_or(CLOSED)?;
+            match op {
+                "write" => {
+                    self.gate.ask("pulse", text.len()).await?;
+                    tokio::time::timeout(
+                        Duration::from_secs(8),
+                        wire.write(text, data["finish"] == true),
+                    )
+                    .await
+                    .map_err(|_| FAILED)??;
+                    Ok(json!({"written":true}))
+                }
+                "read" => {
+                    let (result, size) =
+                        match tokio::time::timeout(Duration::from_secs(6), wire.read()).await {
+                            Ok(result) => result?,
+                            Err(_) => (json!({"pending":true}), 0),
+                        };
+                    // Incoming bytes stay behind the gate until revalidated.
+                    self.gate.ask("pulse", size).await?;
+                    Ok(result)
+                }
+                _ => Err(INVALID),
+            }
+        };
+        tokio::select! {biased; _=closed.changed()=>Err(CLOSED), answer=command=>answer}
+    }
+}
+struct Opening<'a> {
+    pool: &'a Pool,
+    id: Uuid,
+    armed: bool,
+}
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(slot) = self.pool.active.lock().unwrap().remove(&self.id)
+        {
+            slot.stop.send_replace(true);
+        }
+    }
+}
+pub(super) async fn dispatch(
+    host: &Shared,
+    headers: &HeaderMap,
+    data: &Value,
+) -> Outcome<Response> {
+    let op = data["operation"].as_str().ok_or_else(bad)?;
+    let (state, slot, id) = {
+        let lock = host.connection.lock().await;
+        check(host, headers)?;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        #[cfg(any(windows, target_os = "android"))]
+        c.binding.verify(headers)?;
+        if c.disconnected || c.session.is_none() {
+            return Err(upstream());
+        }
+        let state = c.network.state.clone();
+        let (id, slot) = {
+            let mut live = state.active.lock().unwrap();
+            if op == "open" {
+                if live.len() >= 16 {
+                    return Err(fail(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "NETWORK_CONNECTION_LIMIT",
+                    ));
+                }
+                let gate =
+                    Gate::new(c, &data["scope"]).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                let id = Uuid::new_v4();
+                let slot = Slot::new(gate);
+                live.insert(id, slot.clone());
+                (id, slot)
+            } else {
+                let id = data["channel"]
+                    .as_str()
+                    .and_then(|x| x.parse().ok())
+                    .ok_or_else(bad)?;
+                let slot = live
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| fail(StatusCode::CONFLICT, CLOSED))?;
+                (id, slot)
+            }
+        };
+        (state, slot, id)
+    };
+    if op == "close" {
+        slot.stop.send_replace(true);
+        return Ok(Json(json!({"closed":true})).into_response());
+    }
+    let mut opening = Opening {
+        pool: &state,
+        id,
+        armed: op == "open",
+    };
+    let answer = slot.io(op, data, host.port, &state, id).await;
+    if state.closed.load(Ordering::SeqCst) {
+        return Err(signed_out());
+    }
+    check(host, headers)?;
+    let value = match answer {
+        Ok(_) if op == "open" => {
+            opening.armed = false;
+            json!({"channel":id.to_string()})
+        }
+        Ok(v) => {
+            if v["done"] == true {
+                slot.stop.send_replace(true);
+            }
+            v
+        }
+        Err(e) => {
+            slot.stop.send_replace(true);
+            return Err(fail(StatusCode::CONFLICT, e));
+        }
+    };
+    Ok(Json(value).into_response())
+}
+
+#[cfg(test)]
+mod tests;

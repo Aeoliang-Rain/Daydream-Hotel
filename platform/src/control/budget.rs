@@ -9,6 +9,9 @@ pub(crate) struct Runtime {
     pub records_per_minute: Option<i32>,
     pub functions_per_minute: Option<i32>,
     pub upload_bytes: Option<i32>,
+    pub connections: Option<i32>,
+    pub streams: Option<i32>,
+    pub traffic: Option<i32>,
 }
 impl Runtime {
     fn validate(&self) -> Res<()> {
@@ -18,6 +21,9 @@ impl Runtime {
             (self.records_per_minute, 0, 10_000_000),
             (self.functions_per_minute, 0, 10_000_000),
             (self.upload_bytes, 0, 1_073_741_824),
+            (self.connections, 0, 4096),
+            (self.streams, 0, 4096),
+            (self.traffic, 0, 1_073_741_824),
         ] {
             if n.is_some_and(|n| !(low..=high).contains(&n)) {
                 return Err(BAD);
@@ -41,18 +47,19 @@ pub(super) async fn set(
     } else {
         let b: Runtime = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
         b.validate()?;
-        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes)
-            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
+        t.execute("INSERT INTO sdk_budget(scope,target,subscriptions,interval_ms,records_per_minute,functions_per_minute,upload_bytes,connections,streams,traffic)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(scope,target) DO UPDATE SET subscriptions=excluded.subscriptions,
             interval_ms=excluded.interval_ms,records_per_minute=excluded.records_per_minute,
-            functions_per_minute=excluded.functions_per_minute,upload_bytes=excluded.upload_bytes",
-            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes]).await?;
+            functions_per_minute=excluded.functions_per_minute,upload_bytes=excluded.upload_bytes,
+            connections=excluded.connections,streams=excluded.streams,traffic=excluded.traffic",
+            &[&level,&who,&b.subscriptions,&b.interval_ms,&b.records_per_minute,&b.functions_per_minute,&b.upload_bytes,&b.connections,&b.streams,&b.traffic]).await?;
     }
     Ok(json!({"scope":level,"target":who,"runtime":value}))
 }
 pub(super) async fn read(t: &Transaction<'_>, scope: Option<Uuid>, result: &mut Value) -> Res<()> {
     result["budgets"]=list(t.query("SELECT jsonb_build_object('scope',scope,'target',target,'runtime',
          jsonb_build_object('subscriptions',subscriptions,'intervalMs',interval_ms,'recordsPerMinute',records_per_minute,
-          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes))
+          'functionsPerMinute',functions_per_minute,'uploadBytes',upload_bytes,'connections',connections,'streams',streams,'traffic',traffic))
         FROM sdk_budget WHERE ($1::uuid IS NULL AND scope<>'member') OR
          (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$1 AND member=target))
         ORDER BY scope,target LIMIT 1000",&[&scope]).await?);
@@ -228,7 +235,10 @@ pub(super) async fn revoke(
             }
         }
     }
-    Ok(json!({"cancelledUploads":uploads,"closedSubscriptions":subscriptions}))
+    let connections = crate::network::invalidate(t, app, account).await?;
+    Ok(
+        json!({"cancelledUploads":uploads,"closedSubscriptions":subscriptions,"closedConnections":connections}),
+    )
 }
 async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool> {
     match allowed(t, user, Some(dream), op).await {

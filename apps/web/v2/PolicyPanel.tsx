@@ -10,6 +10,7 @@ import {
   type Settings,
   manage,
 } from "../../../platform/sdk/src/policy";
+import { NetworkPanel } from "./NetworkPanel";
 import { Audit, Budget, Directory, Preview, subjectName } from "./PolicyScope";
 import { rpc } from "./connection";
 const names: Record<Action, string> = {
@@ -31,6 +32,14 @@ const names: Record<Action, string> = {
   automationPoint: "工具按画面位置操作",
   dreamInvoke: "跨梦境委托调用",
   backgroundMedia: "关闭窗口后继续播放",
+  netPublic: "公网服务",
+  netLan: "局域网指定服务",
+  netLocal: "设备本机指定服务",
+  netPlain: "明文 HTTP 与 WS",
+  netRequest: "普通网络请求",
+  netStream: "流式上传与接收",
+  netSse: "服务器发送事件",
+  netSocket: "WebSocket 消息",
   e2eeExport: "导出加密附件的明文副本",
   e2eeSend: "发送加密消息",
   read: "读取记录",
@@ -54,9 +63,10 @@ const decisions = {
   revoked: "已撤销",
   rejected: "已拒绝",
 };
-const groups: { name: string; actions: Action[] }[] = [
+const groups: { scope: "dream" | "traveler" | "studio"; name: string; actions: Action[] }[] = [
   {
     name: "梦境 SDK",
+    scope: "dream",
     actions: [
       "open",
       "cloudCompute",
@@ -78,6 +88,7 @@ const groups: { name: string; actions: Action[] }[] = [
   },
   {
     name: "自动化",
+    scope: "dream",
     actions: [
       "automationAction",
       "automationOpen",
@@ -87,8 +98,22 @@ const groups: { name: string; actions: Action[] }[] = [
       "automationPoint",
     ],
   },
-  { name: "客户端 SDK", actions: ["favorites", "review"] },
-  { name: "开发者 SDK", actions: ["create", "queue", "publish"] },
+  {
+    name: "设备联网",
+    scope: "dream",
+    actions: [
+      "netPublic",
+      "netLan",
+      "netLocal",
+      "netPlain",
+      "netRequest",
+      "netStream",
+      "netSse",
+      "netSocket",
+    ],
+  },
+  { name: "客户端 SDK", scope: "traveler", actions: ["favorites", "review"] },
+  { name: "开发者 SDK", scope: "studio", actions: ["create", "queue", "publish"] },
 ];
 const effects = { Deny: "禁止", Allow: "允许", Block: "强制禁止" };
 const levels = { person: "旅者总额", dream: "梦境总额", member: "本梦境内的个人额度" };
@@ -263,7 +288,7 @@ function Operation({
   const [mode, pick] = useState(current);
   const [rules, edit] = useState(data.policies?.find((p) => p.cap === cap)?.rules ?? []);
   const [reason, set] = useState("");
-  const scoped = groups[0]?.actions.includes(cap);
+  const scoped = groups.some((g) => g.scope === "dream" && g.actions.includes(cap));
   const choices = (scoped ? data.dreams : data.people) ?? [];
   const [target, select] = useState("");
   const { revision } = data;
@@ -576,11 +601,12 @@ export function PolicyPanel({
   const [busy, wait] = useState(false);
   const [done, notify] = useState(false);
   const choices = groups.filter(
-    (_, i) =>
+    (g) =>
       admin ||
       (product === "studio"
-        ? (i === 2 && data?.management?.owner !== false) || (dream && i === 0)
-        : i === 1),
+        ? (g.scope === "studio" && data?.management?.owner !== false) ||
+          (dream && g.scope === "dream")
+        : g.scope === "traveler"),
   );
   const [cap, pick] = useState<Action>(choices[0]?.actions[0] ?? "open");
   const refresh = useCallback(async () => {
@@ -662,6 +688,9 @@ export function PolicyPanel({
               {data.management?.policy && <Directory api={api} execute={execute} data={data} />}
               {data.management?.quota && (
                 <Limits api={api} execute={execute} data={data} admin={admin} />
+              )}
+              {data.management?.owner && (
+                <NetworkPanel product={product} dream={dream} dreams={data.dreams} />
               )}
               <Audit data={data} names={names} />
             </>

@@ -53,6 +53,7 @@ export interface Program {
   actions: Action[];
   resources: Resource[];
   dataMigrations?: DataMigration[];
+  connections?: import("./network.js").NetworkService[];
   requirements: {
     windowRules?: {
       platform: "windows" | "android" | "web";
@@ -125,8 +126,10 @@ export async function verifyProgram(program: Program, digest: string) {
     throw Error("INVALID_PACKAGE");
   if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
   if (
-    program.actions.some((a) =>
-      ["content.request", "records.request", "env.getLimits"].includes(a.name),
+    program.actions.some(
+      (a) =>
+        a.name.startsWith("net.") ||
+        ["content.request", "records.request", "env.getLimits"].includes(a.name),
     )
   )
     throw Error("INVALID_PACKAGE");

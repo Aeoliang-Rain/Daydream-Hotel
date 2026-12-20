@@ -331,6 +331,9 @@ const fields: [keyof RuntimeBudget, string, number, number][] = [
   ["recordsPerMinute", "每分钟记录操作数", 0, 10000000],
   ["functionsPerMinute", "每分钟云函数次数", 0, 10000000],
   ["uploadBytes", "单个附件上限（字节）", 0, 1073741824],
+  ["connections", "并发网络连接", 0, 4096],
+  ["streams", "其中持续连接", 0, 4096],
+  ["traffic", "每分钟收发总量（字节）", 0, 1073741824],
 ];
 export function Budget({
   api,

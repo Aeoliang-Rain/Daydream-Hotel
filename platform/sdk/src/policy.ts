@@ -20,6 +20,14 @@ export type Action =
   | "automationPoint"
   | "dreamInvoke"
   | "backgroundMedia"
+  | "netPublic"
+  | "netLan"
+  | "netLocal"
+  | "netPlain"
+  | "netRequest"
+  | "netStream"
+  | "netSse"
+  | "netSocket"
   | "read"
   | "write"
   | "favorites"
@@ -41,6 +49,9 @@ export type RuntimeBudget = {
   recordsPerMinute?: number | null;
   functionsPerMinute?: number | null;
   uploadBytes?: number | null;
+  connections?: number | null;
+  streams?: number | null;
+  traffic?: number | null;
 };
 export interface PermissionDecision {
   allowed: boolean;

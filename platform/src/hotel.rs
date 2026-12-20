@@ -83,6 +83,7 @@ pub async fn start() {
     db.batch_execute(include_str!("control/schema.sql"))
         .await
         .expect("SDK policy scopes");
+    db.batch_execute(include_str!("network/schema.sql")).await.expect("network policy");
     db.batch_execute(include_str!("functions/schema.sql"))
         .await
         .expect("cloud function migration");
@@ -172,6 +173,7 @@ pub async fn start() {
 async fn tick(s: &Hotel) -> Res<()> {
     let mut db = s.db().await?;
     let t = db.transaction().await?;
+    t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
     history::capture(&t, true).await?;
     t.commit().await?;
@@ -296,7 +298,7 @@ async fn api(
             | "setServiceKey"
             | "revokeServiceKey"
     );
-    control::lock(&t, editing).await?;
+    control::lock(&t, editing || cmd=="networkSettings"&&data["op"]=="save").await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
         control::allowed(&t, uid, None, cmd).await?;
     }
@@ -313,6 +315,8 @@ async fn api(
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data).await?,
+ "networkSettings"=>crate::network::configure(&t,uid,product,data).await?,
+ "releaseNetwork" if product=="traveler"=>crate::network::release(&t,uid,data).await?,
  "capabilities" if product=="traveler"=>control::capabilities(&t,uid,id(data,"dream")?,s.protocols.contains(&5).then_some((s.instance,s.trusted.as_deref()))).await?,
  "forgeState" if studio||operator=>match &s.forge{
    Some(f)=> f.state(&t,s.instance,if studio{Some(uid)}else{None}).await?,
@@ -480,6 +484,7 @@ async fn api(
  let app=id(data,"dream")?;let cap=field(data,"cap",32)?;
  if !matches!(cap,"open"|"read"|"write"|"fileUpload"|"fileDelete"){return Err(Fault(403,"CAPABILITY_UNAVAILABLE"))}
  if cmd=="grant"{control::allowed(&t,uid,Some(app),cap).await?;t.execute("INSERT INTO grants_v2 SELECT $1,id,$3 FROM dream WHERE id=$2 AND current_digest IS NOT NULL ON CONFLICT DO NOTHING",&[&uid,&app,&cap]).await?;}else{if matches!(cap,"open"|"fileUpload"){
+ if cap=="open"{t.execute("DELETE FROM net_lease WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;}
  t.execute("DELETE FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&app]).await?;
  t.execute("UPDATE attachment SET cancelled=true WHERE traveler_id=$1 AND dream_id=$2 AND committed IS NULL AND NOT cancelled",&[&uid,&app]).await?;
  }
@@ -494,7 +499,7 @@ async fn api(
  secure::forget(&t,uid,app).await?;}
  t.execute("DELETE FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND (cap=$3 OR $3='open')",&[&uid,&app,&cap]).await?;}
  json!({"saved":true})},
- "studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
+ "network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy" if product=="traveler"=>run(&s,&t,uid,cmd,&v).await?,
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{
  if let Some(operation)=v["privacySession"]["operation"].as_str(){
@@ -613,7 +618,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     }
     let protocol: i32 = row.get(1);
     let function = matches!(cmd, "functionAccess" | "allowFunction" | "callFunction");
-    if (matches!(cmd,"records"|"studioContent") || function || cloud) && protocol != 5 {
+    if (matches!(cmd,"records"|"network"|"studioContent") || function || cloud) && protocol != 5 {
         return Err(Fault(403, "UNDECLARED_OPERATION"));
     }
     if protocol == 5 {
@@ -625,7 +630,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         }
         // A fifth-generation program cannot inherit direct access to an
         // earlier library's private data by reusing its local app UUID.
-        if !function && !cloud && !matches!(cmd, "open" | "check" | "records" | "sealed" | "studioContent") {
+        if !function && !cloud && !matches!(cmd, "open" | "check" | "records" | "network" | "sealed" | "studioContent") {
             return Err(Fault(403, "UNDECLARED_OPERATION"));
         }
     }
@@ -657,7 +662,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
     let epoch: i64 = row.get(5);
     let mut value = Value::Null;
     let mut offline = None;
-    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "studioContent") {
+    if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "open" | "check" | "records" | "network" | "studioContent") {
         if t.query_opt(
             "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
             &[&uid, &app],
@@ -700,6 +705,9 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
         } else if cmd=="check" && data["limits"]==true {
             if data["epoch"] != epoch {return Err(Fault(409,"DATA_GENERATION_CHANGED"));}
             value=control::effective_limits(t,uid,app).await?;
+        }
+        if cmd == "network" {
+            return crate::network::flow(t,uid,app,epoch,&manifest,data).await;
         }
         if cmd == "studioContent" {
             if data["epoch"] != epoch {

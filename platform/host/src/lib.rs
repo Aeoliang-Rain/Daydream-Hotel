@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod approval;
 mod choices;
+mod network;
 #[cfg(any(windows, target_os = "android"))]
 mod custody;
 #[path = "../../device_runtime.rs"]
@@ -38,6 +39,7 @@ struct Connection {
     privacy: Option<approval::Session>,
     visit: Option<reqwest::header::HeaderValue>,
     runs: device_runtime::Sessions,
+    network: network::Sessions,
     #[cfg(any(windows, target_os = "android"))]
     binding: profiles::Binding,
     #[cfg(windows)]
@@ -313,6 +315,7 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
     Ok(Connection {
         disconnected,
         runs: Default::default(),
+        network: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
         binding,
         #[cfg(windows)]
@@ -610,6 +613,7 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
             v.set_sensitive(true);
             v
         });
+    c.network=Default::default();
     c.session = Some(credential(
         &res,
         &format!("__Host-ddh-{}-session", s.product),
@@ -770,6 +774,9 @@ async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
 }
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
+    if s.product == "traveler" && body["command"] == "netIO" {
+        return network::dispatch(&s,&h,&body["data"]).await;
+    }
     let mut lock = s.connection.lock().await;
     check(&s, &h)?;
     let c = lock.as_mut().ok_or_else(signed_out)?;

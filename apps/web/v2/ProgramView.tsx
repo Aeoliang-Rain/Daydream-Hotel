@@ -16,6 +16,8 @@ import type { RecordContext } from "../../../platform/sdk/src/records";
 import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
 import { readPublished } from "./MigrationReader";
+import { networkBridge } from "./NetworkIO";
+import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
 import { useSecureDialog } from "./SecurePanel";
 import { labels } from "./ShelfCompatibility";
@@ -155,6 +157,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const { ask: askNetwork, cancel: cancelNetwork, dialog: networkDialog } = useNetworkPrompt();
   const [pendingApproval, showApproval] = useState<PendingApproval>();
   const { ui: secureUi, dialog: secureDialog } = useSecureDialog(account, entry, surface);
   const [cloudNote, say] = useState("");
@@ -235,7 +238,10 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
       },
     );
     const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
     function dispose() {
+      cancelNetwork();
+      network.dispose();
       data.close();
       storage.dispose();
       sessions.dispose();
@@ -364,6 +370,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
         return;
       }
       if (
+        call.name.startsWith("net.") ||
         call.name === "env.getLimits" ||
         call.name === "records.request" ||
         call.name.startsWith("secure.")
@@ -378,7 +385,9 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
           throw Error("OPERATION_DENIED");
         let value: unknown;
         try {
-          if (call.name === "env.getLimits") {
+          if (call.name.startsWith("net.")) {
+            value = await network.invoke(call);
+          } else if (call.name === "env.getLimits") {
             if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
             const result = await rpc<{ result?: Record<string, number>; state: string }>("check", {
               ...context,
@@ -603,7 +612,7 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
     };
-  }, [program, selected, retry, local, chargeOnce, secureUi]);
+  }, [program, selected, retry, local, chargeOnce, secureUi, askNetwork, cancelNetwork]);
   return (
     <article tabIndex={-1} className="library stack" ref={surface}>
       <small>
@@ -636,6 +645,8 @@ export function ProgramView({ account, entry, program, identity, quit, renew, lo
             refresh={checked}
           />
         ))}
+      {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
+      {networkDialog}
       {connectorDialog}
       {secureDialog}
       {pendingApproval && <Pending value={pendingApproval} />}

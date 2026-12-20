@@ -1,3 +1,5 @@
+// @vitest-environment node
+// Exercise File.arrayBuffer and Web Crypto with real implementations.
 import { describe, expect, it } from "vitest";
 import { type DataTask, studioData, studioProjects } from "../../../platform/sdk/src/migration";
 import {

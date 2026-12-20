@@ -588,6 +588,8 @@ try {
     await verifyRecords({ rpc, db, builder, instance });
     const { verifyPolicy } = await import("./verify-policy.mjs");
     await verifyPolicy({ rpc, db, builder, instance });
+    const { verifyNetwork } = await import("./verify-network.mjs");
+    await verifyNetwork({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");
