@@ -1,3 +1,4 @@
+import { captureScope } from "../../../platform/sdk/src/capture";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import type { CaptureDriver } from "./CaptureBridge";
 import { native, rpc } from "./connection";
@@ -25,7 +26,9 @@ export function processorHost(
           method: "compute",
           operation,
           input,
-          ...(operation === "compute.cancel" ? {} : { processing: { device, background } }),
+          ...(operation === "compute.cancel"
+            ? {}
+            : { processing: captureScope(device, background) }),
         });
       if (!active()) throw Error("SESSION_CLOSED");
       const { id } = await invoke("compute.load", { mode: "session" });

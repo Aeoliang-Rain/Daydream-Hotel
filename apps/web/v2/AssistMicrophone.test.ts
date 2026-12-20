@@ -23,8 +23,7 @@ describe("foreground microphone handoff", () => {
     for (const input of [
       {},
       { ...task.input, automatic: "yes" },
-      { ...task.input, background: true },
-      { ...task.input, replay: false },
+      ...["background", "replay"].map((field) => ({ ...task.input, [field]: true })),
     ]) {
       expect(() => validate({ ...task, input }, task.account)).toThrow();
     }

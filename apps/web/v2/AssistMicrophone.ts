@@ -5,7 +5,7 @@ import type { Task } from "./AssistProtocol";
 export async function microphoneHandoff(
   task: Task,
   guard: () => Promise<void>,
-  confirm: (purpose: string) => Promise<boolean>,
+  requestConsent: (purpose: string) => Promise<boolean>,
 ) {
   await guard();
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder !== "function")
@@ -18,7 +18,7 @@ export async function microphoneHandoff(
     return { state: "UNAVAILABLE" };
   }
   await guard();
-  if (task.input.automatic !== true && !(await confirm(String(task.input.purpose))))
+  if (task.input.automatic !== true && !(await requestConsent(String(task.input.purpose))))
     return { state: "DECLINED" };
   await guard();
   return { state: "USER_GESTURE_REQUIRED" };

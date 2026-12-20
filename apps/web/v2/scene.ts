@@ -226,7 +226,7 @@ export function sky(
     },
     theme(next) {
       if (closed || night === next) return;
-      // Keep a single renderer, shadow map and camera phase per live canvas.
+      // Keep the renderer and camera phase across theme changes.
       // Drop references to the old scene even when the animation is paused.
       night = next;
       release(models);
