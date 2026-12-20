@@ -1,0 +1,877 @@
+//! Runtime grants for a single authenticated native connection. The transport
+//! credential is returned once to the requesting tool. The account UI gets a
+//! public pairing code and must separately authorize every scope.
+use super::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+type Fault = (StatusCode, Json<Value>);
+fn denied() -> Fault {
+    fail(StatusCode::FORBIDDEN, "AUTOMATION_DENIED")
+}
+fn stale() -> Fault {
+    fail(StatusCode::CONFLICT, "AUTOMATION_EXPIRED")
+}
+fn busy() -> Fault {
+    fail(StatusCode::TOO_MANY_REQUESTS, "AUTOMATION_LIMIT")
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+fn seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn hash(data: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
+}
+fn text<'a>(v: &'a Value, name: &str) -> Outcome<&'a str> {
+    v[name]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        .ok_or_else(bad)
+}
+fn uuid(v: &Value, field: &str) -> Outcome<String> {
+    text(v, field)?
+        .parse::<Uuid>()
+        .map(|v| v.to_string())
+        .map_err(|_| bad())
+}
+
+#[derive(Default)]
+pub(super) struct Hub {
+    tools: BTreeMap<String, Tool>,
+    views: VecDeque<Task>,
+    history: VecDeque<Value>,
+    last_pair: Option<Instant>,
+    views_paused: bool,
+    detached: bool,
+    view_generation: Arc<()>,
+}
+struct Tool {
+    key: String,
+    label: String,
+    until: Instant,
+    grant: Option<Grant>,
+}
+#[derive(Clone)]
+struct Scope {
+    binding: Value,
+    actions: BTreeMap<String, Value>,
+    views: Vec<String>,
+}
+struct Grant {
+    scope: Scope,
+    live: Arc<AtomicBool>,
+    paused: bool,
+    frequency: usize,
+    times: VecDeque<Instant>,
+    once: bool,
+    seen: BTreeMap<String, String>,
+    inflight: Option<String>,
+}
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+struct Task {
+    request: String,
+    grant: String,
+    id: String,
+    job: Value,
+    expires: Instant,
+    leased: bool,
+    tx: oneshot::Sender<Value>,
+}
+struct Action {
+    key: String,
+    name: String,
+    args: Value,
+    request: String,
+    caller: String,
+    account: String,
+    scope: Scope,
+    lease: Arc<AtomicBool>,
+    view_generation: Arc<()>,
+    until: Instant,
+}
+fn capability(kind: &str) -> Outcome<&'static str> {
+    Ok(match kind {
+        "open" => "automationOpen",
+        "read" => "automationRead",
+        "control" => "automationControl",
+        "visual" => "automationVisual",
+        "point" => "automationPoint",
+        "invoke" => "automationAction",
+        _ => return Err(denied()),
+    })
+}
+impl Hub {
+    fn expire(&mut self) {
+        let now = Instant::now();
+        self.tools.retain(|_, t| now < t.until);
+        self.views
+            .retain(|v| v.expires > now && !v.tx.is_closed() && self.tools.contains_key(&v.grant));
+    }
+    fn pair(&mut self, v: &Value) -> Outcome<Value> {
+        self.expire();
+        let label = text(v, "caller")?.trim();
+        if label.is_empty()
+            || label.len() > 56
+            || !label
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+        {
+            return Err(bad());
+        }
+        if self.tools.len() >= 24
+            || self.tools.values().filter(|t| t.grant.is_none()).count() >= 4
+            || self
+                .last_pair
+                .is_some_and(|p| p.elapsed() < Duration::from_secs(2))
+        {
+            return Err(busy());
+        }
+        self.last_pair = Some(Instant::now());
+        let mut nonce = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| upstream())?;
+        let secret = format!("dhr1_{}", URL_SAFE_NO_PAD.encode(nonce));
+        let code = id();
+        self.tools.insert(
+            code.clone(),
+            Tool {
+                key: hash(secret.as_bytes()),
+                label: label.to_owned(),
+                until: Instant::now() + Duration::from_secs(180),
+                grant: None,
+            },
+        );
+        Ok(json!({"credential":secret,"pairing":code,"expiresIn":180}))
+    }
+    fn identity(&mut self, h: &HeaderMap) -> Outcome<String> {
+        self.expire();
+        let auth = h
+            .get(header::AUTHORIZATION)
+            .and_then(|a| a.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .filter(|s| s.len() == 48 && s.starts_with("dhr1_"))
+            .ok_or_else(denied)?;
+        let key = hash(auth.as_bytes());
+        self.tools
+            .iter()
+            .find(|(_, t)| bool::from(key.as_bytes().ct_eq(t.key.as_bytes())))
+            .map(|(k, _)| k.clone())
+            .ok_or_else(denied)
+    }
+    fn log(&mut self, grant: &str, operation: &str, state: &str) {
+        if self.history.len() >= 100 {
+            self.history.pop_front();
+        }
+        self.history
+            .push_back(json!({"at":seconds(),"grant":grant,"operation":operation,"state":state}));
+    }
+    fn status(&mut self) -> Value {
+        self.expire();
+        let tools:Vec<_>=self.tools.iter().map(|(k,t)|{
+            let mut out=json!({"id":k,"caller":t.label,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()});
+            if let Some(g)=&t.grant{
+                let used=g.times.iter().filter(|a|a.elapsed().as_secs()<60).count();
+                out["approval"]=json!({"dream":g.scope.binding["dream"],"digest":g.scope.binding["digest"],"paused":g.paused,
+                    "once":g.once,"perMinute":g.frequency,"remaining":g.frequency.saturating_sub(used),
+                    "views":g.scope.views,"actions":g.scope.actions.keys().collect::<Vec<_>>(),"active":g.inflight});
+            }
+            out
+        }).collect();
+        json!({"tools":tools,"history":self.history,"viewsPaused":self.views_paused})
+    }
+    #[cfg(windows)]
+    pub(super) fn start_views(&mut self) {
+        self.detached = false;
+    }
+    #[cfg(windows)]
+    pub(super) fn end_views(&mut self) {
+        self.detached = true;
+        let paused = self.views_paused;
+        self.set_views_paused(true);
+        self.views_paused = paused;
+    }
+    fn set_views_paused(&mut self, paused: bool) -> Value {
+        if paused {
+            self.views.clear();
+            self.view_generation = Arc::new(());
+        }
+        self.views_paused = paused;
+        json!({"ok":true})
+    }
+    fn view_valid(&self, a: &Action) -> bool {
+        a.name == "invoke"
+            || (!self.views_paused && Arc::ptr_eq(&self.view_generation, &a.view_generation))
+    }
+    fn restrict(&mut self, key: &str, operation: &str) -> Outcome<Value> {
+        self.expire();
+        if operation == "revoke" {
+            self.tools.remove(key).ok_or_else(stale)?;
+        } else {
+            let g = self
+                .tools
+                .get_mut(key)
+                .and_then(|t| t.grant.as_mut())
+                .ok_or_else(denied)?;
+            if !matches!(operation, "pause" | "cancel" | "resume") {
+                return Err(bad());
+            }
+            if operation == "resume" && !g.paused {
+                return Err(bad());
+            }
+            g.live.store(false, Ordering::Release);
+            g.paused = operation == "pause" || (operation == "cancel" && g.paused);
+            g.live = Arc::new(AtomicBool::new(!g.paused));
+            if g.once && g.inflight.is_some() {
+                self.tools.remove(key);
+            }
+        }
+        self.views.retain(|v| v.grant != key);
+        self.log(key, operation, "ok");
+        Ok(json!({"ok":true}))
+    }
+}
+
+/// Verify locally generated package metadata against the authenticated hotel.
+/// The editor and tool cannot choose the policy capability or an upstream URL.
+fn probe(
+    c: &Connection,
+    binding: &Value,
+    cap: &str,
+    name: Option<&Value>,
+) -> Outcome<reqwest::RequestBuilder> {
+    if c.disconnected {
+        return Err(denied());
+    }
+    let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+    let mut q = binding.clone();
+    q["validationOnly"] = json!(true);
+    if !cap.is_empty() {
+        q["delegationProbe"] = json!({"cap":cap});
+        if let Some(a) = name {
+            q["delegationProbe"]["name"] = a["name"].clone();
+            q["delegationProbe"]["version"] = a["version"].clone();
+        }
+    }
+    probe_request(c, cookie, &q)
+}
+async fn verify_at_hotel(request: reqwest::RequestBuilder, cap: &str) -> Outcome<Value> {
+    let r = request
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|_| upstream())?;
+    if !r.status().is_success() {
+        return Err(denied());
+    }
+    let json = parse(r).await?;
+    if !matches!(json["state"].as_str(), Some("CURRENT" | "UPDATE_AVAILABLE"))
+        || (!cap.is_empty() && (json["result"]["cap"] != cap || json["result"]["allowed"] != true))
+        || !json["epoch"].is_i64()
+    {
+        return Err(denied());
+    }
+    Ok(json)
+}
+fn controls<'a>(
+    s: &Local,
+    h: &HeaderMap,
+    c: &'a mut Option<Connection>,
+) -> Outcome<&'a mut Connection> {
+    check(s, h)?;
+    let c = c
+        .as_mut()
+        .filter(|v| v.session.is_some() && s.product == "traveler")
+        .ok_or_else(signed_out)?;
+    c.binding.verify(h)?;
+    c.automation.expire();
+    Ok(c)
+}
+fn account(c: &Connection) -> Outcome<&str> {
+    c.binding.owner.as_deref().ok_or_else(signed_out)
+}
+fn manifest(d: &Value) -> Outcome<Value> {
+    Ok(
+        json!({"dream":uuid(d,"dream")?,"digest":text(d,"digest")?,"version":text(d,"version")?,
+        "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.0"}),
+    )
+}
+fn safe_contract(action: &Value) -> bool {
+    ["input", "output"].into_iter().all(|field| {
+        action[field].as_object().is_some_and(|spec| {
+            spec.len() <= 16
+                && spec.keys().all(|name| {
+                    let key = name.to_ascii_lowercase().replace(['-', '_'], "");
+                    ![
+                        "token",
+                        "password",
+                        "credential",
+                        "secret",
+                        "authorization",
+                        "passphrase",
+                        "privatekey",
+                        "session",
+                        "cookie",
+                        "apikey",
+                    ]
+                    .iter()
+                    .any(|s| key.contains(s))
+                })
+        })
+    })
+}
+fn permitted_actions(c: &Connection, binding: &Value) -> Vec<Value> {
+    c.runs
+        .exposed(binding["dream"].as_str().unwrap_or_default(), "ai")
+        .ok()
+        .filter(|row| {
+            row["digest"] == binding["digest"]
+                && row["epoch"] == binding["epoch"]
+                && row["version"] == binding["version"]
+        })
+        .and_then(|row| {
+            row["actions"]
+                .as_array()
+                .map(|a| a.iter().filter(|a| safe_contract(a)).cloned().collect())
+        })
+        .unwrap_or_default()
+}
+fn action_map(c: &Connection, binding: &Value, items: &Value) -> Outcome<BTreeMap<String, Value>> {
+    let current = permitted_actions(c, binding);
+    let mut result = BTreeMap::new();
+    for item in items.as_array().filter(|v| v.len() <= 16).ok_or_else(bad)? {
+        let name = text(item, "name")?;
+        let action = current
+            .iter()
+            .find(|v| v["name"] == name && v["version"] == item["version"])
+            .ok_or_else(denied)?;
+        // A concrete input must be authorized. There is no wildcard for
+        // contacts, file identifiers, operation arguments or object selectors.
+        if !device_runtime::matches(&action["input"], &item["input"])
+            || item["input"].to_string().len() > 4096
+            || result.contains_key(name)
+        {
+            return Err(bad());
+        }
+        let mut value = action.clone();
+        value["boundInput"] = item["input"].clone();
+        result.insert(name.to_owned(), value);
+    }
+    Ok(result)
+}
+fn view_list(v: &Value) -> Outcome<Vec<String>> {
+    let mut scopes = vec![];
+    for row in v.as_array().filter(|v| v.len() <= 6).ok_or_else(bad)? {
+        let item = row.as_str().ok_or_else(bad)?;
+        capability(item)?;
+        if item == "invoke" || scopes.iter().any(|k| k == item) {
+            return Err(bad());
+        }
+        scopes.push(item.to_owned());
+    }
+    for (action, prerequisite) in [("control", "read"), ("point", "visual")] {
+        if scopes.iter().any(|k| k == action) && !scopes.iter().any(|k| k == prerequisite) {
+            return Err(bad());
+        }
+    }
+    Ok(scopes)
+}
+async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Value> {
+    let mut binding = manifest(d)?;
+    let (context, check) = {
+        let mut lock = s.connection.lock().await;
+        let c = controls(s, h, &mut lock)?;
+        (c.binding.generation.clone(), probe(c, &binding, "", None)?)
+    };
+    let response = verify_at_hotel(check, "").await?;
+    binding["epoch"] = response["epoch"].clone();
+    let (scope, checks) = {
+        let mut lock = s.connection.lock().await;
+        let c = controls(s, h, &mut lock)?;
+        if c.binding.generation != context {
+            return Err(stale());
+        }
+        if inspect {
+            return Ok(json!({"epoch":binding["epoch"],"actions":permitted_actions(c,&binding)}));
+        }
+        if d["epoch"] != binding["epoch"] {
+            return Err(stale());
+        }
+        let views = view_list(&d["views"])?;
+        let actions = action_map(c, &binding, &d["actions"])?;
+        if views.is_empty() && actions.is_empty() {
+            return Err(bad());
+        }
+        let mut checks = vec![];
+        for v in &views {
+            let cap = capability(v)?;
+            checks.push((cap, probe(c, &binding, cap, None)?));
+        }
+        for action in actions.values() {
+            checks.push((
+                "automationAction",
+                probe(c, &binding, "automationAction", Some(action))?,
+            ));
+        }
+        (
+            Scope {
+                binding,
+                actions,
+                views,
+            },
+            checks,
+        )
+    };
+    for (cap, request) in checks {
+        if verify_at_hotel(request, cap).await?["epoch"] != scope.binding["epoch"] {
+            return Err(stale());
+        }
+    }
+    let mut lock = s.connection.lock().await;
+    let c = controls(s, h, &mut lock)?;
+    if c.binding.generation != context {
+        return Err(stale());
+    }
+    c.automation.approve(d, scope)
+}
+impl Hub {
+    fn approve(&mut self, d: &Value, scope: Scope) -> Outcome<Value> {
+        self.expire();
+        let key = uuid(d, "id")?;
+        let t = self
+            .tools
+            .get_mut(&key)
+            .filter(|t| t.grant.is_none())
+            .ok_or_else(stale)?;
+        let frequency = d["perMinute"]
+            .as_u64()
+            .filter(|n| (1..=60).contains(n))
+            .ok_or_else(bad)? as usize;
+        let (once, life) = match d["duration"].as_str() {
+            Some("once") => (true, 600),
+            Some("timed") => (
+                false,
+                d["seconds"]
+                    .as_u64()
+                    .filter(|s| (1..=86400).contains(s))
+                    .ok_or_else(bad)?,
+            ),
+            Some("session") => (false, 365 * 86400),
+            _ => return Err(bad()),
+        };
+        if (once
+            && scope
+                .views
+                .iter()
+                .any(|k| matches!(k.as_str(), "point" | "control")))
+            || (!once && scope.actions.values().any(|a| a["sideEffect"] == "write"))
+        {
+            return Err(denied());
+        }
+        t.until = Instant::now() + Duration::from_secs(life);
+        t.grant = Some(Grant {
+            scope,
+            live: Arc::new(AtomicBool::new(true)),
+            paused: false,
+            frequency,
+            times: VecDeque::new(),
+            once,
+            seen: BTreeMap::new(),
+            inflight: None,
+        });
+        self.log(&key, "authorize", "ok");
+        Ok(json!({"ok":true}))
+    }
+    fn grant(&self, key: &str) -> Outcome<(&Tool, &Grant)> {
+        let t = self
+            .tools
+            .get(key)
+            .filter(|x| x.until > Instant::now())
+            .ok_or_else(denied)?;
+        let g = t
+            .grant
+            .as_ref()
+            .filter(|g| !g.paused && g.live.load(Ordering::Acquire))
+            .ok_or_else(denied)?;
+        Ok((t, g))
+    }
+    fn prepare(&mut self, key: &str, d: &Value, user: String) -> Outcome<Action> {
+        let request = uuid(d, "request")?;
+        let t = self
+            .tools
+            .get_mut(key)
+            .filter(|t| t.until > Instant::now())
+            .ok_or_else(denied)?;
+        let g = t.grant.as_mut().filter(|g| !g.paused).ok_or_else(denied)?;
+        let name = text(d, "kind")?.to_owned();
+        let args = d["input"].clone();
+        if !args.is_object()
+            || args.to_string().len() > 16384
+            || d["dream"] != g.scope.binding["dream"]
+        {
+            return Err(denied());
+        }
+        if name == "invoke" {
+            let allowed = g.scope.actions.get(text(d, "name")?).ok_or_else(denied)?;
+            if d["version"] != allowed["version"] || args != allowed["boundInput"] {
+                return Err(denied());
+            }
+        } else if !g.scope.views.contains(&name) {
+            return Err(denied());
+        }
+        if name != "invoke" && self.detached {
+            return Err(fail(StatusCode::CONFLICT, "FOREGROUND_REQUIRED"));
+        }
+        if name != "invoke" && self.views_paused {
+            return Err(fail(StatusCode::FORBIDDEN, "AUTOMATION_VIEWS_PAUSED"));
+        }
+        if g.inflight.is_some() {
+            return Err(busy());
+        }
+        if g.seen.contains_key(&request) {
+            return Err(fail(StatusCode::CONFLICT, "REQUEST_ALREADY_USED"));
+        }
+        g.times.retain(|t| t.elapsed() < Duration::from_secs(60));
+        if g.times.len() >= g.frequency || g.seen.len() >= 8192 {
+            return Err(busy());
+        }
+        g.times.push_back(Instant::now());
+        g.seen.insert(request.clone(), "pending".into());
+        g.inflight = Some(request.clone());
+        Ok(Action {
+            key: key.into(),
+            name,
+            args,
+            request,
+            caller: t.label.clone(),
+            account: user,
+            scope: g.scope.clone(),
+            lease: g.live.clone(),
+            view_generation: self.view_generation.clone(),
+            until: t.until.min(Instant::now() + Duration::from_secs(30)),
+        })
+    }
+    fn finish(&mut self, a: &Action, success: bool) -> Outcome<()> {
+        let valid =
+            self.view_valid(a) && a.until > Instant::now() && a.lease.load(Ordering::Acquire);
+        let t = self.tools.get_mut(&a.key).ok_or_else(stale)?;
+        let grant = t
+            .grant
+            .as_mut()
+            .filter(|g| g.inflight.as_ref() == Some(&a.request))
+            .ok_or_else(stale)?;
+        grant.inflight = None;
+        let status = if valid && success {
+            "completed"
+        } else {
+            "interrupted"
+        };
+        grant.seen.insert(a.request.clone(), status.to_owned());
+        if grant.once {
+            self.tools.remove(&a.key);
+        }
+        self.log(&a.key, &a.name, status);
+        valid.then_some(()).ok_or_else(stale)
+    }
+}
+
+impl Hub {
+    fn views(&mut self, d: &Value) -> Outcome<Value> {
+        self.expire();
+        let op = text(d, "op")?;
+        if op == "takeView" {
+            if let Some(task) = self.views.iter_mut().find(|item| !item.leased) {
+                task.leased = true;
+                return Ok(json!({"task":task.job}));
+            }
+            return Ok(json!({}));
+        }
+        let task = uuid(d, "id")?;
+        let i = self
+            .views
+            .iter()
+            .position(|v| v.id == task && v.leased)
+            .ok_or_else(stale)?;
+        let (_, g) = self.grant(&self.views[i].grant)?;
+        if g.inflight.as_ref() != Some(&self.views[i].request) {
+            return Err(stale());
+        }
+        if op == "validateView" {
+            return Ok(json!({"valid":true}));
+        }
+        let out = &d["value"];
+        if d["status"] == "ok" && (!out.is_object() || out.to_string().len() > 524288) {
+            return Err(bad());
+        }
+        let v = self.views.remove(i).ok_or_else(stale)?;
+        v.tx.send(if d["status"] == "ok" {
+            out.clone()
+        } else {
+            Value::Null
+        })
+        .map_err(|_| stale())?;
+        Ok(json!({"ok":true}))
+    }
+}
+pub(super) async fn console(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(d): Json<Value>,
+) -> Outcome<Json<Value>> {
+    let op = text(&d, "op")?;
+    if op == "approve" || op == "inspect" {
+        return allow(&s, &h, &d, op == "inspect").await.map(Json);
+    }
+    // The user may have left the tool waiting on an approval dialog. Check
+    // the hotel again immediately before an action and when releasing output.
+    if op == "validateView" || (op == "answerView" && d["status"] == "ok") {
+        let task = uuid(&d, "id")?;
+        let (call, cap, epoch) = {
+            let mut lock = s.connection.lock().await;
+            let c = controls(&s, &h, &mut lock)?;
+            let item = c
+                .automation
+                .views
+                .iter()
+                .find(|v| v.id == task && v.leased)
+                .ok_or_else(stale)?;
+            let (_, g) = c.automation.grant(&item.grant)?;
+            let cap = capability(text(&item.job, "kind")?)?;
+            (
+                probe(c, &g.scope.binding, cap, None)?,
+                cap,
+                g.scope.binding["epoch"].clone(),
+            )
+        };
+        let response = verify_at_hotel(call, cap).await;
+        if !matches!(response,Ok(ref v) if v["epoch"]==epoch) {
+            if let Some(c) = s.connection.lock().await.as_mut() {
+                c.automation.views.retain(|v| v.id != task);
+            }
+            return Err(denied());
+        }
+    }
+    let mut lock = s.connection.lock().await;
+    let c = controls(&s, &h, &mut lock)?;
+    Ok(Json(match op {
+        "list" => c.automation.status(),
+        "pauseViews" | "resumeViews" => c.automation.set_views_paused(op == "pauseViews"),
+        "revoke" | "pause" | "resume" | "cancel" => c.automation.restrict(&uuid(&d, "id")?, op)?,
+        "takeView" | "validateView" | "answerView" => c.automation.views(&d)?,
+        _ => return Err(bad()),
+    }))
+}
+fn trusted_transport(s: &Local, h: &HeaderMap) -> Outcome<()> {
+    if s.product != "traveler"
+        || h.get(header::HOST).and_then(|v| v.to_str().ok())
+            != Some(&format!("127.0.0.1:{}", s.port))
+        || h.get_all(header::AUTHORIZATION).iter().count() > 1
+        || h.keys().any(|k| {
+            k.as_str().starts_with("sec-fetch")
+                || k.as_str().starts_with("x-")
+                || matches!(
+                    k.as_str(),
+                    "cookie"
+                        | "origin"
+                        | "referer"
+                        | "forwarded"
+                        | "proxy-authorization"
+                        | "upgrade"
+                )
+        })
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+async fn remote_checks(
+    epoch: &Value,
+    calls: Vec<(&'static str, reqwest::RequestBuilder)>,
+) -> Outcome<()> {
+    for (cap, request) in calls {
+        if &verify_at_hotel(request, cap).await?["epoch"] != epoch {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+async fn discover(s: &Shared, key: &str) -> Outcome<Value> {
+    let (lease, epoch, checks, out) = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        let (t, g) = c.automation.grant(key)?;
+        let scope = &g.scope;
+        let mut checks = vec![];
+        let mut actions = vec![];
+        let current = permitted_actions(c, &scope.binding);
+        for a in scope.actions.values() {
+            if !current
+                .iter()
+                .any(|v| v["name"] == a["name"] && v["version"] == a["version"])
+            {
+                return Err(stale());
+            }
+            checks.push((
+                "automationAction",
+                probe(c, &scope.binding, "automationAction", Some(a))?,
+            ));
+            actions.push(json!({"name":a["name"],"version":a["version"],"input":a["boundInput"],"schema":a["input"],"permission":a["permission"],"output":a["output"],"sideEffect":a["sideEffect"]}));
+        }
+        for kind in &scope.views {
+            let cap = capability(kind)?;
+            checks.push((cap, probe(c, &scope.binding, cap, None)?));
+        }
+        (
+            g.live.clone(),
+            scope.binding["epoch"].clone(),
+            checks,
+            json!({"dream":scope.binding["dream"],"actions":actions,"views":scope.views,"viewsPaused":c.automation.views_paused,"foreground":!c.automation.detached,"perMinute":g.frequency,"once":g.once,"expiresIn":t.until.saturating_duration_since(Instant::now()).as_secs()}),
+        )
+    };
+    remote_checks(&epoch, checks).await?;
+    let lock = s.connection.lock().await;
+    let (_, g) = lock
+        .as_ref()
+        .ok_or_else(signed_out)?
+        .automation
+        .grant(key)?;
+    if !Arc::ptr_eq(&lease, &g.live) {
+        return Err(stale());
+    }
+    Ok(out)
+}
+async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
+    let cap = capability(&a.name)?;
+    let intent = if a.name == "invoke" {
+        Some(a.scope.actions.get(text(d, "name")?).ok_or_else(denied)?)
+    } else {
+        None
+    };
+    let request = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        probe(c, &a.scope.binding, cap, intent)?
+    };
+    let mut verified = verify_at_hotel(request, cap).await?;
+    if verified["epoch"] != a.scope.binding["epoch"] {
+        return Err(stale());
+    }
+    let mut lock = s.connection.lock().await;
+    let c = lock.as_mut().ok_or_else(signed_out)?;
+    let (_, grant) = c.automation.grant(&a.key)?;
+    if !c.automation.view_valid(a)
+        || !Arc::ptr_eq(&grant.live, &a.lease)
+        || a.until <= Instant::now()
+        || account(c)? != a.account
+    {
+        return Err(stale());
+    }
+    let app = text(&a.scope.binding, "dream")?.to_owned();
+    if let Some(spec) = intent {
+        c.runs
+            .accepted("check", &a.scope.binding, &mut verified)
+            .await
+            .map_err(|_| stale())?;
+        let current = c.runs.exposed(&app, "ai").map_err(|_| stale())?;
+        let runs = c.runs.clone();
+        let mut call = a.scope.binding.clone();
+        call["session"] = current["session"].clone();
+        call["version"] = spec["version"].clone();
+        call["name"] = spec["name"].clone();
+        call["input"] = a.args.clone();
+        let (lease, until) = (a.lease.clone(), a.until);
+        drop(lock);
+        let result = runs
+            .perform(app, "ai", call, move || {
+                lease.load(Ordering::Acquire) && Instant::now() < until
+            })
+            .await
+            .map_err(|code| fail(StatusCode::FORBIDDEN, code))?;
+        if let Some(err) = result["error"].as_str() {
+            return Ok(json!({"error":err}));
+        }
+        return Ok(result["value"].clone());
+    }
+    let (tx, rx) = oneshot::channel();
+    let view_id = id();
+    c.automation.views.push_back(Task {
+        grant:a.key.clone(),id:view_id.clone(),request:a.request.clone(),leased:false,expires:a.until,tx,
+        job:json!({"id":view_id,"grant":a.key,"caller":a.caller,"account":a.account,
+            "kind":a.name,"input":a.args,"dream":app,"digest":a.scope.binding["digest"],"epoch":a.scope.binding["epoch"],
+            "expires":seconds()+a.until.saturating_duration_since(Instant::now()).as_secs()})
+    });
+    drop(lock);
+    let answer = tokio::time::timeout_at(a.until.into(), rx)
+        .await
+        .map_err(|_| stale())?
+        .map_err(|_| stale())?;
+    if !answer.is_object() {
+        return Err(denied());
+    }
+    Ok(answer)
+}
+async fn transact(s: Shared, a: Action, d: Value) -> Outcome<Json<Value>> {
+    let response = dispatch(&s, &a, &d).await;
+    let mut lock = s.connection.lock().await;
+    let c = lock.as_mut().ok_or_else(signed_out)?;
+    c.automation.finish(&a, response.is_ok())?;
+    response.map(|v| Json(json!({"value":v})))
+}
+pub(super) async fn client(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(d): Json<Value>,
+) -> Outcome<Json<Value>> {
+    trusted_transport(&s, &h)?;
+    if d.to_string().len() > 20000 || !d.is_object() {
+        return Err(bad());
+    }
+    let mut lock = s.connection.lock().await;
+    let c = lock
+        .as_mut()
+        .filter(|v| v.session.is_some() && !v.disconnected)
+        .ok_or_else(denied)?;
+    let user = account(c)?.to_owned();
+    let op = text(&d, "op")?;
+    if op == "pair" && !h.contains_key(header::AUTHORIZATION) {
+        return c.automation.pair(&d).map(Json);
+    }
+    let key = c.automation.identity(&h)?;
+    match op {
+        "discover" => {
+            drop(lock);
+            discover(&s, &key).await.map(Json)
+        }
+        "invoke" => {
+            let action = c.automation.prepare(&key, &d, user)?;
+            drop(lock);
+            // A dropped HTTP response must not allow duplicate execution or
+            // leave a grant marked in flight indefinitely.
+            tokio::spawn(transact(s, action, d))
+                .await
+                .map_err(|_| stale())?
+        }
+        "status" => {
+            let id = uuid(&d, "request")?;
+            let (_, g) = c.automation.grant(&key)?;
+            Ok(Json(json!({"state":g.seen.get(&id).ok_or_else(denied)?})))
+        }
+        "cancel" | "revoke" => c.automation.restrict(&key, op).map(Json),
+        _ => Err(denied()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

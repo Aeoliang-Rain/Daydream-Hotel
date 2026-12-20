@@ -1,0 +1,221 @@
+//! Third-party only. No ambient proxy, cookies, custom authorization,
+//! browser origin, hotel request headers, package metadata or redirects.
+use super::{
+    CLOSED, DENY, Duration, FAILED, INVALID, LIMIT, Result, URL_SAFE_NO_PAD, Url, Value, json,
+    target,
+};
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt, stream};
+use reqwest::{Client, Response};
+use std::{collections::VecDeque, net::SocketAddr};
+use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+struct Download {
+    response: Response,
+    bytes: VecDeque<u8>,
+}
+impl Download {
+    fn new(response: Response, sse: bool) -> Result<Self> {
+        if response.status().is_redirection() {
+            return Err("NETWORK_REDIRECT_DENIED");
+        }
+        if sse
+            && (!response.status().is_success()
+                || !response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
+                    }))
+        {
+            return Err("NETWORK_SSE_TYPE");
+        }
+        Ok(Self {
+            response,
+            bytes: VecDeque::new(),
+        })
+    }
+    async fn read(&mut self) -> Result<(Value, usize)> {
+        let status = self.response.status().as_u16();
+        while self.bytes.is_empty() {
+            let Some(bytes) = self.response.chunk().await.map_err(|_| FAILED)? else {
+                return Ok((json!({"done":true,"status":status}), 0));
+            };
+            if bytes.len() > 65536 {
+                return Err(LIMIT);
+            }
+            self.bytes.extend(bytes.iter().copied());
+        }
+        let bytes: Vec<u8> = self.bytes.drain(..self.bytes.len().min(8192)).collect();
+        Ok((
+            json!({"chunk":URL_SAFE_NO_PAD.encode(&bytes),"status":status}),
+            bytes.len(),
+        ))
+    }
+}
+struct Upload {
+    writer: Option<mpsc::Sender<Vec<u8>>>,
+    sending: JoinHandle<reqwest::Result<Response>>,
+}
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.sending.abort();
+    }
+}
+enum Pipe {
+    Receive(Download),
+    Send(Upload),
+    Socket(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+}
+pub(super) struct Transport(Pipe);
+
+async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Result<SocketAddr> {
+    let name = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
+    let dest = u.port_or_known_default().ok_or(INVALID)?;
+    let origin = Url::parse(hotel).map_err(|_| DENY)?;
+    if origin.host_str() == u.host_str() || zone == "netLocal" && dest == port {
+        return Err(DENY);
+    }
+    let mut ips = tokio::net::lookup_host((name, dest))
+        .await
+        .map_err(|_| FAILED)?;
+    let next = ips.next().ok_or(FAILED)?;
+    if target::zone(next.ip()) != Some(zone) || ips.any(|sa| target::zone(sa.ip()) != Some(zone)) {
+        return Err(DENY);
+    }
+    Ok(next)
+}
+impl Transport {
+    pub(super) async fn open(route: &Value, data: String, port: u16, hotel: &str) -> Result<Self> {
+        Self::connect(route, data, port, hotel, Client::builder(), None).await
+    }
+    async fn connect(
+        route: &Value,
+        data: String,
+        port: u16,
+        hotel: &str,
+        builder: reqwest::ClientBuilder,
+        connector: Option<tokio_tungstenite::Connector>,
+    ) -> Result<Self> {
+        let protocol = route["protocol"].as_str().ok_or(INVALID)?;
+        let post = route["method"] == "POST";
+        if (!post || protocol == "stream") && !data.is_empty() {
+            return Err(INVALID);
+        }
+        let socket = protocol == "socket";
+        let (url, zone) =
+            target::address(route["url"].as_str().ok_or(INVALID)?, socket).ok_or(DENY)?;
+        if route["zone"] != zone || route["cleartext"] != matches!(url.scheme(), "ws" | "http") {
+            return Err(DENY);
+        }
+        let dest = endpoint(&url, zone, port, hotel).await?;
+        if socket {
+            let tcp = TcpStream::connect(dest).await.map_err(|_| FAILED)?;
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(16384))
+                .max_frame_size(Some(16384));
+            // client_async_tls performs one handshake. Never follow
+            // redirects or retry with a less restrictive protocol.
+            let (ws, _) = client_async_tls_with_config(url.as_str(), tcp, Some(config), connector)
+                .await
+                .map_err(|_| FAILED)?;
+            return Ok(Self(Pipe::Socket(Box::new(ws))));
+        }
+        let mut cfg = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(5))
+            .http1_only();
+        if let Some(domain) = url.domain() {
+            cfg = cfg.resolve(domain, dest);
+        }
+        let client = cfg.build().map_err(|_| FAILED)?;
+        let request = if post {
+            let request = client
+                .post(url)
+                .header("content-type", "text/plain; charset=utf-8");
+            if protocol == "stream" {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+                let body = stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|b| (Ok::<_, std::io::Error>(b), rx))
+                });
+                let sending = tokio::spawn(request.body(reqwest::Body::wrap_stream(body)).send());
+                return Ok(Self(Pipe::Send(Upload {
+                    writer: Some(tx),
+                    sending,
+                })));
+            }
+            request.body(data)
+        } else if protocol == "sse" {
+            client.get(url).header("accept", "text/event-stream")
+        } else {
+            client.get(url)
+        };
+        let response = request.send().await.map_err(|_| FAILED)?;
+        Ok(Self(Pipe::Receive(Download::new(
+            response,
+            protocol == "sse",
+        )?)))
+    }
+    pub(super) async fn write(&mut self, data: String, finish: bool) -> Result<()> {
+        match &mut self.0 {
+            Pipe::Socket(ws) if !finish => ws
+                .send(Message::Text(data.into()))
+                .await
+                .map_err(|_| FAILED),
+            Pipe::Send(p) => {
+                if !data.is_empty() {
+                    p.writer
+                        .as_ref()
+                        .ok_or(CLOSED)?
+                        .send(data.into_bytes())
+                        .await
+                        .map_err(|_| FAILED)?;
+                }
+                if finish {
+                    p.writer.take();
+                }
+                Ok(())
+            }
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) async fn read(&mut self) -> Result<(Value, usize)> {
+        if let Pipe::Send(p) = &mut self.0 {
+            if p.writer.is_some() {
+                return Err(INVALID);
+            }
+            let response = (&mut p.sending)
+                .await
+                .map_err(|_| FAILED)?
+                .map_err(|_| FAILED)?;
+            self.0 = Pipe::Receive(Download::new(response, false)?);
+        }
+        match &mut self.0 {
+            Pipe::Receive(p) => p.read().await,
+            Pipe::Socket(ws) => loop {
+                let Some(msg) = ws.next().await else {
+                    return Ok((json!({"done":true}), 0));
+                };
+                match msg.map_err(|_| FAILED)? {
+                    Message::Text(text) => return Ok((json!({"text":text.as_str()}), text.len())),
+                    Message::Close(_) => return Ok((json!({"done":true}), 0)),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => return Err("NETWORK_TEXT_ONLY"),
+                }
+            },
+            _ => Err(INVALID),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "secure_tests.rs"]
+mod tests;

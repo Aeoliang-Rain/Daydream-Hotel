@@ -1,0 +1,978 @@
+import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Account, Listing } from "../../../platform/sdk/src/client";
+import { cloudFunctions } from "../../../platform/sdk/src/functions";
+import {
+  type Action,
+  type Layer,
+  type LocalBinding,
+  type Program,
+  type Transition,
+  type ViewModel,
+  bytes,
+  checkFields,
+} from "../../../platform/sdk/src/program";
+import type { RecordContext } from "../../../platform/sdk/src/records";
+import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
+import { type SurfaceOwner, ensure, localDisplay, viewState } from "./AssistProtocol";
+import { registerSurface } from "./AssistVisual";
+import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
+import { readPublished } from "./MigrationReader";
+import { networkBridge } from "./NetworkIO";
+import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
+import { type Target, peerBridge, receiveVisits } from "./PeerBridge";
+import { PeerPanel, usePeerFile } from "./PeerPanel";
+import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
+import { invokeNotification, route } from "./PushBridge";
+import { PushCategories } from "./PushSettings";
+import { useSecureDialog } from "./SecurePanel";
+import { labels } from "./ShelfCompatibility";
+import { windowsClient } from "./connection";
+import { rpc } from "./connection";
+import { environment } from "./environment";
+import { storageBridge } from "./private-storage";
+import { programSessions } from "./secure-host";
+
+export class ModuleChannel {
+  private worker = new Worker(new URL("./program.worker.ts", import.meta.url), { type: "module" });
+  private closed = false;
+  private sequence = 0;
+  private pending?: {
+    id: number;
+    timeout: number;
+    resolve: (v: unknown) => void;
+    reject: (e: Error) => void;
+  };
+  constructor() {
+    this.worker.onmessage = ({ data }) => {
+      const p = this.pending;
+      if (!p || p.id !== data.id || this.closed) return;
+      if (data.error) {
+        this.close(data.error);
+        return;
+      }
+      window.clearTimeout(p.timeout);
+      this.pending = undefined;
+      p.resolve(data.result);
+    };
+    this.worker.onerror = (e) => {
+      e.preventDefault();
+      this.close("SCRIPT_ERROR");
+    };
+    this.worker.onmessageerror = () => this.close("INVALID_OUTPUT");
+  }
+  async load(layer: Layer) {
+    if (layer.kind !== "js" || layer.role === "cloud") throw Error("UNSUPPORTED_MODULE");
+    const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes(layer));
+    await this.run("init", [source], 12000);
+  }
+  run(method: string, args: unknown[], timeout = 1000) {
+    if (this.closed) return Promise.reject(Error("CLOSED"));
+    if (this.pending) return Promise.reject(Error("BUSY"));
+    const id = ++this.sequence;
+    return new Promise<unknown>((resolve, reject) => {
+      this.pending = {
+        id,
+        resolve,
+        reject,
+        timeout: window.setTimeout(() => this.close("EXECUTION_TIMEOUT"), timeout),
+      };
+      try {
+        this.worker.postMessage({ id, method, args });
+      } catch {
+        this.close("INVALID_INPUT");
+      }
+    });
+  }
+  close(error = "CLOSED") {
+    if (this.closed) return;
+    this.closed = true;
+    this.worker.terminate();
+    if (this.pending) {
+      window.clearTimeout(this.pending.timeout);
+      this.pending.reject(Error(error));
+      this.pending = undefined;
+    }
+  }
+}
+export function view(v: unknown): ViewModel {
+  const m = v as ViewModel;
+  if (
+    !m ||
+    typeof m.title !== "string" ||
+    m.title.length > 140 ||
+    typeof m.text !== "string" ||
+    m.text.length > 16384 ||
+    (m.input !== undefined &&
+      (!m.input ||
+        typeof m.input.label !== "string" ||
+        !m.input.label.trim() ||
+        m.input.label.length > 96 ||
+        !Number.isInteger(m.input.limit) ||
+        m.input.limit < 1 ||
+        m.input.limit > 4096 ||
+        !Number.isSafeInteger(m.input.revision) ||
+        m.input.revision < 0)) ||
+    !Array.isArray(m.actions) ||
+    m.actions.length > 32 ||
+    m.actions.some(
+      (a) =>
+        !a ||
+        typeof a.id !== "string" ||
+        !/^[a-zA-Z0-9.-]{1,64}$/.test(a.id) ||
+        typeof a.label !== "string" ||
+        a.label.length > 80,
+    ) ||
+    new Set(m.actions.map((a) => a.id)).size !== m.actions.length
+  )
+    throw Error("INVALID_OUTPUT");
+  return m;
+}
+type Props = {
+  account: Account;
+  entry: Listing;
+  program: Program;
+  peerOpen: (item: Target) => Promise<void>;
+  local?: LocalBinding;
+  identity: RecordContext & Record<string, unknown>;
+  quit: () => void;
+  renew: () => Promise<void>;
+};
+export function ProgramView({
+  account,
+  entry,
+  program,
+  identity,
+  quit,
+  renew,
+  local,
+  peerOpen,
+}: Props) {
+  const access = useRef(peerOpen);
+  access.current = peerOpen;
+  const { selectFile, cancelFile, dialog } = usePeerFile();
+  const audio = useRef<HTMLAudioElement | undefined>(undefined);
+  const [source, choose] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const pick = useRef<HTMLInputElement>(null);
+  const [track, setTrack] = useState("");
+  const [audioError, notify] = useState("");
+  const media =
+    !!local &&
+    program.actions.some((a) => a.permission === "media.control" && a.audience.includes("ui"));
+  useEffect(() => {
+    if (!source) return;
+    const player = new Audio(source);
+    player.loop = true;
+    player.preload = "metadata";
+    audio.current = player;
+    return () => {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      URL.revokeObjectURL(source);
+      audio.current = undefined;
+    };
+  }, [source]);
+  const surface = useRef<HTMLElement>(null);
+  const [selected, select] = useState(program.defaultFrontend);
+  const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const { ask: askNetwork, cancel: cancelNetwork, dialog: networkDialog } = useNetworkPrompt();
+  const [pendingApproval, showApproval] = useState<PendingApproval>();
+  const { ui: secureUi, dialog: secureDialog } = useSecureDialog(account, entry, surface);
+  const [cloudNote, say] = useState("");
+  const [checked, stamp] = useState(0);
+  const [screen, show] = useState<ViewModel>();
+  const [error, report] = useState("");
+  const [incompatible, explain] = useState("");
+  const [busy, wait] = useState(true);
+  const [update, offer] = useState("");
+  const [retry, reset] = useState(0);
+  const actions = useRef({ account, identity, quit, renew });
+  actions.current = { account, identity, quit, renew };
+  const active = useRef<((id: string) => Promise<void>) | undefined>(undefined);
+  const privateSession = useRef(false);
+  const display = useRef<SurfaceOwner["act"] | undefined>(undefined);
+  useLayoutEffect(() => {
+    const host = surface.current;
+    const act = display.current;
+    if (
+      !windowsClient ||
+      account.product !== "traveler" ||
+      !host ||
+      !act ||
+      !screen ||
+      busy ||
+      pendingApproval ||
+      local ||
+      incompatible ||
+      error ||
+      update ||
+      selected !== program.defaultFrontend ||
+      !localDisplay(program)
+    )
+      return;
+    return registerSurface({
+      account: account.id,
+      dream: entry.id,
+      digest: entry.digest,
+      epoch: identity.epoch,
+      host,
+      model: screen,
+      draft: input.current,
+      locked: () => privateSession.current || act !== display.current,
+      taint: () => {
+        privateSession.current = true;
+      },
+      act,
+    });
+  }, [
+    account.product,
+    account.id,
+    program,
+    entry.id,
+    entry.digest,
+    identity.epoch,
+    screen,
+    busy,
+    pendingApproval,
+    local,
+    incompatible,
+    error,
+    update,
+    selected,
+  ]);
+  const choices = Object.entries(program.layers).filter(([, layer]) => layer.role === "frontend");
+  useEffect(() => {
+    let live = true;
+    const node = surface.current;
+    const layer = selected && program.layers[selected];
+    wait(true);
+    show(undefined);
+    report("");
+    offer("");
+    if (!node || !layer || layer.role !== "frontend") {
+      report("此梦境没有可用的界面。");
+      return;
+    }
+    const info = environment(node);
+    say("");
+    const eligible = cloudActions(program, selected);
+    const remote = cloudFunctions(rpc, actions.current.identity, selected);
+    void retry;
+    function fits() {
+      const env = info.current().effectiveEnvironment;
+      if (!env.visible) return false;
+      const r = program.requirements;
+      const reasons = surfaceFailures(r, env);
+      const hint = reasons.includes("PLATFORM")
+        ? `需要${labels(r.platforms)}`
+        : reasons.includes("DEVICE")
+          ? `需要${labels(r.devices)}`
+          : reasons.includes("MODE")
+            ? `请切换到${labels(windowPolicy(r, env).allowed)}`
+            : reasons.includes("INPUT")
+              ? `请连接或使用${labels(r.inputAny)}`
+              : reasons.includes("ORIENTATION")
+                ? `请调整至${labels(r.orientation)}`
+                : reasons.includes("SIZE")
+                  ? `请将窗口扩大到 ${r.minWidth} × ${r.minHeight} 或以上`
+                  : "";
+      explain(hint ? `${hint}。当前内容已保留。` : "");
+      return !reasons.length;
+    }
+    const frontend = new ModuleChannel();
+    const context = actions.current.identity;
+    showApproval(undefined);
+    const storage = storageBridge(actions.current.account, context, selected, secureUi);
+    const data = resourceAccess(
+      context,
+      program,
+      selected,
+      storage,
+      async (resource, operation) => {
+        if (!live || !link || !local || blocked || !fits()) throw Error("SESSION_CLOSED");
+        const result = await rpc<{ revision: string; value?: unknown }>("local", {
+          ...context,
+          session: local.session,
+          channel: link.channel,
+          method: "resource",
+          resource,
+          operation,
+          request: crypto.randomUUID(),
+        });
+        if (!live || blocked) throw Error("SESSION_CLOSED");
+        return result;
+      },
+      (v) => {
+        if (live) showApproval(v);
+      },
+    );
+    const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
+    let stopVisits: (() => void) | undefined;
+    const delegate = peerBridge(
+      actions.current.account,
+      { ...context, layer: selected },
+      layer.imports ?? [],
+      (t) => access.current(t),
+      selectFile,
+      () => live && !blocked,
+    );
+    function dispose() {
+      stopVisits?.();
+      cancelFile();
+      cancelNetwork();
+      network.dispose();
+      data.close();
+      storage.dispose();
+      sessions.dispose();
+      detach();
+      frontend.close();
+    }
+    let link: { channel: string; actions: Action[] } | undefined;
+    function detach() {
+      if (!local || !link) return;
+      const channel = link.channel;
+      link = undefined;
+      void rpc("local", { ...context, method: "detach", session: local.session, channel }).catch(
+        () => {},
+      );
+    }
+    let state: unknown = {};
+    let blocked = false;
+    let running = false;
+    let dirty = false;
+    let forced: number | undefined;
+    function fail(e: unknown) {
+      if (!live) return;
+      dispose();
+      report(
+        e instanceof Error && e.message === "EXECUTION_TIMEOUT"
+          ? "梦境响应超时，已停止当前界面。"
+          : e instanceof Error && e.message === "LOCAL_PRIVACY_CANCELLED"
+            ? "已取消本次读取，没有返回内容。"
+            : "无法运行这个界面，请检查版本或联系造梦者。",
+      );
+      wait(false);
+    }
+    async function check() {
+      if (blocked || !live) return;
+      try {
+        const result = await rpc<{ state: string }>("check", actions.current.identity);
+        if (!live) return;
+        if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
+        if (result.state === "VERSION_REVOKED") actions.current.quit();
+      } catch (e) {
+        if (!live) return;
+        const code = e instanceof Error ? e.message : "";
+        if (code === "UPDATE_REQUIRED") {
+          if (!blocked)
+            forced = window.setTimeout(() => {
+              if (live) void actions.current.renew().catch(fail);
+            }, 30000);
+          blocked = true;
+          offer("需要更新，30 秒后重新打开");
+          return;
+        }
+        if (
+          [
+            "DENIED",
+            "POLICY_DENIED",
+            "CAPABILITY_DISABLED",
+            "SIGNED_OUT",
+            "INVALID_PACKAGE",
+            "UNVERIFIED_BUILD",
+            "VERSION_REVOKED",
+            "UNKNOWN_PACKAGE",
+            "OFFLINE_INTEGRITY",
+            "NOT_INSTALLED",
+            "OFFLINE_EXPIRED",
+          ].includes(code)
+        )
+          actions.current.quit();
+      }
+    }
+    async function transition(reply: unknown, opening = false) {
+      if (!live || blocked) return;
+      if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
+      const { call, state: next } = reply as Transition;
+      if (next !== undefined) state = next;
+      if (!call || (!opening && !fits())) return;
+      privateSession.current = true;
+      if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
+      if (call.name === "content.request") {
+        if (opening || !selected) throw Error("OPERATION_DENIED");
+        let value: unknown;
+        try {
+          const result = await readPublished(rpc, context, program, selected, call);
+          if (!live || blocked) return;
+          if (result.available) offer("有新版本");
+          value = result.value;
+        } catch (e) {
+          if (!live || blocked) return;
+          const code = e instanceof Error ? e.message : "";
+          if (code === "DATA_GENERATION_CHANGED")
+            say("酒店数据已更新，请先保留当前工作，再重新打开梦境。");
+          if (
+            [
+              "UPDATE_REQUIRED",
+              "VERSION_REVOKED",
+              "DENIED",
+              "POLICY_DENIED",
+              "SIGNED_OUT",
+              "CAPABILITY_DISABLED",
+            ].includes(code)
+          )
+            await check();
+          value = {
+            error: [
+              "UPDATE_REQUIRED",
+              "VERSION_REVOKED",
+              "DATA_GENERATION_CHANGED",
+              "CONSENT_REQUIRED",
+              "OFFLINE",
+              "INVALID_CONTENT",
+              "DATA_CONTENT_DAMAGED",
+            ].includes(code)
+              ? code
+              : "OPERATION_DENIED",
+          };
+        }
+        if (!live || blocked || !fits()) return;
+        const item = { name: call.name, value };
+        const args = [item, state, info.current()];
+        if (JSON.stringify(args).length > 65536) item.value = { error: "RESULT_LIMIT" };
+        if (JSON.stringify(args).length > 65536) {
+          say("当前界面状态过大，请先精简内容。");
+          return;
+        }
+        const received = (await frontend.run("receive", args)) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
+      if (
+        call.name.startsWith("dream.") ||
+        call.name.startsWith("notifications.") ||
+        call.name.startsWith("net.") ||
+        call.name === "env.getLimits" ||
+        call.name === "records.request" ||
+        call.name.startsWith("secure.")
+      ) {
+        if (
+          opening ||
+          call.version !== 1 ||
+          !call.input ||
+          Array.isArray(call.input) ||
+          typeof call.input !== "object"
+        )
+          throw Error("OPERATION_DENIED");
+        let value: unknown;
+        try {
+          if (call.name.startsWith("dream.")) value = await delegate(call);
+          else if (call.name.startsWith("notifications.")) {
+            if (!selected) throw Error("OPERATION_DENIED");
+            value = await invokeNotification(
+              actions.current.account,
+              entry.title,
+              context,
+              selected,
+              call,
+            );
+          } else if (call.name.startsWith("net.")) {
+            value = await network.invoke(call);
+          } else if (call.name === "env.getLimits") {
+            if (Object.keys(call.input).length) throw Error("INVALID_INPUT");
+            const result = await rpc<{ result?: Record<string, number>; state: string }>("check", {
+              ...context,
+              limits: true,
+            });
+            if (!result.result) throw Error("OFFLINE");
+            if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
+            value = result.result;
+          } else
+            value =
+              call.name === "records.request"
+                ? await data.read(call.input)
+                : await sessions.invoke(call);
+        } catch (e) {
+          const code = e instanceof Error ? e.message : "";
+          value = {
+            error:
+              e instanceof Error && e.name === "AbortError"
+                ? "PRIVACY_CANCELLED"
+                : /^[A-Z][A-Z0-9_]{1,63}$/.test(code)
+                  ? code
+                  : "OPERATION_DENIED",
+          };
+        }
+        if (!live || blocked) return;
+        const received = (await frontend.run("receive", [
+          { name: call.name, value },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
+      const action = eligible.find((a) => a.name === call.name && a.version === call.version);
+      if (action) {
+        if (opening || !checkFields(action.input, call.input)) throw Error("OPERATION_DENIED");
+        say("");
+        let reply: Awaited<ReturnType<typeof remote.invoke>>;
+        try {
+          if (action.cloud?.operation === "connector") {
+            if (!selected || action.sideEffect !== "payment") throw Error("OPERATION_DENIED");
+            const paid = await chargeOnce({
+              identity: actions.current.identity,
+              source: selected,
+              spec: action,
+              input: call.input,
+              valid: () => live && !blocked && fits(),
+            });
+            if (!paid) return;
+            reply = paid;
+          } else {
+            const consent = await remote.access(action.name, action.version);
+            if (!live || blocked) return;
+            if (!fits()) return;
+            if (!consent.enabled || !consent.allowed) {
+              say(consent.enabled ? "请先在上方允许此云函数。" : "酒店尚未开放这项能力。");
+              return;
+            }
+            reply = await remote.invoke(action.name, action.version, call.input);
+          }
+        } catch (e) {
+          if (live && !blocked) {
+            const code = e instanceof Error ? e.message : "";
+            say(
+              code === "FUNCTION_RATE_LIMIT" || code === "QUOTA_EXCEEDED"
+                ? "暂时达到调用上限，请稍后重试。"
+                : "无法确认结果。请先核对授权和账户记录，系统不会自动重试。",
+            );
+            await check();
+          }
+          return;
+        } finally {
+          if (live) stamp((n) => n + 1);
+        }
+        if (!live || blocked) return;
+        if (
+          reply.name !== action.name ||
+          reply.version !== action.version ||
+          !checkFields(action.output, reply.value)
+        )
+          throw Error("INVALID_OUTPUT");
+        const received = (await frontend.run("receive", [
+          { name: action.name, value: reply.value },
+          state,
+          info.current(),
+        ])) as Transition;
+        if (!received || received.call) throw Error("INVALID_OUTPUT");
+        if (received.state !== undefined) state = received.state;
+        return;
+      }
+      const spec = link?.actions.find((a) => a.name === call.name && a.version === call.version);
+      if (
+        !local ||
+        !link ||
+        !spec ||
+        !checkFields(spec.input, call.input) ||
+        (opening && spec.sideEffect !== "none")
+      )
+        throw Error("OPERATION_DENIED");
+      if (spec.permission === "media.control" && !audio.current) {
+        notify("请先选择本机音频。");
+        return;
+      }
+      const result = await rpc<{
+        media?: "play" | "pause";
+        value: unknown;
+        revision: number;
+        error?: string;
+      }>("local", {
+        ...context,
+        session: local.session,
+        channel: link.channel,
+        method: "invoke",
+        request: crypto.randomUUID(),
+        name: spec.name,
+        version: spec.version,
+        input: call.input,
+      });
+      if (!live || blocked) return;
+      if (result.error || !checkFields(spec.output, result.value)) throw Error("INVALID_OUTPUT");
+      if (result.media && audio.current) {
+        const player = audio.current;
+        if (result.media === "play") {
+          try {
+            await player.play();
+            notify("");
+          } catch {
+            notify("无法播放，请重新选择可用的音频。");
+          }
+        } else player.pause();
+      }
+      if (!live || blocked) return;
+      const received = (await frontend.run("receive", [
+        { name: spec.name, value: result.value, revision: result.revision },
+        state,
+        info.current(),
+      ])) as Transition;
+      if (!received || received.call) throw Error("INVALID_OUTPUT");
+      if (received.state !== undefined) state = received.state;
+    }
+    async function draw(id?: string) {
+      if (!live || blocked) return;
+      if (id && !fits()) return;
+      if (running) {
+        if (!id) dirty = true;
+        return;
+      }
+      const trigger = id ? node?.ownerDocument.activeElement : null;
+      running = true;
+      wait(true);
+      try {
+        if (id) {
+          await transition(
+            await frontend.run("interact", [id, state, info.current(), input.current?.value ?? ""]),
+          );
+          if (!live || blocked) return;
+        }
+        const model = view(
+          await frontend.run("view", [
+            state,
+            info.current(),
+            route(actions.current.account, context, program.notifications),
+          ]),
+        );
+        if (live && !blocked) show(model);
+      } catch (e) {
+        fail(e);
+      } finally {
+        running = false;
+        if (live) wait(false);
+        if (live && trigger && node?.contains(trigger)) {
+          const doc = node.ownerDocument;
+          doc.defaultView?.requestAnimationFrame(() => {
+            if (
+              live &&
+              !blocked &&
+              trigger.isConnected &&
+              doc.activeElement === doc.body &&
+              doc.hasFocus() &&
+              fits() &&
+              "focus" in trigger
+            ) {
+              (trigger as HTMLElement).focus({ preventScroll: true });
+            }
+          });
+        }
+        if (live && dirty) {
+          dirty = false;
+          void draw();
+        }
+      }
+    }
+    let stop: (() => void) | undefined;
+    const start = async () => {
+      await frontend.load(layer);
+      if (!live) return;
+      if (local) {
+        link = await rpc("local", { ...context, ...local, method: "attach", frontend: selected });
+        if (!live) {
+          detach();
+          return;
+        }
+      }
+      if (layer.allow?.length && (link || eligible.length)) {
+        await transition(
+          await frontend.run("connect", [[...(link?.actions ?? []), ...eligible], info.current()]),
+          true,
+        );
+        if (!live) return;
+      }
+      // Automation has no bridge to the normal transition dispatcher. Only a
+      // strictly local view-state replacement can commit, after revalidation.
+      if (windowsClient && localDisplay(program) && !local)
+        display.current = async (id, revalidate) => {
+          ensure(
+            live &&
+              !blocked &&
+              !running &&
+              !privateSession.current &&
+              !input.current?.value &&
+              fits(),
+          );
+          running = true;
+          try {
+            const env = info.current();
+            const next = viewState(await frontend.run("interact", [id, state, env, ""]));
+            const draft = next === undefined ? state : next;
+            const output = view(await frontend.run("view", [draft, env]));
+            await revalidate();
+            ensure(
+              live &&
+                !blocked &&
+                !dirty &&
+                !privateSession.current &&
+                !input.current?.value &&
+                fits(),
+            );
+            state = draft;
+            show(output);
+          } finally {
+            running = false;
+            if (live && dirty) {
+              dirty = false;
+              void draw();
+            }
+          }
+        };
+      active.current = draw;
+      stop = info.listen(() => {
+        fits();
+        void draw();
+      });
+      await draw();
+      if (
+        live &&
+        !blocked &&
+        program.actions.some(
+          (a) =>
+            a.permission === "navigate" && a.layer === selected && a.audience.includes("dream"),
+        )
+      ) {
+        stopVisits = receiveVisits(
+          actions.current.account,
+          context,
+          selected,
+          async (request, timeout, validate) => {
+            const action = program.actions.find(
+              (a) =>
+                a.layer === selected &&
+                a.name === request.name &&
+                a.version === request.version &&
+                a.permission === "navigate" &&
+                a.audience.includes("dream"),
+            );
+            // A newly selected tab may be finishing its resize redraw.
+            // Wait only for the host to show it, never replay the visit.
+            const deadline = performance.now() + 2000;
+            while (
+              live &&
+              !blocked &&
+              (running || !info.current().effectiveEnvironment.visible) &&
+              performance.now() < deadline
+            )
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            if (
+              !live ||
+              blocked ||
+              running ||
+              !fits() ||
+              !action ||
+              !checkFields(action.input, request.input)
+            )
+              throw Error("OPERATION_DENIED");
+            // Evaluate a clean module with no running state, control channel or
+            // ambient credentials. Only the validated typed result leaves it.
+            const isolated = new ModuleChannel();
+            running = true;
+            wait(true);
+            try {
+              await isolated.load(layer);
+              const out = (await isolated.run(
+                "visit",
+                [request],
+                Math.min(timeout, action.timeoutMs),
+              )) as { state?: unknown; value?: unknown };
+              if (
+                !live ||
+                blocked ||
+                !out ||
+                Object.keys(out).some((k) => !["state", "value"].includes(k)) ||
+                out.state === undefined ||
+                !checkFields(action.output, out.value)
+              )
+                throw Error("INVALID_OUTPUT");
+              await validate(out.value);
+              if (!live || blocked) throw Error("CLOSED");
+              state = out.state;
+            } finally {
+              isolated.close();
+              running = false;
+              if (live) wait(false);
+            }
+            await draw();
+          },
+        );
+      }
+    };
+    void start().catch(fail);
+    const timer = window.setInterval(check, 30000);
+    const redraw = () => void draw();
+    window.addEventListener("hotel-notification", redraw);
+    window.addEventListener("hotel-connection", check);
+    return () => {
+      live = false;
+      display.current = undefined;
+      active.current = undefined;
+      stop?.();
+      dispose();
+      window.clearInterval(timer);
+      window.removeEventListener("hotel-notification", redraw);
+      window.removeEventListener("hotel-connection", check);
+      window.clearTimeout(forced);
+    };
+  }, [
+    program,
+    selected,
+    retry,
+    local,
+    chargeOnce,
+    secureUi,
+    askNetwork,
+    cancelNetwork,
+    selectFile,
+    cancelFile,
+    entry.title,
+  ]);
+  return (
+    <article tabIndex={-1} className="library stack" ref={surface}>
+      <small>
+        {entry.title} · {entry.version}
+      </small>
+      {incompatible && <output className="windowNotice">{incompatible}</output>}
+      {dialog}
+      {selected && program.layers[selected]?.imports?.length ? (
+        <PeerPanel
+          key={selected}
+          from={{ ...identity, layer: selected }}
+          title={entry.title}
+          names={program.layers[selected]?.imports ?? []}
+        />
+      ) : null}
+      {choices.length > 1 && (
+        <Field label="界面">
+          <Select
+            disabled={busy || update.startsWith("需要")}
+            value={selected}
+            onChange={(e) => select(e.target.value)}
+          >
+            {choices.map(([id, option]) => (
+              <option key={id} value={id}>
+                {option.label ?? id}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      )}
+      {selected &&
+        cloudActions(program, selected).map((a) => (
+          <FunctionConsent
+            key={`${selected}/${a.name}/${a.version}`}
+            source={selected}
+            spec={a}
+            identity={identity}
+            locked={!!incompatible || busy || update.startsWith("需要")}
+            refresh={checked}
+          />
+        ))}
+      {(!!program.notifications?.length ||
+        Object.values(program.layers).some((layer) => layer.secure?.length)) && (
+        <PushCategories ctx={identity} />
+      )}
+      {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
+      {networkDialog}
+      {connectorDialog}
+      {secureDialog}
+      {pendingApproval && <Pending value={pendingApproval} />}
+      {cloudNote && <output>{cloudNote}</output>}
+      {media && (
+        <div className="stack">
+          <div className="row">
+            <Button onClick={() => pick.current?.click()}>
+              {source ? "更换音频" : "选择本机音频"}
+            </Button>
+            <span className="localTrack" title={track}>
+              {track}
+            </span>
+          </div>
+          <small>由酒店在本机播放，梦境无法读取原文件。</small>
+          <input
+            ref={pick}
+            hidden
+            aria-label="本机音频"
+            type="file"
+            accept="audio/*"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              if (!file) return;
+              if (!file.type.startsWith("audio/")) {
+                notify("请选择音频文件。");
+                return;
+              }
+              setTrack(file.name);
+              choose(URL.createObjectURL(file));
+              notify("");
+            }}
+          />
+        </div>
+      )}
+      {audioError && <output>{audioError}</output>}
+      {update && (
+        <div className="row">
+          <output>{update}</output>
+          <Button onClick={() => void renew().catch(() => report("更新尚未完成。"))}>
+            重新打开
+          </Button>
+        </div>
+      )}
+      {error ? (
+        <>
+          <p role="alert">{error}</p>
+          <Button onClick={() => reset(retry + 1)}>重试</Button>
+        </>
+      ) : screen ? (
+        <section
+          data-public-display=""
+          onInputCapture={() => {
+            privateSession.current = true;
+          }}
+          className={screen.size === "large" ? "stack largeDisplay" : "stack"}
+        >
+          <h2>{screen.title}</h2>
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{screen.text}</p>
+          {screen.input && (
+            <Field label={screen.input.label}>
+              <Input
+                disabled={!!incompatible}
+                key={`${selected}-${screen.input.revision}`}
+                ref={input}
+                maxLength={screen.input.limit}
+                readOnly={busy || update.startsWith("需要")}
+                autoComplete="off"
+              />
+            </Field>
+          )}
+          <div className="row">
+            {screen.actions.map((a) => (
+              <Button
+                key={a.id}
+                disabled={!!incompatible || busy || update.startsWith("需要")}
+                onClick={() => void active.current?.(a.id)}
+              >
+                {a.label}
+              </Button>
+            ))}
+          </div>
+        </section>
+      ) : (
+        <Spinner label="正在打开梦境" />
+      )}
+    </article>
+  );
+}

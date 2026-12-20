@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>旅者登录 · 白日梦酒店</title>
+<link rel="icon" href="/auth/v1/hotel/cloud.svg">
+<link rel="stylesheet" href="/auth/v1/hotel/access.css">
+<script type="module" src="/auth/v1/hotel/access.js"></script>
+</head>
+<body>
+<header><img width="44" height="44" alt="" src="/auth/v1/hotel/cloud.svg"><span>白日梦酒店</span></header>
+<main>
+<section aria-labelledby="welcome">
+<h1 id="welcome">欢迎回来，旅者</h1>
+<p class="origin"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 8v-3l6-3 6 3v4c0 4-2 7-6 9-4-2-6-5-6-9ZM7 10l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg><bdi id="domain"></bdi></p>
+<p id="hint" hidden></p>
+<div id="regular"><form method="post">
+<div id="address"><label for="email">邮箱</label>
+<input id="email" type="email" inputmode="email" autocomplete="username" maxlength="320" placeholder="name@example.com" autocapitalize="none" spellcheck="false" required></div>
+<div id="verification" hidden>
+<label for="link">邮件中的完整链接</label>
+<input type="password" autocomplete="off" id="link" maxlength="2048" spellcheck="false">
+</div>
+<div id="set" hidden>
+<label for="new">新密码</label>
+<input id="new" type="password" autocomplete="new-password" maxlength="1024">
+<label for="again">确认新密码</label>
+<input id="again" type="password" autocomplete="new-password" maxlength="1024">
+</div>
+<div id="names" hidden></div>
+<div id="pass">
+<div class="row"><label for="password">密码</label><button type="button" class="link" id="forgot">忘记密码</button></div>
+<input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
+</div>
+<div id="choices" hidden></div>
+<div id="code" hidden>
+<label for="digits">邮箱验证码</label>
+<input id="digits" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="20" pattern="[0-9]{6,8}" spellcheck="false">
+<button class="link" type="button" id="resend" hidden>重新发送</button>
+</div>
+<div id="consent" hidden>
+<p id="terms"></p>
+<label class="agreement"><input type="checkbox" id="accept">我同意授予上述权限</label>
+</div>
+<div id="cloudChoice" hidden>
+<label for="cloudPrivacy"><input id="cloudPrivacy" type="checkbox" autocomplete="off" aria-describedby="visitScope">本次登录自动允许云端隐私数据读取</label>
+<p id="visitScope"></p>
+</div>
+<button id="submit" class="primary" disabled>登录</button>
+<p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
+<noscript>请启用 JavaScript，以便在独立窗口完成登录。</noscript>
+</form>
+<button type="button" id="passkeyLogin" class="link">使用无密码账号</button>
+<button type="button" id="more" class="more">其他验证方式</button>
+<div id="join" class="register" hidden>初次来访？<button type="button" class="link" id="register">注册旅者账号</button></div>
+<button type="button" class="link" id="verify">已有验证邮件</button>
+<button type="button" class="link" id="back" hidden>返回登录</button>
+<button id="manage" type="button" class="link">账号与验证方式</button>
+</div>
+<div id="account" hidden>
+<div id="overview" hidden>
+<strong id="holder"></strong>
+<p id="verified"></p>
+<div class="row">
+<button type="button" class="link" id="editIdentity">编辑姓名</button>
+<button type="button" class="link" id="editSecret" hidden>修改密码</button>
+</div>
+<h2>邮箱验证码</h2>
+<div class="row"><span id="otpDescription"></span><button type="button" id="otpTask" class="link"></button></div>
+<h2>通行密钥</h2>
+<div id="credentials"></div>
+<button type="button" id="keyTask" class="more">添加通行密钥</button>
+<button type="button" class="more" id="convert" hidden>改为仅用通行密钥</button>
+<button type="button" id="openGrants" class="more">应用授权与登录设备</button>
+<div id="identityAdmin" hidden>
+<h2>白日梦酒店后台</h2>
+<button type="button" class="more" id="openAdmin">身份管理</button>
+<p id="needFactor" hidden>身份管理需要在本次登录中完成二次验证。请先添加验证方式，再重新登录。</p>
+</div>
+</div>
+<div id="directory" hidden>
+<nav id="adminNav" aria-label="身份管理"></nav>
+<div class="row"><h2 id="directoryTitle" tabindex="-1"></h2><span id="directoryCount" role="status"></span></div>
+<div id="pageControls" class="row"></div>
+<input id="directorySearch" type="search" aria-label="搜索当前列表" placeholder="搜索当前列表" autocomplete="off">
+<div id="directoryOptions"></div>
+<div id="directoryList"></div>
+</div>
+<div id="adminReview" hidden>
+<div id="adminSummary"></div>
+<button type="button" id="adminCommit" class="primary">确认</button>
+<button type="button" id="adminCancel" class="more">取消</button>
+</div>
+<div id="grants" hidden>
+<h2>应用授权与登录设备</h2>
+<p>由身份服务记录。梦境授权与酒店的可信设备请在旅者档案中单独管理。</p>
+<div id="grantList"></div>
+</div>
+<div id="review" hidden>
+<h2>确认撤销</h2>
+<div id="grantTarget"></div>
+<p id="impact"></p>
+<button type="button" class="primary" id="revoke">确认撤销</button>
+<button type="button" class="link" id="cancelRevoke">取消</button>
+</div>
+<div id="editProfile" hidden>
+<h2 id="profileTitle"></h2>
+<div id="profileNames">
+<label for="identityFamily">姓氏</label>
+<input id="identityFamily" maxlength="64" autocomplete="family-name">
+<label for="identityGiven">名字</label>
+<input id="identityGiven" maxlength="64" autocomplete="given-name">
+<p>更改的是酒店登录身份的姓名。这里不修改邮箱或酒店内的昵称。</p>
+</div>
+<div id="profilePassword">
+<label for="profileCurrent">当前密码</label>
+<input type="password" id="profileCurrent" maxlength="1024" autocomplete="current-password">
+<label for="profileNew">新密码</label>
+<input type="password" id="profileNew" maxlength="1024" autocomplete="new-password">
+<label for="profileAgain">再输入一次新密码</label>
+<input type="password" id="profileAgain" maxlength="1024" autocomplete="new-password">
+<p>修改成功后会结束本次账号管理。需要再次登录时请使用新密码。</p>
+</div>
+<button id="profileCommit" class="primary" type="button">确认保存</button>
+</div>
+<div id="changeAction" hidden>
+<h2 id="changeTitle"></h2>
+<p id="consequence"></p>
+<div id="nameField" hidden><label for="labelKey">通行密钥名称</label><input id="labelKey" type="text" maxlength="32" autocomplete="off" placeholder="例如 随身电脑"></div>
+<div id="checkField" hidden><label for="checkPassword">再次输入密码</label><input type="password" id="checkPassword" autocomplete="current-password" maxlength="1024"></div>
+<div id="confirmMode" hidden><label for="modeWord">输入“停用密码”确认</label><input id="modeWord" autocomplete="off" maxlength="4"></div>
+<button type="button" id="authorizeChange" class="primary">确认身份</button>
+</div>
+<div id="challenge" hidden>
+<label for="checkCode">邮箱验证码</label><input id="checkCode" inputmode="numeric" autocomplete="one-time-code" maxlength="20">
+<button type="button" id="confirmEmail" class="primary">确认验证码</button>
+</div>
+<p id="accountStatus" role="status" aria-live="polite"></p>
+<div class="row"><button type="button" class="link" id="refreshAccount">返回账号概览</button><button type="button" id="endAccount" class="link">结束管理</button></div>
+</div>
+</section>
+</main>
+<footer>独立认证窗口 · 由 Rauthy 验证身份</footer>
+</body></html>

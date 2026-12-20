@@ -26,12 +26,44 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: "p
 const repo = "example-org/daydream-hotel";
 try {
   testDesktopSteps(checkWorkflow);
+  const mobile = parse(readFileSync(".github/workflows/desktop-ci.yml", "utf8")).jobs.android;
+  const emulator = mobile.steps.find((s) => s.with?.name?.startsWith("platform-emulator-"));
+  assert.equal(
+    emulator?.if,
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'",
+  );
+  const nativePack = readFileSync("platform/native.sh", "utf8");
+  assert.ok(
+    nativePack.includes(
+      'if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then',
+    ),
+    "Emulator packages must be produced on the same dev dispatch that uploads them",
+  );
   await workflows();
   let mutations = 0;
-  for (const file of ["ci.yml", "desktop-ci.yml", "desktop-release.yml"]) {
+  for (const file of ["ci.yml", "desktop-ci.yml", "desktop-release.yml", "dev.yml"]) {
     const original = parse(readFileSync(`.github/workflows/${file}`, "utf8"));
     checkWorkflow(original, file);
-    if (file !== "desktop-release.yml") {
+    if (file === "dev.yml") {
+      for (const mutate of [
+        (d) => {
+          d.on.push.branches.push("main");
+        },
+        (d) => {
+          d.on.pull_request = {};
+        },
+        (d) => {
+          d.jobs.dev.name = "full";
+        },
+        (d) => {
+          d.jobs.dev.steps.push({ run: "echo bypass" });
+        },
+      ]) {
+        const copy = structuredClone(original);
+        mutate(copy);
+        assert.throws(() => checkWorkflow(copy, file));
+      }
+    } else if (file !== "desktop-release.yml") {
       const rejectTrigger = (event, patch) => {
         const copy = structuredClone(original);
         Object.assign(copy.on[event], patch);
@@ -53,7 +85,14 @@ try {
         ])
           rejectTrigger(event, patch);
       }
-      rejectTrigger("push", { branches: ["main"] });
+      rejectTrigger("push", { branches: ["main", "dev"] });
+      rejectTrigger("pull_request", { types: ["ready_for_review", "reopened", "synchronize"] });
+      rejectTrigger("workflow_dispatch", { inputs: {} });
+      if (file === "ci.yml") {
+        const shadow = structuredClone(original);
+        shadow.jobs.full.name = "full";
+        assert.throws(() => checkWorkflow(shadow, file));
+      }
       rejectTrigger("push", { "branches-ignore": ["dev"] });
       rejectTrigger("push", { tags: ["v*"] });
       const activities = original.on.pull_request.types;
@@ -277,6 +316,23 @@ try {
   await assert.rejects(gate(event(zero, { EVENT_DELETED: "true", BEFORE: zero })));
   point(head);
   assert.equal(await gate(event(head)), "dev");
+  git("update-ref", `${tracking}dev`, head);
+  const dispatch = event(head, {
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    REQUESTED_SHA: head,
+    GITHUB_WORKFLOW_SHA: head,
+  });
+  assert.equal(await gate(dispatch), "milestone");
+  for (const changes of [
+    { GITHUB_REF: main },
+    { REQUESTED_SHA: base },
+    { GITHUB_WORKFLOW_SHA: base },
+    { REQUESTED_SHA: undefined },
+  ]) {
+    await assert.rejects(gate({ ...dispatch, ...changes }));
+  }
+  git("update-ref", `${tracking}dev`, base);
+  await assert.rejects(gate(dispatch));
   git("update-ref", `${tracking}main`, head);
   await assert.rejects(
     gate(
@@ -410,11 +466,9 @@ try {
     head,
     merge,
     workflowId: 22,
+    devWorkflowId: 24,
     desktopWorkflowId: 23,
-    desktopRuns: [
-      { id: 33, attempt: 1, workflowSha: head },
-      { id: 34, attempt: 1, workflowSha: merge },
-    ],
+    desktopRuns: [{ id: 34, attempt: 1, workflowSha: merge }],
     runs: [
       { id: 31, attempt: 2, workflowSha: head },
       { id: 32, attempt: 1, workflowSha: merge },
@@ -447,7 +501,7 @@ try {
     "collaborators?per_page=100&page=1": page(admin, 1, 2),
     "collaborators?per_page=100&page=2": page(reader, 2, 2),
   };
-  for (const file of ["ci.yml", "desktop-ci.yml"]) {
+  for (const file of ["ci.yml", "desktop-ci.yml", "dev.yml"]) {
     for (const ref of [head, merge])
       data[`contents/.github/workflows/${file}?ref=${ref}`] = { type: "file", sha: head };
   }
@@ -455,7 +509,7 @@ try {
   for (const { id, attempt, workflowSha } of lock.runs) {
     const ref = id === 31 ? "refs/heads/dev" : "refs/pull/7/merge";
     const event = id === 31 ? "push" : "pull_request";
-    const path = ".github/workflows/ci.yml";
+    const path = id === 31 ? ".github/workflows/dev.yml" : ".github/workflows/ci.yml";
     data[`actions/runs/${id}`] = {
       id,
       run_attempt: attempt,
@@ -465,20 +519,20 @@ try {
       head_branch: "dev",
       event,
       path,
-      workflow_id: 22,
+      workflow_id: id === 31 ? 24 : 22,
       pull_requests: [pr],
       status: "completed",
       conclusion: "success",
     };
     data[jobs(id)] = page({
-      name: "full",
+      name: id === 31 ? "dev" : "full",
       id: id + 100,
       run_id: id,
       status: "completed",
       conclusion: "success",
     });
     data[id + 100] = {
-      job: "full",
+      job: id === 31 ? "dev" : "full",
       event,
       ref,
       head: workflowSha,
@@ -488,7 +542,7 @@ try {
       run_attempt: String(attempt),
     };
   }
-  for (const id of [33, 34]) {
+  for (const id of [34]) {
     const path = ".github/workflows/desktop-ci.yml";
     data[`actions/runs/${id}`] = {
       ...data[`actions/runs/${id - 2}`],
@@ -517,7 +571,16 @@ try {
     (d) => {
       d[`contents/.github/workflows/desktop-ci.yml?ref=${merge}`].sha = base;
     },
-    ...[33, 34].flatMap((id) => [
+    (d) => {
+      d["actions/runs/32"].event = "workflow_dispatch";
+    },
+    (d) => {
+      d["actions/runs/34"].event = "workflow_dispatch";
+    },
+    (d) => {
+      d["actions/runs/31"].workflow_id = 22;
+    },
+    ...[34].flatMap((id) => [
       (d) => {
         delete d[jobs(id)];
       },

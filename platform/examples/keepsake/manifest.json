@@ -1,0 +1,122 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "frontend/main.ts",
+      "label": "随行匣"
+    },
+    "large": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "frontend/main.ts",
+      "label": "随行匣大字"
+    }
+  },
+  "actions": [],
+  "resources": [
+    {
+      "id": "journal",
+      "kind": "database",
+      "label": "旅行日记",
+      "location": "local",
+      "encrypted": false,
+      "access": "owner",
+      "classification": "private",
+      "privacy": {
+        "purpose": "回顾旅程",
+        "revision": 1,
+        "contents": [
+          "日记正文"
+        ]
+      }
+    },
+    {
+      "id": "cycle",
+      "kind": "database",
+      "label": "睡眠记录",
+      "location": "local",
+      "encrypted": false,
+      "access": "owner",
+      "classification": "private",
+      "privacy": {
+        "purpose": "记录作息",
+        "revision": 1,
+        "contents": [
+          "入睡时间"
+        ]
+      }
+    },
+    {
+      "id": "letters",
+      "kind": "folder",
+      "label": "旅行信件",
+      "location": "local",
+      "encrypted": false,
+      "access": "owner",
+      "classification": "private",
+      "privacy": {
+        "purpose": "查阅旅途往来",
+        "revision": 1,
+        "contents": [
+          "信件文本"
+        ]
+      }
+    },
+    {
+      "id": "cards",
+      "kind": "folder",
+      "label": "会员卡片",
+      "location": "local",
+      "encrypted": false,
+      "access": "owner",
+      "classification": "private",
+      "privacy": {
+        "purpose": "整理会员资格",
+        "revision": 1,
+        "contents": [
+          "会员卡编号"
+        ]
+      }
+    }
+  ],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": [],
+    "offline": "verified"
+  }
+}

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { createServer } from "node:http";
 import { request } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { listenProbe } from "./test-ports.mjs";
+
 const random = () => randomBytes(32).toString("base64url");
 const env = process.env;
 const app = env.APP_ORIGIN;
@@ -86,20 +87,28 @@ export async function sessions({ send, evaluate, poll }) {
       }
       const selector = `input[type=${type}][name=${type}]`;
       await poll(() => ready(`${selector}:enabled`));
-      await send("Page.bringToFront");
-      await dom(`(() => {
-        const input = document.querySelector('${selector}:enabled');
-        if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
-        input.focus();
-        input.select();
-        return document.activeElement === input;
-      })()`);
-      await send("Input.insertText", { text: value });
-      // Check input delivery without returning any credential to the test logs.
+      // A native authorization navigation may replace the first input during
+      // hydration. Never type into another origin or repeat a form submission.
       const submitted = `document.querySelector('${selector}:enabled')?.form?.querySelector("button[type=submit]:enabled")`;
-      await dom(`document.querySelector('${selector}')?.value.length === ${value.length}`);
-      await sleep(300);
-      await dom(`!!(${submitted})?.offsetWidth`);
+      const delivered = `location.origin === ${JSON.stringify(env.AUTH_ORIGIN)} &&
+        document.querySelector('${selector}:enabled')?.value.length === ${value.length}`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt && (await evaluate(delivered).catch(() => false))) break;
+        await send("Page.bringToFront");
+        await dom(`(() => {
+          if (location.origin !== ${JSON.stringify(env.AUTH_ORIGIN)}) return false;
+          const input = document.querySelector('${selector}:enabled');
+          if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
+          input.focus();
+          input.select();
+          return document.activeElement === input && document.hasFocus();
+        })()`);
+        await send("Input.insertText", { text: value });
+        // Only check delivery, never return field contents in test logs.
+        await sleep(300);
+        if (await evaluate(delivered).catch(() => false)) break;
+      }
+      await dom(`(${delivered}) && !!(${submitted})?.offsetWidth`);
       await evaluate(`(${submitted}).click()`);
     }
   }
@@ -196,11 +205,10 @@ export async function sessions({ send, evaluate, poll }) {
     await fetch(`${issuer.slice(0, -1)}/.well-known/openid-configuration`)
   ).json();
   assert.equal(meta.issuer, issuer);
-  async function pair(port) {
+  async function pair(offset) {
     const verifier = random();
     const state = random();
     const nonce = random();
-    const redirect = `http://127.0.0.1:${port}/oauth/callback`;
     let accept;
     const callback = new Promise((res) => {
       accept = res;
@@ -218,8 +226,8 @@ export async function sessions({ send, evaluate, poll }) {
       res.end("Authorization received");
       accept(u.searchParams.get("code"));
     });
-    server.listen(port, "127.0.0.1");
-    await once(server, "listening");
+    const port = await listenProbe(server, offset);
+    const redirect = `http://127.0.0.1:${port}/oauth/callback`;
     const url = new URL(meta.authorization_endpoint);
     url.search = new URLSearchParams({
       response_type: "code",
@@ -258,9 +266,8 @@ export async function sessions({ send, evaluate, poll }) {
       server.closeAllConnections();
     }
   }
-  const start = Number(env.DAYDREAM_TEST_PORT_BASE ?? 42000);
-  const a = await pair(start + 100 + randomBytes(1)[0]);
-  const b = await pair(start + 400 + randomBytes(1)[0]);
+  const a = await pair(100);
+  const b = await pair(400);
   const exchange = (body) => nativeRequest("native/session", body);
   for (const h of ["Cookie", "Referer", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Test"]) {
     const r = await nativeRequest("native/session", a, null, { [h]: "test" });

@@ -1,0 +1,270 @@
+//! The issued guard belongs only to this native connection. Never serialize
+//! it into an account, URL, user-controlled header or RPC response.
+use super::*;
+use reqwest::header::HeaderValue;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+const GUARD: &str = "x-hotel-privacy";
+const TASK: &str = "x-hotel-prompt";
+
+pub(super) struct Login {
+    pub(super) internal: bool,
+    pub(super) tunnel: bool,
+    pub(super) origin: String,
+}
+pub(super) struct Session {
+    pub(super) guard: HeaderValue,
+    login: Login,
+    active: Option<Task>,
+}
+struct Task {
+    id: Uuid,
+    until: Instant,
+    channel: Option<BrowserChannel>,
+}
+fn secret(v: Option<&HeaderValue>) -> Option<HeaderValue> {
+    let mut value = v?.clone();
+    if value.as_bytes().len() != 43
+        || !value
+            .as_bytes()
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return None;
+    }
+    value.set_sensitive(true);
+    Some(value)
+}
+fn invalid() -> (StatusCode, Json<Value>) {
+    fail(StatusCode::FORBIDDEN, "PRIVACY_LOGIN_REQUIRED")
+}
+
+impl Session {
+    pub(super) fn receive(login: Login, headers: &HeaderMap) -> Option<Self> {
+        if headers.get_all(GUARD).iter().count() != 1 {
+            return None;
+        }
+        Some(Self {
+            login,
+            guard: secret(headers.get(GUARD))?,
+            active: None,
+        })
+    }
+    fn check(&self, v: &Value) -> Outcome<(Uuid, Url)> {
+        let id: Uuid = v["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        let raw = v["url"].as_str().ok_or_else(invalid)?;
+        let url = Url::parse(raw).map_err(|_| invalid())?;
+        if url.scheme() != "https"
+            || url.origin().ascii_serialization() != self.login.origin
+            || raw != format!("{}/_ddh/privacy/{id}", self.login.origin)
+            || v["mode"]
+                != if self.login.internal {
+                    "internal"
+                } else {
+                    "external"
+                }
+            || v["transport"]
+                != if self.login.internal && self.login.tunnel {
+                    "tunnel"
+                } else {
+                    "direct"
+                }
+        {
+            return Err(invalid());
+        }
+        Ok((id, url))
+    }
+    pub(super) fn tunnel(
+        &self,
+        c: &Connection,
+        req: &axum::extract::Request,
+    ) -> Outcome<(reqwest::RequestBuilder, tls_channel::Lease)> {
+        let active = self.active.as_ref().ok_or_else(invalid)?;
+        let duration = active
+            .until
+            .checked_duration_since(Instant::now())
+            .ok_or_else(invalid)?;
+        let stream = active
+            .channel
+            .as_ref()
+            .filter(|s| s.accepts(req))
+            .ok_or_else(invalid)?;
+        let lease = stream.streams.acquire(duration).ok_or_else(invalid)?;
+        let request = c
+            .http
+            .get(format!("{}/client/privacy-tunnel", c.entry))
+            .header(header::ORIGIN, &c.entry)
+            .header("x-daydream", "4")
+            .header(GUARD, self.guard.clone())
+            .header(TASK, active.id.to_string())
+            .header(
+                header::COOKIE,
+                combine(&c.routing, c.session.as_ref().ok_or_else(invalid)?)?,
+            );
+        Ok((request, lease))
+    }
+}
+
+pub(super) async fn present(
+    c: &mut Connection,
+    port: u16,
+    cmd: &str,
+    data: &Value,
+    result: &mut Value,
+) -> Outcome<()> {
+    if !matches!(cmd, "privacyRead" | "cancelPrivacy" | "endPrivacyRun") {
+        return Ok(());
+    }
+    if result["state"] != "pending" || cmd != "privacyRead" {
+        if let Some(session) = c.privacy.as_mut()
+            && session
+                .active
+                .as_ref()
+                .is_some_and(|a| data["prompt"] == a.id.to_string())
+        {
+            session.active = None;
+        }
+        return Ok(());
+    }
+    let account = c.privacy.as_mut().ok_or_else(invalid)?;
+    let (id, url) = account.check(result)?;
+    let now = Instant::now();
+    if let Some(active) = account.active.as_ref().filter(|a| a.until > now) {
+        if active.id != id {
+            return Err(fail(StatusCode::CONFLICT, "PRIVACY_IN_PROGRESS"));
+        }
+        return Ok(());
+    }
+    // A poll never opens a second prompt and never changes presentation paths.
+    if data.get("prompt").is_some() {
+        return Err(invalid());
+    }
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| invalid())?
+        .as_secs();
+    let ttl = result["expires"]
+        .as_u64()
+        .ok_or_else(invalid)?
+        .saturating_sub(unix)
+        .min(180);
+    if ttl == 0 {
+        return Err(invalid());
+    }
+    let internal = account.login.internal;
+    let channel = if internal && account.login.tunnel {
+        Some(BrowserChannel::new(&url).ok_or_else(invalid)?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if internal {
+        open_isolated(&url, true, port)?;
+    } else {
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::{HSTRING, w},
+        };
+        // SAFETY: the validated HTTPS target lives through the synchronous ShellExecuteW call.
+        let opened = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(url.as_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if opened.0 as isize <= 32 {
+            return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let activation = if internal && !account.login.tunnel {
+            let proof = c
+                .http
+                .post(format!("{}/client/privacy-activate", c.entry))
+                .header(header::ORIGIN, &c.entry)
+                .header("x-daydream", "4")
+                .header(GUARD, account.guard.clone())
+                .header(TASK, id.to_string())
+                .header(
+                    header::COOKIE,
+                    combine(&c.routing, c.session.as_ref().ok_or_else(invalid)?)?,
+                )
+                .send()
+                .await
+                .map_err(|_| upstream())?;
+            if proof.status() != StatusCode::NO_CONTENT {
+                return Err(invalid());
+            }
+            Some(secret(proof.headers().get("x-hotel-approval")).ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        android::privacy(
+            url.as_str(),
+            activation
+                .as_ref()
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default(),
+            if channel.is_some() { port } else { 0 },
+        )
+        .map_err(|_| invalid())?;
+    }
+    #[cfg(not(any(target_os = "android", windows)))]
+    if port != 0 {
+        return Err(invalid());
+    }
+    account.active = Some(Task {
+        id,
+        channel,
+        until: now + Duration::from_secs(ttl),
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn login_origin_path_mode_and_transport_are_pinned() {
+        let mut h = HeaderMap::new();
+        let login = || Login {
+            internal: false,
+            tunnel: false,
+            origin: "https://approval.example".into(),
+        };
+        assert!(Session::receive(login(), &h).is_none());
+        h.insert(GUARD, "*".repeat(43).parse().unwrap());
+        assert!(Session::receive(login(), &h).is_none());
+        h.insert(GUARD, "v".repeat(43).parse().unwrap());
+        let s = Session::receive(login(), &h).unwrap();
+        assert!(s.guard.is_sensitive());
+        let id = Uuid::new_v4();
+        let u = format!("https://approval.example/_ddh/privacy/{id}");
+        let v = json!({"id":id.to_string(),"url":u,"mode":"external","transport":"direct"});
+        assert!(s.check(&v).is_ok());
+        for (field, value) in [
+            ("url", format!("{u}?mode=internal")),
+            ("url", format!("{u}#more")),
+            ("url", u.replace("approval.", "other.")),
+            ("url", u.replace("https:", "http:")),
+            ("id", Uuid::new_v4().to_string()),
+            ("mode", "internal".to_string()),
+            ("transport", "tunnel".into()),
+        ] {
+            let mut changed = v.clone();
+            changed[field] = json!(value);
+            assert!(s.check(&changed).is_err());
+        }
+        h.append(GUARD, "w".repeat(43).parse().unwrap());
+        assert!(Session::receive(login(), &h).is_none());
+    }
+}

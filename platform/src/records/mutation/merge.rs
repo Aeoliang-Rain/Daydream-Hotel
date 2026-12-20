@@ -1,0 +1,170 @@
+//! A merge can only run as an explicitly approved cloud action. It sees the
+//! current projection, never a historical document or an administrator view.
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Merge {
+    pub resource: String,
+    table: String,
+    fields: Vec<String>,
+}
+impl Merge {
+    pub(crate) fn validate(&self, db: &Value, action: &Value) -> Res<()> {
+        direct_access(db)?;
+        let (_, schema) = contract(db)?;
+        let table = schema.table(&self.table)?;
+        if db["id"] != self.resource
+            || self.fields.is_empty()
+            || self.fields.len() > 16
+            || self.fields.iter().collect::<BTreeSet<_>>().len() != self.fields.len()
+            || action["input"]["id"] != "string"
+            || action["input"]["revision"] != "string"
+            || action["sideEffect"] != "write"
+            || action["risk"] == "low"
+            || action["output"] != json!({"id":"string","revision":"string"})
+        {
+            return Err(BAD);
+        }
+        for key in &self.fields {
+            table.public(key)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        t: &Transaction<'_>,
+        (uid, app, epoch): (Uuid, Uuid, i64),
+        manifest: &Value,
+        action: &Value,
+        mut envelope: Value,
+    ) -> Res<(Value, u64)> {
+        let identity = &envelope["identity"];
+        let bound =
+            json!({"resource":self.resource,"epoch":identity["epoch"],"digest":identity["digest"]});
+        let ctx = context(t, uid, app, epoch, manifest, &bound).await?;
+        let table = ctx.table(&self.table)?;
+        let id = crate::hotel::id(&envelope["input"], "id")?;
+        let base = envelope["input"]["revision"].as_str().ok_or(BAD)?;
+        ctx.meter(t, 2).await?;
+        // Do not permit the Wasm module to observe a row that its caller
+        // cannot write. Row and ACL are locked for the bounded computation.
+        let item = Item::load(t, &ctx, &self.table, id).await?;
+        if item.owner != ctx.actor
+            && (table.share != Sharing::Write
+                || !item.writers.contains(&ctx.member)
+                || !item.readers.contains(&ctx.member))
+        {
+            return Err(DENY);
+        }
+        let (rev, mut projection) = item.fetch(t, &ctx).await?;
+        if projection.is_null() {
+            return Err(DENY);
+        }
+        let current = revision(id, rev, item.acl);
+        let conflict = current != base;
+        if conflict {
+            // Check an opaque base against recent versions and the current
+            // grant revision. Missing history must cause a deliberate reload.
+            let bases = t
+                .query(
+                    "SELECT change_id FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND k=$3
+                 AND digest IS NOT NULL ORDER BY change_id DESC LIMIT 64",
+                    &[&item.owner, &ctx.app, &item.ledger],
+                )
+                .await?;
+            if !bases
+                .iter()
+                .any(|row| revision(id, row.get(0), item.acl) == base)
+            {
+                return Err(Fault(409, "WRITE_CONFLICT"));
+            }
+        }
+        projection
+            .as_object_mut()
+            .ok_or(BAD)?
+            .retain(|field, _| self.fields.contains(field));
+        envelope["state"] = json!({"current":projection,"revision":current,"conflict":conflict});
+        let (patch, fuel) = crate::functions::execute_merge(manifest, action, envelope).await?;
+        if patch
+            .as_object()
+            .is_none_or(|o| o.is_empty() || o.keys().any(|key| !self.fields.contains(key)))
+        {
+            return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+        }
+        table.validate(&patch, false, false)?;
+        let valid = t
+            .query_opt(
+                "SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND NOT revoked
+             AND (until_time IS NULL OR until_time>clock_timestamp()) FOR SHARE",
+                &[&app, &bound["digest"].as_str().ok_or(BAD)?],
+            )
+            .await?;
+        if valid.is_none() {
+            return Err(Fault(409, "UPDATE_REQUIRED"));
+        }
+        // Re-check the revision through exactly the same path as an ordinary
+        // update. Grant changes, quota failure and traps roll back together.
+        let saved = change(
+            t,
+            &ctx,
+            &Change::Update {
+                table: self.table.clone(),
+                id,
+                revision: Some(current),
+                overwrite: false,
+                values: patch,
+            },
+        )
+        .await?;
+        Ok((saved, fuel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn merge_is_restricted_to_published_visible_columns() {
+        let manifest: Value =
+            serde_json::from_slice(include_bytes!("../../../examples/tandem/manifest.json"))
+                .unwrap();
+        let database = &manifest["resources"][0];
+        let action = &manifest["actions"][0];
+        let mut spec = Merge {
+            resource: "itinerary".into(),
+            table: "routes".into(),
+            fields: vec!["steps".into()],
+        };
+        assert!(spec.validate(database, action).is_ok());
+        for (key, value) in [
+            ("location", json!("local")),
+            ("encrypted", json!(true)),
+            ("classification", json!("private")),
+            ("access", json!("function")),
+        ] {
+            let mut db = database.clone();
+            db[key] = value;
+            assert!(spec.validate(&db, action).is_err());
+        }
+        for (key, value) in [
+            ("sideEffect", json!("payment")),
+            ("risk", json!("low")),
+            ("output", json!({"memo":"string"})),
+        ] {
+            let mut altered = action.clone();
+            altered[key] = value;
+            assert!(spec.validate(database, &altered).is_err());
+        }
+        for fields in [
+            vec![],
+            vec!["memo".into()],
+            vec!["unknown".into()],
+            vec!["steps".into(), "steps".into()],
+        ] {
+            spec.fields = fields;
+            assert!(spec.validate(database, action).is_err());
+        }
+    }
+}

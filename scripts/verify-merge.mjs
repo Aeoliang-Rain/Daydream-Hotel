@@ -39,6 +39,7 @@ export async function verifyMerge(lock, io) {
     merge,
     workflowId,
     runs,
+    devWorkflowId,
     desktopWorkflowId,
     desktopRuns,
   } = lock;
@@ -79,15 +80,27 @@ export async function verifyMerge(lock, io) {
       found = true;
     } else assert(!rights.some(Boolean));
   }
-  assert(found && positive(desktopWorkflowId) && workflowId !== desktopWorkflowId);
+  assert(
+    found &&
+      positive(desktopWorkflowId) &&
+      positive(devWorkflowId) &&
+      new Set([devWorkflowId, workflowId, desktopWorkflowId]).size === 3,
+  );
   assert(
     runs.length === 2 &&
-      desktopRuns.length === 2 &&
-      new Set([...runs, ...desktopRuns].map((r) => r.id)).size === 4,
+      desktopRuns.length === 1 &&
+      new Set([...runs, ...desktopRuns].map((r) => r.id)).size === 3,
   );
-  for (const [suite, wid, path, required] of [
-    [runs, workflowId, ".github/workflows/ci.yml", ["full"]],
-    [desktopRuns, desktopWorkflowId, ".github/workflows/desktop-ci.yml", ["windows", "android"]],
+  for (const [run, wid, path, required, candidateRun] of [
+    [runs[0], devWorkflowId, ".github/workflows/dev.yml", ["dev"], false],
+    [runs[1], workflowId, ".github/workflows/ci.yml", ["full"], true],
+    [
+      desktopRuns[0],
+      desktopWorkflowId,
+      ".github/workflows/desktop-ci.yml",
+      ["windows", "android"],
+      true,
+    ],
   ]) {
     const definition = await io.get(`contents/${path}?ref=${head}`);
     const candidate = await io.get(`contents/${path}?ref=${merge}`);
@@ -98,51 +111,50 @@ export async function verifyMerge(lock, io) {
         definition.sha === candidate.sha,
       "Workflow changed in merge tree",
     );
-    for (const [i, { id, attempt, workflowSha }] of suite.entries()) {
-      const event = i ? "pull_request" : "push";
-      const ref = i ? `refs/pull/${number}/merge` : "refs/heads/dev";
-      const target = i ? merge : head;
-      assert.equal(workflowSha, target);
-      assert(positive(id) && positive(attempt) && oid(workflowSha));
-      const r = await io.get(`actions/runs/${id}`);
+    const { id, attempt, workflowSha } = run;
+    const event = candidateRun ? "pull_request" : "push";
+    const ref = candidateRun ? `refs/pull/${number}/merge` : "refs/heads/dev";
+    const target = candidateRun ? merge : head;
+    assert.equal(workflowSha, target);
+    assert(positive(id) && positive(attempt) && oid(workflowSha));
+    const r = await io.get(`actions/runs/${id}`);
+    assert(
+      r.id === id &&
+        r.run_attempt === attempt &&
+        r.repository.id === newRepoId &&
+        r.head_repository.id === newRepoId &&
+        r.event === event &&
+        r.head_branch === "dev" &&
+        r.workflow_id === wid &&
+        r.path === path &&
+        r.status === "completed" &&
+        r.conclusion === "success",
+    );
+    // Pull request runs can report the branch head in run metadata.
+    assert(r.head_sha === head || (candidateRun && r.head_sha === merge));
+    if (candidateRun)
       assert(
-        r.id === id &&
-          r.run_attempt === attempt &&
-          r.repository.id === newRepoId &&
-          r.head_repository.id === newRepoId &&
-          r.event === event &&
-          r.head_branch === "dev" &&
-          r.workflow_id === wid &&
-          r.path === path &&
-          r.status === "completed" &&
-          r.conclusion === "success",
+        r.pull_requests.some(
+          (p) => p.number === number && p.head.sha === head && p.base.sha === base,
+        ),
       );
-      // Pull request runs can report the branch head in run metadata.
-      assert(r.head_sha === head || (i === 1 && r.head_sha === merge));
-      if (i)
-        assert(
-          r.pull_requests.some(
-            (p) => p.number === number && p.head.sha === head && p.base.sha === base,
-          ),
-        );
-      const jobs = await pages(io, `actions/runs/${id}/attempts/${attempt}/jobs`);
-      for (const name of required) {
-        const candidates = jobs.filter((j) => j.name === name);
-        assert.equal(candidates.length, 1);
-        const [job] = candidates;
-        assert(job.status === "completed" && job.conclusion === "success" && job.run_id === id);
-        const proof = await io.receipt(job.id, id, attempt);
-        assert(
-          proof.run_id === String(id) &&
-            proof.run_attempt === String(attempt) &&
-            proof.job === name &&
-            proof.head === target &&
-            proof.event === event &&
-            proof.ref === ref &&
-            proof.workflow === `${repo}/${path}@${ref}` &&
-            proof.sha === workflowSha,
-        );
-      }
+    const jobs = await pages(io, `actions/runs/${id}/attempts/${attempt}/jobs`);
+    for (const name of required) {
+      const candidates = jobs.filter((j) => j.name === name);
+      assert.equal(candidates.length, 1);
+      const [job] = candidates;
+      assert(job.status === "completed" && job.conclusion === "success" && job.run_id === id);
+      const proof = await io.receipt(job.id, id, attempt);
+      assert(
+        proof.run_id === String(id) &&
+          proof.run_attempt === String(attempt) &&
+          proof.job === name &&
+          proof.head === target &&
+          proof.event === event &&
+          proof.ref === ref &&
+          proof.workflow === `${repo}/${path}@${ref}` &&
+          proof.sha === workflowSha,
+      );
     }
   }
   await current();

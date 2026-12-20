@@ -2550,10 +2550,23 @@ async function testPostgresSuite(workRoot, signing, demo) {
     );
     assert.equal(verifiedPackage.version, "1.0.0");
   } finally {
-    await mock?.close().catch(() => {});
-    await handle?.close().catch(() => {});
     try {
-      await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+      try {
+        await mock?.close();
+      } finally {
+        await handle?.close();
+      }
+      // The pool can resolve end() before PostgreSQL finishes disconnecting
+      // the last idle backend. Never terminate an active client during teardown.
+      for (let n = 0; n < 50; n++) {
+        const active = await admin.query(
+          "SELECT 1 FROM pg_stat_activity WHERE datname=$1 LIMIT 1",
+          [dbName],
+        );
+        if (!active.rowCount) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`);
     } finally {
       await admin.end();
     }

@@ -1,0 +1,174 @@
+@container studio (min-width: 312px) and (max-width: 570px) {
+  .studioLab .studioControls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.studioLab pre,
+.studioCanvas p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.studioLab pre {
+  font: var(--fontSizeBase200) / var(--lineHeightBase300) var(--fontFamilyMonospace);
+}
+.studioScroll {
+  overflow: auto;
+  max-height: min(70vh, 780px);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusXLarge);
+  background: var(--colorNeutralBackground3);
+}
+.studioCanvas {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  box-sizing: border-box;
+  background: var(--colorNeutralBackground1);
+  margin-inline: auto;
+}
+.studioCanvas[data-type="touch"] button {
+  min-height: 44px;
+}
+.studioCanvas .studioCapsule {
+  position: absolute;
+  z-index: 3;
+  inset-block-start: 12px;
+  inset-inline-end: 12px;
+  border-radius: var(--borderRadiusCircular);
+  width: 72px;
+  min-width: 0;
+  min-height: 44px;
+}
+.studioEvents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+}
+.studioEvents li {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 16px;
+  padding-block: 8px;
+  border-block-end: 1px solid var(--colorNeutralStroke2);
+}
+
+.studioCanvas .studioBody {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 76px 20px 20px;
+  scroll-padding-block: 76px 20px;
+}
+.studioCanvas .studioBody [hidden] {
+  display: none;
+}
+.studioCanvas[data-type="touch"] .studioCapsule {
+  min-height: 48px;
+}
+.studioCanvas[data-notch="true"] .studioCapsule {
+  inset-block-start: 48px;
+}
+.studioCanvas[data-notch="true"] .studioBody {
+  padding-block-start: 112px;
+  scroll-padding-block-start: 112px;
+}
+.studioCanvas[data-gesture="true"] .studioBody {
+  padding-block-end: 40px;
+  scroll-padding-block-end: 40px;
+}
+.studioCanvas[data-notch="true"]:before,
+.studioCanvas[data-gesture="true"]:after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: var(--colorNeutralForeground1);
+  border-radius: var(--borderRadiusCircular);
+}
+.studioCanvas[data-notch="true"]:before {
+  top: 7px;
+  width: 84px;
+  height: 20px;
+}
+.studioCanvas[data-gesture="true"]:after {
+  bottom: 6px;
+  width: 106px;
+  height: 5px;
+}
+.studioCanvas[data-width="240"] {
+  width: 240px;
+}
+.studioCanvas[data-width="320"] {
+  width: 320px;
+}
+.studioCanvas[data-width="390"] {
+  width: 390px;
+}
+.studioCanvas[data-width="480"] {
+  width: 480px;
+}
+.studioCanvas[data-width="540"] {
+  width: 540px;
+}
+.studioCanvas[data-width="720"] {
+  width: 720px;
+}
+.studioCanvas[data-width="740"] {
+  width: 740px;
+}
+.studioCanvas[data-width="840"] {
+  width: 840px;
+}
+.studioCanvas[data-width="940"] {
+  width: 940px;
+}
+.studioCanvas[data-width="1024"] {
+  width: 1024px;
+}
+.studioCanvas[data-width="1280"] {
+  width: 1280px;
+}
+.studioCanvas[data-width="1440"] {
+  width: 1440px;
+}
+.studioCanvas[data-height="240"] {
+  height: 240px;
+}
+.studioCanvas[data-height="320"] {
+  height: 320px;
+}
+.studioCanvas[data-height="390"] {
+  height: 390px;
+}
+.studioCanvas[data-height="480"] {
+  height: 480px;
+}
+.studioCanvas[data-height="540"] {
+  height: 540px;
+}
+.studioCanvas[data-height="720"] {
+  height: 720px;
+}
+.studioCanvas[data-height="740"] {
+  height: 740px;
+}
+.studioCanvas[data-height="840"] {
+  height: 840px;
+}
+.studioCanvas[data-height="940"] {
+  height: 940px;
+}
+.studioCanvas[data-height="1024"] {
+  height: 1024px;
+}
+.studioCanvas[data-height="1280"] {
+  height: 1280px;
+}
+.studioCanvas[data-height="1440"] {
+  height: 1440px;
+}

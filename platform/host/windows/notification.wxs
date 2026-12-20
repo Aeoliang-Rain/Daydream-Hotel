@@ -1,0 +1,15 @@
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="DaydreamNotification" Guid="*" Win64="yes" NeverOverwrite="yes">
+        <RegistryKey Root="HKLM" Key="Software\Classes\@SCHEME@">
+          <RegistryValue Type="string" Name="URL Protocol" Value=""/>
+          <RegistryValue Type="string" Value="URL:Daydream Hotel"/>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" KeyPath="yes" Value="&quot;[INSTALLDIR]@BINARY@.exe&quot; --notification &quot;%1&quot;"/>
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

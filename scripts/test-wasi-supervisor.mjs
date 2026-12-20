@@ -2406,9 +2406,17 @@ export async function fixture() {
   const pin = { kid, publicKeyBase64: raw.toString("base64"), sha256Fingerprint: digest(raw) };
   const trust = { roots: [pin], instanceId, endorsements: [] };
   const server = signer({ key: privateKey, token, kid, instanceId });
-  assert(offset < 934);
-  server.listen(testPort(offset++), "127.0.0.1");
-  await once(server, "listening");
+  for (;;) {
+    assert(offset < 934);
+    const port = testPort(offset++);
+    server.listen(port, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      break;
+    } catch (error) {
+      if (error.code !== "EADDRINUSE" || !port || offset >= 934) throw error;
+    }
+  }
   const service = new SigningService(`http://127.0.0.1:${server.address().port}`, token, pin);
   const close = () => {
     server.close();

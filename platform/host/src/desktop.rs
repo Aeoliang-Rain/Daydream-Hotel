@@ -1,0 +1,526 @@
+//! One coordinator per product, release channel and interactive Windows session.
+//! Accounts never share a listener, Edge user-data directory or activation ticket.
+use super::*;
+use std::{
+    collections::BTreeMap,
+    io,
+    path::Path,
+    process::{Child, Command},
+    sync::{Mutex as SyncMutex, OnceLock},
+};
+use tokio::{sync::mpsc, task::JoinHandle};
+use uuid::Uuid;
+#[cfg(test)]
+mod tests;
+mod tray;
+enum Event {
+    Manager,
+    Open(String),
+    Shortcut(String),
+    Quit,
+}
+static TX: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
+static STATUS: SyncMutex<BTreeMap<String, &'static str>> = SyncMutex::new(BTreeMap::new());
+static SHORTCUTS: SyncMutex<BTreeMap<u16, String>> = SyncMutex::new(BTreeMap::new());
+fn send(msg: Event) -> bool {
+    TX.get().is_some_and(|t| t.try_send(msg).is_ok())
+}
+pub(super) fn running() -> bool {
+    TX.get().is_some_and(|tx| !tx.is_closed())
+}
+pub(super) fn open(target: String) -> bool {
+    send(Event::Open(target))
+}
+pub(super) fn describe(out: &mut Value) {
+    if running() {
+        out["desktop"] = json!(true);
+        out["windows"] = json!(*STATUS.lock().unwrap())
+    }
+}
+pub(super) fn take_shortcut(port: u16) -> Option<String> {
+    SHORTCUTS.lock().ok()?.remove(&port)
+}
+fn allowed(c: &Connection) -> bool {
+    c.binding.policy.background
+        && c.binding.owner.is_some()
+        && c.session.is_some()
+        && !c.disconnected
+}
+struct Window {
+    local: Shared,
+    server: JoinHandle<io::Result<()>>,
+    visible: Option<Child>,
+    profile: Option<String>,
+    scratch: Option<PathBuf>,
+    background: Option<reminders::Background>,
+    manager: bool,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.server.abort();
+        if !self.visible() {
+            self.cleanup();
+        }
+        take_shortcut(self.local.port);
+    }
+}
+fn ticket_headers(s: &Local) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "origin",
+        HeaderValue::from_str(&format!("http://127.0.0.1:{}", s.port)).unwrap(),
+    );
+    h.insert(
+        "x-native-session",
+        HeaderValue::from_str(&s.access.lock().unwrap().ticket).unwrap(),
+    );
+    h
+}
+impl Window {
+    async fn new(
+        dir: &Path,
+        product: &str,
+        profile: Option<String>,
+        manager: bool,
+    ) -> io::Result<Self> {
+        let (_, local, server) = listener(dir.join("web"), product.to_owned()).await?;
+        Ok(Self {
+            local,
+            server: tokio::spawn(server),
+            visible: None,
+            scratch: None,
+            background: None,
+            profile,
+            manager,
+        })
+    }
+    async fn auto(&self) -> bool {
+        let Some(profile) = self.profile.as_deref() else {
+            return false;
+        };
+        let h = ticket_headers(&self.local);
+        let Ok(Json(info)) = profiles::handle(
+            State(self.local.clone()),
+            h.clone(),
+            Json(json!({"action":"select","target":profile})),
+        )
+        .await
+        else {
+            return false;
+        };
+        if info["signed"] != true {
+            return false;
+        }
+        // Re-read all retention policy from the encrypted record; settings may
+        // have changed between the initial list and this session's admission.
+        if !self
+            .local
+            .connection
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.binding.can_auto_start())
+        {
+            return false;
+        }
+        let reply = call(
+            State(self.local.clone()),
+            h,
+            Json(json!({"command":"me","data":{}})),
+        )
+        .await;
+        reply.is_ok_and(|r| r.status().is_success())
+            && self
+                .local
+                .connection
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(allowed)
+    }
+    fn cleanup(&mut self) {
+        let Some(dir) = self.scratch.take() else {
+            return;
+        };
+        // Only a freshly created ephemeral Edge profile is eligible. Never
+        // follow a replacement link, walk a parent or remove shared profiles.
+        let Some(parent) = dir.parent() else { return };
+        if parent != std::env::temp_dir()
+            || !dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("daydream-"))
+                .is_some_and(|s| Uuid::parse_str(s).is_ok())
+        {
+            return;
+        }
+        let Ok(meta) = dir.symlink_metadata() else {
+            return;
+        };
+        use std::os::windows::fs::MetadataExt;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    fn update_profile(&mut self) {
+        if let Ok(lock) = self.local.connection.try_lock() {
+            if let Some(c) = lock.as_ref() {
+                self.profile = c.binding.profile_id().map(str::to_owned);
+            } else if self.local.access.lock().unwrap().initial == "new" {
+                self.profile = None;
+            }
+        }
+    }
+    fn visible(&mut self) -> bool {
+        self.visible
+            .as_mut()
+            .is_some_and(|p| matches!(p.try_wait(), Ok(None)))
+    }
+    async fn show(&mut self, edge: &Path, initial: &str, shortcut: Option<&str>) -> io::Result<()> {
+        if self.visible() {
+            if let Some(t) = shortcut {
+                SHORTCUTS
+                    .lock()
+                    .unwrap()
+                    .insert(self.local.port, t.to_owned());
+            }
+            tray::window(self.visible.as_ref().unwrap().id(), false);
+            return Ok(());
+        }
+        let signed = {
+            let mut state = self.local.connection.lock().await;
+            if let Some(c) = state.as_mut() {
+                c.automation.start_views();
+            }
+            state
+                .as_ref()
+                .is_some_and(|c| c.binding.owner.is_some() && c.session.is_some())
+        };
+        let boot = rotate(&self.local, if signed { "live" } else { initial });
+        let mut url = format!("http://127.0.0.1:{}/#native={boot}", self.local.port);
+        if let Some(target) = shortcut {
+            if !shortcut::valid_target(target) {
+                return Err(io::Error::other("Invalid launcher"));
+            }
+            url.push_str("&open=");
+            url.push_str(target);
+        }
+        let profile = std::env::temp_dir().join(format!("daydream-{}", Uuid::new_v4()));
+        self.cleanup();
+        std::fs::create_dir(&profile)?;
+        self.scratch = Some(profile.clone());
+        let child = Command::new(edge)
+            .arg(format!("--app={url}"))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--inprivate")
+            .arg("--disable-background-mode")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .spawn()?;
+        self.background.take();
+        self.visible = Some(child);
+        Ok(())
+    }
+    async fn hide(&mut self) -> bool {
+        self.visible = None;
+        self.cleanup();
+        // No previous browser session may address an account running headless.
+        rotate(&self.local, "new");
+        take_shortcut(self.local.port);
+        let mut lock = self.local.connection.lock().await;
+        let Some(c) = lock.as_mut() else { return false };
+        if !allowed(c) {
+            return false;
+        }
+        c.privacy = None;
+        c.automation.end_views();
+        self.background = reminders::background(&self.local, c);
+        true
+    }
+    async fn release(&mut self) {
+        self.background.take();
+        rotate(&self.local, "new");
+        let mut lock = self.local.connection.lock().await;
+        if let Some(c) = lock.take() {
+            let _ = profiles::release(&c, &self.local.product, false).await;
+        }
+    }
+}
+struct Coordinator {
+    dir: PathBuf,
+    product: String,
+    title: String,
+    edge: PathBuf,
+    windows: Vec<Window>,
+}
+impl Coordinator {
+    fn refresh(&mut self) {
+        let mut state = BTreeMap::new();
+        for w in &mut self.windows {
+            let activated = w.local.access.lock().unwrap().boot.is_none();
+            if w.visible.is_some() && activated {
+                w.update_profile()
+            }
+            if let Some(key) = &w.profile {
+                state.insert(
+                    key.clone(),
+                    if w.visible.is_some() {
+                        "open"
+                    } else {
+                        "background"
+                    },
+                );
+            }
+        }
+        *STATUS.lock().unwrap() = state;
+    }
+    async fn show(&mut self, event: Event) -> io::Result<()> {
+        self.refresh();
+        let (manager, profile, initial, target) = match event {
+            Event::Manager => (true, None, "manager".to_owned(), None),
+            Event::Open(id) if id.is_empty() => (false, None, "new".to_owned(), None),
+            Event::Open(id) => (false, Some(id.clone()), id, None),
+            Event::Shortcut(t) => {
+                let book = profiles::desktop_list(&self.product)
+                    .await
+                    .unwrap_or_default();
+                let profile = shortcut_account(&book, &t);
+                (
+                    false,
+                    profile.clone(),
+                    profile.unwrap_or_else(|| "restore".into()),
+                    Some(t),
+                )
+            }
+            Event::Quit => return Ok(()),
+        };
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| (manager && w.manager) || profile.is_some() && w.profile == profile)
+        {
+            return w.show(&self.edge, &initial, target.as_deref()).await;
+        }
+        if self.windows.len() >= 64 {
+            return Err(io::Error::other("Account limit"));
+        }
+        let mut w = Window::new(&self.dir, &self.product, profile, manager).await?;
+        w.show(&self.edge, &initial, target.as_deref()).await?;
+        self.windows.push(w);
+        Ok(())
+    }
+    async fn initial(&mut self, target: Option<String>) -> io::Result<()> {
+        let book = profiles::desktop_list(&self.product)
+            .await
+            .unwrap_or_default();
+        if let Some(t) = target {
+            self.show(Event::Shortcut(t)).await?
+        } else {
+            let primary = rows(&book)
+                .iter()
+                .find(|p| p["default"] == true)
+                .and_then(|p| p["id"].as_str())
+                .map(str::to_owned);
+            let mut w = Window::new(&self.dir, &self.product, primary, false).await?;
+            w.show(&self.edge, "restore", None).await?;
+            self.windows.push(w);
+        }
+        let mut pending = tokio::task::JoinSet::new();
+        for p in rows(&book) {
+            if p["policy"]["auto"] != true
+                || p["policy"]["keepOnline"] != true
+                || p["saved"] != true
+            {
+                continue;
+            }
+            let Some(id) = p["id"].as_str() else { continue };
+            if self
+                .windows
+                .iter()
+                .any(|w| w.profile.as_deref() == Some(id))
+            {
+                continue;
+            }
+            if self.windows.len() + pending.len() >= 63 {
+                break;
+            }
+            let Ok(mut w) = Window::new(&self.dir, &self.product, Some(id.into()), false).await
+            else {
+                continue;
+            };
+            pending.spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(8), w.auto())
+                    .await
+                    .unwrap_or(false)
+                {
+                    if let Some(c) = w.local.connection.lock().await.as_mut() {
+                        c.automation.end_views();
+                        w.background = reminders::background(&w.local, c);
+                    }
+                    Some(w)
+                } else {
+                    None
+                }
+            });
+        }
+        while let Some(result) = pending.join_next().await {
+            if let Ok(Some(w)) = result {
+                self.windows.push(w)
+            }
+        }
+        Ok(())
+    }
+    async fn end_last(&self) -> bool {
+        let pref = profiles::desktop_list(&self.product)
+            .await
+            .unwrap_or_default();
+        match pref["exit"].as_str() {
+            Some("stay") => false,
+            Some("quit") => true,
+            _ => {
+                let title = self.title.clone();
+                let (stay, remember) = tokio::task::spawn_blocking(move || tray::ask(&title))
+                    .await
+                    .unwrap_or((false, false));
+                if remember {
+                    let _ = profiles::exit_setting(
+                        &self.product,
+                        if stay { "stay" } else { "quit" }.to_owned(),
+                    )
+                    .await;
+                }
+                !stay
+            }
+        }
+    }
+    async fn tick(&mut self) -> bool {
+        let mut closed = false;
+        for i in (0..self.windows.len()).rev() {
+            let w = &mut self.windows[i];
+            if w.visible.is_some() && !w.visible() {
+                closed = true;
+                if !w.hide().await {
+                    let mut retired = self.windows.remove(i);
+                    // Wait for borrowed credentials to be released even if
+                    // this was the final window and the service exits now.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), retired.release()).await;
+                }
+            }
+        }
+        self.refresh();
+        closed && self.windows.iter().all(|w| w.visible.is_none()) && self.end_last().await
+    }
+}
+fn rows(book: &Value) -> &[Value] {
+    book["profiles"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+fn shortcut_account(book: &Value, target: &str) -> Option<String> {
+    if !shortcut::valid_target(target) {
+        return None;
+    }
+    let (_, wanted) = target.split_once('.')?;
+    rows(book).iter().find_map(|p| {
+        let user = p["user"].as_str()?.parse().ok()?;
+        (shortcut::tag(p["instance"].as_str()?, user) == wanted)
+            .then(|| p["id"].as_str().map(str::to_owned))
+            .flatten()
+    })
+}
+pub async fn run(dir: PathBuf, product: String, target: Option<String>) -> io::Result<()> {
+    use std::fs::{OpenOptions, create_dir_all};
+    let channel = preferences::channel().map_err(|_| io::Error::other("Invalid build metadata"))?;
+    let base = preferences::root()
+        .map_err(|_| io::Error::other("No user directory"))?
+        .join("desktop")
+        .join(channel)
+        .join(&product);
+    create_dir_all(&base)?;
+    let name = format!("Daydream.Hotel.Desktop.{channel}.{product}");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join("running"))?;
+    if let Err(e) = lock.try_lock() {
+        for _ in 0..24 {
+            if tray::signal(&name, target.as_deref()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        return Err(e.into());
+    }
+    let title = match product.as_str() {
+        "traveler" => "白日梦酒店",
+        "studio" => "造梦空间",
+        "admin" => "白日梦酒店后台",
+        _ => return Err(io::Error::other("Unknown client")),
+    };
+    let title = format!(
+        "{title}{}",
+        if channel == "preview" {
+            " · 预览"
+        } else {
+            ""
+        }
+    );
+    let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|p| PathBuf::from(p).join("Microsoft/Edge/Application/msedge.exe"))
+        .find(|p| p.is_file())
+        .ok_or_else(|| io::Error::other("Microsoft Edge required"))?;
+    let (tx, mut rx) = mpsc::channel(32);
+    TX.set(tx)
+        .map_err(|_| io::Error::other("Desktop already started"))?;
+    let _tray = tray::spawn(name, title.clone(), &dir)?;
+    let mut manager = Coordinator {
+        dir,
+        product,
+        title,
+        edge,
+        windows: Vec::new(),
+    };
+    manager.initial(target).await?;
+    let mut poll = tokio::time::interval(Duration::from_millis(250));
+    let mut exiting: Option<std::time::Instant> = None;
+    loop {
+        tokio::select! {
+          event=rx.recv()=>{
+             match event{
+               Some(Event::Quit)|None=>{
+                  for w in &mut manager.windows{
+                     if w.visible(){tray::window(w.visible.as_ref().unwrap().id(),true)}
+                  }
+                  exiting=Some(std::time::Instant::now());
+               },
+               Some(event)=>{if exiting.is_none(){let _=manager.show(event).await;}}
+             }
+          }
+          _=poll.tick()=>{
+             if let Some(start)=exiting{
+                if !manager.windows.iter_mut().any(|w|w.visible()){break}
+                // The browser can veto WM_CLOSE for unsaved changes.
+                if start.elapsed()>=Duration::from_secs(4){exiting=None}
+             }
+             if exiting.is_none() && manager.tick().await{break}
+          }
+        }
+    }
+    let mut shutdown = tokio::task::JoinSet::new();
+    for mut w in manager.windows {
+        shutdown.spawn(async move {
+            w.release().await;
+        });
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        while shutdown.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}

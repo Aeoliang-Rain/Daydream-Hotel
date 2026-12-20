@@ -4,6 +4,10 @@ CREATE TABLE IF NOT EXISTS hotel_instance(
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  id uuid NOT NULL UNIQUE, epoch bigint NOT NULL DEFAULT 1, schema_version int NOT NULL DEFAULT 1
 );
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external','internal']::text[];
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_days integer NOT NULL DEFAULT 7 CHECK(offline_days BETWEEN -1 AND 3650);
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS traveler(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), subject text UNIQUE NOT NULL, name text NOT NULL,
  enabled boolean NOT NULL DEFAULT true, operator boolean NOT NULL DEFAULT false,
@@ -54,6 +58,12 @@ CREATE TABLE IF NOT EXISTS grants_v2(
  traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, cap text NOT NULL,
  PRIMARY KEY(traveler_id,dream_id,cap)
 );
+CREATE TABLE IF NOT EXISTS program_grant(
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream,
+ package text NOT NULL, cap text NOT NULL, granted timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(traveler_id,dream_id,package,cap),
+ FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
+);
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS signature bytea;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS claimed timestamptz;
 CREATE INDEX IF NOT EXISTS next_job ON build_job(created) WHERE status IN ('queued','building');
@@ -66,4 +76,274 @@ CREATE TABLE IF NOT EXISTS restore_review (
  actor uuid PRIMARY KEY REFERENCES traveler ON DELETE CASCADE,
  token_hash text NOT NULL, plan_hash text NOT NULL, expires timestamptz NOT NULL
 );
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS policy_revision bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS app_member(
+ dream uuid NOT NULL REFERENCES dream, account uuid NOT NULL REFERENCES traveler,
+ member uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(), PRIMARY KEY (dream,account)
+);
+INSERT INTO app_member(dream,account) SELECT dream_id,traveler_id FROM activity ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS sdk_policy(
+ dream uuid REFERENCES dream, cap text NOT NULL, mode text NOT NULL CHECK(mode IN ('disabled','specified','approval','open')),
+ rules jsonb NOT NULL, UNIQUE NULLS NOT DISTINCT (dream,cap)
+);
+CREATE TABLE IF NOT EXISTS sdk_access(
+ cap text NOT NULL, target uuid NOT NULL, status text NOT NULL CHECK(status IN ('specified','pending','approved','rejected','revoked')),
+ reason text NOT NULL, actor uuid NOT NULL REFERENCES traveler, changed timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(cap,target)
+);
+CREATE TABLE IF NOT EXISTS sdk_membership(
+ dream uuid REFERENCES dream, person uuid NOT NULL, roles uuid[] NOT NULL, groups uuid[] NOT NULL,
+ UNIQUE NULLS NOT DISTINCT (dream,person)
+);
+CREATE TABLE IF NOT EXISTS record_limits(
+ scope text NOT NULL CHECK(scope IN ('person','dream','member')), target uuid,
+ bytes bigint NOT NULL CHECK(bytes>=0), item int NOT NULL CHECK(item BETWEEN 0 AND 65536),
+ UNIQUE NULLS NOT DISTINCT(scope,target)
+);
+CREATE TABLE IF NOT EXISTS live_record_size(
+ traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
+ k text NOT NULL, bytes int NOT NULL, PRIMARY KEY(traveler_id,dream_id,k)
+);
+CREATE INDEX IF NOT EXISTS size_by_dream ON live_record_size(dream_id,traveler_id) INCLUDE(bytes);
+CREATE OR REPLACE FUNCTION update_live_record_size() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.digest IS NULL THEN
+   DELETE FROM live_record_size WHERE traveler_id=NEW.traveler_id AND dream_id=NEW.dream_id AND k=NEW.k;
+ ELSE
+   INSERT INTO live_record_size SELECT NEW.traveler_id,NEW.dream_id,NEW.k,octet_length(payload) FROM record_blob WHERE digest=NEW.digest
+   ON CONFLICT(traveler_id,dream_id,k) DO UPDATE SET bytes=excluded.bytes;
+ END IF;
+ RETURN NEW;
+END
+$$;
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='journal'::regclass AND tgname='journal_sizes') THEN
+   LOCK journal IN SHARE ROW EXCLUSIVE MODE;
+   INSERT INTO live_record_size SELECT traveler_id,dream_id,k,octet_length(payload)
+    FROM (SELECT DISTINCT ON (traveler_id,dream_id,k) traveler_id,dream_id,k,digest FROM journal
+    ORDER BY traveler_id,dream_id,k,change_id DESC) j JOIN record_blob USING(digest);
+   CREATE TRIGGER journal_sizes AFTER INSERT ON journal FOR EACH ROW EXECUTE FUNCTION update_live_record_size();
+ END IF;
+END
+$$;
+-- File headers and chunks are immutable once committed. A journal entry
+-- controls visibility and reuses the record recovery checkpoint boundary.
+CREATE TABLE IF NOT EXISTS attachment(
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
+ request_id uuid NOT NULL, ledger_key text GENERATED ALWAYS AS ('@file/' || id::text) STORED,
+ bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 1073741824), kind text NOT NULL, name text NOT NULL,
+ record_key text, epoch bigint NOT NULL, expected text NOT NULL,
+ created timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL DEFAULT now()+interval '24 hours',
+ committed timestamptz, cancelled boolean NOT NULL DEFAULT false, UNIQUE(traveler_id,dream_id,request_id)
+);
+CREATE INDEX IF NOT EXISTS attachment_billing ON attachment(dream_id,traveler_id,expires) WHERE committed IS NULL AND NOT cancelled;
+CREATE UNIQUE INDEX IF NOT EXISTS attachment_by_key ON attachment(ledger_key);
+CREATE TABLE IF NOT EXISTS attachment_chunk(
+ file_id uuid REFERENCES attachment, part int NOT NULL CHECK(part BETWEEN -1 AND 2047),
+ hash text NOT NULL, object_key text NOT NULL, bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 524288),
+ PRIMARY KEY(file_id,part)
+);
+CREATE INDEX IF NOT EXISTS chunk_refs ON attachment_chunk(object_key);
+CREATE TABLE IF NOT EXISTS upload_consent(
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, request_id uuid,
+ expires timestamptz NOT NULL DEFAULT now()+interval '1 hour', PRIMARY KEY(traveler_id,dream_id,request_id)
+);
+CREATE OR REPLACE VIEW visible_attachment AS
+ SELECT a.* FROM attachment a JOIN live_record_size l ON l.traveler_id=a.traveler_id
+  AND l.dream_id=a.dream_id AND l.k=a.ledger_key WHERE a.committed IS NOT NULL;
+CREATE OR REPLACE VIEW billed_size AS
+ SELECT traveler_id,dream_id,bytes FROM live_record_size WHERE k NOT LIKE '@file/%'
+ UNION ALL SELECT traveler_id,dream_id,bytes FROM visible_attachment
+ UNION ALL SELECT traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL
+  AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance);
+-- A new generation prevents a late S3 DELETE from affecting reuploads.
+CREATE TABLE IF NOT EXISTS chunk_generation(
+ base_key text PRIMARY KEY CHECK(length(base_key)=64), nonce uuid NOT NULL
+);
+CREATE TABLE IF NOT EXISTS removal_review(
+ actor uuid PRIMARY KEY REFERENCES traveler, token_hash text NOT NULL, plan_hash text NOT NULL,
+ expires timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chunk_retirement(
+ object_key text PRIMARY KEY, hash text NOT NULL, bytes int NOT NULL,
+ target text NOT NULL, batch uuid NOT NULL, actor uuid REFERENCES traveler,
+ queued timestamptz DEFAULT clock_timestamp() NOT NULL,
+ retry timestamptz DEFAULT clock_timestamp() NOT NULL, failures int NOT NULL DEFAULT 0,
+ problem text
+);
+CREATE INDEX IF NOT EXISTS removal_retry ON chunk_retirement(target,retry);
+CREATE INDEX IF NOT EXISTS checkpoint_bounds ON checkpoint(boundary);
+-- A reference survives if its journal interval contains any retained point.
+-- Conservatively keep even erased history until its last protected point expires.
+CREATE OR REPLACE VIEW attachment_protection AS
+ SELECT a.id, a.committed IS NULL AS staging, a.cancelled, a.expires, a.bytes,
+  CASE WHEN a.committed IS NULL THEN
+    CASE WHEN a.cancelled OR a.expires<=now() THEN 'expired' ELSE 'upload' END
+   WHEN l.k IS NOT NULL OR j.digest IS NOT NULL THEN 'live'
+   WHEN j.change_id IS NULL THEN 'unknown'
+   WHEN p.id IS NOT NULL THEN 'protected' ELSE 'unreferenced' END AS reason,
+  p.id AS point, p.locked, p.captured
+ FROM attachment a LEFT JOIN live_record_size l
+  ON l.traveler_id=a.traveler_id AND l.dream_id=a.dream_id AND l.k=a.ledger_key
+ LEFT JOIN LATERAL (
+   SELECT change_id,digest FROM journal WHERE traveler_id=a.traveler_id AND dream_id=a.dream_id
+   AND k=a.ledger_key ORDER BY change_id DESC LIMIT 1
+ ) j ON a.committed IS NOT NULL
+ LEFT JOIN LATERAL (
+   SELECT c.id,c.locked,c.captured FROM (
+    SELECT change_id,digest,lead(change_id) OVER (ORDER BY change_id) AS until_change
+    FROM journal WHERE traveler_id=a.traveler_id AND dream_id=a.dream_id AND k=a.ledger_key
+   ) h JOIN checkpoint c ON h.change_id<=c.boundary AND (h.until_change IS NULL OR h.until_change>c.boundary)
+   WHERE h.digest IS NOT NULL ORDER BY c.locked DESC,c.captured DESC,c.id LIMIT 1
+ ) p ON a.committed IS NOT NULL AND l.k IS NULL AND j.digest IS NULL;
+
+-- A stripe protects up to eight distinct objects. Bind parity to the scope,
+-- lengths and hashes. Data is never read from this table by clients.
+CREATE TABLE IF NOT EXISTS repair_stripe (
+  stripe text PRIMARY KEY, checksum text NOT NULL, payload bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repair_link (
+  file_id uuid REFERENCES attachment, stripe text REFERENCES repair_stripe,
+  PRIMARY KEY(file_id,stripe)
+);
+CREATE INDEX IF NOT EXISTS stripe_references ON repair_link(stripe);
+CREATE TABLE IF NOT EXISTS quarantine (
+  old_object text PRIMARY KEY, created timestamptz NOT NULL DEFAULT clock_timestamp(),
+  file_id uuid REFERENCES attachment, checksum text NOT NULL, replacement text NOT NULL
+);
+-- Restore the directory from either independent seal, never from a corrupt pointer.
+CREATE TABLE IF NOT EXISTS checkpoint_seal (
+  point uuid PRIMARY KEY, document jsonb NOT NULL, checksum text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoint_mirror (LIKE checkpoint_seal INCLUDING ALL);
+CREATE TABLE IF NOT EXISTS checkpoint_health (
+  point uuid PRIMARY KEY, checked timestamptz NOT NULL DEFAULT clock_timestamp(),
+  problem text, repaired bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS damaged_material (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  found timestamptz NOT NULL DEFAULT clock_timestamp(),
+  source text NOT NULL, label text NOT NULL, content bytea NOT NULL
+);
+-- Policy changes fence pending, building and unpublished private revisions.
+CREATE TABLE IF NOT EXISTS forge_policy(
+  instance uuid NOT NULL REFERENCES hotel_instance(id),
+  service uuid NOT NULL,
+  mode text NOT NULL DEFAULT 'request' CHECK(mode IN ('allow','deny','request')),
+  generation bigint NOT NULL DEFAULT 1,
+  PRIMARY KEY(instance,service)
+);
+CREATE TABLE IF NOT EXISTS forge_permission(
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance uuid NOT NULL, service uuid NOT NULL, generation bigint NOT NULL,
+  repository bigint NOT NULL CHECK(repository>0), dream uuid NOT NULL REFERENCES dream,
+  requested_by uuid NOT NULL REFERENCES traveler, requested timestamptz NOT NULL DEFAULT now(),
+  revision text NOT NULL, version text NOT NULL, snapshot text NOT NULL,
+  scope text CHECK(scope IN ('once','until','ongoing')),
+  expires timestamptz, decided_by uuid REFERENCES traveler, decided timestamptz,
+  status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','revoked','used')),
+  used_digest text, used_at timestamptz,
+  FOREIGN KEY (instance,service) REFERENCES forge_policy(instance,service),
+  CHECK ((scope IS NOT DISTINCT FROM 'until') = (expires IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS forge_pending ON forge_permission(instance,service,generation,dream,repository,revision) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS forge_lookup ON forge_permission(instance,service,generation,dream,repository,status,requested DESC);
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS source_guard jsonb;
+ALTER TABLE build_job ADD COLUMN IF NOT EXISTS published boolean NOT NULL DEFAULT false;
+-- Only the data manifest is an input to this builder. Preserve its exact bytes
+-- separately from the normalized public book package. Never return this via RPC.
+CREATE TABLE IF NOT EXISTS build_source(
+  job uuid PRIMARY KEY REFERENCES build_job, hash text NOT NULL,
+  content bytea NOT NULL CHECK(octet_length(content)<=786432)
+);
+DO $upgrade$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_constraint
+   WHERE conrelid='build_source'::regclass AND conname='build_source_content_check'
+   AND pg_get_constraintdef(oid) LIKE '%32768%') THEN
+   ALTER TABLE build_source DROP CONSTRAINT build_source_content_check;
+   ALTER TABLE build_source ADD CONSTRAINT build_source_content_check CHECK(octet_length(content)<=786432);
+ END IF;
+END $upgrade$;
+-- Security state is not part of a rewindable dream or traveler journal.
+ALTER TABLE traveler ADD COLUMN IF NOT EXISTS trust_revision bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS device_identity(
+  id uuid PRIMARY KEY, traveler_id uuid NOT NULL REFERENCES traveler,
+  signing bytea NOT NULL UNIQUE CHECK(octet_length(signing)=32),
+  exchange bytea NOT NULL UNIQUE CHECK(octet_length(exchange)=32),
+  state text NOT NULL CHECK(state IN ('pending','trusted','revoked')),
+  created timestamptz NOT NULL DEFAULT now(), changed timestamptz NOT NULL DEFAULT now(),
+  CHECK(signing<>exchange)
+);
+CREATE INDEX IF NOT EXISTS device_roster ON device_identity(traveler_id,state,created);
+CREATE TABLE IF NOT EXISTS device_challenge(
+  traveler_id uuid PRIMARY KEY REFERENCES traveler, nonce uuid UNIQUE NOT NULL,
+  body jsonb NOT NULL, revision bigint NOT NULL, expires timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_recovery(
+  id uuid PRIMARY KEY, traveler_id uuid NOT NULL UNIQUE REFERENCES traveler,
+  device_id uuid NOT NULL REFERENCES device_identity, revision bigint NOT NULL,
+  requested timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL
+);
+
+-- Room membership and immutable delivery metadata are distinct from the
+-- versioned ciphertext journal. A restore must never roll back device trust,
+-- consumed one-time keys, sender counters or a withdrawn consent.
+CREATE TABLE IF NOT EXISTS secure_reader (
+ dream uuid NOT NULL, package text NOT NULL, actor uuid NOT NULL REFERENCES traveler,
+ changed timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(dream,package),
+ FOREIGN KEY(dream,package) REFERENCES edition(dream_id,digest)
+);
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeExport','disabled','[]') ON CONFLICT DO NOTHING;
+INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeRead','disabled','[]') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS secure_room(
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), dream uuid NOT NULL REFERENCES dream,
+ owner uuid NOT NULL REFERENCES traveler, revision bigint NOT NULL DEFAULT 1,
+ created timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS edits bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS owned_rooms ON secure_room(owner,dream);
+CREATE TABLE IF NOT EXISTS secure_member(
+ room uuid NOT NULL REFERENCES secure_room, account uuid NOT NULL REFERENCES traveler,
+ admitted boolean NOT NULL DEFAULT false, since bigint NOT NULL DEFAULT 0,
+ PRIMARY KEY(room,account)
+);
+CREATE INDEX IF NOT EXISTS secure_memberships ON secure_member(account,room);
+CREATE TABLE IF NOT EXISTS secure_consent(
+ room uuid NOT NULL REFERENCES secure_room, device uuid NOT NULL REFERENCES device_identity,
+ permission text NOT NULL CHECK(permission IN ('e2eeView','e2eeRead','e2eeSend')),
+ challenge jsonb, ticket_hash text, expires timestamptz NOT NULL,
+ package text NOT NULL, generation bigint NOT NULL, policy bigint NOT NULL,
+ PRIMARY KEY(room,device,permission), CHECK((challenge IS NULL)<>(ticket_hash IS NULL))
+);
+CREATE TABLE IF NOT EXISTS secure_prekey(
+ device uuid NOT NULL REFERENCES device_identity, number bigint NOT NULL,
+ payload jsonb NOT NULL, expires timestamptz NOT NULL,
+ PRIMARY KEY(device,number)
+);
+ALTER TABLE device_identity ADD COLUMN IF NOT EXISTS highest_prekey bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS secure_envelope(
+ room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL,
+ sender uuid NOT NULL REFERENCES device_identity, recipient uuid NOT NULL REFERENCES device_identity,
+ number bigint NOT NULL, payload jsonb NOT NULL,
+ PRIMARY KEY(channel,sender,recipient), UNIQUE(recipient,number)
+);
+CREATE TABLE IF NOT EXISTS secure_message(
+ n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL, context jsonb NOT NULL,
+ sender uuid NOT NULL REFERENCES device_identity, step bigint NOT NULL,
+ message_id uuid NOT NULL, packet_hash text NOT NULL, ledger_key text UNIQUE NOT NULL,
+ retracted boolean NOT NULL DEFAULT false, created timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(channel,sender,step), UNIQUE(sender,message_id)
+);
+CREATE TABLE IF NOT EXISTS secure_media(
+ file_id uuid PRIMARY KEY REFERENCES attachment,room uuid NOT NULL REFERENCES secure_room,
+ sender uuid NOT NULL REFERENCES device_identity, message bigint UNIQUE REFERENCES secure_message
+);
+CREATE INDEX IF NOT EXISTS secure_timeline ON secure_message(room,n);
+-- New signed programs cannot inherit the sessions of a legacy library.
+ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS protocol integer NOT NULL DEFAULT 4;
+ALTER TABLE secure_consent ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '';
 COMMIT;

@@ -1,0 +1,110 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "issuer": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": ["journey.advance"]
+    },
+    "issuer": {
+      "role": "cloud",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "cloud/tandem.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "journey.advance",
+      "layer": "issuer",
+      "version": 1,
+      "audience": ["ui"],
+      "permission": "journey.advance",
+      "sideEffect": "write",
+      "risk": "medium",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "FUNCTION_DISABLED",
+        "FUNCTION_CONSENT_REQUIRED",
+        "WRITE_CONFLICT",
+        "DATA_GENERATION_CHANGED",
+        "QUOTA_EXCEEDED",
+        "FUNCTION_RESULT_DENIED",
+        "RECORD_DENIED"
+      ],
+      "timeoutMs": 2000,
+      "maxCalls": 60,
+      "input": {
+        "id": "string",
+        "revision": "string"
+      },
+      "output": {
+        "id": "string",
+        "revision": "string"
+      },
+      "cloud": {
+        "operation": "merge",
+        "resource": "itinerary",
+        "table": "routes",
+        "fields": ["steps"]
+      }
+    }
+  ],
+  "resources": [
+    {
+      "id": "itinerary",
+      "kind": "database",
+      "label": "行程进度",
+      "access": "owner",
+      "location": "cloud",
+      "encrypted": false,
+      "classification": "ordinary",
+      "schema": {
+        "version": 1,
+        "tables": {
+          "routes": {
+            "share": "write",
+            "overwrite": true,
+            "columns": {
+              "title": {
+                "type": "text",
+                "required": true
+              },
+              "steps": {
+                "type": "integer",
+                "required": true
+              },
+              "memo": {
+                "type": "text",
+                "ownerOnly": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "requirements": {
+    "platforms": ["windows", "android", "web"],
+    "devices": ["desktop", "phone", "tablet"],
+    "windows": ["fullscreen", "split", "window"],
+    "inputAny": ["touch", "pointer", "pen"],
+    "orientation": ["portrait", "landscape"],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": [],
+    "offline": "online"
+  }
+}

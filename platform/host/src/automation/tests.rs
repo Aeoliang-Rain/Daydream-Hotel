@@ -1,0 +1,351 @@
+use super::*;
+fn credentials(value: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {value}")).unwrap(),
+    );
+    h
+}
+fn scope(app: &str) -> Scope {
+    Scope {
+        binding: json!({"dream":app,"epoch":9}),
+        views: vec!["read".into()],
+        actions: BTreeMap::from([(
+            "music.pause".into(),
+            json!({"version":1,"boundInput":{"id":4}}),
+        )]),
+    }
+}
+#[test]
+fn scoped_grants_have_finite_lifetimes_and_a_private_ledger() {
+    let mut hub = Hub::default();
+    let p = hub.pair(&json!({"caller":"studio CLI"})).unwrap();
+    let secret = p["credential"].as_str().unwrap();
+    let code = hub.identity(&credentials(secret)).unwrap();
+    assert_eq!(p["pairing"], code);
+    assert!(hub.identity(&credentials(&code)).is_err());
+    assert!(
+        hub.identity(&credentials(&secret.replace("dhr1", "git1")))
+            .is_err()
+    );
+    assert!(!hub.status().to_string().contains(secret));
+    let app = id();
+    let input = json!({"request":id(),"kind":"invoke","name":"music.pause","version":1,"input":{"id":4},"dream":app});
+    assert!(hub.prepare(&code, &input, id()).is_err());
+    let approval = json!({"id":code,"duration":"timed","seconds":240,"perMinute":2});
+    let mut write = scope(&app);
+    write.actions.get_mut("music.pause").unwrap()["sideEffect"] = json!("write");
+    assert!(hub.approve(&approval, write).is_err());
+    for key in [
+        "api_key",
+        "session",
+        "secret",
+        "userToken",
+        "private-key",
+        "Password",
+    ] {
+        assert!(!safe_contract(
+            &json!({"input":{},"output":{(key):"string"}})
+        ));
+    }
+    hub.approve(&approval, scope(&app)).unwrap();
+    assert!(hub.approve(&approval, scope(&app)).is_err());
+    for (field, v) in [
+        ("dream", json!(id())),
+        ("input", json!({"id":5})),
+        ("version", json!(2)),
+        ("kind", json!("control")),
+        ("name", json!("music.export")),
+    ] {
+        let mut bad = input.clone();
+        bad[field] = v;
+        assert!(hub.prepare(&code, &bad, id()).is_err());
+    }
+    let a = hub.prepare(&code, &input, id()).unwrap();
+    assert!(hub.prepare(&code, &input, id()).is_err());
+    hub.restrict(&code, "pause").unwrap();
+    hub.restrict(&code, "resume").unwrap();
+    assert!(hub.finish(&a, true).is_err());
+    assert!(hub.prepare(&code, &input, id()).is_err());
+    let next = json!({"request":id(),"kind":"read","input":{},"dream":app});
+    let a = hub.prepare(&code, &next, id()).unwrap();
+    hub.set_views_paused(true);
+    assert_eq!(hub.status()["viewsPaused"], true);
+    assert_eq!(
+        hub.prepare(&code, &next, id()).err().unwrap().0,
+        StatusCode::FORBIDDEN
+    );
+    hub.set_views_paused(false);
+    assert!(!hub.view_valid(&a));
+    assert!(hub.finish(&a, true).is_err());
+    let mut third = next.clone();
+    third["request"] = json!(id());
+    assert_eq!(
+        hub.prepare(&code, &third, id()).err().unwrap().0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    hub.tools.get_mut(&code).unwrap().until = Instant::now();
+    assert!(hub.identity(&credentials(secret)).is_err());
+    assert!(view_list(&json!(["control"])).is_err());
+    assert!(view_list(&json!(["point"])).is_err());
+    assert!(view_list(&json!(["read", "control", "visual", "point"])).is_ok());
+}
+
+#[tokio::test]
+async fn real_requests_invoke_audio_module_and_recheck_public_results() {
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = format!("http://{}", up.local_addr().unwrap());
+    let allowed = Arc::new(AtomicBool::new(true));
+    let ok = allowed.clone();
+    let service = Router::new().route(
+        "/client/rpc",
+        post(move |h: HeaderMap, Json(body): Json<Value>| {
+            let live = ok.load(Ordering::Acquire);
+            async move {
+                assert_eq!(h[header::COOKIE], "hotel=local");
+                assert!(!h.contains_key(header::AUTHORIZATION));
+                assert_eq!(body["command"], "check");
+                assert_eq!(body["data"]["validationOnly"], true);
+                let cap = &body["data"]["delegationProbe"]["cap"];
+                Json(json!({"state":"CURRENT","epoch":9,"result":{"cap":cap,"allowed":live}}))
+            }
+        }),
+    );
+    let issuer = tokio::spawn(async move { axum::serve(up, service).await.unwrap() });
+    let native = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = native.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let access = Access::new("restore");
+    let mut binding = profiles::Binding::new(
+        profiles::Route {
+            entry: entry.clone(),
+            proxy: String::new(),
+            headers: Default::default(),
+        },
+        &json!({}),
+    )
+    .unwrap();
+    binding.owner = Some(id());
+    let mut h = HeaderMap::new();
+    for (name, value) in [
+        ("origin", &origin),
+        ("x-native-session", &access.ticket),
+        ("x-daydream-context", &binding.generation),
+    ] {
+        h.insert(name, HeaderValue::from_str(value).unwrap());
+    }
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let app = id();
+    let radio: Value =
+        serde_json::from_slice(include_bytes!("../../../examples/radio/dream.json")).unwrap();
+    let input =
+        json!({"op":"inspect","dream":app,"version":radio["version"],"digest":"b".repeat(64)});
+    let runs = device_runtime::Sessions::default();
+    let mut reply = json!({"result":radio,"epoch":9});
+    runs.accepted("open", &manifest(&input).unwrap(), &mut reply)
+        .await
+        .unwrap();
+    let c = Connection {
+        disconnected: false,
+        choices: Default::default(),
+        privacy: None,
+        visit: None,
+        runs,
+        network: Default::default(),
+        automation: Default::default(),
+        binding,
+        #[cfg(windows)]
+        surfaces: None,
+        entry,
+        routing: String::new(),
+        instance: id(),
+        http: http.clone(),
+        pending: None,
+        tunnel: false,
+        session: Some("hotel=local".into()),
+        modes: vec![],
+    };
+    let local = Arc::new(Local {
+        access: std::sync::Mutex::new(access),
+        port,
+        product: "traveler".into(),
+        connection: Mutex::new(Some(c)),
+    });
+    let router = Router::new()
+        .route("/agent/v1", post(client))
+        .route("/client/automation", post(console))
+        .with_state(local);
+    let host = tokio::spawn(async move { axum::serve(native, router).await.unwrap() });
+    let external = || http.post(format!("{origin}/agent/v1"));
+    let admin = || {
+        http.post(format!("{origin}/client/automation"))
+            .headers(h.clone())
+    };
+    let pair = json!({"op":"pair","caller":"CLI"});
+    for key in [
+        "origin",
+        "sec-fetch-mode",
+        "cookie",
+        "referer",
+        "x-native-session",
+        "forwarded",
+    ] {
+        assert_eq!(
+            external()
+                .header(key, "refused")
+                .json(&pair)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let p: Value = external()
+        .json(&pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = p["credential"].as_str().unwrap();
+    let tool = || external().bearer_auth(key);
+    let discover = json!({"op":"discover"});
+    assert_eq!(
+        tool().json(&discover).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("{origin}/client/automation"))
+            .bearer_auth(key)
+            .json(&input)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let resp: Value = admin()
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["epoch"], 9);
+    assert!(
+        resp["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "music.pause")
+    );
+    let mut grant = input;
+    grant["op"] = json!("approve");
+    grant["epoch"] = json!(9);
+    grant["id"] = p["pairing"].clone();
+    grant["duration"] = json!("timed");
+    grant["seconds"] = json!(240);
+    grant["perMinute"] = json!(10);
+    grant["actions"] = json!([{"name":"music.pause","version":1,"input":{}}]);
+    grant["views"] = json!(["read"]);
+    assert!(
+        admin()
+            .json(&grant)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let scoped: Value = tool()
+        .json(&discover)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scoped["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["actions"][0]["schema"], json!({}));
+    assert_eq!(scoped["actions"][0]["permission"], "media.control");
+    assert_eq!(scoped["viewsPaused"], false);
+    assert!(!scoped.to_string().contains("export"));
+    let mut req = json!({"op":"invoke","request":id(),"name":"music.export","kind":"invoke","dream":app,"version":1,"input":{}});
+    assert_eq!(
+        tool().json(&req).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    req["name"] = json!("music.pause");
+    let response: Value = tool()
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(response.get("value").is_some(), "{response}");
+    assert_eq!(
+        tool().json(&req).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let job = tokio::spawn(
+        tool()
+            .json(&json!({"op":"invoke","request":id(),"kind":"read","input":{},"dream":app}))
+            .send(),
+    );
+    let task = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let data: Value = admin()
+                .json(&json!({"op":"takeView"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if data["task"].is_object() {
+                break data["task"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        admin()
+            .json(&json!({"op":"validateView","id":task["id"]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    allowed.store(false, Ordering::Release);
+    assert_eq!(admin().json(&json!({"op":"answerView","id":task["id"],"status":"ok","value":{"text":"no release"}})).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    assert_eq!(job.await.unwrap().unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        tool().json(&discover).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        admin()
+            .json(&json!({"op":"revoke","id":p["pairing"]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    allowed.store(true, Ordering::Release);
+    assert_eq!(
+        tool().json(&discover).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    host.abort();
+    issuer.abort();
+}

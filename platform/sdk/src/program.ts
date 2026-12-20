@@ -1,0 +1,167 @@
+import { type DataMigration, validDataMigrations } from "./data-rules.js";
+
+import { validPeerManifest } from "./peer.js";
+export interface Layer {
+  role: "frontend" | "local" | "cloud";
+  version: string;
+  kind: "js" | "wasm";
+  interface: number;
+  requires: Record<string, number>;
+  allow?: string[];
+  imports?: string[];
+  secure?: ("read" | "send" | "media" | "members")[];
+  label?: string;
+  sha256: string;
+  body?: string;
+}
+export type Fields = Record<string, "string" | "integer" | "number" | "boolean" | "strings">;
+export interface Action {
+  name: string;
+  layer: string;
+  version: number;
+  audience: ("ui" | "ai" | "local" | "dream")[];
+  permission: string;
+  sideEffect: "none" | "write" | "device" | "external" | "payment";
+  risk: "low" | "medium" | "high";
+  input: Fields;
+  output: Fields;
+  idempotent: boolean;
+  cancelable: boolean;
+  errors: string[];
+  timeoutMs: number;
+  maxCalls: number;
+  cloud?: import("./functions.js").FunctionDefinition;
+}
+export interface Resource {
+  id: string;
+  kind: "database" | "folder";
+  location: "local" | "cloud";
+  label: string;
+  access: "owner" | "function";
+  encrypted: boolean;
+  classification: "ordinary" | "private";
+  schema?: import("./records.js").RecordSchema;
+  privacy?: { purpose: string; contents: string[]; revision: number };
+}
+export interface Program {
+  format: "daydream.dream/1";
+  protocolVersion: 5;
+  manifestVersion: 1;
+  sdk: 5;
+  sdkVersion: string;
+  version: string;
+  defaultFrontend?: string;
+  layers: Record<string, Layer>;
+  actions: Action[];
+  resources: Resource[];
+  dataMigrations?: DataMigration[];
+  connections?: import("./network.js").NetworkService[];
+  notifications?: import("./push.js").NotificationCategory[];
+  requirements: {
+    windowRules?: {
+      platform: "windows" | "android" | "web";
+      device: "phone" | "tablet" | "desktop";
+      windows: ("fullscreen" | "split" | "window")[];
+      preferred?: "fullscreen" | "split" | "window";
+    }[];
+    platforms: string[];
+    devices: string[];
+    windows: string[];
+    orientation: string[];
+    inputAny: string[];
+    minWidth: number;
+    minHeight: number;
+    preferredWidth: number;
+    preferredHeight: number;
+    required: string[];
+    optional: string[];
+    memoryMiB: number;
+    offline?: "online" | "verified" | "unlimited";
+    localState?: string;
+  };
+}
+export type LocalBinding = { session: string; owner: string };
+export type Invocation = { name: string; version: number; input: Record<string, unknown> };
+/** Protocol 5 request for current authenticated limits. Returned fields are
+ * in bytes, milliseconds or counts. A missing value is not a grant. */
+export function limitsRequest(): Invocation {
+  return { name: "env.getLimits", version: 1, input: {} };
+}
+export type Transition = { state?: unknown; call?: Invocation };
+export type ViewModel = {
+  input?: { label: string; limit: number; revision: number };
+  size?: "normal" | "large";
+  title: string;
+  text: string;
+  actions: { id: string; label: string }[];
+};
+export function supportsProgram(m: Record<string, unknown>, allowed: readonly number[] = [5, 4]) {
+  return (
+    m.format === "daydream.dream/1" &&
+    m.protocolVersion === 5 &&
+    m.sdk === 5 &&
+    m.manifestVersion === 1 &&
+    allowed.includes(5)
+  );
+}
+function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(
+    Object.entries(v)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, x]) => [k, canonical(x)]),
+  );
+}
+async function hash(data: Uint8Array<ArrayBuffer>) {
+  const raw = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  return Array.from(raw, (v) => v.toString(16).padStart(2, "0")).join("");
+}
+export function bytes(layer: Layer) {
+  if (!layer.body || layer.body.length > 524288 || !/^[A-Za-z0-9_-]+$/.test(layer.body))
+    throw Error("INVALID_PACKAGE");
+  return Uint8Array.from(atob(layer.body.replace(/-/g, "+").replace(/_/g, "/")), (s) =>
+    s.charCodeAt(0),
+  );
+}
+export async function verifyProgram(program: Program, digest: string) {
+  if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
+    throw Error("INVALID_PACKAGE");
+  if (!validPeerManifest(program)) throw Error("INVALID_DELEGATION");
+  if (!validDataMigrations(program.dataMigrations)) throw Error("INVALID_MIGRATION");
+  if (
+    program.actions.some(
+      (a) =>
+        a.name.startsWith("net.") ||
+        a.name.startsWith("notifications.") ||
+        ["content.request", "records.request", "env.getLimits"].includes(a.name),
+    )
+  )
+    throw Error("INVALID_PACKAGE");
+  const descriptors = structuredClone(program);
+  for (const layer of Object.values(descriptors.layers)) {
+    if (layer.role === "cloud") {
+      if ("body" in layer) throw Error("INVALID_PACKAGE");
+    } else if ((await hash(bytes(layer))) !== layer.sha256) throw Error("LAYER_DIGEST_MISMATCH");
+    layer.body = undefined;
+  }
+  const content = new TextEncoder().encode(JSON.stringify(canonical(descriptors)));
+  if ((await hash(content)) !== digest) throw Error("PACKAGE_DIGEST_MISMATCH");
+}
+export function checkFields(expected: Fields, value: unknown) {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== Object.keys(expected).length
+  )
+    return false;
+  return Object.entries(expected).every(([k, type]) => {
+    if (!Object.hasOwn(value, k)) return false;
+    const v = (value as Record<string, unknown>)[k];
+    if (type === "strings") return Array.isArray(v) && v.every((x) => typeof x === "string");
+    if (type === "integer") return Number.isSafeInteger(v);
+    if (type === "number") return Number.isFinite(v);
+    return type === "string" ? typeof v === "string" : type === "boolean" && typeof v === "boolean";
+  });
+}

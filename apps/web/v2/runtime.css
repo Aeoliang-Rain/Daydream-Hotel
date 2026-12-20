@@ -86,15 +86,147 @@
   .desk .shell {
     grid-template-columns: 72px minmax(0, 1fr);
   }
-  .desk .rail button span {
+  [data-layout]:not([data-layout="phone"]) .desk .rail button span {
     visibility: hidden;
   }
   .desk .content {
-    padding: 16px;
+    padding-inline: 16px;
   }
-  .desk .preferences {
-    grid-template-columns: 1fr;
-  }
+}
+
+.fileThumbnail,
+.filePreview {
+  max-width: 100%;
+  border-radius: var(--borderRadiusLarge);
+}
+.fileThumbnail {
+  width: 88px;
+}
+
+.desk [hidden],
+.sky .dreamSlot[hidden] {
+  display: none;
+}
+.hotelPane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.hotelPane > .shell {
+  flex: 1;
+  min-height: 0;
+}
+.satellites,
+.satellites > div {
+  display: flex;
+  align-items: center;
+}
+.satellites {
+  overflow: auto;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--colorNeutralBackground1);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+.satellites > div {
+  white-space: nowrap;
+  flex: none;
+}
+.windowNotice {
+  padding: 10px 16px;
+  color: var(--colorStatusWarningForeground1);
+}
+.paneGroup {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 1px;
+  background: var(--colorNeutralStroke2);
+}
+.homeSlot {
+  flex: 1;
+  min-width: 0;
+}
+.homeSlot > div,
+.dreamSlot {
+  height: 100%;
+  min-width: 0;
+}
+.dreamSlot {
+  position: relative;
+  isolation: isolate;
+  background: var(--colorNeutralBackground1);
+  --top-inset: env(safe-area-inset-top, 0px);
+  --bottom-inset: env(safe-area-inset-bottom, 0px);
+  --left-inset: env(safe-area-inset-left, 0px);
+  --right-inset: env(safe-area-inset-right, 0px);
+}
+.hostInsets {
+  position: absolute;
+  pointer-events: none;
+  visibility: hidden;
+  padding: var(--top-inset) var(--right-inset) var(--bottom-inset) var(--left-inset);
+}
+.dreamSlot[data-notch] {
+  --top-inset: max(env(safe-area-inset-top, 0px), 36px);
+  --bottom-inset: max(env(safe-area-inset-bottom, 0px), 20px);
+}
+.dreamSlot[data-notch] .hostInsets {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.dreamSlot[data-notch]:before,
+.dreamSlot[data-notch]:after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: var(--colorNeutralForeground1);
+  border-radius: var(--borderRadiusCircular);
+  z-index: 2;
+}
+.dreamSlot[data-notch]:before {
+  top: 7px;
+  width: 84px;
+  height: 20px;
+}
+.dreamSlot[data-notch]:after {
+  bottom: 6px;
+  width: 106px;
+  height: 5px;
+}
+.dreamSlot .capsule {
+  position: absolute;
+  top: calc(12px + var(--top-inset));
+  right: calc(12px + var(--right-inset));
+  z-index: 3;
+}
+.dreamSlot .capsule button {
+  min-width: 36px;
+  min-height: 36px;
+}
+.sky[data-type="touch"] .capsule button {
+  min-width: 48px;
+  min-height: 48px;
+}
+.dreamSlot .library {
+  position: relative;
+  z-index: 0;
+  padding-block: calc(78px + var(--top-inset)) calc(28px + var(--bottom-inset));
+  padding-inline: max(18px, var(--left-inset)) max(18px, var(--right-inset));
+  scroll-padding-block: calc(78px + var(--top-inset)) calc(28px + var(--bottom-inset));
+}
+.dreamPane[data-mock] {
+  margin: 14px;
+  box-shadow: var(--shadow16);
+  border-radius: var(--borderRadiusXLarge);
+  overflow: hidden;
+}
+.hostBar {
+  padding: 6px 10px;
+  min-height: 52px;
 }
 
 .hotelPane {
@@ -103,4 +235,71 @@
 }
 .hotelPane[data-width="auto"] {
   width: 100%;
+}
+
+/* Private content stays in the host document's modal top layer, including
+   when a guest is detached or an authorization expires in a background tab. */
+.privateView {
+  box-sizing: border-box;
+  margin: auto;
+  border: 1px solid var(--colorNeutralStroke2);
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+  border-radius: var(--borderRadiusXLarge);
+  box-shadow: var(--shadow64);
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  padding: clamp(16px, 5vw, 24px);
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+.privateView::backdrop {
+  background: var(--colorBackgroundOverlay);
+}
+.privateView[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.privateView h2 {
+  margin: 0;
+}
+.privateBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+}
+.privateBody p {
+  margin: 0 0 12px;
+}
+.privateActions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.privateView :is(input, textarea) {
+  user-select: text;
+}
+
+.largeDisplay h2 {
+  font-size: var(--fontSizeHero800);
+  line-height: var(--lineHeightHero800);
+}
+.largeDisplay p,
+.largeDisplay button {
+  font-size: var(--fontSizeBase500);
+  line-height: var(--lineHeightBase500);
+}
+.largeDisplay button {
+  min-height: 56px;
+  padding-inline: 20px;
+}
+
+.localTrack {
+  max-width: min(60%, 28em);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
 }

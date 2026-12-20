@@ -1,0 +1,104 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": []
+  },
+  "resources": [],
+  "actions": [
+    {
+      "name": "report.show",
+      "layer": "main",
+      "version": 1,
+      "audience": [
+        "dream"
+      ],
+      "permission": "navigate",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "topic": "string"
+      },
+      "output": {
+        "page": "string"
+      }
+    },
+    {
+      "name": "report.inspect",
+      "layer": "summary",
+      "version": 1,
+      "audience": [
+        "dream"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {
+        "file": "string"
+      },
+      "output": {
+        "bytes": "integer"
+      }
+    }
+  ],
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "frontend/main.ts"
+    },
+    "summary": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/report.wasm"
+    }
+  }
+}

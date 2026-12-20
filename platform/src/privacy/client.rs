@@ -1,0 +1,152 @@
+use super::*;
+use crate::privacy::{APPROVAL, GUARD, PROMPT};
+
+#[derive(Clone)]
+pub(super) struct Interactive {
+    pub envelope: Value,
+    guard: Option<String>,
+    window: Arc<tls_channel::Window>,
+}
+impl Interactive {
+    pub(super) fn create(
+        s: &Site,
+        pending: &Pending,
+        h: &HeaderMap,
+        code: &str,
+        exp: u64,
+        receipt: Option<String>,
+        r: &mut Response,
+    ) -> Res<Option<Self>> {
+        let Some(proof) = receipt else {
+            return Ok(None);
+        };
+        if s.product != "traveler" || pending.web && pending.method == "internal" {
+            return Ok(None);
+        }
+        let (stamp, proof) = proof
+            .split_once('.')
+            .ok_or(Fault(403, "PRIVACY_LOGIN_REQUIRED"))?;
+        let issued = stamp
+            .parse::<u64>()
+            .map_err(|_| Fault(403, "PRIVACY_LOGIN_REQUIRED"))?;
+        if now().abs_diff(issued) > 120 {
+            return Ok(None);
+        }
+        let operation = visit::operation(s.instance, s.product, &pending.nonce, code);
+        let origin = web_url(&s.authorize)?.origin().ascii_serialization();
+        if !origin.starts_with("https://") || origin == s.origin {
+            return Ok(None);
+        }
+        let guard = if pending.web {
+            None
+        } else {
+            let raw = secret();
+            let mut header =
+                HeaderValue::from_str(&raw).map_err(|_| Fault(403, "PRIVACY_LOGIN_REQUIRED"))?;
+            header.set_sensitive(true);
+            r.headers_mut().insert(GUARD, header);
+            Some(digest(raw.as_bytes()))
+        };
+        let tunnel = pending.method == "internal"
+            && (s.tunnel
+                || h.get("x-hotel-privacy-transport")
+                    .is_some_and(|v| v == "tunnel"));
+        let envelope = json!({"operation":operation,"proof":proof,"issued":issued,"expires":exp.min(issued+3600),"origin":origin,"web":pending.web,"client":pending.client,
+            "transport":if tunnel{"tunnel"}else{"direct"},"mode":pending.method,"revision":pending.policy_revision});
+        Ok(Some(Self {
+            guard,
+            envelope,
+            window: Arc::new(tls_channel::Window::new()),
+        }))
+    }
+    pub(super) fn authenticated(&self, h: &HeaderMap) -> bool {
+        self.guard
+            .as_ref()
+            .is_none_or(|g| h.get(GUARD).is_some_and(|v| digest(v.as_bytes()) == *g))
+    }
+}
+
+pub(super) async fn activate(
+    State(s): State<Shared>,
+    request: axum::extract::Request,
+) -> Res<Response> {
+    access(s, request, false).await
+}
+pub(super) async fn tunnel(
+    State(s): State<Shared>,
+    request: axum::extract::Request,
+) -> Res<Response> {
+    access(s, request, true).await
+}
+async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) -> Res<Response> {
+    let denied = || Fault(403, "PRIVACY_LOGIN_REQUIRED");
+    if s.product != "traveler" || tunnel && !channel_server::requested(&request) {
+        return Err(denied());
+    }
+    let h = request.headers();
+    s.source(h)?;
+    let prompt: Uuid = h
+        .get(PROMPT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(denied)?;
+    let id = digest(cookie(h, &s.name("session"))?.as_bytes());
+    let info = {
+        let mut sessions = s.sessions.lock().unwrap();
+        let browser = sessions.get_mut(&id).ok_or_else(denied)?;
+        if browser.web || !browser.expire() {
+            return Err(denied());
+        }
+        let info = browser
+            .active
+            .as_ref()
+            .and_then(|a| a.auth.interaction.clone())
+            .ok_or_else(denied)?;
+        if !info.authenticated(h)
+            || info.envelope["mode"] != "internal"
+            || info.envelope["transport"] != if tunnel { "tunnel" } else { "direct" }
+        {
+            return Err(denied());
+        }
+        info
+    };
+    let (modes, rev) = active_methods(&s).await?;
+    if !modes.iter().any(|m| m == "internal") || info.envelope["revision"] != rev {
+        return Err(denied());
+    }
+    let base = s.identity.as_deref().ok_or_else(denied)?;
+    let outgoing = if tunnel {
+        s.http.get(format!("{base}/private/privacy-tunnel"))
+    } else {
+        s.http.post(format!("{base}/private/privacy-activate"))
+    }
+    .header("x-identity-key", &s.identity_key)
+    .header(
+        "x-hotel-operation",
+        info.envelope["operation"].as_str().ok_or_else(denied)?,
+    )
+    .header(PROMPT, prompt.to_string());
+    if tunnel {
+        let lease = info
+            .window
+            .acquire(Duration::from_secs(180))
+            .ok_or(Fault(429, "PRIVACY_LIMIT"))?;
+        let out = tls_channel::open(outgoing)
+            .await
+            .ok_or(Fault(502, "GATEWAY_UNAVAILABLE"))?;
+        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
+        Ok(channel_server::switching())
+    } else {
+        let reply = outgoing.send().await?;
+        if reply.status() != StatusCode::NO_CONTENT {
+            return Err(denied());
+        }
+        let mut token = reply.headers().get(APPROVAL).ok_or_else(denied)?.clone();
+        token.set_sensitive(true);
+        let mut r = StatusCode::NO_CONTENT.into_response();
+        r.headers_mut().insert(APPROVAL, token);
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok(r)
+    }
+}

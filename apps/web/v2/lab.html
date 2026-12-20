@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>白日梦酒店 · 多端调试</title>
+<link rel="stylesheet" href="./art/daydream.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0}.preview{background:var(--colorNeutralBackground2);color:var(--colorNeutralForeground1);display:grid;grid-template-rows:auto 1fr;height:100dvh;font:var(--fontSizeBase300) / var(--lineHeightBase300) var(--fontFamilyBase)}
+header{overflow:auto;max-height:48dvh;background:var(--colorNeutralBackground1);padding:12px 16px;display:flex;gap:10px 14px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--colorNeutralStroke2)}
+select,input,button,a{box-sizing:border-box;color:inherit;background:var(--colorNeutralBackground1);font:inherit;min-height:34px;padding:5px 9px;border:1px solid var(--colorNeutralStroke1);border-radius:var(--borderRadiusLarge)}
+header input{width:78px}button,a{cursor:pointer}button:hover,a:hover{background:var(--colorBrandBackground2)}
+:focus-visible{outline:2px solid var(--colorStrokeFocus2);outline-offset:2px}
+a{text-decoration:none}strong{font-size:var(--fontSizeBase400)}label{display:flex;align-items:center;gap:5px}
+main{overflow:auto;display:grid;align-items:center;justify-items:center;padding:20px;}
+main>div{width:attr(data-width px);height:attr(data-height px);overflow:clip}
+iframe{transform:scale(attr(data-scale type(<number>),1));border:0;background:var(--colorNeutralBackground1);box-shadow:var(--shadow16);transform-origin:top left}
+output{color:var(--colorNeutralForeground2)}#reset{background:var(--colorBrandBackground);color:var(--colorNeutralForegroundOnBrand)}
+header:has(details[open]){max-height:64dvh}
+details:has(summary:focus-visible) summary{outline:2px solid var(--colorStrokeFocus2)}
+summary{cursor:pointer;padding:6px}
+details[open]{flex:1 0 100%;min-width:0}
+.observed{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:16px}
+.observed section{min-width:0}
+.observed pre{overflow:auto;max-height:24dvh;padding:12px;background:var(--colorNeutralBackground2);font:var(--fontSizeBase200) / var(--lineHeightBase300) var(--fontFamilyMonospace)}
+</style>
+<body data-ddh data-tone="day"><div id="preview"></div>
+<script type="module" src="./lab-view.tsx"></script>
+</body></html>

@@ -1,0 +1,176 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "interface": 1,
+      "version": "0.1.0",
+      "requires": {},
+      "entry": "frontend/main.ts"
+    }
+  },
+  "actions": [],
+  "resources": [
+    {
+      "id": "draft",
+      "label": "离线草稿",
+      "location": "local",
+      "kind": "database",
+      "classification": "ordinary",
+      "encrypted": true,
+      "access": "owner"
+    },
+    {
+      "id": "localDraw",
+      "label": "离线图纸",
+      "location": "local",
+      "kind": "folder",
+      "classification": "ordinary",
+      "encrypted": true,
+      "access": "owner"
+    },
+    {
+      "id": "notes",
+      "label": "同步手记",
+      "location": "cloud",
+      "kind": "database",
+      "classification": "ordinary",
+      "encrypted": true,
+      "access": "owner"
+    },
+    {
+      "id": "media",
+      "label": "同步图纸",
+      "location": "cloud",
+      "kind": "folder",
+      "classification": "ordinary",
+      "encrypted": true,
+      "access": "owner"
+    },
+    {
+      "id": "privateNotes",
+      "label": "私人旅途记录",
+      "location": "cloud",
+      "kind": "database",
+      "classification": "private",
+      "encrypted": true,
+      "access": "owner",
+      "privacy": {
+        "purpose": "私人旅途记录整理",
+        "contents": [
+          "私人旅途记录正文"
+        ],
+        "revision": 1
+      }
+    },
+    {
+      "id": "privatePhotos",
+      "label": "私人照片备份",
+      "location": "cloud",
+      "kind": "folder",
+      "classification": "private",
+      "encrypted": true,
+      "access": "owner",
+      "privacy": {
+        "purpose": "私人照片备份整理",
+        "contents": [
+          "私人照片备份原件"
+        ],
+        "revision": 1
+      }
+    },
+    {
+      "id": "plain",
+      "label": "公开模板",
+      "location": "cloud",
+      "kind": "database",
+      "classification": "ordinary",
+      "encrypted": false,
+      "access": "owner",
+      "schema": {
+        "version": 1,
+        "kv": true
+      }
+    },
+    {
+      "id": "plainFolder",
+      "label": "公开图纸",
+      "location": "cloud",
+      "kind": "folder",
+      "classification": "ordinary",
+      "encrypted": false,
+      "access": "owner"
+    },
+    {
+      "id": "privatePlain",
+      "label": "私人素材记录",
+      "location": "cloud",
+      "kind": "database",
+      "classification": "private",
+      "encrypted": false,
+      "access": "owner",
+      "schema": {
+        "version": 1,
+        "kv": true
+      },
+      "privacy": {
+        "purpose": "私人素材记录整理",
+        "contents": [
+          "私人素材记录正文"
+        ],
+        "revision": 1
+      }
+    },
+    {
+      "id": "privatePlainFolder",
+      "label": "私人图纸同步",
+      "location": "cloud",
+      "kind": "folder",
+      "classification": "private",
+      "encrypted": false,
+      "access": "owner",
+      "privacy": {
+        "purpose": "私人图纸同步整理",
+        "contents": [
+          "私人图纸同步原件"
+        ],
+        "revision": 1
+      }
+    }
+  ],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "minWidth": 260,
+    "minHeight": 320,
+    "preferredWidth": 720,
+    "preferredHeight": 640,
+    "memoryMiB": 16,
+    "required": [],
+    "optional": [],
+    "offline": "online"
+  }
+}

@@ -1,4 +1,31 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+mod approval;
+mod choices;
+#[cfg(any(windows, target_os = "android"))]
+mod automation;
+mod network;
+#[cfg(any(windows, target_os = "android"))]
+mod push;
+#[cfg(any(windows,target_os="android"))]
+mod reminders;
+#[cfg(any(windows, target_os = "android"))]
+mod custody;
+#[path = "../../device_runtime.rs"]
+mod device_runtime;
+#[path = "../../device_worker.rs"]
+mod device_worker;
+#[cfg(any(windows, target_os = "android"))]
+mod preferences;
+#[cfg(any(windows, target_os = "android"))]
+mod profiles;
+#[cfg(windows)]
+pub mod shortcut;
+#[cfg(windows)]
+pub mod desktop;
+#[path = "../../tls_channel.rs"]
+mod tls_channel;
+#[cfg(windows)]
+mod transfer;
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -12,20 +39,32 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Mutex};
-use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+use tower_http::set_header::SetResponseHeaderLayer;
 use url::Url;
 struct Connection {
+    disconnected: bool,
+    choices: choices::Choices,
+    privacy: Option<approval::Session>,
+    visit: Option<reqwest::header::HeaderValue>,
+    runs: device_runtime::Sessions,
+    network: network::Sessions,
+    #[cfg(any(windows, target_os = "android"))]
+    automation: automation::Hub,
+    #[cfg(any(windows, target_os = "android"))]
+    binding: profiles::Binding,
+    #[cfg(windows)]
+    surfaces: Option<shortcut::Surfaces>,
     entry: String,
     routing: String,
     instance: String,
     http: reqwest::Client,
-    pending: Option<(String, String)>,
+    pending: Option<Pending>,
+    tunnel: bool,
     session: Option<String>,
+    modes: Vec<String>,
 }
 struct Local {
-    ticket: String,
-    boot: std::sync::Mutex<Option<String>>,
-    born: std::time::Instant,
+    access: std::sync::Mutex<Access>,
     port: u16,
     product: String,
     connection: Mutex<Option<Connection>>,
@@ -44,6 +83,11 @@ fn upstream() -> (StatusCode, Json<Value>) {
 fn signed_out() -> (StatusCode, Json<Value>) {
     fail(StatusCode::UNAUTHORIZED, "SIGNED_OUT")
 }
+fn product_route(k: &str, value: &Value, expected: &str) -> bool {
+    k == "x-hotel-product"
+        && matches!(expected, "traveler" | "studio" | "admin")
+        && value.as_str() == Some(expected)
+}
 fn address(v: &str) -> Outcome<String> {
     let u = Url::parse(v).map_err(|_| bad())?;
     if u.scheme() != "https"
@@ -58,18 +102,50 @@ fn address(v: &str) -> Outcome<String> {
     }
     Ok(u.origin().ascii_serialization())
 }
+struct Access {
+    ticket: String,
+    boot: Option<String>,
+    born: std::time::Instant,
+    initial: String,
+}
+impl Access {
+    fn new(initial: &str) -> Self {
+        let secret = || {
+            let mut bytes = [0u8; 32];
+            SystemRandom::new().fill(&mut bytes).expect("entropy");
+            URL_SAFE_NO_PAD.encode(bytes)
+        };
+        Self {
+            ticket: secret(),
+            boot: Some(secret()),
+            born: std::time::Instant::now(),
+            initial: initial.into(),
+        }
+    }
+}
+#[cfg(any(windows, target_os = "android"))]
+fn rotate(s: &Local, next: &str) -> String {
+    let mut key = s.access.lock().unwrap();
+    *key = Access::new(next);
+    key.boot.clone().unwrap()
+}
 async fn activate(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
-    let mut boot = s.boot.lock().unwrap();
-    let key = boot
+    #[cfg(windows)]
+    let context = s.connection.lock().await.as_ref().filter(|c|c.binding.owner.is_some()).map(|c|c.binding.generation.clone());
+    #[cfg(not(windows))]
+    let context:Option<String>=None;
+    let mut key = s.access.lock().unwrap();
+    let boot = key
+        .boot
         .as_ref()
-        .filter(|_| s.born.elapsed() < Duration::from_secs(90))
+        .filter(|_| key.born.elapsed() < Duration::from_secs(90))
         .ok_or_else(signed_out)?;
-    verify(&s, &h, key)?;
-    boot.take();
-    Ok(Json(json!({"session":s.ticket})))
+    verify(&s, &h, boot)?;
+    key.boot.take();
+    Ok(Json(json!({"session":key.ticket,"initial":key.initial,"context":context})))
 }
 fn check(s: &Local, h: &HeaderMap) -> Outcome<()> {
-    verify(s, h, &s.ticket)
+    verify(s, h, &s.access.lock().unwrap().ticket)
 }
 fn verify(s: &Local, h: &HeaderMap, key: &str) -> Outcome<()> {
     let origin = format!("http://127.0.0.1:{}", s.port);
@@ -132,6 +208,23 @@ async fn connect(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
+    let mut lock = s.connection.lock().await;
+    check(&s, &h)?;
+    if lock
+        .as_ref()
+        .is_some_and(|v| v.session.is_some() || v.pending.is_some())
+    {
+        return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+    }
+    let c = resolve(&s, v).await?;
+    let out = json!({"instance":c.instance,"product":s.product,"modes":c.modes});
+    *lock = Some(c);
+    Ok(Json(out))
+}
+async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
+    resolve_with_cache(s, v, None).await
+}
+async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcome<Connection> {
     let entry = address(v["entry"].as_str().ok_or_else(bad)?)?;
     let mut headers = HeaderMap::new();
     if let Some(map) = v["headers"].as_object() {
@@ -142,9 +235,18 @@ async fn connect(
             let k = k.to_ascii_lowercase();
             if !(k.starts_with("x-") || k == "cookie")
                 || k.starts_with("x-forwarded")
+                || k.starts_with("x-identity-")
+                || (k.starts_with("x-hotel-") && !product_route(&k, value, &s.product))
+                || k.starts_with("x-daydream-")
+                || headers.contains_key(&k)
                 || matches!(
                     k.as_str(),
-                    "x-daydream" | "x-hotel-key" | "x-native-session" | "x-loopback-port"
+                    "x-daydream"
+                        | "x-hotel-key"
+                        | "x-hotel-visit"
+                        | "x-hotel-cloud-receipt"
+                        | "x-native-session"
+                        | "x-loopback-port"
                 )
             {
                 return Err(bad());
@@ -161,6 +263,7 @@ async fn connect(
     }
     let routing = routing_cookie(&headers)?;
     let mut builder = reqwest::Client::builder()
+        .http1_only()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -173,15 +276,14 @@ async fn connect(
         builder = builder.proxy(reqwest::Proxy::all(u).map_err(|_| bad())?)
     }
     let http = builder.build().map_err(|_| bad())?;
-    let response = http
-        .get(format!("{entry}/client/info"))
-        .send()
-        .await
-        .map_err(|_| upstream())?;
-    if !response.status().is_success() {
-        return Err(upstream());
-    }
-    let info = parse(response).await?;
+    let (info, disconnected) = match http.get(format!("{entry}/client/info")).send().await {
+        Ok(response) if response.status().is_success() => (parse(response).await?, false),
+        Err(e) if cached.is_some() && (e.is_connect() || e.is_timeout()) => (
+            json!({"instance":cached,"product":"traveler","native":true,"modes":[]}),
+            true,
+        ),
+        _ => return Err(upstream()),
+    };
     if info["product"] != s.product || info["native"] != true {
         return Err(fail(StatusCode::CONFLICT, "UNSUPPORTED_PRODUCT"));
     }
@@ -190,33 +292,228 @@ async fn connect(
         .and_then(|v| v.parse::<uuid::Uuid>().ok())
         .ok_or_else(upstream)?
         .to_string();
-    let mut lock = s.connection.lock().await;
-    if lock.as_ref().is_some_and(|v| v.session.is_some()) {
-        return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+    let tunnel = match &info["nativeIdentityTransport"] {
+        v if v.is_null() || v == "direct" => false,
+        v if v == "tunnel" => true,
+        _ => return Err(fail(StatusCode::CONFLICT, "UNKNOWN_IDENTITY_TRANSPORT")),
+    };
+    let modes = info["modes"]
+        .as_array()
+        .ok_or_else(upstream)?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| {
+            *m == "external"
+                || (*m == "internal" && (!tunnel || cfg!(any(windows, target_os = "android"))))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if modes.is_empty() && tunnel && !cfg!(any(windows, target_os = "android")) {
+        return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
     }
-    *lock = Some(Connection {
+    if modes.is_empty() && !disconnected {
+        return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    let binding = profiles::Binding::new(
+        profiles::Route {
+            entry: entry.clone(),
+            headers: match v.get("headers") {
+                Some(x) => serde_json::from_value(x.clone()).map_err(|_| bad())?,
+                None => Default::default(),
+            },
+            proxy: v["proxy"].as_str().unwrap_or_default().into(),
+        },
+        &v,
+    )?;
+    Ok(Connection {
+        disconnected,
+        runs: Default::default(),
+        network: Default::default(),
+        #[cfg(any(windows, target_os = "android"))]
+        automation: Default::default(),
+        #[cfg(any(windows, target_os = "android"))]
+        binding,
+        #[cfg(windows)]
+        surfaces: None,
+        tunnel,
         entry,
         routing,
         instance: instance.clone(),
         http,
         pending: None,
+        choices: Default::default(),
+        visit: None,
+        privacy: None,
         session: None,
-    });
-    Ok(Json(json!({"instance":instance,"product":s.product})))
+        modes,
+    })
 }
-async fn login(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+struct Pending {
+    login: approval::Login,
+    state: String,
+    credential: String,
+    expires: tokio::time::Instant,
+    channel: Option<BrowserChannel>,
+}
+
+struct BrowserChannel {
+    authority: String,
+    streams: tls_channel::Window,
+}
+impl BrowserChannel {
+    fn new(url: &Url) -> Option<Self> {
+        let authority = format!("{}:{}", url.host()?, url.port_or_known_default()?);
+        Some(Self {
+            authority,
+            streams: tls_channel::Window::new(),
+        })
+    }
+    fn accepts(&self, r: &axum::extract::Request) -> bool {
+        r.method() == axum::http::Method::CONNECT
+            && r.version() == axum::http::Version::HTTP_11
+            && r.uri().scheme().is_none()
+            && r.uri().path_and_query().is_none()
+            && r.uri()
+                .authority()
+                .is_some_and(|target| target.as_str().eq_ignore_ascii_case(&self.authority))
+            && r.headers().get_all(header::HOST).iter().count() == 1
+            && r.headers()
+                .get(header::HOST)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(self.authority.as_bytes()))
+            && ![
+                header::ORIGIN,
+                header::CONTENT_LENGTH,
+                header::TRANSFER_ENCODING,
+                header::UPGRADE,
+            ]
+            .iter()
+            .any(|k| r.headers().contains_key(k))
+    }
+}
+// CONNECT is accepted only on the existing application listener. Never use
+// the request URI as an outbound URL. The browser terminates TLS with the
+// remote identity gateway, even if the account itself needs a forward proxy.
+async fn browser_channel(
+    State(s): State<Shared>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Outcome<Response> {
+    if req.method() != axum::http::Method::CONNECT {
+        if req.uri().authority().is_some() {
+            return Err(bad());
+        }
+        return Ok(next.run(req).await);
+    }
+    let (request, lease) = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        if let Some(privacy) = c.privacy.as_ref() {
+            privacy.tunnel(c, &req)?
+        } else {
+            let p = c.pending.as_ref().ok_or_else(signed_out)?;
+            let remain = p
+                .expires
+                .checked_duration_since(tokio::time::Instant::now())
+                .ok_or_else(signed_out)?;
+            let tunnel = p
+                .channel
+                .as_ref()
+                .filter(|t| t.accepts(&req))
+                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_TARGET_DENIED"))?;
+            let lease = tunnel
+                .streams
+                .acquire(remain)
+                .ok_or_else(|| fail(StatusCode::TOO_MANY_REQUESTS, "AUTH_STREAM_LIMIT"))?;
+            let r = c
+                .http
+                .get(format!("{}/client/identity-tunnel", c.entry))
+                .header(header::ORIGIN, &c.entry)
+                .header("x-daydream", "4")
+                .header(header::COOKIE, combine(&c.routing, &p.credential)?);
+            (r, lease)
+        }
+    };
+    let out = tls_channel::open(request).await.ok_or_else(upstream)?;
+    tls_channel::relay(lease, hyper::upgrade::on(&mut req), out);
+    Ok(StatusCode::OK.into_response())
+}
+
+#[cfg(windows)]
+fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<()> {
+    let profile = std::env::temp_dir().join(format!("ddh-auth-{}", uuid::Uuid::new_v4()));
+    let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|v| PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
+        .find(|v| v.is_file())
+        .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+    let mut cmd = std::process::Command::new(edge);
+    cmd.args([
+        "--inprivate",
+        "--new-window",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+    ])
+    .arg(format!("--user-data-dir={}", profile.display()));
+    if tunnel {
+        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+            .arg(format!(
+                "--proxy-bypass-list=<-loopback>;http://127.0.0.1:{port}"
+            ))
+            .arg("--disable-quic");
+    }
+    let mut agent = cmd
+        .arg(url.as_str())
+        .spawn()
+        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
+    std::thread::spawn(move || {
+        let _ = agent.wait();
+        if profile.parent() == Some(std::env::temp_dir().as_path())
+            && profile
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
+            && profile
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        {
+            let _ = std::fs::remove_dir_all(profile);
+        }
+    });
+    Ok(())
+}
+
+async fn login(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     let mut lock = s.connection.lock().await;
+    check(&s, &h)?;
     let c = lock.as_mut().ok_or_else(bad)?;
-    let reply = c
+    let mode = v["mode"].as_str().unwrap_or("external");
+    if !c.modes.iter().any(|m| m == mode) {
+        return Err(fail(StatusCode::FORBIDDEN, "AUTH_METHOD_DISABLED"));
+    }
+    if c.pending.is_some() || c.session.is_some() {
+        return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+    }
+    let tunnel = c.tunnel && mode == "internal";
+    let mut start = c
         .http
         .post(format!("{}/client/login", c.entry))
+        .query(&[("mode", mode)])
         .header("origin", &c.entry)
         .header("x-daydream", "4")
-        .header("x-loopback-port", s.port)
-        .send()
-        .await
-        .map_err(|_| upstream())?;
+        .header("x-loopback-port", s.port);
+    if tunnel {
+        start = start.header("x-identity-transport", "tunnel")
+    }
+    let reply = start.send().await.map_err(|_| upstream())?;
     if !reply.status().is_success() {
         return Err(upstream());
     }
@@ -230,18 +527,66 @@ async fn login(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
             .map(|(_, v)| v.to_string())
             .unwrap_or_default()
     };
-    let state = get("state");
+    let gated = value["nativeState"].as_str();
+    let state = gated.map(str::to_owned).unwrap_or_else(|| get("state"));
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || state.len() != 43
-        || get("code_challenge_method") != "S256"
-        || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)
+        || url.fragment().is_some()
+        || value["mode"] != mode
+        || (value["nativeIdentityTransport"] == "tunnel") != tunnel
+        || (mode == "internal" && gated.is_none())
+        || (gated.is_some()
+            && (url.query().is_some()
+                || !url.path().strip_prefix("/_ddh/start/").is_some_and(|id| {
+                    id.len() == 43
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                })))
+        || (gated.is_none()
+            && (get("code_challenge_method") != "S256"
+                || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)))
     {
         return Err(upstream());
     }
-    c.pending = Some((state, pending));
-    Ok(Json(json!({"authorize":url.as_str()})))
+    let channel = if tunnel {
+        Some(BrowserChannel::new(&url).ok_or_else(upstream)?)
+    } else {
+        None
+    };
+    c.pending = Some(Pending {
+        login: approval::Login {
+            internal: mode == "internal",
+            tunnel: mode == "internal" && (tunnel || cfg!(windows)),
+            origin: url.origin().ascii_serialization(),
+        },
+        state,
+        credential: pending,
+        channel,
+        expires: tokio::time::Instant::now() + Duration::from_secs(300),
+    });
+    #[cfg(windows)]
+    if mode == "internal" {
+        if let Err(error) = open_isolated(&url, tunnel, s.port) {
+            c.pending = None;
+            return Err(error);
+        }
+        return Ok(Json(json!({"opened":true,"mode":mode})));
+    }
+    #[cfg(target_os = "android")]
+    if mode == "internal" {
+        if android::login(url.as_str(), s.port, tunnel).is_err() {
+            c.pending = None;
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ISOLATED_LOGIN_REQUIRED",
+            ));
+        }
+        return Ok(Json(json!({"opened":true,"mode":mode})));
+    }
+    Ok(Json(json!({"authorize":url.as_str(),"mode":mode})))
 }
 async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&'static str> {
     let query = raw.filter(|v| v.len() < 8192).ok_or_else(bad)?;
@@ -256,108 +601,672 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         || !c
             .pending
             .as_ref()
-            .is_some_and(|(state, _)| state == &states[0].1)
+            .is_some_and(|p| p.expires > tokio::time::Instant::now() && p.state == states[0].1)
     {
         return Err(signed_out());
     }
-    let (_, pending) = c.pending.take().unwrap();
+    let pending = c.pending.take().unwrap();
     let res = c
         .http
         .get(format!("{}/client/callback", c.entry))
         .query(&params)
-        .header(header::COOKIE, combine(&c.routing, &pending)?)
-        .send()
-        .await
-        .map_err(|_| upstream())?;
+        .header(header::COOKIE, combine(&c.routing, &pending.credential)?);
+    let res = if pending.login.tunnel {
+        res.header("x-hotel-privacy-transport", "tunnel")
+    } else {
+        res
+    };
+    let res = res.send().await.map_err(|_| upstream())?;
     if res.status() != StatusCode::SEE_OTHER {
         return Err(signed_out());
+    }
+    c.visit = res
+        .headers()
+        .get("x-hotel-visit")
+        .filter(|v| v.as_bytes().len() == 43)
+        .cloned()
+        .map(|mut v| {
+            v.set_sensitive(true);
+            v
+        });
+    c.network=Default::default();
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        c.automation = Default::default();
     }
     c.session = Some(credential(
         &res,
         &format!("__Host-ddh-{}-session", s.product),
     )?);
+    c.privacy = approval::Session::receive(pending.login, res.headers());
+    c.choices = choices::Choices::interactive();
     Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
+}
+#[cfg(windows)]
+async fn focus(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let lock = s.connection.lock().await;
+    let c = lock
+        .as_ref()
+        .filter(|c| c.session.is_some() && s.product == "traveler")
+        .ok_or_else(signed_out)?;
+    c.binding.verify(&h)?;
+    let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
+    Ok(Json(
+        json!({"shortcut":desktop::take_shortcut(s.port),"focus":desk.poll().into_iter().map(|x|x.to_string()).collect::<Vec<_>>()}),
+    ))
+}
+#[cfg(target_os = "android")]
+async fn shortcut_request(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let lock = s.connection.lock().await;
+    let c = lock
+        .as_ref()
+        .filter(|c| c.session.is_some() && s.product == "traveler")
+        .ok_or_else(signed_out)?;
+    c.binding.verify(&h)?;
+    let ack = v["ack"].as_str().unwrap_or("");
+    if !ack.is_empty() && ack.parse::<uuid::Uuid>().is_err() {
+        return Err(bad());
+    }
+    let queued = android::pending(ack).map_err(|_| upstream())?;
+    match queued.split_once(':') {
+        Some((request, target)) if request.parse::<uuid::Uuid>().is_ok() => {
+            Ok(Json(json!({"request":request,"target":target})))
+        }
+        _ => Ok(Json(json!({}))),
+    }
+}
+#[cfg(any(windows, target_os = "android"))]
+async fn shortcut_file(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Outcome<Json<Value>> {
+    check(&s, &h)?;
+    let id = v["dream"]
+        .as_str()
+        .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        .ok_or_else(bad)?;
+    let (title, target) = {
+        let lock = s.connection.lock().await;
+        let c = lock
+            .as_ref()
+            .filter(|_| s.product == "traveler")
+            .ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        #[cfg(windows)]
+        let desk = c.surfaces.as_ref().ok_or_else(signed_out)?;
+        #[cfg(target_os = "android")]
+        let traveler = c.binding.owner.as_ref().ok_or_else(signed_out)?;
+        let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+        let reply = c
+            .http
+            .post(format!("{}/client/rpc", c.entry))
+            .header(header::COOKIE, combine(&c.routing, cookie)?)
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .json(&json!({"command":"catalog","data":{}}))
+            .send()
+            .await
+            .map_err(|_| upstream())?;
+        if !reply.status().is_success() {
+            return Err(upstream());
+        }
+        let catalog = parse(reply).await?;
+        let title = catalog
+            .as_array()
+            .ok_or_else(upstream)?
+            .iter()
+            .find(|x| x["id"] == id.to_string())
+            .and_then(|x| x["title"].as_str())
+            .ok_or_else(bad)?
+            .to_owned();
+        #[cfg(windows)]
+        let target = desk.target(id);
+        #[cfg(target_os = "android")]
+        let target = {
+            use ring::digest::{SHA256, digest};
+            let key = json!([c.instance, traveler]).to_string();
+            let hash: String = digest(&SHA256, key.as_bytes())
+                .as_ref()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect();
+            format!("{id}.{hash}")
+        };
+        (title, target)
+    };
+    #[cfg(target_os = "android")]
+    let created = tokio::task::spawn_blocking(move || android::pin(&title, &target))
+        .await
+        .map_err(|_| upstream())?
+        .map_err(|_| fail(StatusCode::CONFLICT, "SHORTCUT_UNAVAILABLE"))?;
+    #[cfg(windows)]
+    let created = tokio::task::spawn_blocking(move || shortcut::create(title, target))
+        .await
+        .map_err(|_| upstream())?
+        .map_err(|_| fail(StatusCode::CONFLICT, "SHORTCUT_FAILED"))?;
+    Ok(Json(json!({"created":created})))
+}
+fn with_connection(offline: bool, mut response: Response) -> Response {
+    if offline {
+        response
+            .headers_mut()
+            .insert("x-hotel-offline", HeaderValue::from_static("1"));
+    }
+    response
+}
+fn probe_request(c: &Connection, cookie: &str, probe: &Value) -> Outcome<reqwest::RequestBuilder> {
+    Ok(c.http
+        .post(format!("{}/client/rpc", c.entry))
+        .header(header::COOKIE, combine(&c.routing, cookie)?)
+        .header("origin", &c.entry)
+        .header("x-daydream", "4")
+        .json(&json!({"command":"check","data":probe})))
+}
+#[cfg(any(windows, target_os = "android"))]
+async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
+    for probe in profiles::offline::probes(&c.binding).await? {
+        let response = probe_request(c, cookie, &probe)?
+            .send()
+            .await
+            .map_err(|_| upstream())?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(signed_out());
+        }
+        if status.is_success() {
+            let reply = parse(response).await?;
+            profiles::offline::refresh(&c.binding, &probe, &reply).await?;
+        } else if matches!(status.as_u16(), 400 | 403 | 404 | 409 | 410) {
+            profiles::offline::denied(&c.binding, &probe).await?;
+            c.runs.forget(&probe["dream"]);
+        } else {
+            return Err(upstream());
+        }
+    }
+    Ok(())
 }
 async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
+    if body["command"]=="pushListen" {return Err(bad())}
+    if s.product == "traveler" && body["command"] == "netIO" {
+        return network::dispatch(&s,&h,&body["data"]).await;
+    }
     let mut lock = s.connection.lock().await;
+    check(&s, &h)?;
+    let c = lock.as_mut().ok_or_else(signed_out)?;
+    if c.session.is_none() {
+        return Err(signed_out());
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if body["command"] != "me" || c.binding.owner.is_some() {
+        c.binding.verify(&h)?;
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    let permission = if s.product == "traveler"
+        && body["command"] == "local"
+        && matches!(body["data"]["method"].as_str(), Some("invoke" | "resource"))
+        && let Some(scope) = c
+            .runs
+            .disclosure(&body["data"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?
+    {
+        if c.choices.allows_private() {
+            Some((scope, false))
+        } else {
+            let store = c.binding.vault().ok_or_else(signed_out)?;
+            drop(lock);
+            let decision = profiles::offline::confirm(store, scope.clone()).await?;
+            lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let current = lock.as_mut().ok_or_else(signed_out)?;
+            current.binding.verify(&h)?;
+            if current
+                .runs
+                .disclosure(&body["data"])
+                .map_err(|_| signed_out())?
+                .as_ref()
+                != Some(&scope)
+            {
+                return Err(signed_out());
+            }
+            if decision == 3 {
+                current
+                    .binding
+                    .vault()
+                    .ok_or_else(signed_out)?
+                    .remember_read(&scope)
+                    .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+            }
+            Some((scope, decision == 2))
+        }
+    } else {
+        None
+    };
+    #[cfg(not(any(windows, target_os = "android")))]
+    let permission = None;
     let c = lock.as_mut().ok_or_else(signed_out)?;
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
-    let reply = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
-        .header(header::COOKIE, combine(&c.routing, &cookie)?)
-        .header("origin", &c.entry)
-        .header("x-daydream", "4")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| upstream())?;
-    let status = reply.status();
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler"
+        && let Some(cmd @ ("localPrivacyPreferences" | "forgetLocalPrivacy")) =
+            body["command"].as_str()
+    {
+        let v = c
+            .binding
+            .vault()
+            .ok_or_else(|| fail(StatusCode::CONFLICT, "LOCAL_STORAGE_UNAVAILABLE"))?;
+        return Ok(Json(
+            v.manage_read(cmd, &body["data"])
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?,
+        )
+        .into_response());
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler"
+        && matches!(
+            body["command"].as_str(),
+            Some("offlineStatus" | "removeDownload")
+        )
+    {
+        let cmd = body["command"].as_str().ok_or_else(bad)?.to_string();
+        let data = body["data"].clone();
+        let out = profiles::offline::dispatch(&c.binding, &cmd, data).await?;
+        return Ok(Json(out).into_response());
+    }
+    if body["command"] == "closeLoginChoice" {
+        let scope = body["data"]["scope"].as_str().ok_or_else(bad)?;
+        match scope {
+            "localPrivacy" | "device" => {
+                c.choices.close(scope);
+                return Ok(Json(json!({"closed":scope})).into_response());
+            }
+            "cloudPrivacy" | "all" => c.choices.close(scope),
+            _ => return Err(bad()),
+        }
+    }
+    if body["command"]=="peer" && s.product=="traveler" {
+        let request=&body["data"];
+        let reject=|e|fail(StatusCode::FORBIDDEN,e);
+        let check=c.runs.peer_probe(request).map_err(reject)?;
+        let answer=if let Some(binding)=&check{
+            if c.disconnected{return Err(reject("OFFLINE"))}
+            let response=probe_request(c,cookie,binding)?.timeout(Duration::from_secs(5))
+                .send().await.map_err(|_|upstream())?;
+            let status=response.status();
+            let result=parse(response).await?;
+            if !status.is_success(){return Ok((status,Json(result)).into_response())}
+            result
+        }else{Value::Null};
+        return Ok(Json(c.runs.peer_call(request,check,answer).await.map_err(reject)?).into_response())
+    }
+    if body["command"] == "local" && s.product == "traveler" {
+        if let Some(check) = c
+            .runs
+            .probe(&body["data"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?
+        {
+            let remote = if c.disconnected {
+                None
+            } else {
+                match probe_request(c, cookie, &check)?.send().await {
+                    Ok(r) => Some(r),
+                    #[cfg(any(windows, target_os = "android"))]
+                    Err(e) if (e.is_connect() || e.is_timeout()) && c.binding.can_disconnect() => {
+                        None
+                    }
+                    Err(_) => return Err(upstream()),
+                }
+            };
+            #[cfg(any(windows, target_os = "android"))]
+            if remote.is_none() {
+                c.disconnected = true;
+                let mut local =
+                    profiles::offline::dispatch(&c.binding, "check", check.clone()).await?;
+                c.runs
+                    .accepted("check", &check, &mut local)
+                    .await
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                let answer = c
+                    .runs
+                    .call_approved(body["data"].clone(), permission)
+                    .await
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                return Ok(with_connection(true, Json(answer).into_response()));
+            }
+            let response = remote.ok_or_else(upstream)?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED {
+                #[cfg(any(windows, target_os = "android"))]
+                c.binding.expire(&s.product).await?;
+                *lock = None;
+                return Err(signed_out());
+            }
+            if status.is_redirection() {
+                return Err(upstream());
+            }
+            let mut answer = parse(response).await?;
+            if !status.is_success() {
+                if status.is_client_error() {
+                    #[cfg(any(windows, target_os = "android"))]
+                    profiles::offline::denied(&c.binding, &check).await?;
+                    c.runs.forget(&check["dream"])
+                }
+                return Ok((status, Json(answer)).into_response());
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            profiles::offline::refresh(&c.binding, &check, &answer).await?;
+            c.runs
+                .accepted("check", &check, &mut answer)
+                .await
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        }
+        let answer = c
+            .runs
+            .call_approved(body["data"].clone(), permission)
+            .await
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        return Ok(Json(answer).into_response());
+    }
+    #[cfg(windows)]
+    let admitted =
+        if body["command"] == "open" && s.product == "traveler" && body["data"]["download"] != true
+        {
+            let app = body["data"]["dream"]
+                .as_str()
+                .and_then(|v| v.parse::<uuid::Uuid>().ok())
+                .ok_or_else(bad)?;
+            let surfaces = c.surfaces.as_mut().ok_or_else(signed_out)?;
+            match surfaces.reserve(app).map_err(|_| upstream())? {
+                shortcut::Reservation::OtherProcess => {
+                    return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
+                }
+                guard => Some(guard),
+            }
+        } else {
+            None
+        };
+    #[cfg(windows)]
+    if body["command"] == "close"
+        && let Some(app) = body["data"]["dream"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        && let Some(surfaces) = c.surfaces.as_mut()
+    {
+        surfaces.close(app);
+    }
+    let cmd = body["command"].as_str().ok_or_else(bad)?;
+    #[cfg(any(windows, target_os = "android"))]
+    let initial_verification = c.binding.owner.is_none();
+    let reconnect = cmd == "me" && body["data"]["reconnect"] == true;
+    let mut request = c.http.post(format!("{}/client/rpc", c.entry));
+    if let Some(session) = &c.privacy {
+        request = request.header("x-hotel-privacy", session.guard.clone());
+    }
+    if let Some(proof) = &c.visit {
+        request = request.header("x-hotel-visit", proof.clone());
+    }
+    let reply = if c.disconnected && !reconnect {
+        None
+    } else {
+        match request
+            .header(header::COOKIE, combine(&c.routing, cookie)?)
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(reply) => Some(reply),
+            #[cfg(any(windows, target_os = "android"))]
+            Err(e)
+                if s.product == "traveler"
+                    && !reconnect
+                    && matches!(cmd, "check" | "me" | "open" | "catalog")
+                    && (e.is_connect() || e.is_timeout())
+                    && c.binding.can_disconnect() =>
+            {
+                c.disconnected = true;
+                None
+            }
+            Err(_) => return Err(upstream()),
+        }
+    };
+    let status = reply
+        .as_ref()
+        .map_or(StatusCode::OK, reqwest::Response::status);
     if status == StatusCode::UNAUTHORIZED {
-        c.session = None;
+        #[cfg(any(windows, target_os = "android"))]
+        c.binding.expire(&s.product).await?;
+        *lock = None;
         return Err(signed_out());
     }
     if status.is_redirection() {
         return Err(upstream());
     }
-    let value = parse(reply).await?;
+    let from_server = reply.is_some();
+    let mut value = match reply {
+        Some(reply) => parse(reply).await?,
+        #[cfg(any(windows, target_os = "android"))]
+        None => profiles::offline::dispatch(&c.binding, cmd, body["data"].clone()).await?,
+        #[cfg(not(any(windows, target_os = "android")))]
+        None => return Err(upstream()),
+    };
+    if s.product == "traveler" {
+        #[cfg(any(windows, target_os = "android"))]
+        if from_server && status.is_success() {
+            if cmd == "open" && body["data"]["download"] == true {
+                let summary =
+                    profiles::offline::download(&c.binding, body["data"].clone(), value).await?;
+                return Ok(Json(summary).into_response());
+            }
+            if cmd == "revoke" && body["data"]["cap"] == "open" {
+                profiles::offline::denied(&c.binding, &body["data"]).await?;
+            }
+            if matches!(cmd, "open" | "check") {
+                profiles::offline::refresh(&c.binding, &body["data"], &value).await?;
+            }
+        }
+        if status.is_success() {
+            c.runs
+                .accepted(cmd, &body["data"], &mut value)
+                .await
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        } else if matches!(cmd, "check" | "open") && status.is_client_error() {
+            #[cfg(any(windows, target_os = "android"))]
+            profiles::offline::denied(&c.binding, &body["data"]).await?;
+            c.runs.forget(&body["data"]["dream"]);
+        }
+    }
+    // Commit only after decoding an accepted response. On failure or
+    // cancellation the pending handle drops with this request.
+    #[cfg(windows)]
+    if let Some(guard) = admitted
+        && status.is_success()
+        && let Some(surfaces) = c.surfaces.as_mut()
+    {
+        surfaces.commit(guard);
+    }
     if body["command"] == "me"
         && status.is_success()
         && (value["instance"] != c.instance || value["product"] != s.product)
     {
-        c.session = None;
+        #[cfg(any(windows, target_os = "android"))]
+        c.binding.expire(&s.product).await?;
+        *lock = None;
         return Err(signed_out());
     }
-    Ok((status, Json(value)).into_response())
+    #[cfg(any(windows, target_os = "android"))]
+    if body["command"] == "me"
+        && status.is_success()
+        && let Err(e) = c
+            .binding
+            .identify(&s.product, &c.instance, cookie, &mut value)
+            .await
+    {
+        // A callback selecting the wrong traveler cannot claim the saved profile.
+        let _ = profiles::release(c, &s.product, false).await;
+        *lock = None;
+        return Err(e);
+    }
+    #[cfg(windows)]
+    if s.product == "traveler" && body["command"] == "me" && status.is_success() {
+        let user = value["id"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+            .ok_or_else(upstream)?;
+        if c.surfaces
+            .as_ref()
+            .is_none_or(|v| !v.matches(&c.instance, user))
+        {
+            c.surfaces = Some(shortcut::Surfaces::new(&c.instance, user));
+        }
+    }
+    if status.is_success() {
+        if body["command"] == "me" {
+            if from_server {
+                #[cfg(any(windows, target_os = "android"))]
+                if s.product == "traveler"
+                    && (c.disconnected || initial_verification)
+                    && let Err(e) = revalidate(c, cookie).await
+                {
+                    if e.0 == StatusCode::UNAUTHORIZED {
+                        c.binding.expire(&s.product).await?;
+                        *lock = None;
+                    }
+                    return Err(e);
+                }
+                c.disconnected = false;
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if s.product == "traveler"
+                && let Some(vault) = c.binding.vault()
+            {
+                c.runs.bind(Arc::new(vault));
+            }
+            value["disconnected"] = json!(c.disconnected);
+            choices::confirm(&s, c, &mut value);
+        } else if body["command"] == "closeLoginChoice" {
+            c.visit = None;
+        }
+    }
+    if from_server && status.is_success() && s.product == "traveler" {
+        #[cfg(any(windows,target_os="android"))]
+        if cmd=="revoke" && body["data"]["cap"]=="open"
+            && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
+            value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
+        }
+        approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
+    }
+    Ok(with_connection(
+        c.disconnected,
+        (status, Json(value)).into_response(),
+    ))
 }
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     check(&s, &h)?;
-    if let Some(c) = s.connection.lock().await.take()
-        && let Some(cookie) = c.session
+    #[cfg(any(windows, target_os = "android"))]
     {
-        let _ = c
-            .http
-            .post(format!("{}/client/logout", c.entry))
-            .header(header::COOKIE, combine(&c.routing, &cookie)?)
-            .header("origin", &c.entry)
-            .header("x-daydream", "4")
-            .send()
-            .await;
+        let mut lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let mut revoked = true;
+        if let Some(c) = lock.as_ref() {
+            if c.binding.owner.is_some() {
+                c.binding.verify(&h)?
+            }
+            if s.product=="traveler" && c.binding.owner.is_some() {
+                // Logout must still revoke the authenticated session even if
+                // the OS has already removed access to its notification store.
+                if reminders::clear(c,None).await.is_err(){eprintln!("system reminder cleanup unavailable")}
+            }
+            revoked = profiles::release(c, &s.product, true).await?;
+        }
+        let boot = lock
+            .as_ref()
+            .filter(|c| c.binding.owner.is_some())
+            .map(|_| rotate(&s, "new"));
+        *lock = None;
+        Ok(Json(json!({"ok":true,"revoked":revoked,"boot":boot})))
     }
-    Ok(Json(json!({"ok":true})))
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        if let Some(c) = s.connection.lock().await.take()
+            && let Some(cookie) = c.session.or_else(|| c.pending.map(|v| v.credential))
+        {
+            let _ = c
+                .http
+                .post(format!("{}/client/logout", c.entry))
+                .header(header::COOKIE, combine(&c.routing, &cookie)?)
+                .header("origin", &c.entry)
+                .header("x-daydream", "4")
+                .send()
+                .await;
+        }
+        Ok(Json(json!({"ok":true})))
+    }
 }
 pub async fn launch(
     root: PathBuf,
     product: String,
 ) -> std::io::Result<(String, impl Future<Output = std::io::Result<()>>)> {
+    let (url,_,server)=listener(root,product).await?;
+    Ok((url,server))
+}
+async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,impl Future<Output = std::io::Result<()>>)> {
     let index = std::fs::read_to_string(root.join("index.html"))?;
     if !matches!(product.as_str(), "traveler" | "studio" | "admin")
         || !index.contains(&format!("data-product=\"{product}\""))
     {
         return Err(std::io::Error::other("Invalid client bundle"));
     }
-    let mut bytes = [0u8; 32];
-    SystemRandom::new().fill(&mut bytes).expect("entropy");
-    let ticket = URL_SAFE_NO_PAD.encode(bytes);
+    let access = Access::new("restore");
+    let ticket = access.boot.as_deref().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/#native={ticket}");
-    SystemRandom::new().fill(&mut bytes).expect("entropy");
     let state = Arc::new(Local {
         port,
         product,
-        ticket: URL_SAFE_NO_PAD.encode(bytes),
-        boot: std::sync::Mutex::new(Some(ticket)),
-        born: std::time::Instant::now(),
+        access: std::sync::Mutex::new(access),
         connection: Mutex::new(None),
     });
-    let router=Router::new().route("/client/activate",post(activate)).route("/client/connect",post(connect)).route("/client/login",post(login)).route("/client/logout",post(logout)).route("/client/callback",get(callback)).route("/client/rpc",post(call))
- .fallback_service(ServeDir::new(root)).layer(axum::extract::DefaultBodyLimit::max(100*1024))
- .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
+    let router = Router::new();
+    #[cfg(windows)]
+    let router = router
+        .route("/client/transfer", post(transfer::handle))
+        .route("/client/focus", post(focus));
+    #[cfg(target_os = "android")]
+    let router = router.route("/client/shortcut-request", post(shortcut_request));
+    #[cfg(any(windows, target_os = "android"))]
+    let router = router
+        .route("/client/shortcut", post(shortcut_file))
+        .route("/client/push", post(push::listen))
+        .route("/client/reminders",post(reminders::handle))
+        .route("/client/automation", post(automation::console))
+        .route("/agent/v1", post(automation::client))
+        .route("/client/accounts", post(profiles::handle))
+        .route("/client/device", post(custody::handle))
+        .route("/client/preferences", post(preferences::handle));
+    let router = router
+        .route("/client/activate", post(activate))
+        .route("/client/connect", post(connect))
+        .route("/client/login", post(login))
+        .route("/client/logout", post(logout))
+        .route("/client/callback", get(callback))
+        .route("/client/rpc", post(call));
+    let router=device_worker::assets(router,root)
+ .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
+ .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
+ .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
- .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state);
-    Ok((url, async move { axum::serve(listener, router).await }))
+ .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"))).with_state(state.clone());
+    Ok((url,state, async move { axum::serve(listener, router).await }))
 }
 #[cfg(target_os = "android")]
 mod android;
@@ -367,12 +1276,14 @@ mod tests {
     #[tokio::test]
     async fn one_use() {
         let s = Arc::new(Local {
-            ticket: "session".to_string(),
+            access: std::sync::Mutex::new(Access {
+                ticket: "session".to_string(),
+                boot: Some("boot".to_owned()),
+                ..Access::new("restore")
+            }),
             port: 54321,
             product: "admin".to_string(),
             connection: Mutex::new(None),
-            boot: std::sync::Mutex::new(Some("boot".to_owned())),
-            born: std::time::Instant::now(),
         });
         let mut h = HeaderMap::new();
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54321"));
@@ -382,6 +1293,20 @@ mod tests {
         assert!(activate(State(s.clone()), h.clone()).await.is_err());
         h.insert("x-native-session", HeaderValue::from_static("session"));
         assert!(check(&s, &h).is_ok());
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            let next = rotate(&s, "new");
+            assert!(check(&s, &h).is_err());
+            h.insert("x-native-session", HeaderValue::from_str(&next).unwrap());
+            let reply = activate(State(s.clone()), h.clone()).await.unwrap();
+            assert_eq!(reply.0["initial"], "new");
+            assert!(activate(State(s.clone()), h.clone()).await.is_err());
+            h.insert(
+                "x-native-session",
+                HeaderValue::from_str(reply.0["session"].as_str().unwrap()).unwrap(),
+            );
+            assert!(check(&s, &h).is_ok());
+        }
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54322"));
         assert!(check(&s, &h).is_err());
     }
@@ -398,6 +1323,93 @@ mod tests {
         assert_eq!(h, "route=1; __Host-ddh-admin-session=abc");
         assert!(h.is_sensitive());
     }
+    #[test]
+    fn product_route_never_overrides_the_authorized_application() {
+        assert!(product_route(
+            "x-hotel-product",
+            &json!("traveler"),
+            "traveler"
+        ));
+        assert!(!product_route(
+            "x-hotel-product",
+            &json!("admin"),
+            "traveler"
+        ));
+        assert!(!product_route(
+            "x-hotel-key",
+            &json!("traveler"),
+            "traveler"
+        ));
+        assert!(!product_route("x-hotel-privacy", &json!("admin"), "admin"));
+    }
+    #[test]
+    fn exact_browser_destination() {
+        use axum::{body::Body, extract::Request};
+        let endpoint = Url::parse("https://login.example.test:16090/_ddh/start/test").unwrap();
+        let channel = BrowserChannel::new(&endpoint).unwrap();
+        let request = |target: &str| {
+            Request::builder()
+                .method("CONNECT")
+                .uri(target)
+                .header("Host", "login.example.test:16090")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(channel.accepts(&request("login.example.test:16090")));
+        for dst in [
+            "login.example.test:443",
+            "login.example.test:80",
+            "127.0.0.1:16090",
+            "other.example.test:16090",
+            "https://login.example.test:16090/path",
+        ] {
+            assert!(!channel.accepts(&request(dst)), "{dst}");
+        }
+        for (k, v) in [
+            ("host", "second.example.test:16090"),
+            ("origin", "https://untrusted.invalid"),
+            ("upgrade", "websocket"),
+            ("content-length", "6"),
+        ] {
+            let mut r = request("login.example.test:16090");
+            r.headers_mut().append(k, HeaderValue::from_static(v));
+            assert!(!channel.accepts(&r))
+        }
+        assert_eq!(
+            BrowserChannel::new(&Url::parse("https://login.example.test").unwrap())
+                .unwrap()
+                .authority,
+            "login.example.test:443"
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_refuses_connect_outside_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("ddh-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), r#"<body data-product="traveler">"#).unwrap();
+        let (url, srv) = launch(dir.clone(), "traveler".into()).await.unwrap();
+        let task = tokio::spawn(srv);
+        let mut conn = tokio::net::TcpStream::connect((
+            "127.0.0.1",
+            Url::parse(&url).unwrap().port().unwrap(),
+        ))
+        .await
+        .unwrap();
+        conn.write_all(b"CONNECT login.example.test:443 HTTP/1.1\r\nHost: login.example.test:443\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = vec![0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        std::fs::remove_file(dir.join("index.html")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(response[..n].starts_with(b"HTTP/1.1 401 "));
+    }
+
     #[test]
     fn endpoints() {
         for url in [

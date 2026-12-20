@@ -130,6 +130,7 @@ async function browser(executable, name, entry = "/") {
   );
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await once(ws, "open");
+  let httpActivity = 0;
   const calls = new Map();
   let next = 0;
   ws.onmessage = ({ data }) => {
@@ -137,6 +138,15 @@ async function browser(executable, name, entry = "/") {
     if (method === "Network.webSocketFrameSent" || method === "Network.webSocketFrameReceived")
       frames.push(params.response.payloadData);
     if (method === "Network.requestWillBeSent") requests.push(params.request);
+    if (
+      [
+        "Network.loadingFailed",
+        "Network.loadingFinished",
+        "Network.responseReceived",
+        "Network.dataReceived",
+      ].includes(method)
+    )
+      httpActivity++;
     const pending = calls.get(id);
     if (pending) {
       calls.delete(id);
@@ -168,7 +178,25 @@ async function browser(executable, name, entry = "/") {
   browsers.push({ ws, send });
   await send("Network.enable", { maxPostDataSize: 12582912 });
   await reload();
-  return { evaluate, reload, send };
+  // Navigation may finish after the composer appears. Wait for HTTP completions
+  // and a quiet gateway before taking the baseline, never after selecting a file.
+  const idle = async (log) => {
+    for (let i = 0; i < 20; i++) {
+      const before = requests.length;
+      const activity = httpActivity;
+      const size = statSync(log).size;
+      await sleep(1000);
+      if (
+        (await evaluate("document.readyState === 'complete'")) &&
+        httpActivity === activity &&
+        requests.length === before &&
+        statSync(log).size === size
+      )
+        return;
+    }
+    throw Error("Chat gateway did not settle before file selection");
+  };
+  return { evaluate, reload, send, idle };
 }
 
 // Test double for the external quota service. Files, database, cryptography and sockets are real.
@@ -545,9 +573,9 @@ try {
   watchPixels(
     await A.evaluate("file.arrayBuffer().then(b=>Array.from(new Uint8Array(b).slice(-96,-48)))"),
   );
-  await sleep(600);
-  const checkpoint = requests.length;
   const log = join(root, "logs/daydream-access.log");
+  await A.idle(log);
+  const checkpoint = requests.length;
   const gatewayBytes = statSync(log).size;
   assert(
     await A.evaluate(
@@ -1519,7 +1547,7 @@ try {
     A,
     'document.querySelector("textarea") && document.body.innerText.includes("加密公屏")',
   );
-  await sleep(600);
+  await A.idle(log);
   const [linkedBefore] = await query(
     "select count(*)::int as n from chat_media_uploads where status='LINKED'",
   );

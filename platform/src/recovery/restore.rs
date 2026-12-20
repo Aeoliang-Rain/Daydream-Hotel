@@ -1,0 +1,298 @@
+use super::*;
+use futures_util::{TryStreamExt, pin_mut};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio_postgres::{Row, RowStream, types::ToSql};
+
+const REVIEW: Fault = Fault(409, "REVIEW_REQUIRED");
+const CONFLICT: Fault = Fault(409, "CONFLICT_REVIEW_REQUIRED");
+const MISSING: Fault = Fault(409, "RESTORE_DEPENDENCY_MISSING");
+const MANY: Fault = Fault(413, "RESTORE_BATCH_LIMIT");
+// Individual conflict decisions and reasons must fit within the transport envelope.
+const MAX_CONFLICTS: usize = 1_000;
+
+#[derive(Default)]
+struct Impact {
+    records: BTreeSet<i64>,
+    owners: BTreeSet<Uuid>,
+    others: BTreeSet<Uuid>,
+    later: i64,
+    kind: String,
+    object: Uuid,
+    dream: Uuid,
+    room: Option<Uuid>,
+    resource: Option<String>,
+}
+
+impl Impact {
+    fn describe(&self, key: &str) -> Value {
+        json!({"id":key,"kind":self.kind,"object":self.object,"dream":self.dream,"room":self.room,
+            "resource":self.resource,"affected":self.records.len(),"later":self.later,"owners":self.owners,
+            "participants":self.others.len(),"related":self.others.iter().take(16).collect::<Vec<_>>()})
+    }
+}
+
+// Group a sealed message with its media and a shared document with its attachments.
+// An administrator cannot choose two different outcomes for one logical object.
+async fn impacts(
+    rows: RowStream,
+    h: &mut Sha256,
+) -> Res<(BTreeMap<String, Impact>, BTreeSet<i64>, usize, usize)> {
+    let mut total = 0;
+    let mut files = 0;
+    pin_mut!(rows);
+    let mut changes = BTreeMap::<String, Impact>::new();
+    let mut suppressed = BTreeSet::new();
+    while let Some(r) = rows.try_next().await? {
+        total += 1;
+        files += usize::from(r.get::<_, &str>(2).starts_with("@file/"));
+        let owner: Uuid = r.get(0);
+        let app: Uuid = r.get(1);
+        let n: i64 = r.get(3);
+        let previous: Option<&str> = r.get(4);
+        let current: Option<&str> = r.get(5);
+        let kind: Option<&str> = r.get(6);
+        let meta: Value = r.get(7);
+        h.update(serde_json::to_vec(&(owner, app, n, previous, current, kind, &meta)).unwrap());
+        match kind {
+            Some("dependency") => return Err(MISSING),
+            Some("erased" | "withdrawn") => {
+                suppressed.insert(n);
+            }
+            Some(k) => {
+                let object = r.get::<_, Option<Uuid>>(8).ok_or(MISSING)?;
+                let key = digest(&serde_json::to_vec(&(app, object, k)).unwrap());
+                let conflict = changes.entry(key).or_default();
+                conflict.kind = k.into();
+                conflict.object = object;
+                conflict.dream = app;
+                conflict.room = r.get(9);
+                conflict.resource = meta["resource"].as_str().map(str::to_owned);
+                conflict.records.insert(n);
+                conflict.owners.insert(owner);
+                conflict.later += r.get::<_, i64>(10);
+                if let Some(people) = meta["participantIds"].as_array() {
+                    for p in people {
+                        conflict
+                            .others
+                            .insert(p.as_str().and_then(|s| s.parse().ok()).ok_or(MISSING)?);
+                    }
+                }
+            }
+            None => (),
+        }
+    }
+    if changes.len() > MAX_CONFLICTS {
+        return Err(MANY);
+    }
+    Ok((changes, suppressed, total, files))
+}
+
+fn decisions(
+    data: &Value,
+    conflicts: &BTreeMap<String, Impact>,
+    operator: bool,
+    skipped: &mut BTreeSet<i64>,
+) -> Res<Vec<Value>> {
+    let choices = if data["decisions"].is_null() {
+        &[][..]
+    } else {
+        data["decisions"].as_array().ok_or(CONFLICT)?.as_slice()
+    };
+    if choices.len() != conflicts.len() || (!operator && !choices.is_empty()) {
+        return Err(CONFLICT);
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in choices {
+        let key = raw["id"]
+            .as_str()
+            .filter(|s| seen.insert(*s))
+            .ok_or(CONFLICT)?;
+        let group = conflicts.get(key).ok_or(CONFLICT)?;
+        let why = raw["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 600 && !s.chars().any(char::is_control))
+            .ok_or(CONFLICT)?;
+        let keep = match raw["choice"].as_str() {
+            Some("keep") => true,
+            Some("restore") => false,
+            _ => return Err(CONFLICT),
+        };
+        if keep {
+            skipped.extend(group.records.iter().copied());
+        }
+        out.push(
+            json!({"id":key,"object":group.object,"keep":keep,"reason":why,"kind":group.kind}),
+        );
+    }
+    Ok(out)
+}
+
+async fn preferences(t: &Transaction<'_>, point: Uuid, user: Option<Uuid>) -> Res<Vec<Row>> {
+    Ok(t.query("WITH bound AS (
+        SELECT (document->'profiles'->>'through')::bigint n FROM checkpoint_seal WHERE point=$1
+      ), historical AS (
+        SELECT DISTINCT ON(p.traveler) p.traveler,p.digest FROM recovery_profile p,bound
+        WHERE p.n<=bound.n AND ($2::uuid IS NULL OR p.traveler=$2) ORDER BY p.traveler,p.n DESC
+      )
+      SELECT t.id,t.revision,p.digest FROM historical p JOIN traveler t ON t.id=p.traveler
+      WHERE t.enabled AND encode(sha256(convert_to(jsonb_build_object('name',t.name,'favorites',t.favorites)::text,'UTF8')),'hex')<>p.digest
+      ORDER BY t.id FOR UPDATE OF t",&[&point,&user]).await?)
+}
+
+pub(crate) async fn run(
+    volume: &volume::Volume,
+    t: &Transaction<'_>,
+    actor: Uuid,
+    operator: bool,
+    cmd: &str,
+    v: &Value,
+) -> Res<Value> {
+    let point = hotel::id(v, "point")?;
+    let (user, app) = match v["scope"].as_str() {
+        Some("hotel") if operator => (None, None),
+        Some("traveler") if operator => (Some(hotel::id(v, "traveler")?), None),
+        Some("dream") => (None, Some(hotel::id(v, "dream")?)),
+        _ => return Err(DENIED),
+    };
+    if !v["traveler"].is_null() && user.is_none() || !v["dream"].is_null() && app.is_none() {
+        return Err(DENIED);
+    }
+    t.batch_execute("SET LOCAL lock_timeout='5s'; SELECT pg_advisory_xact_lock(208001)")
+        .await?;
+    let delegation = if let Some(id) = app {
+        authorize(t, actor, id, operator).await?
+    } else {
+        None
+    };
+    if let Some(id) = user
+        && t.query_opt(
+            "SELECT 1 FROM traveler WHERE id=$1 AND enabled FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(DENIED);
+    }
+    if cmd == "restore" {
+        t.batch_execute("LOCK TABLE encrypted_recipient,encrypted_edition,encrypted_release,managed_item,secure_room,secure_member,secure_message,secure_media,device_identity IN SHARE MODE").await?;
+    }
+    let (cutoff, _) = seals::inspect(t, volume, point, user, app).await?;
+    let profiles = if app.is_none() {
+        preferences(t, point, user).await?
+    } else {
+        vec![]
+    };
+    let mut h = Sha256::new();
+    let root=t.query_one("SELECT epoch,policy_revision,login_revision,s.checksum FROM hotel_instance JOIN checkpoint_seal s ON s.point=$1 FOR SHARE",&[&point]).await?;
+    let binding = (
+        root.get::<_, i64>(0),
+        root.get::<_, i64>(1),
+        root.get::<_, i64>(2),
+        root.get::<_, &str>(3),
+    );
+    h.update(
+        serde_json::to_vec(&(binding, point, actor, operator, user, app, delegation)).unwrap(),
+    );
+    for p in &profiles {
+        h.update(
+            serde_json::to_vec(&(p.get::<_, Uuid>(0), p.get::<_, i64>(1), p.get::<_, &str>(2)))
+                .unwrap(),
+        );
+    }
+    let rows = t
+        .query_raw(
+            include_str!("changes.sql"),
+            [&cutoff as &(dyn ToSql + Sync), &user, &app],
+        )
+        .await?;
+    let (conflicts, mut skipped, total, files) = impacts(rows, &mut h).await?;
+    let protected = skipped.len();
+    let changes = profiles.len() + total - protected;
+    let plan = format!("{:x}", h.finalize());
+    if cmd == "inspect" {
+        let mut result = json!({"changes":changes,"protected":protected,"profiles":profiles.len(),"conflictCount":conflicts.len(),
+            "files":files,
+            "conflicts":[],"requiresAdmin":!operator && !conflicts.is_empty()});
+        if !operator && !conflicts.is_empty() {
+            return Ok(result);
+        }
+        if operator {
+            result["conflicts"] = json!(
+                conflicts
+                    .iter()
+                    .map(|(id, obj)| obj.describe(id))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let token = secret();
+        t.execute("INSERT INTO restore_review(actor,token_hash,plan_hash,expires)
+          VALUES ($1,$2,$3,clock_timestamp()+interval '120 seconds')
+          ON CONFLICT(actor) DO UPDATE SET token_hash=excluded.token_hash, plan_hash=excluded.plan_hash, expires=excluded.expires",
+          &[&actor,&digest(token.as_bytes()),&plan]).await?;
+        result["plan"] = json!(token);
+        result["expiresIn"] = json!(120);
+        return Ok(result);
+    }
+    if cmd != "restore" || changes == 0 || v["confirmScope"] != v["scope"] {
+        return Err(REVIEW);
+    }
+    let token = v["confirm"]
+        .as_str()
+        .filter(|s| s.len() == 43)
+        .ok_or(REVIEW)?;
+    if t.execute("DELETE FROM restore_review WHERE actor=$1 AND token_hash=$2 AND plan_hash=$3 AND expires>clock_timestamp()",
+         &[&actor,&digest(token.as_bytes()),&plan]).await?!=1{return Err(REVIEW)}
+    let choices = decisions(v, &conflicts, operator, &mut skipped)?;
+    let count = profiles.len() + total - skipped.len();
+    let mut guard = None;
+    if count > 0 {
+        let id = history::capture(t, false).await?.ok_or(REVIEW)?;
+        t.execute(
+            "INSERT INTO recovery_guard(point,actor,source) VALUES($1,$2,$3)",
+            &[&id, &actor, &point],
+        )
+        .await?;
+        guard = Some(id);
+        // Re-run the same projection under the boundary and ACL locks. Keep the
+        // large append inside PostgreSQL. The client never materializes a hotel
+        // worth of payloads or row metadata to perform a historical rollback.
+        let skipped = skipped.iter().copied().collect::<Vec<_>>();
+        let source = include_str!("changes.sql").trim().trim_end_matches(';');
+        let sql=format!("WITH selected AS MATERIALIZED (SELECT traveler_id,dream_id,k,previous,room FROM ({source}) c WHERE NOT (c.change_id=ANY($4::bigint[]))),
+          changed_rooms AS (UPDATE secure_room SET edits=edits+1 WHERE id IN (SELECT room FROM selected))
+          INSERT INTO journal(traveler_id,dream_id,k,digest,request_id)
+          SELECT traveler_id,dream_id,k,previous,gen_random_uuid() FROM selected");
+        let appended = t.execute(&sql, &[&cutoff, &user, &app, &skipped]).await?;
+        if appended as usize + profiles.len() != count {
+            return Err(REVIEW);
+        }
+        for p in &profiles {
+            let changed=t.execute("WITH snap AS (SELECT convert_from(payload,'UTF8')::jsonb body FROM record_blob WHERE digest=$3)
+              UPDATE traveler t SET name=s.body->>'name',
+                favorites=ARRAY(SELECT x::uuid FROM jsonb_array_elements_text(s.body->'favorites') x),revision=revision+1
+              FROM snap s WHERE t.id=$1 AND t.revision=$2 AND t.enabled",
+              &[&p.get::<_,Uuid>(0),&p.get::<_,i64>(1),&p.get::<_,&str>(2)]).await?;
+            if changed != 1 {
+                return Err(REVIEW);
+            }
+        }
+        t.execute("UPDATE hotel_instance SET epoch=epoch+1", &[])
+            .await?;
+    }
+    if let Some(id) = app
+        && authorize(t, actor, id, operator).await? != delegation
+    {
+        return Err(DENIED);
+    }
+    let info = json!({"count":count,"point":point,"guard":guard,"dream":app,"traveler":user,
+       "protected":protected,"kept":skipped.len()-protected,"profiles":profiles.len(),"decisions":choices});
+    t.execute(
+        "INSERT INTO event_log(actor,action,detail) VALUES($1,'restore',$2)",
+        &[&actor, &info],
+    )
+    .await?;
+    Ok(info)
+}

@@ -1,5 +1,17 @@
+export { manage } from "./policy.js";
 import type { Transport } from "./host.js";
+export type LoginMethod = "internal" | "external";
+export type LoginPolicy = { modes: LoginMethod[]; revision: number };
+export interface LoginChoices {
+  cloudPrivacy: boolean;
+  localPrivacy: boolean;
+  device: boolean;
+  pending?: boolean;
+}
 export interface Account {
+  disconnected?: boolean;
+  loginChoices?: LoginChoices;
+  context?: string;
   id: string;
   name: string;
   revision: number;
@@ -10,6 +22,9 @@ export interface Account {
   channel: string;
 }
 export interface Listing {
+  detailsAvailable?: boolean;
+  group?: string | null;
+  icon?: string | null;
   id: string;
   title: string;
   summary: string;
@@ -23,15 +38,27 @@ export interface Listing {
   uses: number;
   online: number;
   manifest: Record<string, unknown>;
+  protocols?: number[];
+}
+let generation: string | undefined;
+export function context() {
+  return generation;
+}
+export function signedOut() {
+  generation = undefined;
 }
 export async function rpc<T>(
   command: string,
   data: unknown = {},
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch("/client/rpc", {
+  const response = await fetch("./client/rpc", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Daydream": "4" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Daydream": "4",
+      ...(generation ? { "X-Daydream-Context": generation } : {}),
+    },
     body: JSON.stringify({ command, data }),
     signal,
     redirect: "error",
@@ -39,15 +66,34 @@ export async function rpc<T>(
   });
   const result = await response.json();
   if (!response.ok) throw Error(result.error ?? "REQUEST_FAILED");
+  if (command === "me" && typeof result.context === "string") {
+    if (generation && generation !== result.context) throw Error("ACCOUNT_CHANGED");
+    generation = result.context;
+  }
   return result;
 }
 export function client(call: Transport = rpc) {
   return {
+    loginPolicy: () => call<LoginPolicy>("loginPolicy"),
+    setLoginPolicy: (policy: LoginPolicy) => call<LoginPolicy>("setLoginPolicy", policy),
     account: () => call<Account>("me"),
     catalog: () => call<Listing[]>("catalog"),
     favorites: (ids: string[], revision: number) =>
       call<{ revision: number }>("favorites", { ids, revision }),
-    reviews: (dream: string) => call<{ text: string; score: number }[]>("reviews", { dream }),
-    review: (dream: string, text: string, score: number) => call("review", { dream, text, score }),
+    reviews: (dream: string) =>
+      call<
+        {
+          id: string;
+          text: string;
+          score: number;
+          revision: number;
+          updated: string;
+          mine: boolean;
+          hidden: boolean;
+        }[]
+      >("reviews", { dream }),
+    review: (dream: string, text: string, score: number, revision = 0) =>
+      call("review", { dream, text, score, revision }),
+    deleteReview: (dream: string, revision: number) => call("deleteReview", { dream, revision }),
   };
 }

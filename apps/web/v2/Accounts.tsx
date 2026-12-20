@@ -1,0 +1,120 @@
+import { Button } from "@fluentui/react-components";
+import { useEffect, useState } from "react";
+import type { Account } from "../../../platform/sdk/src/client";
+import { useDecision } from "./Decision";
+import { NativeAccounts } from "./NativeAccounts";
+import { native, post } from "./connection";
+type List = { current: string | null; context: string; others: { name: string; id: string }[] };
+const notify = () => {
+  const channel = new BroadcastChannel("ddh-session");
+  channel.postMessage("check");
+  channel.close();
+};
+export function syncAccount(me: Account | null) {
+  if (native) return;
+  const active = me?.context;
+  const channel = new BroadcastChannel("ddh-session");
+  let live = true;
+  async function check() {
+    if (!live || document.hidden) return;
+    try {
+      const state: List = await post("accounts", { action: "list" });
+      if (live && (active ? active !== state.context : state.current !== null)) location.reload();
+    } catch (e) {
+      if (live && active && e instanceof Error && e.message === "SIGNED_OUT") location.reload();
+    }
+  }
+  channel.onmessage = check;
+  if (active) notify();
+  const resume = (e: PageTransitionEvent) => {
+    if (e.persisted) void check();
+  };
+  addEventListener("pageshow", resume);
+  addEventListener("focus", check);
+  document.addEventListener("visibilitychange", check);
+  const timer = setInterval(check, 60000);
+  return () => {
+    live = false;
+    clearInterval(timer);
+    channel.close();
+    removeEventListener("pageshow", resume);
+    removeEventListener("focus", check);
+    document.removeEventListener("visibilitychange", check);
+  };
+}
+export function Accounts({ me }: { me?: Account }) {
+  const { ask, dialog } = useDecision();
+  const [list, set] = useState<List>();
+  const [err, fail] = useState("");
+  const [busy, wait] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (!native)
+      post("accounts", { action: "list" })
+        .then((v: List) => {
+          if (live && v.current === (me?.id ?? null)) set(v);
+        })
+        .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [me]);
+  if (native) return <NativeAccounts signed={Boolean(me)} />;
+  if (!list || (!me && !list.others.length)) return null;
+  async function act(action: string, target?: string) {
+    if (!list || busy) return;
+    if (
+      !(await ask(
+        action === "forget"
+          ? "退出所选账号并从本浏览器移除？"
+          : action === "clear"
+            ? "退出本浏览器中的所有账号？"
+            : "请先保存所有标签页里的工作。切换后将重新打开酒店，继续吗？",
+      ))
+    )
+      return;
+    wait(true);
+    try {
+      await post("accounts", { action, target }, undefined, list.context);
+      notify();
+      location.reload();
+    } catch {
+      fail("账号状态已变化或连接中断，请刷新后重试。");
+      wait(false);
+    }
+  }
+  return (
+    <section className="stack panel">
+      {dialog}
+      <h2>账号管理</h2>
+      <p>本浏览器同时使用一个账号。切换会同步到其他标签页。暂存的账号在会话到期后需重新登录。</p>
+      {me && (
+        <div>
+          <Button disabled={busy || list.others.length >= 7} onClick={() => void act("add")}>
+            添加账号
+          </Button>
+        </div>
+      )}
+      {list.others.map((x) => (
+        <div className="row" key={x.id}>
+          {x.name} · {x.id.slice(0, 8)}
+          <Button disabled={busy} onClick={() => void act("switch", x.id)}>
+            切换至此账号
+          </Button>
+          <Button disabled={busy} onClick={() => void act("forget", x.id)}>
+            退出此账号
+          </Button>
+        </div>
+      ))}
+      {list.others.length > 0 && (
+        <Button disabled={busy} onClick={() => void act("clear")}>
+          全部退出
+        </Button>
+      )}
+      {err && <p role="alert">{err}</p>}
+    </section>
+  );
+}
+export function accountSignedOut() {
+  if (!native) notify();
+}

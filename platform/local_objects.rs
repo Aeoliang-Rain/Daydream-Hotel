@@ -1,0 +1,256 @@
+//! Default local service for signed owner resources. The guest never selects
+//! a filesystem path, a profile, a permission scope or an executable module.
+use super::*;
+
+pub(super) fn available(m: &Value) -> bool {
+    m["resources"].as_array().is_some_and(|items| {
+        items.iter().any(|r| {
+            r["location"] == "local"
+                && r["access"] == "owner"
+                && m["requirements"]["localState"] != r["id"]
+        })
+    })
+}
+
+impl Running {
+    fn declared_object(&self, v: &Value) -> Result<&Value> {
+        self.identity(v)?;
+        let id = text(v, "resource")?;
+        if self.selected.is_empty()
+            || v["channel"] != self.channel
+            || self.package["layers"][&self.selected]["role"] != "frontend"
+            || self.package["requirements"]["localState"] == id
+            || self.objects.is_none()
+        {
+            return Err(DENIED);
+        }
+        self.package["resources"]
+            .as_array()
+            .and_then(|entries| {
+                entries.iter().find(|r| {
+                    r["id"] == id
+                        && r["access"] == "owner"
+                        && r["location"] == "local"
+                        && matches!(r["classification"].as_str(), Some("private" | "ordinary"))
+                        && matches!(r["kind"].as_str(), Some("database" | "folder"))
+                        && r["encrypted"].is_boolean()
+                })
+            })
+            .ok_or(DENIED)
+    }
+    pub(super) fn disclosure_for_object(&self, v: &Value) -> Result<Option<Value>> {
+        let resource = self.declared_object(v)?;
+        let op = &v["operation"];
+        if !matches!(text(op, "kind")?, "get" | "put") {
+            return Err(DENIED);
+        }
+        let object = canonical_uuid(op, "object")?;
+        let request = canonical_uuid(v, "request")?;
+        if resource["classification"] != "private"
+            || op["kind"] != "get"
+            || self.choices.contains(text(resource, "id")?)
+        {
+            return Ok(None);
+        }
+        let ui = &self.package["layers"][&self.selected];
+        Ok(Some(json!({
+            "resource":resource,"dream":v["dream"],"epoch":self.epoch,
+            "frontend":self.selected,"interfaceLabel":ui["label"],"frontendDigest":ui["sha256"],
+            "local":"酒店内置存储服务","localDigest":"daydream-owner-objects/1",
+            "channel":self.channel,"session":self.session,"request":request.to_string(),"object":object.to_string()
+        })))
+    }
+    pub(super) fn access_object(
+        &mut self,
+        v: &Value,
+        permit: Option<(Value, bool)>,
+    ) -> Result<Value> {
+        let request = canonical_uuid(v, "request")?;
+        if self.completed.contains(&request) {
+            return Err("REPLAY");
+        }
+        if self.completed.len() >= 8192 {
+            return Err("REATTACH_REQUIRED");
+        }
+        if let Some(scope) = self.disclosure_for_object(v)? {
+            let (approved, running) = permit.ok_or("LOCAL_PRIVACY_REQUIRED")?;
+            if approved != scope {
+                return Err(DENIED);
+            }
+            if running {
+                self.choices.insert(text(v, "resource")?.to_owned());
+            }
+        }
+        let now = Instant::now();
+        let limiter = self.rates.entry(String::new()).or_insert((now, 0));
+        if limiter.0.elapsed() >= Duration::from_secs(60) {
+            *limiter = (now, 0)
+        }
+        if limiter.1 >= 180 {
+            return Err("RATE_LIMIT");
+        }
+        limiter.1 += 1;
+        self.completed.insert(request);
+        let resource = self.declared_object(v)?;
+        let operation = &v["operation"];
+        let object = canonical_uuid(operation, "object")?.to_string();
+        let app = Uuid::parse_str(text(v, "dream")?).map_err(|_| DENIED)?;
+        let key = digest(
+            &serde_json::to_vec(&json!([
+                "local-objects/1",
+                app.to_string(),
+                resource["id"],
+                resource["kind"],
+                resource["classification"],
+                resource["encrypted"]
+            ]))
+            .map_err(|_| INVALID)?,
+        );
+        let store = self.objects.as_ref().ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
+        let (rev, mut saved) = store.read(&key)?;
+        let entries = saved.as_object_mut().ok_or("INVALID_LOCAL_DATA")?;
+        let row = entries.get(&object);
+        if operation["kind"] == "get" {
+            let record = row.ok_or("NOT_FOUND")?;
+            if !operation["revision"].is_null() && operation["revision"] != record["revision"] {
+                return Err("LOCAL_WRITE_CONFLICT");
+            }
+            return Ok(record.clone());
+        }
+        let previous = row.map(|r| &r["revision"]).unwrap_or(&Value::Null);
+        if &operation["parent"] != previous {
+            return Err("LOCAL_WRITE_CONFLICT");
+        }
+        let value = operation.get("value").ok_or(DENIED)?;
+        let limit = if resource["encrypted"] == true {
+            65536
+        } else {
+            24576
+        };
+        if serde_json::to_vec(value).map_err(|_| INVALID)?.len() > limit {
+            return Err("OBJECT_LIMIT");
+        }
+        let revision = Uuid::new_v4().to_string();
+        entries.insert(object, json!({"revision":revision,"value":value}));
+        if serde_json::to_vec(&saved).map_err(|_| INVALID)?.len() > 512 * 1024 {
+            return Err("LOCAL_QUOTA");
+        }
+        store.commit(&key, rev, &saved)?;
+        Ok(json!({"revision":revision}))
+    }
+}
+fn canonical_uuid(v: &Value, name: &str) -> Result<Uuid> {
+    let raw = text(v, name)?;
+    let id = Uuid::parse_str(raw).map_err(|_| DENIED)?;
+    if id.to_string() != raw || id.is_nil() {
+        return Err(DENIED);
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Default)]
+    struct Memory(Mutex<BTreeMap<String, (u64, Value)>>);
+    impl Journal for Memory {
+        fn read(&self, key: &str) -> Result<(u64, Value)> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .unwrap_or((0, json!({}))))
+        }
+        fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()> {
+            let mut data = self.0.lock().unwrap();
+            if data.get(key).map(|x| x.0).unwrap_or(0) != previous {
+                return Err("LOCAL_WRITE_CONFLICT");
+            }
+            data.insert(key.into(), (previous + 1, value.clone()));
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn consent_follows_object_and_frontend_even_without_custom_backend() {
+        let store = Arc::new(Memory::default());
+        let runs = Sessions(Default::default(), Some(store.clone()), Default::default());
+        let program: Value =
+            serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
+        let mut reply = json!({"result":program,"epoch":1});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":1,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        for k in ["owner", "session"] {
+            ctx[k] = reply["local"][k].clone();
+        }
+        ctx["method"] = json!("attach");
+        ctx["frontend"] = json!("main");
+        let first = runs.call(ctx.clone()).await.unwrap();
+        assert_eq!(first["actions"], json!([]));
+        let mut v = ctx.clone();
+        v["channel"] = first["channel"].clone();
+        v["method"] = json!("resource");
+        let object = key();
+        for item in ["journal", "cycle", "letters", "cards"] {
+            v["resource"] = json!(item);
+            v["request"] = json!(key());
+            v["operation"] = json!({"kind":"put","object":object,"value":item});
+            let p = runs.probe(&v).unwrap().unwrap();
+            assert!(p.get("operation").is_none() && p.get("resource").is_none());
+            runs.call(v.clone()).await.unwrap();
+            assert_eq!(runs.call(v.clone()).await.unwrap_err(), "REPLAY");
+            v["request"] = json!(key());
+            assert_eq!(
+                runs.call(v.clone()).await.unwrap_err(),
+                "LOCAL_WRITE_CONFLICT"
+            );
+        }
+        assert_eq!(store.0.lock().unwrap().len(), 4);
+        v["request"] = json!(key());
+        v["operation"] = json!({"kind":"get","object":object});
+        let scope = runs.disclosure(&v).unwrap().unwrap();
+        v["approved"] = json!(true);
+        assert_eq!(
+            runs.call(v.clone()).await.unwrap_err(),
+            "LOCAL_PRIVACY_REQUIRED"
+        );
+        v["resource"] = json!("journal");
+        assert_eq!(
+            runs.call_approved(v.clone(), Some((scope.clone(), true)))
+                .await
+                .unwrap_err(),
+            DENIED
+        );
+        v["resource"] = json!("cards");
+        assert_eq!(
+            runs.call_approved(v.clone(), Some((scope, true)))
+                .await
+                .unwrap()["value"],
+            "cards"
+        );
+        v["request"] = json!(key());
+        assert_eq!(runs.call(v.clone()).await.unwrap()["value"], "cards");
+        for item in ["letters", "cycle", "journal"] {
+            v["resource"] = json!(item);
+            v["request"] = json!(key());
+            assert_eq!(
+                runs.call(v.clone()).await.unwrap_err(),
+                "LOCAL_PRIVACY_REQUIRED"
+            );
+        }
+        v["resource"] = json!("cards");
+        for name in ["main", "large"] {
+            ctx["frontend"] = json!(name);
+            let next = runs.call(ctx.clone()).await.unwrap();
+            assert_eq!(runs.call(v.clone()).await.unwrap_err(), DENIED);
+            v["channel"] = next["channel"].clone();
+            assert_eq!(
+                runs.call(v.clone()).await.unwrap_err(),
+                "LOCAL_PRIVACY_REQUIRED"
+            );
+        }
+        v["operation"]["object"] = json!("../profile");
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), DENIED);
+    }
+}

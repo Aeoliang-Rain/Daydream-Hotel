@@ -1,0 +1,406 @@
+//! Separate, top-level, no-script identity origin. A browser must prove
+//! possession of the authenticated visit. An RPC prompt UUID is insufficient.
+use super::*;
+use crate::privacy::{self, APPROVAL, PROMPT};
+use axum::{Form, response::Html};
+use serde_json::Value;
+use std::sync::OnceLock;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+struct Activation {
+    id: Uuid,
+    operation: String,
+    expires: u64,
+}
+#[derive(Default)]
+pub(super) struct Activations(Mutex<HashMap<String, Activation>>);
+
+pub(super) fn complete(
+    g: &Gateway,
+    l: &Login,
+    operation: &str,
+    response: &mut Response,
+) -> Res<()> {
+    let Some(key) = g.visit_key.as_ref() else {
+        return Ok(());
+    };
+    let Some((instance, product, _)) = l.request.as_ref() else {
+        return Ok(());
+    };
+    if *product != "traveler" || (l.web && l.mode == "internal") {
+        return Ok(());
+    }
+    let authorization = allowed_url(g, &l.authorize)?;
+    let mut ids = authorization
+        .query_pairs()
+        .filter(|(k, _)| k == "client_id");
+    let client = ids.next().ok_or_else(deny)?.1;
+    if ids.next().is_some()
+        || client.is_empty()
+        || client.len() > 256
+        || client.chars().any(char::is_control)
+    {
+        return Err(deny());
+    }
+    let issued = now();
+    let proof = privacy::sign(
+        key,
+        "login",
+        &json!([
+            instance, product, operation, l.mode, g.origin, l.web, issued, client
+        ]),
+    );
+    *l.interaction.lock().unwrap() = Some(format!("{issued}.{proof}"));
+    if l.mode == "external" {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, cookie(key, operation, "external")?);
+    }
+    Ok(())
+}
+
+fn cookie(key: &ring::hmac::Key, operation: &str, mode: &str) -> Res<HeaderValue> {
+    let name = privacy::cookie_name(operation);
+    let value = privacy::sign(key, "browser", &json!([operation, mode]));
+    let duration = if mode == "external" { 3600 } else { 180 };
+    let mut header = HeaderValue::from_str(&format!(
+        "{name}={value}; Max-Age={duration}; Path=/; Secure; HttpOnly; SameSite=Lax"
+    ))
+    .map_err(|_| deny())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+fn attribute<'a>(h: &'a HeaderMap, k: &str) -> Res<&'a str> {
+    h.get(k).and_then(|v| v.to_str().ok()).ok_or_else(deny)
+}
+fn proof_cookie<'a>(h: &'a HeaderMap, operation: &str) -> Res<&'a str> {
+    let name = privacy::cookie_name(operation);
+    let mut values = h
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|x| x.to_str().ok())
+        .flat_map(|x| x.split(';'))
+        .filter_map(|x| x.trim().split_once('='))
+        .filter(|(k, _)| *k == name);
+    let first = values.next().ok_or_else(deny)?.1;
+    if values.next().is_some() {
+        return Err(deny());
+    }
+    Ok(first)
+}
+
+async fn forward(g: &Gateway, body: Value) -> Res<Value> {
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    let target = env::var("PRIVACY_HOTEL_ENTRY")
+        .or_else(|_| env::var("HOTEL_ENTRY"))
+        .map_err(|_| deny())?;
+    let url = web_url(&target)?;
+    if url.origin().ascii_serialization() == g.origin || url.path() != "/" {
+        return Err(deny());
+    }
+    // Never forward the private identity provider's routing credentials.
+    let result = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()?
+        .post(url.join("/private/cloud-approval").map_err(|_| deny())?)
+        .header(privacy::PRIVATE, privacy::sign(key, "gateway", &body))
+        .json(&body)
+        .send()
+        .await?;
+    if !result.status().is_success() {
+        return Err(deny());
+    }
+    Ok(result.json().await?)
+}
+
+async fn show(g: &Gateway, id: Uuid) -> Res<Value> {
+    forward(g, json!({"action":"show","id":id,"issued":now()})).await
+}
+
+#[derive(Clone)]
+struct Isolated(Uuid, String);
+async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> {
+    let expected = env::var("IDENTITY_KEY_TRAVELER").map_err(|_| deny())?;
+    check(h, "x-identity-key", &expected)?;
+    let id: Uuid = attribute(h, PROMPT)?.parse().map_err(|_| deny())?;
+    let op = attribute(h, "x-hotel-operation")?;
+    let info = show(g, id).await?;
+    if info["mode"] != "internal" || info["transport"] != transport || info["operation"] != op {
+        return Err(deny());
+    }
+    Ok(Isolated(id, op.to_owned()))
+}
+pub(super) async fn activate(State(g): State<Shared>, h: HeaderMap) -> Res<Response> {
+    let Isolated(id, operation) = internal(&g, &h, "direct").await?;
+    let mut entries = g.activations.0.lock().unwrap();
+    entries.retain(|_, e| e.expires > now());
+    if entries.len() >= 1024 {
+        return Err(Fault(429, "PRIVACY_LIMIT"));
+    }
+    let proof = secret();
+    entries.insert(
+        digest(proof.as_bytes()),
+        Activation {
+            id,
+            operation,
+            expires: now() + 60,
+        },
+    );
+    let mut out = StatusCode::NO_CONTENT.into_response();
+    let mut value = HeaderValue::from_str(&proof).map_err(|_| deny())?;
+    value.set_sensitive(true);
+    out.headers_mut().insert(APPROVAL, value);
+    Ok(out)
+}
+pub(super) async fn tunnel(
+    State(g): State<Shared>,
+    mut req: axum::extract::Request,
+) -> Res<Response> {
+    if !channel_server::requested(&req) {
+        return Err(deny());
+    }
+    let accept = g.tls.clone().ok_or_else(deny)?;
+    let isolated = internal(&g, req.headers(), "tunnel").await?;
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slot = SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(128)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Fault(429, "PRIVACY_LIMIT"))?;
+    let pending = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let _ = tokio::time::timeout(Duration::from_secs(180), async move {
+            use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+            let Ok(raw) = pending.await else {
+                return;
+            };
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(12), accept.accept(TokioIo::new(raw)))
+                    .await
+            else {
+                return;
+            };
+            let app = routes()
+                .layer(axum::Extension(isolated))
+                .with_state::<()>(g);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .max_buf_size(65536)
+                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
+                .await;
+        })
+        .await;
+    });
+    Ok(channel_server::switching())
+}
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/_ddh/privacy/{id}", get(page).post(submit))
+        .route("/_ddh/privacy-assets/{file}", get(asset))
+        .layer(axum::extract::DefaultBodyLimit::max(2048))
+}
+async fn asset(State(g): State<Shared>, h: HeaderMap, Path(file): Path<String>) -> Res<Response> {
+    check_host(&g, &h)?;
+    let (ty, bytes): (&str, &'static [u8]) = match file.as_str() {
+        "hotel.woff2" => ("font/woff2", include_bytes!("../../identity/hotel.woff2")),
+        "logo.svg" => (
+            "image/svg+xml",
+            include_bytes!("../../../apps/web/v2/art/icon.svg"),
+        ),
+        _ => return Err(deny()),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, ty),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+fn verify(
+    g: &Gateway,
+    h: &HeaderMap,
+    id: Uuid,
+    scope: Option<&axum::Extension<Isolated>>,
+    info: &Value,
+    initial: bool,
+) -> Res<Option<HeaderValue>> {
+    check_host(g, h)?;
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    let operation = info["operation"].as_str().ok_or_else(deny)?;
+    let mode = info["mode"].as_str().ok_or_else(deny)?;
+    if info["transport"] == "tunnel" {
+        if mode != "internal" || !scope.is_some_and(|v| v.0.0 == id && v.0.1 == operation) {
+            return Err(deny());
+        }
+        return Ok(None);
+    }
+    if scope.is_some() {
+        return Err(deny());
+    }
+    if initial && mode == "internal" && h.contains_key(APPROVAL) {
+        let proof = attribute(h, APPROVAL)?;
+        let grant = g
+            .activations
+            .0
+            .lock()
+            .unwrap()
+            .remove(&digest(proof.as_bytes()))
+            .ok_or_else(deny)?;
+        if grant.id != id || grant.operation != operation || grant.expires <= now() {
+            return Err(deny());
+        }
+        return Ok(Some(cookie(key, operation, mode)?));
+    }
+    privacy::verify(
+        key,
+        "browser",
+        &json!([operation, mode]),
+        proof_cookie(h, operation)?,
+    )?;
+    Ok(None)
+}
+
+fn escape(v: &Value) -> String {
+    v.as_str()
+        .unwrap_or_default()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+fn render(body: String) -> Response {
+    let markup = include_str!("../../identity/privacy.html").replace("{{CONTENT}}", &body);
+    let mut response = Html(markup).into_response();
+    for (key, value) in [
+        ("x-frame-options", "DENY"),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    ] {
+        response
+            .headers_mut()
+            .insert(key, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn page(
+    State(g): State<Shared>,
+    scope: Option<axum::Extension<Isolated>>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Res<Response> {
+    check_host(&g, &h)?;
+    if h.get("sec-fetch-dest").is_some_and(|s| s != "document") {
+        return Err(deny());
+    }
+    let info = show(&g, id).await?;
+    let set = verify(&g, &h, id, scope.as_ref(), &info, true)?;
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    let token = privacy::sign(
+        key,
+        "choice",
+        &json!([id, info["operation"], info["display"]]),
+    );
+    let d = &info["display"];
+    let kind = if d["kind"] == "folder" {
+        "文件夹"
+    } else {
+        "数据库"
+    };
+    let trust = if d["trustChanged"] == true {
+        "<p class=\"warn\">读取环境已更改。请重新核对当前客户端与前端。</p>"
+    } else {
+        ""
+    };
+    let source = if d["other"] == true {
+        "替代前端，来源未独立核验"
+    } else {
+        "随梦境发布的默认前端"
+    };
+    let items = d["contents"]
+        .as_array()
+        .ok_or_else(deny)?
+        .iter()
+        .map(escape)
+        .collect::<Vec<_>>()
+        .join("、");
+    let body = format!(
+        r#"<h1>即将读取隐私数据</h1>{trust}
+<p>「{}」申请读取云端{kind}「{}」，用于{}。请确认你信任当前客户端和前端。</p>
+<dl><dt>造梦者声明 · 包含内容</dt><dd>{items}</dd>
+<dt>客户端</dt><dd>{} · 设备与客户端版本未经独立核验</dd>
+<dt>收到数据的前端</dt><dd>{}（{}） · {source}<br><small>包内组件摘要 {}</small></dd>
+<dt>负责提醒</dt><dd>酒店服务端</dd></dl>
+<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}">
+<button name="choice" value="once">单次</button><button name="choice" value="running">本次运行（前端）</button><button name="choice" value="remember">不再问（后端）</button>
+<button name="choice" value="cancel" class="cancel">取消本次读取</button></form>"#,
+        escape(&d["title"]),
+        escape(&d["label"]),
+        escape(&d["purpose"]),
+        escape(&d["client"]),
+        escape(&d["frontend"]),
+        escape(&d["source"]),
+        escape(&d["sha256"])
+    );
+    let mut out = render(body);
+    if let Some(cookie) = set {
+        out.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(out)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    choice: String,
+    csrf: String,
+}
+async fn submit(
+    State(g): State<Shared>,
+    scope: Option<axum::Extension<Isolated>>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(answer): Form<Answer>,
+) -> Res<Response> {
+    check_host(&g, &h)?;
+    check(&h, "origin", &g.origin)?;
+    if h.get("sec-fetch-site").is_some_and(|s| s != "same-origin")
+        || h.get("sec-fetch-dest").is_some_and(|s| s != "document")
+    {
+        return Err(deny());
+    }
+    let info = show(&g, id).await?;
+    verify(&g, &h, id, scope.as_ref(), &info, false)?;
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    privacy::verify(
+        key,
+        "choice",
+        &json!([id, info["operation"], info["display"]]),
+        &answer.csrf,
+    )?;
+    let out=forward(&g,json!({"id":id,"action":"choose","issued":now(),"operation":info["operation"],"choice":answer.choice})).await?;
+    if out["saved"] != true {
+        return Err(deny());
+    }
+    let note = if answer.choice == "cancel" {
+        "已取消本次读取"
+    } else {
+        "已确认本次读取"
+    };
+    Ok(render(format!(
+        "<h1>{note}</h1><p>可以关闭此页，返回酒店。</p>"
+    )))
+}

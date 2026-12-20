@@ -1,0 +1,925 @@
+/* The surrounding hotel keeps the title and scroll container. Everything else
+   responds to the available pane, including while a dream is open beside it. */
+.dreamShelf {
+  container: shelf / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 1260px;
+  gap: 26px;
+  overflow-wrap: anywhere;
+  line-height: var(--lineHeightBase300);
+  --shelf-gap: 16px;
+}
+.dreamShelf :is(h3, dl, dd) {
+  margin: 0;
+}
+.dreamShelf :is(strong, h3) {
+  font-weight: var(--fontWeightSemibold);
+}
+.dreamShelf .fui-Button {
+  white-space: normal;
+}
+.dreamShelf .fui-Button svg {
+  flex-shrink: 0;
+}
+.dreamShelf button:focus-visible {
+  outline-offset: 1px;
+}
+.dreamShelf :is(button, summary, input, textarea) {
+  scroll-margin-block: 90px 20px;
+}
+.shelfTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 44px;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--colorNeutralBackground1);
+}
+.shelfTop .fui-SearchBox {
+  border-radius: var(--borderRadiusMedium);
+  flex: 1 1 112px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+.shelfTop .fui-SearchBox input {
+  min-width: 0;
+}
+.shelfTop .shelfAction {
+  width: 112px;
+  flex: none;
+  min-height: 38px;
+}
+.shelfOnly {
+  margin-inline-start: auto;
+}
+.shelfHeading:has(.shelfOnly) {
+  gap: 4px;
+}
+.shelfOnly .fui-Checkbox {
+  align-items: center;
+}
+.dreamShelf .fui-Checkbox__indicator {
+  align-self: center;
+  margin-block: 0;
+}
+.shelfNotice:empty {
+  display: none;
+}
+.shelfNotice {
+  color: var(--colorBrandForeground1);
+}
+.shelfSection,
+.shelfTypes,
+.shelfDetails,
+.shelfIntro,
+.shelfReport {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.shelfHeading,
+.shelfPages,
+.shelfTabs,
+.shelfIdentity,
+.shelfMove,
+.shelfHeroTitle,
+.shelfScore,
+.shelfLink {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.shelfHeading,
+.shelfTabs {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.shelfHeading:has(> .shelfReport) .shelfReport,
+.shelfReview .shelfReport {
+  flex-basis: 100%;
+}
+.shelfHeading small,
+.shelfCount {
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightRegular);
+}
+.shelfCount {
+  margin-inline-start: 6px;
+  display: inline-block;
+  border-radius: var(--borderRadiusCircular);
+  padding: 1px 8px;
+  background: var(--colorNeutralBackground3);
+}
+.shelfPages button {
+  border-radius: var(--borderRadiusCircular);
+}
+.shelfGrid,
+.shelfFeatures,
+.shelfSavedGrid,
+.shelfTypeGrid {
+  display: grid;
+  gap: var(--shelf-gap);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 288px), 1fr));
+}
+.dreamShelf .dream {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0;
+  border-radius: var(--borderRadiusXLarge);
+  border: 1px solid var(--colorNeutralStroke2);
+  box-shadow: var(--shadow2);
+  background: var(--colorNeutralBackground1);
+  transition: box-shadow var(--durationNormal), border-color var(--durationNormal), background-color
+    var(--durationNormal);
+}
+.dreamShelf .dream > button:first-child {
+  min-width: 0;
+  width: 100%;
+  isolation: isolate;
+  position: relative;
+  flex: 1;
+  border-radius: inherit;
+  line-height: var(--lineHeightBase300);
+  overflow-wrap: anywhere;
+}
+.shelfTypeGrid > button:is(:hover, :focus-visible),
+.dreamShelf .dream:is(:hover, :focus-within) {
+  background-color: var(--colorNeutralBackground2);
+  border-color: var(--colorNeutralStroke1);
+  box-shadow: var(--shadow4);
+}
+.shelfTypeGrid > button:active,
+.dreamShelf .dream > button:first-child:active {
+  background-color: var(--colorBrandBackground2);
+}
+.dreamShelf .dream > .shelfStar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: var(--colorNeutralBackground1);
+  border-radius: var(--borderRadiusCircular);
+}
+.dreamShelf .shelfStar[data-favorite="true"] .fui-Button__icon {
+  color: var(--colorStatusWarningForeground1);
+}
+.dreamShelf .dream > .shelfStar:hover {
+  background-color: var(--colorBrandBackground2);
+}
+.dreamShelf .shelfCard > button:first-child {
+  padding: 16px 44px 16px 16px;
+  gap: 16px;
+}
+.shelfStamp {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.shelfNumber {
+  position: absolute;
+  inset-block-start: -8px;
+  inset-inline-start: -8px;
+  min-width: 24px;
+  text-align: center;
+  padding-inline: 4px;
+  font-weight: var(--fontWeightSemibold);
+  border-radius: var(--borderRadiusMedium);
+  color: var(--colorNeutralForegroundOnBrand);
+  background: var(--colorBrandBackground);
+  border: 2px solid var(--colorNeutralBackground1);
+}
+.shelfNumber[data-rank="1"] {
+  color: var(--colorPaletteMarigoldForeground2);
+  background: var(--colorPaletteMarigoldBackground2);
+}
+.shelfNumber[data-rank="2"] {
+  color: var(--colorPaletteBlueForeground2);
+  background: var(--colorPaletteBlueBackground2);
+}
+.shelfNumber[data-rank="3"] {
+  color: var(--colorPalettePumpkinForeground2);
+  background: var(--colorPalettePumpkinBackground2);
+}
+.shelfText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.shelfSummary,
+.shelfMeta {
+  color: var(--colorNeutralForeground2);
+}
+.shelfMeta {
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+}
+.shelfSection [role="tabpanel"] .shelfMeta,
+.shelfHint,
+.shelfScore {
+  color: var(--colorBrandForeground1);
+  font-weight: var(--fontWeightSemibold);
+}
+.dreamShelf :is(.shelfText, .shelfHeroTitle) > strong {
+  font-size: var(--fontSizeBase400);
+  line-height: var(--lineHeightBase400);
+}
+.dreamShelf .shelfSaved strong,
+.shelfHeroTitle strong,
+.shelfText strong,
+.shelfSummary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.shelfWarning {
+  color: var(--colorStatusWarningForeground1);
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 4px;
+  font-size: var(--fontSizeBase200);
+}
+.shelfWarning svg {
+  flex-shrink: 0;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+}
+.shelfIcon {
+  --top-color: var(--colorPaletteBlueBorderActive);
+  --base-color: var(--colorPaletteNavyBorderActive);
+  flex: none;
+  width: 54px;
+  aspect-ratio: 1;
+  display: inline-flex;
+  align-self: center;
+  background: linear-gradient(145deg, var(--top-color), var(--base-color));
+  color: var(--colorNeutralForegroundStaticInverted);
+  border-radius: var(--borderRadiusLarge);
+  overflow: hidden;
+  box-shadow: var(--shadow4);
+}
+.shelfIcon[data-symbol="radio"],
+.shelfIcon[data-symbol="mail"] {
+  --top-color: var(--colorPaletteMarigoldBackground3);
+  --base-color: var(--colorPalettePumpkinBorderActive);
+}
+.shelfIcon[data-symbol="camera"],
+.shelfIcon[data-symbol="compass"] {
+  --top-color: var(--colorPaletteSeafoamBorderActive);
+  --base-color: var(--colorPaletteSteelBorderActive);
+}
+.shelfIcon[data-symbol="notes"],
+.shelfIcon[data-symbol="orbit"] {
+  --top-color: var(--colorPaletteLilacBorderActive);
+  --base-color: var(--colorPaletteLavenderBorderActive);
+}
+.shelfIcon[data-symbol="clock"] {
+  --top-color: var(--colorPalettePinkBorderActive);
+  --base-color: var(--colorPaletteCranberryBorderActive);
+}
+.shelfIcon[data-symbol="moon"] {
+  --top-color: var(--colorPaletteLavenderBorderActive);
+  --base-color: var(--colorPaletteNavyBorderActive);
+}
+.shelfIcon[data-symbol="mountain"] {
+  --base-color: var(--colorPaletteTealBorderActive);
+}
+.shelfIcon .gold {
+  fill: var(--colorPaletteYellowBackground3);
+}
+.shelfIcon .ink {
+  fill: var(--colorNeutralBackgroundStatic);
+}
+.shelfIcon img,
+.shelfIcon svg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.shelfSavedGrid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 120px), 1fr));
+  gap: 16px;
+}
+.shelfSavedGrid[data-reorder="true"] {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 184px), 1fr));
+}
+.shelfSavedGrid.shelfFront {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.dreamShelf .shelfSaved > button:first-child {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: center;
+  gap: 12px;
+  padding: 14px 6px;
+}
+.dreamShelf .shelfSaved {
+  border-color: transparent;
+  box-shadow: none;
+}
+.dreamShelf .shelfFront .shelfSaved {
+  background: linear-gradient(
+    145deg,
+    var(--colorNeutralBackground3),
+    var(--colorNeutralBackground2)
+  );
+  border-color: var(--colorNeutralStroke2);
+}
+.dreamShelf .shelfFront .shelfSaved:nth-child(2) {
+  background: linear-gradient(
+    145deg,
+    var(--colorPaletteDarkOrangeBackground1),
+    var(--colorNeutralBackground2)
+  );
+}
+.dreamShelf .shelfFront .shelfSaved:nth-child(3) {
+  background: linear-gradient(
+    145deg,
+    var(--colorPaletteGreenBackground1),
+    var(--colorNeutralBackground2)
+  );
+}
+.dreamShelf .shelfFront .shelfSaved > button:first-child {
+  padding-block: 24px;
+}
+.shelfFront .shelfIcon,
+.shelfIdentity .shelfIcon {
+  border-radius: var(--borderRadiusXLarge);
+}
+.shelfFront .shelfIcon {
+  width: 70px;
+  box-shadow: var(--shadow8);
+}
+.shelfFront strong {
+  font-size: var(--fontSizeBase400);
+}
+.dreamShelf .shelfMore {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-block-start: 16px;
+}
+.shelfMore:after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: var(--colorNeutralStroke2);
+}
+.shelfMove {
+  justify-content: center;
+  gap: 0;
+  flex-wrap: wrap;
+  padding: 0 4px 10px;
+}
+.shelfMove .shelfDrag {
+  cursor: grab;
+  touch-action: none;
+}
+.shelfMove .shelfDrag:active {
+  cursor: grabbing;
+}
+.dreamShelf .dream[data-target="true"] {
+  outline: 2px dashed var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
+.dreamShelf .shelfSavedGrid[data-reorder="true"] .dream {
+  border-color: var(--colorNeutralStroke2);
+}
+.shelfFeatures {
+  grid-template-columns: minmax(0, 1fr);
+}
+.shelfFeatures .shelfFeature:nth-child(2) {
+  display: none;
+}
+.shelfFeature > button:first-child,
+.shelfCover,
+.shelfWelcome {
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+}
+.dreamShelf .shelfFeature > button:first-child {
+  padding: 22px 24px;
+  min-height: 188px;
+  align-items: stretch;
+}
+.shelfLandscape,
+.shelfLandscape img,
+.shelfLandscape svg,
+.shelfLandscape:after {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  pointer-events: none;
+}
+.shelfLandscape img {
+  object-fit: cover;
+  object-position: 67% 50%;
+}
+.shelfLandscape:after {
+  content: "";
+  background: linear-gradient(
+    90deg,
+    var(--colorNeutralBackground2) 0%,
+    var(--colorNeutralBackground2) 42%,
+    transparent 80%
+  );
+}
+.shelfLandscape .shelfNight,
+[data-tone="night"] .shelfDay {
+  display: none;
+}
+[data-tone="night"] .shelfLandscape .shelfNight {
+  display: block;
+}
+.shelfIdentity {
+  gap: 18px;
+}
+.shelfLead {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  width: min(62%, 272px);
+}
+.shelfLead .shelfSummary {
+  color: var(--colorNeutralForeground1);
+}
+.shelfHeroTitle .shelfIcon {
+  width: 34px;
+}
+.dreamShelf .shelfHeroTitle strong {
+  font-size: var(--fontSizeBase500);
+  line-height: var(--lineHeightBase500);
+}
+.shelfLink {
+  margin-top: auto;
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow2);
+  color: var(--colorBrandForegroundLink);
+  border-radius: var(--borderRadiusCircular);
+  padding: 7px 14px;
+  font-weight: var(--fontWeightSemibold);
+}
+.shelfCoast .shelf-fill-land {
+  fill: var(--shelf-land);
+}
+.shelfCoast .shelf-fill-water {
+  fill: var(--shelf-water);
+}
+.shelfCoast .shelf-fill-sun {
+  fill: var(--shelf-sun);
+}
+.shelfCoast .shelf-stroke-land {
+  stroke: var(--shelf-land);
+}
+.shelfCoast .shelf-stroke-sun {
+  stroke: var(--shelf-sun);
+}
+.shelfLandscape .shelfCoast {
+  color: var(--colorNeutralForegroundStaticInverted);
+  background: linear-gradient(
+    174deg,
+    var(--colorPaletteDarkOrangeBackground1),
+    var(--colorPalettePeachBackground2) 40%,
+    var(--colorPaletteMarigoldBackground2) 65%,
+    var(--colorPalettePumpkinBorderActive)
+  );
+  --shelf-water: var(--colorPaletteBerryBorderActive);
+  --shelf-land: var(--colorPaletteNavyBorderActive);
+  --shelf-sun: var(--colorPaletteYellowBackground1);
+}
+[data-tone="night"] .shelfLandscape .shelfCoast {
+  background: linear-gradient(
+    174deg,
+    var(--colorNeutralBackgroundStatic),
+    var(--colorPaletteNavyBackground2) 50%,
+    var(--colorPaletteLavenderBorderActive) 80%,
+    var(--colorPaletteBlueBorderActive)
+  );
+  --shelf-water: var(--colorPaletteBlueBackground2);
+  --shelf-land: var(--colorNeutralBackgroundStatic);
+  --shelf-sun: var(--colorPaletteMarigoldBackground3);
+}
+.shelfTabs {
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.shelfTabs [role="tablist"] {
+  min-width: 0;
+  overflow-x: auto;
+}
+.shelfTabs [role="tab"] {
+  white-space: nowrap;
+}
+.shelfTabs [role="tab"]:focus-visible {
+  outline-offset: -3px;
+}
+.shelfSection > details {
+  font-size: var(--fontSizeBase300);
+}
+.shelfEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 22px;
+  border-radius: var(--borderRadiusXLarge);
+  background-color: var(--colorNeutralBackground2);
+}
+.shelfWelcome {
+  padding: 44px;
+  justify-content: center;
+  min-height: 250px;
+}
+.shelfWelcome p {
+  max-width: 44%;
+}
+.shelfTypes {
+  margin-top: 6px;
+}
+.shelfTypeGrid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 185px), 1fr));
+  gap: 12px;
+}
+.shelfTypeGrid > button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  min-width: 0;
+  border-radius: var(--borderRadiusLarge);
+  border: 1px solid var(--colorNeutralStroke2);
+  background-color: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeBase300);
+  box-shadow: var(--shadow2);
+  cursor: pointer;
+  text-align: start;
+}
+.shelfTypeGrid > button > svg {
+  flex: none;
+  margin-inline-start: auto;
+}
+.shelfTypeGrid small {
+  display: block;
+}
+.shelfTypeGrid .shelfIcon {
+  width: 38px;
+}
+
+.shelfDetails {
+  gap: 22px;
+}
+.shelfCover {
+  padding: 32px;
+  min-height: 196px;
+  display: flex;
+  align-items: center;
+  border-radius: var(--borderRadiusXLarge);
+}
+.shelfIdentity {
+  max-width: 66%;
+}
+.shelfIdentity .shelfIcon {
+  width: 88px;
+  box-shadow: var(--shadow16);
+}
+.dreamShelf .shelfIdentity h2 {
+  font-size: var(--fontSizeBase600);
+  line-height: var(--lineHeightBase600);
+  margin-block-end: 5px;
+}
+.shelfIntro {
+  gap: 10px;
+}
+.shelfDetails .panel {
+  display: flex;
+  gap: 10px;
+  padding: 18px;
+  background: var(--colorNeutralBackground2);
+}
+.shelfDetails .panel .row {
+  margin-top: 6px;
+}
+.shelfGallery {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 228px), 1fr));
+}
+.shelfGallery img {
+  display: block;
+  max-width: 100%;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  border-radius: var(--borderRadiusMedium);
+  background-color: var(--colorNeutralBackground2);
+}
+.shelfProse,
+.shelfReview p {
+  white-space: pre-wrap;
+  line-height: var(--lineHeightBase400);
+}
+.shelfComposer {
+  display: grid;
+  grid-template-columns: minmax(80px, 108px) minmax(0, 1fr);
+  gap: 12px;
+}
+.shelfComposer > .row {
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+.shelfComposer .fui-Textarea {
+  min-width: 0;
+}
+.shelfReport {
+  background: var(--colorNeutralBackground2);
+  padding: 14px;
+  border-radius: var(--borderRadiusLarge);
+}
+.shelfReview {
+  border-top: 1px solid var(--colorNeutralStroke2);
+  padding-block: 12px;
+}
+.shelfReview > div > button {
+  margin-inline-start: auto;
+}
+.shelfReview p {
+  margin-top: 6px;
+}
+.shelfScore svg {
+  color: var(--colorStatusWarningForeground1);
+}
+.shelfInfo {
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+.shelfInfo summary {
+  cursor: pointer;
+  font-weight: var(--fontWeightSemibold);
+  padding-block: 14px 8px;
+}
+.shelfInfo > dl {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  gap: 8px;
+}
+.shelfInfo > dl dt {
+  color: var(--colorNeutralForeground2);
+}
+[data-type="touch"] .dreamShelf :is(.fui-SearchBox, .fui-Select select, .fui-Checkbox) {
+  min-height: 44px;
+}
+[data-type="touch"] .dreamShelf .fui-Button {
+  min-width: 44px;
+}
+[data-type="touch"] .dreamShelf :is(.shelfCard, .shelfFeature) > button:first-child {
+  padding-right: 56px;
+}
+[data-type="touch"] .shelfMove button {
+  width: 44px;
+}
+[data-type="touch"] .dreamShelf .shelfSavedGrid[data-reorder="true"] {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 244px), 1fr));
+}
+@container shelf (min-width: 580px) {
+  .content > header + .dreamShelf .shelfTop {
+    width: min(520px, calc(100% - 160px));
+    align-self: flex-end;
+    margin-block: -92px -26px;
+    min-height: 92px;
+    position: relative;
+  }
+  .shelfFeatures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .shelfFeatures .shelfFeature:only-child {
+    grid-column: 1 / -1;
+  }
+  .shelfFeatures .shelfFeature:nth-child(2) {
+    display: flex;
+  }
+}
+@container shelf (min-width: 625px) and (max-width: 859px) {
+  .shelfSection [role="tabpanel"] .shelfGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .shelfSection [role="tabpanel"] .shelfCard > button:first-child {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px;
+  }
+  .shelfSection [role="tabpanel"] .shelfText {
+    width: 100%;
+  }
+}
+@container shelf (min-width: 860px) {
+  .shelfSection [role="tabpanel"] .shelfGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .dreamShelf .shelfGrid:not(:is([role="tabpanel"] *)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .shelfTypeGrid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .shelfFront .shelfIcon {
+    width: 76px;
+  }
+}
+@container shelf (max-width: 700px) {
+  .dreamShelf .shelfFeature > button:first-child {
+    padding-inline: 16px;
+  }
+  .shelfLead {
+    width: 75%;
+  }
+  .shelfHeroTitle {
+    flex-wrap: wrap;
+  }
+  .shelfHeroTitle .shelfIcon {
+    width: 30px;
+  }
+}
+@container shelf (max-width: 579px) {
+  .shelfTop {
+    padding-block: 6px;
+    gap: 8px;
+  }
+  .shelfTop .shelfAction {
+    width: 112px;
+  }
+  .shelfLead {
+    width: 68%;
+  }
+  .shelfFeatures .shelfFeature > button:first-child {
+    min-height: 166px;
+  }
+  .shelfWelcome,
+  .shelfCover {
+    padding: 20px;
+  }
+  .shelfWelcome p {
+    max-width: 75%;
+  }
+  .shelfIdentity {
+    gap: 12px;
+    max-width: 76%;
+    flex-wrap: wrap;
+  }
+  .shelfIdentity .shelfIcon {
+    width: 58px;
+  }
+  .shelfIdentity > div {
+    flex: 1 1 132px;
+  }
+  .shelfSavedGrid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 95px), 1fr));
+    gap: 8px;
+  }
+  .dreamShelf .shelfSavedGrid[data-reorder="true"] {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 184px), 1fr));
+  }
+  .shelfFront .shelfIcon {
+    width: 54px;
+  }
+  .shelfFront strong {
+    font-size: var(--fontSizeBase300);
+  }
+  .shelfTypeGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .shelfTypeGrid > button {
+    padding: 12px 8px;
+    gap: 8px;
+  }
+  .shelfTypeGrid > button > svg {
+    display: none;
+  }
+  .shelfTypeGrid .shelfIcon {
+    width: 32px;
+  }
+}
+@container shelf (max-width: 350px) {
+  .shelfGrid,
+  .shelfTypeGrid,
+  .shelfComposer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .shelfFront .shelfIcon {
+    width: min(48px, 92%);
+  }
+  .dreamShelf .shelfCard > button:first-child {
+    padding: 12px 40px 12px 12px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .shelfText {
+    flex-basis: 106px;
+  }
+  .shelfIcon {
+    width: 44px;
+  }
+  .shelfTabs {
+    justify-content: flex-end;
+  }
+  .shelfTabs [role="tablist"] {
+    flex: auto;
+  }
+  .shelfTabs [role="tab"] {
+    padding-inline: 6px;
+  }
+  .shelfHeroTitle .shelfIcon {
+    display: none;
+  }
+  .shelfIdentity {
+    max-width: 100%;
+  }
+  .shelfIdentity .shelfIcon {
+    width: 48px;
+  }
+  .shelfWelcome p {
+    max-width: 100%;
+  }
+}
+@container shelf (max-width: 260px) {
+  .shelfTop {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .shelfTop .shelfAction {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .shelfTop .fui-SearchBox {
+    grid-column: 1;
+    width: 100%;
+  }
+  .shelfLead {
+    width: 100%;
+  }
+  .dreamShelf .shelfFeature > button:first-child {
+    padding: 16px 12px;
+  }
+  .shelfHeroTitle {
+    padding-inline-end: 32px;
+  }
+  .shelfSavedGrid.shelfFront {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 80px), 1fr));
+  }
+  .shelfLandscape:after {
+    background: var(--colorNeutralBackground2);
+    opacity: 0.86;
+  }
+}
+@media (max-height: 420px) {
+  .shelfTop {
+    position: relative;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dreamShelf .dream {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .shelfLandscape {
+    display: none;
+  }
+  .dreamShelf .dream,
+  .shelfNumber,
+  .shelfInfo {
+    border-color: CanvasText;
+  }
+  .dreamShelf :is(button:focus-visible, summary:focus-visible) {
+    outline-color: Highlight;
+  }
+}

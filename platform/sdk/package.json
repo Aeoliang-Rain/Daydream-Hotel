@@ -1,17 +1,26 @@
 {
   "name": "@daydream/sdk",
-  "version": "4.0.0",
-  "description": "Daydream Hotel 4 · Dream, client and creator interfaces",
+  "version": "0.5.0",
+  "description": "Daydream Hotel · Dream, client and creator interfaces",
   "type": "module",
   "license": "MIT",
   "files": [
     "dist",
-    "LICENSE"
+    "bin",
+    "LICENSE",
+    "automation.openapi.json",
+    "automation.md",
+    "peer.md",
+    "push.md"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "import": "./dist/agent.js"
     },
     "./client": {
       "types": "./dist/client.d.ts",
@@ -26,8 +35,10 @@
       "import": "./dist/host.js"
     }
   },
+  "bin": { "daydream": "./bin/daydream.mjs", "daydream-agent": "./bin/daydream-agent.mjs" },
+  "dependencies": { "esbuild": "0.25.12" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs program.test.mjs agent.test.mjs"
   }
 }

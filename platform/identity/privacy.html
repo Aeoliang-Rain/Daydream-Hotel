@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>酒店隐私授权 · 白日梦酒店</title>
+<style>
+@font-face{font-family:Hotel;src:url("/_ddh/privacy-assets/hotel.woff2") format("woff2");font-weight:100 900;font-display:swap}
+*{box-sizing:border-box}
+:root{--ink:#162844;--second:#465f7c;--line:#cbd8ea;--panel:#fff;--action:#255da2;--wash:#f0f6ff;--sky:#dceaff}
+@media(prefers-color-scheme:dark){:root{--ink:#f6f9ff;--second:#b8cce8;--line:#40516b;--panel:#162338;--action:#9fc8ff;--wash:#1d2d46;--sky:#0a1426}}
+body{min-height:100dvh;margin:0;padding:20px 14px;display:grid;place-items:center;background:linear-gradient(150deg,var(--wash),var(--sky));font:400 15px/1.55 Hotel,sans-serif;color:var(--ink)}
+header{display:flex;align-items:center;gap:10px;font-weight:650}
+header span{margin-left:auto;font-size:13px;color:var(--second);font-weight:500}
+main{background:var(--panel);width:min(100%,518px);padding:clamp(16px,4vw,32px);border:1px solid var(--line);border-radius:16px;box-shadow:0 14px 40px #12336b17;overflow-wrap:anywhere}
+h1{font-size:25px;line-height:1.25;margin:24px 0 14px}
+p{margin:12px 0}
+dl{padding:16px 18px;border-radius:10px;background:var(--wash);margin:18px 0}
+dt{color:var(--second);font-size:13px}
+dd{margin:2px 0 10px}
+dd:last-child{margin-bottom:0}
+small{color:var(--second);font-size:12px}
+form{display:flex;flex-wrap:wrap;gap:10px}
+button{font:500 14px/1.25 Hotel,sans-serif;min-height:44px;cursor:pointer;padding:9px 12px;flex:1 0 auto;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px}
+button:hover{background:var(--wash);border-color:var(--action)}
+button:focus-visible{outline:3px solid var(--action);outline-offset:2px}
+.cancel{flex-basis:100%;border-color:transparent;color:var(--action)}
+.warn{font-weight:650;color:var(--action)}
+@media(max-width:380px){button{flex-basis:100%}}
+</style>
+</head>
+<body>
+<main>
+<header><img width="32" height="32" src="/_ddh/privacy-assets/logo.svg" alt="">白日梦酒店<span>云端隐私授权</span></header>
+{{CONTENT}}
+</main>
+</body>
+</html>

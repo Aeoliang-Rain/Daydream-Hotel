@@ -1,0 +1,172 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "regular",
+  "entries": {
+    "regular": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "player": 1
+      },
+      "entry": "frontend/regular.ts",
+      "allow": [
+        "music.status",
+        "music.play",
+        "music.pause"
+      ],
+      "label": "标准版"
+    },
+    "large": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "player": 1
+      },
+      "entry": "frontend/large.ts",
+      "allow": [
+        "music.status",
+        "music.play",
+        "music.pause"
+      ],
+      "label": "大字版"
+    },
+    "player": {
+      "role": "local",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "local/radio.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "music.status",
+      "layer": "player",
+      "version": 1,
+      "audience": [
+        "ui",
+        "dream"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "playing": "boolean",
+        "plays": "integer"
+      }
+    },
+    {
+      "name": "music.play",
+      "layer": "player",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "media.control",
+      "sideEffect": "device",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "playing": "boolean",
+        "plays": "integer"
+      }
+    },
+    {
+      "name": "music.pause",
+      "layer": "player",
+      "version": 1,
+      "audience": [
+        "ui",
+        "ai"
+      ],
+      "permission": "media.control",
+      "sideEffect": "device",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "playing": "boolean",
+        "plays": "integer"
+      }
+    },
+    {
+      "name": "music.export",
+      "layer": "player",
+      "version": 1,
+      "audience": [
+        "ai"
+      ],
+      "permission": "compute",
+      "sideEffect": "none",
+      "risk": "low",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "UNSUPPORTED"
+      ],
+      "timeoutMs": 1000,
+      "maxCalls": 90,
+      "input": {},
+      "output": {
+        "history": "strings"
+      }
+    }
+  ],
+  "resources": [],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": []
+  }
+}

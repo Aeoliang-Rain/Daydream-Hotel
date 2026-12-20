@@ -1,0 +1,465 @@
+@font-face {
+  font-family: Hotel;
+  src: url("./hotel.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  --ink: #162844;
+  --second: #40516b;
+  --action: #255da2;
+  --hover: #15457f;
+  --outline: #a8b8ce;
+  --field: #ffffff;
+  --pane: rgb(255 255 255 / 0.97);
+  --back: #edf5ff;
+  --view: url("./day.svg");
+  --shade: #d4e6ff;
+  --error: #a4262c;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  color: var(--ink);
+  font: 400 14px / 1.5 Hotel, sans-serif;
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(var(--back), var(--shade));
+  position: relative;
+  isolation: isolate;
+}
+header {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: clamp(16px, 3vw, 40px);
+  font-size: 20px;
+  line-height: 28px;
+  letter-spacing: 1px;
+  font-weight: 650;
+}
+main {
+  display: grid;
+  align-items: center;
+  justify-items: center;
+  flex: 1;
+  padding: 12px 16px 34px;
+}
+section {
+  width: min(412px, 100%);
+  padding: 36px 38px 24px;
+  background: var(--pane);
+  border-radius: 16px;
+  border: 1px solid rgb(96 131 180 / 0.18);
+  box-shadow: 0 2px 4px rgb(28 55 102 / 0.08), 0 12px 44px rgb(40 68 113 / 0.12);
+  min-width: 0;
+}
+h1 {
+  font-size: 26px;
+  line-height: 36px;
+  margin: 0 0 8px;
+  font-weight: 650;
+}
+.origin {
+  font-size: 13px;
+  color: var(--second);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 25px;
+  overflow-wrap: anywhere;
+}
+.origin svg {
+  flex-shrink: 0;
+  color: var(--action);
+}
+label {
+  display: block;
+  font-weight: 550;
+}
+.row,
+.register {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.row {
+  margin-top: 9px;
+}
+input,
+button {
+  font: inherit;
+  min-height: 42px;
+  color: inherit;
+}
+input,
+.primary,
+.more {
+  width: 100%;
+  border: 1px solid var(--outline);
+  border-radius: 6px;
+  background: var(--field);
+  padding: 8px 12px;
+}
+input {
+  display: block;
+  margin-top: 5px;
+  border-bottom-color: var(--second);
+  font-size: 16px;
+}
+input:focus {
+  outline: 0;
+  box-shadow: inset 0 -2px var(--action);
+  border-bottom-color: var(--action);
+}
+button {
+  font-weight: 550;
+  cursor: pointer;
+}
+button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+.primary {
+  margin-top: 24px;
+  background: var(--action);
+  color: var(--field);
+  border-color: transparent;
+}
+.primary:hover {
+  background: var(--hover);
+}
+button:disabled {
+  opacity: 0.63;
+  cursor: wait;
+}
+.link {
+  border: 0;
+  background: transparent;
+  color: var(--action);
+  padding: 0 2px;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.more:hover {
+  border-color: var(--action);
+}
+.register {
+  margin-top: 14px;
+  justify-content: center;
+  gap: 4px;
+  color: var(--second);
+}
+#status {
+  color: var(--error);
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+#status:empty {
+  height: 0;
+}
+#status.busy {
+  color: var(--second);
+}
+footer {
+  text-align: center;
+  font-size: 12px;
+  padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+  color: var(--second);
+  background: var(--pane);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #edf2ff;
+    --second: #bacbe6;
+    --action: #adcfff;
+    --hover: #cee3ff;
+    --outline: #566582;
+    --field: #17223b;
+    --pane: rgb(23 34 59 / 0.97);
+    --back: #111c39;
+    --shade: #2f325c;
+    --view: url("./night.svg");
+    --error: #ffb9b2;
+  }
+}
+@media (max-width: 480px) {
+  header {
+    font-size: 17px;
+    gap: 6px;
+  }
+  section {
+    padding: 26px 22px 15px;
+  }
+  h1 {
+    font-size: 23px;
+  }
+  main {
+    padding-top: 0;
+  }
+}
+@media (pointer: coarse) {
+  input,
+  button {
+    min-height: 48px;
+  }
+}
+@media (forced-colors: active) {
+  input:focus {
+    outline: 2px solid Highlight;
+  }
+  .primary,
+  .more,
+  .link {
+    border: 1px solid ButtonText;
+  }
+}
+
+body::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: auto 0 0;
+  height: max(30vw, 340px);
+  background: var(--view) bottom center / auto 100% no-repeat;
+  mask-image: linear-gradient(transparent, #000 23%);
+  pointer-events: none;
+}
+[hidden] {
+  display: none !important;
+}
+#names label {
+  margin-top: 12px;
+}
+#hint,
+#status.done {
+  color: var(--second);
+}
+#verify,
+#back {
+  display: block;
+  margin: 2px auto 0;
+}
+#set label:not(:first-child) {
+  margin-top: 16px;
+}
+#cloudChoice {
+  margin: 12px 0;
+  text-align: start;
+}
+#cloudChoice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+#cloudPrivacy {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  accent-color: #375ba2;
+}
+#visitScope {
+  margin: 0 0 0 28px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+input::placeholder {
+  color: var(--second);
+  opacity: 1;
+}
+
+#terms {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10rem;
+  overflow: auto;
+}
+.agreement {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+#accept {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  margin: 0;
+}
+#choices .more {
+  display: block;
+  margin-top: 12px;
+}
+#digits {
+  letter-spacing: .2em;
+}
+
+#account {
+  overflow-wrap: anywhere;
+}
+#account h2 {
+  font-size: 16px;
+  margin: 20px 0 6px;
+}
+#account .row {
+  min-height: 42px;
+  gap: 12px;
+}
+#accountStatus {
+  min-height: 24px;
+  color: var(--error);
+}
+#accountStatus.done {
+  color: var(--action);
+}
+#account .more {
+  margin-top: 12px;
+}
+#manage {
+  margin-left: 14px;
+}
+[hidden] {
+  display: none !important;
+}
+
+#grantList > div,
+#grantTarget {
+  overflow-wrap: anywhere;
+  padding-block: 12px;
+  line-height: 1.6;
+  font-size: 14px;
+}
+#grantList > div + div {
+  border-top: 1px solid currentColor;
+}
+#grants p,
+#impact {
+  font-size: 14px;
+}
+
+section:has(#directory:not([hidden])) {
+  width: min(860px, 100%);
+}
+#directory,
+#adminReview {
+  overflow-wrap: anywhere;
+}
+#adminNav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  border-bottom: 1px solid var(--outline);
+}
+#adminNav button {
+  position: relative;
+  color: var(--second);
+  padding: 4px;
+  min-width: 48px;
+  text-decoration: none;
+}
+#adminNav [aria-current] {
+  font-weight: 650;
+  color: var(--action);
+}
+#adminNav [aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto 4px 0;
+  height: 3px;
+  border-radius: 3px;
+  background: currentColor;
+}
+#directoryTitle {
+  margin: 0;
+}
+#directoryCount {
+  white-space: nowrap;
+}
+#directoryOptions:not(:empty) {
+  padding-block: 14px;
+}
+#directoryName {
+  flex: 1;
+  min-width: 80px;
+  margin: 0;
+}
+#directoryOptions button {
+  white-space: nowrap;
+  margin-left: 8px;
+}
+#directoryList {
+  max-height: min(48dvh, 500px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding-inline: 4px;
+}
+.directoryEntry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  min-height: 52px;
+  padding-block: 13px;
+  border-block-end: 1px solid color-mix(in srgb, var(--outline), transparent 55%);
+}
+.directoryEntry > div {
+  flex: 1;
+  min-width: min(190px, 100%);
+}
+.directoryEntry bdi {
+  font-size: 15px;
+  font-weight: 600;
+}
+.directoryNote,
+#directoryCount {
+  color: var(--second);
+  font-size: 13px;
+}
+#directory input[type="search"] {
+  margin-top: 14px;
+}
+
+#directoryRules {
+  margin-top: 6px;
+}
+@media (max-width: 580px) {
+  #adminNav {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 2px 6px;
+  }
+  #adminNav button {
+    min-height: 44px;
+  }
+  #directoryTitle {
+    font-size: 18px;
+  }
+  #directoryOptions button {
+    min-height: 44px;
+  }
+}
+
+#names summary {
+  cursor: pointer;
+  color: var(--action);
+  min-height: 44px;
+  padding-block: 10px;
+  font-weight: 600;
+}
+#names summary:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+  border-radius: 4px;
+}

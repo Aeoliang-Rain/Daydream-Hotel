@@ -1,0 +1,85 @@
+import { describe, expect, it } from "vitest";
+import type { Listing } from "../../../platform/sdk/src/client";
+import { type Command, type Selection, authorization, supportedAction } from "./AutomationPolicy";
+import { guidance } from "./Prompt";
+
+const target = { id: "manual", digest: "a".repeat(64), version: "0.1.0" } as Listing;
+const action: Command = {
+  name: "test",
+  version: 2,
+  input: { caption: "string" },
+  output: { changed: "boolean" },
+  risk: "low",
+  sideEffect: "write",
+};
+const grant: Selection = {
+  target,
+  info: { actions: [action], epoch: 2 },
+  duration: "once",
+  minutes: 10,
+  rate: 4,
+  views: [],
+  args: new Map([["test", '{"caption":"hello"}']]),
+};
+describe("native automation authorization", () => {
+  it("binds the exact edition, epoch, arguments and rate without exposing the pairing secret", () => {
+    expect(authorization(grant)).toEqual({
+      dream: "manual",
+      digest: target.digest,
+      version: "0.1.0",
+      epoch: 2,
+      duration: "once",
+      perMinute: 4,
+      views: [],
+      actions: [{ name: "test", version: 2, input: { caption: "hello" } }],
+    });
+    expect(() => authorization({ ...grant, duration: "session" })).toThrow("WRITE");
+    expect(() => authorization({ ...grant, rate: 0 })).toThrow("RATE");
+    expect(() => authorization({ ...grant, duration: "timed", minutes: 1441 })).toThrow("MINUTES");
+  });
+  it("requires independent read or image authorization before any interaction", () => {
+    const views: Selection = {
+      ...grant,
+      duration: "timed",
+      args: new Map(),
+      views: ["read", "control", "visual", "point"],
+    };
+    expect(authorization(views).seconds).toBe(600);
+    for (const bad of [
+      [],
+      ["control"],
+      ["point"],
+      ["read", "point"],
+      ["visual", "control"],
+    ] as Selection["views"][])
+      expect(() => authorization({ ...views, views: bad })).toThrow();
+    expect(() => authorization({ ...views, duration: "once" })).toThrow("ONCE");
+  });
+  it("refuses secret-shaped fields, unknown commands and parameter drift", () => {
+    expect(supportedAction({ ...action, risk: "high" })).toBe(false);
+    expect(supportedAction({ ...action, output: { password: "string" } })).toBe(false);
+    expect(supportedAction({ ...action, input: { accessToken: "string" } })).toBe(false);
+    for (const caption of [false, "dhr1_test", "Bearer fake", "a".repeat(4096)])
+      expect(() =>
+        authorization({ ...grant, args: new Map([["test", JSON.stringify({ caption })]]) }),
+      ).toThrow("ARGS");
+    expect(() => authorization({ ...grant, args: new Map([["other", "{}"]]) })).toThrow("ARGS");
+  });
+});
+describe("client pairing guidance", () => {
+  it("prints only this native traveler port, including a reminder to recheck it", () => {
+    const text = guidance("traveler", "0.2.1-preview", 0, true, "51413");
+    expect(text).toContain("本机端口为 51413");
+    expect(text).toContain("重启后");
+    expect(text).toContain("配对编号末八位");
+    expect(text).not.toMatch(/dhr1_|https?:|127\.0\.0\.1/i);
+    for (const product of ["studio", "admin", "traveler"] as const) {
+      expect(guidance(product, "0.2.1-preview", 1, product !== "traveler", "51413")).not.toContain(
+        "51413",
+      );
+    }
+    for (const port of ["", "0", "65536", "1234/path", "localhost:51413", "5543\nBearer secret"]) {
+      expect(guidance("traveler", "0.2.1", 0, true, port)).not.toContain("本机端口为");
+    }
+  });
+});

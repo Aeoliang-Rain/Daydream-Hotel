@@ -1,0 +1,786 @@
+//! Only the authenticated Rust client backend owns these sessions. Guest
+//! code receives JSON values, never a handle to the account or a native API.
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const INVALID: &str = "INVALID_MODULE";
+const DENIED: &str = "OPERATION_DENIED";
+const CLOSED: &str = "SESSION_CLOSED";
+const LIMIT: &str = "COMPUTE_LIMIT";
+const FUEL: u64 = 2_000_000;
+fn key() -> String {
+    Uuid::new_v4().to_string()
+}
+fn digest(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+async fn slot() -> Result<OwnedSemaphorePermit> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    // Keep execution bounded while absorbing simultaneous foreground starts.
+    // Bound queued work too. Cancellation releases the admission immediately.
+    static ADMISSION: OnceLock<Semaphore> = OnceLock::new();
+    let _waiting = ADMISSION.get_or_init(|| Semaphore::new(8)).try_acquire().map_err(|_| "BUSY")?;
+    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(4))).clone();
+    tokio::time::timeout(Duration::from_millis(250), slots.acquire_owned())
+        .await.map_err(|_| "BUSY")?.map_err(|_| "BUSY")
+}
+pub(crate) struct Machine {
+    engine: Engine,
+    module: Module,
+    bytes: usize,
+}
+impl Machine {
+    pub(crate) fn compile(wasm: &[u8], mib: u64) -> Result<Self> {
+        if !wasm.starts_with(b"\0asm\x01\0\0\0")
+            || wasm.len() > 384 * 1024
+            || !(1..=16).contains(&mib)
+        {
+            return Err(INVALID);
+        }
+        // Validation on the signing path must never execute guest code.
+        for part in wasmparser::Parser::new(0).parse_all(wasm) {
+            if matches!(
+                part.map_err(|_| INVALID)?,
+                wasmparser::Payload::StartSection { .. }
+            ) {
+                return Err("START_DENIED");
+            }
+        }
+        let mut config = Config::default();
+        config
+            .consume_fuel(true)
+            .set_max_recursion_depth(256)
+            .wasm_multi_memory(false);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, wasm).map_err(|_| INVALID)?;
+        if module.imports().next().is_some() {
+            return Err("IMPORT_DENIED");
+        }
+        let machine = Self {
+            engine,
+            module,
+            bytes: mib as usize * 1024 * 1024,
+        };
+        machine.run(None)?;
+        Ok(machine)
+    }
+    // Never reuse a linear memory after a trap or a failed validation.
+    // Commit explicit state only after the output passes the contract.
+    pub(crate) fn run(&self, call: Option<&Value>) -> Result<(Value, u64)> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.bytes)
+            .table_elements(4096)
+            .instances(1)
+            .memories(1)
+            .tables(1)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = Store::new(&self.engine, limits);
+        store.limiter(|s| s);
+        store.set_fuel(FUEL).map_err(|_| LIMIT)?;
+        let guest = Linker::new(&self.engine)
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|_| INVALID)?;
+        let memory = guest.get_memory(&store, "memory").ok_or(INVALID)?;
+        let input = guest
+            .get_typed_func::<u32, u32>(&store, "ddh_input")
+            .map_err(|_| INVALID)?;
+        let run = guest
+            .get_typed_func::<(), u64>(&store, "ddh_invoke")
+            .map_err(|_| INVALID)?;
+        let Some(call) = call else {
+            return Ok((Value::Null, 0));
+        };
+        let buf = serde_json::to_vec(call).map_err(|_| INVALID)?;
+        if buf.len() > 131072 {
+            return Err("INPUT_LIMIT");
+        }
+        let addr = input
+            .call(&mut store, buf.len() as u32)
+            .map_err(|_| LIMIT)?;
+        memory
+            .write(&mut store, addr as usize, &buf)
+            .map_err(|_| INVALID)?;
+        let packed = run.call(&mut store, ()).map_err(|_| LIMIT)?;
+        let len = packed as u32 as usize;
+        if !(1..=65536).contains(&len) {
+            return Err("RESULT_LIMIT");
+        }
+        let mut output = vec![0; len];
+        memory
+            .read(&store, (packed >> 32) as usize, &mut output)
+            .map_err(|_| INVALID)?;
+        let value = serde_json::from_slice(&output).map_err(|_| "INVALID_OUTPUT")?;
+        Ok((value, FUEL - store.get_fuel().map_err(|_| LIMIT)?))
+    }
+}
+
+pub(crate) fn matches(schema: &Value, data: &Value) -> bool {
+    let (Some(spec), Some(args)) = (schema.as_object(), data.as_object()) else {
+        return false;
+    };
+    args.len() == spec.len()
+        && spec.iter().all(|(name, ty)| {
+            let Some(v) = args.get(name) else {
+                return false;
+            };
+            match ty.as_str() {
+                Some("string") => v.is_string(),
+                Some("integer") => v
+                    .as_i64()
+                    .is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991),
+                Some("boolean") => v.is_boolean(),
+                Some("number") => v.is_number(),
+                Some("strings") => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                _ => false,
+            }
+        })
+}
+fn includes(list: &Value, name: &str) -> bool {
+    list.as_array().is_some_and(|a| a.iter().any(|v| v == name))
+}
+fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().ok_or("INVALID_INPUT")
+}
+// An implementation is scoped to one signed-in profile by the native host.
+// Never derive the storage namespace from identifiers supplied by guest code.
+pub(crate) trait Journal: Send + Sync {
+    fn read(&self, key: &str) -> Result<(u64, Value)>;
+    fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
+}
+#[path = "local_objects.rs"]
+mod local_objects;
+type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
+#[derive(Clone, Default)]
+pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>, Arc<Mutex<delegated::Peers>>);
+struct Running {
+    _capacity: OwnedSemaphorePermit,
+    machine: Option<Machine>,
+    choices: BTreeSet<String>,
+    objects: Option<Arc<dyn Journal>>,
+    journal: Option<(String, Arc<dyn Journal>)>,
+    completed: BTreeSet<Uuid>,
+    session: String,
+    owner: String,
+    channel: String,
+    protected: Option<Value>,
+    running: bool,
+    package: Value,
+    module: String,
+    host_sdk: String,
+    hash: String,
+    epoch: i64,
+    selected: String,
+    state: Value,
+    revision: u64,
+    checked: Instant,
+    rates: BTreeMap<String, (Instant, u64)>,
+    history: VecDeque<(Uuid, String, Value)>,
+}
+impl Running {
+    fn create(meta: Value, body: &Value, storage: Option<Arc<dyn Journal>>) -> Result<Self> {
+        static CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
+        let capacity = CAPACITY
+            .get_or_init(|| Arc::new(Semaphore::new(24)))
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "SESSION_LIMIT")?;
+        let objects = if local_objects::available(&meta) {
+            Some(storage.clone().ok_or("LOCAL_STORAGE_UNAVAILABLE")?)
+        } else {
+            None
+        };
+        let (machine, module) = if let Some((id, layer)) = meta["layers"]
+            .as_object()
+            .ok_or(INVALID)?
+            .iter()
+            .find(|(_, v)| v["role"] == "local")
+        {
+            if layer["kind"] != "wasm" {
+                return Err("UNSUPPORTED_MODULE");
+            }
+            let code = URL_SAFE_NO_PAD
+                .decode(text(layer, "body")?)
+                .map_err(|_| INVALID)?;
+            if layer["sha256"] != digest(&code) {
+                return Err("INVALID_PACKAGE");
+            }
+            (
+                Some(Machine::compile(
+                    &code,
+                    meta["requirements"]["memoryMiB"].as_u64().ok_or(INVALID)?,
+                )?),
+                id.clone(),
+            )
+        } else if objects.is_some() {
+            (None, String::new())
+        } else {
+            return Err(INVALID);
+        };
+        let hash = text(body, "digest")?.to_owned();
+        let epoch = body["epoch"].as_i64().ok_or(INVALID)?;
+        let mut protected = None;
+        let (journal, revision, state) =
+            if let Some(resource) = meta["requirements"]["localState"].as_str() {
+                let app = Uuid::parse_str(text(body, "dream")?).map_err(|_| INVALID)?;
+                let backing = storage.ok_or("LOCAL_STORAGE_UNAVAILABLE")?;
+                let declared = meta["resources"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter().find(|r| {
+                            r["id"] == resource
+                                && r["location"] == "local"
+                                && r["kind"] == "database"
+                                && r["access"] == "owner"
+                                && r["encrypted"] == false
+                        })
+                    })
+                    .ok_or(DENIED)?;
+                let namespace = if declared["classification"] == "private" {
+                    if !declared["privacy"]["contents"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty() && a.len() <= 16)
+                        || !declared["privacy"]["purpose"].is_string()
+                        || !declared["privacy"]["revision"].is_u64()
+                    {
+                        return Err(DENIED);
+                    }
+                    protected = Some(declared.clone());
+                    "private-db-v1"
+                } else if declared["classification"] == "ordinary" {
+                    "local-db-v1"
+                } else {
+                    return Err(DENIED);
+                };
+                let key = digest(
+                    json!([namespace, app.to_string(), resource])
+                        .to_string()
+                        .as_bytes(),
+                );
+                // Never open a private database during initialization or attachment.
+                let (revision, state) = if protected.is_some() {
+                    (0, json!({}))
+                } else {
+                    backing.read(&key)?
+                };
+                if !state.is_object() || revision > 9_007_199_254_740_990 {
+                    return Err("INVALID_LOCAL_DATA");
+                }
+                (Some((key, backing)), revision, state)
+            } else {
+                (None, 0, json!({}))
+            };
+        Ok(Self {
+            _capacity: capacity,
+            machine,
+            objects,
+            choices: BTreeSet::new(),
+            completed: BTreeSet::new(),
+            session: key(),
+            owner: key(),
+            channel: key(),
+            module,
+            host_sdk: text(body, "hostSdkVersion")?.to_string(),
+            package: meta,
+            hash,
+            epoch,
+            selected: String::new(),
+            journal,
+            protected,
+            running: false,
+            state,
+            revision,
+            checked: Instant::now(),
+            rates: BTreeMap::new(),
+            history: VecDeque::new(),
+        })
+    }
+    fn permitted(&self, a: &Value) -> bool {
+        let f = &self.package["layers"][&self.selected];
+        self.machine.is_some()
+            && f["role"] == "frontend"
+            && a["layer"] == self.module
+            && includes(&a["audience"], "ui")
+            && f["requires"][&self.module] == self.package["layers"][&self.module]["interface"]
+            && a["name"].as_str().is_some_and(|n| includes(&f["allow"], n))
+            && matches!(
+                (
+                    a["permission"].as_str(),
+                    a["sideEffect"].as_str(),
+                    a["risk"].as_str()
+                ),
+                (Some("compute"), Some("none" | "write"), Some("low"))
+                    | (Some("media.control"), Some("device"), Some("low"))
+            )
+    }
+    fn actions(&self) -> impl Iterator<Item = &Value> {
+        self.package["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| self.permitted(a))
+    }
+    fn identity(&self, v: &Value) -> Result<()> {
+        if v["digest"] != self.hash || v["epoch"] != self.epoch || v["session"] != self.session {
+            return Err(CLOSED);
+        }
+        Ok(())
+    }
+    fn check(&self, v: &Value) -> Result<()> {
+        self.identity(v)?;
+        if v["method"] != "detach" && self.checked.elapsed() > Duration::from_secs(90) {
+            return Err("RECHECK_REQUIRED");
+        }
+        Ok(())
+    }
+    fn request(&self, v: &Value) -> Result<Option<Value>> {
+        if v["method"] == "resource" {
+            return self.disclosure_for_object(v);
+        }
+        let Some(resource) = &self.protected else {
+            return Ok(None);
+        };
+        if v["method"] != "invoke" {
+            return Ok(None);
+        }
+        self.identity(v)?;
+        if v["channel"] != self.channel || self.selected.is_empty() {
+            return Err(DENIED);
+        }
+        let action = self
+            .actions()
+            .find(|a| a["name"] == v["name"] && a["version"] == v["version"])
+            .ok_or(DENIED)?;
+        let id = Uuid::parse_str(text(v, "request")?).map_err(|_| DENIED)?;
+        if !matches(&action["input"], &v["input"]) {
+            return Err(DENIED);
+        }
+        // A byte-identical replay uses the existing result, never another DB read.
+        if self.completed.contains(&id) {
+            return Ok(None);
+        }
+        if self.running {
+            return Ok(None);
+        }
+        let ui = &self.package["layers"][&self.selected];
+        let module = &self.package["layers"][&self.module];
+        Ok(Some(json!({
+            "resource":resource,"dream":v["dream"],"epoch":self.epoch,
+            "frontend":self.selected,"local":self.module,"interfaceLabel":ui["label"],
+            "frontendDigest":ui["sha256"],"localDigest":module["sha256"],
+            "channel":self.channel,"session":self.session,"request":id.to_string()
+        })))
+    }
+    fn handle(&mut self, v: &Value, permit: Option<(Value, bool)>) -> Result<Value> {
+        self.check(v)?;
+        match text(v, "method")? {
+            "attach" if v["owner"] == self.owner => {
+                let id = text(v, "frontend")?;
+                if self.package["layers"][id]["role"] != "frontend" {
+                    return Err(DENIED);
+                }
+                self.channel = key();
+                self.selected = id.into();
+                self.choices.clear();
+                self.running = false;
+                self.completed.clear();
+                self.history.clear();
+                Ok(
+                    json!({"channel":self.channel,"revision":self.revision,"actions":self.actions().collect::<Vec<_>>() }),
+                )
+            }
+            "detach" if v["channel"] == self.channel => {
+                self.channel = key();
+                self.selected.clear();
+                self.choices.clear();
+                self.running = false;
+                self.completed.clear();
+                self.history.clear();
+                Ok(json!({}))
+            }
+            "resource" => self.access_object(v, permit),
+            "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => {
+                if let Some(scope) = self.request(v)? {
+                    let (approved, running) = permit.ok_or("LOCAL_PRIVACY_REQUIRED")?;
+                    if approved != scope {
+                        return Err(DENIED);
+                    }
+                    self.running = running;
+                }
+                let result = self.invoke(v);
+                if self.protected.is_some() {
+                    self.state = json!({})
+                }
+                result
+            }
+            _ => Err(DENIED),
+        }
+    }
+    fn invoke(&mut self, v: &Value) -> Result<Value> {
+        let name = text(v, "name")?;
+        let a = self
+            .actions()
+            .find(|a| a["name"] == name && a["version"] == v["version"])
+            .cloned()
+            .ok_or(DENIED)?;
+        self.execute(v, &a, &|| true)
+    }
+    fn execute(&mut self, v: &Value, a: &Value, valid: &dyn Fn() -> bool) -> Result<Value> {
+        let name = text(a, "name")?;
+        if !valid() {
+            return Err(DENIED);
+        }
+        if !matches(&a["input"], &v["input"]) {
+            return Err("INVALID_INPUT");
+        }
+        let id = Uuid::parse_str(text(v, "request")?).map_err(|_| "INVALID_INPUT")?;
+        let wire = serde_json::to_vec(&json!([name, v["version"], v["input"]]))
+            .map_err(|_| "INVALID_INPUT")?;
+        if wire.len() > 16384 {
+            return Err("INPUT_LIMIT");
+        }
+        let fp = digest(&wire);
+        if let Some((_, old, answer)) = self.history.iter().find(|(k, _, _)| *k == id) {
+            if old != &fp || a["idempotent"] != true {
+                return Err("REPLAY");
+            }
+            let mut cached = answer.clone();
+            cached.as_object_mut().ok_or(INVALID)?.remove("media");
+            cached["replayed"] = json!(true);
+            return Ok(cached);
+        }
+        // Discarding a large response must not authorize a second execution.
+        // Bound the retained identifiers as well as the cached responses.
+        if self.completed.contains(&id) {
+            return Err("REPLAY");
+        }
+        if self.completed.len() >= 8192 {
+            return Err("REATTACH_REQUIRED");
+        }
+        let start = Instant::now();
+        for (k, max) in [
+            ("", 180),
+            (name, a["maxCalls"].as_u64().ok_or(INVALID)?.min(180)),
+        ] {
+            let rate = self.rates.entry(k.into()).or_insert((start, 0));
+            if rate.0.elapsed() >= Duration::from_secs(60) {
+                *rate = (start, 0)
+            }
+            if rate.1 >= max {
+                return Err("RATE_LIMIT");
+            }
+            rate.1 += 1;
+        }
+        if self.protected.is_some() {
+            let (key, store) = self.journal.as_ref().ok_or(DENIED)?;
+            let (revision, state) = store.read(key)?;
+            if !state.is_object() || revision > 9_007_199_254_740_990 {
+                return Err("INVALID_LOCAL_DATA");
+            }
+            self.revision = revision;
+            self.state = state;
+        }
+        let (result,used)=self.machine.as_ref().ok_or(DENIED)?.run(Some(&json!({"name":name,"version":v["version"],"input":v["input"],"state":self.state,"revision":self.revision})))?;
+        if start.elapsed() > Duration::from_millis(a["timeoutMs"].as_u64().ok_or(INVALID)?) {
+            return Err("EXECUTION_TIMEOUT");
+        }
+        if let Some(err) = result["error"].as_str() {
+            if !includes(&a["errors"], err) {
+                return Err("INVALID_OUTPUT");
+            }
+            return Ok(json!({"error":err,"revision":self.revision}));
+        }
+        if !matches(&a["output"], &result["value"])
+            || (a["sideEffect"] == "none" && result.get("state").is_some())
+        {
+            return Err("INVALID_OUTPUT");
+        }
+        let mut out = json!({"value":result["value"],"fuel":used});
+        if let Some(effect) = result.get("media") {
+            if a["permission"] != "media.control"
+                || !matches!(effect.as_str(), Some("play" | "pause"))
+            {
+                return Err(DENIED);
+            }
+            out["media"] = effect.clone();
+        }
+        // The machine has no host imports. Output is still speculative until
+        // the caller's current lease allows committing the effect.
+        if !valid() {
+            return Err(DENIED);
+        }
+        if let Some(next) = result.get("state") {
+            if !next.is_object() || serde_json::to_vec(next).map_err(|_| INVALID)?.len() > 32768 {
+                return Err("STATE_LIMIT");
+            }
+            if let Some((key, journal)) = &self.journal {
+                journal.commit(key, self.revision, next)?;
+            }
+            self.state = next.clone();
+            self.revision += 1;
+        }
+        out["revision"] = json!(self.revision);
+        if self.history.len() >= 32 {
+            self.history.pop_front();
+        }
+        self.completed.insert(id);
+        self.history.push_back((id, fp, out.clone()));
+        Ok(out)
+    }
+}
+
+impl Sessions {
+    #[cfg(any(windows, target_os = "android"))]
+    #[allow(dead_code)] // The Web service shares this file but never binds a native vault.
+    pub(crate) fn bind(&mut self, storage: Arc<dyn Journal>) {
+        self.1 = Some(storage);
+    }
+    pub(crate) fn forget(&self, dream: &Value) {
+        if let (Ok(mut broker),Some(id))=(self.2.lock(),dream.as_str()){broker.close(id);}
+        if let (Ok(mut sessions), Some(k)) = (self.0.lock(), dream.as_str()) {
+            sessions.remove(k);
+        }
+    }
+    pub(crate) async fn accepted(
+        &self,
+        cmd: &str,
+        request: &Value,
+        response: &mut Value,
+    ) -> Result<()> {
+        let Some(id) = request["dream"].as_str() else {
+            return Ok(());
+        };
+        if cmd == "close" || (cmd == "revoke" && request["cap"] == "open") {
+            self.forget(&request["dream"]);
+            return Ok(());
+        }
+        if cmd == "check" {
+            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+            let Some(run) = sessions.get(id) else {
+                return Ok(());
+            };
+            let mut active = run.lock().map_err(|_| CLOSED)?;
+            if request["digest"] == active.hash {
+                if response["epoch"] != active.epoch {
+                    drop(active);
+                    sessions.remove(id);
+                    return Err("DATA_GENERATION_CHANGED");
+                }
+                active.checked = Instant::now();
+            }
+            return Ok(());
+        }
+        if cmd != "open" {
+            return Ok(());
+        }
+        let meta = &response["result"];
+        if !local_objects::available(meta)
+            && !meta["layers"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
+        {
+            if let Ok(mut sessions)=self.0.lock(){sessions.remove(id);}
+            self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
+            return Ok(());
+        }
+        let mut context = request.clone();
+        context["epoch"] = response["epoch"].clone();
+        let permit = slot().await?;
+        let package = meta.clone();
+        let storage = self.1.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Running::create(package, &context, storage)
+        })
+        .await
+        .map_err(|_| INVALID)??;
+        let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+        if sessions.len() >= 8 && !sessions.contains_key(id) {
+            return Err("SESSION_LIMIT");
+        }
+        response["local"] = json!({"session":run.session,"owner":run.owner});
+        sessions.insert(id.into(), Arc::new(Mutex::new(run)));
+        drop(sessions);
+        self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
+        Ok(())
+    }
+    // Derive the online policy probe from the installed artifact. Never
+    // forward local arguments, action names, channel IDs or selections.
+    pub(crate) fn probe(&self, v: &Value) -> Result<Option<Value>> {
+        if matches!(v["method"].as_str(), Some("release" | "detach")) {
+            return Ok(None);
+        }
+        let id = text(v, "dream")?;
+        let runs = self.0.lock().map_err(|_| CLOSED)?;
+        let run = runs.get(id).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+        run.identity(v)?;
+        match v["method"].as_str() {
+            Some("attach") if v["owner"] == run.owner => {}
+            Some("invoke" | "resource")
+                if v["channel"] == run.channel && !run.selected.is_empty() => {}
+            _ => return Err(DENIED),
+        }
+        Ok(Some(
+            json!({"dream":id,"digest":run.hash,"version":run.package["version"],
+            "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk}),
+        ))
+    }
+    #[allow(dead_code)]
+    pub(crate) fn disclosure(&self, v: &Value) -> Result<Option<Value>> {
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(text(v, "dream")?)
+            .cloned()
+            .ok_or(CLOSED)?;
+        run.lock().map_err(|_| CLOSED)?.request(v)
+    }
+    #[allow(dead_code)]
+    pub(crate) async fn call(&self, v: Value) -> Result<Value> {
+        self.call_approved(v, None).await
+    }
+    pub(crate) async fn call_approved(
+        &self,
+        v: Value,
+        permit: Option<(Value, bool)>,
+    ) -> Result<Value> {
+        let id = text(&v, "dream")?;
+        let run = {
+            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+            let run = sessions.get(id).cloned().ok_or(CLOSED)?;
+            if v["method"] == "release" {
+                let active = run.lock().map_err(|_| CLOSED)?;
+                if v["owner"] != active.owner || v["session"] != active.session {
+                    return Err(DENIED);
+                }
+                sessions.remove(id);
+                return Ok(json!({}));
+            }
+            run
+        };
+        let capacity = slot().await?;
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = capacity;
+            let answer = run.lock().map_err(|_| CLOSED)?.handle(&v, permit)?;
+            if !registry
+                .0
+                .lock()
+                .map_err(|_| CLOSED)?
+                .get(text(&v, "dream")?)
+                .is_some_and(|r| Arc::ptr_eq(r, &run))
+            {
+                return Err(CLOSED);
+            }
+            Ok(answer)
+        })
+        .await
+        .map_err(|_| INVALID)?
+    }
+}
+
+#[path = "delegated.rs"]
+#[allow(dead_code)] // Also compiled by the Web service without native connectors.
+mod delegated;
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+    #[tokio::test]
+    async fn change_surface_keep_one_running_session() {
+        let runs = Sessions::default();
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let mut reply = json!({"result":radio,"epoch":1});
+        let mut ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        ctx["session"] = reply["local"]["session"].clone();
+        ctx["owner"] = reply["local"]["owner"].clone();
+        ctx["method"] = json!("attach");
+        ctx["frontend"] = json!("regular");
+        let first = runs.call(ctx.clone()).await.unwrap();
+        assert_eq!(first["actions"].as_array().unwrap().len(), 3);
+        let mut v = ctx.clone();
+        v["method"] = json!("invoke");
+        v["channel"] = first["channel"].clone();
+        v["name"] = json!("music.play");
+        v["input"] = json!({});
+        v["version"] = json!(1);
+        v["request"] = json!(key());
+        let probe = runs.probe(&v).unwrap().unwrap();
+        assert_eq!(probe.as_object().unwrap().len(), 7);
+        for item in [
+            "session", "channel", "name", "input", "request", "owner", "state",
+        ] {
+            assert!(probe.get(item).is_none())
+        }
+        let played = runs.call(v.clone()).await.unwrap();
+        assert_eq!(played["value"], json!({"playing":true,"plays":1}));
+        assert_eq!(played["media"], "play");
+        assert!(played["fuel"].as_u64().unwrap() > 0);
+        assert!(runs.call(v.clone()).await.unwrap().get("media").is_none());
+        v["name"] = json!("music.pause");
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), "REPLAY");
+        v["name"] = json!("music.export");
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), DENIED);
+        ctx["frontend"] = json!("large");
+        let next = runs.call(ctx.clone()).await.unwrap();
+        assert_ne!(next["channel"], first["channel"]);
+        v["request"] = json!(key());
+        v["name"] = json!("music.status");
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), DENIED);
+        v["channel"] = next["channel"].clone();
+        assert_eq!(
+            runs.call(v.clone()).await.unwrap()["value"],
+            played["value"]
+        );
+        let first_status = v.clone();
+        for _ in 0..32 {
+            v["request"] = json!(key());
+            runs.call(v.clone()).await.unwrap();
+        }
+        assert_eq!(runs.call(first_status).await.unwrap_err(), "REPLAY");
+        let active = runs.0.lock().unwrap()[v["dream"].as_str().unwrap()].clone();
+        active.lock().unwrap().checked = Instant::now() - Duration::from_secs(100);
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), "RECHECK_REQUIRED");
+        let probe = runs.probe(&v).unwrap().unwrap();
+        runs.accepted("check", &probe, &mut json!({"epoch":1}))
+            .await
+            .unwrap();
+        assert!(runs.call(v.clone()).await.is_ok());
+        v["input"] = json!({"role":"ai"});
+        assert_eq!(runs.call(v.clone()).await.unwrap_err(), "INVALID_INPUT");
+        v["input"] = json!({});
+        assert_eq!(
+            Sessions::default().call(v.clone()).await.unwrap_err(),
+            CLOSED
+        );
+        runs.forget(&ctx["dream"]);
+        assert_eq!(runs.call(v).await.unwrap_err(), CLOSED);
+    }
+    #[test]
+    fn no_ambient_imports_or_oversized_module() {
+        assert!(Machine::compile(b"\0asm\x01\0\0\0", 8).is_err());
+        let start =
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b";
+        assert_eq!(Machine::compile(start, 8).err(), Some("START_DENIED"));
+        let import = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0";
+        assert_eq!(Machine::compile(import, 8).err(), Some("IMPORT_DENIED"));
+        let module = include_bytes!("examples/radio/local/radio.wasm");
+        assert!(Machine::compile(module, 17).is_err());
+        assert!(Machine::compile(module, 1).is_err());
+    }
+}

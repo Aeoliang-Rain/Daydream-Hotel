@@ -1,0 +1,23 @@
+.devicePanel .deviceEntry {
+  display: grid;
+  gap: var(--spacingVerticalM);
+  padding: var(--spacingHorizontalL);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground2);
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.deviceEntry > .fui-Button {
+  justify-self: start;
+}
+.deviceEntry .fingerprint {
+  max-width: 40ch;
+  color: var(--colorBrandForeground1);
+  font: var(--fontSizeBase300) / var(--lineHeightBase500) var(--fontFamilyBase);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.devicePanel h3 {
+  margin: 0;
+}

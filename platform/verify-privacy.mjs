@@ -1,0 +1,619 @@
+//! Ephemeral identity signer, real Rust identity renderer, hotel, private volume and PostgreSQL.
+import { strict as assert } from "node:assert";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac, randomBytes, sign, randomUUID as uuid } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { connect } from "node:tls";
+import { cloudPreferences, startCloudSession } from "./sdk/dist/privacy.js";
+
+function certificate() {
+  const tmp = mkdtempSync(join(tmpdir(), "ddh-privacy-"));
+  const path = (file) => join(tmp, file);
+  try {
+    writeFileSync(path("cfg"), "[req]\ndistinguished_name=subject\n[subject]\n");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-config",
+        "cfg",
+        "-newkey",
+        "rsa:2048",
+        "-x509",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=identity.example.test",
+        "-keyout",
+        "key.pem",
+        "-out",
+        "chain.pem",
+        "-addext",
+        "subjectAltName=DNS:identity.example.test",
+        "-addext",
+        "basicConstraints=critical,CA:FALSE",
+      ],
+      { cwd: tmp, windowsHide: true, stdio: "ignore" },
+    );
+    return {
+      key: path("key.pem"),
+      chain: path("chain.pem"),
+      clean: () => rmSync(tmp, { recursive: true, force: true }),
+    };
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+async function tunnelPage(port, prompt, operation, privateKey, ca, body = "") {
+  const socket = await new Promise((resolve, reject) => {
+    const r = request({
+      host: "127.0.0.1",
+      port,
+      path: "/private/privacy-tunnel",
+      headers: {
+        "x-identity-key": privateKey,
+        "x-hotel-operation": operation,
+        "x-hotel-prompt": prompt.id,
+        Connection: "Upgrade",
+        Upgrade: "ddh-identity-tls-v1",
+      },
+    });
+    r.once("error", reject);
+    r.once("response", (response) => {
+      response.resume();
+      reject(Error(`Upgrade status ${response.statusCode}`));
+    });
+    r.once("upgrade", (_, socket) => resolve(socket));
+    r.end();
+  });
+  const inner = connect({
+    socket,
+    servername: "identity.example.test",
+    ca,
+    rejectUnauthorized: true,
+  });
+  try {
+    await once(inner, "secureConnect");
+    assert(inner.authorized);
+    const target = new URL(prompt.url);
+    const headers = [
+      `${body ? "POST" : "GET"} ${target.pathname} HTTP/1.1`,
+      `Host: ${target.host}`,
+      "Connection: close",
+    ];
+    if (body)
+      headers.push(
+        `Origin: ${target.origin}`,
+        "Content-Type: application/x-www-form-urlencoded",
+        `Content-Length: ${Buffer.byteLength(body)}`,
+      );
+    inner.write(`${headers.join("\r\n")}\r\n\r\n${body}`);
+    const parts = [];
+    for await (const part of inner) parts.push(part);
+    const response = Buffer.concat(parts).toString("utf8");
+    assert(response.startsWith("HTTP/1.1 200 "));
+    return response;
+  } finally {
+    inner.destroy();
+  }
+}
+
+function canonical(v) {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v && typeof v === "object")
+    return Object.fromEntries(
+      Object.keys(v)
+        .sort()
+        .map((k) => [k, canonical(v[k])]),
+    );
+  return v;
+}
+function hash(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export async function verifyPrivacy({
+  rpc,
+  db,
+  builder,
+  instance,
+  hotel,
+  keys,
+  visitKey,
+  binaries,
+}) {
+  const tmp = createServer();
+  tmp.listen(0, "127.0.0.1");
+  await once(tmp, "listening");
+  const port = tmp.address().port;
+  await new Promise((resolve) => tmp.close(resolve));
+  const origin = "https://identity.example.test";
+  const privateKey = randomBytes(32).toString("hex");
+  const tls = certificate();
+  const identity = spawn(
+    join(binaries, process.platform === "win32" ? "identity.exe" : "identity"),
+    [],
+    {
+      windowsHide: true,
+      stdio: "inherit",
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOTEL_BIND: `127.0.0.1:${port}`,
+        IDENTITY_KEY_TRAVELER: privateKey,
+        IDENTITY_UPSTREAM: hotel,
+        IDENTITY_TLS_CHAIN: tls.chain,
+        IDENTITY_TLS_KEY: tls.key,
+        IDENTITY_ORIGIN: origin,
+        PRIVACY_HOTEL_ENTRY: hotel,
+        HOTEL_VISIT_KEY: visitKey.toString("base64url"),
+      },
+    },
+  );
+  const page = (path, h = {}, form = undefined) =>
+    new Promise((resolve, reject) => {
+      const r = request(
+        {
+          host: "127.0.0.1",
+          port,
+          path,
+          method: form === undefined ? "GET" : "POST",
+          headers: {
+            Host: "identity.example.test",
+            ...h,
+            ...(form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+          },
+        },
+        (res) => {
+          const parts = [];
+          res.on("data", (p) => parts.push(p));
+          res.once("end", () =>
+            resolve({
+              status: res.statusCode,
+              body: Buffer.concat(parts).toString("utf8"),
+              headers: res.headers,
+            }),
+          );
+        },
+      );
+      r.on("error", reject);
+      r.end(form);
+    });
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      try {
+        await page("/");
+        ready = true;
+      } catch {
+        await delay(100);
+      }
+    }
+    assert(ready);
+    const source = "https://github.com/example/privacy-journal";
+    const { id: dream } = await rpc(
+      "create",
+      {
+        slug: "privacy-journal",
+        title: "云中日记",
+        summary: "分开存放日记和健康数据",
+        category: "生活",
+        source,
+      },
+      "studio",
+    );
+    const pkg = JSON.parse(
+      readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
+    );
+    pkg.layers.large = { ...pkg.layers.main, label: "大字版" };
+    const object = (id, label, purpose, contents, kind = "database") => ({
+      id,
+      kind,
+      label,
+      location: "cloud",
+      classification: "private",
+      access: "owner",
+      encrypted: false,
+      privacy: { purpose, contents, revision: 1 },
+      ...(kind === "database" ? { schema: { version: 1, kv: true } } : {}),
+    });
+    pkg.resources = [
+      object("journal", "日记库", "记录旅途故事", ["日记正文内容", "写作日期记绿"]),
+      object("health", "健康记录", "整理健康记录", ["每日步数记录"]),
+      object("photos", "日记照片", "回看日记照片", ["旅途照片原件"], "folder"),
+      object("ids", "证件照片", "证件资料留存", ["身份资料图片"], "folder"),
+    ];
+    pkg.resources[0].schema.tables = {
+      entries: { columns: { text: { type: "text", required: true } } },
+    };
+    let current;
+    const publish = async (suffix) => {
+      const revision = suffix.repeat(32);
+      const descriptors = structuredClone(pkg);
+      for (const layer of Object.values(descriptors.layers)) layer.body = undefined;
+      const digest = hash(JSON.stringify(canonical(descriptors)));
+      const signature = sign(
+        null,
+        Buffer.from(["ddh-program-v1", instance, dream, revision, source, digest].join("\n")),
+        builder.privateKey,
+      );
+      await rpc("queue", { dream, revision }, "studio");
+      await db.query(
+        "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
+        [dream, digest, pkg.version, revision, pkg, signature],
+      );
+      await db.query(
+        "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
+        [digest, dream, revision],
+      );
+      await rpc("publish", { dream, digest, policy: "compatible", base: current }, "studio");
+      current = digest;
+      const ctx = {
+        dream,
+        digest,
+        version: pkg.version,
+        sdk: 5,
+        protocolVersion: 5,
+        manifestVersion: 1,
+        hostSdkVersion: "0.5.0",
+      };
+      for (const subject of ["alice", "bob"]) {
+        await rpc(
+          "allowProgram",
+          { dream, digest, allow: ["read", "write"] },
+          "traveler",
+          200,
+          subject,
+        );
+        ctx.epoch = (await rpc("open", ctx, "traveler", 200, subject)).epoch;
+      }
+      return ctx;
+    };
+    let ctx = await publish("8c");
+    const revision = (await (await fetch(`${hotel}/ready`)).json()).loginRevision;
+    const signature = (purpose, v) =>
+      createHmac("sha256", visitKey)
+        .update(JSON.stringify(["ddh-cloud-privacy-v1", purpose, v]))
+        .digest("base64url");
+    function session(mode = "external", web = true, client = "traveler") {
+      const operation = randomBytes(32).toString("hex");
+      const issued = Math.floor(Date.now() / 1000);
+      const proof = signature("login", [
+        instance,
+        "traveler",
+        operation,
+        mode,
+        origin,
+        web,
+        issued,
+        client,
+      ]);
+      const cookie = `__Host-ddh-privacy-${hash(operation).slice(0, 24)}=${signature("browser", [operation, mode])}`;
+      const auth = {
+        issued,
+        expires: issued + 3600,
+        mode,
+        operation,
+        proof,
+        web,
+        client,
+        revision,
+        origin,
+        transport: "direct",
+      };
+      const send = async (command, data = {}, status = 200, subject = "alice", extras = {}) => {
+        const reply = await fetch(`${hotel}/v2`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-hotel-key": keys.traveler },
+          body: JSON.stringify({
+            instance,
+            subject,
+            command,
+            product: "traveler",
+            authenticated: issued,
+            data,
+            privacySession: auth,
+            ...extras,
+          }),
+        });
+        const value = await reply.json();
+        if (status === null) {
+          if (!reply.ok) throw Error(value.error ?? "REQUEST_FAILED");
+          return value;
+        }
+        assert.equal(
+          reply.status,
+          status,
+          `${command} ${reply.status} ${value.error ?? "unexpected success"}`,
+        );
+        return value;
+      };
+      return { auth, cookie, send };
+    }
+    const establish = (client) => client.send("me", {}, 200, "alice", { interactive: true });
+    const external = session();
+    const other = session();
+    await establish(external);
+    await establish(other);
+    await external.send("me", {}, 403, "alice", { interactive: true });
+    await external.send("startPrivacyRun", { ...ctx, source: "main" }, 403, "bob");
+    const open = (client, source = "main", status = 200, extras = {}) =>
+      client.send("startPrivacyRun", { ...ctx, source }, status, "alice", extras);
+    const key = "first";
+    const get = { kind: "kvGet", key };
+    const read = (run, resource = "journal", operation = get) => ({
+      ...ctx,
+      run,
+      resource,
+      operation,
+      request: uuid(),
+    });
+    const poll = (data, status = 200, client = external, extras = {}) =>
+      client.send("privacyRead", data, status, "alice", extras);
+    const path = (prompt) => `/_ddh/privacy/${prompt.id}`;
+    async function decide(prompt, choice, cookie = external.cookie) {
+      const target = path(prompt);
+      const form = await page(target, { cookie });
+      assert.equal(form.status, 200);
+      assert.equal(form.headers["x-frame-options"], "DENY");
+      assert.match(form.headers["content-security-policy"], /frame-ancestors 'none'/);
+      for (const term of ["单次", "本次运行（前端）", "不再问（后端）", "造梦者声明", "酒店服务端"])
+        assert(form.body.includes(term));
+      assert(!form.body.includes("sample-secret"));
+      const csrf = form.body.match(/name="csrf" value="([^"]+)"/)[1];
+      const body = new URLSearchParams({ choice, csrf }).toString();
+      assert.equal(
+        (await page(target, { Origin: "https://app.example.test", cookie }, body)).status,
+        403,
+      );
+      assert.equal(
+        (await page(target, { Origin: origin, cookie }, "choice=once&csrf=x")).status,
+        403,
+      );
+      assert.equal((await page(target, { Origin: origin, cookie }, body)).status, 200);
+      assert.equal((await page(target, { Origin: origin, cookie }, body)).status, 403);
+      return form.body;
+    }
+    await rpc("startPrivacyRun", { ...ctx, source: "main" }, "traveler", 403);
+    await open(external, "main", 403, {
+      privacySession: { ...external.auth, mode: "internal", web: false },
+    });
+    await open(external, "issuer", 403);
+    const { run } = await open(external);
+    const seed = read(run, "journal", {
+      kind: "commit",
+      request: uuid(),
+      actions: [{ kind: "kvSet", key, value: "sample-secret" }],
+    });
+    assert.equal((await poll(seed)).state, "approved");
+    const first = read(run);
+    await rpc("records", { ...first, allow: true }, "traveler", 403);
+    await poll({ ...first, choice: "once" }, 400);
+    const challenge = await poll(first);
+    assert.equal(challenge.state, "pending");
+    assert.equal(challenge.mode, "external");
+    assert.equal(challenge.url, origin + path(challenge));
+    assert.equal((await page(path(challenge))).status, 403);
+    assert.equal((await page(path(challenge), { Cookie: other.cookie })).status, 403);
+    assert.equal(
+      (await page(path(challenge), { Cookie: external.cookie, "sec-fetch-dest": "iframe" })).status,
+      403,
+    );
+    await poll(first, 409, other);
+    await poll({ ...first, resource: "health", prompt: challenge.id }, 409);
+    const form = await decide(challenge, "once");
+    assert(form.includes("日记正文内容"));
+    assert.equal((await poll({ ...first, prompt: challenge.id })).value.value, "sample-secret");
+    await poll(first, 410);
+    const second = read(run);
+    await decide(await poll(second), "cancel");
+    await poll(second, 403);
+    const third = read(run);
+    await decide(await poll(third), "running");
+    await poll(third);
+    assert.equal((await poll(read(run))).state, "approved");
+    assert.equal((await poll(read(run, "health"))).state, "pending");
+    const { run: fresh } = await open(external);
+    await poll(read(run), 409);
+    const fourth = read(fresh);
+    await decide(await poll(fourth), "remember");
+    await poll(fourth);
+    const prefs = cloudPreferences(external.send);
+    assert.equal((await prefs.list()).length, 1);
+    assert.deepEqual(await other.send("privacyPreferences", {}, 200, "bob"), []);
+    const { run: renewed } = await open(other);
+    assert.equal((await poll(read(renewed), 200, other)).value.value, "sample-secret");
+    const foreign = session("external", true, "other-traveler-client");
+    await establish(foreign);
+    const { run: foreignRun } = await open(foreign);
+    const pendingForeign = await poll(read(foreignRun), 200, foreign);
+    assert.equal(pendingForeign.state, "pending");
+    const changedClient = await decide(pendingForeign, "cancel", foreign.cookie);
+    assert(changedClient.includes("读取环境已更改"));
+    assert(changedClient.includes("other-traveler-client"));
+    await open(external, "main", 403, {
+      privacySession: { ...external.auth, client: "other-traveler-client" },
+    });
+    const { run: large } = await open(external, "large");
+    const changed = read(large);
+    const consent = await decide(await poll(changed), "once");
+    assert(consent.includes("读取环境已更改"));
+    await poll(changed);
+    await prefs.forget((await prefs.list())[0].object);
+    assert.equal((await prefs.list()).length, 0);
+    assert.equal((await poll(read(large))).state, "pending");
+
+    // A real private upload goes through the same chunk store and ledger.
+    await rpc("grant", { dream, cap: "fileUpload" });
+    const upload = uuid();
+    const pieces = [Buffer.alloc(512 * 1024, 65), Buffer.from("second part")];
+    const checksum = hash(pieces.map(hash).join("\n"));
+    const file = (operation, status = 200) => poll(read(large, "photos", operation), status);
+    const meta = await file({
+      command: "fileBegin",
+      request: upload,
+      bytes: pieces[0].length + pieces[1].length,
+      kind: "application/octet-stream",
+      name: "trip.bin",
+      checksum,
+    });
+    const id = meta.value.id;
+    for (const [part, b] of pieces.entries())
+      await file({
+        command: "filePart",
+        id,
+        request: upload,
+        part,
+        data: b.toString("base64"),
+        sha256: hash(b),
+      });
+    await file({ command: "fileCommit", id, request: upload });
+    const part = read(large, "photos", { command: "fileRead", id, part: 0 });
+    const reminder = await poll(part);
+    await decide(reminder, "once");
+    assert.equal((await poll(part)).value.sha256, hash(pieces[0]));
+    assert.equal(
+      (await poll({ ...part, operation: { command: "fileRead", id, part: 1 } })).value.sha256,
+      hash(pieces[1]),
+    );
+    assert.equal((await file({ command: "fileRead", id, part: 0 })).state, "pending");
+    assert.equal((await poll(read(large, "ids", { command: "fileList" }))).state, "pending");
+    // Login-only preauthorization belongs to the verified visit and creates no preference.
+    const claim = external.auth.operation;
+    const issued = Date.now();
+    const mac = createHmac("sha256", visitKey).update(`${issued}.${claim}`).digest("base64url");
+    const login = {
+      visit: claim,
+      visitReceipt: `${issued}.${mac}`,
+      visitExpires: external.auth.expires,
+    };
+    await external.send("me", {}, 200, "alice", login);
+    assert.equal((await poll(read(large), 200, external, { visit: claim })).state, "approved");
+    assert.equal((await prefs.list()).length, 0);
+    await external.send("closeLoginChoice", { scope: "cloudPrivacy" }, 200, "alice", {
+      visit: claim,
+    });
+    assert.equal((await poll(read(large), 200, external, { visit: claim })).state, "pending");
+
+    const internal = session("internal", false);
+    await establish(internal);
+    const { run: local } = await open(internal);
+    const attempt = read(local);
+    const prompt = await poll(attempt, 200, internal);
+    assert.equal(prompt.mode, "internal");
+    assert.equal((await page(path(prompt), { Cookie: external.cookie })).status, 403);
+    const activation = await page(
+      "/private/privacy-activate",
+      {
+        "x-identity-key": privateKey,
+        "x-hotel-operation": internal.auth.operation,
+        "x-hotel-prompt": prompt.id,
+      },
+      "",
+    );
+    assert.equal(activation.status, 204);
+    const token = activation.headers["x-hotel-approval"];
+    const result = await page(path(prompt), { "x-hotel-approval": token });
+    assert.equal(result.status, 200);
+    assert.equal((await page(path(prompt), { "x-hotel-approval": token })).status, 403);
+    await decide(prompt, "once", result.headers["set-cookie"][0].split(";")[0]);
+    assert.equal((await poll(attempt, 200, internal)).value.value, "sample-secret");
+    const tunneled = session("internal", false);
+    tunneled.auth.transport = "tunnel";
+    await establish(tunneled);
+    const tunnelRun = await open(tunneled);
+    const innerRead = read(tunnelRun.run);
+    const tunnelPrompt = await poll(innerRead, 200, tunneled);
+    assert.equal(tunnelPrompt.transport, "tunnel");
+    assert.equal((await page(path(tunnelPrompt), { cookie: tunneled.cookie })).status, 403);
+    const viaTLS = (form) =>
+      tunnelPage(
+        port,
+        tunnelPrompt,
+        tunneled.auth.operation,
+        privateKey,
+        readFileSync(tls.chain),
+        form,
+      );
+    const innerForm = await viaTLS();
+    const antiCSRF = innerForm.match(/name="csrf" value="([^"]+)"/)[1];
+    assert(
+      (await viaTLS(new URLSearchParams({ choice: "once", csrf: antiCSRF }).toString())).includes(
+        "已确认本次读取",
+      ),
+    );
+    assert.equal((await poll(innerRead, 200, tunneled)).value.value, "sample-secret");
+    await tunneled.send("endCloudLogin");
+    await open(tunneled, "main", 403);
+    let streamPrompts = 0;
+    const single = async () =>
+      startCloudSession(external.send, ctx, "main", async (p) => {
+        streamPrompts++;
+        await decide(p, "once");
+      });
+    const reader = await single();
+    const secondLogin = session();
+    await establish(secondLogin);
+    const otherRun = await startCloudSession(secondLogin.send, ctx, "main", async () => {
+      assert.fail("Cursor closure must never open a data prompt");
+    });
+    const currentStream = await reader.records("journal").subscribe({ table: "entries" });
+    const cursorPresent = async () =>
+      (
+        await db.query("SELECT 1 FROM managed_subscription WHERE cursor_id=$1", [
+          currentStream.cursor,
+        ])
+      ).rowCount;
+    assert.equal(streamPrompts, 1);
+    await otherRun.records("journal").unsubscribe(currentStream.cursor);
+    assert.equal(await cursorPresent(), 1);
+    await reader.records("journal").unsubscribe(currentStream.cursor);
+    assert.equal(await cursorPresent(), 0);
+    assert.equal(streamPrompts, 1);
+    await reader.close();
+    await otherRun.close();
+    await secondLogin.send("endCloudLogin");
+    const sdk = await startCloudSession(external.send, ctx, "main", async (p) => {
+      await decide(p, "remember");
+    });
+    assert.equal((await sdk.records("journal").kv.get(key)).value, "sample-secret");
+    await sdk.close();
+    pkg.version = "0.3.2";
+    pkg.resources[0].privacy.contents[1] = "写作日期记录";
+    ctx = await publish("8d");
+    const next = await open(external);
+    assert.equal((await poll(read(next.run))).state, "approved");
+    pkg.version = "0.3.3";
+    pkg.resources[0].privacy.revision = 2;
+    pkg.resources[0].privacy.contents.push("日记心情标签");
+    ctx = await publish("8e");
+    const changedScope = await open(external);
+    const expanded = await poll(read(changedScope.run));
+    assert.equal(expanded.state, "pending");
+    assert.equal((await prefs.list()).length, 0);
+    assert((await decide(expanded, "once")).includes("日记心情标签"));
+    await rpc("revoke", { dream, cap: "read" });
+    await poll(read(changedScope.run), 403);
+    const { verifyStorage } = await import("./verify-storage.mjs");
+    await verifyStorage({ rpc, db, builder, instance, session, decide });
+    console.log(
+      "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, cold client denial, identity TLS upgrade, account binding, two file parts, cross-run trust, signed client change, revision expansion",
+    );
+  } finally {
+    if (identity.exitCode === null) {
+      const stopped = once(identity, "exit");
+      identity.kill();
+      await stopped;
+    }
+    tls.clean();
+  }
+}

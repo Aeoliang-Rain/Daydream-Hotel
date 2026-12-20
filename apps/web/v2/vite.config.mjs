@@ -1,13 +1,57 @@
+import { readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 const product = process.env.VITE_PRODUCT ?? "traveler";
 if (!["traveler", "studio", "admin"].includes(product)) throw Error("Unknown product");
 process.env.VITE_PRODUCT = product;
-export default defineConfig({
+function port(name, fallback) {
+  const n = Number(process.env[name] ?? fallback);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) throw Error(name);
+  return n;
+}
+function devOptions() {
+  const { DDH_UI_HOST: host, DDH_UI_KEY: key, DDH_UI_CERT: cert } = process.env;
+  if (!host && !key && !cert) return {};
+  if (!host || !key || !cert || !/^([a-z0-9-]+\.)+(test|localhost)$/.test(host))
+    throw Error("Use a local test hostname and provide TLS files");
+  const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
+  const p = realpathSync(key);
+  const link = relative(root, p);
+  if (!isAbsolute(link) && !link.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`))
+    throw Error("Store development keys outside the repository");
+  const addr = process.env.DDH_UI_BIND ?? "127.0.0.1";
+  if (!["127.0.0.1", "127.0.0.2"].includes(addr)) throw Error("Loopback required");
+  const n = port("DDH_UI_PORT", 5173);
+  return {
+    host: addr,
+    port: n,
+    https: { key: readFileSync(p), cert: readFileSync(cert) },
+    allowedHosts: [host],
+    cors: false,
+    hmr: { protocol: "wss", clientPort: n },
+    headers: {
+      "Content-Security-Policy": "frame-ancestors 'self'",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-store",
+    },
+    proxy: {
+      "/client": {
+        target: `http://127.0.0.1:${port("DDH_CLIENT_PORT", { traveler: 4931, studio: 4932, admin: 4933 }[product])}`,
+      },
+    },
+  };
+}
+export default defineConfig(({ command }) => ({
   root: fileURLToPath(new URL(".", import.meta.url)),
   base: "./",
+  publicDir: fileURLToPath(new URL("../../../platform/device/dist", import.meta.url)),
   plugins: [react()],
+  // Worker entry points load after login. Discover QuickJS before opening
+  // a dream so the first worker cannot trigger a dependency reload.
+  optimizeDeps: { include: ["@jitl/quickjs-wasmfile-release-sync", "quickjs-emscripten-core"] },
+  worker: { format: "es", rollupOptions: { output: { entryFileNames: "device/[name].js" } } },
   build: {
     outDir: `dist/${product}`,
     emptyOutDir: true,
@@ -22,5 +66,6 @@ export default defineConfig({
         target: `http://127.0.0.1:${{ traveler: 4931, studio: 4932, admin: 4933 }[product]}`,
       },
     },
+    ...(command === "serve" ? devOptions() : {}),
   },
-});
+}));

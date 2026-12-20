@@ -1,0 +1,524 @@
+//! Cloud read decisions belong to the hotel and its isolated identity origin.
+//! A program may start, poll or cancel an operation but never approve one.
+use crate::{Fault, Res, control, digest, files, hotel::id, records, volume::Volume};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::hmac;
+use serde_json::{Value, json};
+use tokio_postgres::Transaction;
+use uuid::Uuid;
+
+const BAD: Fault = Fault(400, "INVALID_PRIVACY_REQUEST");
+const DENIED: Fault = Fault(403, "PRIVACY_REQUIRED");
+const CHANGED: Fault = Fault(409, "PRIVACY_CONTEXT_CHANGED");
+const EXPIRED: Fault = Fault(410, "PRIVACY_EXPIRED");
+const SESSION: Fault = Fault(403, "PRIVACY_LOGIN_REQUIRED");
+pub(crate) const ATTEST: &str = "x-hotel-interaction";
+pub(crate) const GUARD: &str = "x-hotel-privacy";
+pub(crate) const APPROVAL: &str = "x-hotel-approval";
+pub(crate) const PROMPT: &str = "x-hotel-prompt";
+pub(crate) const PRIVATE: &str = "x-hotel-privacy-signature";
+
+pub(crate) fn sign(key: &hmac::Key, purpose: &str, v: &Value) -> String {
+    URL_SAFE_NO_PAD.encode(
+        hmac::sign(
+            key,
+            json!(["ddh-cloud-privacy-v1", purpose, v])
+                .to_string()
+                .as_bytes(),
+        )
+        .as_ref(),
+    )
+}
+pub(crate) fn verify(key: &hmac::Key, purpose: &str, v: &Value, proof: &str) -> Res<()> {
+    let tag = URL_SAFE_NO_PAD.decode(proof).map_err(|_| SESSION)?;
+    hmac::verify(
+        key,
+        json!(["ddh-cloud-privacy-v1", purpose, v])
+            .to_string()
+            .as_bytes(),
+        &tag,
+    )
+    .map_err(|_| SESSION)
+}
+pub(crate) fn cookie_name(operation: &str) -> String {
+    format!("__Host-ddh-privacy-{}", &digest(operation.as_bytes())[..24])
+}
+fn text<'a>(v: &'a Value, k: &str) -> Res<&'a str> {
+    v[k].as_str().ok_or(BAD)
+}
+fn fingerprint(v: &Value) -> String {
+    digest(v.to_string().as_bytes())
+}
+
+struct Session<'a> {
+    operation: &'a str,
+    client: &'a str,
+    mode: &'a str,
+    origin: &'a str,
+    transport: &'a str,
+    web: bool,
+    expires: i64,
+    revision: i64,
+}
+async fn session<'a>(t: &Transaction<'_>, instance: Uuid, auth: &'a Value) -> Res<Session<'a>> {
+    let key = crate::visit::configured().ok_or(SESSION)?;
+    let v = &auth["privacySession"];
+    let op = v["operation"].as_str().ok_or(SESSION)?;
+    let proof = v["proof"].as_str().ok_or(SESSION)?;
+    let client = v["client"].as_str().ok_or(SESSION)?;
+    let web = v["web"].as_bool().ok_or(SESSION)?;
+    let origin = v["origin"].as_str().ok_or(SESSION)?;
+    let mode = v["mode"].as_str().ok_or(SESSION)?;
+    let transport = v["transport"].as_str().ok_or(SESSION)?;
+    let expires = v["expires"].as_i64().ok_or(SESSION)?;
+    let issued = v["issued"].as_i64().ok_or(SESSION)?;
+    let now = crate::now() as i64;
+    if op.len() != 64
+        || client.is_empty()
+        || client.len() > 256
+        || client.chars().any(char::is_control)
+        || !op.bytes().all(|b| b.is_ascii_hexdigit())
+        || issued > now + 5
+        || now >= expires
+        || expires > issued + 3600
+        || !matches!(
+            (mode, transport, web),
+            ("external", "direct", _) | ("internal", "direct" | "tunnel", false)
+        )
+        || !origin.starts_with("https://")
+        || crate::web_url(origin)?.origin().ascii_serialization() != origin
+    {
+        return Err(SESSION);
+    }
+    verify(
+        &key,
+        "login",
+        &json!([instance, "traveler", op, mode, origin, web, issued, client]),
+        proof,
+    )?;
+    let revision:i64=t.query_opt("SELECT login_revision FROM hotel_instance WHERE id=$1 AND $2=ANY(login_modes) FOR SHARE",&[&instance,&mode]).await?.ok_or(SESSION)?.get(0);
+    if v["revision"] != revision {
+        return Err(SESSION);
+    }
+    Ok(Session {
+        operation: op,
+        client,
+        mode,
+        origin,
+        transport,
+        web,
+        expires,
+        revision,
+    })
+}
+
+pub(crate) async fn establish(
+    t: &Transaction<'_>,
+    instance: Uuid,
+    uid: Uuid,
+    auth: &Value,
+) -> Res<()> {
+    let current = session(t, instance, auth).await?;
+    let issued = auth["privacySession"]["issued"].as_u64().ok_or(SESSION)?;
+    if crate::now().abs_diff(issued) > 120 {
+        return Err(SESSION);
+    }
+    let binding = fingerprint(&auth["privacySession"]);
+    t.execute(
+        "DELETE FROM cloud_login WHERE expires<=clock_timestamp()",
+        &[],
+    )
+    .await?;
+    t.query_opt("INSERT INTO cloud_login(operation,actor,bound,expires) VALUES($1,$2,$3,to_timestamp($4::bigint::double precision))
+         ON CONFLICT DO NOTHING RETURNING operation",&[&current.operation,&uid,&binding,&current.expires]).await?.ok_or(SESSION)?;
+    Ok(())
+}
+pub(crate) async fn end(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Value> {
+    if let Some(op) = auth["privacySession"]["operation"].as_str() {
+        t.execute(
+            "UPDATE cloud_login SET ended=true WHERE actor=$1 AND operation=$2",
+            &[&uid, &op],
+        )
+        .await?;
+        t.execute(
+            "DELETE FROM cloud_run WHERE actor=$1 AND operation=$2",
+            &[&uid, &op],
+        )
+        .await?;
+    }
+    Ok(json!({"closed":true}))
+}
+
+// The declaration revision covers content categories, not a cosmetic relabel.
+// The backing storage cannot move to a different purpose or classification.
+pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()> {
+    for resource in m["resources"]
+        .as_array()
+        .ok_or(BAD)?
+        .iter()
+        .filter(|r| r["location"] == "cloud")
+    {
+        let name = text(resource, "id")?;
+        let kind = text(resource, "kind")?;
+        let encrypted = resource["encrypted"].as_bool().ok_or(BAD)?;
+        let declaration = &resource["privacy"];
+        let revision = declaration["revision"].as_i64().unwrap_or(0);
+        let existing=t.query_opt("SELECT kind,encrypted,declaration,revision,object_id FROM cloud_object WHERE dream=$1 AND resource=$2 FOR UPDATE",&[&app,&name]).await?;
+        if let Some(row) = existing {
+            let old: Value = row.get(2);
+            let prior: i64 = row.get(3);
+            if row.get::<_, String>(0) != kind
+                || row.get::<_, bool>(1) != encrypted
+                || (prior > 0 && (old["purpose"] != declaration["purpose"] || revision < prior))
+            {
+                return Err(CHANGED);
+            }
+            if revision == prior && old != *declaration {
+                let a = old["contents"].as_array().ok_or(CHANGED)?;
+                let b = declaration["contents"].as_array().ok_or(CHANGED)?;
+                if a.len() != b.len()
+                    || a.iter().zip(b).any(|(x, y)| {
+                        let x = x.as_str().unwrap_or_default();
+                        let y = y.as_str().unwrap_or_default();
+                        x.chars().count() != y.chars().count()
+                            || x.chars().zip(y.chars()).filter(|(a, b)| a != b).count() > 1
+                    })
+                {
+                    return Err(Fault(409, "PRIVACY_REVISION_REQUIRED"));
+                }
+            }
+            if revision != prior {
+                let object: Uuid = row.get(4);
+                t.execute(
+                    "DELETE FROM cloud_preference WHERE object_id=$1",
+                    &[&object],
+                )
+                .await?;
+                t.execute(
+                    "DELETE FROM cloud_run_preference WHERE object_id=$1",
+                    &[&object],
+                )
+                .await?;
+                t.execute("DELETE FROM cloud_prompt WHERE object_id=$1", &[&object])
+                    .await?;
+                records::advance_private(
+                    t,
+                    app,
+                    resource,
+                    if prior == 0 { None } else { Some(prior) },
+                )
+                .await?;
+            }
+            t.execute(
+                "UPDATE cloud_object SET declaration=$3,revision=$4 WHERE dream=$1 AND resource=$2",
+                &[&app, &name, &declaration, &revision],
+            )
+            .await?;
+        } else {
+            t.execute("INSERT INTO cloud_object(dream,resource,kind,encrypted,declaration,revision) VALUES($1,$2,$3,$4,$5,$6)",&[&app,&name,&kind,&encrypted,&declaration,&revision]).await?;
+        }
+    }
+    Ok(())
+}
+pub(crate) async fn preferences(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    cmd: &str,
+    data: &Value,
+) -> Res<Value> {
+    if cmd == "forgetPrivacy" {
+        let object = id(data, "object")?;
+        t.execute(
+            "DELETE FROM cloud_preference WHERE actor=$1 AND object_id=$2",
+            &[&uid, &object],
+        )
+        .await?;
+        t.execute("DELETE FROM cloud_run_preference p USING cloud_run r WHERE p.run=r.id AND r.actor=$1 AND p.object_id=$2",&[&uid,&object]).await?;
+        t.execute("DELETE FROM cloud_prompt p USING cloud_run r WHERE p.run=r.id AND r.actor=$1 AND p.object_id=$2",&[&uid,&object]).await?;
+        return Ok(json!({"cleared":true}));
+    }
+    let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated)
+        FROM cloud_preference p JOIN cloud_object o ON o.object_id=p.object_id JOIN dream d ON d.id=o.dream CROSS JOIN hotel_instance h
+        WHERE p.actor=$1 AND p.epoch=h.epoch AND p.revision=o.revision ORDER BY updated DESC LIMIT 500",&[&uid]).await?;
+    Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()))
+}
+pub(crate) async fn run(
+    t: &Transaction<'_>,
+    scope: (Uuid, Uuid, Uuid, i64),
+    disk: &Volume,
+    m: &Value,
+    auth: &Value,
+    login_allowed: bool,
+) -> Res<Value> {
+    let (instance, uid, app, epoch) = scope;
+    let data = &auth["data"];
+    let cmd = text(auth, "command")?;
+    let sess = session(t, instance, auth).await?;
+    if data["epoch"] != epoch {
+        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+    }
+    let package = text(data, "digest")?;
+    let active: bool = t
+        .query_one(
+            "SELECT current_digest=$2 FROM dream WHERE id=$1",
+            &[&app, &package],
+        )
+        .await?
+        .get(0);
+    if !active {
+        return Err(CHANGED);
+    }
+    let session = sess.operation;
+    t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&session,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
+    let login_allowed = login_allowed && auth["visit"] == session;
+    if cmd == "startPrivacyRun" {
+        let source = text(data, "source")?;
+        if m["layers"][source]["role"] != "frontend" {
+            return Err(DENIED);
+        }
+        t.execute("DELETE FROM cloud_run WHERE expires<=clock_timestamp() OR (actor=$1 AND dream=$2 AND operation=$3)",&[&uid,&app,&session]).await?;
+        let run: Uuid = t
+            .query_opt(
+                "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires)
+             SELECT $1,$2,$3,$4,$5,$6,to_timestamp($7::bigint::double precision)
+             WHERE EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND account=$1) RETURNING id",
+                &[
+                    &uid,
+                    &app,
+                    &package,
+                    &source,
+                    &session,
+                    &epoch,
+                    &sess.expires,
+                ],
+            )
+            .await?
+            .ok_or(DENIED)?
+            .get(0);
+        return Ok(json!({"run":run}));
+    }
+    let run = id(data, "run")?;
+    let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND expires>clock_timestamp() FOR UPDATE",
+        &[&run,&uid,&app,&package,&session,&epoch]).await?.ok_or(CHANGED)?.get(0);
+    if cmd == "endPrivacyRun" {
+        t.execute("DELETE FROM cloud_run WHERE id=$1", &[&run])
+            .await?;
+        return Ok(json!({"closed":true}));
+    }
+    if cmd == "cancelPrivacy" {
+        let prompt = id(data, "prompt")?;
+        t.execute(
+            "DELETE FROM cloud_prompt WHERE id=$1 AND run=$2",
+            &[&prompt, &run],
+        )
+        .await?;
+        return Ok(json!({"cancelled":true}));
+    }
+    if cmd != "privacyRead" || data.get("allow").is_some() || data.get("choice").is_some() {
+        return Err(BAD);
+    }
+    let request = id(data, "request")?;
+    let resource = text(data, "resource")?;
+    let db = m["resources"]
+        .as_array()
+        .and_then(|r| {
+            r.iter()
+                .find(|d| d["id"] == resource && d["location"] == "cloud" && d["access"] == "owner")
+        })
+        .ok_or(DENIED)?;
+    let is_folder = db["kind"] == "folder";
+    let op = &data["operation"];
+    let encrypted = db["encrypted"] == true;
+    let (read, cap) = if encrypted {
+        crate::vault::access(is_folder, text(op, "command")?)?
+    } else if is_folder {
+        match op["command"].as_str() {
+            Some("fileList" | "fileRead") => (true, "fileRead"),
+            Some("fileBegin" | "filePart" | "fileCommit" | "fileAbort") => (false, "fileUpload"),
+            Some("fileDelete") => (false, "fileDelete"),
+            _ => return Err(BAD),
+        }
+    } else {
+        if db["schema"].is_null() {
+            return Err(DENIED);
+        }
+        if op["kind"] == "commit" {
+            (false, "write")
+        } else {
+            // Closing an owned cursor returns only a fixed acknowledgement.
+            // It still requires current grants and the original run binding.
+            (op["kind"] != "unsubscribe", "read")
+        }
+    };
+    control::allowed(t, uid, Some(app), cap).await?;
+    // A reminder cannot substitute for a missing business permission.
+    if !is_folder && t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Err(DENIED);}
+    let object:Uuid=t.query_opt("SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",&[&app,&resource,&db["privacy"]]).await?.ok_or(CHANGED)?.get(0);
+    let frontend = &m["layers"][&source];
+    let trust = fingerprint(&json!([
+        sess.web,
+        sess.origin,
+        sess.client,
+        source,
+        frontend["sha256"]
+    ]));
+    if read && db["classification"] == "private" && !login_allowed {
+        let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
+        let permanent=t.query_opt("SELECT trust FROM cloud_preference WHERE actor=$1 AND object_id=$2 AND epoch=$3 AND revision=$4 FOR SHARE",&[&uid,&object,&epoch,&revision]).await?.map(|r|r.get::<_,String>(0));
+        let remembered = permanent.as_deref() == Some(&trust)
+            || t.query_opt(
+                "SELECT 1 FROM cloud_run_preference WHERE run=$1 AND object_id=$2 AND revision=$3",
+                &[&run, &object, &revision],
+            )
+            .await?
+            .is_some();
+        if !remembered {
+            let chunks = is_folder
+                && (op["command"] == "fileRead" || (encrypted && op["command"] == "vaultGet"))
+                && op["variant"].as_str().unwrap_or("original") == "original";
+            let mut canonical = op.clone();
+            if chunks {
+                canonical.as_object_mut().ok_or(BAD)?.remove("part");
+            }
+            let target = if chunks && encrypted && op["revision"].is_null() {
+                crate::vault::read_head(t, uid, app, object, op).await?
+            } else {
+                None
+            };
+            let fingerprint =
+                fingerprint(&json!([run, object, revision, trust, canonical, target]));
+            let existing=t.query_opt("SELECT id,fingerprint,choice,used,expires>clock_timestamp(),extract(epoch from expires)::bigint,login_revision
+                FROM cloud_prompt WHERE run=$1 AND request=$2 FOR UPDATE",&[&run,&request]).await?;
+            let (prompt, expires, choice) = if let Some(row) = existing {
+                let pending: Uuid = row.get(0);
+                if row.get::<_, String>(1) != fingerprint
+                    || row.get::<_, i64>(6) != sess.revision
+                    || data.get("prompt").is_some() && id(data, "prompt")? != pending
+                {
+                    return Err(CHANGED);
+                }
+                if !row.get::<_, bool>(4) || row.get::<_, bool>(3) && !chunks {
+                    return Err(EXPIRED);
+                }
+                (
+                    pending,
+                    row.get::<_, i64>(5),
+                    row.get::<_, Option<String>>(2),
+                )
+            } else {
+                if data.get("prompt").is_some() {
+                    return Err(EXPIRED);
+                }
+                t.execute(
+                    "DELETE FROM cloud_prompt WHERE expires<=clock_timestamp()",
+                    &[],
+                )
+                .await?;
+                let count: i64 = t
+                    .query_one("SELECT count(*) FROM cloud_prompt WHERE run=$1", &[&run])
+                    .await?
+                    .get(0);
+                if count >= 64 {
+                    return Err(Fault(429, "PRIVACY_LIMIT"));
+                }
+                let title: String = t
+                    .query_one("SELECT title FROM dream WHERE id=$1", &[&app])
+                    .await?
+                    .get(0);
+                let display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
+                   "client":format!("{} · {}",if sess.web{"酒店 Web 客户端后端"}else{"酒店原生客户端后端"},sess.client),
+                   "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"trustChanged":permanent.is_some(),
+                   "other":source!=m["defaultFrontend"],"clientVerified":false});
+                let row=t.query_one("INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,extract(epoch from expires)::bigint",
+                    &[&run,&request,&object,&fingerprint,&sess.mode,&sess.transport,&display,&revision,&sess.revision]).await?;
+                (row.get(0), row.get::<_, i64>(1), None)
+            };
+            match choice.as_deref() {
+                None => {
+                    return Ok(
+                        json!({"state":"pending","id":prompt,"expires":expires,"url":format!("{}/_ddh/privacy/{prompt}",sess.origin),"mode":sess.mode,"transport":sess.transport}),
+                    );
+                }
+                Some("once") => {}
+                Some("running") => {
+                    t.execute("INSERT INTO cloud_run_preference VALUES($1,$2,$3) ON CONFLICT(run,object_id) DO UPDATE SET revision=excluded.revision",&[&run,&object,&revision]).await?;
+                }
+                Some("remember") => {
+                    t.execute("INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch) VALUES($1,$2,$3,$4,$5)
+                     ON CONFLICT(actor,object_id) DO UPDATE SET revision=excluded.revision,trust=excluded.trust,epoch=excluded.epoch,updated=now()",&[&uid,&object,&revision,&trust,&epoch]).await?;
+                }
+                _ => return Err(Fault(403, "PRIVACY_CANCELLED")),
+            }
+            t.execute("UPDATE cloud_prompt SET used=true WHERE id=$1", &[&prompt])
+                .await?;
+        }
+    }
+    let result = if encrypted {
+        crate::vault::run(t, disk, scope, object, db, op).await?
+    } else if is_folder {
+        files::folder(
+            t,
+            disk,
+            (uid, app, epoch),
+            object,
+            db["encrypted"] == true,
+            op,
+        )
+        .await?
+    } else {
+        records::authorized(t, uid, app, epoch, m, data).await?
+    };
+    Ok(json!({"state":"approved","value":result}))
+}
+
+// The gateway proves both its own identity and the operation attached to
+// the browser login or isolated TLS scope. A prompt id is never authority.
+pub(crate) async fn gateway(t: &Transaction<'_>, payload: &Value, signature: &str) -> Res<Value> {
+    let key = crate::visit::configured().ok_or(SESSION)?;
+    verify(&key, "gateway", payload, signature)?;
+    if crate::now().abs_diff(payload["issued"].as_u64().ok_or(BAD)?) > 30 {
+        return Err(EXPIRED);
+    }
+    let prompt = id(payload, "id")?;
+    let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.transport,p.display,o.dream FROM cloud_prompt p
+       JOIN cloud_run r ON p.run=r.id JOIN cloud_object o ON p.object_id=o.object_id
+       JOIN cloud_login l ON l.operation=r.operation AND l.actor=r.actor AND NOT l.ended AND l.expires>clock_timestamp()
+       JOIN dream d ON d.id=o.dream AND d.current_digest=r.package
+       JOIN traveler a ON a.id=r.actor AND a.enabled
+       JOIN edition e ON e.dream_id=d.id AND e.digest=r.package AND NOT e.revoked
+       JOIN grants_v2 g ON g.traveler_id=r.actor AND g.dream_id=r.dream AND g.cap='open'
+       CROSS JOIN hotel_instance h
+       WHERE p.id=$1 AND p.choice IS NULL AND p.revision=o.revision AND p.login_revision=h.login_revision AND p.mode=ANY(h.login_modes)
+       AND p.expires>clock_timestamp() AND r.expires>clock_timestamp() AND r.epoch=h.epoch
+       FOR UPDATE OF p",&[&prompt]).await?.ok_or(EXPIRED)?;
+    let actor: Uuid = row.get(0);
+    let operation: String = row.get(1);
+    let mode: String = row.get(2);
+    let transport: String = row.get(3);
+    let dream: Uuid = row.get(5);
+    if payload["action"] == "show" {
+        return Ok(
+            json!({"operation":operation,"mode":mode,"transport":transport,"display":row.get::<_,Value>(4)}),
+        );
+    }
+    let choice = text(payload, "choice")?;
+    if payload["action"] != "choose"
+        || payload["operation"] != operation
+        || !matches!(choice, "once" | "running" | "remember" | "cancel")
+    {
+        return Err(DENIED);
+    }
+    t.execute(
+        "UPDATE cloud_prompt SET choice=$2 WHERE id=$1",
+        &[&prompt, &choice],
+    )
+    .await?;
+    let detail = json!({"dream":dream,"id":prompt,"choice":choice,"mode":mode});
+    t.execute(
+        "INSERT INTO event_log(actor,action,detail) VALUES($1,'privacyChoice',$2)",
+        &[&actor, &detail],
+    )
+    .await?;
+    Ok(json!({"saved":true}))
+}

@@ -1,0 +1,110 @@
+{
+  "version": "0.1.0",
+  "defaultFrontend": "main",
+  "entries": {
+    "main": {
+      "role": "frontend",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {
+        "issuer": 1
+      },
+      "entry": "frontend/main.ts",
+      "allow": [
+        "points.claim"
+      ]
+    },
+    "issuer": {
+      "role": "cloud",
+      "version": "0.1.0",
+      "interface": 1,
+      "requires": {},
+      "entry": "cloud/points.wasm"
+    }
+  },
+  "actions": [
+    {
+      "name": "points.claim",
+      "layer": "issuer",
+      "version": 1,
+      "audience": [
+        "ui"
+      ],
+      "permission": "points.claim",
+      "sideEffect": "write",
+      "risk": "medium",
+      "idempotent": true,
+      "cancelable": false,
+      "errors": [
+        "FUNCTION_DISABLED",
+        "FUNCTION_CONSENT_REQUIRED",
+        "QUOTA_EXCEEDED",
+        "IDEMPOTENCY_CONFLICT",
+        "COMPUTE_LIMIT"
+      ],
+      "timeoutMs": 2000,
+      "maxCalls": 60,
+      "input": {},
+      "output": {
+        "amount": "integer",
+        "balance": "integer",
+        "day": "string",
+        "awarded": "boolean"
+      },
+      "cloud": {
+        "operation": "daily",
+        "resource": "ledger",
+        "amount": 10
+      }
+    }
+  ],
+  "resources": [
+    {
+      "id": "ledger",
+      "kind": "database",
+      "label": "积分账户",
+      "access": "function",
+      "location": "cloud",
+      "encrypted": false,
+      "classification": "ordinary",
+      "schema": {
+        "version": 1,
+        "kv": true
+      }
+    }
+  ],
+  "requirements": {
+    "platforms": [
+      "windows",
+      "android",
+      "web"
+    ],
+    "devices": [
+      "desktop",
+      "phone",
+      "tablet"
+    ],
+    "windows": [
+      "fullscreen",
+      "split",
+      "window"
+    ],
+    "inputAny": [
+      "touch",
+      "pointer",
+      "pen"
+    ],
+    "orientation": [
+      "portrait",
+      "landscape"
+    ],
+    "minWidth": 240,
+    "minHeight": 240,
+    "preferredWidth": 720,
+    "preferredHeight": 600,
+    "memoryMiB": 8,
+    "required": [],
+    "optional": [],
+    "offline": "online"
+  }
+}

@@ -1,6 +1,6 @@
 [package]
 name="daydream-native"
-version="2.0.0"
+version="0.2.1"
 edition="2024"
 license="AGPL-3.0-only"
 publish=false
@@ -9,8 +9,14 @@ publish=false
 crate-type=["rlib","cdylib"]
 
 [dependencies]
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["std","validate","stable","extra-checks","portable-dispatch"] }
+daydream-device={ path="../device" }
+zeroize="1.8"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 axum="0.8"
-tokio={version="1",features=["rt-multi-thread","net","sync","time","macros"]}
+tokio={version="1",features=["rt-multi-thread","net","io-util","sync","time","macros","process"]}
 reqwest={version="0.12",default-features=false,features=["rustls-tls","json","stream"]}
 serde_json="1"
 tower-http={version="0.6",features=["fs","set-header"]}
@@ -20,9 +26,17 @@ base64="0.22"
 ring="0.17"
 futures-util="0.3"
 subtle="2"
+serde = { version = "1", features = ["derive"] }
+tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 jni="0.21.1"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security","Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_UI_Controls", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "UI_Notifications", "Data_Xml_Dom", "Foundation_Collections", "Win32_System_WinRT"] }
+
+[dev-dependencies]
+tokio-rustls={version="0.26",default-features=false,features=["ring","tls12"]}
 
 [profile.release]
 strip=true

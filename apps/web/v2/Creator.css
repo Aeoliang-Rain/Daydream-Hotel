@@ -1,0 +1,184 @@
+.creator {
+  container: studio / inline-size;
+  overflow-wrap: anywhere;
+}
+.creator .fui-Input,
+.creator .fui-Textarea,
+.creator .fui-Select,
+.creator select,
+.creator input,
+.creator .fui-Field {
+  min-width: 0;
+  max-width: 100%;
+}
+.creator button {
+  white-space: normal;
+}
+.creator [hidden] {
+  display: none;
+}
+.creator summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.creator code {
+  word-break: break-all;
+  font: var(--fontSizeBase200) / var(--lineHeightBase300) var(--fontFamilyMonospace);
+}
+.creatorToolbar,
+.creatorRevision,
+.creatorNow,
+.creatorIdentity,
+.creatorIdentity > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.creatorToolbar {
+  align-items: flex-end;
+}
+.creatorToolbar > .fui-Field {
+  flex: 1 1 240px;
+  max-width: 460px;
+}
+.creatorRevision .fui-Field {
+  flex: 1 1 420px;
+}
+.creatorIdentity,
+.creatorNow {
+  justify-content: space-between;
+}
+.creatorIdentity > div > svg {
+  color: var(--colorBrandForeground1);
+  width: 24px;
+  height: 24px;
+}
+.creatorIdentity > div {
+  gap: 8px;
+}
+.creatorIdentity details {
+  min-width: 0;
+}
+.creatorNav {
+  max-width: 100%;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  border-block-end: 1px solid var(--colorNeutralStroke2);
+}
+.creatorNow,
+.creatorResource {
+  background: var(--colorNeutralBackground2);
+  padding: 16px;
+  border-radius: var(--borderRadiusXLarge);
+}
+.creatorNow > div:first-child {
+  flex: 1 1 310px;
+}
+.creatorNow code {
+  color: var(--colorNeutralForeground2);
+}
+.creatorForm,
+.creatorBuildForm,
+.creatorJobs,
+.studioLab {
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusXLarge);
+}
+.creatorForm,
+.creatorBuildForm,
+.studioLab {
+  padding: clamp(12px, 3cqi, 24px);
+}
+.creatorForm {
+  border-block-start: 3px solid var(--colorBrandStroke1);
+}
+.creatorFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 16px;
+}
+.creatorSpan {
+  grid-column: 1 / -1;
+}
+.creatorJobs article + article {
+  border-block-start: 1px solid var(--colorNeutralStroke2);
+}
+.creatorJob {
+  cursor: pointer;
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto 48px;
+  gap: 10px;
+  align-items: center;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  text-align: start;
+  padding: 16px;
+}
+.creatorJob[aria-expanded="true"] {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+}
+.creatorJob > :last-child {
+  color: var(--colorBrandForeground1);
+}
+.creatorJob svg {
+  width: 20px;
+  height: 20px;
+}
+.creatorJob:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -3px;
+}
+@media (hover: hover) {
+  .creatorJob:hover {
+    background: var(--colorNeutralBackground1Hover);
+  }
+}
+.creatorJobBody,
+.creatorDetails,
+.creatorDetails > section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.creatorJobBody {
+  padding: 20px;
+}
+.creatorReview,
+.creatorDetails > section {
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--colorNeutralStroke2);
+}
+.creatorReview > code,
+.creatorReview .fui-Input,
+.creatorReview .fui-Select {
+  max-width: 100%;
+}
+.creatorDetails > section {
+  gap: 6px;
+}
+.creatorResource {
+  padding: 10px 14px;
+}
+@container studio (max-width: 570px) {
+  .creatorJob {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    padding: 12px;
+    gap: 8px;
+  }
+  .creatorJob > span:nth-child(3) {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+  .creatorJobBody {
+    padding: 12px;
+  }
+  .creatorNav .fui-Tab {
+    padding-inline: 8px;
+  }
+}

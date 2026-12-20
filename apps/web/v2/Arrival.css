@@ -1,0 +1,132 @@
+/* The brand and form remain in normal flow. Only the scenic layer moves. */
+.sky .arrival {
+  padding: max(24px, env(safe-area-inset-top))
+    max(clamp(28px, 5.4vw, 112px), env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+.sky .arrival .entry {
+  width: min(100%, 424px);
+  padding: clamp(24px, 3.4vw, 40px);
+  gap: 16px;
+  backdrop-filter: none;
+  border-color: var(--colorNeutralStroke2);
+  box-shadow: var(--shadow28);
+  overflow-wrap: anywhere;
+}
+.sky .entry .brand {
+  font-weight: var(--fontWeightSemibold);
+  font-size: var(--fontSizeBase500);
+  line-height: var(--lineHeightBase500);
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.sky .entry .brand img {
+  width: 44px;
+  height: 44px;
+}
+.sky .entry h1 + p {
+  margin-top: -10px;
+}
+.sky .entry p {
+  line-height: var(--lineHeightBase400);
+}
+.sky .entry > .stack,
+.sky .entry form.stack {
+  gap: 12px;
+}
+.sky .entry > .stack > .fui-Button,
+.sky .entry form.stack > .fui-Button {
+  align-self: stretch;
+  min-height: 44px;
+  white-space: normal;
+}
+.sky .entry > .row:last-child:has(.fui-Select) {
+  justify-content: space-between;
+  padding-top: 16px;
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+.sky .entry :is(.fui-Field, .fui-Input, .fui-Textarea, .fui-Select, .fui-Button) {
+  min-width: 0;
+  max-width: 100%;
+}
+.sky .entry .fui-Checkbox {
+  align-items: center;
+}
+.sky .entry .fui-Checkbox__indicator {
+  align-self: center;
+  margin-block: 0;
+}
+.sky .entry summary {
+  padding: 9px 0;
+  font-weight: var(--fontWeightSemibold);
+  cursor: pointer;
+  color: var(--colorBrandForegroundLink);
+}
+.sky .entry details[open] > :not(summary) {
+  margin-bottom: 12px;
+}
+.sky .entry :is(input, textarea, button, select, summary) {
+  scroll-margin-block: 56px;
+}
+.sky .entry :is(button, summary):focus-visible {
+  outline: 3px solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
+.sky[data-type="touch"] .entry :is(.fui-Input, .fui-Checkbox, .fui-Select select, summary) {
+  min-height: 44px;
+}
+.sky .backdrop:before {
+  background-position: 65% center;
+}
+@media (max-width: 760px), (max-aspect-ratio: 1 / 1) {
+  .sky .arrival {
+    padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right));
+    padding-top: max(clamp(172px, 34svh, 500px), env(safe-area-inset-top));
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .sky .arrival .entry {
+    margin: 0;
+    gap: 14px;
+    padding: 24px 22px;
+  }
+  .sky .arrival .entry .brand img {
+    width: 38px;
+    height: 38px;
+  }
+  .sky .backdrop:before {
+    background-position: 51% top;
+    background-size: auto clamp(236px, 51svh, 680px);
+  }
+  .sky .arrival:has(.backdrop.off) {
+    align-items: center;
+    padding-top: max(20px, env(safe-area-inset-top));
+  }
+}
+@media (max-width: 350px), (max-height: 520px) {
+  .sky .arrival .entry {
+    padding: 16px;
+    gap: 12px;
+  }
+  .sky .entry .brand {
+    margin-bottom: 0;
+  }
+  .sky .entry > .row:last-child:has(.fui-Select) {
+    gap: 4px;
+    padding-top: 10px;
+  }
+}
+@media (max-height: 520px) {
+  .sky .arrival {
+    padding-top: max(14px, env(safe-area-inset-top));
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
+  }
+}
+@media (forced-colors: active) {
+  .sky .arrival .entry {
+    border-color: CanvasText;
+  }
+  .sky .entry :is(button, summary):focus-visible {
+    outline-color: Highlight;
+  }
+}

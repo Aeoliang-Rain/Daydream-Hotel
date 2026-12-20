@@ -1,0 +1,49 @@
+.automationPanel {
+  overflow-wrap: anywhere;
+}
+.automationPanel :is(code, pre) {
+  font-family: var(--fontFamilyBase);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.automationPanel :is(h2, h3) {
+  margin: 0;
+}
+.automationPanel .automationTool,
+.authorizationForm,
+.authorizationForm fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusXLarge);
+  padding: 16px;
+  margin: 0;
+  min-width: 0;
+  background: var(--colorNeutralBackground1);
+}
+.authorizationForm fieldset {
+  border-radius: var(--borderRadiusLarge);
+}
+.authorizationForm :is(legend, strong) {
+  font-weight: var(--fontWeightSemibold);
+}
+.authorizationForm pre {
+  background: var(--colorNeutralBackground2);
+  overflow: auto;
+  max-height: 16rem;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+.automationPanel summary {
+  cursor: pointer;
+  min-height: 36px;
+}
+.automationPanel :is(select, input) {
+  max-width: 100%;
+  min-width: 0;
+}
+.automationPanel .fui-Select {
+  min-width: 0;
+  width: 100%;
+}

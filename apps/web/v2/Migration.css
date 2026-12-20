@@ -1,0 +1,56 @@
+.transferScope,
+.transferTask,
+.transferPane,
+.transferReview {
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--borderRadiusXLarge);
+}
+.transferScope,
+.transferPane {
+  background-color: var(--colorNeutralBackground2);
+}
+.transferTask {
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.transferReview {
+  background-color: var(--colorBrandBackground2);
+  color: var(--colorNeutralForeground1);
+}
+.transfer .transferFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.transfer p,
+.transfer h4,
+.transfer h3 {
+  margin: 0;
+}
+.transfer [role="alert"] {
+  color: var(--colorPaletteRedForeground1);
+}
+.transfer input[type="file"] {
+  padding: 8px 0;
+  font: inherit;
+  color: inherit;
+}
+.transfer input[type="file"]::file-selector-button {
+  padding: 8px 12px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  cursor: pointer;
+  background: var(--colorNeutralBackground1);
+  color: inherit;
+  font: inherit;
+}
+@container studio (max-width: 420px) {
+  .transferScope,
+  .transferTask,
+  .transferPane,
+  .transferReview {
+    padding: 12px;
+    gap: 8px;
+  }
+}
