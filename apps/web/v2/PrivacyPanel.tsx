@@ -1,5 +1,5 @@
 import { Button } from "@fluentui/react-components";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   type CloudPreference,
   type CloudPrompt,
@@ -84,10 +84,29 @@ export function PrivacyPanel() {
     </section>
   );
 }
-export type PendingApproval = { url?: string; promptId?: string; cancel: () => void };
+export type PendingApproval = {
+  url?: string;
+  promptId?: string;
+  expires?: number;
+  cancel: () => void;
+};
 export function Pending({ value }: { value: PendingApproval }) {
   const [statusNote, setStatusNote] = useState("");
   const [checking, setChecking] = useState(false);
+  const [remaining, setRemaining] = useState<number | undefined>(() =>
+    value.expires ? Math.max(0, Math.ceil(value.expires - Date.now() / 1000)) : undefined,
+  );
+  useEffect(() => {
+    if (!value.expires) {
+      setRemaining(undefined);
+      return;
+    }
+    const target = value.expires;
+    const update = () => setRemaining(Math.max(0, Math.ceil(target - Date.now() / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [value.expires]);
   async function copyLink() {
     if (!value.url) return;
     try {
@@ -119,7 +138,11 @@ export function Pending({ value }: { value: PendingApproval }) {
   }
   return (
     <section aria-label="等待酒店授权" className="stack">
-      <output>请在酒店独立授权页核对本次读取（单次 / 单运行 / 永久）。</output>
+      <output>
+        请在酒店独立授权页核对本次读取（单次 / 单运行 / 永久）。
+        {remaining !== undefined &&
+          (remaining > 0 ? ` 剩余 ${remaining} 秒。` : " 已超时，请取消或重新发起。")}
+      </output>
       <div className="row">
         {value.url && (
           <>
@@ -249,6 +272,7 @@ export function resourceAccess(
     publish({
       url: prompt.mode === "external" ? prompt.url : undefined,
       promptId: prompt.id,
+      expires: prompt.expires,
       cancel: closeRequest,
     });
   }

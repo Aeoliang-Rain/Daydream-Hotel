@@ -5,6 +5,7 @@ use super::password_wrap::{
     PasswordWrapScope, PasswordWrappedKey,
     wrap_key_with_password, unwrap_key_with_password,
 };
+use super::sync_cipher::{SyncCiphertext, SyncItemScope, SyncObjectKey};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -705,5 +706,45 @@ impl DeviceVault {
         let key = unwrap_key_with_password(&password, &wrapped, &scope)?;
 
         Ok(key.to_vec())
+    }
+
+    #[wasm_bindgen(js_name = syncSealItem)]
+    pub fn sync_seal_item(
+        &self,
+        key_bytes: Vec<u8>,
+        scope: &str,
+        plaintext: Vec<u8>,
+    ) -> Result<String> {
+        let key_bytes = Zeroizing::new(key_bytes);
+        let plaintext = Zeroizing::new(plaintext);
+        require(key_bytes.len() == 32 && plaintext.len() <= 1_048_576, Error::Invalid)?;
+        let raw: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| Error::Invalid)?;
+        let scope: SyncItemScope = parse(scope)?;
+        let owner = &self.identity.device;
+        require(
+            scope.instance_id == owner.instance_id && scope.user_id == owner.user_id,
+            Error::Untrusted,
+        )?;
+        let sync_key = SyncObjectKey::from_raw(&scope.object_id, scope.key_version, raw)?;
+        let packet = sync_key.seal_item(scope, &plaintext)?;
+        wire(&packet)
+    }
+
+    #[wasm_bindgen(js_name = syncOpenItem)]
+    pub fn sync_open_item(&self, key_bytes: Vec<u8>, packet: &str) -> Result<Vec<u8>> {
+        let key_bytes = Zeroizing::new(key_bytes);
+        require(key_bytes.len() == 32 && packet.len() <= 2_796_204, Error::Invalid)?;
+        let raw: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| Error::Invalid)?;
+        let packet: SyncCiphertext = serde_json::from_str(packet).map_err(|_| Error::Invalid)?;
+        let owner = &self.identity.device;
+        require(
+            packet.scope.instance_id == owner.instance_id
+                && packet.scope.user_id == owner.user_id,
+            Error::Untrusted,
+        )?;
+        let sync_key =
+            SyncObjectKey::from_raw(&packet.scope.object_id, packet.scope.key_version, raw)?;
+        let plain = sync_key.open_item(&packet)?;
+        Ok(plain.to_vec())
     }
 }

@@ -37,6 +37,7 @@ const mlsOperations = new Set([
 ]);
 
 const passwordOperations = new Set(["passwordWrapKey", "passwordUnwrapKey"]);
+const syncOperations = new Set(["syncSealItem", "syncOpenItem"]);
 
 function epoch(value) {
   if (!Number.isSafeInteger(value) || value < 0) throw "INVALID_RECORD";
@@ -121,6 +122,16 @@ function performSecureDeviceOperation(device, op, a) {
         JSON.stringify(a.wrapped),
         JSON.stringify(a.scope),
       );
+    case "syncSealItem":
+      return JSON.parse(
+        device.syncSealItem(
+          bytes(a.keyBytes, 32, 32),
+          JSON.stringify(a.scope),
+          bytes(a.plaintext, 1048576),
+        ),
+      );
+    case "syncOpenItem":
+      return device.syncOpenItem(bytes(a.keyBytes, 32, 32), JSON.stringify(a.packet));
     default:
       throw "UNKNOWN_OPERATION";
   }
@@ -291,7 +302,7 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
     vault = DeviceVault.resume(prior.identity, key, prior.protectedState);
     const owner = JSON.parse(vault.publicIdentity());
     if (owner.instanceId !== instance || owner.userId !== user) throw "DEVICE_CHANGED";
-    if (mlsOperations.has(op) || passwordOperations.has(op)) {
+    if (mlsOperations.has(op) || passwordOperations.has(op) || syncOperations.has(op)) {
       if (
         !args ||
         typeof args !== "object" ||
@@ -364,7 +375,9 @@ self.onmessage = ({ data }) => {
       const value = await execute(db, data);
       if (
         value instanceof Uint8Array &&
-        (data.op === "mlsExportSecret" || data.op === "passwordUnwrapKey")
+        (data.op === "mlsExportSecret" ||
+          data.op === "passwordUnwrapKey" ||
+          data.op === "syncOpenItem")
       ) {
         try {
           self.postMessage({ id, ok: true, value }, [value.buffer]);
@@ -380,6 +393,10 @@ self.onmessage = ({ data }) => {
       if (passwordOperations.has(data?.op)) {
         wipe(data?.args?.password);
         wipe(data?.args?.dataKey);
+      }
+      if (syncOperations.has(data?.op)) {
+        wipe(data?.args?.keyBytes);
+        wipe(data?.args?.plaintext);
       }
       if (data?.op === "mlsEncryptApplication") wipe(data?.args?.plaintext);
       db?.close();

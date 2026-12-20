@@ -25,6 +25,7 @@ type Safe<T> = Result<T, ()>;
 enum CustodyError {
     Unavailable,
     PasswordLocked { retry_after_secs: u64 },
+    PasswordCancelled,
 }
 
 impl From<()> for CustodyError {
@@ -43,6 +44,7 @@ fn map_custody_error(err: CustodyError) -> (StatusCode, Json<Value>) {
                 "retryAfterSecs": retry_after_secs
             })),
         ),
+        CustodyError::PasswordCancelled => fail(StatusCode::CONFLICT, "PASSWORD_CANCELLED"),
     }
 }
 
@@ -423,7 +425,17 @@ fn perform_password_unwrap<F>(
 where
     F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
 {
-    if !args["wrapped"].is_object() || !args["scope"].is_object() {
+    perform_password_unwrap_with_password(
+        vault, vault_path, label, instance, user, args, None, now_unix, seal,
+    )
+}
+
+fn parse_validated_password_scope(
+    args: &Value,
+    instance: &str,
+    user: &str,
+) -> Result<(PasswordWrapScope, String), CustodyError> {
+    if !args["scope"].is_object() {
         return Err(CustodyError::Unavailable);
     }
     let parsed_scope: PasswordWrapScope =
@@ -439,6 +451,59 @@ where
     let canonical_scope_json = serde_json::to_value(&parsed_scope)
         .map_err(|_| CustodyError::Unavailable)?
         .to_string();
+    Ok((parsed_scope, canonical_scope_json))
+}
+
+fn precheck_password_lockout<F>(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    args: &Value,
+    now_unix: u64,
+    seal: &F,
+) -> Result<String, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    let (scope, canonical_scope_json) = parse_validated_password_scope(args, instance, user)?;
+    let vault_path = root.join(label);
+    let guard_file = guard_path(&vault_path);
+    let key = guard_scope_key(instance, user, &canonical_scope_json);
+    let guards = load_guard_map(&guard_file, label, seal)?;
+    if let Some(existing) = guards.get(&key)
+        && existing.check_allowed(now_unix).is_err()
+    {
+        return Err(CustodyError::PasswordLocked {
+            retry_after_secs: existing.locked_until_unix.saturating_sub(now_unix),
+        });
+    }
+    Ok(format!(
+        "请为梦境 {} 的加密对象 {}（版本 {}）输入本机密码：",
+        scope.dream_id, scope.resource_id, scope.key_version
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_password_unwrap_with_password<F>(
+    vault: &DeviceVault,
+    vault_path: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    args: &Value,
+    supplied_password: Option<Zeroizing<Vec<u8>>>,
+    now_unix: u64,
+    seal: &F,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    if !args["wrapped"].is_object() {
+        return Err(CustodyError::Unavailable);
+    }
+    let (_parsed_scope, canonical_scope_json) =
+        parse_validated_password_scope(args, instance, user)?;
     let key = guard_scope_key(instance, user, &canonical_scope_json);
     let guard_file = guard_path(vault_path);
     // Fail closed if the guard file exists but is unreadable or tampered.
@@ -450,7 +515,15 @@ where
             retry_after_secs: existing.locked_until_unix.saturating_sub(now_unix),
         });
     }
-    let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
+    let mut password = match supplied_password {
+        Some(secret) => {
+            if secret.is_empty() || secret.len() > 1024 {
+                return Err(CustodyError::Unavailable);
+            }
+            secret
+        }
+        None => secret_bytes(args, "password", "passwordB64", 1, 1024, false)?,
+    };
     match vault.password_unwrap_key(
         std::mem::take(&mut *password),
         &args["wrapped"].to_string(),
@@ -481,6 +554,100 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn perform_prompted_password_op<F, P>(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    v: &Value,
+    now_unix: u64,
+    seal: &F,
+    prompt_fn: P,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+    P: FnOnce(&str, bool) -> Option<Zeroizing<Vec<u8>>>,
+{
+    let op = v["op"].as_str().ok_or(CustodyError::Unavailable)?;
+    let args = &v["args"];
+    if !args.is_object()
+        || args.get("password").is_some()
+        || args.get("passwordB64").is_some()
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    let create_mode = op == "passwordWrapKeyPrompt";
+    let summary = if create_mode {
+        let (scope, _) = parse_validated_password_scope(args, instance, user)?;
+        format!(
+            "为梦境 {} 的存储对象 {}（版本 {}）设置本机加密密码",
+            scope.dream_id, scope.resource_id, scope.key_version
+        )
+    } else {
+        precheck_password_lockout(root, label, instance, user, args, now_unix, seal)?
+    };
+    let secret = prompt_fn(&summary, create_mode).ok_or(CustodyError::PasswordCancelled)?;
+    if label.len() != 64 || !label.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CustodyError::Unavailable);
+    }
+    let path = root.join(label);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|_| CustodyError::Unavailable)?;
+    lock_file.try_lock().map_err(|_| CustodyError::Unavailable)?;
+    let vault = {
+        let file = File::open(&path).map_err(|_| CustodyError::Unavailable)?;
+        let mut data = Vec::new();
+        file.take(5 * 1024 * 1024 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| CustodyError::Unavailable)?;
+        if data.len() > 5 * 1024 * 1024 {
+            return Err(CustodyError::Unavailable);
+        }
+        decode(&seal(label, false, &data)?)?
+    };
+    let identity: Value =
+        serde_json::from_str(&vault.public_identity().map_err(|_| CustodyError::Unavailable)?)
+            .map_err(|_| CustodyError::Unavailable)?;
+    if identity["instanceId"] != instance
+        || identity["userId"] != user
+        || v["generation"] != identity["deviceId"]
+        || args["deviceId"] != identity["deviceId"]
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    if create_mode {
+        let (_, canonical_scope_json) = parse_validated_password_scope(args, instance, user)?;
+        let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
+        let mut pw = secret;
+        let wrapped_json = vault
+            .password_wrap_key(
+                std::mem::take(&mut *pw),
+                std::mem::take(&mut *data_key),
+                &canonical_scope_json,
+            )
+            .map_err(|_| CustodyError::Unavailable)?;
+        serde_json::from_str(&wrapped_json).map_err(|_| CustodyError::Unavailable)
+    } else {
+        perform_password_unwrap_with_password(
+            &vault,
+            &path,
+            label,
+            instance,
+            user,
+            args,
+            Some(secret),
+            now_unix,
+            seal,
+        )
+    }
+}
+
 const MAX_SAFE_EPOCH: u64 = 9_007_199_254_740_991;
 
 fn is_mls_or_password_op(op: &str) -> bool {
@@ -502,6 +669,8 @@ fn is_mls_or_password_op(op: &str) -> bool {
             | "mlsLeaveLocal"
             | "passwordWrapKey"
             | "passwordUnwrapKey"
+            | "passwordWrapKeyPrompt"
+            | "passwordUnwrapKeyPrompt"
     )
 }
 
@@ -761,6 +930,45 @@ pub(super) async fn handle(
     }
     let entry = c.entry.clone();
     let instance = c.instance.clone();
+    let prompted_password = matches!(
+        v["op"].as_str(),
+        Some("passwordWrapKeyPrompt" | "passwordUnwrapKeyPrompt")
+    );
+    if prompted_password {
+        if v["args"].get("password").is_some() || v["args"].get("passwordB64").is_some() {
+            return Err(bad());
+        }
+        // Release connection lock before displaying a blocking host password dialog.
+        drop(lock);
+        let result = tokio::task::spawn_blocking(move || {
+            let label = namespace(&entry, &instance, &user)?;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| CustodyError::Unavailable)?
+                .as_secs();
+            perform_prompted_password_op(
+                &directory()?,
+                &label,
+                &instance,
+                &user,
+                &v,
+                now_unix,
+                &crypt,
+                |summary, create| {
+                    if create {
+                        crate::choices::prompt_password_create(summary)
+                    } else {
+                        crate::choices::prompt_password_unlock(summary)
+                    }
+                },
+            )
+        })
+        .await;
+        return result
+            .unwrap_or(Err(CustodyError::Unavailable))
+            .map(Json)
+            .map_err(map_custody_error);
+    }
     let result = tokio::task::spawn_blocking(move || {
         let label = namespace(&entry, &instance, &user)?;
         local(&directory()?, &label, &instance, &user, &v)
@@ -1377,6 +1585,157 @@ mod tests {
         call_at(1011, json!({"op":"clear","generation":generation})).unwrap();
         assert!(!root.join(&label).exists());
         assert!(!gpath.exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn password_prompt_ops_reject_webview_password_respect_lockout_and_wrap_unwrap() {
+        let root = std::env::temp_dir().join(format!("ddh-pw-prompt-{}", Uuid::new_v4()));
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("test", "https://hotel.test", &instance, &user);
+        let created = local_at(&root, &label, &instance, &user, &json!({"op":"create"}), 2000, &crypt).unwrap();
+        let generation = created["generation"].as_str().unwrap().to_owned();
+        let scope = json!({
+            "instanceId": instance,
+            "userId": user,
+            "dreamId": "dream-prompt",
+            "resourceId": "vault-diary",
+            "keyVersion": 1
+        });
+        let data_key = vec![0x5Au8; 32];
+
+        // 1. Prompted ops MUST reject any password supplied by WebView/frontend args.
+        let forged = json!({
+            "op": "passwordWrapKeyPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "password": b"from-webview".to_vec(),
+                "dataKey": data_key,
+                "scope": scope
+            }
+        });
+        assert_eq!(
+            perform_prompted_password_op(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &forged,
+                2001,
+                &crypt,
+                |_, _| panic!("must not prompt when WebView supplies password")
+            )
+            .unwrap_err(),
+            CustodyError::Unavailable
+        );
+
+        // 2. Host-prompted wrap creates PasswordWrappedKey without WebView ever seeing password.
+        let wrap_req = json!({
+            "op": "passwordWrapKeyPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "dataKey": data_key,
+                "scope": scope
+            }
+        });
+        let wrapped = perform_prompted_password_op(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &wrap_req,
+            2002,
+            &crypt,
+            |summary, create| {
+                assert!(create);
+                assert!(summary.contains("vault-diary"));
+                Some(Zeroizing::new(b"host-only-secret".to_vec()))
+            },
+        )
+        .unwrap();
+        assert!(!wrapped.to_string().contains("host-only-secret"));
+
+        let unwrap_req = json!({
+            "op": "passwordUnwrapKeyPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "wrapped": wrapped,
+                "scope": scope
+            }
+        });
+
+        // 3. Cancel returns PasswordCancelled without incrementing failure count.
+        assert_eq!(
+            perform_prompted_password_op(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &unwrap_req,
+                2003,
+                &crypt,
+                |_, create| {
+                    assert!(!create);
+                    None
+                }
+            )
+            .unwrap_err(),
+            CustodyError::PasswordCancelled
+        );
+
+        // 4. Three wrong host-entered passwords trigger lockout; 4th attempt returns PasswordLocked BEFORE prompting!
+        for t in [2004, 2005, 2006] {
+            assert_eq!(
+                perform_prompted_password_op(
+                    &root,
+                    &label,
+                    &instance,
+                    &user,
+                    &unwrap_req,
+                    t,
+                    &crypt,
+                    |_, _| Some(Zeroizing::new(b"wrong".to_vec()))
+                )
+                .unwrap_err(),
+                CustodyError::Unavailable
+            );
+        }
+        assert_eq!(
+            perform_prompted_password_op(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &unwrap_req,
+                2008,
+                &crypt,
+                |_, _| panic!("must not prompt while locked out")
+            )
+            .unwrap_err(),
+            CustodyError::PasswordLocked {
+                retry_after_secs: 3
+            }
+        );
+
+        // 5. After lockout expires, host-prompted correct password succeeds.
+        let recovered = perform_prompted_password_op(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &unwrap_req,
+            2012,
+            &crypt,
+            |_, _| Some(Zeroizing::new(b"host-only-secret".to_vec())),
+        )
+        .unwrap();
+        let got: Vec<u8> = serde_json::from_value(recovered).unwrap();
+        assert_eq!(got, data_key);
 
         let _ = fs::remove_dir_all(root);
     }

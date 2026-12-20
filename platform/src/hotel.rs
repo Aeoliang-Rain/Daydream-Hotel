@@ -578,6 +578,7 @@ async fn api(
  'managedRecords',jsonb_path_exists(e.manifest,'$.resources[*] ? (@.access == \"owner\").schema') OR jsonb_path_exists(e.manifest,'$.resources[*] ? (@.access == \"owner\" && @.kind == \"database\" && @.location == \"cloud\" && @.encrypted == true)'),
  'localObjects',jsonb_path_exists(e.manifest,'$.resources[*] ? (@.location == \"local\" && @.access == \"owner\")'),
  'localModule',jsonb_path_exists(e.manifest,'$.layers.* ? (@.role == \"local\")'),
+ 'passwordWrapped',jsonb_path_exists(e.manifest,'$.resources[*] ? (@.encryption == \"server_password_wrapped\")'),
  'playsAudio',jsonb_path_exists(e.manifest,'$.actions[*] ? (@.permission == \"media.control\")'))),'rating',(SELECT round(avg(score),1) FROM review WHERE dream_id=d.id AND NOT hidden),'uses',(SELECT count(*) FROM activity WHERE dream_id=d.id),'online',(SELECT count(*) FROM activity WHERE dream_id=d.id AND stamp>now()-interval '90 seconds')) FROM dream d JOIN edition e ON e.dream_id=d.id AND e.digest=d.current_digest LEFT JOIN listing_details l ON l.dream=d.id WHERE NOT revoked AND NOT d.unlisted ORDER BY published DESC,id LIMIT 500",&[&protocol_policy::effective(&s,&t).await?,&LIBRARY_MANIFEST]).await?;
  list(items)},
  "favorites" if product=="traveler"=>{

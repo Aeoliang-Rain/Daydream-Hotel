@@ -4,11 +4,11 @@
 // and async verifyPoint polling/cancellation against a live hotel + PostgreSQL.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, sign, randomUUID as uuid } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign, randomUUID as uuid } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { testPort } from "./transfer/test-port.mjs";
@@ -18,7 +18,7 @@ import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(dbUrl && /^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/\w+$/.test(dbUrl), "TEST_DATABASE_URL required");
 const hotelBin = resolve(process.env.HOTEL_BIN ?? process.argv[2] ?? "hotel");
-const deviceDist = resolve(process.env.DEVICE_DIST ?? new URL("./device/dist/device", import.meta.url).pathname);
+const deviceDist = resolve(process.env.DEVICE_DIST ?? fileURLToPath(new URL("./device/dist/device", import.meta.url)));
 const { default: init, DeviceVault } = await import(pathToFileURL(join(deviceDist, "device.js")).href);
 await init({ module_or_path: readFileSync(join(deviceDist, "device_bg.wasm")) });
 
@@ -26,6 +26,7 @@ const root = mkdtempSync(join(tmpdir(), "ddh-mls-"));
 const instance = uuid();
 const keys = Object.fromEntries(["traveler", "admin", "studio"].map((k) => [k, randomBytes(32).toString("hex")]));
 const syncKey = randomBytes(32).toString("base64url");
+const visitKeyRaw = randomBytes(32);
 const builder = generateKeyPairSync("ed25519");
 const hotelPort = await testPort();
 const hotel = `http://127.0.0.1:${hotelPort}`;
@@ -38,7 +39,7 @@ const hash = (x) => createHash("sha256").update(x).digest("hex");
 const pack = JSON.stringify;
 const nowSec = () => BigInt(Math.floor(Date.now() / 1000));
 
-async function rpc(command, data = {}, product = "traveler", status = 200, subject = "alice") {
+async function rpc(command, data = {}, product = "traveler", status = 200, subject = "alice", extra = {}) {
   const res = await fetch(`${hotel}/v2`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-hotel-key": keys[product] },
@@ -51,6 +52,7 @@ async function rpc(command, data = {}, product = "traveler", status = 200, subje
       data,
       product,
       instance,
+      ...extra,
     }),
   });
   const text = await res.text();
@@ -100,7 +102,7 @@ try {
       KEY_STUDIO: keys.studio,
       PUBLIC_GIT_ORIGIN: registry.origin,
       HOTEL_SYNC_KEY: syncKey,
-      HOTEL_VISIT_KEY: randomBytes(32).toString("base64url"),
+      HOTEL_VISIT_KEY: visitKeyRaw.toString("base64url"),
       BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
       FILE_ROOT: root,
       FILE_RESERVE_PERCENT: "0",
@@ -304,6 +306,262 @@ try {
   assert(cols.includes("package") && cols.includes("local_digest"));
   const promptPoll = await rpc("checkPrivacyPrompt", { prompt: uuid() }, "traveler", 200, "alice");
   assert.equal(promptPoll.state, "expired");
+
+  // 9. Live auto-sync per-object key issuance, cross-object isolation, and forgetPrivacy rotation (V28 / S3.12)
+  const sortedCanonical = (v) =>
+    Array.isArray(v)
+      ? v.map(sortedCanonical)
+      : v && typeof v === "object"
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, sortedCanonical(v[k])]),
+          )
+        : v;
+  const syncSrc = Buffer.from("export function view(){return{title:'S',text:'T',actions:[]}}");
+  const bridgeSrc = Buffer.from("export function connect(){return{ready:true}}export function invoke(c){return{allow:true,call:c}}");
+  const syncPkg = {
+    format: "daydream.dream/1",
+    protocolVersion: 5,
+    manifestVersion: 1,
+    sdk: 5,
+    sdkVersion: "0.5.0",
+    version: "0.1.0",
+    defaultFrontend: "main",
+    layers: {
+      main: {
+        role: "frontend",
+        version: "0.1.0",
+        kind: "js",
+        body: syncSrc.toString("base64url"),
+        sha256: hash(syncSrc),
+        interface: 1,
+        requires: { bridge: 1 },
+      },
+      bridge: {
+        role: "local",
+        version: "0.1.0",
+        kind: "js",
+        body: bridgeSrc.toString("base64url"),
+        sha256: hash(bridgeSrc),
+        interface: 1,
+        requires: {},
+      },
+    },
+    actions: [],
+    resources: [
+      {
+        id: "diary",
+        kind: "database",
+        location: "cloud",
+        label: "旅途日记",
+        access: "owner",
+        encrypted: false,
+        classification: "private",
+        privacy: { purpose: "本人记录每日旅途见闻", contents: ["日记正文"], revision: 1 },
+        schema: { version: 1, kv: true },
+      },
+      {
+        id: "health",
+        kind: "database",
+        location: "cloud",
+        label: "睡眠记录",
+        access: "owner",
+        encrypted: false,
+        classification: "private",
+        privacy: { purpose: "本人记录每日睡眠时长", contents: ["睡眠时长"], revision: 1 },
+        schema: { version: 1, kv: true },
+      },
+    ],
+    requirements: {
+      platforms: ["windows", "android", "web"],
+      devices: ["desktop", "phone", "tablet"],
+      windows: ["fullscreen", "split", "window"],
+      orientation: ["portrait", "landscape"],
+      inputAny: ["touch", "pointer", "pen"],
+      minWidth: 240,
+      minHeight: 240,
+      preferredWidth: 720,
+      preferredHeight: 600,
+      required: [],
+      optional: [],
+      memoryMiB: 8,
+    },
+  };
+  const syncPkgNoBody = {
+    ...syncPkg,
+    layers: Object.fromEntries(
+      Object.entries(syncPkg.layers).map(([k, { body, ...meta }]) => [k, meta]),
+    ),
+  };
+  const syncDigest = hash(JSON.stringify(sortedCanonical(syncPkgNoBody)));
+  const syncSourceUrl = fixtureSource(db, "sync-e2e");
+  const { id: syncDream } = await rpc(
+    "create",
+    { slug: "sync-e2e", title: "同步加密测试", summary: "V28测试", category: "生活", source: syncSourceUrl },
+    "studio",
+    200,
+    "alice",
+  );
+  const syncRev = hash("sync-e2e").slice(0, 40);
+  const syncSig = sign(
+    null,
+    Buffer.from(["ddh-program-v1", instance, syncDream, syncRev, syncSourceUrl, syncDigest].join("\n")),
+    builder.privateKey,
+  );
+  await rpc("queue", { dream: syncDream, revision: syncRev }, "studio", 200, "alice");
+  await db.query(
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
+    [syncDream, syncDigest, "0.1.0", syncRev, syncPkg, syncSig],
+  );
+  await db.query(
+    "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
+    [syncDigest, syncDream, syncRev],
+  );
+  await prepareEditionTerms(db, rpc, syncDream, syncDigest, "alice", "alice");
+  await rpc("publish", { dream: syncDream, digest: syncDigest, policy: "compatible" }, "studio", 200, "alice");
+  await rpc("allowProgram", { dream: syncDream, digest: syncDigest, allow: ["localCompute", "read", "write"] }, "traveler", 200, "alice");
+  const syncCtx = {
+    dream: syncDream,
+    digest: syncDigest,
+    version: "0.1.0",
+    sdk: 5,
+    protocolVersion: 5,
+    hostSdkVersion: "0.5.0",
+    manifestVersion: 1,
+    source: "main",
+  };
+  const openedSync = await rpc("open", syncCtx, "traveler", 200, "alice");
+  syncCtx.epoch = openedSync.epoch;
+
+  // Establish interactive session with signed privacySession + v2 receipt granting cloudPrivacyRead
+  const readyInfo = await (await fetch(`${hotel}/ready`)).json();
+  const legal = {
+    issue: readyInfo.legal.digest,
+    accepted: readyInfo.legal.agreementDigest,
+    informed: readyInfo.legal.privacyDigest,
+  };
+  const visitOp = randomBytes(32).toString("hex");
+  const issuedSec = Math.floor(Date.now() / 1000);
+  const issuedMs = Date.now();
+  const origin = "https://identity.example.test";
+  const privacyProof = createHmac("sha256", visitKeyRaw)
+    .update(
+      JSON.stringify([
+        "ddh-cloud-privacy-v1",
+        "login",
+        [instance, "traveler", visitOp, "external", origin, false, issuedSec, "test-host"],
+      ]),
+    )
+    .digest("base64url");
+  const perms = "cloudPrivacyRead";
+  const permsB64 = Buffer.from(perms, "utf8").toString("base64url");
+  const v2Mac = createHmac("sha256", visitKeyRaw)
+    .update(`ddh.visit/2.${issuedMs}.${visitOp}..custom.${perms}`)
+    .digest("base64url");
+  const visitReceipt = `v2.${issuedMs}.custom.${permsB64}.${v2Mac}`;
+  const visitExpires = issuedSec + 3600;
+  const privacySession = {
+    issued: issuedSec,
+    expires: visitExpires,
+    mode: "external",
+    operation: visitOp,
+    proof: privacyProof,
+    web: false,
+    client: "test-host",
+    revision: readyInfo.loginRevision,
+    origin,
+    transport: "direct",
+  };
+  const visitExtra = { interactive: true, visit: visitOp, visitReceipt, visitExpires, privacySession };
+  const meWithV2 = await rpc("me", { legal }, "traveler", 200, "alice", visitExtra);
+  assert.equal(meWithV2.loginChoices.preset, "custom");
+  assert.equal(meWithV2.loginChoices.cloudPrivacy, true);
+  assert.deepEqual(meWithV2.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
+
+  const runRes = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", { visit: visitOp, privacySession });
+  const readDiary = await rpc(
+    "privacyRead",
+    { ...syncCtx, run: runRes.run, request: uuid(), resource: "diary", operation: { kind: "kvGet", key: "day1" } },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  assert.equal(readDiary.state, "approved");
+  assert.equal(readDiary.syncKey?.version, 1);
+  assert.equal(typeof readDiary.syncKey?.keyB64, "string");
+
+  const readHealth = await rpc(
+    "privacyRead",
+    { ...syncCtx, run: runRes.run, request: uuid(), resource: "health", operation: { kind: "kvGet", key: "day1" } },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  assert.equal(readHealth.state, "approved");
+  assert.equal(readHealth.syncKey?.version, 1);
+  assert.notEqual(readDiary.syncKey.keyB64, readHealth.syncKey.keyB64);
+
+  const objRows = (await db.query("SELECT resource, object_id FROM cloud_object WHERE dream=$1", [syncDream])).rows;
+  const diaryObjId = objRows.find((r) => r.resource === "diary").object_id;
+  const healthObjId = objRows.find((r) => r.resource === "health").object_id;
+
+  const diaryKeyV1 = new Uint8Array(Buffer.from(readDiary.syncKey.keyB64, "base64"));
+  const healthKeyV1 = new Uint8Array(Buffer.from(readHealth.syncKey.keyB64, "base64"));
+  const diaryScope1 = JSON.stringify({
+    instanceId: instance,
+    userId: alice.user,
+    dreamId: syncDream,
+    objectId: diaryObjId,
+    keyVersion: 1,
+    itemId: "day1",
+    revision: 1,
+  });
+  const sealedDiary1 = alice.vault.syncSealItem(diaryKeyV1, diaryScope1, new TextEncoder().encode("sunny-diary-secret"));
+  assert(!sealedDiary1.includes("sunny-diary-secret"));
+  assert.equal(new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV1, sealedDiary1)), "sunny-diary-secret");
+  // Object B key must NEVER decrypt Object A ciphertext
+  assert.throws(() => alice.vault.syncOpenItem(healthKeyV1, sealedDiary1));
+
+  // forgetPrivacy rotates sync key version and signals discardSyncKey: true
+  const forgot = await rpc("forgetPrivacy", { object: diaryObjId }, "traveler", 200, "alice");
+  assert.equal(forgot.cleared, true);
+  assert.equal(forgot.discardSyncKey, true);
+  assert.equal(forgot.syncKeyVersion, 2);
+
+  // Subsequent read receives fresh v2 key; old v1 key cannot decrypt v2 ciphertext
+  const readDiaryV2 = await rpc(
+    "privacyRead",
+    { ...syncCtx, run: runRes.run, request: uuid(), resource: "diary", operation: { kind: "kvGet", key: "day1" } },
+    "traveler",
+    200,
+    "alice",
+    { visit: visitOp, privacySession },
+  );
+  assert.equal(readDiaryV2.state, "approved");
+  assert.equal(readDiaryV2.syncKey?.version, 2);
+  assert.notEqual(readDiaryV2.syncKey.keyB64, readDiary.syncKey.keyB64);
+  const diaryKeyV2 = new Uint8Array(Buffer.from(readDiaryV2.syncKey.keyB64, "base64"));
+  const diaryScope2 = JSON.stringify({
+    instanceId: instance,
+    userId: alice.user,
+    dreamId: syncDream,
+    objectId: diaryObjId,
+    keyVersion: 2,
+    itemId: "day2",
+    revision: 2,
+  });
+  const sealedDiary2 = alice.vault.syncSealItem(diaryKeyV2, diaryScope2, new TextEncoder().encode("after-rotate-secret"));
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, sealedDiary2));
+  assert.equal(new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV2, sealedDiary2)), "after-rotate-secret");
+  assert(healthObjId !== diaryObjId);
+
+  // Per-capability v2 revocation
+  await rpc("closeLoginChoice", { scope: "cloudPrivacyRead" }, "traveler", 200, "alice", { visit: visitOp });
+  const meAfterRevoke = await rpc("me", {}, "traveler", 200, "alice", { visit: visitOp });
+  assert.equal(meAfterRevoke.loginChoices.cloudPrivacy, false);
 
   alice.vault.free();
   bob.vault.free();

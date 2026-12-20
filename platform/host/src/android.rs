@@ -229,6 +229,40 @@ pub(super) fn private(message: &str) -> Result<i32, ()> {
         _ => Ok(0),
     }
 }
+pub(super) fn prompt_password(
+    message: &str,
+    create: bool,
+) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
+    let app = APP.get().ok_or(())?;
+    let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
+    let class: &JClass = app.activity_class.as_obj().into();
+    let method = if create {
+        "promptPasswordForCreate"
+    } else {
+        "promptPasswordForUnlock"
+    };
+    let result: jni::errors::Result<Option<Zeroizing<Vec<u8>>>> = env.with_local_frame(6, |env| {
+        let summary = env.new_string(message)?;
+        let raw = env
+            .call_static_method(
+                class,
+                method,
+                "(Ljava/lang/String;)[B",
+                &[JValue::Object(&summary)],
+            )?
+            .l()?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let array = JByteArray::from(raw);
+        let bytes = env.convert_byte_array(array)?;
+        Ok(Some(Zeroizing::new(bytes)))
+    });
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| ())
+}
 fn dialog(message: &str, method: &str) -> Result<i32, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;

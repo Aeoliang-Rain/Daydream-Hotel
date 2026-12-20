@@ -32,6 +32,7 @@ import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt
 import { clipboardBridge, useClipboard } from "./ClipboardBridge";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
 import { watchEdition } from "./EditionStream";
+import { findRequiredLocalLayers, resolveLocalProxyCall } from "./LocalProxy";
 import { type LocationDriver, locationBridge } from "./LocationBridge";
 import { locationDriver, useLocationConsent } from "./LocationPrompt";
 import { memberCall, useMemberPicker } from "./MemberPicker";
@@ -338,6 +339,10 @@ export function ProgramView({
       return !reasons.length;
     }
     const frontend = new ModuleChannel();
+    const jsLocalEntry = findRequiredLocalLayers(program, selected).find(
+      ([, candidate]) => candidate.kind === "js",
+    );
+    const localBridge = jsLocalEntry ? new ModuleChannel() : undefined;
     const context = actions.current.identity;
     showApproval(undefined);
     const storage = storageBridge(actions.current.account, context, selected, secureUi);
@@ -478,6 +483,7 @@ export function ProgramView({
       for (const bridge of secureModules.values()) bridge.dispose();
       secureModules.clear();
       detach();
+      localBridge?.close();
       if (notify && terminal && !running && !blocked) {
         // A bounded, state-only callback. Never dispatch new calls on exit.
         void frontend
@@ -789,29 +795,24 @@ export function ProgramView({
     async function transition(reply: unknown, opening = false, gesture = false) {
       if (!live || blocked) return;
       if (!reply || typeof reply !== "object") throw Error("INVALID_OUTPUT");
-      const { call, state: next } = reply as Transition;
+      const { call: rawCall, state: next } = reply as Transition;
       if (next !== undefined) state = next;
-      if (!call || (!opening && !fits())) return;
+      if (!rawCall || (!opening && !fits())) return;
       privateSession.current = true;
-      if (typeof call.name !== "string") throw Error("OPERATION_DENIED");
-      const hasLocalLayer = Object.values(program.layers).some((l) => l.role === "local");
-      const isHostPermissionCall =
-        call.name.startsWith("background.") ||
-        call.name.startsWith("compute.") ||
-        call.name.startsWith("dream.") ||
-        call.name.startsWith("capture.") ||
-        call.name.startsWith("location.") ||
-        call.name.startsWith("members.") ||
-        call.name.startsWith("clipboard.") ||
-        call.name.startsWith("notifications.") ||
-        call.name.startsWith("net.") ||
-        call.name === "env.getLimits" ||
-        call.name === "records.request" ||
-        call.name === "content.request" ||
-        call.name.startsWith("secure.");
-      if (isHostPermissionCall && !hasLocalLayer) {
+      if (typeof rawCall.name !== "string") throw Error("OPERATION_DENIED");
+      const proxy = await resolveLocalProxyCall(
+        program,
+        selected,
+        rawCall,
+        eligible,
+        localBridge
+          ? (layerId, req) => localBridge.run("invoke", [req, { source: selected, layer: layerId }])
+          : undefined,
+      );
+      if (!live || blocked) return;
+      if (!proxy.allowed) {
         const out = (await frontend.run("receive", [
-          { name: call.name, value: { error: "LOCAL_BACKEND_REQUIRED" } },
+          { name: rawCall.name, value: { error: proxy.error } },
           state,
           info.current(),
         ])) as Transition;
@@ -819,6 +820,7 @@ export function ProgramView({
         if (out.state !== undefined) state = out.state;
         return;
       }
+      const call = proxy.call;
       if (call.name.startsWith("background.")) {
         let value: unknown;
         try {
@@ -1237,6 +1239,10 @@ export function ProgramView({
     const start = async () => {
       await frontend.load(layer);
       if (!live) return;
+      if (jsLocalEntry && localBridge) {
+        await localBridge.load(jsLocalEntry[1]);
+        if (!live) return;
+      }
       if (local) {
         link = await rpc("local", { ...context, ...local, method: "attach", frontend: selected });
         if (!live) {

@@ -217,6 +217,7 @@ public final class HotelActivity extends Activity {
         } catch (RuntimeException rejected){ return false; }
     }
     private static final int LOCAL_CONSENT_REQUEST = 0x4448;
+    private static final int LOCAL_PASSWORD_REQUEST = 0x4449;
     private static final class PendingConsent {
         final String requestId;
         final boolean privacy;
@@ -237,7 +238,91 @@ public final class HotelActivity extends Activity {
             done.countDown();
         }
     }
+    private static final class PendingPassword {
+        final String requestId;
+        final long until;
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        volatile byte[] password;
+        PendingPassword(String requestId, long until) {
+            this.requestId = requestId;
+            this.until = until;
+        }
+        void complete(byte[] secret) {
+            this.password = secret;
+            done.countDown();
+        }
+        void cancel() {
+            done.countDown();
+        }
+    }
     private volatile PendingConsent pendingConsent;
+    private volatile PendingPassword pendingPassword;
+
+    // Called by Rust host via JNI only; password never enters WebView JS.
+    private static byte[] promptPasswordForCreate(String summary) { return askPassword(summary, true); }
+    private static byte[] promptPasswordForUnlock(String summary) { return askPassword(summary, false); }
+    @SuppressWarnings("deprecation")
+    private static byte[] askPassword(String summary, boolean create) {
+        HotelActivity activity = owner;
+        if (activity == null || summary == null ||
+                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return null;
+        }
+        long until = android.os.SystemClock.elapsedRealtime() + 110000;
+        PendingPassword pending = new PendingPassword(UUID.randomUUID().toString(), until);
+        try {
+            while (owner == activity && !activity.foreground &&
+                    android.os.SystemClock.elapsedRealtime() < until) {
+                Thread.sleep(150);
+            }
+            activity.runOnUiThread(() -> {
+                if (activity != owner || !activity.foreground || activity.isDestroyed() ||
+                        activity.isFinishing() || activity.pendingPassword != null ||
+                        android.os.SystemClock.elapsedRealtime() >= until ||
+                        pending.done.getCount() == 0) {
+                    pending.cancel();
+                    return;
+                }
+                activity.pendingPassword = pending;
+                long remain = Math.max(1000L, until - android.os.SystemClock.elapsedRealtime());
+                Intent intent = new Intent(activity, LocalConsentActivity.class)
+                        .putExtra(LocalConsentActivity.EXTRA_MODE,
+                                create ? LocalConsentActivity.MODE_PASSWORD_CREATE
+                                        : LocalConsentActivity.MODE_PASSWORD_UNLOCK)
+                        .putExtra(LocalConsentActivity.EXTRA_SUMMARY, summary)
+                        .putExtra(LocalConsentActivity.EXTRA_REQUEST_ID, pending.requestId)
+                        .putExtra(LocalConsentActivity.EXTRA_TIMEOUT_MS, remain);
+                try {
+                    activity.startActivityForResult(intent, LOCAL_PASSWORD_REQUEST);
+                } catch (RuntimeException unavailable) {
+                    if (activity.pendingPassword == pending) activity.pendingPassword = null;
+                    pending.cancel();
+                }
+            });
+            boolean finished = pending.done.await(
+                    Math.max(0L, until - android.os.SystemClock.elapsedRealtime()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!finished) return null;
+            byte[] secret = pending.password;
+            pending.password = null;
+            if (secret == null || secret.length == 0 || secret.length > 1024) {
+                if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
+                return null;
+            }
+            byte[] copy = java.util.Arrays.copyOf(secret, secret.length);
+            java.util.Arrays.fill(secret, (byte) 0);
+            return copy;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            if (activity.pendingPassword == pending) activity.pendingPassword = null;
+            byte[] leftover = pending.password;
+            pending.password = null;
+            if (leftover != null) java.util.Arrays.fill(leftover, (byte) 0);
+            pending.cancel();
+        }
+    }
 
     // Called by a Rust worker after the hotel confirmed the traveler identity.
     // Launches the isolated :localconsent process with FLAG_SECURE and zero JS bridge.
@@ -301,6 +386,22 @@ public final class HotelActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == LOCAL_PASSWORD_REQUEST) {
+            PendingPassword current = pendingPassword;
+            pendingPassword = null;
+            if (current == null) return;
+            if (resultCode == RESULT_OK && data != null &&
+                    current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
+                    android.os.SystemClock.elapsedRealtime() < current.until) {
+                byte[] secret = data.getByteArrayExtra(LocalConsentActivity.EXTRA_PASSWORD);
+                if (secret != null && secret.length > 0 && secret.length <= 1024) {
+                    current.complete(secret);
+                    return;
+                }
+            }
+            current.cancel();
+            return;
+        }
         if (requestCode != LOCAL_CONSENT_REQUEST) return;
         PendingConsent current = pendingConsent;
         pendingConsent = null;

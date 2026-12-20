@@ -631,10 +631,12 @@ pub(crate) async fn run(
                     .query_one("SELECT title FROM dream WHERE id=$1", &[&app])
                     .await?
                     .get(0);
+                let sec = crate::program::resource_security(db);
                 let mut display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
                    "client":format!("{} · {}",if sess.web{"酒店 Web 客户端后端"}else{"酒店原生客户端后端"},sess.client),
                    "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"localDigest":local_digest,
                    "upgraded":upgraded,"trustChanged":permanent.is_some(),
+                   "encryption":sec["encryption"],"cloudFunctionReadable":sec["cloudFunctionReadable"],"backupDecryptable":sec["backupDecryptable"],
                    "other":source!=m["defaultFrontend"],"clientVerified":false});
                 if let Some(action) = &own {
                     display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
@@ -707,6 +709,9 @@ pub(crate) async fn run(
         result
     };
     let mut out = json!({"state":"approved","value":result});
+    if db["encryption"] == "server_password_wrapped" {
+        out["security"] = crate::program::resource_security(db);
+    }
     if read
         && db["classification"] == "private"
         && !is_own

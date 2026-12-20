@@ -185,6 +185,39 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   weak.memoryKiB = 1024;
   assert.throws(() => alice2.passwordUnwrapKey(pw, JSON.stringify(weak), scope));
 
+  // Auto-sync per-object ephemeral key sealing: round-trip, cross-object isolation, rotation rejection
+  const syncKeyA1 = crypto.getRandomValues(new Uint8Array(32));
+  const syncKeyB1 = crypto.getRandomValues(new Uint8Array(32));
+  const syncKeyA2 = crypto.getRandomValues(new Uint8Array(32));
+  const scopeA1 = JSON.stringify({
+    instanceId: "hotel",
+    userId: "alice",
+    dreamId: "dream-1",
+    objectId: "obj-a",
+    keyVersion: 1,
+    itemId: "entry-1",
+    revision: 1,
+  });
+  const syncPacketA1 = alice2.syncSealItem(syncKeyA1, scopeA1, new TextEncoder().encode("private-sync-payload"));
+  assert(!syncPacketA1.includes("private-sync-payload"));
+  assert.equal(new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1)), "private-sync-payload");
+  assert.throws(() => alice2.syncOpenItem(syncKeyB1, syncPacketA1));
+  const tamperedSync = JSON.parse(syncPacketA1);
+  tamperedSync.scope.objectId = "obj-b";
+  assert.throws(() => alice2.syncOpenItem(syncKeyA1, JSON.stringify(tamperedSync)));
+  const scopeA2 = JSON.stringify({
+    instanceId: "hotel",
+    userId: "alice",
+    dreamId: "dream-1",
+    objectId: "obj-a",
+    keyVersion: 2,
+    itemId: "entry-2",
+    revision: 2,
+  });
+  const syncPacketA2 = alice2.syncSealItem(syncKeyA2, scopeA2, new TextEncoder().encode("post-rotate"));
+  assert.throws(() => alice2.syncOpenItem(syncKeyA1, syncPacketA2));
+  assert.equal(new TextDecoder().decode(alice2.syncOpenItem(syncKeyA2, syncPacketA2)), "post-rotate");
+
   alice2.free();
   bob.free();
   carol.free();

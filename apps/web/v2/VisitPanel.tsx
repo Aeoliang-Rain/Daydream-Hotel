@@ -84,10 +84,10 @@ export function VisitPanel({ account }: { account: Account }) {
       <h3>本次登录的自动允许</h3>
       <p>
         与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 /
-        自定义）。修改或新增须经更高层级管理界面确认，系统权限仍需单独确认。
+        自定义）。此页仅展示当前状态并允许向下撤销关闭；新增或扩大权限须在独立更高层级登录/授权界面完成，系统权限仍需单独确认。
       </p>
       {activePreset && (
-        <p>
+        <p aria-live="polite">
           当前预设：<strong>{activePreset}</strong>
         </p>
       )}

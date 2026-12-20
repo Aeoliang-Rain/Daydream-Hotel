@@ -1,5 +1,12 @@
 import type { Account } from "../../../platform/sdk/src/client";
-import type { Access, SealedCommand, Session, Summary } from "../../../platform/sdk/src/e2ee";
+import type {
+  Access,
+  MlsHistoryMode,
+  MlsMemberIdentity,
+  SealedCommand,
+  Session,
+  Summary,
+} from "../../../platform/sdk/src/e2ee";
 import { attachments } from "../../../platform/sdk/src/files";
 import type { PackageIdentity } from "../../../platform/sdk/src/host";
 import { manifestVersion, sdkVersion } from "../../../platform/sdk/src/index";
@@ -7,6 +14,7 @@ import type { Invocation, Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { native, rpc } from "./connection";
 import { type Current, type Identity, assertAccount, operation, status } from "./device-host";
+import { createMlsHostSession } from "./mls-host";
 import { type PrivateFile, previewFile, sealFile } from "./secure-media";
 
 type Room = { session: string; owner: boolean; joined: boolean };
@@ -96,6 +104,18 @@ export function sealedHost(
     const response = await rpc<{ result: T; epoch: number }>("sealed", {
       ...fixed,
       sealed: { ...params, action, device: current.device.deviceId },
+    });
+    check();
+    if (response.epoch !== generation) throw Error("DATA_GENERATION_CHANGED");
+    return response.result;
+  }
+  async function hotelMls<T>(command: SealedCommand, params: object = {}): Promise<T> {
+    check();
+    const { state } = await deviceState();
+    if (state !== "trusted" || !current) throw Error("DEVICE_NOT_AUTHORIZED");
+    const response = await rpc<{ result: T; epoch: number }>(command, {
+      ...fixed,
+      mls: { ...params, deviceId: current.device.deviceId },
     });
     check();
     if (response.epoch !== generation) throw Error("DATA_GENERATION_CHANGED");
@@ -343,6 +363,18 @@ export function sealedHost(
     check();
     if (!data || typeof data !== "object") throw bad();
     const p = data as Record<string, string>;
+    if (
+      command === "mlsPublishKeyPackages" ||
+      command === "mlsClaimKeyPackage" ||
+      command === "mlsCreateGroup" ||
+      command === "mlsSubmitCommit" ||
+      command === "mlsFetchCommits" ||
+      command === "mlsFetchWelcomes" ||
+      command === "mlsAckWelcome"
+    ) {
+      if (identity.sdk !== 5) throw denied();
+      return hotelMls(command, data as object);
+    }
     if (command === "devices.status") return deviceState();
     if (command === "members.self" && identity.sdk === 5) {
       if ((await deviceState()).state !== "trusted") throw denied();
@@ -410,6 +442,7 @@ export function sealedHost(
       };
     }
     if (mode === "view" && command === "view.mount") {
+      if (identity.sdk === 5) throw denied();
       const items = await list(h, p.after);
       const lines: { id: string; body: string }[] = [];
       for (const item of items) {
@@ -474,6 +507,7 @@ export function sealedHost(
       return send(h, crypto.randomUUID(), encrypted.describe(file), reviewed, file);
     }
     if (command === "view.compose") {
+      if (identity.sdk === 5) throw denied();
       const reviewed = await describe(h);
       const value = await display(h, {
         kind: "compose",
@@ -512,7 +546,25 @@ export function sealedHost(
     }
     throw denied();
   }
+  const mls = createMlsHostSession({
+    controlCall: async <T>(command: SealedCommand, data: unknown) =>
+      (await request(command, data)) as T,
+    localOp: async <T>(op: string, args: unknown) => {
+      if (!current) {
+        const { state } = await deviceState();
+        if (state !== "trusted" || !current) throw Error("DEVICE_NOT_AUTHORIZED");
+      }
+      return local<T>(op, args);
+    },
+    trustedDevices: async () => {
+      check();
+      const response = await rpc<{ devices: { device: Identity; state: string }[] }>("devices");
+      check();
+      return response.devices;
+    },
+  });
   return {
+    mls,
     request: async <T>(command: SealedCommand, data: unknown) =>
       (await request(command, data)) as T,
     dispose() {
@@ -569,8 +621,111 @@ export function programSessions(
         typeof input !== "object"
       )
         throw denied();
-      const command = name.slice(7) as SealedCommand;
+      const rawCommand = name.slice(7);
+      if (rawCommand.startsWith("mls.")) {
+        const op = rawCommand.slice(4);
+        switch (op) {
+          case "ensureKeyPackages":
+            if (!flags.has("read") && !flags.has("send")) throw denied();
+            return await host.mls.ensureKeyPackages(input.force === true);
+          case "createGroup":
+            if (!flags.has("send") || typeof input.groupId !== "string") throw denied();
+            return await host.mls.createGroup(input.groupId);
+          case "syncWelcomes":
+            if (!flags.has("read")) throw denied();
+            return { joined: await host.mls.syncWelcomes() };
+          case "syncCommits":
+            if (!flags.has("read") || typeof input.groupId !== "string") throw denied();
+            return await host.mls.syncCommits(
+              input.groupId,
+              typeof input.afterEpoch === "number" ? input.afterEpoch : undefined,
+            );
+          case "addMember":
+            if (
+              !flags.has("send") ||
+              !flags.has("members") ||
+              typeof input.groupId !== "string" ||
+              typeof input.targetDevice !== "string"
+            )
+              throw denied();
+            return await host.mls.addMember(
+              input.groupId,
+              input.targetDevice,
+              (input.historyMode as MlsHistoryMode | undefined) ?? "after_join",
+            );
+          case "removeMember":
+            if (
+              !flags.has("send") ||
+              !flags.has("members") ||
+              typeof input.groupId !== "string" ||
+              !input.target ||
+              typeof input.target !== "object"
+            )
+              throw denied();
+            return await host.mls.removeMember(input.groupId, input.target as MlsMemberIdentity);
+          case "selfUpdate":
+            if (!flags.has("send") || typeof input.groupId !== "string") throw denied();
+            return await host.mls.selfUpdate(input.groupId);
+          case "encrypt": {
+            if (
+              !flags.has("send") ||
+              typeof input.groupId !== "string" ||
+              typeof input.text !== "string" ||
+              input.text.length > 8000
+            )
+              throw denied();
+            const plaintext = new TextEncoder().encode(input.text);
+            const aad =
+              typeof input.aad === "string"
+                ? new TextEncoder().encode(input.aad)
+                : new Uint8Array();
+            return await host.mls.encryptMessage(input.groupId, plaintext, aad);
+          }
+          case "decrypt": {
+            if (
+              !flags.has("read") ||
+              typeof input.groupId !== "string" ||
+              typeof input.ciphertextB64 !== "string"
+            )
+              throw denied();
+            const decrypted = await host.mls.decryptMessage(input.groupId, input.ciphertextB64);
+            const raw = Uint8Array.from(atob(decrypted.plaintextB64), (c) => c.charCodeAt(0));
+            return {
+              sender: decrypted.sender,
+              epoch: decrypted.epoch,
+              text: new TextDecoder("utf-8", { fatal: true }).decode(raw),
+            };
+          }
+          case "summary":
+            if (!flags.has("read") && !flags.has("send")) throw denied();
+            if (typeof input.groupId !== "string") throw denied();
+            return await host.mls.groupSummary(input.groupId);
+          default:
+            throw denied();
+        }
+      }
+      const command = rawCommand as SealedCommand;
       switch (command) {
+        case "mlsPublishKeyPackages":
+          if (!flags.has("read") && !flags.has("send")) throw denied();
+          break;
+        case "mlsClaimKeyPackage":
+        case "mlsCreateGroup":
+          if (!flags.has("send")) throw denied();
+          break;
+        case "mlsSubmitCommit": {
+          if (!flags.has("send")) throw denied();
+          const hasMembershipMutation =
+            (Array.isArray(input.addedDevices) && input.addedDevices.length > 0) ||
+            (Array.isArray(input.removedDevices) && input.removedDevices.length > 0);
+          if (hasMembershipMutation && !flags.has("members")) throw denied();
+          break;
+        }
+        case "mlsFetchCommits":
+        case "mlsFetchWelcomes":
+        case "mlsAckWelcome":
+          if (!flags.has("read")) throw denied();
+          break;
         case "devices.status":
         case "devices.requestVerification":
         case "sessions.close":
@@ -627,6 +782,10 @@ export function programSessions(
         "INTEGRITY",
         "DIALOG_IN_USE",
         "INVALID_PRIVATE_MEDIA",
+        "MLS_EPOCH_CONFLICT",
+        "MLS_KEY_PACKAGE_EXHAUSTED",
+        "MLS_MEMBER_REMOVED",
+        "MLS_RETRY_EXHAUSTED",
       ];
       return { error: publicErrors.includes(message) ? message : "SECURE_UNAVAILABLE" };
     }

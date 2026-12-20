@@ -482,6 +482,30 @@ impl Package {
         Ok(())
     }
 }
+pub(crate) fn resource_security(resource: &Value) -> Value {
+    let mode = resource["encryption"].as_str().unwrap_or(if resource["encrypted"] == true {
+        "server"
+    } else {
+        "none"
+    });
+    match mode {
+        "server_password_wrapped" => json!({
+            "encryption": "server_password_wrapped",
+            "cloudFunctionReadable": false,
+            "backupDecryptable": false,
+        }),
+        "server" => json!({
+            "encryption": "server",
+            "cloudFunctionReadable": false,
+            "backupDecryptable": true,
+        }),
+        _ => json!({
+            "encryption": "none",
+            "cloudFunctionReadable": resource["access"] == "function",
+            "backupDecryptable": true,
+        }),
+    }
+}
 pub(crate) fn features(manifest: &Value) -> Vec<&'static str> {
     let mut result = Vec::new();
     if manifest["layers"]
@@ -730,6 +754,14 @@ mod tests {
             "privacy":{"revision":1,"purpose":"本人加密保存笔记","contents":["笔记正文"]}
         }]);
         check(&m).unwrap();
+        assert_eq!(
+            resource_security(&m["resources"][0]),
+            json!({
+                "encryption": "server_password_wrapped",
+                "cloudFunctionReadable": false,
+                "backupDecryptable": false,
+            })
+        );
         m["resources"][0]["encryption"] = json!(null);
         assert!(check(&m).is_err());
         m["resources"][0]["encryption"] = json!("plaintext");

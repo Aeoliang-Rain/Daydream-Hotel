@@ -5,14 +5,18 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Isolated native modal dialog for local privacy consent and local permission confirmation.
@@ -29,9 +33,15 @@ public final class LocalConsentActivity extends Activity {
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_REQUEST_ID = "requestId";
     public static final String EXTRA_TIMEOUT_MS = "timeoutMs";
+    public static final String EXTRA_PASSWORD = "password";
 
     public static final String MODE_READ = "read";
     public static final String MODE_LOGIN = "login";
+    public static final String MODE_PASSWORD_CREATE = "password_create";
+    public static final String MODE_PASSWORD_UNLOCK = "password_unlock";
+
+    private static final String PASSWORD_LOSS_WARNING =
+            "密码仅用于本机派生密钥，平台无法找回；丢失密码将导致此存储对象数据永久丢失，且备份无法恢复。";
 
     private static final long DEFAULT_TIMEOUT_MS = 110_000L;
     private static final long MAX_TIMEOUT_MS = 120_000L;
@@ -40,6 +50,10 @@ public final class LocalConsentActivity extends Activity {
     private Runnable timeoutTask;
     private String requestId;
     private boolean loginMode;
+    private boolean passwordCreateMode;
+    private boolean passwordUnlockMode;
+    private EditText primaryPasswordField;
+    private EditText confirmPasswordField;
     private boolean finished;
 
     @Override
@@ -53,6 +67,8 @@ public final class LocalConsentActivity extends Activity {
         Intent incoming = getIntent();
         String mode = incoming != null ? incoming.getStringExtra(EXTRA_MODE) : null;
         loginMode = MODE_LOGIN.equals(mode);
+        passwordCreateMode = MODE_PASSWORD_CREATE.equals(mode);
+        passwordUnlockMode = MODE_PASSWORD_UNLOCK.equals(mode);
         requestId = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_ID) : null;
 
         int cancelChoice = loginMode ? -1 : 0;
@@ -65,7 +81,13 @@ public final class LocalConsentActivity extends Activity {
 
         String titleText = incoming != null ? incoming.getStringExtra(EXTRA_TITLE) : null;
         if (titleText == null || titleText.isEmpty()) {
-            titleText = loginMode ? "本次登录的本机权限" : "白日梦酒店 · 即将读取本地隐私数据";
+            if (passwordCreateMode) {
+                titleText = "白日梦酒店 · 设置本机加密密码";
+            } else if (passwordUnlockMode) {
+                titleText = "白日梦酒店 · 输入本机加密密码解锁";
+            } else {
+                titleText = loginMode ? "本次登录的本机权限" : "白日梦酒店 · 即将读取本地隐私数据";
+            }
         }
         String summaryText = incoming != null ? incoming.getStringExtra(EXTRA_SUMMARY) : null;
         if (summaryText == null) {
@@ -97,7 +119,89 @@ public final class LocalConsentActivity extends Activity {
         body.setTextSize(14f);
         bodyBox.addView(body);
 
-        if (loginMode) {
+        if (passwordCreateMode || passwordUnlockMode) {
+            if (passwordCreateMode) {
+                TextView warning = new TextView(this);
+                warning.setText(PASSWORD_LOSS_WARNING);
+                warning.setTextSize(13f);
+                warning.setPadding(0, pad / 2, 0, pad / 2);
+                bodyBox.addView(warning);
+            }
+
+            primaryPasswordField = new EditText(this);
+            primaryPasswordField.setHint(passwordCreateMode ? "输入新加密密码" : "输入解锁密码");
+            primaryPasswordField.setInputType(
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            primaryPasswordField.setFilterTouchesWhenObscured(true);
+            bodyBox.addView(primaryPasswordField);
+
+            CheckBox ackBox = null;
+            if (passwordCreateMode) {
+                confirmPasswordField = new EditText(this);
+                confirmPasswordField.setHint("再次输入密码确认");
+                confirmPasswordField.setInputType(
+                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                confirmPasswordField.setFilterTouchesWhenObscured(true);
+                bodyBox.addView(confirmPasswordField);
+
+                ackBox = new CheckBox(this);
+                ackBox.setText("我已确认：密码丢失后数据永久丢失且备份不可恢复");
+                ackBox.setFilterTouchesWhenObscured(true);
+                bodyBox.addView(ackBox);
+            }
+
+            TextView validation = new TextView(this);
+            validation.setTextSize(13f);
+            bodyBox.addView(validation);
+
+            scroll.addView(bodyBox);
+            LinearLayout.LayoutParams bodyParams =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+            root.addView(scroll, bodyParams);
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.END);
+            actions.setPadding(0, pad, 0, 0);
+
+            Button cancel = new Button(this);
+            cancel.setText("取消");
+            cancel.setFilterTouchesWhenObscured(true);
+            cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, 0));
+            actions.addView(cancel);
+
+            final CheckBox mandatoryAck = ackBox;
+            Button submit = new Button(this);
+            submit.setText(passwordCreateMode ? "确认设置密码" : "解锁");
+            submit.setFilterTouchesWhenObscured(true);
+            submit.setOnClickListener(v -> {
+                if (passwordCreateMode && (mandatoryAck == null || !mandatoryAck.isChecked())) {
+                    validation.setText("请先勾选不可恢复风险确认");
+                    return;
+                }
+                byte[] first = primaryPasswordField.getText().toString().getBytes(StandardCharsets.UTF_8);
+                if (first.length == 0 || first.length > 1024) {
+                    Arrays.fill(first, (byte) 0);
+                    validation.setText("密码长度需为 1–1024 字节");
+                    return;
+                }
+                if (passwordCreateMode && confirmPasswordField != null) {
+                    byte[] second = confirmPasswordField.getText().toString().getBytes(StandardCharsets.UTF_8);
+                    boolean same = Arrays.equals(first, second);
+                    Arrays.fill(second, (byte) 0);
+                    if (!same) {
+                        Arrays.fill(first, (byte) 0);
+                        validation.setText("两次输入的密码不一致");
+                        return;
+                    }
+                }
+                clearPasswordFields();
+                finishWithPassword(first);
+            });
+            actions.addView(submit);
+            root.addView(actions);
+        } else if (loginMode) {
             CheckBox localPrivacy = new CheckBox(this);
             localPrivacy.setText("自动允许本地隐私数据读取");
             localPrivacy.setFilterTouchesWhenObscured(true);
@@ -188,6 +292,36 @@ public final class LocalConsentActivity extends Activity {
         return data;
     }
 
+    private void clearPasswordFields() {
+        if (primaryPasswordField != null && primaryPasswordField.getText() != null) {
+            primaryPasswordField.getText().clear();
+        }
+        if (confirmPasswordField != null && confirmPasswordField.getText() != null) {
+            confirmPasswordField.getText().clear();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void finishWithPassword(byte[] password) {
+        if (finished) {
+            Arrays.fill(password, (byte) 0);
+            return;
+        }
+        finished = true;
+        if (timeoutTask != null) {
+            handler.removeCallbacks(timeoutTask);
+            timeoutTask = null;
+        }
+        Intent data = new Intent();
+        data.putExtra(EXTRA_PASSWORD, password);
+        if (requestId != null) {
+            data.putExtra(EXTRA_REQUEST_ID, requestId);
+        }
+        setResult(RESULT_OK, data);
+        finish();
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+    }
+
     private void finishWithChoice(int choice) {
         finishWithResult(choice == 0 ? RESULT_CANCELED : RESULT_OK, choice);
     }
@@ -213,6 +347,7 @@ public final class LocalConsentActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        clearPasswordFields();
         if (timeoutTask != null) {
             handler.removeCallbacks(timeoutTask);
             timeoutTask = null;

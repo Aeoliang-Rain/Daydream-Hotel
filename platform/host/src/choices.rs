@@ -541,6 +541,36 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
         .choices
         .policy_summary(c.visit.is_some() && reply["loginChoices"]["cloudPrivacy"] == true);
 }
+pub const PASSWORD_LOSS_WARNING: &str = "密码仅用于本机派生密钥，平台无法找回；丢失密码将导致此存储对象数据永久丢失，且备份无法恢复。";
+
+#[cfg(target_os = "android")]
+pub(super) fn prompt_password_create(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    super::android::prompt_password(summary, true)
+        .ok()
+        .flatten()
+}
+#[cfg(target_os = "android")]
+pub(super) fn prompt_password_unlock(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    super::android::prompt_password(summary, false)
+        .ok()
+        .flatten()
+}
+#[cfg(not(any(windows, target_os = "android")))]
+pub(super) fn prompt_password_create(_: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    None
+}
+#[cfg(not(any(windows, target_os = "android")))]
+pub(super) fn prompt_password_unlock(_: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    None
+}
+#[cfg(windows)]
+pub(super) fn prompt_password_create(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    dialog::password_create(summary)
+}
+#[cfg(windows)]
+pub(super) fn prompt_password_unlock(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    dialog::password_unlock(summary)
+}
 #[cfg(target_os = "android")]
 fn ask(summary: &str) -> i32 {
     super::android::choose(summary).unwrap_or(CANCELLED)
@@ -593,8 +623,8 @@ mod dialog {
             self.word(id);
             self.word(0xffff);
             self.word(match id {
-                100 => 0x82,
-                105 => 0x81,
+                100 | 304 => 0x82,
+                105 | 301 | 302 => 0x81,
                 _ => 0x80,
             });
             self.text(title);
@@ -806,6 +836,281 @@ mod dialog {
         } else {
             super::CANCELLED
         }
+    }
+
+    struct PasswordDialogState {
+        create: bool,
+        password: Option<zeroize::Zeroizing<Vec<u8>>>,
+    }
+
+    fn read_edit_utf8(window: HWND, id: i32) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut wide = zeroize::Zeroizing::new(vec![0u16; 1026]);
+        // SAFETY: wide buffer is valid for its full capacity; Win32 writes at most cap-1 UTF-16 units + NUL.
+        let len = unsafe { GetDlgItemTextW(window, id, &mut wide) } as usize;
+        let text = String::from_utf16_lossy(&wide[..len.min(1025)]);
+        zeroize::Zeroizing::new(text.into_bytes())
+    }
+
+    fn wipe_edit(window: HWND, id: i32) {
+        let empty = [0u16];
+        // SAFETY: NUL-terminated UTF-16 string clearing control text buffer.
+        unsafe {
+            let _ = SetDlgItemTextW(window, id, windows::core::PCWSTR(empty.as_ptr()));
+        }
+    }
+
+    fn set_status(window: HWND, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 string for dialog status label.
+        unsafe {
+            let _ = SetDlgItemTextW(window, 304, windows::core::PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    unsafe extern "system" fn password_events(
+        window: HWND,
+        msg: u32,
+        param: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
+        // SAFETY: state pointer lives on the caller's stack for the entire synchronous DialogBoxIndirectParamW call.
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    SetWindowLongPtrW(window, GWLP_USERDATA, lparam.0);
+                    if SetTimer(Some(window), 1, 110_000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                    }
+                    return 1;
+                }
+                WM_CLOSE | WM_TIMER => {
+                    wipe_edit(window, 301);
+                    wipe_edit(window, 302);
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND if param.0 & 0xffff == 2 => {
+                    wipe_edit(window, 301);
+                    wipe_edit(window, 302);
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND if param.0 & 0xffff == 1 => {
+                    let ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut PasswordDialogState;
+                    if ptr.is_null() {
+                        let _ = EndDialog(window, 0);
+                        return 1;
+                    }
+                    let state = &mut *ptr;
+                    if state.create {
+                        let checked =
+                            SendDlgItemMessageW(window, 303, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                                == 1;
+                        if !checked {
+                            set_status(window, "请先勾选不可恢复风险确认");
+                            return 1;
+                        }
+                        let p1 = read_edit_utf8(window, 301);
+                        let p2 = read_edit_utf8(window, 302);
+                        if p1.is_empty() || p1.len() > 1024 {
+                            set_status(window, "密码长度需为 1–1024 字节");
+                            return 1;
+                        }
+                        if *p1 != *p2 {
+                            set_status(window, "两次输入的密码不一致");
+                            return 1;
+                        }
+                        wipe_edit(window, 301);
+                        wipe_edit(window, 302);
+                        state.password = Some(p1);
+                        let _ = EndDialog(window, 1);
+                    } else {
+                        let p1 = read_edit_utf8(window, 301);
+                        if p1.is_empty() || p1.len() > 1024 {
+                            set_status(window, "请输入有效密码（1–1024 字节）");
+                            return 1;
+                        }
+                        wipe_edit(window, 301);
+                        state.password = Some(p1);
+                        let _ = EndDialog(window, 1);
+                    }
+                }
+                _ => return 0,
+            }
+        }
+        1
+    }
+
+    pub(super) fn password_create(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        run_password_create(summary, Some(password_events))
+    }
+
+    fn run_password_create(
+        summary: &str,
+        handler: DLGPROC,
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let mut state = PasswordDialogState {
+            create: true,
+            password: None,
+        };
+        let prompt = format!("{summary}\r\n\r\n{}", super::PASSWORD_LOSS_WARNING);
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [7, 0, 0, 340, 212, 0, 0] {
+            t.word(n);
+        }
+        t.text("白日梦酒店 · 设置本机加密密码");
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(100, [14, 10, 312, 54], 0x80, &prompt);
+        let pw_style = WS_TABSTOP.0 | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32;
+        t.control(301, [14, 70, 312, 18], pw_style, "");
+        t.control(302, [14, 94, 312, 18], pw_style, "");
+        t.control(
+            303,
+            [14, 118, 312, 24],
+            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            "我已确认：密码丢失后数据永久丢失且备份不可恢复",
+        );
+        t.control(304, [14, 146, 312, 16], 0x80, "");
+        t.control(2, [142, 174, 84, 24], WS_TABSTOP.0, "取消");
+        t.control(
+            1,
+            [234, 174, 92, 24],
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            "确认设置密码",
+        );
+        // SAFETY: aligned template and stack-pinned state outlive synchronous dialog call.
+        let code = unsafe {
+            DialogBoxIndirectParamW(
+                None,
+                t.0.as_ptr().cast(),
+                None,
+                handler,
+                LPARAM(&mut state as *mut PasswordDialogState as isize),
+            )
+        };
+        if code == 1 { state.password } else { None }
+    }
+
+    pub(super) fn password_unlock(summary: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        run_password_unlock(summary, Some(password_events))
+    }
+
+    fn run_password_unlock(
+        summary: &str,
+        handler: DLGPROC,
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let mut state = PasswordDialogState {
+            create: false,
+            password: None,
+        };
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [5, 0, 0, 320, 146, 0, 0] {
+            t.word(n);
+        }
+        t.text("白日梦酒店 · 输入本机加密密码解锁");
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(100, [14, 12, 292, 42], 0x80, &summary.replace('\n', "\r\n"));
+        let pw_style = WS_TABSTOP.0 | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32;
+        t.control(301, [14, 60, 292, 18], pw_style, "");
+        t.control(304, [14, 84, 292, 16], 0x80, "");
+        t.control(2, [132, 110, 80, 24], WS_TABSTOP.0, "取消");
+        t.control(
+            1,
+            [220, 110, 86, 24],
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            "解锁",
+        );
+        // SAFETY: aligned template and stack-pinned state outlive synchronous dialog call.
+        let code = unsafe {
+            DialogBoxIndirectParamW(
+                None,
+                t.0.as_ptr().cast(),
+                None,
+                handler,
+                LPARAM(&mut state as *mut PasswordDialogState as isize),
+            )
+        };
+        if code == 1 { state.password } else { None }
+    }
+
+    #[test]
+    fn password_create_requires_warning_checkbox_and_matching_passwords() {
+        unsafe extern "system" fn exercise(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            // SAFETY: synchronously exercises validation before closing the test dialog.
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    password_events(window, msg, param, lparam);
+                    let p1: Vec<u16> = "correct-horse-99\0".encode_utf16().collect();
+                    let bad: Vec<u16> = "wrong-confirm\0".encode_utf16().collect();
+                    let _ = SetDlgItemTextW(window, 301, windows::core::PCWSTR(p1.as_ptr()));
+                    let _ = SetDlgItemTextW(window, 302, windows::core::PCWSTR(p1.as_ptr()));
+                    // 1. Clicking OK without checking warning checkbox must NOT accept.
+                    password_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                    let state =
+                        &*(GetWindowLongPtrW(window, GWLP_USERDATA) as *const PasswordDialogState);
+                    assert!(state.password.is_none());
+                    // 2. Check box, but mismatched confirm password must NOT accept.
+                    SendDlgItemMessageW(window, 303, BM_SETCHECK, WPARAM(1), LPARAM(0));
+                    let _ = SetDlgItemTextW(window, 302, windows::core::PCWSTR(bad.as_ptr()));
+                    password_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                    let state =
+                        &*(GetWindowLongPtrW(window, GWLP_USERDATA) as *const PasswordDialogState);
+                    assert!(state.password.is_none());
+                    // 3. Matching confirm + checked warning accepts and wipes edit controls.
+                    let _ = SetDlgItemTextW(window, 302, windows::core::PCWSTR(p1.as_ptr()));
+                    return password_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                }
+                password_events(window, msg, param, lparam)
+            }
+        }
+        let pw = run_password_create("日记加密仓", Some(exercise)).expect("password accepted");
+        assert_eq!(&*pw, b"correct-horse-99");
+    }
+
+    #[test]
+    fn password_unlock_returns_password_and_cancel_returns_none() {
+        unsafe extern "system" fn ok_proc(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    password_events(window, msg, param, lparam);
+                    let p1: Vec<u16> = "unlock-secret\0".encode_utf16().collect();
+                    let _ = SetDlgItemTextW(window, 301, windows::core::PCWSTR(p1.as_ptr()));
+                    return password_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                }
+                password_events(window, msg, param, lparam)
+            }
+        }
+        unsafe extern "system" fn cancel_proc(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    password_events(window, msg, param, lparam);
+                    return password_events(window, WM_COMMAND, WPARAM(2), LPARAM(0));
+                }
+                password_events(window, msg, param, lparam)
+            }
+        }
+        let got = run_password_unlock("解锁日记", Some(ok_proc)).expect("unlock accepted");
+        assert_eq!(&*got, b"unlock-secret");
+        assert!(run_password_unlock("解锁日记", Some(cancel_proc)).is_none());
     }
 }
 
