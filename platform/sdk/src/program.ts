@@ -50,6 +50,8 @@ export interface Resource {
   label: string;
   access: "owner" | "function";
   encrypted: boolean;
+  /** Optional key-wrapping mode; `"server_password_wrapped"` is unreadable by cloud functions and backups. */
+  encryption?: "server" | "server_password_wrapped";
   /** System verification for a local, owner-only encrypted database. */
   verification?: VerificationRule;
   classification: "ordinary" | "private";
@@ -187,9 +189,19 @@ export function validOwnRead(program: Program) {
       db.location === "cloud" &&
       db.access === "owner" &&
       db.encrypted === false &&
+      db.encryption !== "server_password_wrapped" &&
       db.schema?.kv === true
     );
   });
+}
+
+function validResourceEncryption(r: Resource) {
+  if (r.encryption === undefined) return true;
+  if (r.encryption === "server") return r.encrypted === true;
+  if (r.encryption === "server_password_wrapped") {
+    return r.encrypted === true && r.access !== "function" && r.schema === undefined;
+  }
+  return false;
 }
 
 export async function verifyProgram(program: Program, digest: string) {
@@ -233,6 +245,7 @@ export async function verifyProgram(program: Program, digest: string) {
     program.actions.some((a) => a.permission !== "navigate");
   if (needsPermission && !hasLocal) throw Error("LOCAL_BACKEND_REQUIRED");
   if (!program.resources.every(validVerification)) throw Error("INVALID_VAULT_POLICY");
+  if (!program.resources.every(validResourceEncryption)) throw Error("PASSWORD_WRAPPED_UNREADABLE");
   if (!program.resources.every(validResourcePrivacy)) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
   if (!validBackground(program)) throw Error("INVALID_BACKGROUND");
   if (!validCapture(program)) throw Error("INVALID_CAPTURE");

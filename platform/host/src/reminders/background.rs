@@ -251,6 +251,7 @@ mod tests {
             visit: None,
             runs: Default::default(),
             network: Default::default(),
+            sync_keys: Default::default(),
             automation: Default::default(),
             binding,
             surfaces: None,

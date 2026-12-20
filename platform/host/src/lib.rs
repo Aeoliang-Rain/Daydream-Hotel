@@ -2,6 +2,7 @@
 mod approval;
 mod choices;
 pub mod login_policy;
+pub mod sync_cache;
 #[cfg(any(windows, target_os = "android"))]
 mod locker;
 #[cfg(any(windows, target_os = "android"))]
@@ -71,6 +72,7 @@ struct Connection {
     visit: Option<reqwest::header::HeaderValue>,
     runs: device_runtime::Sessions,
     network: network::Sessions,
+    sync_keys: sync_cache::SyncKeyCache,
     #[cfg(any(windows, target_os = "android"))]
     automation: automation::Hub,
     #[cfg(any(windows, target_os = "android"))]
@@ -107,6 +109,17 @@ fn upstream() -> (StatusCode, Json<Value>) {
 }
 fn signed_out() -> (StatusCode, Json<Value>) {
     fail(StatusCode::UNAUTHORIZED, "SIGNED_OUT")
+}
+fn connection_owner(c: &Connection) -> Option<&str> {
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        c.binding.owner.as_deref()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        let _ = c;
+        None
+    }
 }
 fn product_route(k: &str, value: &Value, expected: &str) -> bool {
     k == "x-hotel-product"
@@ -406,6 +419,7 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         disconnected,
         runs: Default::default(),
         network: Default::default(),
+        sync_keys: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
         automation: Default::default(),
         #[cfg(any(windows, target_os = "android"))]
@@ -1151,7 +1165,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 c.choices.close(scope);
                 return Ok(Json(json!({"closed":scope})).into_response());
             }
-            "cloudPrivacy" | "all" => c.choices.close(scope),
+            "cloudPrivacy" | "all" => {
+                c.choices.close(scope);
+                c.sync_keys.discard_all();
+            }
             _ => return Err(bad()),
         }
     }
@@ -1191,6 +1208,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             #[cfg(any(windows, target_os = "android"))]
             if remote.is_none() {
                 c.disconnected = true;
+                c.sync_keys.discard_all();
                 let mut local =
                     profiles::offline::dispatch(&c.binding, "check", check.clone()).await?;
                 c.runs
@@ -1207,6 +1225,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 let cleanup = invalidate_legal_login(c, response).await;
                 #[cfg(any(windows, target_os = "android"))]
                 c.binding.expire(&s.product).await?;
+                c.sync_keys.discard_all();
                 *lock = None;
                 #[cfg(any(windows, target_os = "android"))]
                 cleanup?;
@@ -1333,6 +1352,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     && c.binding.can_disconnect() =>
             {
                 c.disconnected = true;
+                c.sync_keys.discard_all();
                 if snapshot {
                     let cached = profiles::offline::record_cache::read(&c.binding, body["data"].clone(), None).await?;
                     return Ok(with_connection(true, Json(cached).into_response()));
@@ -1354,6 +1374,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         };
         #[cfg(any(windows, target_os = "android"))]
         c.binding.expire(&s.product).await?;
+        c.sync_keys.discard_all();
         *lock = None;
         #[cfg(any(windows, target_os = "android"))]
         cleanup?;
@@ -1434,6 +1455,14 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
             }
+            if from_server
+                && cmd == "revoke"
+                && (body["data"]["cap"] == "read" || device_runtime::closes_run(&body["data"]["cap"]))
+                && let Some(dream) = body["data"]["dream"].as_str()
+            {
+                let owner = connection_owner(c).map(str::to_owned);
+                c.sync_keys.discard_dream(&c.instance, owner.as_deref(), dream);
+            }
             #[cfg(any(windows, target_os = "android"))]
             if from_server && cmd == "revoke" && device_runtime::closes_run(&body["data"]["cap"]) {
                 let app = body["data"]["dream"].as_str()
@@ -1458,6 +1487,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     .transpose()?;
                 c.network.withdraw(app);
                 let dream = app.map(|id| id.to_string());
+                if let Some(id) = dream.as_deref() {
+                    let owner = connection_owner(c).map(str::to_owned);
+                    c.sync_keys.discard_dream(&c.instance, owner.as_deref(), id);
+                }
                 let tools = dream.as_deref().map(|id| c.automation.withdraw(id)).transpose();
                 #[cfg(windows)]
                 if let Some(id) = app {
@@ -1470,6 +1503,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 if app.is_none() {
                     c.automation = Default::default();
                     c.choices = Default::default();
+                    c.sync_keys.discard_all();
                     c.privacy = None;
                     c.visit = None;
                     #[cfg(windows)]
@@ -1509,6 +1543,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     {
         #[cfg(any(windows, target_os = "android"))]
         c.binding.expire(&s.product).await?;
+        c.sync_keys.discard_all();
         *lock = None;
         return Err(signed_out());
     }
@@ -1522,6 +1557,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     {
         // A callback selecting the wrong traveler cannot claim the saved profile.
         let _ = profiles::release(c, &s.product, false).await;
+        c.sync_keys.discard_all();
         *lock = None;
         return Err(e);
     }
@@ -1548,6 +1584,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 {
                     if e.0 == StatusCode::UNAUTHORIZED {
                         c.binding.expire(&s.product).await?;
+                        c.sync_keys.discard_all();
                         *lock = None;
                     }
                     return Err(e);
@@ -1576,6 +1613,14 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
             value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
         }
+        let owner = connection_owner(c).map(str::to_owned);
+        c.sync_keys.observe_rpc(
+            &c.instance,
+            owner.as_deref(),
+            cmd,
+            &body["data"],
+            &value,
+        );
         approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
     }
     Ok(with_connection(
@@ -1590,7 +1635,7 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
         let mut lock = s.connection.lock().await;
         check(&s, &h)?;
         let mut revoked = true;
-        if let Some(c) = lock.as_ref() {
+        if let Some(c) = lock.as_mut() {
             if c.binding.owner.is_some() {
                 c.binding.verify(&h)?
             }
@@ -1600,6 +1645,7 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
                 if reminders::clear(c,None).await.is_err(){eprintln!("system reminder cleanup unavailable")}
             }
             revoked = profiles::release(c, &s.product, true).await?;
+            c.sync_keys.discard_all();
         }
         let boot = lock
             .as_ref()
@@ -1610,13 +1656,15 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     }
     #[cfg(not(any(windows, target_os = "android")))]
     {
-        if let Some(c) = s.connection.lock().await.take()
-            && let Some(cookie) = c
+        if let Some(mut c) = s.connection.lock().await.take() {
+            c.sync_keys.discard_all();
+            if let Some(cookie) = c
                 .session
                 .or_else(|| c.staged.map(|v| v.session))
                 .or_else(|| c.pending.map(|v| v.credential))
-        {
-            let _ = revoke_cloud_session(&c.http, &c.entry, &c.routing, &cookie).await;
+            {
+                let _ = revoke_cloud_session(&c.http, &c.entry, &c.routing, &cookie).await;
+            }
         }
         Ok(Json(json!({"ok":true})))
     }
@@ -1916,6 +1964,7 @@ mod tests {
                 visit: None,
                 runs: Default::default(),
                 network: Default::default(),
+                sync_keys: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
                 automation: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]

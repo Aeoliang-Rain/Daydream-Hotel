@@ -44,11 +44,17 @@ fn correction_possible(old: &Value, new: &Value, baseline: &Value) -> bool {
 fn revision(v: &Value) -> u64 {
     v["privacy"]["revision"].as_u64().unwrap_or(0)
 }
+fn encryption_mode(v: &Value) -> &str {
+    v["encryption"]
+        .as_str()
+        .unwrap_or(if v["encrypted"] == true { "server" } else { "none" })
+}
 fn change(old: &Value, new: &Value, initial: &Value, active: bool, reviewed: bool) -> Res<bool> {
     let from = revision(old);
     let to = revision(new);
     if old["kind"] != new["kind"]
         || old["encrypted"] != new["encrypted"]
+        || encryption_mode(old) != encryption_mode(new)
         || to < from
         || (from > 0 && old["privacy"]["purpose"] != new["privacy"]["purpose"])
     {

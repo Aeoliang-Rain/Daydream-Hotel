@@ -1,10 +1,14 @@
 //! Native device identity belongs to the host, not the transient WebView origin.
 use super::*;
-use daydream_device::DeviceVault;
+use daydream_device::{
+    DeviceVault,
+    password_wrap::{PasswordWrapScope, UnlockGuard},
+};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -16,6 +20,36 @@ use crate::android::crypt;
 use dpapi::crypt;
 
 type Safe<T> = Result<T, ()>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustodyError {
+    Unavailable,
+    PasswordLocked { retry_after_secs: u64 },
+}
+
+impl From<()> for CustodyError {
+    fn from(_: ()) -> Self {
+        Self::Unavailable
+    }
+}
+
+fn map_custody_error(err: CustodyError) -> (StatusCode, Json<Value>) {
+    match err {
+        CustodyError::Unavailable => fail(StatusCode::CONFLICT, "DEVICE_UNAVAILABLE"),
+        CustodyError::PasswordLocked { retry_after_secs } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "PASSWORD_LOCKED",
+                "retryAfterSecs": retry_after_secs
+            })),
+        ),
+    }
+}
+
+const GUARD_MAGIC: &[u8; 8] = b"DDGRD001";
+const MAX_GUARD_ENTRIES: usize = 1024;
+const MAX_GUARD_JSON_BYTES: usize = 128 * 1024;
+const MAX_GUARD_FILE_BYTES: usize = 256 * 1024;
 pub(super) fn protect(label: &str, seal: bool, data: &[u8]) -> Safe<Zeroizing<Vec<u8>>> {
     crypt(label, seal, data)
 }
@@ -59,8 +93,124 @@ fn tag(channel: &str, entry: &str, instance: &str, user: &str) -> String {
         .collect()
 }
 
-fn create(path: &Path, label: &str, device: &DeviceVault) -> Safe<()> {
-    let bytes = crypt(label, true, &encode(device)?)?;
+fn guard_path(vault_path: &Path) -> PathBuf {
+    vault_path.with_extension("guard")
+}
+
+fn guard_scope_key(instance: &str, user: &str, scope_json: &str) -> String {
+    let material = json!(["ddh-unlock-guard-v1", instance, user, scope_json]).to_string();
+    ring::digest::digest(&ring::digest::SHA256, material.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn valid_scope_label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+}
+
+fn load_guard_map<F>(
+    path: &Path,
+    label: &str,
+    seal: &F,
+) -> Safe<BTreeMap<String, UnlockGuard>>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    let mut data = Vec::new();
+    match File::open(path) {
+        Ok(file) => {
+            file.take((MAX_GUARD_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(|_| ())?;
+            if data.len() > MAX_GUARD_FILE_BYTES {
+                return Err(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(_) => return Err(()),
+    }
+    if data.len() < GUARD_MAGIC.len() + 1 + 32 || !data.starts_with(GUARD_MAGIC) {
+        return Err(());
+    }
+    let (body, tag) = data.split_at(data.len() - 32);
+    let sealed = &body[GUARD_MAGIC.len()..];
+    let plain = seal(label, false, sealed)?;
+    let rest = plain.strip_prefix(GUARD_MAGIC).ok_or(())?;
+    let (mac_key, json_bytes) = rest.split_at_checked(32).ok_or(())?;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, mac_key);
+    ring::hmac::verify(&key, body, tag).map_err(|_| ())?;
+    if json_bytes.len() > MAX_GUARD_JSON_BYTES {
+        return Err(());
+    }
+    let guards: BTreeMap<String, UnlockGuard> =
+        serde_json::from_slice(json_bytes).map_err(|_| ())?;
+    if guards.len() > MAX_GUARD_ENTRIES
+        || !guards
+            .keys()
+            .all(|k| k.len() == 64 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err(());
+    }
+    Ok(guards)
+}
+
+fn save_guard_map<F>(
+    path: &Path,
+    label: &str,
+    guards: &BTreeMap<String, UnlockGuard>,
+    seal: &F,
+) -> Safe<()>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    if guards.len() > MAX_GUARD_ENTRIES {
+        return Err(());
+    }
+    let json_bytes = Zeroizing::new(serde_json::to_vec(guards).map_err(|_| ())?);
+    if json_bytes.len() > MAX_GUARD_JSON_BYTES {
+        return Err(());
+    }
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    SystemRandom::new().fill(mac_key.as_mut()).map_err(|_| ())?;
+    let mut plain = Zeroizing::new(Vec::with_capacity(
+        GUARD_MAGIC.len() + 32 + json_bytes.len(),
+    ));
+    plain.extend_from_slice(GUARD_MAGIC);
+    plain.extend_from_slice(mac_key.as_ref());
+    plain.extend_from_slice(&json_bytes);
+    let sealed = seal(label, true, &plain)?;
+    let mut out = Vec::with_capacity(GUARD_MAGIC.len() + sealed.len() + 32);
+    out.extend_from_slice(GUARD_MAGIC);
+    out.extend_from_slice(&sealed);
+    let tag = ring::hmac::sign(
+        &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, mac_key.as_ref()),
+        &out,
+    );
+    out.extend_from_slice(tag.as_ref());
+    if out.len() > MAX_GUARD_FILE_BYTES {
+        return Err(());
+    }
+    let tmp = path.with_extension(format!("guard-{}", Uuid::new_v4().simple()));
+    let mut file = File::create_new(&tmp).map_err(|_| ())?;
+    let result = (|| {
+        file.write_all(&out)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|_| ())
+}
+
+fn create_with<F>(path: &Path, label: &str, device: &DeviceVault, seal: &F) -> Safe<()>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    let bytes = seal(label, true, &encode(device)?)?;
     let tmp = path.with_extension(Uuid::new_v4().simple().to_string());
     let mut file = File::create_new(&tmp).map_err(|_| ())?;
     let result = (|| {
@@ -74,12 +224,38 @@ fn create(path: &Path, label: &str, device: &DeviceVault) -> Safe<()> {
     }
     result.map_err(|_| ())
 }
-fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Safe<Value> {
+
+fn local(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    v: &Value,
+) -> Result<Value, CustodyError> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CustodyError::Unavailable)?
+        .as_secs();
+    local_at(root, label, instance, user, v, now_unix, crypt)
+}
+
+fn local_at<F>(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    v: &Value,
+    now_unix: u64,
+    seal: F,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
     if label.len() != 64 || !label.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(());
+        return Err(CustodyError::Unavailable);
     }
-    let op = v["op"].as_str().ok_or(())?;
-    fs::create_dir_all(root).map_err(|_| ())?;
+    let op = v["op"].as_str().ok_or(CustodyError::Unavailable)?;
+    fs::create_dir_all(root).map_err(|_| CustodyError::Unavailable)?;
     let path = root.join(label);
     let guard = OpenOptions::new()
         .create(true)
@@ -87,63 +263,69 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
         .read(true)
         .write(true)
         .open(path.with_extension("lock"))
-        .map_err(|_| ())?;
-    guard.try_lock().map_err(|_| ())?;
+        .map_err(|_| CustodyError::Unavailable)?;
+    guard.try_lock().map_err(|_| CustodyError::Unavailable)?;
     let mut vault = match File::open(&path) {
         Ok(file) => {
             let mut data = Vec::new();
             file.take(5 * 1024 * 1024 + 1)
                 .read_to_end(&mut data)
-                .map_err(|_| ())?;
+                .map_err(|_| CustodyError::Unavailable)?;
             if data.len() > 5 * 1024 * 1024 {
-                return Err(());
+                return Err(CustodyError::Unavailable);
             }
-            decode(&crypt(label, false, &data)?)?
+            decode(&seal(label, false, &data)?)?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && op == "status" => {
             return Ok(Value::Null);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && op == "create" => {
-            let identity =
-                DeviceVault::new(instance, user, &Uuid::new_v4().to_string()).map_err(|_| ())?;
-            create(&path, label, &identity)?;
+            let identity = DeviceVault::new(instance, user, &Uuid::new_v4().to_string())
+                .map_err(|_| CustodyError::Unavailable)?;
+            create_with(&path, label, &identity, &seal)?;
             identity
         }
-        _ => return Err(()),
+        _ => return Err(CustodyError::Unavailable),
     };
-    let identity: Value =
-        serde_json::from_str(&vault.public_identity().map_err(|_| ())?).map_err(|_| ())?;
+    let identity: Value = serde_json::from_str(
+        &vault
+            .public_identity()
+            .map_err(|_| CustodyError::Unavailable)?,
+    )
+    .map_err(|_| CustodyError::Unavailable)?;
     if identity["instanceId"] != instance || identity["userId"] != user {
-        return Err(());
+        return Err(CustodyError::Unavailable);
     }
     if matches!(op, "status" | "create") {
         return Ok(json!({"generation":identity["deviceId"],"device":identity}));
     }
     if v["generation"] != identity["deviceId"] {
-        return Err(());
+        return Err(CustodyError::Unavailable);
     }
     let args = &v["args"];
     let text = |name: &str| args[name].as_str().ok_or(());
     let ctx = || args["context"].to_string();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| ())?
-        .as_secs() as i64;
+    let now = i64::try_from(now_unix).map_err(|_| CustodyError::Unavailable)?;
     fn parse(wire: Result<String, daydream_device::Error>) -> Safe<Value> {
         serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())
     }
     if is_mls_or_password_op(op) {
         if !args.is_object() || args["deviceId"] != identity["deviceId"] {
-            return Err(());
+            return Err(CustodyError::Unavailable);
+        }
+        if op == "passwordUnwrapKey" {
+            return perform_password_unwrap(
+                &vault, &path, label, instance, user, args, now_unix, &seal,
+            );
         }
         let pending = perform_mls_or_password(&mut vault, op, args)?;
         // Persist the updated MLS/vault state atomically before releasing any output or secret.
-        create(&path, label, &vault)?;
-        return pending.into_value();
+        create_with(&path, label, &vault, &seal)?;
+        return Ok(pending.into_value()?);
     }
     let result = match op {
         "attest" => {
-            return vault
+            return Ok(vault
                 .attest(
                     &args["challenge"].to_string(),
                     text("action")?,
@@ -151,37 +333,37 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
                     now,
                 )
                 .map(Value::String)
-                .map_err(|_| ());
+                .map_err(|_| ())?);
         }
         "permit" => {
-            return vault
+            return Ok(vault
                 .permit(
                     &args["challenge"].to_string(),
                     &args["approved"].to_string(),
                     now,
                 )
                 .map(Value::String)
-                .map_err(|_| ());
+                .map_err(|_| ())?);
         }
         "storageSeal" => {
-            return parse(vault.storage_seal(
+            return Ok(parse(vault.storage_seal(
                 &ctx(),
                 &args["targets"].to_string(),
                 text("text")?.to_owned(),
-            ));
+            ))?);
         }
         "storageOpen" => {
-            return vault
+            return Ok(vault
                 .storage_open(&ctx(), &args["delivery"].to_string())
                 .map(Value::String)
-                .map_err(|_| ());
+                .map_err(|_| ())?);
         }
         "storageShare" => {
-            return parse(vault.storage_share(
+            return Ok(parse(vault.storage_share(
                 &ctx(),
                 &args["delivery"].to_string(),
                 &args["targets"].to_string(),
-            ));
+            ))?);
         }
         "issue" => parse(vault.issue(now))?,
         "prepare" => parse(vault.prepare(
@@ -192,7 +374,7 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
             now,
             args["file"].as_str().map(str::to_owned),
         ))?,
-        "delivery" => return parse(vault.delivery(&ctx(), text("messageId")?, false)),
+        "delivery" => return Ok(parse(vault.delivery(&ctx(), text("messageId")?, false))?),
         "settle" => {
             vault
                 .delivery(&ctx(), text("messageId")?, true)
@@ -210,16 +392,93 @@ fn local(root: &Path, label: &str, instance: &str, user: &str, v: &Value) -> Saf
                 .map_err(|_| ())?,
         ),
         "clear" => {
-            fs::remove_file(path).map_err(|_| ())?;
+            fs::remove_file(&path).map_err(|_| ())?;
+            match fs::remove_file(guard_path(&path)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(CustodyError::Unavailable),
+            }
             #[cfg(target_os = "android")]
             crate::android::erase(label)?;
             return Ok(Value::Null);
         }
-        _ => return Err(()),
+        _ => return Err(CustodyError::Unavailable),
     };
     // Advance the ratchet, consumed keys and durable outbox in a single replacement.
-    create(&path, label, &vault)?;
+    create_with(&path, label, &vault, &seal)?;
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_password_unwrap<F>(
+    vault: &DeviceVault,
+    vault_path: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    args: &Value,
+    now_unix: u64,
+    seal: &F,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    if !args["wrapped"].is_object() || !args["scope"].is_object() {
+        return Err(CustodyError::Unavailable);
+    }
+    let parsed_scope: PasswordWrapScope =
+        serde_json::from_value(args["scope"].clone()).map_err(|_| CustodyError::Unavailable)?;
+    if parsed_scope.instance_id != instance
+        || parsed_scope.user_id != user
+        || !valid_scope_label(&parsed_scope.dream_id)
+        || !valid_scope_label(&parsed_scope.resource_id)
+        || parsed_scope.key_version == 0
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    let canonical_scope_json = serde_json::to_value(&parsed_scope)
+        .map_err(|_| CustodyError::Unavailable)?
+        .to_string();
+    let key = guard_scope_key(instance, user, &canonical_scope_json);
+    let guard_file = guard_path(vault_path);
+    // Fail closed if the guard file exists but is unreadable or tampered.
+    let mut guards = load_guard_map(&guard_file, label, seal)?;
+    if let Some(existing) = guards.get(&key)
+        && existing.check_allowed(now_unix).is_err()
+    {
+        return Err(CustodyError::PasswordLocked {
+            retry_after_secs: existing.locked_until_unix.saturating_sub(now_unix),
+        });
+    }
+    let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
+    match vault.password_unwrap_key(
+        std::mem::take(&mut *password),
+        &args["wrapped"].to_string(),
+        &canonical_scope_json,
+    ) {
+        Ok(raw) => {
+            let unwrapped = Zeroizing::new(raw);
+            if let Some(entry) = guards.get_mut(&key)
+                && (entry.consecutive_failures != 0 || entry.locked_until_unix != 0)
+            {
+                entry.record_success();
+                save_guard_map(&guard_file, label, &guards, seal)?;
+            }
+            Ok(PendingOutput::SecretBytes(unwrapped).into_value()?)
+        }
+        Err(_) => {
+            if !guards.contains_key(&key) && guards.len() >= MAX_GUARD_ENTRIES {
+                guards.retain(|_, g| g.consecutive_failures > 0 || g.locked_until_unix > now_unix);
+                if guards.len() >= MAX_GUARD_ENTRIES {
+                    return Err(CustodyError::Unavailable);
+                }
+            }
+            let entry = guards.entry(key).or_default();
+            let _ = entry.record_failure(now_unix);
+            save_guard_map(&guard_file, label, &guards, seal)?;
+            Err(CustodyError::Unavailable)
+        }
+    }
 }
 
 const MAX_SAFE_EPOCH: u64 = 9_007_199_254_740_991;
@@ -406,22 +665,6 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
                 &args["scope"].to_string(),
             ))
         }
-        "passwordUnwrapKey" => {
-            if !args["wrapped"].is_object() || !args["scope"].is_object() {
-                return Err(());
-            }
-            let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
-            let unwrapped = Zeroizing::new(
-                vault
-                    .password_unwrap_key(
-                        std::mem::take(&mut *password),
-                        &args["wrapped"].to_string(),
-                        &args["scope"].to_string(),
-                    )
-                    .map_err(|_| ())?,
-            );
-            Ok(PendingOutput::SecretBytes(unwrapped))
-        }
         _ => Err(()),
     }
 }
@@ -525,9 +768,9 @@ pub(super) async fn handle(
     .await;
     drop(lock);
     result
-        .unwrap_or(Err(()))
+        .unwrap_or(Err(CustodyError::Unavailable))
         .map(Json)
-        .map_err(|_| fail(StatusCode::CONFLICT, "DEVICE_UNAVAILABLE"))
+        .map_err(map_custody_error)
 }
 
 // This ABI exists only in the isolated emulator artifact. Exercise the actual
@@ -539,7 +782,7 @@ pub(super) fn emulator_check() -> Safe<()> {
     let label = tag("emulator", "https://test.invalid", &i, &u);
     let root = directory()?.join(format!("self-test-{i}"));
     fs::create_dir_all(&root).map_err(|_| ())?;
-    let invoke = |v| local(&root, &label, &i, &u, &v);
+    let invoke = |v| local(&root, &label, &i, &u, &v).map_err(|_| ());
     let path = root.join(&label);
     let result = (|| {
         let me = invoke(json!({"op":"create"}))?;
@@ -574,6 +817,7 @@ pub(super) fn emulator_check() -> Safe<()> {
     if result.is_err() {
         let _ = crate::android::erase(&label);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(guard_path(&path));
     }
     let _ = fs::remove_file(path.with_extension("lock"));
     let _ = fs::remove_dir(&root);
@@ -925,6 +1169,214 @@ mod tests {
             }))
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unlock_guard_store_backoff_thresholds_restart_and_tamper_checks() {
+        let root = std::env::temp_dir().join(format!("device-guard-store-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("stable", "https://example.invalid", &instance, &user);
+        let other_label = tag("preview", "https://example.invalid", &instance, &user);
+        let gpath = guard_path(&root.join(&label));
+        let scope_json = json!({
+            "instanceId": instance,
+            "userId": user,
+            "dreamId": Uuid::new_v4().to_string(),
+            "resourceId": "diary",
+            "keyVersion": 1
+        })
+        .to_string();
+        let key = guard_scope_key(&instance, &user, &scope_json);
+
+        // Injectable deterministic XOR-with-label-hash seam to verify pure persistence logic,
+        // followed by real DPAPI verification below.
+        let mock_seal = |lbl: &str, _seal: bool, data: &[u8]| -> Safe<Zeroizing<Vec<u8>>> {
+            let mask = ring::digest::digest(&ring::digest::SHA256, lbl.as_bytes());
+            let mut out = Zeroizing::new(Vec::with_capacity(data.len()));
+            for (i, &b) in data.iter().enumerate() {
+                out.push(b ^ mask.as_ref()[i % 32]);
+            }
+            Ok(out)
+        };
+
+        // Missing guard file -> treated as empty map.
+        assert!(load_guard_map(&gpath, &label, &mock_seal).unwrap().is_empty());
+
+        // Exercise all backoff thresholds: 1..=2 => 0s, 3 => 5s, 4 => 15s, 5 => 60s,
+        // 6..=9 => 300s, 10 => 900s, persisting and reloading across simulated restarts.
+        let expected_delays = [0u64, 0, 5, 15, 60, 300, 300, 300, 300, 900];
+        let mut now = 10_000u64;
+        for (idx, &expected_delay) in expected_delays.iter().enumerate() {
+            let mut map = load_guard_map(&gpath, &label, &mock_seal).unwrap();
+            let entry = map.entry(key.clone()).or_default();
+            assert!(entry.check_allowed(now).is_ok());
+            let delay = entry.record_failure(now);
+            assert_eq!(delay, expected_delay, "failure #{}", idx + 1);
+            save_guard_map(&gpath, &label, &map, &mock_seal).unwrap();
+
+            // Simulate process restart by reloading from disk.
+            let reloaded = load_guard_map(&gpath, &label, &mock_seal).unwrap();
+            let persisted = reloaded.get(&key).unwrap();
+            assert_eq!(persisted.consecutive_failures, (idx + 1) as u32);
+            assert_eq!(persisted.locked_until_unix, now + expected_delay);
+            if expected_delay > 0 {
+                assert!(persisted.check_allowed(now + expected_delay - 1).is_err());
+                assert!(persisted.check_allowed(now + expected_delay).is_ok());
+            }
+            now += expected_delay.max(1);
+        }
+
+        // Verify 10th failure specifically persisted 900s lockout and resets on success after expiry.
+        let mut reloaded = load_guard_map(&gpath, &label, &mock_seal).unwrap();
+        let persisted = reloaded.get_mut(&key).unwrap();
+        assert_eq!(persisted.consecutive_failures, 10);
+        let unlock_at = persisted.locked_until_unix;
+        assert!(persisted.check_allowed(unlock_at - 1).is_err());
+        assert!(persisted.check_allowed(unlock_at).is_ok());
+        persisted.record_success();
+        save_guard_map(&gpath, &label, &reloaded, &mock_seal).unwrap();
+        let after_reset = load_guard_map(&gpath, &label, &mock_seal).unwrap();
+        assert_eq!(after_reset.get(&key).unwrap(), &UnlockGuard::default());
+
+        // Real DPAPI seal/unseal + tamper fail-closed suite.
+        let mut dpapi_map = BTreeMap::new();
+        let mut g = UnlockGuard::default();
+        g.record_failure(5000);
+        g.record_failure(5001);
+        assert_eq!(g.record_failure(5002), 5);
+        dpapi_map.insert(key.clone(), g.clone());
+        save_guard_map(&gpath, &label, &dpapi_map, &crypt).unwrap();
+
+        let raw = fs::read(&gpath).unwrap();
+        assert!(raw.starts_with(GUARD_MAGIC));
+        assert!(!raw.windows(key.len()).any(|w| w == key.as_bytes()));
+        assert_eq!(load_guard_map(&gpath, &label, &crypt).unwrap().get(&key), Some(&g));
+
+        // Wrong label fails closed.
+        assert!(load_guard_map(&gpath, &other_label, &crypt).is_err());
+
+        // Bit flips in magic, sealed body, and HMAC tag all fail closed.
+        for pos in [0, GUARD_MAGIC.len(), raw.len() / 2, raw.len() - 1] {
+            let mut tampered = raw.clone();
+            tampered[pos] ^= 0x01;
+            fs::write(&gpath, &tampered).unwrap();
+            assert!(
+                load_guard_map(&gpath, &label, &crypt).is_err(),
+                "bit flip at {pos} must fail closed"
+            );
+        }
+
+        // Truncated, empty, and oversized guard files all fail closed.
+        fs::write(&gpath, &raw[..raw.len() - 5]).unwrap();
+        assert!(load_guard_map(&gpath, &label, &crypt).is_err());
+        fs::write(&gpath, b"").unwrap();
+        assert!(load_guard_map(&gpath, &label, &crypt).is_err());
+        fs::write(&gpath, vec![0u8; MAX_GUARD_FILE_BYTES + 1]).unwrap();
+        assert!(load_guard_map(&gpath, &label, &crypt).is_err());
+
+        // Unreadable guard path (directory instead of file) fails closed.
+        fs::remove_file(&gpath).unwrap();
+        fs::create_dir(&gpath).unwrap();
+        assert!(load_guard_map(&gpath, &label, &crypt).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn password_unwrap_lockout_persists_across_restarts_and_fails_closed_on_tamper() {
+        let root = std::env::temp_dir().join(format!("device-pwd-lockout-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("stable", "https://example.invalid", &instance, &user);
+        let call_at = |now_unix: u64, v: Value| local_at(&root, &label, &instance, &user, &v, now_unix, crypt);
+
+        let state = call_at(1000, json!({"op":"create"})).unwrap();
+        let generation = state["generation"].as_str().unwrap().to_owned();
+        let data_key: Vec<u8> = (10u8..42).collect();
+        let scope = json!({
+            "instanceId": instance,
+            "userId": user,
+            "dreamId": Uuid::new_v4().to_string(),
+            "resourceId": "vault-diary",
+            "keyVersion": 1
+        });
+        let wrapped = call_at(
+            1000,
+            json!({
+                "op": "passwordWrapKey",
+                "generation": generation,
+                "args": {
+                    "deviceId": generation,
+                    "password": b"correct-secret-passphrase".to_vec(),
+                    "dataKey": data_key,
+                    "scope": scope
+                }
+            }),
+        )
+        .unwrap();
+
+        let unwrap_req = |pw: &[u8]| {
+            json!({
+                "op": "passwordUnwrapKey",
+                "generation": generation,
+                "args": {
+                    "deviceId": generation,
+                    "password": pw.to_vec(),
+                    "wrapped": wrapped,
+                    "scope": scope
+                }
+            })
+        };
+
+        // 3 consecutive wrong passwords trigger 5s persistent lockout.
+        for t in [1000u64, 1001, 1002] {
+            assert_eq!(
+                call_at(t, unwrap_req(b"wrong-password")).unwrap_err(),
+                CustodyError::Unavailable
+            );
+        }
+
+        // Simulated process restart: fresh local_at call reloads vault + .guard from disk.
+        // Even the CORRECT password is rejected during the 5s lockout window (until t = 1007).
+        let locked_err = call_at(1006, unwrap_req(b"correct-secret-passphrase")).unwrap_err();
+        assert_eq!(
+            locked_err,
+            CustodyError::PasswordLocked {
+                retry_after_secs: 1
+            }
+        );
+        let (status, Json(body)) = map_custody_error(locked_err);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"], "PASSWORD_LOCKED");
+        assert_eq!(body["retryAfterSecs"], 1);
+
+        // After lockout expires (t = 1007), correct password succeeds and resets counter on disk.
+        let recovered = call_at(1007, unwrap_req(b"correct-secret-passphrase")).unwrap();
+        let got: Vec<u8> = serde_json::from_value(recovered).unwrap();
+        assert_eq!(got, data_key);
+
+        let gpath = guard_path(&root.join(&label));
+        let persisted = load_guard_map(&gpath, &label, &crypt).unwrap();
+        let scope_key = guard_scope_key(&instance, &user, &scope.to_string());
+        assert_eq!(persisted.get(&scope_key), Some(&UnlockGuard::default()));
+
+        // Swapping the vault file over the .guard file fails closed even for the correct password.
+        let vault_bytes = fs::read(root.join(&label)).unwrap();
+        fs::write(&gpath, &vault_bytes).unwrap();
+        assert_eq!(
+            call_at(1010, unwrap_req(b"correct-secret-passphrase")).unwrap_err(),
+            CustodyError::Unavailable
+        );
+
+        // Clearing the device removes both the vault file and the sibling .guard file.
+        call_at(1011, json!({"op":"clear","generation":generation})).unwrap();
+        assert!(!root.join(&label).exists());
+        assert!(!gpath.exists());
 
         let _ = fs::remove_dir_all(root);
     }

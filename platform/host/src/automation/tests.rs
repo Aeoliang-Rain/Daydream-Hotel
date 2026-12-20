@@ -167,6 +167,7 @@ async fn serve_package(package: Value) -> RunningHost {
         visit: None,
         runs,
         network: Default::default(),
+        sync_keys: Default::default(),
         automation: Default::default(),
         binding,
         #[cfg(windows)]

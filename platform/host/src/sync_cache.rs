@@ -1,0 +1,711 @@
+//! In-memory cache for per-privacy-object auto-sync keys (`V28` / `S3.12`).
+//!
+//! Lifetime guarantees:
+//! - `Once`: never retained across calls; evicted on arrival or immediately returned as
+//!   `Zeroizing<[u8; 32]>` for one-shot consumption and zeroized on drop.
+//! - `Running`: bound to an exact active `run_id`; evicted and zeroized on `discard_run`,
+//!   `discard_object`, `discard_dream`, `discard_all`, or cache drop.
+//! - `Remember`: retained across runs for the exact `(instance, user, dream, local_digest,
+//!   object_id, version)`; evicted and zeroized on `discard_object`, `local_digest` change,
+//!   version rotation, `discard_dream`, `discard_all`, or cache drop.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use daydream_device::sync_cipher::SyncObjectKey;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+const MAX_SYNC_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncKeyMode {
+    Once,
+    Running,
+    Remember,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SyncKeyScope {
+    pub instance: String,
+    pub user: String,
+    pub dream: String,
+    pub local_digest: String,
+    pub object_id: String,
+}
+
+impl SyncKeyScope {
+    pub fn new(
+        instance: impl Into<String>,
+        user: impl Into<String>,
+        dream: impl Into<String>,
+        local_digest: impl Into<String>,
+        object_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            instance: instance.into(),
+            user: user.into(),
+            dream: dream.into(),
+            local_digest: local_digest.into(),
+            object_id: object_id.into(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        valid_field(&self.instance)
+            && valid_field(&self.user)
+            && valid_field(&self.dream)
+            && valid_field(&self.local_digest)
+            && valid_field(&self.object_id)
+    }
+
+    fn same_object(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.user == other.user
+            && self.dream == other.dream
+            && self.object_id == other.object_id
+    }
+}
+
+fn valid_field(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+}
+
+struct CachedSyncKey {
+    version: u64,
+    mode: SyncKeyMode,
+    run_id: Option<String>,
+    seq: u64,
+    key: Zeroizing<[u8; 32]>,
+}
+
+#[derive(Default)]
+pub struct SyncKeyCache {
+    entries: BTreeMap<SyncKeyScope, CachedSyncKey>,
+    seq: u64,
+}
+
+impl std::fmt::Debug for SyncKeyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncKeyCache")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Drop for SyncKeyCache {
+    fn drop(&mut self) {
+        self.discard_all();
+    }
+}
+
+impl SyncKeyCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Inserts or consumes a 32-byte sync key according to `mode`.
+    ///
+    /// - Rejects invalid scopes, `version == 0`, missing/empty `run_id` for `Running`,
+    ///   and version downgrades (`version < existing.version` for the same object).
+    /// - Evicts and zeroizes any prior entry for the same `(instance, user, dream, object_id)`
+    ///   (handling version bumps, `local_digest` upgrades, and mode changes).
+    /// - `SyncKeyMode::Once` is never retained; returns `Some(key)` for immediate one-time use.
+    pub fn put(
+        &mut self,
+        scope: SyncKeyScope,
+        version: u64,
+        mode: SyncKeyMode,
+        run_id: Option<&str>,
+        key: Zeroizing<[u8; 32]>,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        if !scope.is_valid() || version == 0 {
+            return None;
+        }
+        let bound_run = match mode {
+            SyncKeyMode::Running => {
+                let run = run_id.filter(|r| valid_field(r))?;
+                Some(run.to_owned())
+            }
+            SyncKeyMode::Once | SyncKeyMode::Remember => None,
+        };
+        // Reject version downgrades for the same privacy object.
+        if self
+            .entries
+            .iter()
+            .any(|(existing_scope, entry)| existing_scope.same_object(&scope) && entry.version > version)
+        {
+            return None;
+        }
+        // Evict any prior key for this object (old version, old local_digest, or replaced mode).
+        self.entries
+            .retain(|existing_scope, _| !existing_scope.same_object(&scope));
+        if mode == SyncKeyMode::Once {
+            return Some(key);
+        }
+        if self.entries.len() >= MAX_SYNC_CACHE_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let stored = Zeroizing::new(*key);
+        self.entries.insert(
+            scope,
+            CachedSyncKey {
+                version,
+                mode,
+                run_id: bound_run,
+                seq: self.seq,
+                key: stored,
+            },
+        );
+        Some(key)
+    }
+
+    /// Consumes a `Once` sync key without retaining it in the cache.
+    pub fn consume_once(
+        &mut self,
+        scope: &SyncKeyScope,
+        version: u64,
+        key: Zeroizing<[u8; 32]>,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        self.put(scope.clone(), version, SyncKeyMode::Once, None, key)
+    }
+
+    /// Retrieves a cached sync key ONLY when `(instance, user, dream, local_digest, object_id)`
+    /// and `version` match exactly (and `run_id` matches for `Running` keys).
+    pub fn get(
+        &self,
+        scope: &SyncKeyScope,
+        version: u64,
+        run_id: Option<&str>,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        if version == 0 {
+            return None;
+        }
+        let entry = self.entries.get(scope)?;
+        if entry.version != version {
+            return None;
+        }
+        match entry.mode {
+            SyncKeyMode::Once => None,
+            SyncKeyMode::Running => {
+                if run_id.is_some() && entry.run_id.as_deref() == run_id {
+                    Some(Zeroizing::new(*entry.key))
+                } else {
+                    None
+                }
+            }
+            SyncKeyMode::Remember => Some(Zeroizing::new(*entry.key)),
+        }
+    }
+
+    /// Convenience helper returning a `SyncObjectKey` bound to `(object_id, version)`.
+    pub fn get_object_key(
+        &self,
+        scope: &SyncKeyScope,
+        version: u64,
+        run_id: Option<&str>,
+    ) -> Option<SyncObjectKey> {
+        let raw = self.get(scope, version, run_id)?;
+        SyncObjectKey::from_raw(&scope.object_id, version, *raw).ok()
+    }
+
+    /// Evicts and zeroizes all `Running` keys bound to `run_id`. `Remember` keys survive.
+    pub fn discard_run(&mut self, run_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            !(entry.mode == SyncKeyMode::Running && entry.run_id.as_deref() == Some(run_id))
+        });
+        before - self.entries.len()
+    }
+
+    /// Evicts and zeroizes all keys for the given `(instance, user, dream, object_id)` across
+    /// every `local_digest`, `mode`, `run_id`, and `version`.
+    pub fn discard_object(
+        &mut self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        object_id: &str,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|scope, _| {
+            !(scope.instance == instance
+                && scope.user == user
+                && scope.dream == dream
+                && scope.object_id == object_id)
+        });
+        before - self.entries.len()
+    }
+
+    /// Evicts and zeroizes all keys matching `(instance, optional user, object_id)`, used when
+    /// `forgetPrivacy` identifies the privacy object by UUID without repeating `dream`.
+    pub fn discard_object_id(
+        &mut self,
+        instance: &str,
+        user: Option<&str>,
+        object_id: &str,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|scope, _| {
+            !(scope.instance == instance
+                && scope.object_id == object_id
+                && user.is_none_or(|u| scope.user == u))
+        });
+        before - self.entries.len()
+    }
+
+    /// Evicts and zeroizes all keys belonging to a revoked or withdrawn dream.
+    pub fn discard_dream(&mut self, instance: &str, user: Option<&str>, dream: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|scope, _| {
+            !(scope.instance == instance
+                && scope.dream == dream
+                && user.is_none_or(|u| scope.user == u))
+        });
+        before - self.entries.len()
+    }
+
+    /// Evicts and zeroizes every cached sync key (logout, disconnect, account switch, drop).
+    pub fn discard_all(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
+    /// Processes host RPC traffic for `endPrivacyRun`, `forgetPrivacy` (`discardSyncKey`),
+    /// and approved `privacyRead` responses carrying `syncKey`.
+    pub(crate) fn observe_rpc(
+        &mut self,
+        instance: &str,
+        user: Option<&str>,
+        cmd: &str,
+        data: &Value,
+        value: &Value,
+    ) {
+        if cmd == "endPrivacyRun" {
+            if let Some(run_id) = data["run"].as_str() {
+                self.discard_run(run_id);
+            }
+            return;
+        }
+        if cmd == "forgetPrivacy" || value["discardSyncKey"] == true {
+            if let Some(object_id) = value["objectId"]
+                .as_str()
+                .or_else(|| data["object"].as_str())
+            {
+                if let (Some(u), Some(dream)) = (user, data["dream"].as_str()) {
+                    self.discard_object(instance, u, dream, object_id);
+                } else {
+                    self.discard_object_id(instance, user, object_id);
+                }
+            } else {
+                self.discard_all();
+            }
+            return;
+        }
+        if cmd == "privacyRead"
+            && value["state"] == "approved"
+            && let Some(sk) = value.get("syncKey").filter(|v| v.is_object())
+        {
+            let Some(u) = user else { return };
+            let Some(dream) = data["dream"].as_str() else {
+                return;
+            };
+            let Some(local_digest) = sk["localDigest"]
+                .as_str()
+                .or_else(|| data["localDigest"].as_str())
+                .or_else(|| data["digest"].as_str())
+            else {
+                return;
+            };
+            let Some(object_id) = sk["objectId"]
+                .as_str()
+                .or_else(|| data["object"].as_str())
+                .or_else(|| data["resource"].as_str())
+            else {
+                return;
+            };
+            let Some(version) = sk["version"].as_u64().filter(|&v| v > 0) else {
+                return;
+            };
+            let Some(key_b64) = sk["keyB64"].as_str() else {
+                return;
+            };
+            let Some(key) = decode_sync_key_b64(key_b64) else {
+                return;
+            };
+            // Default fail-closed to `Once` when the server omits an explicit caching mode.
+            let mode = match sk["mode"].as_str() {
+                Some("running") => SyncKeyMode::Running,
+                Some("remember") => SyncKeyMode::Remember,
+                _ => SyncKeyMode::Once,
+            };
+            let run_id = data["run"].as_str();
+            let scope = SyncKeyScope::new(instance, u, dream, local_digest, object_id);
+            let _ = self.put(scope, version, mode, run_id, key);
+        }
+    }
+}
+
+fn decode_sync_key_b64(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
+    if raw.len() > 48 {
+        return None;
+    }
+    let mut buf = Zeroizing::new([0u8; 36]);
+    let n = STANDARD.decode_slice(raw, buf.as_mut()).ok()?;
+    if n != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&buf[..32]);
+    Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daydream_device::{
+        Error as DeviceError,
+        sync_cipher::{SyncItemScope, SyncObjectKey},
+    };
+    use serde_json::json;
+
+    fn sample_scope(object_id: &str, local_digest: &str) -> SyncKeyScope {
+        SyncKeyScope::new("inst-1", "user-1", "dream-1", local_digest, object_id)
+    }
+
+    #[test]
+    fn once_mode_is_never_retained_and_evicts_prior_entry() {
+        let mut cache = SyncKeyCache::new();
+        let scope = sample_scope("obj-diary", "digest-a");
+        let k1 = Zeroizing::new([0x11u8; 32]);
+
+        let consumed = cache
+            .consume_once(&scope, 1, Zeroizing::new(*k1))
+            .expect("once key should be returned for single-shot consumption");
+        assert_eq!(*consumed, *k1);
+        assert!(cache.is_empty());
+        assert!(cache.get(&scope, 1, None).is_none());
+        assert!(cache.get(&scope, 1, Some("run-1")).is_none());
+
+        // If a prior Remember key existed at v1 and a Once key arrives at v2, the stale v1 key is evicted.
+        assert!(cache
+            .put(scope.clone(), 1, SyncKeyMode::Remember, None, Zeroizing::new(*k1))
+            .is_some());
+        assert_eq!(cache.len(), 1);
+        let k2 = Zeroizing::new([0x22u8; 32]);
+        let consumed2 = cache
+            .put(scope.clone(), 2, SyncKeyMode::Once, Some("run-1"), Zeroizing::new(*k2))
+            .unwrap();
+        assert_eq!(*consumed2, *k2);
+        assert!(cache.is_empty());
+        assert!(cache.get(&scope, 1, None).is_none());
+        assert!(cache.get(&scope, 2, None).is_none());
+    }
+
+    #[test]
+    fn running_mode_is_bound_to_run_id_and_cleared_on_discard_run() {
+        let mut cache = SyncKeyCache::new();
+        let scope_a = sample_scope("obj-a", "digest-a");
+        let scope_b = sample_scope("obj-b", "digest-a");
+        let key_a = Zeroizing::new([0x33u8; 32]);
+        let key_b = Zeroizing::new([0x44u8; 32]);
+
+        // Running without a run_id is rejected.
+        assert!(cache
+            .put(scope_a.clone(), 1, SyncKeyMode::Running, None, Zeroizing::new(*key_a))
+            .is_none());
+        assert!(cache.is_empty());
+
+        assert!(cache
+            .put(
+                scope_a.clone(),
+                1,
+                SyncKeyMode::Running,
+                Some("run-1"),
+                Zeroizing::new(*key_a),
+            )
+            .is_some());
+        assert!(cache
+            .put(
+                scope_b.clone(),
+                1,
+                SyncKeyMode::Running,
+                Some("run-2"),
+                Zeroizing::new(*key_b),
+            )
+            .is_some());
+
+        // Exact run_id match succeeds; wrong/missing run_id fails closed.
+        assert_eq!(cache.get(&scope_a, 1, Some("run-1")).as_deref(), Some(&*key_a));
+        assert!(cache.get(&scope_a, 1, Some("run-2")).is_none());
+        assert!(cache.get(&scope_a, 1, None).is_none());
+
+        // discard_run evicts only run-1, leaving run-2 intact.
+        assert_eq!(cache.discard_run("run-1"), 1);
+        assert!(cache.get(&scope_a, 1, Some("run-1")).is_none());
+        assert_eq!(cache.get(&scope_b, 1, Some("run-2")).as_deref(), Some(&*key_b));
+        assert_eq!(cache.discard_run("run-2"), 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn remember_mode_survives_discard_run_and_clears_on_object_digest_version_and_all() {
+        let mut cache = SyncKeyCache::new();
+        let scope_v1 = sample_scope("obj-diary", "digest-1");
+        let scope_other_digest = sample_scope("obj-diary", "digest-2");
+        let scope_other_obj = sample_scope("obj-health", "digest-1");
+        let k1 = Zeroizing::new([0x55u8; 32]);
+        let k2 = Zeroizing::new([0x66u8; 32]);
+        let k_health = Zeroizing::new([0x77u8; 32]);
+
+        assert!(cache
+            .put(
+                scope_v1.clone(),
+                1,
+                SyncKeyMode::Remember,
+                Some("run-1"),
+                Zeroizing::new(*k1),
+            )
+            .is_some());
+        assert!(cache
+            .put(
+                scope_other_obj.clone(),
+                1,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*k_health),
+            )
+            .is_some());
+
+        // Remember survives discard_run across runs.
+        assert_eq!(cache.discard_run("run-1"), 0);
+        assert_eq!(cache.get(&scope_v1, 1, Some("run-99")).as_deref(), Some(&*k1));
+        assert_eq!(cache.get(&scope_v1, 1, None).as_deref(), Some(&*k1));
+
+        // Mismatched local_digest or version returns None (never falls back).
+        assert!(cache.get(&scope_other_digest, 1, None).is_none());
+        assert!(cache.get(&scope_v1, 2, None).is_none());
+
+        // Version bump evicts v1 and rejects downgrade back to v1.
+        assert!(cache
+            .put(
+                scope_v1.clone(),
+                2,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*k2),
+            )
+            .is_some());
+        assert!(cache.get(&scope_v1, 1, None).is_none());
+        assert_eq!(cache.get(&scope_v1, 2, None).as_deref(), Some(&*k2));
+        assert!(cache
+            .put(
+                scope_v1.clone(),
+                1,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*k1),
+            )
+            .is_none());
+        assert_eq!(cache.get(&scope_v1, 2, None).as_deref(), Some(&*k2));
+
+        // local_digest upgrade for the same object evicts the older digest's key.
+        let k3 = Zeroizing::new([0x88u8; 32]);
+        assert!(cache
+            .put(
+                scope_other_digest.clone(),
+                2,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*k3),
+            )
+            .is_some());
+        assert!(cache.get(&scope_v1, 2, None).is_none());
+        assert_eq!(cache.get(&scope_other_digest, 2, None).as_deref(), Some(&*k3));
+
+        // discard_object removes only obj-diary; obj-health remains until discard_all.
+        assert_eq!(cache.discard_object("inst-1", "user-1", "dream-1", "obj-diary"), 1);
+        assert!(cache.get(&scope_other_digest, 2, None).is_none());
+        assert_eq!(cache.get(&scope_other_obj, 1, None).as_deref(), Some(&*k_health));
+
+        assert_eq!(cache.discard_all(), 1);
+        assert!(cache.is_empty());
+        assert!(cache.get(&scope_other_obj, 1, None).is_none());
+    }
+
+    #[test]
+    fn sync_object_key_roundtrip_cross_object_isolation_and_post_rotation_rejection() {
+        let mut cache = SyncKeyCache::new();
+        let diary_v1 = SyncObjectKey::generate("obj-diary", 1).unwrap();
+        let health_v1 = SyncObjectKey::generate("obj-health", 1).unwrap();
+
+        let diary_scope = sample_scope("obj-diary", "digest-1");
+        let health_scope = sample_scope("obj-health", "digest-1");
+
+        cache
+            .put(
+                diary_scope.clone(),
+                diary_v1.key_version,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*diary_v1.as_bytes()),
+            )
+            .unwrap();
+        cache
+            .put(
+                health_scope.clone(),
+                health_v1.key_version,
+                SyncKeyMode::Running,
+                Some("run-1"),
+                Zeroizing::new(*health_v1.as_bytes()),
+            )
+            .unwrap();
+
+        let item_scope_v1 = SyncItemScope {
+            instance_id: "inst-1".into(),
+            user_id: "user-1".into(),
+            dream_id: "dream-1".into(),
+            object_id: "obj-diary".into(),
+            key_version: 1,
+            item_id: "note-1".into(),
+            revision: 1,
+        };
+        let packet_v1 = diary_v1
+            .seal_item(item_scope_v1.clone(), b"private diary entry")
+            .unwrap();
+
+        // Cached diary key decrypts diary packet.
+        let cached_diary_v1 = cache.get_object_key(&diary_scope, 1, None).unwrap();
+        assert_eq!(&*cached_diary_v1.open_item(&packet_v1).unwrap(), b"private diary entry");
+
+        // Cached health key CANNOT decrypt diary packet (cross-object isolation).
+        let cached_health_v1 = cache
+            .get_object_key(&health_scope, 1, Some("run-1"))
+            .unwrap();
+        assert_eq!(
+            cached_health_v1.open_item(&packet_v1).unwrap_err(),
+            DeviceError::Untrusted
+        );
+
+        // Revocation rotates diary key to v2 and discards v1 from cache.
+        let diary_v2 = diary_v1.rotate().unwrap();
+        let mut item_scope_v2 = item_scope_v1;
+        item_scope_v2.key_version = 2;
+        item_scope_v2.revision = 2;
+        let packet_v2 = diary_v2
+            .seal_item(item_scope_v2, b"post-rotation entry")
+            .unwrap();
+
+        // Stale v1 key fails to open post-rotation v2 packet.
+        assert_eq!(
+            cached_diary_v1.open_item(&packet_v2).unwrap_err(),
+            DeviceError::Untrusted
+        );
+
+        // Server discard + v2 release evicts v1 from cache and serves v2 cleanly.
+        assert_eq!(cache.discard_object("inst-1", "user-1", "dream-1", "obj-diary"), 1);
+        assert!(cache.get_object_key(&diary_scope, 1, None).is_none());
+
+        cache
+            .put(
+                diary_scope.clone(),
+                diary_v2.key_version,
+                SyncKeyMode::Remember,
+                None,
+                Zeroizing::new(*diary_v2.as_bytes()),
+            )
+            .unwrap();
+        assert!(cache.get_object_key(&diary_scope, 1, None).is_none());
+        let cached_diary_v2 = cache.get_object_key(&diary_scope, 2, None).unwrap();
+        assert_eq!(
+            &*cached_diary_v2.open_item(&packet_v2).unwrap(),
+            b"post-rotation entry"
+        );
+    }
+
+    #[test]
+    fn observe_rpc_hooks_privacy_read_end_run_and_forget_privacy() {
+        let mut cache = SyncKeyCache::new();
+        let k_running = [0xA1u8; 32];
+        let k_remember = [0xB2u8; 32];
+        let k_once = [0xC3u8; 32];
+
+        // 1. privacyRead with omitted mode defaults fail-closed to Once (never retained).
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "privacyRead",
+            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-once"}),
+            &json!({
+                "state":"approved",
+                "value":{},
+                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_once),"objectId":"obj-once"}
+            }),
+        );
+        assert!(cache.is_empty());
+
+        // 2. privacyRead with running mode is cached for run-1 and cleared on endPrivacyRun.
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "privacyRead",
+            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-run"}),
+            &json!({
+                "state":"approved",
+                "value":{},
+                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_running),"objectId":"obj-run","mode":"running"}
+            }),
+        );
+        // 3. privacyRead with remember mode survives endPrivacyRun and is evicted on forgetPrivacy.
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "privacyRead",
+            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-rem"}),
+            &json!({
+                "state":"approved",
+                "value":{},
+                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_remember),"objectId":"obj-rem","mode":"remember"}
+            }),
+        );
+        let run_scope = SyncKeyScope::new("inst-1", "user-1", "d1", "dig-1", "obj-run");
+        let rem_scope = SyncKeyScope::new("inst-1", "user-1", "d1", "dig-1", "obj-rem");
+        assert_eq!(cache.get(&run_scope, 1, Some("run-1")).as_deref(), Some(&k_running));
+        assert_eq!(cache.get(&rem_scope, 1, Some("run-1")).as_deref(), Some(&k_remember));
+
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "endPrivacyRun",
+            &json!({"dream":"d1","run":"run-1"}),
+            &json!({"closed":true}),
+        );
+        assert!(cache.get(&run_scope, 1, Some("run-1")).is_none());
+        assert_eq!(cache.get(&rem_scope, 1, None).as_deref(), Some(&k_remember));
+
+        // forgetPrivacy carries only {"object": "..."} and server returns {"discardSyncKey": true}.
+        cache.observe_rpc(
+            "inst-1",
+            Some("user-1"),
+            "forgetPrivacy",
+            &json!({"object":"obj-rem"}),
+            &json!({"cleared":true,"discardSyncKey":true,"syncKeyVersion":2}),
+        );
+        assert!(cache.get(&rem_scope, 1, None).is_none());
+        assert!(cache.is_empty());
+    }
+}

@@ -29,6 +29,9 @@ pub(crate) fn validate(value: &Value, private: bool) -> Res<()> {
 // Data shape and privacy classification may not be silently reinterpreted
 // across compatible editions. Queries have a separate name/version lock.
 fn contract(db: &Value) -> Res<(String, Schema)> {
+    if db["encryption"] == "server_password_wrapped" {
+        return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
+    }
     if db["kind"] != "database" || db["location"] != "cloud" || db["encrypted"] != false {
         return Err(BAD);
     }

@@ -98,6 +98,11 @@ fn daily_cannot_retarget_other_databases_or_read_private_records() {
     let mut private_ledger = manifest.clone();
     private_ledger["resources"][0]["classification"] = json!("private");
     assert_eq!(validate(&private_ledger).unwrap_err().1, "INVALID_FUNCTION");
+    let mut wrapped = manifest.clone();
+    wrapped["resources"][0]["encrypted"] = json!(true);
+    wrapped["resources"][0]["encryption"] = json!("server_password_wrapped");
+    let err = validate(&wrapped).unwrap_err();
+    assert_eq!((err.0, err.1), (403, "PASSWORD_WRAPPED_UNREADABLE"));
     // A legitimate function declaration cannot be edited by its caller.
     for key in ["resource", "table", "readers", "owner", "record"] {
         let input = json!({"source":"main","name":"points.claim","actionVersion":1,

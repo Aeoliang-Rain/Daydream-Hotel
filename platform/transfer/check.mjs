@@ -673,11 +673,22 @@ async function gateway(env, id, disable = false, operation = null) {
       console.log("Windows OpenSSH tunnel, wrong key denied, reconnect, receipt OK", action);
       return receipt.summary;
     }
+    const parseJsonSafe = async (res) => {
+      const text = await res.text();
+      if (!text.trim()) {
+        return { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE", status: res.status };
+      }
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE", status: res.status };
+      }
+    };
     if (operation) {
       const query = async () => {
         const response = await request("/v1/status");
         assert.equal(response.status, 200);
-        return response.json();
+        return parseJsonSafe(response);
       };
       const before = await query();
       assert.equal(before.phase, "waiting");
@@ -688,7 +699,7 @@ async function gateway(env, id, disable = false, operation = null) {
       if (action === "restore") {
         const raw = readFileSync(join(archive, "index.json"));
         const send = () => request(index, "PUT", uuid(), raw);
-        const incoming = (await (await send()).json()).received;
+        const incoming = (await parseJsonSafe(await send())).received;
         assert.equal(incoming.length, 0);
         assert.equal((await request("/v1/start", "POST")).status, 422);
         const ids = Object.keys(JSON.parse(raw).index.blocks);
@@ -738,7 +749,7 @@ async function gateway(env, id, disable = false, operation = null) {
     const nonce = uuid();
     const res = await request(index, "GET", nonce);
     assert.equal(res.status, 200);
-    const json = await res.json();
+    const json = await parseJsonSafe(res);
     assert.equal((await request(index, "GET", nonce)).status, 403);
     for (const id of Object.keys(json.index.blocks)) {
       const b = await request(`/v1/blocks/${id}`);
@@ -806,7 +817,13 @@ async function takeover(dest, builder, oldPoints) {
         data,
       }),
     });
-    const v = await r.json();
+    const text = await r.text();
+    let v;
+    try {
+      v = text.trim() ? JSON.parse(text) : { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    } catch {
+      v = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    }
     assert.equal(r.status, 200, `${command} ${String(v.error)}`);
     return v;
   };

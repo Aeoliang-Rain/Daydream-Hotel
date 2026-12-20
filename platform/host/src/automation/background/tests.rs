@@ -88,6 +88,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
         visit: None,
         runs,
         network: Default::default(),
+        sync_keys: Default::default(),
         automation: Default::default(),
         binding,
         surfaces: None,

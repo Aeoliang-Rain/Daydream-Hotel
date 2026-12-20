@@ -42,12 +42,17 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
     let op: Operation = serde_json::from_value(a["cloud"].clone()).map_err(|_| BAD)?;
     match &op {
         Operation::Compute {} if a["sideEffect"] == "none" => {}
-        Operation::Merge(spec) => spec.validate(find_db(m, &spec.resource)?, a)?,
+        Operation::Merge(spec) => {
+            let db = find_db(m, &spec.resource)?;
+            reject_password_wrapped(db)?;
+            spec.validate(db, a)?;
+        }
         Operation::ReadOwn { resource, key }
             if a["sideEffect"] == "none" && a["input"] == json!({})
                 && a["risk"] != "low" && a["audience"] == json!(["ui"]) =>
         {
             let db = find_db(m, resource)?;
+            reject_password_wrapped(db)?;
             if db["kind"] != "database" || db["access"] != "owner"
                 || db["location"] != "cloud" || db["encrypted"] != false
                 || db["schema"]["kv"] != true || key.is_empty() || key.len() > 96
@@ -66,6 +71,7 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
                     == json!({"day":"string","balance":"integer","amount":"integer","awarded":"boolean"}) =>
         {
             let db = find_db(m, resource)?;
+            reject_password_wrapped(db)?;
             if db["kind"] != "database"
                 || db["access"] != "function"
                 || db["location"] != "cloud"
@@ -79,6 +85,13 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
         _ => return Err(BAD),
     }
     Ok(op)
+}
+
+fn reject_password_wrapped(db: &Value) -> Res<()> {
+    if db["encryption"] == "server_password_wrapped" {
+        return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
+    }
+    Ok(())
 }
 
 fn find_db<'a>(m: &'a Value, key: &str) -> Res<&'a Value> {

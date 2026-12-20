@@ -140,6 +140,8 @@ struct Resource {
     label: String,
     access: String,
     encrypted: bool,
+    #[serde(default)]
+    encryption: Option<String>,
     classification: String,
     privacy: Option<Privacy>,
     verification: Option<Value>,
@@ -147,6 +149,18 @@ struct Resource {
 }
 impl Resource {
     fn validate(&self, has_cloud: bool) -> Res<()> {
+        if let Some(mode) = &self.encryption {
+            match mode.as_str() {
+                "server" => require(self.encrypted)?,
+                "server_password_wrapped" => {
+                    require(self.encrypted)?;
+                    if self.access == "function" || self.schema.is_some() {
+                        return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
+                    }
+                }
+                _ => return Err(MISSING),
+            }
+        }
         require(
             name(&self.id)
                 && label(&self.label, 96)
@@ -511,7 +525,7 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     pkg.validate(build_input)?;
     // Do not let a null field silently select unprotected storage.
     let wire: Value=serde_json::from_slice(bytes).map_err(|_|MISSING)?;
-    require(!wire["resources"].as_array().is_some_and(|rows|rows.iter().any(|r|r.get("verification")==Some(&Value::Null))))?;
+    require(!wire["resources"].as_array().is_some_and(|rows|rows.iter().any(|r|r.get("verification")==Some(&Value::Null)||r.get("encryption")==Some(&Value::Null))))?;
     let data = wire;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
     if build_input {
@@ -701,6 +715,34 @@ mod tests {
         let mut m = example();
         m["requirements"]["required"] = json!(["fileRead"]);
         assert_eq!(check(&m).unwrap_err().1, "LOCAL_BACKEND_REQUIRED");
+    }
+    #[test]
+    fn password_wrapped_resource_rejects_cloud_functions_and_schema() {
+        let mut m = example();
+        let mut bridge = m["layers"]["main"].clone();
+        bridge["role"] = json!("local");
+        m["layers"]["bridge"] = bridge;
+        m["layers"]["main"]["requires"] = json!({"bridge":1});
+        m["resources"] = json!([{
+            "id":"vault","kind":"database","location":"cloud","access":"owner",
+            "classification":"private","label":"私密笔记","encrypted":true,
+            "encryption":"server_password_wrapped",
+            "privacy":{"revision":1,"purpose":"本人加密保存笔记","contents":["笔记正文"]}
+        }]);
+        check(&m).unwrap();
+        m["resources"][0]["encryption"] = json!(null);
+        assert!(check(&m).is_err());
+        m["resources"][0]["encryption"] = json!("plaintext");
+        assert!(check(&m).is_err());
+        m["resources"][0]["encryption"] = json!("server_password_wrapped");
+        m["resources"][0]["encrypted"] = json!(false);
+        assert!(check(&m).is_err());
+        m["resources"][0]["encrypted"] = json!(true);
+        m["resources"][0]["access"] = json!("function");
+        assert_eq!(check(&m).unwrap_err().1, "PASSWORD_WRAPPED_UNREADABLE");
+        m["resources"][0]["access"] = json!("owner");
+        m["resources"][0]["schema"] = json!({"kv":true});
+        assert_eq!(check(&m).unwrap_err().1, "PASSWORD_WRAPPED_UNREADABLE");
     }
     #[test]
     fn description_and_encryption_are_independent() {

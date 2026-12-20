@@ -224,7 +224,11 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   const health = await rpc("checkpointStatus", {}, "admin");
   assert(health.directoryHealthy && health.replicaBytes > 0 && health.locked >= 1);
   assert(Array.isArray(health.gaps));
-  const auto = (await rpc("points", {}, "admin")).find((p) => p.automatic);
+  let auto;
+  for (let i = 0; i < 40 && !auto; i++) {
+    auto = (await rpc("points", {}, "admin")).find((p) => p.automatic);
+    if (!auto) await new Promise((r) => setTimeout(r, 250));
+  }
   assert(auto);
   await rpc("setPointLock", { point: auto.id, locked: true }, "studio", 403);
   await rpc("setPointLock", { point, locked: false }, "admin", 409);
@@ -234,7 +238,14 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   await rpc("setPointLock", { point: auto.id, locked: false }, "admin");
   assert((await rpc("checkpointStatus", {}, "admin")).directoryHealthy);
   console.log("Checkpoint inventory and automatic hold OK");
-  const verify = async (p = point) => rpc("verifyPoint", { point: p }, "admin");
+  const verify = async (p = point) => {
+    let r = await rpc("verifyPoint", { point: p }, "admin");
+    for (let i = 0; i < 60 && r.pending && r.jobId; i++) {
+      await new Promise((res) => setTimeout(res, 250));
+      r = await rpc("verifyPointStatus", { jobId: r.jobId }, "admin");
+    }
+    return r;
+  };
   await rpc("verifyPoint", { point }, "studio", 403);
   assert((await verify()).valid);
   const backup = (await db.query("SELECT * FROM checkpoint_seal WHERE point=$1", [point])).rows[0];

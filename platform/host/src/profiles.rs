@@ -662,7 +662,7 @@ pub(super) async fn handle(
             Ok(Json(json!({"boot":rotate(&s,&next)})))
         }
         "switch" => {
-            let c = state.as_ref().ok_or_else(signed_out)?;
+            let c = state.as_mut().ok_or_else(signed_out)?;
             c.binding.verify(&h)?;
             if c.binding.expected.as_ref().is_some_and(|p| p.id == target) {
                 return Err(changed());
@@ -676,6 +676,7 @@ pub(super) async fn handle(
                 .await?
             };
             let revoked = release(c, &s.product, false).await?;
+            c.sync_keys.discard_all();
             *state = None;
             Ok(Json(json!({"revoked":revoked,"boot":rotate(&s,&next)})))
         }
