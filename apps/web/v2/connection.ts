@@ -123,13 +123,13 @@ export async function post(
     signal,
   });
   const text = await response.text();
-  // Preserve `any` return typing matching the previous `response.json()`.
+  // Preserve `any` return typing matching the previous `response.json()`, including valid JSON
+  // primitives such as `null` (uninitialized device status) and string signatures (`attest`).
   // biome-ignore lint/suspicious/noExplicitAny: matches Fetch Response.json() contract
-  let v: any = {};
+  let v: any;
   if (text) {
     try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === "object") v = parsed;
+      v = JSON.parse(text);
     } catch {
       if (response.ok) throw Error("INVALID_RESPONSE");
     }
@@ -144,9 +144,10 @@ export async function post(
   )
     connectivity(false);
   if (!response.ok) {
+    const errObj = v && typeof v === "object" ? v : {};
     const code =
-      typeof v.error === "string"
-        ? v.error
+      typeof errObj.error === "string"
+        ? errObj.error
         : response.status === 408
           ? "REQUEST_TIMEOUT"
           : response.status === 502 || response.status === 503
@@ -157,14 +158,16 @@ export async function post(
     if (response.status === 409 && code === "MLS_EPOCH_CONFLICT") {
       Object.assign(err, {
         error: code,
-        currentEpoch: v.currentEpoch,
-        missingCommits: v.missingCommits,
+        currentEpoch: errObj.currentEpoch,
+        missingCommits: errObj.missingCommits,
       });
     }
     throw err;
   }
   if (native && path === "rpc" && (data as { command?: string })?.command === "me") {
     if (
+      !v ||
+      typeof v !== "object" ||
       typeof v.context !== "string" ||
       expected !== nativeContext ||
       (expected && expected !== v.context)
@@ -173,7 +176,8 @@ export async function post(
     nativeContext = v.context;
     connectivity(!v.disconnected);
   }
-  if (native && (path === "logout" || path === "accounts") && v.boot) restart(v.boot);
+  if (native && (path === "logout" || path === "accounts") && v && typeof v === "object" && v.boot)
+    restart(v.boot);
   if (!native && path === "logout") signedOut();
   return v;
 }

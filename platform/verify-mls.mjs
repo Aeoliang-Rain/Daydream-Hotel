@@ -79,11 +79,10 @@ async function rpc(
     }),
   });
   const text = await res.text();
-  let value = {};
+  let value;
   if (text) {
     try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === "object") value = parsed;
+      value = JSON.parse(text);
     } catch {
       if (res.ok) throw Error(`${command} returned invalid JSON: ${text.slice(0, 120)}`);
       value = {

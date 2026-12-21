@@ -86,21 +86,21 @@ export async function rpc<T>(
     credentials: "same-origin",
   });
   const text = await response.text();
-  let result: Record<string, unknown> = {};
+  let parsed: unknown;
   if (text) {
     try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === "object") result = parsed as Record<string, unknown>;
+      parsed = JSON.parse(text);
     } catch {
       if (response.ok) throw Error("INVALID_RESPONSE");
     }
   } else if (response.ok) {
     throw Error("INVALID_RESPONSE");
   }
+  const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
   if (!response.ok) {
     const code =
-      typeof result.error === "string"
-        ? result.error
+      typeof obj.error === "string"
+        ? obj.error
         : response.status === 408
           ? "REQUEST_TIMEOUT"
           : response.status === 502 || response.status === 503
@@ -110,17 +110,17 @@ export async function rpc<T>(
     if (response.status === 409 && code === "MLS_EPOCH_CONFLICT") {
       Object.assign(err, {
         error: code,
-        currentEpoch: result.currentEpoch,
-        missingCommits: result.missingCommits,
+        currentEpoch: obj.currentEpoch,
+        missingCommits: obj.missingCommits,
       });
     }
     throw err;
   }
-  if (command === "me" && typeof result.context === "string") {
-    if (generation && generation !== result.context) throw Error("ACCOUNT_CHANGED");
-    generation = result.context;
+  if (command === "me" && typeof obj.context === "string") {
+    if (generation && generation !== obj.context) throw Error("ACCOUNT_CHANGED");
+    generation = obj.context;
   }
-  return result as T;
+  return parsed as T;
 }
 export function client(call: Transport = rpc) {
   return {
