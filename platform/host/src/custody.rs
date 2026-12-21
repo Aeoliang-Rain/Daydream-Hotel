@@ -1991,6 +1991,7 @@ mod tests {
             sync_keys: Default::default(),
             automation: Default::default(),
             binding,
+            #[cfg(windows)]
             surfaces: None,
             entry: "http://127.0.0.1:1".into(),
             routing: String::new(),

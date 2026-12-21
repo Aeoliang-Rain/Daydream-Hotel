@@ -312,6 +312,12 @@ async fn connect(
 async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
     resolve_with_cache(s, v, None).await
 }
+#[cfg(not(any(windows, target_os = "android")))]
+fn loopback_test_ca(_entry: &str) -> Option<reqwest::Certificate> {
+    None
+}
+
+#[cfg(any(windows, target_os = "android"))]
 fn loopback_test_ca(entry: &str) -> Option<reqwest::Certificate> {
     let parsed = Url::parse(entry).ok()?;
     if parsed.scheme() != "https" || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
@@ -334,8 +340,6 @@ fn loopback_test_ca(entry: &str) -> Option<reqwest::Certificate> {
             "/sdcard/Android/data/{pkg}/files/emulator-test-ca.pem"
         ))
     };
-    #[cfg(not(any(windows, target_os = "android")))]
-    let path: PathBuf = return None;
     let pem = std::fs::read(path).ok()?;
     reqwest::Certificate::from_pem(&pem).ok()
 }
@@ -2365,26 +2369,30 @@ mod tests {
         use login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
 
         let access = Access::new("restore");
-        let mut binding = profiles::Binding::new(
-            profiles::Route {
-                entry: "http://127.0.0.1:1".into(),
-                proxy: String::new(),
-                headers: Default::default(),
-            },
-            &json!({}),
-        )
-        .unwrap();
-        binding.owner = Some(uuid::Uuid::new_v4().to_string());
         let mut h = HeaderMap::new();
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54322"));
         h.insert(
             "x-native-session",
             HeaderValue::from_str(&access.ticket).unwrap(),
         );
-        h.insert(
-            "x-daydream-context",
-            HeaderValue::from_str(&binding.generation).unwrap(),
-        );
+        #[cfg(any(windows, target_os = "android"))]
+        let binding = {
+            let mut b = profiles::Binding::new(
+                profiles::Route {
+                    entry: "http://127.0.0.1:1".into(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap();
+            b.owner = Some(uuid::Uuid::new_v4().to_string());
+            h.insert(
+                "x-daydream-context",
+                HeaderValue::from_str(&b.generation).unwrap(),
+            );
+            b
+        };
         let mut choices = choices::Choices::default();
         choices.apply_unified_policy(
             UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
@@ -2440,6 +2448,7 @@ mod tests {
         assert!(c.choices.allows_local_permission(LoginPermission::Notifications));
     }
 
+    #[cfg(any(windows, target_os = "android"))]
     #[tokio::test]
     async fn clipboard_capture_location_and_script_minus_each_normal_permission() {
         use login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
@@ -2494,9 +2503,7 @@ mod tests {
             runs: Default::default(),
             network: Default::default(),
             sync_keys: Default::default(),
-            #[cfg(any(windows, target_os = "android"))]
             automation: Default::default(),
-            #[cfg(any(windows, target_os = "android"))]
             binding,
             #[cfg(windows)]
             surfaces: None,
@@ -2569,6 +2576,12 @@ mod tests {
         assert_eq!(cr_revoked["result"]["allowed"], false);
         let cw_still_on = check_probe(json!({"clipboardProbe": {"source":"main","direction":"write","format":"text","bytes":4}})).await;
         assert_eq!(cw_still_on["result"]["automaticDevice"], true);
+        srv.abort();
+    }
+
+    #[test]
+    fn script_preset_minus_each_normal_permission_leaves_others_active() {
+        use login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
 
         // Script preset minus ANY 1 of the 6 normal SDK permissions leaves ONLY that 1 denied and the other 5 allowed!
         for &removed in LoginPermission::NORMAL_SDK_PERMISSIONS {
@@ -2594,7 +2607,6 @@ mod tests {
                 assert!(!ch.allows_local_permission(high));
             }
         }
-        srv.abort();
     }
 
     #[test]
