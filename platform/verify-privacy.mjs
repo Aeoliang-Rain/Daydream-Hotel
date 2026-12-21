@@ -1084,8 +1084,87 @@ export async function verifyPrivacy({
     );
     const { verifyStorage } = await import("./verify-storage.mjs");
     await verifyStorage({ rpc, db, builder, instance, session, decide });
+    // R11 V46: Ordinary client proxy direct closeLoginChoice/forgetPrivacy must return 403 HIGHER_PRIVILEGE_REQUIRED,
+    // while higher-privilege separate-origin /_ddh/manage/{id} revokes login permissions & clears permanent privacy.
+    {
+      const mgmt = session("external", true);
+      const claim = mgmt.auth.operation;
+      const issued = Date.now();
+      const perms = "cloudPrivacyRead";
+      const permsB64 = Buffer.from(perms, "utf8").toString("base64url");
+      const mac = createHmac("sha256", visitKey)
+        .update(`ddh.visit/2.${issued}.${claim}..custom.${perms}`)
+        .digest("base64url");
+      const v2Receipt = `v2.${issued}.custom.${permsB64}.${mac}`;
+      const meInit = await mgmt.send("me", {}, 200, "alice", {
+        interactive: true,
+        visit: claim,
+        visitReceipt: v2Receipt,
+        visitExpires: mgmt.auth.expires,
+      });
+      assert.equal(meInit.loginChoices.cloudPrivacy, true);
+      assert.equal(meInit.loginChoices.preset, "custom");
+      assert.deepEqual(meInit.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
+
+      // Direct client-proxy mutations MUST be rejected with 403 HIGHER_PRIVILEGE_REQUIRED
+      const deniedClose = await mgmt.send(
+        "closeLoginChoice",
+        { scope: "cloudPrivacyRead" },
+        403,
+        "alice",
+        { visit: claim, fromClientProxy: true },
+      );
+      assert.equal(deniedClose.error, "HIGHER_PRIVILEGE_REQUIRED");
+      const deniedForget = await mgmt.send(
+        "forgetPrivacy",
+        { object: uuid() },
+        403,
+        "alice",
+        { fromClientProxy: true },
+      );
+      assert.equal(deniedForget.error, "HIGHER_PRIVILEGE_REQUIRED");
+
+      // Open higher-privilege cloud management page and revoke cloudPrivacyRead via isolated origin POST
+      const opened = await mgmt.send("openCloudManage", { kind: "login" }, 200, "alice", {
+        visit: claim,
+      });
+      assert.equal(opened.state, "pending");
+      assert(opened.url.endsWith(`/_ddh/manage/${opened.id}`));
+      const managePath = new URL(opened.url).pathname;
+      const getPage = await page(managePath, {
+        Cookie: mgmt.cookie,
+        "sec-fetch-dest": "document",
+      });
+      assert.equal(getPage.status, 200);
+      assert(getPage.headers["content-security-policy"].includes("script-src 'none'"));
+      assert(getPage.body.includes("cloudPrivacyRead"));
+      const csrfMatch = getPage.body.match(/name="csrf" value="([^"]+)"/);
+      assert(csrfMatch, "manage page must carry HMAC csrf token");
+      const postRevoke = await page(
+        managePath,
+        {
+          Cookie: mgmt.cookie,
+          Origin: origin,
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "document",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        new URLSearchParams({
+          csrf: csrfMatch[1],
+          op: "revoke_login",
+          scope: "cloudPrivacyRead",
+        }).toString(),
+      );
+      assert.equal(postRevoke.status, 200);
+      const checked = await mgmt.send("checkManagePrompt", { prompt: opened.id }, 200, "alice");
+      assert.equal(checked.state, "completed");
+      assert.equal(checked.discardSyncKey, true);
+      const meAfter = await mgmt.send("me", {}, 200, "alice", { visit: claim });
+      assert.equal(meAfter.loginChoices.cloudPrivacy, false);
+      assert.deepEqual(meAfter.loginChoices.cloudAllowed, []);
+    }
     console.log(
-      "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, cold client denial, identity TLS upgrade, account binding, two file parts, cross-run trust, signed client change, revision expansion",
+      "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, higher-privilege /_ddh/manage, cold client denial, identity TLS upgrade, account binding, two file parts, cross-run trust, signed client change, revision expansion",
     );
   } finally {
     if (identity.exitCode === null) {

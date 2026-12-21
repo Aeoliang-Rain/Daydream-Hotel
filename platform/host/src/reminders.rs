@@ -88,7 +88,16 @@ pub(super) async fn handle(
         return activation::redeem(c, &v).await;
     }
     if matches!(op, "permission" | "status") {
-        return device(json!({"op":op})).await;
+        let mut resp = device(json!({"op":op})).await?;
+        if op == "status"
+            && let Some(obj) = resp.0.as_object_mut()
+        {
+            obj.insert(
+                "automaticDevice".into(),
+                json!(c.choices.allows_local_permission(login_policy::LoginPermission::Notifications)),
+            );
+        }
+        return Ok(resp);
     }
     let account = owner(c)?;
     let app = v["dream"]
@@ -117,6 +126,12 @@ pub(super) async fn handle(
     let mut data = v.clone();
     let command = match op {
         "instant" | "scheduled" => {
+            if !c
+                .choices
+                .allows_local_permission(login_policy::LoginPermission::Notifications)
+            {
+                return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+            }
             if op == "scheduled" {
                 let at = v["at"]
                     .as_u64()
@@ -199,4 +214,125 @@ fn complete_job(c: &Connection, app: Uuid, mut job: Value, item: &Value) -> Outc
         &app.to_string()[..8]
     ));
     Ok(job)
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+    fn test_host_with_policy(policy: Option<UnifiedLoginPolicy>) -> (Shared, HeaderMap) {
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: "http://127.0.0.1:1".into(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(Uuid::new_v4().to_string());
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:43210"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+        let mut choices = choices::Choices::default();
+        if let Some(p) = policy {
+            choices.apply_unified_policy(p);
+        }
+        let c = Connection {
+            disconnected: false,
+            choices,
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding,
+            surfaces: None,
+            entry: "http://127.0.0.1:1".into(),
+            routing: String::new(),
+            instance: Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=local".into()),
+            modes: vec![],
+            legal: Value::Null,
+        };
+        (
+            Arc::new(Local {
+                access: std::sync::Mutex::new(access),
+                port: 43210,
+                product: "traveler".into(),
+                connection: Mutex::new(Some(c)),
+            }),
+            h,
+        )
+    }
+
+    #[tokio::test]
+    async fn notifications_gate_denies_without_permission_and_blocks_after_single_revoke() {
+        let dream = Uuid::new_v4().to_string();
+        let req = json!({
+            "op": "instant",
+            "dream": dream,
+            "category": "timer",
+            "version": "1.0.0",
+            "digest": "a".repeat(64),
+            "epoch": 1,
+            "sdk": 5,
+            "protocolVersion": 5,
+            "manifestVersion": 1,
+            "hostSdkVersion": "0.5.0",
+            "source": "main",
+        });
+
+        // 1. Personal preset (notifications OFF) -> rejected with 403 LOCAL_PERMISSION_DENIED.
+        let personal = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+        let (host, headers) = test_host_with_policy(Some(personal));
+        let err = handle(State(host), headers, Json(req.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+
+        // 2. Script preset (notifications ON) -> passes gate (reaches hotel upstream call).
+        let script = UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+        let (host, headers) = test_host_with_policy(Some(script));
+        let err = handle(State(host.clone()), headers.clone(), Json(req.clone()))
+            .await
+            .unwrap_err();
+        // Fails at unreachable test hotel (502), proving the local permission gate allowed it through.
+        assert_ne!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+
+        // 3. Single-item revoke of notifications -> immediately blocked with 403 while other 5 remain ON.
+        {
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().unwrap();
+            assert!(c.choices.close("notifications"));
+            assert!(!c.choices.allows_local_permission(LoginPermission::Notifications));
+            for other in [
+                LoginPermission::BackgroundRun,
+                LoginPermission::ForegroundCamera,
+                LoginPermission::ForegroundMicrophone,
+                LoginPermission::SingleLocation,
+                LoginPermission::ClipboardWrite,
+            ] {
+                assert!(c.choices.allows_local_permission(other));
+            }
+        }
+        let err = handle(State(host), headers, Json(req)).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+    }
 }

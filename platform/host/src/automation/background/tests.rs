@@ -81,9 +81,17 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     data["method"] = json!("attach");
     data["frontend"] = json!("main");
     data["channel"] = runs.call(data.clone()).await.unwrap()["channel"].clone();
+    let mut choices = choices::Choices::default();
+    choices.apply_unified_policy(
+        crate::login_policy::UnifiedLoginPolicy::from_preset(
+            crate::login_policy::LoginPreset::Script,
+            "traveler",
+        )
+        .unwrap(),
+    );
     let c = Connection {
         disconnected: false,
-        choices: Default::default(),
+        choices,
         privacy: None,
         visit: None,
         runs,
@@ -141,4 +149,113 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     assert!(!guard.as_ref().unwrap().automation.jobs.contains(&app));
     host.abort();
     issuer.abort();
+}
+
+#[tokio::test]
+async fn background_run_permission_gate_denies_without_perm_and_stops_on_single_revoke() {
+    use crate::login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+    let access = Access::new("restore");
+    let mut binding = profiles::Binding::new(
+        profiles::Route {
+            entry: "http://127.0.0.1:1".into(),
+            proxy: String::new(),
+            headers: Default::default(),
+        },
+        &json!({}),
+    )
+    .unwrap();
+    binding.owner = Some(id());
+    binding.policy.background = true;
+
+    let mut h = HeaderMap::new();
+    h.insert("origin", HeaderValue::from_static("http://127.0.0.1:43212"));
+    h.insert(
+        "x-native-session",
+        HeaderValue::from_str(&access.ticket).unwrap(),
+    );
+    h.insert(
+        "x-daydream-context",
+        HeaderValue::from_str(&binding.generation).unwrap(),
+    );
+
+    // 1. Personal preset (BackgroundRun OFF) -> available reports keep=false.
+    let mut choices = choices::Choices::default();
+    choices.apply_unified_policy(
+        UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap(),
+    );
+    let c = Connection {
+        disconnected: false,
+        choices,
+        privacy: None,
+        visit: None,
+        runs: Default::default(),
+        network: Default::default(),
+        sync_keys: Default::default(),
+        automation: Default::default(),
+        binding,
+        surfaces: None,
+        entry: "http://127.0.0.1:1".into(),
+        routing: String::new(),
+        instance: id(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        pending: None,
+        staged: None,
+        tunnel: false,
+        session: Some("hotel=local".into()),
+        modes: vec![],
+        legal: Value::Null,
+    };
+    let local = Arc::new(Local {
+        access: std::sync::Mutex::new(access),
+        port: 43212,
+        product: "traveler".into(),
+        connection: Mutex::new(Some(c)),
+    });
+    let avail = manage(
+        State(local.clone()),
+        h.clone(),
+        Json(json!({"op": "available"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(avail.0["keep"], false);
+
+    // 2. Script preset (BackgroundRun ON) -> available reports keep=true.
+    {
+        let mut guard = local.connection.lock().await;
+        let c = guard.as_mut().unwrap();
+        c.choices.apply_unified_policy(
+            UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
+        );
+    }
+    let avail = manage(
+        State(local.clone()),
+        h.clone(),
+        Json(json!({"op": "available"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(avail.0["keep"], true);
+
+    // 3. Single-item revoke of backgroundRun -> immediately keep=false while other 5 Script perms stay ON.
+    {
+        let mut guard = local.connection.lock().await;
+        let c = guard.as_mut().unwrap();
+        assert!(c.choices.close("backgroundRun"));
+        assert!(!c.choices.allows_local_permission(LoginPermission::BackgroundRun));
+        for other in [
+            LoginPermission::Notifications,
+            LoginPermission::ForegroundCamera,
+            LoginPermission::ForegroundMicrophone,
+            LoginPermission::SingleLocation,
+            LoginPermission::ClipboardWrite,
+        ] {
+            assert!(c.choices.allows_local_permission(other));
+        }
+    }
+    let avail = manage(State(local), h, Json(json!({"op": "available"})))
+        .await
+        .unwrap();
+    assert_eq!(avail.0["keep"], false);
 }

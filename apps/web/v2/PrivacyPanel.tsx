@@ -4,6 +4,8 @@ import {
   type CloudPreference,
   type CloudPrompt,
   cloudPreferences,
+  pullEncryptedSync,
+  readCachedSync,
   startCloudSession,
 } from "../../../platform/sdk/src/privacy";
 import type { Program } from "../../../platform/sdk/src/program";
@@ -11,6 +13,7 @@ import type { RecordContext } from "../../../platform/sdk/src/records";
 import { confirmAttachment } from "./AttachmentAccess";
 import { encryptedAction } from "./StorageFiles";
 import { VaultPolicyPanel } from "./VaultPolicyPanel";
+import { type CloudManageTask, PendingManage, startCloudManage } from "./VisitPanel";
 import { native, rpc } from "./connection";
 
 type Preference = CloudPreference & { label?: string; kind?: string };
@@ -18,22 +21,12 @@ function Preferences({ local }: { local: boolean }) {
   const [rows, list] = useState<Preference[]>();
   const [note, report] = useState("");
   const [working, wait] = useState(false);
+  const [manageTask, setManageTask] = useState<CloudManageTask>();
   const service = cloudPreferences(rpc);
-  async function refresh(object?: string) {
+  async function refresh() {
     wait(true);
     report("");
     try {
-      if (object) {
-        if (local) await rpc("forgetLocalPrivacy", { object });
-        else await service.forget(object);
-        list((current) => current?.filter((x) => x.object !== object));
-        report(
-          local
-            ? "已清除。若本次登录或前端运行仍有授权，会在其结束后恢复提醒。"
-            : "已清除并通知酒店轮换同步密钥。本地同步密钥将在退出或重新核验时丢弃，已有资料保留。",
-        );
-        return;
-      }
       list(local ? await rpc<Preference[]>("localPrivacyPreferences") : await service.list());
     } catch {
       report(
@@ -45,25 +38,72 @@ function Preferences({ local }: { local: boolean }) {
       wait(false);
     }
   }
+  async function managePreference(object?: string) {
+    wait(true);
+    report("");
+    try {
+      if (local) {
+        const res = await rpc<{ changed?: boolean; clearedLocal?: string[] }>(
+          "manageLocalPermissions",
+          object ? { object } : {},
+        );
+        if (res.changed) {
+          report("已在独立本机管理界面清除永久免提醒。已有资料保留，后续将恢复提醒。");
+          list(await rpc<Preference[]>("localPrivacyPreferences"));
+        } else {
+          report("未更改本机偏好。");
+        }
+        return;
+      }
+      const task = await startCloudManage({ kind: "privacy", object });
+      setManageTask(task);
+    } catch {
+      report(
+        local
+          ? "无法打开独立本机管理界面，请重试。"
+          : "无法打开酒店独立云端管理页，请确认当前为有效交互登录。",
+      );
+    } finally {
+      wait(false);
+    }
+  }
   return (
-    <section className="stack" aria-label={local ? "本机读取提醒" : "云端读取提醒"}>
+    <section
+      className="stack"
+      aria-label={local ? "本机读取提醒（只读状态）" : "云端读取提醒（只读状态）"}
+    >
       <h3>{local ? "本机读取提醒" : "云端读取提醒"}</h3>
       <div className="row">
         <Button onClick={() => void refresh()} disabled={working}>
           {local ? "查看本机偏好" : "查看云端偏好"}
         </Button>
+        <Button appearance="secondary" onClick={() => void managePreference()} disabled={working}>
+          {local ? "在独立管理界面管理本机偏好" : "在酒店独立页管理云端偏好"}
+        </Button>
       </div>
+      {manageTask && (
+        <PendingManage
+          task={manageTask}
+          onDone={(msg) => {
+            setManageTask(undefined);
+            report(msg);
+            void refresh();
+          }}
+          onClose={() => setManageTask(undefined)}
+        />
+      )}
       {rows?.length === 0 && <p>没有记住的选择。</p>}
       {rows?.map((item) => (
         <div key={item.object} className="stack">
           <strong dir="auto">
             {item.title || item.dream} · {item.label || item.resource}
           </strong>
+          <span>状态：已记住永久免提醒（仅可在独立更高层级界面清除）</span>
           <span>用途（造梦者声明）　{item.declaration.purpose}</span>
           <span>包含内容（造梦者声明）　{item.declaration.contents.join("、")}</span>
           <div className="row">
-            <Button disabled={working} onClick={() => void refresh(item.object)}>
-              清除“不再问”
+            <Button disabled={working} onClick={() => void managePreference(item.object)}>
+              {local ? "在独立界面管理此项" : "在酒店独立页管理此项"}
             </Button>
           </div>
         </div>
@@ -77,7 +117,9 @@ export function PrivacyPanel() {
   return (
     <section className="stack" aria-label="隐私数据读取">
       <h2>隐私数据读取</h2>
-      <p>按数据库或文件夹分别管理。清除偏好会恢复提醒，已保存的资料会保留。</p>
+      <p>
+        按数据库或文件夹分别只读展示。普通业务前端无权直接清除永久免提醒，请通过独立更高层级界面管理；清除后恢复提醒并轮换云端同步密钥，已保存资料保留。
+      </p>
       {native && <VaultPolicyPanel product="traveler" />}
       {native && <Preferences local />}
       <Preferences local={false} />
@@ -284,7 +326,27 @@ export function resourceAccess(
     cloud = undefined;
     publish();
   }
+  function localBackendDigest() {
+    const localLayer = Object.values(program.layers).find((layer) => layer.role === "local");
+    return localLayer?.sha256 ?? identity.digest;
+  }
+  async function syncPull(resource?: string) {
+    if (closed) throw Error("PRIVACY_CONTEXT_CHANGED");
+    const pulled = await pullEncryptedSync(rpc, identity, resource);
+    return {
+      epoch: pulled.epoch,
+      dream: pulled.dream,
+      objects: pulled.objects.map((o) => ({
+        objectId: o.objectId,
+        resource: o.resource,
+        kind: o.kind,
+        keyVersion: o.keyVersion,
+        itemCount: o.items.length,
+      })),
+    };
+  }
   return {
+    syncPull,
     async read(input: Record<string, unknown>, gesture = false) {
       if (
         closed ||
@@ -298,6 +360,81 @@ export function resourceAccess(
       const item = program.resources.find((r) => r.id === input.resource && r.access === "owner");
       if (!item) throw Error("OPERATION_DENIED");
       const operation = { ...(input.operation as Record<string, unknown>) };
+      if (operation.kind === "syncPull" || operation.kind === "syncCachedRead") {
+        if (
+          item.location !== "cloud" ||
+          item.classification !== "private" ||
+          item.encrypted ||
+          item.encryption === "server_password_wrapped" ||
+          (item.kind !== "database" && item.kind !== "folder")
+        )
+          throw Error("OPERATION_DENIED");
+        if (operation.kind === "syncPull") {
+          const pulled = await syncPull(item.id);
+          const matched = pulled.objects.find((o) => o.resource === item.id);
+          return {
+            epoch: pulled.epoch,
+            resource: item.id,
+            keyVersion: matched?.keyVersion ?? 0,
+            itemCount: matched?.itemCount ?? 0,
+          };
+        }
+        if (!native) throw Error("UNSUPPORTED_HOST");
+        const localDigest = localBackendDigest();
+        const readArgs = (run?: string, syncKey?: { version: number; keyB64: string }) =>
+          readCachedSync(rpc, {
+            dream: identity.dream,
+            resource: item.id,
+            localDigest,
+            ...(run ? { run } : {}),
+            ...(syncKey ? { syncKey } : {}),
+          });
+        if (operation.authorize === false) {
+          const existing = separate.get(item.id) ?? cloud;
+          const activeRun = existing
+            ? await existing.then((g) => g.api.run).catch(() => undefined)
+            : undefined;
+          return readArgs(activeRun);
+        }
+        if (abort.signal.aborted) abort = new AbortController();
+        const current = abort;
+        try {
+          const session = await forResource(item.id);
+          if (closed || current !== abort || current.signal.aborted)
+            throw Error("PRIVACY_CONTEXT_CHANGED");
+          try {
+            return await readArgs(session.run);
+          } catch (err) {
+            if (!(err instanceof Error) || err.message !== "SYNC_KEY_REQUIRED") throw err;
+          }
+          const probeOp =
+            operation.probe && typeof operation.probe === "object"
+              ? operation.probe
+              : item.kind === "folder"
+                ? { command: "fileList" }
+                : { kind: "list", limit: 1 };
+          await session.request(item.id, probeOp);
+          if (closed || current !== abort || current.signal.aborted)
+            throw Error("PRIVACY_CONTEXT_CHANGED");
+          const once = session.takeSyncKey(item.id);
+          return await readArgs(
+            session.run,
+            once && once.mode === "once"
+              ? { version: once.version, keyB64: once.keyB64 }
+              : undefined,
+          );
+        } catch (e) {
+          if (
+            current === abort &&
+            e instanceof Error &&
+            ["PRIVACY_CONTEXT_CHANGED", "PRIVACY_LOGIN_REQUIRED"].includes(e.message)
+          )
+            closeRequest();
+          throw e;
+        } finally {
+          if (!closed && current === abort) publish();
+        }
+      }
       if (operation.kind === "cacheGet" || operation.kind === "cacheClear") {
         if (!native) throw Error("UNSUPPORTED_HOST");
         if (

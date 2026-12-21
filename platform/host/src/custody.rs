@@ -991,6 +991,21 @@ pub(super) async fn handle(
     if !c.binding.policy.keys {
         return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
     }
+    if matches!(
+        v["op"].as_str(),
+        Some(
+            "mlsExportSecret"
+                | "passwordWrapKey"
+                | "passwordUnwrapKey"
+                | "passwordWrapKeyPrompt"
+                | "passwordUnwrapKeyPrompt"
+        )
+    ) && !c
+        .choices
+        .allows_local_permission(login_policy::LoginPermission::KeyExport)
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+    }
     let local_only = (v["op"] == "status" && v["args"]["location"] == "local")
         || (matches!(
             v["op"].as_str(),
@@ -1930,5 +1945,112 @@ mod tests {
         assert_eq!(opened["text"], r#"{"title":"diary","body":"v44-top-secret"}"#);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn key_export_permission_gates_custody_handle_and_blocks_after_revoke() {
+        use crate::login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: "http://127.0.0.1:1".into(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(user.clone());
+        binding.policy.keys = true;
+
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:43211"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+
+        let mut choices = choices::Choices::default();
+        choices.apply_unified_policy(
+            UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
+        );
+        let c = Connection {
+            disconnected: false,
+            choices,
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding,
+            surfaces: None,
+            entry: "http://127.0.0.1:1".into(),
+            routing: String::new(),
+            instance: instance.clone(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=local".into()),
+            modes: vec![],
+            legal: Value::Null,
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 43211,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(c)),
+        });
+
+        let req = json!({
+            "op": "mlsExportSecret",
+            "instance": instance,
+            "user": user,
+            "generation": "dev-1",
+            "args": {"deviceId": "dev-1", "groupIdB64": "YWJj", "label": [1], "len": 32}
+        });
+
+        // 1. Script preset does NOT include high-risk KeyExport -> 403 LOCAL_PERMISSION_DENIED.
+        let err = handle(State(host.clone()), h.clone(), Json(req.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+
+        // 2. Grant KeyExport via custom policy -> passes local permission gate (reaches unreachable hotel 502).
+        {
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().unwrap();
+            let mut policy =
+                UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+            policy
+                .set_local_permission(LoginPermission::KeyExport, true)
+                .unwrap();
+            c.choices.apply_unified_policy(policy);
+        }
+        let err = handle(State(host.clone()), h.clone(), Json(req.clone()))
+            .await
+            .unwrap_err();
+        assert_ne!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+
+        // 3. Single-item revoke of KeyExport -> immediately blocked while Script's 6 normal perms remain active.
+        {
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().unwrap();
+            assert!(c.choices.close("keyExport"));
+            assert!(!c.choices.allows_local_permission(LoginPermission::KeyExport));
+            assert!(c.choices.allows_local_permission(LoginPermission::Notifications));
+        }
+        let err = handle(State(host), h, Json(req)).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
     }
 }

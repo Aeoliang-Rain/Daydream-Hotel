@@ -32,11 +32,37 @@ struct Pool {
     closed: AtomicBool,
     active: StdMutex<BTreeMap<Uuid, Arc<Slot>>>,
 }
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NetworkPerms {
+    pub(super) lan_and_localhost: bool,
+    pub(super) plaintext: bool,
+    pub(super) outbound: bool,
+}
+impl NetworkPerms {
+    pub(super) fn from_choices(choices: &crate::choices::Choices) -> Self {
+        use crate::login_policy::LoginPermission;
+        Self {
+            lan_and_localhost: choices.allows_local_permission(LoginPermission::LanAndLocalhost),
+            plaintext: choices.allows_local_permission(LoginPermission::PlaintextNetwork),
+            outbound: choices.allows_local_permission(LoginPermission::OutboundNetwork),
+        }
+    }
+    pub(super) fn allows(self, perm: crate::login_policy::LoginPermission) -> bool {
+        use crate::login_policy::LoginPermission;
+        match perm {
+            LoginPermission::LanAndLocalhost => self.lan_and_localhost,
+            LoginPermission::PlaintextNetwork => self.plaintext,
+            LoginPermission::OutboundNetwork => self.outbound,
+            _ => false,
+        }
+    }
+}
 struct Slot {
     gate: Gate,
     stop: watch::Sender<bool>,
     stream: Mutex<Option<Transport>>,
     touched: StdMutex<Instant>,
+    required: StdMutex<Vec<crate::login_policy::LoginPermission>>,
 }
 struct Gate {
     endpoint: String,
@@ -119,6 +145,16 @@ impl Sessions {
             false
         });
     }
+    pub(super) fn withdraw_permission(&self, perm: crate::login_policy::LoginPermission) {
+        self.state.active.lock().unwrap().retain(|_, slot| {
+            let uses = slot.required.lock().unwrap().contains(&perm);
+            if !uses {
+                return true;
+            }
+            slot.stop.send_replace(true);
+            false
+        });
+    }
 }
 #[test]
 fn legal_withdraw_stops_the_matching_streams() {
@@ -157,6 +193,7 @@ impl Slot {
             stop,
             stream: Mutex::new(None),
             touched: StdMutex::new(Instant::now()),
+            required: StdMutex::new(Vec::new()),
         })
     }
     async fn monitor(self: Arc<Self>, pool: Weak<Pool>, id: Uuid) {
@@ -187,6 +224,7 @@ impl Slot {
         port: u16,
         owner: &Arc<Pool>,
         id: Uuid,
+        perms: NetworkPerms,
     ) -> Result<Value> {
         let mut closed = self.stop.subscribe();
         if *closed.borrow() {
@@ -205,18 +243,34 @@ impl Slot {
             };
             if op == "open" {
                 let route = self.gate.ask("claim", text.len()).await?;
+                let reqs = transport::required_permissions(&route)?;
+                for &perm in &reqs {
+                    if !perms.allows(perm) {
+                        let _ = self.gate.ask("release", 0).await;
+                        return Err("LOCAL_PERMISSION_DENIED");
+                    }
+                }
+                *self.required.lock().unwrap() = reqs;
                 // Start the watchdog only once the single-use grant has
                 // been consumed. Failed duplicate claims cannot close it.
                 tokio::spawn(self.clone().monitor(Arc::downgrade(owner), id));
                 let wire = tokio::time::timeout(
                     Duration::from_secs(10),
-                    Transport::open(&route, text, port, &self.gate.endpoint),
+                    Transport::open_authorized(&route, text, port, &self.gate.endpoint, |p| {
+                        perms.allows(p)
+                    }),
                 )
                 .await
                 .map_err(|_| FAILED)??;
                 self.gate.ask("pulse", 0).await?;
                 *guard = Some(wire);
                 return Ok(json!({"opened":true}));
+            }
+            {
+                let reqs = self.required.lock().unwrap();
+                if reqs.iter().any(|&p| !perms.allows(p)) {
+                    return Err("LOCAL_PERMISSION_DENIED");
+                }
             }
             let wire = guard.as_mut().ok_or(CLOSED)?;
             match op {
@@ -266,7 +320,7 @@ pub(super) async fn dispatch(
     data: &Value,
 ) -> Outcome<Response> {
     let op = data["operation"].as_str().ok_or_else(bad)?;
-    let (state, slot, id) = {
+    let (state, slot, id, perms) = {
         let lock = host.connection.lock().await;
         check(host, headers)?;
         let c = lock.as_ref().ok_or_else(signed_out)?;
@@ -275,6 +329,7 @@ pub(super) async fn dispatch(
         if c.disconnected || c.session.is_none() {
             return Err(upstream());
         }
+        let perms = NetworkPerms::from_choices(&c.choices);
         let state = c.network.state.clone();
         let (id, slot) = {
             let mut live = state.active.lock().unwrap();
@@ -303,7 +358,7 @@ pub(super) async fn dispatch(
                 (id, slot)
             }
         };
-        (state, slot, id)
+        (state, slot, id, perms)
     };
     if op == "close" {
         slot.stop.send_replace(true);
@@ -314,7 +369,7 @@ pub(super) async fn dispatch(
         id,
         armed: op == "open",
     };
-    let answer = slot.io(op, data, host.port, &state, id).await;
+    let answer = slot.io(op, data, host.port, &state, id, perms).await;
     if state.closed.load(Ordering::SeqCst) {
         return Err(signed_out());
     }
@@ -332,7 +387,12 @@ pub(super) async fn dispatch(
         }
         Err(e) => {
             slot.stop.send_replace(true);
-            return Err(fail(StatusCode::CONFLICT, e));
+            let status = if e == "LOCAL_PERMISSION_DENIED" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::CONFLICT
+            };
+            return Err(fail(status, e));
         }
     };
     Ok(Json(value).into_response())

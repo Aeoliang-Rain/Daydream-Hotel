@@ -171,6 +171,11 @@ async fn revoke_before_delivery_and_watchdog() {
     headers.insert("x-route", HeaderValue::from_static("example"));
     let session = Sessions::default();
     let pool = &session.state;
+    let all_perms = NetworkPerms {
+        lan_and_localhost: true,
+        plaintext: true,
+        outbound: true,
+    };
     let mut sockets = Vec::new();
     for _ in 0..2 {
         let id = Uuid::new_v4();
@@ -185,11 +190,16 @@ async fn revoke_before_delivery_and_watchdog() {
             probe: json!({}),
         });
         pool.active.lock().unwrap().insert(id, slot.clone());
-        slot.io("open", &json!({}), 0, pool, id).await.unwrap();
+        slot.io("open", &json!({}), 0, pool, id, all_perms)
+            .await
+            .unwrap();
         sockets.push((id, slot));
     }
     let (id, slot) = &sockets[0];
-    let delivered = slot.io("read", &json!({}), 0, pool, *id).await.unwrap();
+    let delivered = slot
+        .io("read", &json!({}), 0, pool, *id, all_perms)
+        .await
+        .unwrap();
     assert_eq!(
         URL_SAFE_NO_PAD
             .decode(delivered["chunk"].as_str().unwrap())
@@ -198,7 +208,11 @@ async fn revoke_before_delivery_and_watchdog() {
     );
     active.store(false, Ordering::SeqCst);
     let (id, slot) = &sockets[1];
-    assert!(slot.io("read", &json!({}), 0, pool, *id).await.is_err());
+    assert!(
+        slot.io("read", &json!({}), 0, pool, *id, all_perms)
+            .await
+            .is_err()
+    );
     tokio::time::timeout(Duration::from_secs(7), async {
         while !pool.active.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -206,4 +220,169 @@ async fn revoke_before_delivery_and_watchdog() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively() {
+    use crate::login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+    // 1. Verify required_permissions mapping for all 3 network local permissions.
+    let public_https = json!({
+        "url": "https://service.example/data",
+        "zone": "netPublic",
+        "cleartext": false,
+        "protocol": "request",
+        "method": "GET"
+    });
+    assert_eq!(
+        transport::required_permissions(&public_https).unwrap(),
+        vec![LoginPermission::OutboundNetwork]
+    );
+    let public_http = json!({
+        "url": "http://service.example/data",
+        "zone": "netPublic",
+        "cleartext": true,
+        "protocol": "request",
+        "method": "GET"
+    });
+    assert_eq!(
+        transport::required_permissions(&public_http).unwrap(),
+        vec![
+            LoginPermission::OutboundNetwork,
+            LoginPermission::PlaintextNetwork
+        ]
+    );
+    let lan_https = json!({
+        "url": "https://192.168.10.20/data",
+        "zone": "netLan",
+        "cleartext": false,
+        "protocol": "request",
+        "method": "GET"
+    });
+    assert_eq!(
+        transport::required_permissions(&lan_https).unwrap(),
+        vec![LoginPermission::LanAndLocalhost]
+    );
+
+    // 2. Live loopback HTTP stream requires BOTH LanAndLocalhost AND PlaintextNetwork.
+    let port = serve(Router::new().route("/ping", get(|| async { "pong" }))).await;
+    let local_http_route = route(port, "request", "ping");
+    assert_eq!(
+        transport::required_permissions(&local_http_route).unwrap(),
+        vec![
+            LoginPermission::LanAndLocalhost,
+            LoginPermission::PlaintextNetwork
+        ]
+    );
+
+    // Script preset has NONE of the 3 high-risk network perms -> denied.
+    let mut choices = crate::choices::Choices::default();
+    choices.apply_unified_policy(
+        UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
+    );
+    assert!(matches!(
+        Transport::open_authorized(
+            &local_http_route,
+            String::new(),
+            0,
+            "https://hotel.test",
+            |p| choices.allows_local_permission(p)
+        )
+        .await,
+        Err("LOCAL_PERMISSION_DENIED")
+    ));
+    assert!(matches!(
+        Transport::open_authorized(
+            &public_https,
+            String::new(),
+            0,
+            "https://hotel.test",
+            |p| choices.allows_local_permission(p)
+        )
+        .await,
+        Err("LOCAL_PERMISSION_DENIED")
+    ));
+
+    // Grant ONLY LanAndLocalhost (still missing PlaintextNetwork) -> plaintext localhost still denied!
+    let mut only_lan = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+    only_lan
+        .set_local_permission(LoginPermission::LanAndLocalhost, true)
+        .unwrap();
+    choices.apply_unified_policy(only_lan);
+    assert!(matches!(
+        Transport::open_authorized(
+            &local_http_route,
+            String::new(),
+            0,
+            "https://hotel.test",
+            |p| choices.allows_local_permission(p)
+        )
+        .await,
+        Err("LOCAL_PERMISSION_DENIED")
+    ));
+
+    // Grant LanAndLocalhost + PlaintextNetwork -> loopback HTTP opens and reads "pong"!
+    let mut lan_plain =
+        UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+    lan_plain
+        .set_local_permission(LoginPermission::LanAndLocalhost, true)
+        .unwrap();
+    lan_plain
+        .set_local_permission(LoginPermission::PlaintextNetwork, true)
+        .unwrap();
+    choices.apply_unified_policy(lan_plain);
+    let mut wire = Transport::open_authorized(
+        &local_http_route,
+        String::new(),
+        0,
+        "https://hotel.test",
+        |p| choices.allows_local_permission(p),
+    )
+    .await
+    .unwrap();
+    let (chunk, _) = wire.read().await.unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(chunk["chunk"].as_str().unwrap())
+            .unwrap(),
+        b"pong"
+    );
+
+    // 3. Selective withdrawal: revoking PlaintextNetwork kills plaintext slot without stopping TLS-only Outbound slot.
+    let sessions = Sessions::default();
+    let make_slot = |reqs: Vec<LoginPermission>| {
+        let slot = Slot::new(Gate {
+            endpoint: "https://example.invalid".into(),
+            cookie: HeaderValue::from_static("test"),
+            http: reqwest::Client::new(),
+            probe: json!({}),
+        });
+        *slot.required.lock().unwrap() = reqs;
+        sessions
+            .state
+            .active
+            .lock()
+            .unwrap()
+            .insert(Uuid::new_v4(), slot.clone());
+        slot
+    };
+    let s_plain_lan = make_slot(vec![
+        LoginPermission::LanAndLocalhost,
+        LoginPermission::PlaintextNetwork,
+    ]);
+    let s_tls_outbound = make_slot(vec![LoginPermission::OutboundNetwork]);
+    let s_tls_lan = make_slot(vec![LoginPermission::LanAndLocalhost]);
+
+    sessions.withdraw_permission(LoginPermission::PlaintextNetwork);
+    assert!(*s_plain_lan.stop.borrow());
+    assert!(!*s_tls_outbound.stop.borrow());
+    assert!(!*s_tls_lan.stop.borrow());
+
+    sessions.withdraw_permission(LoginPermission::OutboundNetwork);
+    assert!(*s_tls_outbound.stop.borrow());
+    assert!(!*s_tls_lan.stop.borrow());
+
+    sessions.withdraw_permission(LoginPermission::LanAndLocalhost);
+    assert!(*s_tls_lan.stop.borrow());
+    assert!(sessions.state.active.lock().unwrap().is_empty());
 }

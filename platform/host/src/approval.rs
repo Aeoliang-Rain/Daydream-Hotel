@@ -58,9 +58,11 @@ impl Session {
             .ok_or_else(invalid)?;
         let raw = v["url"].as_str().ok_or_else(invalid)?;
         let url = Url::parse(raw).map_err(|_| invalid())?;
+        let valid_path = raw == format!("{}/_ddh/privacy/{id}", self.login.origin)
+            || raw == format!("{}/_ddh/manage/{id}", self.login.origin);
         if url.scheme() != "https"
             || url.origin().ascii_serialization() != self.login.origin
-            || raw != format!("{}/_ddh/privacy/{id}", self.login.origin)
+            || !valid_path
             || v["mode"]
                 != if self.login.internal {
                     "internal"
@@ -116,10 +118,13 @@ pub(super) async fn present(
     data: &Value,
     result: &mut Value,
 ) -> Outcome<()> {
-    if !matches!(cmd, "privacyRead" | "cancelPrivacy" | "endPrivacyRun") {
+    if !matches!(
+        cmd,
+        "privacyRead" | "cancelPrivacy" | "endPrivacyRun" | "openCloudManage" | "checkManagePrompt"
+    ) {
         return Ok(());
     }
-    if result["state"] != "pending" || cmd != "privacyRead" {
+    if result["state"] != "pending" || !matches!(cmd, "privacyRead" | "openCloudManage") {
         if let Some(session) = c.privacy.as_mut()
             && session
                 .active

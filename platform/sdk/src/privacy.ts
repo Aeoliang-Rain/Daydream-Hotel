@@ -118,6 +118,7 @@ export async function startCloudSession(
   };
   const { run } = await call<{ run: string }>("startPrivacyRun", { ...fixed, source });
   let active = true;
+  const onceSyncKeys = new Map<string, SyncKeyGrant>();
   const cancel = (prompt: string) => call("cancelPrivacy", { ...fixed, run, prompt });
   const request = async <T>(
     resource: string,
@@ -137,6 +138,7 @@ export async function startCloudSession(
     if (response.state === "approved") {
       signal?.throwIfAborted();
       if (!active) throw Error("PRIVACY_CONTEXT_CHANGED");
+      if (response.syncKey) onceSyncKeys.set(resource, response.syncKey);
       return response.value;
     }
     const prompt = response.id;
@@ -155,7 +157,10 @@ export async function startCloudSession(
         response = await call<CloudDecision<T>>("privacyRead", { ...selection, prompt });
         signal?.throwIfAborted();
         if (!active) break;
-        if (response.state === "approved") return response.value;
+        if (response.state === "approved") {
+          if (response.syncKey) onceSyncKeys.set(resource, response.syncKey);
+          return response.value;
+        }
         if (response.id !== prompt || response.expires <= Date.now() / 1000)
           throw Error("PRIVACY_EXPIRED");
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -168,6 +173,11 @@ export async function startCloudSession(
   };
   return {
     run,
+    takeSyncKey(resource: string) {
+      const key = onceSyncKeys.get(resource);
+      onceSyncKeys.delete(resource);
+      return key;
+    },
     records: (resource: string) =>
       cloudRecords(call, context, resource, <T>(operation: unknown) =>
         request<T>(resource, operation),
@@ -176,6 +186,7 @@ export async function startCloudSession(
     async close() {
       if (!active) return;
       active = false;
+      onceSyncKeys.clear();
       await call("endPrivacyRun", { ...fixed, run });
     },
   };

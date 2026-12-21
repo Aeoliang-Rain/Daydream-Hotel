@@ -1250,6 +1250,23 @@ export function ProgramView({
           return;
         }
       }
+      if (
+        native &&
+        actions.current.account.product === "traveler" &&
+        !actions.current.account.disconnected &&
+        program.resources.some(
+          (r) =>
+            r.access === "owner" &&
+            r.location === "cloud" &&
+            r.classification === "private" &&
+            !r.encrypted &&
+            r.encryption !== "server_password_wrapped",
+        )
+      ) {
+        // Silent V28 encrypted auto-sync pull: downloads server-sealed ciphertext
+        // into the host's encrypted packet cache with zero prompt and zero plaintext.
+        void data.syncPull().catch(() => {});
+      }
       if (layer.allow?.length && (link || eligible.length)) {
         await transition(
           await frontend.run("connect", [[...(link?.actions ?? []), ...eligible], info.current()]),

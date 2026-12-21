@@ -200,7 +200,14 @@ export function useClipboard(title: string) {
 type Probe = (
   op: string,
   data: Record<string, unknown>,
-) => Promise<{ result?: { allowed: boolean; clipboardBytes: number; revision: string } }>;
+) => Promise<{
+  result?: {
+    allowed: boolean;
+    clipboardBytes: number;
+    revision: string;
+    automaticDevice?: boolean;
+  };
+}>;
 export function clipboardBridge(
   context: RecordContext,
   program: Program,
@@ -242,6 +249,7 @@ export function clipboardBridge(
         throw Error("UNDECLARED_OPERATION");
       if (!gesture) throw Error("FOREGROUND_REQUIRED");
       let pinned: string | undefined;
+      let automaticWrite = false;
       async function check(bytes: number) {
         guard();
         const info = await probe("check", {
@@ -252,6 +260,7 @@ export function clipboardBridge(
         guard();
         if (!info.result?.allowed || !/^\d+$/.test(info.result.revision))
           throw Error("CLIPBOARD_DENIED");
+        automaticWrite = direction === "write" && info.result.automaticDevice === true;
         // A temporary grant must not survive a revoke followed by a new grant.
         if (revision !== info.result.revision) {
           references.clear();
@@ -293,7 +302,13 @@ export function clipboardBridge(
           await check(bytes);
           if (typeof content !== "string") references.require(input.handle, format);
         };
-        await ask({ kind: "write", format, content, maximum, active, recheck });
+        if (automaticWrite) {
+          await recheck();
+          guard();
+          await write({ kind: "write", format, content, maximum, active });
+        } else {
+          await ask({ kind: "write", format, content, maximum, active, recheck });
+        }
         guard();
         return { format, bytes, written: true };
       }

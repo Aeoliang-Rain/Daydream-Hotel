@@ -28,7 +28,7 @@ pub(super) fn complete(
     let Some((instance, product, _)) = l.request.as_ref() else {
         return Ok(());
     };
-    if *product != "traveler" || (l.web && l.mode == "internal") {
+    if !matches!(*product, "traveler" | "studio" | "admin") || (l.web && l.mode == "internal") {
         return Ok(());
     }
     let authorization = allowed_url(g, &l.authorize)?;
@@ -120,14 +120,35 @@ async fn show(g: &Gateway, id: Uuid) -> Res<Value> {
     forward(g, json!({"action":"show","id":id,"issued":now()})).await
 }
 
+async fn show_manage(g: &Gateway, id: Uuid) -> Res<Value> {
+    forward(g, json!({"action":"manage_show","id":id,"issued":now()})).await
+}
+
 #[derive(Clone)]
 struct Isolated(Uuid, String);
 async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> {
-    let expected = env::var("IDENTITY_KEY_TRAVELER").map_err(|_| deny())?;
-    check(h, "x-identity-key", &expected)?;
+    let mut matched = false;
+    for env_key in [
+        "IDENTITY_KEY_TRAVELER",
+        "IDENTITY_KEY_STUDIO",
+        "IDENTITY_KEY_ADMIN",
+    ] {
+        if let Ok(expected) = env::var(env_key)
+            && check(h, "x-identity-key", &expected).is_ok()
+        {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return Err(deny());
+    }
     let id: Uuid = attribute(h, PROMPT)?.parse().map_err(|_| deny())?;
     let op = attribute(h, "x-hotel-operation")?;
-    let info = show(g, id).await?;
+    let info = match show(g, id).await {
+        Ok(v) => v,
+        Err(_) => show_manage(g, id).await?,
+    };
     if info["mode"] != "internal" || info["transport"] != transport || info["operation"] != op {
         return Err(deny());
     }
@@ -200,8 +221,9 @@ pub(super) async fn tunnel(
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/_ddh/privacy/{id}", get(page).post(submit))
+        .route("/_ddh/manage/{id}", get(manage_page).post(manage_submit))
         .route("/_ddh/privacy-assets/{file}", get(asset))
-        .layer(axum::extract::DefaultBodyLimit::max(2048))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
 }
 async fn asset(State(g): State<Shared>, h: HeaderMap, Path(file): Path<String>) -> Res<Response> {
     check_host(&g, &h)?;
@@ -409,6 +431,169 @@ async fn submit(
     )))
 }
 
+fn cloud_cap_label(cap: &str) -> &'static str {
+    match cap {
+        "cloudPrivacyRead" => "云端隐私读取（高风险）",
+        "payment" => "付费与扣费（高风险）",
+        "destructiveDelete" => "不可逆删除（高风险）",
+        "outboundSend" => "代为对外发送（高风险）",
+        "crossDreamDelegation" => "跨梦境委托（高风险）",
+        "studioPublish" => "造梦空间发布与上架（高风险）",
+        _ => "云端权限",
+    }
+}
+
+fn preset_label_zh(preset: &str) -> &'static str {
+    match preset {
+        "temporary" => "临时",
+        "incognito" => "无痕",
+        "script" => "脚本（含 AI）",
+        "custom" => "自定义",
+        _ => "个人",
+    }
+}
+
+fn render_manage_body(d: &Value, token: &str) -> String {
+    let preset = preset_label_zh(d["preset"].as_str().unwrap_or("personal"));
+    let product = match d["product"].as_str() {
+        Some("studio") => "造梦空间",
+        Some("admin") => "白日梦酒店后台",
+        _ => "白日梦酒店",
+    };
+    let mut caps_html = String::new();
+    let allowed = d["cloudAllowed"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if allowed.is_empty() {
+        caps_html.push_str("<p>本次登录当前未开启任何云端高风险预选权限。</p>");
+    } else {
+        for cap in &allowed {
+            caps_html.push_str(&format!(
+                r#"<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="revoke_login"><input type="hidden" name="scope" value="{cap}"><button type="submit">撤销 · {}</button></form>"#,
+                cloud_cap_label(cap)
+            ));
+        }
+        caps_html.push_str(&format!(
+            r#"<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="revoke_login"><input type="hidden" name="scope" value="all"><button type="submit" class="danger">一键关闭本次登录全部云端预选</button></form>"#
+        ));
+    }
+
+    let mut prefs_html = String::new();
+    let prefs = d["preferences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if prefs.is_empty() {
+        prefs_html.push_str("<p>当前没有已记住的云端永久免提醒偏好。</p>");
+    } else {
+        for item in &prefs {
+            let obj = escape(&item["object"]);
+            let title = escape(&item["title"]);
+            let res = escape(&item["resource"]);
+            let purpose = escape(&item["declaration"]["purpose"]);
+            prefs_html.push_str(&format!(
+                r#"<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="forget_privacy"><input type="hidden" name="object" value="{obj}"><p><strong>{title} · {res}</strong>（用途：{purpose}）</p><button type="submit" class="danger">清除永久免提醒并轮换同步密钥</button></form>"#
+            ));
+        }
+    }
+
+    format!(
+        r#"<h1>独立云端权限与隐私管理</h1>
+<p>当前应用：{product} · 当前预设：<strong>{preset}</strong>（仅限本次登录）。普通业务前端无权直接改权或清除永久免提醒，所有撤销仅在此高一级受信页面生效。</p>
+<section><h2>本次登录云端预选权限</h2>{caps_html}</section>
+<section><h2>云端永久免提醒偏好</h2>{prefs_html}</section>
+<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="cancel"><button type="submit" class="cancel">关闭管理页</button></form>"#
+    )
+}
+
+async fn manage_page(
+    State(g): State<Shared>,
+    scope: Option<axum::Extension<Isolated>>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Res<Response> {
+    check_host(&g, &h)?;
+    if h.get("sec-fetch-dest").is_some_and(|s| s != "document") {
+        return Err(deny());
+    }
+    let info = show_manage(&g, id).await?;
+    let set = verify(&g, &h, id, scope.as_ref(), &info, true)?;
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    let token = privacy::sign(
+        key,
+        "manage",
+        &json!([id, info["operation"], info["display"]]),
+    );
+    let body = render_manage_body(&info["display"], &token);
+    let mut out = render(body);
+    if let Some(cookie) = set {
+        out.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManageAnswer {
+    op: String,
+    csrf: String,
+    scope: Option<String>,
+    object: Option<String>,
+}
+
+async fn manage_submit(
+    State(g): State<Shared>,
+    scope: Option<axum::Extension<Isolated>>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(answer): Form<ManageAnswer>,
+) -> Res<Response> {
+    check_host(&g, &h)?;
+    check(&h, "origin", &g.origin)?;
+    if h.get("sec-fetch-site").is_some_and(|s| s != "same-origin")
+        || h.get("sec-fetch-dest").is_some_and(|s| s != "document")
+    {
+        return Err(deny());
+    }
+    let info = show_manage(&g, id).await?;
+    verify(&g, &h, id, scope.as_ref(), &info, false)?;
+    let key = g.visit_key.as_ref().ok_or_else(deny)?;
+    privacy::verify(
+        key,
+        "manage",
+        &json!([id, info["operation"], info["display"]]),
+        &answer.csrf,
+    )?;
+    let mut payload = json!({
+        "id": id,
+        "action": "manage_apply",
+        "issued": now(),
+        "operation": info["operation"],
+        "op": answer.op,
+    });
+    if let Some(s) = answer.scope {
+        payload["scope"] = json!(s);
+    }
+    if let Some(o) = answer.object {
+        payload["object"] = json!(o);
+    }
+    let out = forward(&g, payload).await?;
+    if out["saved"] != true {
+        return Err(deny());
+    }
+    let note = if answer.op == "cancel" {
+        "已取消权限管理"
+    } else if answer.op == "forget_privacy" {
+        "已清除永久免提醒并轮换同步密钥"
+    } else {
+        "已撤销所选云端权限"
+    };
+    Ok(render(format!(
+        "<h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p>"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -463,6 +648,33 @@ mod tests {
         assert!(html.contains(">永久</button>"));
         assert!(html.contains("不再问（危险：梦境升级或撤销后会失效）"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn manage_page_renders_per_item_cloud_revoke_and_permanent_forget_without_scripts() {
+        let display = serde_json::json!({
+            "product": "studio",
+            "preset": "custom",
+            "cloudAllowed": ["cloudPrivacyRead", "studioPublish"],
+            "preferences": [
+                {
+                    "object": "11111111-1111-4111-8111-111111111111",
+                    "title": "私密日记",
+                    "resource": "journal",
+                    "declaration": {"purpose": "个人备份<script>bad</script>"}
+                }
+            ]
+        });
+        let html = super::render_manage_body(&display, "csrf-manage-1");
+        assert!(html.contains("造梦空间"));
+        assert!(html.contains("自定义"));
+        assert!(html.contains(r#"name="scope" value="cloudPrivacyRead""#));
+        assert!(html.contains(r#"name="scope" value="studioPublish""#));
+        assert!(html.contains(r#"name="scope" value="all""#));
+        assert!(html.contains(r#"name="op" value="forget_privacy""#));
+        assert!(html.contains("清除永久免提醒并轮换同步密钥"));
+        assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
     }
 }

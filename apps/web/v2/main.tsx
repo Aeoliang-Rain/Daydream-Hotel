@@ -380,8 +380,24 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const [night, dark] = useState(() =>
     read("ddh.tone")
       ? read("ddh.tone") === "night"
-      : matchMedia("(prefers-color-scheme:dark)").matches,
+      : matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const query = matchMedia("(prefers-color-scheme: dark)");
+    const sync = (event?: MediaQueryListEvent) => {
+      if (!read("ddh.tone")) {
+        dark(event ? event.matches : query.matches);
+      }
+    };
+    sync();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", sync);
+      return () => query.removeEventListener("change", sync);
+    }
+    query.addListener(sync);
+    return () => query.removeListener(sync);
+  }, []);
   const [motion, animate] = useState(() => read("ddh.motion") ?? "play");
   const [unsaved, warn] = useState(false);
   useEffect(() => {
@@ -487,6 +503,8 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
             ADMIN_LOCKOUT: "请保留至少一种后台已部署的认证方式。",
             REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
             DENIED: "无权执行这项操作。",
+            HIGHER_PRIVILEGE_REQUIRED: "权限与永久免提醒仅可在独立更高层级管理界面修改。",
+            LOCAL_PERMISSION_DENIED: "当前登录未开启该本机权限，请在独立更高层级界面核对。",
             INVALID_SOURCE: "请核对仓库来源和项目资料。",
             ORIGIN_DENIED: "无法核验导入资格或来源。请核对酒店信任设置、梦境创建者和公开状态。",
             ORIGIN_CONFLICT: "请刷新项目，核对来源凭据、固定提交、包摘要和路由是否一致。",

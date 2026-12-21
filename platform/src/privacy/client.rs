@@ -30,7 +30,9 @@ impl Interactive {
         let Some(proof) = receipt else {
             return Ok(None);
         };
-        if s.product != "traveler" || pending.web && pending.method == "internal" {
+        if !matches!(s.product, "traveler" | "studio" | "admin")
+            || pending.web && pending.method == "internal"
+        {
             return Ok(None);
         }
         let (stamp, proof) = proof
@@ -92,7 +94,9 @@ pub(super) async fn tunnel(
 }
 async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) -> Res<Response> {
     let denied = || Fault(403, "PRIVACY_LOGIN_REQUIRED");
-    if s.product != "traveler" || tunnel && !channel_server::requested(&request) {
+    if !matches!(s.product, "traveler" | "studio" | "admin")
+        || tunnel && !channel_server::requested(&request)
+    {
         return Err(denied());
     }
     let h = request.headers();

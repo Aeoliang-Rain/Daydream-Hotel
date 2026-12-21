@@ -467,9 +467,13 @@ impl SyncKeyCache {
             }
             return;
         }
-        if cmd == "forgetPrivacy" || value["discardSyncKey"] == true {
+        if cmd == "forgetPrivacy"
+            || value["discardSyncKey"] == true
+            || value["actionTaken"]["discardSyncKey"] == true
+        {
             if let Some(object_id) = value["objectId"]
                 .as_str()
+                .or_else(|| value["actionTaken"]["objectId"].as_str())
                 .or_else(|| data["object"].as_str())
             {
                 if let (Some(u), Some(dream)) = (user, data["dream"].as_str()) {

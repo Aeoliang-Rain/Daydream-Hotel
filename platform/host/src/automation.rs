@@ -73,6 +73,12 @@ pub(super) struct Hub {
     detached: bool,
     view_generation: Arc<()>,
 }
+impl Hub {
+    #[cfg(windows)]
+    pub(super) fn jobs_keys(&self) -> Vec<String> {
+        self.jobs.keys()
+    }
+}
 struct Tool {
     key: String,
     label: String,

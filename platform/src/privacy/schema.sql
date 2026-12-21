@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS cloud_prompt(
 CREATE INDEX IF NOT EXISTS cloud_expires ON cloud_run(expires);
 CREATE INDEX IF NOT EXISTS cloud_run_dream_package ON cloud_run(dream,package);
 CREATE INDEX IF NOT EXISTS cloud_prompt_expires ON cloud_prompt(expires);
+CREATE TABLE IF NOT EXISTS cloud_manage_prompt(
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor uuid NOT NULL REFERENCES traveler,
+    operation text NOT NULL,
+    product text NOT NULL,
+    mode text NOT NULL,
+    transport text NOT NULL,
+    focus text NOT NULL DEFAULT 'all',
+    target_object uuid,
+    display jsonb NOT NULL,
+    login_revision bigint NOT NULL,
+    expires timestamptz NOT NULL DEFAULT clock_timestamp()+interval '180 seconds',
+    action_taken jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS cloud_manage_prompt_expires ON cloud_manage_prompt(expires);
 -- Keep the declaration lineage even when a resource leaves the manifest.
 CREATE TABLE IF NOT EXISTS privacy_extent(
     dream uuid NOT NULL REFERENCES dream, location text NOT NULL, resource text NOT NULL,

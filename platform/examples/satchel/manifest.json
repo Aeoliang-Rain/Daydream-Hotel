@@ -67,9 +67,7 @@
       "access": "owner",
       "privacy": {
         "purpose": "私人旅途记录整理",
-        "contents": [
-          "私人旅途记录正文"
-        ],
+        "contents": ["私人旅途记录正文"],
         "revision": 1
       }
     },
@@ -83,9 +81,7 @@
       "access": "owner",
       "privacy": {
         "purpose": "私人照片备份整理",
-        "contents": [
-          "私人照片备份原件"
-        ],
+        "contents": ["私人照片备份原件"],
         "revision": 1
       }
     },
@@ -125,9 +121,7 @@
       },
       "privacy": {
         "purpose": "私人素材记录整理",
-        "contents": [
-          "私人素材记录正文"
-        ],
+        "contents": ["私人素材记录正文"],
         "revision": 1
       }
     },
@@ -141,38 +135,17 @@
       "access": "owner",
       "privacy": {
         "purpose": "私人图纸同步整理",
-        "contents": [
-          "私人图纸同步原件"
-        ],
+        "contents": ["私人图纸同步原件"],
         "revision": 1
       }
     }
   ],
   "requirements": {
-    "platforms": [
-      "windows",
-      "android",
-      "web"
-    ],
-    "devices": [
-      "desktop",
-      "phone",
-      "tablet"
-    ],
-    "windows": [
-      "fullscreen",
-      "split",
-      "window"
-    ],
-    "orientation": [
-      "portrait",
-      "landscape"
-    ],
-    "inputAny": [
-      "touch",
-      "pointer",
-      "pen"
-    ],
+    "platforms": ["windows", "android", "web"],
+    "devices": ["desktop", "phone", "tablet"],
+    "windows": ["fullscreen", "split", "window"],
+    "orientation": ["portrait", "landscape"],
+    "inputAny": ["touch", "pointer", "pen"],
     "minWidth": 260,
     "minHeight": 320,
     "preferredWidth": 720,

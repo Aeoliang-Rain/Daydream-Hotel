@@ -351,6 +351,20 @@ impl Ledger {
         }
         entry.cloud_allowed.remove(cap)
     }
+    pub(crate) fn revoke_all(&self, op: &str, uid: Uuid, product: &str) -> bool {
+        let Ok(mut table) = self.choices.lock() else {
+            return false;
+        };
+        let Some(entry) = table.get_mut(op) else {
+            return false;
+        };
+        if entry.uid != uid || entry.product != product || entry.expires <= clock() {
+            return false;
+        }
+        entry.enabled = false;
+        entry.cloud_allowed.clear();
+        true
+    }
 }
 #[cfg(test)]
 mod tests {

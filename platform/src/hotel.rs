@@ -200,7 +200,7 @@ pub async fn start() {
     });
     let verifier = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         loop {
             match seals::step_verify_job(&verifier.pool, &verifier.volume, None, 64).await {
                 Ok(seals::StepResult::More) => {
@@ -241,9 +241,6 @@ async fn tick(s: &Hotel) -> Res<()> {
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
     history::capture(&t, true).await?;
     t.commit().await?;
-    let t = db.transaction().await?;
-    seals::enqueue_periodic_if_idle(&t).await?;
-    t.commit().await?;
     if s.volume.kind() != "offline" {
         let t = db.transaction().await?;
         recovery::refresh(&t, &s.volume).await?;
@@ -251,6 +248,9 @@ async fn tick(s: &Hotel) -> Res<()> {
         t.commit().await?;
         reclamation::drain(&mut db, &s.volume, 8).await?;
     }
+    let t = db.transaction().await?;
+    seals::enqueue_periodic_if_idle(&t).await?;
+    t.commit().await?;
     Ok(())
 }
 async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
@@ -326,7 +326,7 @@ async fn privacy_approval(
         .ok_or(Fault(403, "DENIED"))?;
     let mut db = s.db().await?;
     let t = db.transaction().await?;
-    let result = privacy::gateway(&t, &body, signature).await?;
+    let result = privacy::gateway(&t, &body, signature, &s.visits, s.sync_key.as_ref()).await?;
     t.commit().await?;
     Ok(Json(result))
 }
@@ -416,24 +416,29 @@ async fn api(
         control::allowed(&t, uid, None, cmd).await?;
     }
     if cmd == "me"
-        && product == "traveler"
+        && matches!(product, "traveler" | "studio" | "admin")
         && v["interactive"] == true
         && v["privacySession"].is_object()
     {
-        privacy::establish(&t, s.instance, uid, &v).await?;
+        privacy::establish(&t, s.instance, uid, product, &v).await?;
+    }
+    if v["fromClientProxy"] == true && matches!(cmd, "closeLoginChoice" | "forgetPrivacy") {
+        return Err(Fault(403, "HIGHER_PRIVILEGE_REQUIRED"));
     }
     let mut http_status = StatusCode::OK;
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
- "endCloudLogin" if product=="traveler"=>{
- if let Ok(login)=id(&v,"pushSession"){t.execute("DELETE FROM background_execution WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;}
+ "endCloudLogin" if matches!(product, "traveler" | "studio" | "admin") =>{
+ if product=="traveler" && let Ok(login)=id(&v,"pushSession"){t.execute("DELETE FROM background_execution WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;}
  privacy::end(&t,uid,&v).await?},
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data,s.sync_key.as_ref()).await?,
  "checkPrivacyPrompt" if product=="traveler"=>privacy::check_prompt(&t,uid,data).await?,
+ "openCloudManage" if matches!(product, "traveler" | "studio" | "admin") => privacy::open_manage(&t, s.instance, uid, product, &v, &s.visits).await?,
+ "checkManagePrompt" if matches!(product, "traveler" | "studio" | "admin") => privacy::check_manage(&t, uid, data).await?,
  "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
  "pushDevice" if product=="traveler"||(operator&&data["op"]=="list")=>s.push.binding(&t,uid,&v).await?,
  "pushInbox" if product=="traveler"=>push::inbox(&t,uid,id(&v,"pushSession")?,data).await?,
@@ -550,13 +555,21 @@ async fn api(
          "cloudPrivacy": cloud_privacy,
          "localPrivacy": false,
          "device": false,
+         "preset": "personal",
+         "cloudAllowed": if cloud_privacy { json!(["cloudPrivacyRead"]) } else { json!([]) },
      });
      if let Some(op) = v["visit"].as_str()
          && let Some(st) = s.visits.status(op, uid, product)
-         && let Some(preset) = st.get("preset")
      {
-         login_choices["preset"] = preset.clone();
+         if let Some(preset) = st.get("preset") {
+             login_choices["preset"] = preset.clone();
+         }
          login_choices["cloudAllowed"] = st["cloudAllowed"].clone();
+         if let Some(exp) = st.get("expires") {
+             login_choices["expires"] = exp.clone();
+         }
+     } else if let Some(exp) = v["visitExpires"].as_u64().or_else(|| v["privacySession"]["expires"].as_u64()) {
+         login_choices["expires"] = json!(exp);
      }
      json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":login_choices,"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL})
  },

@@ -844,6 +844,8 @@ async function takeover(dest, builder, oldPoints) {
     const restoredActor = await call("me");
     assert.equal(restoredActor.id, actor);
     assert.deepEqual(restoredActor.loginChoices, {
+      preset: "personal",
+      cloudAllowed: [],
       cloudPrivacy: false,
       localPrivacy: false,
       device: false,

@@ -30,6 +30,34 @@ pub(super) struct LocalLoginDecision {
     pub local_allowed: BTreeSet<LoginPermission>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LocalManagePreferenceItem {
+    pub object: String,
+    pub dream: String,
+    pub resource: String,
+    pub label: String,
+    pub purpose: String,
+    pub contents: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LocalManageRequest {
+    pub summary: String,
+    pub preset: LoginPreset,
+    pub active_local: BTreeSet<LoginPermission>,
+    pub local_preferences: Vec<LocalManagePreferenceItem>,
+    pub focus_object: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LocalManageDecision {
+    pub revoke_permissions: Vec<String>,
+    pub forget_local_objects: Vec<String>,
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -497,6 +525,20 @@ impl Choices {
             });
         }
     }
+    pub(super) fn is_local_denied(&self, perm: LoginPermission) -> bool {
+        self.denied_local.contains(&perm)
+            || (perm == LoginPermission::LocalPrivacyRead && self.denied[0])
+            || (perm != LoginPermission::LocalPrivacyRead
+                && perm.authority() == PermissionAuthority::Local
+                && self.denied[1])
+    }
+    pub(super) fn active_local_permissions(&self) -> BTreeSet<LoginPermission> {
+        LoginPermission::ALL_LOCAL_PERMISSIONS
+            .iter()
+            .copied()
+            .filter(|&perm| self.allows_local_permission(perm))
+            .collect()
+    }
     pub(super) fn allows_local_permission(&self, perm: LoginPermission) -> bool {
         if perm.authority() != PermissionAuthority::Local
             || self.pending.is_some()
@@ -582,9 +624,16 @@ impl Choices {
                 .filter(|perm| !self.denied_local.contains(perm))
                 .collect();
             v["localAllowed"] = json!(local_allowed);
-            if !p.cloud_allowed.is_empty() {
-                v["cloudAllowed"] = json!(p.cloud_allowed);
+            v["cloudAllowed"] = json!(p.cloud_allowed);
+        } else {
+            v["preset"] = json!(LoginPreset::Personal);
+            let local_allowed: Vec<LoginPermission> = self.active_local_permissions().into_iter().collect();
+            v["localAllowed"] = json!(local_allowed);
+            let mut cloud_allowed = Vec::new();
+            if cloud {
+                cloud_allowed.push(LoginPermission::CloudPrivacyRead);
             }
+            v["cloudAllowed"] = json!(cloud_allowed);
         }
         v
     }
@@ -877,9 +926,29 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
             }
         });
     }
-    reply["loginChoices"] = c
+    let hotel_choices = reply["loginChoices"].clone();
+    let mut merged = c
         .choices
-        .policy_summary(c.visit.is_some() && reply["loginChoices"]["cloudPrivacy"] == true);
+        .policy_summary(c.visit.is_some() && hotel_choices["cloudPrivacy"] == true);
+    if c.visit.is_some() {
+        if let Some(arr) = hotel_choices.get("cloudAllowed").filter(|v| v.is_array()) {
+            merged["cloudAllowed"] = arr.clone();
+        }
+        if let Some(exp) = hotel_choices.get("expires").filter(|v| v.is_u64()) {
+            merged["expires"] = exp.clone();
+        }
+        if c.choices.policy.is_none()
+            && let Some(preset) = hotel_choices.get("preset").filter(|v| v.is_string())
+        {
+            merged["preset"] = preset.clone();
+        }
+    } else {
+        merged["cloudAllowed"] = json!([]);
+        if let Some(exp) = hotel_choices.get("expires").filter(|v| v.is_u64()) {
+            merged["expires"] = exp.clone();
+        }
+    }
+    reply["loginChoices"] = merged;
 }
 pub const PASSWORD_LOSS_WARNING: &str = "密码仅用于本机派生密钥，平台无法找回；丢失密码将导致此存储对象数据永久丢失，且备份无法恢复。";
 
@@ -932,6 +1001,29 @@ fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
         return result;
     }
     dialog::show_login(request)
+}
+
+pub(super) fn ask_manage(request: &LocalManageRequest) -> Option<LocalManageDecision> {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("DAYDREAM_NATIVE_WIN32_DIALOG").is_none()
+            && let Ok(result) = isolated_modal::show_manage(request)
+        {
+            return result;
+        }
+        dialog::show_manage(request)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let encoded = serde_json::to_string(request).ok()?;
+        let raw = super::android::manage_local(&encoded).ok()??;
+        serde_json::from_str::<LocalManageDecision>(&raw).ok()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        let _ = request;
+        None
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1115,6 +1207,194 @@ f.addEventListener('change',sync);</script></main></body></html>",
         }))
     }
 
+    const MAX_HTTP_BYTES: usize = 64 * 1024;
+    const MAX_HTTP_BODY_BYTES: usize = 32 * 1024;
+
+    pub(super) fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        while Instant::now() < deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > MAX_HTTP_BYTES {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = std::str::from_utf8(&buf[..pos]).ok()?;
+                        for line in headers.lines().skip(1) {
+                            if let Some((name, val)) = line.split_once(':') {
+                                let key = name.trim();
+                                if key.eq_ignore_ascii_case("transfer-encoding") {
+                                    return None;
+                                }
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    let len = val.trim().parse::<usize>().ok()?;
+                                    if len > MAX_HTTP_BODY_BYTES {
+                                        return None;
+                                    }
+                                    content_length = len;
+                                }
+                            }
+                        }
+                        header_end = Some(pos + 4);
+                    }
+                    if let Some(start) = header_end
+                        && buf.len() >= start + content_length
+                    {
+                        buf.truncate(start + content_length);
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if let Some(start) = header_end
+                        && buf.len() >= start + content_length
+                    {
+                        buf.truncate(start + content_length);
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+        let start = header_end?;
+        if buf.len() < start + content_length {
+            return None;
+        }
+        buf.truncate(start + content_length);
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    pub(super) fn render_manage_html(
+        req: &LocalManageRequest,
+        action_path: &str,
+        csrf: &str,
+    ) -> String {
+        let mut perms_html = String::new();
+        if req.active_local.is_empty() {
+            perms_html.push_str("<p>当前没有已开启的本次登录本机预选权限。</p>");
+        } else {
+            for &perm in &req.active_local {
+                let wire = perm.wire_name();
+                perms_html.push_str(&format!(
+                    "<label class=\"row\"><input type=\"checkbox\" name=\"revokePerm\" value=\"{wire}\"><span>撤销：{}</span></label>\n",
+                    html_escape(perm.label_zh())
+                ));
+            }
+        }
+        let mut prefs_html = String::new();
+        if req.local_preferences.is_empty() {
+            prefs_html.push_str("<p>当前没有记住的本机永久免提醒偏好。</p>");
+        } else {
+            for item in &req.local_preferences {
+                let checked = if req.focus_object.as_deref() == Some(item.object.as_str()) {
+                    " checked"
+                } else {
+                    ""
+                };
+                let contents = html_escape(&item.contents.join("、"));
+                prefs_html.push_str(&format!(
+                    "<label class=\"row warn\"><input type=\"checkbox\" name=\"forgetObject\" value=\"{}\"{checked}><span>清除永久免提醒：{}（{} · {}）</span></label>\n",
+                    html_escape(&item.object),
+                    html_escape(&item.label),
+                    html_escape(&item.purpose),
+                    contents
+                ));
+            }
+        }
+        let preset_name = preset_label(req.preset);
+        format!(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>白日梦酒店 · 独立本机权限与隐私管理</title>\
+<style>\
+:root{{color-scheme:light dark;font-family:\"Segoe UI\",\"Noto Sans SC\",sans-serif;}}\
+body{{margin:0;padding:18px;background:Canvas;color:CanvasText;line-height:1.5;}}\
+main{{max-width:620px;margin:0 auto;}}\
+h1{{font-size:18px;margin:0 0 8px;}}\
+pre.summary{{white-space:pre-wrap;font-family:inherit;background:Field;border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:0 0 12px;}}\
+.badge{{display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid GrayText;font-weight:600;}}\
+fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:10px 0;}}\
+legend{{font-weight:600;padding:0 6px;}}\
+.row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
+.actions{{display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
+button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
+</style></head><body><main>\
+<h1>独立本机权限与隐私管理（高一级受信界面）</h1>\
+<p>当前预设：<span class=\"badge\">{preset_name}</span>（仅限本次登录；普通业务前端无权直接修改）</p>\
+<pre class=\"summary\">{}</pre>\
+<form method=\"post\" action=\"{action_path}\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+<fieldset><legend>本次登录已开启的本机权限（勾选即立即撤销）</legend>{perms_html}</fieldset>\
+<fieldset><legend>本机永久免提醒偏好（勾选即清除并恢复读取提醒）</legend>{prefs_html}</fieldset>\
+<div class=\"actions\">\
+<button type=\"submit\" name=\"action\" value=\"cancel\">关闭</button>\
+<button type=\"submit\" name=\"action\" value=\"revoke_all_local\">一键关闭全部本机预选</button>\
+<button type=\"submit\" name=\"action\" value=\"apply\" autofocus>应用所选撤销</button>\
+</div></form></main></body></html>",
+            html_escape(&req.summary)
+        )
+    }
+
+    pub(super) fn parse_manage_post(
+        body: &str,
+        expected_csrf: &str,
+    ) -> Result<Option<LocalManageDecision>, &'static str> {
+        let mut csrf = None;
+        let mut action = None;
+        let mut revoke_permissions = Vec::new();
+        let mut forget_local_objects = Vec::new();
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            match k.as_ref() {
+                "csrf" => csrf = Some(v.into_owned()),
+                "action" => action = Some(v.into_owned()),
+                "revokePerm" => {
+                    let perm = LoginPermission::from_wire_name(&v)?;
+                    if perm.authority() != PermissionAuthority::Local {
+                        return Err("CLOUD_PERMISSION_IMMUTABLE_LOCALLY");
+                    }
+                    revoke_permissions.push(perm.wire_name().to_owned());
+                }
+                "forgetObject" => {
+                    let obj = v.trim();
+                    if !obj.is_empty() && obj.len() <= 128 && obj.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        forget_local_objects.push(obj.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if csrf.as_deref() != Some(expected_csrf) {
+            return Err("CSRF_MISMATCH");
+        }
+        match action.as_deref() {
+            Some("revoke_all_local") => Ok(Some(LocalManageDecision {
+                revoke_permissions: vec!["localPrivacy".to_owned(), "device".to_owned()],
+                forget_local_objects,
+            })),
+            Some("apply") => Ok(Some(LocalManageDecision {
+                revoke_permissions,
+                forget_local_objects,
+            })),
+            _ => Ok(None),
+        }
+    }
+
     #[cfg(windows)]
     fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
         let response = format!(
@@ -1170,11 +1450,10 @@ Connection: close\r\n\r\n{body}",
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 32 * 1024];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let Some(raw) = read_http_request(&mut stream) else {
+                        write_response(&mut stream, "400 Bad Request", "Bad request");
+                        continue;
+                    };
                     let first_line = raw.lines().next().unwrap_or("");
                     if first_line.starts_with(&format!("GET {path} HTTP/")) {
                         write_response(&mut stream, "200 OK", &html);
@@ -1187,6 +1466,87 @@ Connection: close\r\n\r\n{body}",
                                     &mut stream,
                                     "200 OK",
                                     "<!doctype html><meta charset=\"utf-8\"><p>已收到本机确认结果，可关闭窗口。</p><script>window.close();</script>",
+                                );
+                                break;
+                            }
+                            Err(_) => {
+                                write_response(&mut stream, "403 Forbidden", "Invalid request");
+                            }
+                        }
+                    } else {
+                        write_response(&mut stream, "404 Not Found", "Not found");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&profile);
+        Ok(outcome)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn show_manage(req: &LocalManageRequest) -> Result<Option<LocalManageDecision>, ()> {
+        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|v| std::path::PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
+            .find(|v| v.is_file())
+            .ok_or(())?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ())?;
+        let port = listener.local_addr().map_err(|_| ())?.port();
+        listener.set_nonblocking(true).map_err(|_| ())?;
+        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let path = format!("/_ddh/local-manage/{token}");
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let profile = std::env::temp_dir().join(format!("ddh-local-manage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&profile).map_err(|_| ())?;
+        let mut child = std::process::Command::new(edge)
+            .args([
+                "--inprivate",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--window-size=680,720",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--app={url}"))
+            .spawn()
+            .map_err(|_| {
+                let _ = std::fs::remove_dir_all(&profile);
+            })?;
+        let html = render_manage_html(req, &path, &csrf);
+        let deadline = Instant::now() + Duration::from_secs(118);
+        let mut outcome: Option<LocalManageDecision> = None;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let Some(raw) = read_http_request(&mut stream) else {
+                        write_response(&mut stream, "400 Bad Request", "Bad request");
+                        continue;
+                    };
+                    let first_line = raw.lines().next().unwrap_or("");
+                    if first_line.starts_with(&format!("GET {path} HTTP/")) {
+                        write_response(&mut stream, "200 OK", &html);
+                    } else if first_line.starts_with(&format!("POST {path} HTTP/")) {
+                        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        match parse_manage_post(body, &csrf) {
+                            Ok(decision) => {
+                                outcome = decision;
+                                write_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "<!doctype html><meta charset=\"utf-8\"><p>已更新本机权限与隐私偏好，可关闭窗口。</p><script>window.close();</script>",
                                 );
                                 break;
                             }
@@ -1443,6 +1803,119 @@ mod dialog {
         request: &super::LocalLoginRequest,
     ) -> Option<super::LocalLoginDecision> {
         run_login_dialog(request, Some(login_events))
+    }
+
+    fn present_manage(summary: &str, handler: DLGPROC) -> i32 {
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [3, 0, 0, 338, 210, 0, 0] {
+            t.word(n)
+        }
+        t.text("白日梦酒店 · 独立本机权限与隐私管理");
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(
+            105,
+            [12, 10, 314, 152],
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            &summary.replace('\n', "\r\n"),
+        );
+        t.control(2, [144, 172, 86, 24], WS_TABSTOP.0, "取消");
+        t.control(
+            1,
+            [238, 172, 88, 24],
+            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            "确认撤销",
+        );
+        // SAFETY: aligned template valid until DialogBoxIndirectParamW returns.
+        unsafe { DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(0)) as i32 }
+    }
+
+    pub(super) fn show_manage(
+        request: &super::LocalManageRequest,
+    ) -> Option<super::LocalManageDecision> {
+        let mut lines = vec![request.summary.clone()];
+        if let Some(obj) = &request.focus_object
+            && let Some(item) = request.local_preferences.iter().find(|p| &p.object == obj)
+        {
+            lines.push(format!(
+                "即将清除本机永久免提醒：{}（{}）",
+                item.label, item.purpose
+            ));
+            let text = lines.join("\n");
+            let choice = present_manage(&text, Some(manage_confirm_events));
+            return if choice == 1 {
+                Some(super::LocalManageDecision {
+                    revoke_permissions: Vec::new(),
+                    forget_local_objects: vec![obj.clone()],
+                })
+            } else {
+                None
+            };
+        }
+        if !request.active_local.is_empty() {
+            let names = request
+                .active_local
+                .iter()
+                .map(|p| p.label_zh())
+                .collect::<Vec<_>>()
+                .join("、");
+            lines.push(format!("已开启的本机预选权限：{names}"));
+        }
+        if !request.local_preferences.is_empty() {
+            lines.push(format!(
+                "已记住的本机永久免提醒对象数：{}",
+                request.local_preferences.len()
+            ));
+        }
+        lines.push("点击「确认撤销」将关闭所有本机预选并清除聚焦对象。".into());
+        let text = lines.join("\n");
+        let choice = present_manage(&text, Some(manage_confirm_events));
+        if choice == 1 {
+            Some(super::LocalManageDecision {
+                revoke_permissions: vec!["localPrivacy".into(), "device".into()],
+                forget_local_objects: request
+                    .local_preferences
+                    .iter()
+                    .map(|p| p.object.clone())
+                    .collect(),
+            })
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "system" fn manage_confirm_events(
+        window: HWND,
+        msg: u32,
+        param: WPARAM,
+        _: LPARAM,
+    ) -> isize {
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    if SetTimer(Some(window), 1, 118_000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                    }
+                    return 1;
+                }
+                WM_CLOSE | WM_TIMER => {
+                    let _ = EndDialog(window, 0);
+                }
+                WM_COMMAND => match (param.0 & 0xffff) as i32 {
+                    1 => {
+                        let _ = EndDialog(window, 1);
+                    }
+                    2 => {
+                        let _ = EndDialog(window, 0);
+                    }
+                    _ => return 0,
+                },
+                _ => return 0,
+            }
+        }
+        1
     }
 
     fn run_login_dialog(
@@ -2380,6 +2853,53 @@ mod tests {
             isolated_modal::parse_post("csrf=csrf123&action=confirm&perm=strongVault", "csrf123")
                 .unwrap_err(),
             "FORBIDDEN_PREALLOW_CAPABILITY"
+        );
+    }
+
+    #[test]
+    fn isolated_modal_reads_split_tcp_header_and_body_and_parses_manage_post() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = "csrf=tok999&action=apply&revokePerm=foregroundMicrophone&forgetObject=obj-123";
+        let header = format!(
+            "POST /_ddh/local-manage/abc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(header.as_bytes()).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            s.write_all(&body.as_bytes()[..20]).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            s.write_all(&body.as_bytes()[20..]).unwrap();
+            s.flush().unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let raw = isolated_modal::read_http_request(&mut server).expect("full HTTP request");
+        client.join().unwrap();
+        let (_, parsed_body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(parsed_body, body);
+
+        let decision = isolated_modal::parse_manage_post(parsed_body, "tok999")
+            .unwrap()
+            .expect("applied");
+        assert_eq!(decision.revoke_permissions, vec!["foregroundMicrophone"]);
+        assert_eq!(decision.forget_local_objects, vec!["obj-123"]);
+
+        // Reject cloud permission tampering and wrong CSRF
+        assert_eq!(
+            isolated_modal::parse_manage_post("csrf=tok999&action=apply&revokePerm=payment", "tok999")
+                .unwrap_err(),
+            "CLOUD_PERMISSION_IMMUTABLE_LOCALLY"
+        );
+        assert_eq!(
+            isolated_modal::parse_manage_post(parsed_body, "wrong").unwrap_err(),
+            "CSRF_MISMATCH"
         );
     }
 }

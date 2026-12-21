@@ -91,9 +91,49 @@ async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Result<SocketA
     }
     Ok(next)
 }
+pub(super) fn required_permissions(
+    route: &Value,
+) -> Result<Vec<crate::login_policy::LoginPermission>> {
+    let protocol = route["protocol"].as_str().ok_or(INVALID)?;
+    let socket = protocol == "socket";
+    let (url, zone) =
+        target::address(route["url"].as_str().ok_or(INVALID)?, socket).ok_or(DENY)?;
+    let cleartext = matches!(url.scheme(), "ws" | "http");
+    if route["zone"] != zone || route["cleartext"] != cleartext {
+        return Err(DENY);
+    }
+    let mut perms = Vec::with_capacity(2);
+    match zone {
+        "netLocal" | "netLan" => perms.push(crate::login_policy::LoginPermission::LanAndLocalhost),
+        "netPublic" => perms.push(crate::login_policy::LoginPermission::OutboundNetwork),
+        _ => return Err(DENY),
+    }
+    if cleartext {
+        perms.push(crate::login_policy::LoginPermission::PlaintextNetwork);
+    }
+    Ok(perms)
+}
+
 impl Transport {
     pub(super) async fn open(route: &Value, data: String, port: u16, hotel: &str) -> Result<Self> {
         Self::connect(route, data, port, hotel, Client::builder(), None).await
+    }
+    pub(super) async fn open_authorized<F>(
+        route: &Value,
+        data: String,
+        port: u16,
+        hotel: &str,
+        allows: F,
+    ) -> Result<Self>
+    where
+        F: Fn(crate::login_policy::LoginPermission) -> bool,
+    {
+        for perm in required_permissions(route)? {
+            if !allows(perm) {
+                return Err("LOCAL_PERMISSION_DENIED");
+            }
+        }
+        Self::open(route, data, port, hotel).await
     }
     async fn connect(
         route: &Value,

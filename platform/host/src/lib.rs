@@ -312,6 +312,34 @@ async fn connect(
 async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
     resolve_with_cache(s, v, None).await
 }
+fn loopback_test_ca(entry: &str) -> Option<reqwest::Certificate> {
+    let parsed = Url::parse(entry).ok()?;
+    if parsed.scheme() != "https" || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = std::env::var_os("DAYDREAM_LOOPBACK_CA_PEM").map(PathBuf::from)?;
+    #[cfg(target_os = "android")]
+    let path = {
+        let root = crate::android::storage_root().ok()?;
+        let root_str = root.to_string_lossy();
+        let pkg = if root_str.contains("top.aeoliang.hotel.admin.preview.emulator") {
+            "top.aeoliang.hotel.admin.preview.emulator"
+        } else if root_str.contains("top.aeoliang.hotel.preview.emulator") {
+            "top.aeoliang.hotel.preview.emulator"
+        } else {
+            return None;
+        };
+        PathBuf::from(format!(
+            "/sdcard/Android/data/{pkg}/files/emulator-test-ca.pem"
+        ))
+    };
+    #[cfg(not(any(windows, target_os = "android")))]
+    let path: PathBuf = return None;
+    let pem = std::fs::read(path).ok()?;
+    reqwest::Certificate::from_pem(&pem).ok()
+}
+
 async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcome<Connection> {
     let entry = address(v["entry"].as_str().ok_or_else(bad)?)?;
     let mut headers = HeaderMap::new();
@@ -362,6 +390,9 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
             return Err(bad());
         }
         builder = builder.proxy(reqwest::Proxy::all(u).map_err(|_| bad())?)
+    }
+    if let Some(ca) = loopback_test_ca(&entry) {
+        builder = builder.add_root_certificate(ca);
     }
     let http = builder.build().map_err(|_| bad())?;
     let (info, disconnected) = match http.get(format!("{entry}/client/info")).send().await {
@@ -1131,17 +1162,169 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     }else{None};
     let c = lock.as_mut().ok_or_else(signed_out)?;
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+    if matches!(
+        body["command"].as_str(),
+        Some("closeLoginChoice" | "forgetLocalPrivacy" | "forgetPrivacy")
+    ) {
+        return Err(fail(StatusCode::FORBIDDEN, "HIGHER_PRIVILEGE_REQUIRED"));
+    }
     #[cfg(any(windows, target_os = "android"))]
-    if s.product == "traveler"
-        && let Some(cmd @ ("localPrivacyPreferences" | "forgetLocalPrivacy")) =
-            body["command"].as_str()
-    {
+    if body["command"] == "manageLocalPermissions" {
+        let owner = connection_owner(c).ok_or_else(signed_out)?.to_owned();
+        let instance = c.instance.clone();
+        let focus_object = body["data"]["object"].as_str().map(str::to_owned);
+        let active_local = c.choices.active_local_permissions();
+        let preset = c.choices.staged_preset();
+        let local_preferences: Vec<choices::LocalManagePreferenceItem> = if s.product == "traveler"
+            && let Some(v) = c.binding.vault()
+            && let Ok(Value::Array(items)) = v.manage_read("localPrivacyPreferences", &Value::Null)
+        {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let object = item["object"].as_str()?.to_owned();
+                    let dream = item["dream"].as_str().unwrap_or_default().to_owned();
+                    let resource = item["resource"].as_str().unwrap_or_default().to_owned();
+                    let label = item["label"]
+                        .as_str()
+                        .unwrap_or(&resource)
+                        .to_owned();
+                    let purpose = item["declaration"]["purpose"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let contents = item["declaration"]["contents"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(choices::LocalManagePreferenceItem {
+                        object,
+                        dream,
+                        resource,
+                        label,
+                        purpose,
+                        contents,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let req = choices::LocalManageRequest {
+            summary: format!(
+                "白日梦酒店（{}）· 独立本机权限与隐私管理\n仅限本次登录；撤销后立即生效并中止无其他授权的在途采集、联网或后台任务。",
+                s.product
+            ),
+            preset,
+            active_local,
+            local_preferences,
+            focus_object,
+        };
+        drop(lock);
+        let decision = tokio::task::spawn_blocking(move || choices::ask_manage(&req))
+            .await
+            .unwrap_or(None);
+        let Some(decision) = decision else {
+            return Ok(Json(json!({"managed":true,"changed":false,"revoked":[],"clearedLocal":[]})).into_response());
+        };
+        let mut lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let c = lock.as_mut().ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        if c.instance != instance || connection_owner(c) != Some(owner.as_str()) {
+            return Err(signed_out());
+        }
+        let mut revoked = Vec::new();
+        for scope in decision.revoke_permissions {
+            let valid_local = matches!(scope.as_str(), "localPrivacy" | "device")
+                || login_policy::LoginPermission::from_wire_name(&scope)
+                    .is_ok_and(|p| p.authority() == login_policy::PermissionAuthority::Local);
+            if !valid_local {
+                continue;
+            }
+            if c.choices.close(&scope) {
+                revoked.push(scope.clone());
+                match scope.as_str() {
+                    "device" => {
+                        c.network.withdraw(None);
+                        #[cfg(windows)]
+                        {
+                            let apps: Vec<String> =
+                                c.automation.jobs_keys();
+                            for app in apps {
+                                automation::background::retire(
+                                    &mut c.automation,
+                                    &c.runs,
+                                    c.surfaces.as_mut(),
+                                    &app,
+                                );
+                            }
+                        }
+                    }
+                    "backgroundRun" => {
+                        #[cfg(windows)]
+                        {
+                            let apps: Vec<String> = c.automation.jobs_keys();
+                            for app in apps {
+                                automation::background::retire(
+                                    &mut c.automation,
+                                    &c.runs,
+                                    c.surfaces.as_mut(),
+                                    &app,
+                                );
+                            }
+                        }
+                    }
+                    "lanAndLocalhost" => {
+                        c.network
+                            .withdraw_permission(login_policy::LoginPermission::LanAndLocalhost);
+                    }
+                    "plaintextNetwork" => {
+                        c.network
+                            .withdraw_permission(login_policy::LoginPermission::PlaintextNetwork);
+                    }
+                    "outboundNetwork" => {
+                        c.network
+                            .withdraw_permission(login_policy::LoginPermission::OutboundNetwork);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut cleared_local = Vec::new();
+        if s.product == "traveler"
+            && !decision.forget_local_objects.is_empty()
+            && let Some(v) = c.binding.vault()
+        {
+            for obj in decision.forget_local_objects {
+                if let Ok(res) = v.manage_read("forgetLocalPrivacy", &json!({"object": obj}))
+                    && res["cleared"] == true
+                {
+                    cleared_local.push(obj);
+                }
+            }
+        }
+        let changed = !revoked.is_empty() || !cleared_local.is_empty();
+        return Ok(Json(json!({
+            "managed": true,
+            "changed": changed,
+            "revoked": revoked,
+            "clearedLocal": cleared_local,
+        }))
+        .into_response());
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if s.product == "traveler" && body["command"] == "localPrivacyPreferences" {
         let v = c
             .binding
             .vault()
             .ok_or_else(|| fail(StatusCode::CONFLICT, "LOCAL_STORAGE_UNAVAILABLE"))?;
         return Ok(Json(
-            v.manage_read(cmd, &body["data"])
+            v.manage_read("localPrivacyPreferences", &body["data"])
                 .map_err(|e| fail(StatusCode::CONFLICT, e))?,
         )
         .into_response());
@@ -1204,33 +1387,6 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         let data = body["data"].clone();
         let out = profiles::offline::dispatch(&c.binding, &cmd, data).await?;
         return Ok(Json(out).into_response());
-    }
-    let mut close_login_scope: Option<String> = None;
-    if body["command"] == "closeLoginChoice" {
-        let scope = body["data"]["scope"].as_str().ok_or_else(bad)?;
-        match scope {
-            "localPrivacy" | "device" => {
-                c.choices.close(scope);
-                return Ok(Json(json!({"closed":scope})).into_response());
-            }
-            "cloudPrivacy" | "all" => {
-                c.choices.close(scope);
-                c.sync_keys.discard_all();
-                close_login_scope = Some(scope.to_owned());
-            }
-            other => {
-                let perm = login_policy::LoginPermission::from_wire_name(other)
-                    .map_err(|_| bad())?;
-                c.choices.close(other);
-                if perm.authority() == login_policy::PermissionAuthority::Local {
-                    return Ok(Json(json!({"closed":other})).into_response());
-                }
-                if perm == login_policy::LoginPermission::CloudPrivacyRead {
-                    c.sync_keys.discard_all();
-                }
-                close_login_scope = Some(other.to_owned());
-            }
-        }
     }
     if body["command"]=="peer" && s.product=="traveler" {
         let request=&body["data"];
@@ -1474,11 +1630,14 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
             if cmd == "check"
                 && body["data"]["validationOnly"] == true
-                && (body["data"].get("locationProbe").is_some() || body["data"].get("captureProbe").is_some())
+                && (body["data"].get("locationProbe").is_some()
+                    || body["data"].get("captureProbe").is_some()
+                    || body["data"].get("clipboardProbe").is_some())
                 && let Some(result) = value["result"].as_object_mut()
             {
                 // The hotel reports policy. Only the verified native login can
                 // waive the matching per-capability prompt. A system grant is separate.
+                let mut revoked_clipboard = false;
                 let allowed_by_login = if let Some(cap) = body["data"].get("captureProbe") {
                     let dev = cap["device"].as_str().unwrap_or_default();
                     let bg = cap["background"] == true;
@@ -1488,9 +1647,24 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                         || loc["background"] == true
                         || matches!(loc["mode"].as_str(), Some("continuous" | "watch"));
                     c.choices.allows_location(continuous)
+                } else if let Some(clip) = body["data"].get("clipboardProbe") {
+                    let perm = match clip["direction"].as_str() {
+                        Some("write") => Some(login_policy::LoginPermission::ClipboardWrite),
+                        Some("read") => Some(login_policy::LoginPermission::ClipboardRead),
+                        _ => None,
+                    };
+                    if let Some(p) = perm {
+                        revoked_clipboard = c.choices.is_local_denied(p);
+                        c.choices.allows_local_permission(p)
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
+                if revoked_clipboard {
+                    result.insert("allowed".into(), Value::Bool(false));
+                }
                 let automatic = c.binding.owner.is_some()
                     && !c.disconnected
                     && allowed_by_login
@@ -1677,45 +1851,43 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
             value["disconnected"] = json!(c.disconnected);
             choices::confirm(&s, c, &mut value);
-        } else if body["command"] == "closeLoginChoice" {
-            if matches!(close_login_scope.as_deref(), Some("all")) {
-                c.visit = None;
-            }
         }
     }
-    if from_server && status.is_success() && s.product == "traveler" {
-        #[cfg(any(windows,target_os="android"))]
-        if cmd=="revoke" && body["data"]["cap"]=="open"
-            && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
-            value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
-        }
-        let owner = connection_owner(c).map(str::to_owned);
-        c.sync_keys.observe_rpc(
-            &c.instance,
-            owner.as_deref(),
-            cmd,
-            &body["data"],
-            &value,
-        );
-        #[cfg(any(windows, target_os = "android"))]
-        if cmd == "syncPull"
-            && let (Some(u), Some(dream), Some(vault)) = (
+    if from_server && status.is_success() {
+        if s.product == "traveler" {
+            #[cfg(any(windows,target_os="android"))]
+            if cmd=="revoke" && body["data"]["cap"]=="open"
+                && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
+                value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
+            }
+            let owner = connection_owner(c).map(str::to_owned);
+            c.sync_keys.observe_rpc(
+                &c.instance,
                 owner.as_deref(),
-                body["data"]["dream"].as_str(),
-                c.binding.vault(),
-            )
-        {
-            let snapshot = c.sync_keys.export_dream_packets(&c.instance, u, dream);
-            let _ = vault.save_sync_packets(dream, snapshot);
-        }
-        #[cfg(any(windows, target_os = "android"))]
-        if matches!(cmd, "revoke" | "legalWithdraw")
-            && let (Some(dream), Some(vault)) = (
-                body["data"]["dream"].as_str(),
-                c.binding.vault(),
-            )
-        {
-            let _ = vault.forget_sync_packets(dream);
+                cmd,
+                &body["data"],
+                &value,
+            );
+            #[cfg(any(windows, target_os = "android"))]
+            if cmd == "syncPull"
+                && let (Some(u), Some(dream), Some(vault)) = (
+                    owner.as_deref(),
+                    body["data"]["dream"].as_str(),
+                    c.binding.vault(),
+                )
+            {
+                let snapshot = c.sync_keys.export_dream_packets(&c.instance, u, dream);
+                let _ = vault.save_sync_packets(dream, snapshot);
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if matches!(cmd, "revoke" | "legalWithdraw")
+                && let (Some(dream), Some(vault)) = (
+                    body["data"]["dream"].as_str(),
+                    c.binding.vault(),
+                )
+            {
+                let _ = vault.forget_sync_packets(dream);
+            }
         }
         approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
     }
@@ -2186,5 +2358,249 @@ mod tests {
         assert!(active_cloud.load(Ordering::SeqCst));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_frontend_permission_mutations_require_higher_privilege() {
+        use login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: "http://127.0.0.1:1".into(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(uuid::Uuid::new_v4().to_string());
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54322"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+        let mut choices = choices::Choices::default();
+        choices.apply_unified_policy(
+            UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
+        );
+        let conn = Connection {
+            disconnected: false,
+            choices,
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry: "http://127.0.0.1:1".into(),
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=local".into()),
+            modes: vec!["external".into()],
+            legal: Value::Null,
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 54322,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        for payload in [
+            json!({"command":"closeLoginChoice","data":{"scope":"all"}}),
+            json!({"command":"closeLoginChoice","data":{"scope":"foregroundMicrophone"}}),
+            json!({"command":"forgetLocalPrivacy","data":{"object":"obj-1"}}),
+            json!({"command":"forgetPrivacy","data":{"object":uuid::Uuid::new_v4().to_string()}}),
+        ] {
+            let err = call(State(host.clone()), h.clone(), Json(payload))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+            assert_eq!(err.1.0["error"], "HIGHER_PRIVILEGE_REQUIRED");
+        }
+        // None of the rejected direct calls mutated any permission!
+        let guard = host.connection.lock().await;
+        let c = guard.as_ref().unwrap();
+        assert!(c.choices.allows_local_permission(LoginPermission::ForegroundMicrophone));
+        assert!(c.choices.allows_local_permission(LoginPermission::Notifications));
+    }
+
+    #[tokio::test]
+    async fn clipboard_capture_location_and_script_minus_each_normal_permission() {
+        use login_policy::{LoginPermission, LoginPreset, UnifiedLoginPolicy};
+
+        let mock = Router::new().route(
+            "/client/rpc",
+            post(|| async {
+                Json(json!({
+                    "state": "CURRENT",
+                    "epoch": 1,
+                    "result": { "allowed": true, "clipboardBytes": 8192, "revision": "1" }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let entry = format!("http://{addr}");
+
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: entry.clone(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(uuid::Uuid::new_v4().to_string());
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54323"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+        let mut choices = choices::Choices::default();
+        choices.apply_unified_policy(
+            UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap(),
+        );
+        let conn = Connection {
+            disconnected: false,
+            choices,
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry,
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=local".into()),
+            modes: vec!["external".into()],
+            legal: Value::Null,
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 54323,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        let check_probe = |probe: Value| {
+            let host = host.clone();
+            let h = h.clone();
+            async move {
+                let mut data = json!({
+                    "dream": uuid::Uuid::new_v4().to_string(),
+                    "version": "1.0.0",
+                    "digest": "a".repeat(64),
+                    "epoch": 1,
+                    "sdk": 5,
+                    "protocolVersion": 5,
+                    "manifestVersion": 1,
+                    "validationOnly": true
+                });
+                for (k, v) in probe.as_object().unwrap() {
+                    data[k] = v.clone();
+                }
+                let resp = call(State(host), h, Json(json!({"command":"check","data":data})))
+                    .await
+                    .unwrap();
+                let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+
+        // Under Script preset: ClipboardWrite is automatic=true, ClipboardRead is automatic=false.
+        let cw = check_probe(json!({"clipboardProbe": {"source":"main","direction":"write","format":"text","bytes":4}})).await;
+        assert_eq!(cw["result"]["automaticDevice"], true);
+        let cr = check_probe(json!({"clipboardProbe": {"source":"main","direction":"read","format":"text","bytes":4}})).await;
+        assert_eq!(cr["result"]["automaticDevice"], false);
+
+        // Grant ClipboardRead -> automatic=true; then single-item revoke -> allowed=false & automatic=false, ClipboardWrite still true!
+        {
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().unwrap();
+            let mut p = UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+            p.set_local_permission(LoginPermission::ClipboardRead, true)
+                .unwrap();
+            c.choices.apply_unified_policy(p);
+        }
+        let cr_on = check_probe(json!({"clipboardProbe": {"source":"main","direction":"read","format":"text","bytes":4}})).await;
+        assert_eq!(cr_on["result"]["automaticDevice"], true);
+        {
+            let mut guard = host.connection.lock().await;
+            assert!(guard.as_mut().unwrap().choices.close("clipboardRead"));
+        }
+        let cr_revoked = check_probe(json!({"clipboardProbe": {"source":"main","direction":"read","format":"text","bytes":4}})).await;
+        assert_eq!(cr_revoked["result"]["automaticDevice"], false);
+        assert_eq!(cr_revoked["result"]["allowed"], false);
+        let cw_still_on = check_probe(json!({"clipboardProbe": {"source":"main","direction":"write","format":"text","bytes":4}})).await;
+        assert_eq!(cw_still_on["result"]["automaticDevice"], true);
+
+        // Script preset minus ANY 1 of the 6 normal SDK permissions leaves ONLY that 1 denied and the other 5 allowed!
+        for &removed in LoginPermission::NORMAL_SDK_PERMISSIONS {
+            let mut policy =
+                UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+            policy.set_local_permission(removed, false).unwrap();
+            assert_eq!(policy.preset, LoginPreset::Custom);
+            let mut ch = choices::Choices::default();
+            ch.apply_unified_policy(policy);
+            assert!(
+                !ch.allows_local_permission(removed),
+                "removed {removed:?} must be denied"
+            );
+            for &other in LoginPermission::NORMAL_SDK_PERMISSIONS {
+                if other != removed {
+                    assert!(
+                        ch.allows_local_permission(other),
+                        "removing {removed:?} must not disable {other:?}"
+                    );
+                }
+            }
+            for &high in LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS {
+                assert!(!ch.allows_local_permission(high));
+            }
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn loopback_test_ca_ignores_non_loopback_hosts() {
+        assert!(loopback_test_ca("https://example.com").is_none());
+        assert!(loopback_test_ca("https://hotel.daydream.test:8443").is_none());
+        assert!(loopback_test_ca("http://127.0.0.1:8080").is_none());
     }
 }

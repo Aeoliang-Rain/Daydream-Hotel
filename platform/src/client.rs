@@ -320,7 +320,7 @@ impl Site {
         interactive: bool,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "fromClientProxy":true,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -942,6 +942,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     if cmd == "endCloudLogin" {
         return Err(Fault(403, "OPERATION_DENIED"));
     }
+    if matches!(cmd, "closeLoginChoice" | "forgetPrivacy") {
+        return Err(Fault(403, "HIGHER_PRIVILEGE_REQUIRED"));
+    }
     let (actor, context, generation, runs) = {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
@@ -975,9 +978,6 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
                 != Some(guard)
         {
             auth.operation = None;
-        }
-        if cmd == "closeLoginChoice" && clears_visit_operation(v["data"]["scope"].as_str()) {
-            current.auth.operation = None;
         }
         // Bind every in-flight response to the actual session generation.
         // Native clients do not expose the web context header.
@@ -1065,7 +1065,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     }
     if matches!(
         cmd,
-        "privacyRead" | "startPrivacyRun" | "endPrivacyRun" | "cancelPrivacy"
+        "privacyRead"
+            | "startPrivacyRun"
+            | "endPrivacyRun"
+            | "cancelPrivacy"
+            | "openCloudManage"
+            | "checkManagePrompt"
     ) {
         still_active()?;
     }
@@ -1105,12 +1110,15 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
 
 fn has_active_visit(choices: &Value) -> bool {
     choices["cloudPrivacy"] == true
-        || choices["preset"].as_str().is_some_and(|s| !s.is_empty())
+        || choices["preset"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s != "personal")
         || choices["cloudAllowed"]
             .as_array()
             .is_some_and(|items| !items.is_empty())
 }
 
+#[cfg(test)]
 fn clears_visit_operation(scope: Option<&str>) -> bool {
     matches!(scope, Some("all" | "cloudPrivacy"))
 }

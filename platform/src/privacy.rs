@@ -70,6 +70,14 @@ struct Session<'a> {
     revision: i64,
 }
 async fn session<'a>(t: &Transaction<'_>, instance: Uuid, auth: &'a Value) -> Res<Session<'a>> {
+    session_for_product(t, instance, "traveler", auth).await
+}
+async fn session_for_product<'a>(
+    t: &Transaction<'_>,
+    instance: Uuid,
+    product: &str,
+    auth: &'a Value,
+) -> Res<Session<'a>> {
     let key = crate::visit::configured().ok_or(SESSION)?;
     let v = &auth["privacySession"];
     let op = v["operation"].as_str().ok_or(SESSION)?;
@@ -102,7 +110,7 @@ async fn session<'a>(t: &Transaction<'_>, instance: Uuid, auth: &'a Value) -> Re
     verify(
         &key,
         "login",
-        &json!([instance, "traveler", op, mode, origin, web, issued, client]),
+        &json!([instance, product, op, mode, origin, web, issued, client]),
         proof,
     )?;
     let revision:i64=t.query_opt("SELECT login_revision FROM hotel_instance WHERE id=$1 AND $2=ANY(login_modes) FOR SHARE",&[&instance,&mode]).await?.ok_or(SESSION)?.get(0);
@@ -125,9 +133,10 @@ pub(crate) async fn establish(
     t: &Transaction<'_>,
     instance: Uuid,
     uid: Uuid,
+    product: &str,
     auth: &Value,
 ) -> Res<()> {
-    let current = session(t, instance, auth).await?;
+    let current = session_for_product(t, instance, product, auth).await?;
     let issued = auth["privacySession"]["issued"].as_u64().ok_or(SESSION)?;
     if crate::now().abs_diff(issued) > 120 {
         return Err(SESSION);
@@ -345,6 +354,138 @@ pub(crate) async fn check_prompt(
         _ => "expired",
     };
     Ok(json!({"state":state,"choice":choice,"expires":expires}))
+}
+
+pub(crate) async fn open_manage(
+    t: &Transaction<'_>,
+    instance: Uuid,
+    uid: Uuid,
+    product: &str,
+    auth: &Value,
+    visits: &crate::visit::Ledger,
+) -> Res<Value> {
+    let sess = session_for_product(t, instance, product, auth).await?;
+    t.query_opt(
+        "SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",
+        &[&sess.operation, &uid, &fingerprint(&auth["privacySession"])],
+    )
+    .await?
+    .ok_or(SESSION)?;
+    t.execute(
+        "DELETE FROM cloud_manage_prompt WHERE expires<=clock_timestamp()",
+        &[],
+    )
+    .await?;
+    let data = &auth["data"];
+    let focus = match data["kind"].as_str() {
+        Some("login") => "login",
+        Some("privacy") => "privacy",
+        _ => "all",
+    };
+    let target_object = data
+        .get("object")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let status = visits.status(sess.operation, uid, product);
+    let preset = status
+        .as_ref()
+        .and_then(|v| v["preset"].as_str())
+        .unwrap_or("personal")
+        .to_owned();
+    let cloud_allowed = status
+        .as_ref()
+        .map(|v| v["cloudAllowed"].clone())
+        .unwrap_or_else(|| json!([]));
+    let prefs = if product == "traveler" {
+        preferences(t, uid, "privacyPreferences", &Value::Null, None).await?
+    } else {
+        json!([])
+    };
+    let display = json!({
+        "product": product,
+        "client": sess.client,
+        "preset": preset,
+        "cloudAllowed": cloud_allowed,
+        "expires": sess.expires,
+        "focus": focus,
+        "targetObject": target_object.map(|u| u.to_string()),
+        "preferences": prefs,
+    });
+    let row = t
+        .query_one(
+            "INSERT INTO cloud_manage_prompt(actor,operation,product,mode,transport,focus,target_object,display,login_revision)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING id, extract(epoch from expires)::bigint",
+            &[
+                &uid,
+                &sess.operation,
+                &product,
+                &sess.mode,
+                &sess.transport,
+                &focus,
+                &target_object,
+                &display,
+                &sess.revision,
+            ],
+        )
+        .await?;
+    let prompt: Uuid = row.get(0);
+    let expires: i64 = row.get(1);
+    Ok(json!({
+        "state": "pending",
+        "id": prompt,
+        "promptId": prompt,
+        "expires": expires,
+        "url": format!("{}/_ddh/manage/{prompt}", sess.origin),
+        "mode": sess.mode,
+        "transport": sess.transport,
+        "fallbackPollSupported": true,
+    }))
+}
+
+pub(crate) async fn check_manage(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    data: &Value,
+) -> Res<Value> {
+    let prompt = id(data, "prompt")?;
+    let row = t
+        .query_opt(
+            "SELECT action_taken, expires>clock_timestamp(), extract(epoch from expires)::bigint
+             FROM cloud_manage_prompt
+             WHERE id=$1 AND actor=$2",
+            &[&prompt, &uid],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(json!({"state":"expired"}));
+    };
+    let action_taken: Option<Value> = row.get(0);
+    let alive: bool = row.get(1);
+    let expires: i64 = row.get(2);
+    if let Some(taken) = action_taken {
+        let state = if taken["cancelled"] == true {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        let mut out = json!({
+            "state": state,
+            "expires": expires,
+            "actionTaken": taken,
+        });
+        if taken["discardSyncKey"] == true {
+            out["discardSyncKey"] = json!(true);
+            if let Some(obj) = taken.get("objectId") {
+                out["objectId"] = obj.clone();
+            }
+        }
+        return Ok(out);
+    }
+    Ok(json!({
+        "state": if alive { "pending" } else { "expired" },
+        "expires": expires,
+    }))
 }
 pub(crate) async fn run(
     t: &Transaction<'_>,
@@ -942,13 +1083,123 @@ pub(crate) async fn sync_pull(
 
 // The gateway proves both its own identity and the operation attached to
 // the browser login or isolated TLS scope. A prompt id is never authority.
-pub(crate) async fn gateway(t: &Transaction<'_>, payload: &Value, signature: &str) -> Res<Value> {
+pub(crate) async fn gateway(
+    t: &Transaction<'_>,
+    payload: &Value,
+    signature: &str,
+    visits: &crate::visit::Ledger,
+    sync_key: Option<&[u8; 32]>,
+) -> Res<Value> {
     let key = crate::visit::configured().ok_or(SESSION)?;
     verify(&key, "gateway", payload, signature)?;
     if crate::now().abs_diff(payload["issued"].as_u64().ok_or(BAD)?) > 30 {
         return Err(EXPIRED);
     }
     let prompt = id(payload, "id")?;
+    if matches!(payload["action"].as_str(), Some("manage_show" | "manage_apply")) {
+        let row = t
+            .query_opt(
+                "SELECT m.actor, m.operation, m.product, m.mode, m.transport, m.display
+                 FROM cloud_manage_prompt m
+                 JOIN cloud_login l ON l.operation=m.operation AND l.actor=m.actor AND NOT l.ended AND l.expires>clock_timestamp()
+                 JOIN traveler a ON a.id=m.actor AND a.enabled
+                 CROSS JOIN hotel_instance h
+                 WHERE m.id=$1 AND m.action_taken IS NULL AND m.login_revision=h.login_revision
+                   AND m.mode=ANY(h.login_modes) AND m.expires>clock_timestamp()
+                 FOR UPDATE OF m",
+                &[&prompt],
+            )
+            .await?
+            .ok_or(EXPIRED)?;
+        let actor: Uuid = row.get(0);
+        let operation: String = row.get(1);
+        let product: String = row.get(2);
+        let mode: String = row.get(3);
+        let transport: String = row.get(4);
+        let mut display: Value = row.get(5);
+        if payload["action"] == "manage_show" {
+            if let Some(st) = visits.status(&operation, actor, &product) {
+                if let Some(p) = st.get("preset") {
+                    display["preset"] = p.clone();
+                }
+                display["cloudAllowed"] = st["cloudAllowed"].clone();
+            } else {
+                display["cloudAllowed"] = json!([]);
+            }
+            if product == "traveler" {
+                display["preferences"] =
+                    preferences(t, actor, "privacyPreferences", &Value::Null, None).await?;
+            }
+            return Ok(json!({
+                "kind": "manage",
+                "operation": operation,
+                "mode": mode,
+                "transport": transport,
+                "display": display,
+            }));
+        }
+        if payload["operation"] != operation {
+            return Err(DENIED);
+        }
+        let op = text(payload, "op")?;
+        let taken = match op {
+            "cancel" => json!({"cancelled": true}),
+            "revoke_login" => {
+                let scope = text(payload, "scope")?;
+                match scope {
+                    "all" | "cloudPrivacy" => {
+                        visits.revoke_all(&operation, actor, &product);
+                        let detail = json!({"id": prompt, "scope": scope, "product": product});
+                        t.execute(
+                            "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
+                            &[&actor, &detail],
+                        )
+                        .await?;
+                        json!({"revoked": scope, "discardSyncKey": true})
+                    }
+                    cap if crate::visit::is_cloud_capability(cap) => {
+                        visits.revoke_one(&operation, actor, &product, cap);
+                        let detail = json!({"id": prompt, "scope": cap, "product": product});
+                        t.execute(
+                            "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
+                            &[&actor, &detail],
+                        )
+                        .await?;
+                        json!({
+                            "revoked": cap,
+                            "discardSyncKey": cap == "cloudPrivacyRead",
+                        })
+                    }
+                    _ => return Err(DENIED),
+                }
+            }
+            "forget_privacy" if product == "traveler" => {
+                let obj = id(payload, "object")?;
+                let res = preferences(
+                    t,
+                    actor,
+                    "forgetPrivacy",
+                    &json!({"object": obj}),
+                    sync_key,
+                )
+                .await?;
+                let detail = json!({"id": prompt, "object": obj, "syncKeyVersion": res["syncKeyVersion"]});
+                t.execute(
+                    "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageForgetPrivacy',$2)",
+                    &[&actor, &detail],
+                )
+                .await?;
+                res
+            }
+            _ => return Err(DENIED),
+        };
+        t.execute(
+            "UPDATE cloud_manage_prompt SET action_taken=$2 WHERE id=$1",
+            &[&prompt, &taken],
+        )
+        .await?;
+        return Ok(json!({"saved": true, "result": taken}));
+    }
     if payload["action"] == "choose" {
         // Use the same order as the polling RPC: traveler, edition, prompt.
         // Otherwise the event_log FK takes a late key share on the traveler

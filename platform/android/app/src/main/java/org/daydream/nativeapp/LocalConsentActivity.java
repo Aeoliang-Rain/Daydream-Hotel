@@ -75,6 +75,7 @@ public final class LocalConsentActivity extends Activity {
 
     public static final String MODE_READ = "read";
     public static final String MODE_LOGIN = "login";
+    public static final String MODE_MANAGE = "manage";
     public static final String MODE_PASSWORD_CREATE = "password_create";
     public static final String MODE_PASSWORD_UNLOCK = "password_unlock";
 
@@ -88,6 +89,7 @@ public final class LocalConsentActivity extends Activity {
     private Runnable timeoutTask;
     private String requestId;
     private boolean loginMode;
+    private boolean manageMode;
     private boolean passwordCreateMode;
     private boolean passwordUnlockMode;
     private EditText primaryPasswordField;
@@ -105,11 +107,12 @@ public final class LocalConsentActivity extends Activity {
         Intent incoming = getIntent();
         String mode = incoming != null ? incoming.getStringExtra(EXTRA_MODE) : null;
         loginMode = MODE_LOGIN.equals(mode);
+        manageMode = MODE_MANAGE.equals(mode);
         passwordCreateMode = MODE_PASSWORD_CREATE.equals(mode);
         passwordUnlockMode = MODE_PASSWORD_UNLOCK.equals(mode);
         requestId = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_ID) : null;
 
-        int cancelChoice = loginMode ? -1 : 0;
+        int cancelChoice = (loginMode || manageMode) ? -1 : 0;
         setResult(RESULT_CANCELED, buildResultIntent(cancelChoice));
 
         if (savedInstanceState != null) {
@@ -123,6 +126,8 @@ public final class LocalConsentActivity extends Activity {
                 titleText = "白日梦酒店 · 设置本机加密密码";
             } else if (passwordUnlockMode) {
                 titleText = "白日梦酒店 · 输入本机加密密码解锁";
+            } else if (manageMode) {
+                titleText = "白日梦酒店 · 独立本机权限与隐私管理";
             } else {
                 titleText = loginMode ? "本次登录的本机权限" : "白日梦酒店 · 即将读取本地隐私数据";
             }
@@ -415,6 +420,123 @@ public final class LocalConsentActivity extends Activity {
             });
             actions.addView(confirm);
             root.addView(actions);
+        } else if (manageMode) {
+            String requestJson = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_JSON) : null;
+            JSONObject reqObj = parseJsonObject(requestJson);
+            if (reqObj == null) {
+                finishWithResult(RESULT_CANCELED, -1);
+                return;
+            }
+            body.setText(reqObj.optString("summary", "当前会话本机权限与永久免提醒管理（高一级受信界面）"));
+            String preset = presetLabel(reqObj.optString("preset", "personal"));
+            TextView presetView = new TextView(this);
+            presetView.setText("当前预设：" + preset + "（仅限本次登录）");
+            presetView.setTextSize(14f);
+            presetView.setPadding(0, pad / 2, 0, pad / 4);
+            bodyBox.addView(presetView);
+
+            Map<String, CheckBox> revokeBoxes = new LinkedHashMap<>();
+            JSONArray activeArr = reqObj.optJSONArray("activeLocal");
+            if (activeArr != null && activeArr.length() > 0) {
+                TextView h1 = new TextView(this);
+                h1.setText("勾选需要立即撤销的本机预选权限：");
+                h1.setPadding(0, pad / 2, 0, pad / 4);
+                bodyBox.addView(h1);
+                for (int i = 0; i < activeArr.length(); i++) {
+                    String wire = activeArr.optString(i, "");
+                    if (wire.isEmpty()) continue;
+                    CheckBox cb = new CheckBox(this);
+                    cb.setText("撤销：" + localPermLabel(wire));
+                    cb.setFilterTouchesWhenObscured(true);
+                    revokeBoxes.put(wire, cb);
+                    bodyBox.addView(cb);
+                }
+            }
+
+            Map<String, CheckBox> forgetBoxes = new LinkedHashMap<>();
+            String focusObj = reqObj.optString("focusObject", "");
+            JSONArray prefArr = reqObj.optJSONArray("localPreferences");
+            if (prefArr != null && prefArr.length() > 0) {
+                TextView h2 = new TextView(this);
+                h2.setText("勾选需要清除的本机永久免提醒偏好：");
+                h2.setPadding(0, pad / 2, 0, pad / 4);
+                bodyBox.addView(h2);
+                for (int i = 0; i < prefArr.length(); i++) {
+                    JSONObject item = prefArr.optJSONObject(i);
+                    if (item == null) continue;
+                    String obj = item.optString("object", "");
+                    if (obj.isEmpty()) continue;
+                    CheckBox cb = new CheckBox(this);
+                    cb.setText("清除永久：" + item.optString("label", obj) + "（" + item.optString("purpose", "") + "）");
+                    cb.setChecked(obj.equals(focusObj));
+                    cb.setFilterTouchesWhenObscured(true);
+                    forgetBoxes.put(obj, cb);
+                    bodyBox.addView(cb);
+                }
+            }
+
+            scroll.addView(bodyBox);
+            LinearLayout.LayoutParams bodyParams =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+            root.addView(scroll, bodyParams);
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.END);
+            actions.setPadding(0, pad, 0, 0);
+
+            Button cancel = new Button(this);
+            cancel.setText("关闭");
+            cancel.setFilterTouchesWhenObscured(true);
+            cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
+            actions.addView(cancel);
+
+            Button revokeAll = new Button(this);
+            revokeAll.setText("一键关闭全部本机");
+            revokeAll.setFilterTouchesWhenObscured(true);
+            revokeAll.setOnClickListener(v -> {
+                try {
+                    JSONObject decision = new JSONObject();
+                    JSONArray permsOut = new JSONArray();
+                    permsOut.put("localPrivacy");
+                    permsOut.put("device");
+                    JSONArray forgetOut = new JSONArray();
+                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
+                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
+                    }
+                    decision.put("revokePermissions", permsOut);
+                    decision.put("forgetLocalObjects", forgetOut);
+                    finishWithLoginDecision(decision.toString());
+                } catch (JSONException err) {
+                    finishWithResult(RESULT_CANCELED, -1);
+                }
+            });
+            actions.addView(revokeAll);
+
+            Button apply = new Button(this);
+            apply.setText("应用所选撤销");
+            apply.setFilterTouchesWhenObscured(true);
+            apply.setOnClickListener(v -> {
+                try {
+                    JSONObject decision = new JSONObject();
+                    JSONArray permsOut = new JSONArray();
+                    for (Map.Entry<String, CheckBox> item : revokeBoxes.entrySet()) {
+                        if (item.getValue().isChecked()) permsOut.put(item.getKey());
+                    }
+                    JSONArray forgetOut = new JSONArray();
+                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
+                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
+                    }
+                    decision.put("revokePermissions", permsOut);
+                    decision.put("forgetLocalObjects", forgetOut);
+                    finishWithLoginDecision(decision.toString());
+                } catch (JSONException err) {
+                    finishWithResult(RESULT_CANCELED, -1);
+                }
+            });
+            actions.addView(apply);
+            root.addView(actions);
         } else {
             scroll.addView(bodyBox);
             LinearLayout.LayoutParams bodyParams =
@@ -469,6 +591,16 @@ public final class LocalConsentActivity extends Activity {
         } catch (JSONException ignored) {
             return null;
         }
+    }
+
+    private static String localPermLabel(String wire) {
+        for (String[] e : NORMAL_LOCAL_PERMS) {
+            if (e[0].equals(wire)) return e[1] + "（普通）";
+        }
+        for (String[] e : HIGH_RISK_LOCAL_PERMS) {
+            if (e[0].equals(wire)) return e[1] + "（高风险）";
+        }
+        return wire;
     }
 
     private static String presetLabel(String preset) {

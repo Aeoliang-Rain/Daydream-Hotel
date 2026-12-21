@@ -26,6 +26,7 @@ export interface LoginChoices {
   retention?: AccountRetention;
   cloudAllowed?: string[];
   localAllowed?: string[];
+  expires?: number;
 }
 export interface Account {
   disconnected?: boolean;

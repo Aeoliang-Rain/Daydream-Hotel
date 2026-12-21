@@ -1093,11 +1093,14 @@ async function runSuite() {
           })
         ).json();
       const me = await account();
-      assert.deepEqual(me.loginChoices, {
-        cloudPrivacy: choice === "accept",
-        localPrivacy: false,
-        device: false,
-      });
+      assert.equal(me.loginChoices.cloudPrivacy, choice === "accept");
+      assert.equal(me.loginChoices.localPrivacy, false);
+      assert.equal(me.loginChoices.device, false);
+      assert.equal(typeof me.loginChoices.preset, "string");
+      assert.deepEqual(
+        me.loginChoices.cloudAllowed,
+        choice === "accept" ? ["cloudPrivacyRead"] : [],
+      );
       if (me.context) headers["x-daydream-context"] = me.context;
       return { account, headers, cloud: async () => (await account()).loginChoices.cloudPrivacy };
     };
@@ -1105,16 +1108,19 @@ async function runSuite() {
     const separate = await enter("internal", "replay");
     assert.equal(await separate.cloud(), false);
     assert.equal(await interactive.cloud(), true);
-    assert.equal(
-      (
-        await invoke("rpc", interactive.headers, {
-          command: "closeLoginChoice",
-          data: { scope: "cloudPrivacy" },
-        })
-      ).status,
-      200,
-    );
-    assert.equal(await interactive.cloud(), false);
+    const directClose = await invoke("rpc", interactive.headers, {
+      command: "closeLoginChoice",
+      data: { scope: "cloudPrivacy" },
+    });
+    assert.equal(directClose.status, 403);
+    assert.equal((await directClose.json()).error, "HIGHER_PRIVILEGE_REQUIRED");
+    const directForget = await invoke("rpc", interactive.headers, {
+      command: "forgetPrivacy",
+      data: { object: "11111111-1111-4111-8111-111111111111" },
+    });
+    assert.equal(directForget.status, 403);
+    assert.equal((await directForget.json()).error, "HIGHER_PRIVILEGE_REQUIRED");
+    assert.equal(await interactive.cloud(), true);
     const local = await enter("internal", "accept", true);
     assert.equal(
       (await local.account({ cookie: local.headers.cookie })).loginChoices.cloudPrivacy,

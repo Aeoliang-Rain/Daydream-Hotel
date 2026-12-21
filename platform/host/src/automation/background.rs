@@ -22,6 +22,9 @@ impl Jobs {
     pub(crate) fn contains(&self, app: &str) -> bool {
         self.0.contains_key(app)
     }
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
+    }
     pub(crate) fn stop(&mut self, runs: &device_runtime::Sessions, app: &str) {
         if let Some(task) = self.0.remove(app) {
             runs.host_cancel(app, &task.local)
@@ -53,6 +56,8 @@ fn allowed(c: &Connection) -> bool {
         && c.session.is_some()
         && c.binding.owner.is_some()
         && c.binding.policy.background
+        && c.choices
+            .allows_local_permission(crate::login_policy::LoginPermission::BackgroundRun)
 }
 fn query(c: &Connection, cmd: &str, data: &Value) -> Outcome<reqwest::RequestBuilder> {
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;

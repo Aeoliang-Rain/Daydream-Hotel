@@ -347,6 +347,15 @@ public final class HotelActivity extends Activity {
     // Launches the isolated :localconsent process with FLAG_SECURE and zero JS bridge.
     @SuppressWarnings("deprecation")
     private static String chooseForLoginJson(String requestJson) {
+        return launchLocalJsonDialog(requestJson, LocalConsentActivity.MODE_LOGIN, "本次登录的本机权限确认");
+    }
+
+    private static String manageLocalPermissionsJson(String requestJson) {
+        return launchLocalJsonDialog(requestJson, LocalConsentActivity.MODE_MANAGE, "独立本机权限与隐私管理");
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String launchLocalJsonDialog(String requestJson, String mode, String title) {
         HotelActivity activity = owner;
         if (activity == null || requestJson == null ||
                 android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
@@ -370,8 +379,8 @@ public final class HotelActivity extends Activity {
                 activity.pendingLoginDecision = pending;
                 long remain = Math.max(1000L, until - android.os.SystemClock.elapsedRealtime());
                 Intent intent = new Intent(activity, LocalConsentActivity.class)
-                        .putExtra(LocalConsentActivity.EXTRA_MODE, LocalConsentActivity.MODE_LOGIN)
-                        .putExtra(LocalConsentActivity.EXTRA_TITLE, "本次登录的本机权限确认")
+                        .putExtra(LocalConsentActivity.EXTRA_MODE, mode)
+                        .putExtra(LocalConsentActivity.EXTRA_TITLE, title)
                         .putExtra(LocalConsentActivity.EXTRA_REQUEST_JSON, requestJson)
                         .putExtra(LocalConsentActivity.EXTRA_REQUEST_ID, pending.requestId)
                         .putExtra(LocalConsentActivity.EXTRA_TIMEOUT_MS, remain);
@@ -555,6 +564,9 @@ public final class HotelActivity extends Activity {
     private void show(String url){
         Uri entry=Uri.parse(url);
         SystemVerification.bind(this, entry.getPort());
+        if (getPackageName().endsWith(".emulator")) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         browser=new WebView(this);
         WebSettings s=browser.getSettings();
         s.setAllowFileAccess(false);
