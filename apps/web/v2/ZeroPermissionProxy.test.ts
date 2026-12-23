@@ -230,4 +230,107 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
       }
     }
   });
+
+  it("blocks direct frontend privileged host/cloud calls on WASM local-layer dreams (SEC-02)", async () => {
+    const compass = loadExample("compass");
+    const forbiddenDirectCalls: Invocation[] = [
+      { name: "net.request", version: 1, input: { service: "weather", provider: "developer" } },
+      {
+        name: "records.request",
+        version: 1,
+        input: { resource: "diary", operation: { kind: "get" } },
+      },
+      { name: "clipboard.read", version: 1, input: { format: "text" } },
+      { name: "location.once", version: 1, input: { mode: "once" } },
+      { name: "members.me", version: 1, input: {} },
+      { name: "notifications.send", version: 1, input: { category: "timer" } },
+      { name: "secure.messages.read", version: 1, input: {} },
+      { name: "dream.discover", version: 1, input: {} },
+      {
+        name: "capture.start",
+        version: 1,
+        input: JSON.parse('{"device":"microphone","background":false}'),
+      },
+      { name: "background.start", version: 1, input: {} },
+      { name: "content.request", version: 1, input: {} },
+      { name: "env.getLimits", version: 1, input: {} },
+    ];
+    for (const call of forbiddenDirectCalls) {
+      const decision = await resolveLocalProxyCall(compass, "main", call, []);
+      expect(decision, `compass must reject direct ${call.name}`).toEqual({
+        allowed: false,
+        error: "OPERATION_DENIED",
+      });
+    }
+    // Mediated compute.* calls on compass remain allowed.
+    expect(
+      await resolveLocalProxyCall(
+        compass,
+        "main",
+        { name: "compute.load", version: 1, input: { mode: "session", module: "compass" } },
+        [],
+      ),
+    ).toMatchObject({ allowed: true, viaLayer: "compass" });
+
+    // Declared WASM local actions (notes) remain allowed, while direct host calls fail closed.
+    const notes = loadExample("notes");
+    expect(
+      await resolveLocalProxyCall(notes, "main", { name: "notes.list", version: 1, input: {} }, []),
+    ).toMatchObject({ allowed: true, viaLayer: "notebook" });
+    expect(
+      await resolveLocalProxyCall(
+        notes,
+        "main",
+        { name: "net.request", version: 1, input: { service: "x" } },
+        [],
+      ),
+    ).toEqual({ allowed: false, error: "OPERATION_DENIED" });
+
+    // Processor-backed capture.process (pulse) remains allowed, while raw capture.start is denied.
+    const pulse = loadExample("pulse");
+    expect(
+      await resolveLocalProxyCall(
+        pulse,
+        "main",
+        {
+          name: "capture.process",
+          version: 1,
+          input: JSON.parse('{"device":"microphone","background":false}'),
+        },
+        [],
+      ),
+    ).toMatchObject({ allowed: true, viaLayer: "meter" });
+    expect(
+      await resolveLocalProxyCall(
+        pulse,
+        "main",
+        {
+          name: "capture.start",
+          version: 1,
+          input: JSON.parse('{"device":"microphone","background":false}'),
+        },
+        [],
+      ),
+    ).toEqual({ allowed: false, error: "OPERATION_DENIED" });
+
+    // Declared one-hop cloud action (relay) remains allowed, while direct privileged namespaces fail closed.
+    const relay = loadExample("relay");
+    const cloudActions = relay.actions.filter((a) => relay.layers[a.layer]?.role === "cloud");
+    expect(
+      await resolveLocalProxyCall(
+        relay,
+        "main",
+        { name: "points.claim", version: 1, input: {} },
+        cloudActions,
+      ),
+    ).toMatchObject({ allowed: true, viaLayer: "notebook" });
+    expect(
+      await resolveLocalProxyCall(
+        relay,
+        "main",
+        { name: "clipboard.read", version: 1, input: { format: "text" } },
+        cloudActions,
+      ),
+    ).toEqual({ allowed: false, error: "OPERATION_DENIED" });
+  });
 });

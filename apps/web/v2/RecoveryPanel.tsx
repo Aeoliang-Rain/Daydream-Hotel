@@ -15,6 +15,7 @@ type Health = {
   versionBytes: number;
   replicaBytes: number;
   metaBytes: number;
+  activeVerifyJobs?: VerifyReply[];
 };
 type Point = {
   automatic: boolean;
@@ -373,6 +374,13 @@ export function History({
           if (!stop.signal.aborted) {
             list(p);
             setStatus(h);
+            const active = h?.activeVerifyJobs?.find((j) => j.pending && j.jobId);
+            if (active) {
+              setVerifyJob((prev) => prev ?? active);
+              tell(
+                `正在校验恢复点（已核对 ${active.checked ?? 0} 项，已修复 ${active.repairs} 项）…`,
+              );
+            }
           }
         })
         .catch(() => {

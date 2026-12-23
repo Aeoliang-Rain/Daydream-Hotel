@@ -69,7 +69,7 @@ export async function resolveLocalProxyCall(
   program: Program,
   selected: string | undefined,
   call: Invocation,
-  _eligible: readonly Action[],
+  eligible: readonly Action[],
   invokeJsLocal?: JsLocalInvoker,
 ): Promise<LocalProxyDecision> {
   if (!isPrivilegedCall(call.name, program, selected)) {
@@ -82,7 +82,60 @@ export async function resolveLocalProxyCall(
   }
   const jsLocal = locals.find(([, layer]) => layer.kind === "js");
   if (!jsLocal) {
-    return { allowed: true, call, viaLayer: firstLocal[0] };
+    // WASM local layers cannot act as a pass-through for arbitrary frontend host/cloud calls.
+    // Permit only calls mediated by a required WASM local layer: compute.*, declared
+    // local-layer actions, declared one-hop cloud actions via the local layer, or
+    // declared processor-backed capture/background flows.
+    if (call.name.startsWith("compute.")) {
+      return { allowed: true, call, viaLayer: firstLocal[0] };
+    }
+    const localIds = new Set(locals.map(([id]) => id));
+    const frontend = selected ? program.layers[selected] : undefined;
+    if (call.name.startsWith("background.")) {
+      const bg = program.background?.find((d) => d.source === selected && localIds.has(d.module));
+      if (bg) return { allowed: true, call, viaLayer: bg.module };
+      return { allowed: false, error: "OPERATION_DENIED" };
+    }
+    if (
+      call.name === "capture.process" ||
+      call.name === "capture.stop" ||
+      call.name === "capture.status"
+    ) {
+      const cap = program.capture?.find(
+        (c) => c.layer === selected && !!c.processor && localIds.has(c.processor.layer),
+      );
+      if (cap?.processor) return { allowed: true, call, viaLayer: cap.processor.layer };
+      return { allowed: false, error: "OPERATION_DENIED" };
+    }
+    const localAction = program.actions.find(
+      (a) =>
+        a.name === call.name &&
+        a.version === call.version &&
+        a.audience.includes("ui") &&
+        localIds.has(a.layer) &&
+        !!frontend?.allow?.includes(a.name),
+    );
+    if (localAction) {
+      return { allowed: true, call, viaLayer: localAction.layer };
+    }
+    const cloudAction = eligible.find(
+      (a) =>
+        a.name === call.name &&
+        a.version === call.version &&
+        a.audience.includes("ui") &&
+        !!frontend?.allow?.includes(a.name),
+    );
+    if (cloudAction) {
+      const cloudLayer = program.layers[cloudAction.layer];
+      const mediator =
+        cloudLayer?.role === "cloud"
+          ? locals.find(([, l]) => l.requires?.[cloudAction.layer] === cloudLayer.interface)
+          : undefined;
+      if (mediator) {
+        return { allowed: true, call, viaLayer: mediator[0] };
+      }
+    }
+    return { allowed: false, error: "OPERATION_DENIED" };
   }
   const [layerId] = jsLocal;
   if (!invokeJsLocal) {

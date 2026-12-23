@@ -370,13 +370,35 @@ export function ProgramView({
         if (live) showApproval(v);
       },
     );
-    const sessions = programSessions(actions.current.account, context, program, selected, secureUi);
+    type ModuleSessionsFn = (
+      account: Parameters<typeof programSessions>[0],
+      identity: Parameters<typeof programSessions>[1],
+      program: Parameters<typeof programSessions>[2],
+      source: Parameters<typeof programSessions>[3],
+      ui: Parameters<typeof programSessions>[4],
+      moduleId?: string,
+    ) => ReturnType<typeof programSessions>;
+    const openProgramSessions: ModuleSessionsFn = programSessions;
+    const sessions = openProgramSessions(
+      actions.current.account,
+      context,
+      program,
+      selected,
+      secureUi,
+    );
     const secureModules = new Map<string, ReturnType<typeof programSessions>>();
     function secureModule(id: string) {
       if (!selected) throw Error("SESSION_CLOSED");
       let bridge = secureModules.get(id);
       if (!bridge) {
-        bridge = programSessions(actions.current.account, context, program, selected, secureUi);
+        bridge = openProgramSessions(
+          actions.current.account,
+          context,
+          program,
+          selected,
+          secureUi,
+          id,
+        );
         secureModules.set(id, bridge);
       }
       return bridge;
@@ -985,7 +1007,7 @@ export function ProgramView({
               execute: (request, id) => executeService(request, true, id),
             });
             if (link?.channel !== channel) return;
-          } else value = await executeService(call, gesture);
+          } else value = await executeService(call, gesture, proxy.viaLayer);
         } catch (e) {
           const code = e instanceof Error ? e.message : "";
           value = {

@@ -22,6 +22,7 @@ import pointsManifest from "../../../platform/examples/points/manifest.json?raw"
 import guestCargo from "../../../platform/sdk-rust/Cargo.toml?raw";
 import guestLicense from "../../../platform/sdk-rust/LICENSE?raw";
 import guest from "../../../platform/sdk-rust/src/lib.rs?raw";
+import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
 
 const kits = {
   manual: { manifest: manualManifest, ui: manualFrontend, pkg: manualPackage, lock: manualLock },
@@ -168,7 +169,7 @@ export function prepare(id: Template) {
   }
   files["README.md"] = `# 白日梦酒店梦境模板
 
-使用 SDK 0.5.0、协议 5、清单格式 1。请在造梦空间的梦境调试页选择 dream.json 和 dream.lock.json 试运行。
+使用 SDK ${sdkVersion}、协议 ${protocolVersion}、清单格式 ${manifestVersion}。请在造梦空间的梦境调试页选择 dream.json 和 dream.lock.json 试运行。
 ${instructions}
 修改 frontend/main.ts 或 manifest.json 后，使用 @daydream/sdk 提供的命令行工具检查和构建。
 

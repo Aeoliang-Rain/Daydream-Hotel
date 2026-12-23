@@ -6,6 +6,7 @@ import {
   verifyProgram,
 } from "../../../platform/sdk/src/program";
 import { invokeWorker } from "./StudioWasm";
+import { boundWasm } from "./StudioWasmCheck";
 const check = (v: unknown, code = "INVALID_PACKAGE") => {
   if (!v) throw Error(code);
 };
@@ -166,8 +167,10 @@ export async function validateSource(raw: string, lock?: string) {
       check(l.kind === "wasm" && content.length <= 384 * 1024, "INVALID_WASM");
     }
     check((await hash(content)) === l.sha256, "LAYER_DIGEST_MISMATCH");
-    if (l.kind === "wasm")
+    if (l.kind === "wasm") {
+      boundWasm(content, 16);
       await invokeWorker(content, undefined, 16, 3000, new AbortController().signal);
+    }
     for (const name of l.allow ?? []) {
       const a = p.actions.find((x) => x.name === name);
       const targetLayer = a ? p.layers[a.layer] : undefined;

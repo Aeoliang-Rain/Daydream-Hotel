@@ -408,11 +408,7 @@ export function resourceAccess(
             if (!(err instanceof Error) || err.message !== "SYNC_KEY_REQUIRED") throw err;
           }
           const probeOp =
-            operation.probe && typeof operation.probe === "object"
-              ? operation.probe
-              : item.kind === "folder"
-                ? { command: "fileList" }
-                : { kind: "list", limit: 1 };
+            item.kind === "folder" ? { command: "fileList" } : { kind: "list", limit: 1 };
           await session.request(item.id, probeOp);
           if (closed || current !== abort || current.signal.aborted)
             throw Error("PRIVACY_CONTEXT_CHANGED");

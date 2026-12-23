@@ -136,9 +136,19 @@ function DatabaseTables({ initial }: { initial: TableSize[] | null }) {
   );
 }
 
-export function StoragePanel() {
+export function StoragePanel({
+  policy,
+  onPolicy,
+}: { policy?: Settings; onPolicy?: (p: Settings) => void } = {}) {
   const [view, set] = useState<Usage | null>(null);
-  const [data, settings] = useState<Settings>();
+  const [data, settings] = useState<Settings | undefined>(policy);
+  const policyRef = useRef<Settings | undefined>(policy);
+  useEffect(() => {
+    if (policy) {
+      policyRef.current = policy;
+      settings(policy);
+    }
+  }, [policy]);
   const [filter, change] = useState(noFilter);
   const [draft, edit] = useState(noFilter);
   const invalid =
@@ -161,6 +171,7 @@ export function StoragePanel() {
     const cancel = new AbortController();
     fail(false);
     set(null);
+    const cachedPolicy = policyRef.current;
     Promise.all([
       rpc<Usage>(
         "fileStorage",
@@ -179,20 +190,24 @@ export function StoragePanel() {
         },
         cancel.signal,
       ),
-      rpc<Settings>("sdkPolicy", {}, cancel.signal),
+      cachedPolicy ? Promise.resolve(cachedPolicy) : rpc<Settings>("sdkPolicy", {}, cancel.signal),
     ])
       .then(([v, p]) => {
         if (!cancel.signal.aborted) {
           loaded.current = filter;
           set(v);
-          settings(p);
+          if (!cachedPolicy) {
+            policyRef.current = p;
+            settings(p);
+            onPolicy?.(p);
+          }
         }
       })
       .catch(() => {
         if (!cancel.signal.aborted) fail(true);
       });
     return () => cancel.abort();
-  }, [filter]);
+  }, [filter, onPolicy]);
   const people = data?.people ?? [];
   const dreams = data?.dreams ?? [];
   return (
@@ -716,6 +731,8 @@ const actions: Record<string, string> = {
   compactVersions: "合并版本",
   restore: "执行回档",
   verifyPoint: "校验恢复点",
+  verifyPointQueued: "入队恢复点校验",
+  cancelVerifyPoint: "取消恢复点校验",
   setRecoveryDelegate: "回档委派",
   setPointLock: "调整锁定",
   removedChunk: "删除无引用分块",

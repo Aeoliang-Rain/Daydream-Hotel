@@ -272,7 +272,7 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
       {items.map((x) => (
         <div className="row" key={x.id}>
           <span>
-            {x.name} · {bytes(x.bytes)}
+            <bdi>{x.name}</bdi> · {bytes(x.bytes)}
           </span>
           {x.kind.startsWith("image/") && <Photo files={files} id={x.id} />}
         </div>
