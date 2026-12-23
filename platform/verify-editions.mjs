@@ -66,9 +66,11 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
   await get("watchEditions", 403);
   const { ticket } = await get("versionChannel", 200);
   const endpoint = `${app.replace("http:", "ws:")}/client/versions`;
-  const open = (origin) => new WebSocket(endpoint, { headers: { origin } });
+  const open = (origin, cookie = session) =>
+    new WebSocket(endpoint, { headers: cookie ? { origin, cookie } : { origin } });
   const timeout = () => ({ signal: AbortSignal.timeout(14000) });
   await once(open("https://other.invalid"), "error", timeout());
+  await once(open(app, ""), "error", timeout());
   const socket = open(app);
   const state = async (expected) => {
     const [msg] = await once(socket, "message", timeout());

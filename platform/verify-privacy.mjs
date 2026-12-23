@@ -578,16 +578,31 @@ export async function verifyPrivacy({
       assert.equal(form.status, 200);
       assert.equal(form.headers["x-frame-options"], "DENY");
       assert.match(form.headers["content-security-policy"], /frame-ancestors 'none'/);
-      for (const term of [
-        "单次",
-        "单运行",
-        "永久",
-        "不再问（危险：梦境升级或撤销后会失效）",
-        "唯一业务消费者（梦境本地后端）",
-        "造梦者声明",
-        "酒店服务端",
-      ])
-        assert(form.body.includes(term));
+      const onlyOnce = form.body.includes("fileShare");
+      const requiredTerms = onlyOnce
+        ? [
+            "单次确认共享",
+            "fileShare",
+            "目标文件",
+            "independent",
+            "linked",
+            "ceiling",
+            "唯一业务消费者（梦境本地后端）",
+          ]
+        : [
+            "单次",
+            "单运行",
+            "永久",
+            "不再问（危险：梦境升级或撤销后会失效）",
+            "唯一业务消费者（梦境本地后端）",
+            "造梦者声明",
+            "酒店服务端",
+          ];
+      for (const term of requiredTerms) assert(form.body.includes(term));
+      if (onlyOnce) {
+        assert(!form.body.includes('value="running"'));
+        assert(!form.body.includes('value="remember"'));
+      }
       assert(!form.body.includes("sample-secret"));
       const csrf = form.body.match(/name="csrf" value="([^"]+)"/)[1];
       const body = new URLSearchParams({ choice, csrf }).toString();

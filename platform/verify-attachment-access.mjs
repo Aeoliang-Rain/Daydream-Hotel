@@ -94,17 +94,25 @@ export async function verifyAttachmentAccess({
     ceiling,
     linked,
   });
-  await asOwner(share(inherited, 0, [uuid()]), 403);
-  await asOwner(share(inherited, 0, [], [member], uuid()), 404);
-  await asOwner(share(inherited, 0, [], [member]));
-  await asOwner(share(inherited, 0, [member]), 409);
+  // SEC-03: fileShare never inherits read preferences; each share needs a fresh once prompt.
+  const shareAsOwner = async (operation, status = 200) => {
+    const req = read(alice, "photos", operation);
+    const pending = await poll(req);
+    assert.equal(pending.state, "pending");
+    await decide(pending, "once");
+    return poll(req, status);
+  };
+  await shareAsOwner(share(inherited, 0, [uuid()]), 403);
+  await shareAsOwner(share(inherited, 0, [], [member], uuid()), 404);
+  await shareAsOwner(share(inherited, 0, [], [member]));
+  await shareAsOwner(share(inherited, 0, [member]), 409);
   await asGuest(readFile(inherited), 404);
   assert.equal(await visible(), 0);
   await grant([member]);
   assert.equal(await visible(), 1);
-  await asOwner(share(independent, 0));
+  await shareAsOwner(share(independent, 0));
   await asGuest(readFile(independent), 404);
-  await asOwner(share(independent, 1, [member]));
+  await shareAsOwner(share(independent, 1, [member]));
   const account = (await db.query("SELECT id FROM traveler WHERE subject='bob'")).rows[0].id;
   const report = () =>
     rpc("fileStorage", { dream: ctx.dream, traveler: account, role: "recipient" }, "admin");
@@ -124,7 +132,11 @@ export async function verifyAttachmentAccess({
     assert.equal((await asGuest(readFile(independent, variant))).value.sha256, own.sha256);
   }
   await asGuest(initial, 404);
-  await asGuest(share(inherited, 1, [member]), 404);
+  const guestShare = read(other, "photos", share(inherited, 1, [member]));
+  const guestShareGate = await bob.send("privacyRead", guestShare, 200, "bob");
+  assert.equal(guestShareGate.state, "pending");
+  await decide(guestShareGate, "once", bob.cookie);
+  await bob.send("privacyRead", guestShare, 404, "bob");
   await asGuest({ command: "fileDelete", id: inherited, request: uuid() }, 403);
   const wrong = read(other, "ids", readFile(inherited, "preview"));
   const otherGate = await bob.send("privacyRead", wrong, 200, "bob");
@@ -140,14 +152,14 @@ export async function verifyAttachmentAccess({
     assert.ok((await asGuest(readFile(independent, variant))).value.data);
   }
   await grant([member]);
-  await asOwner(share(inherited, 1, [], [], null));
+  await shareAsOwner(share(inherited, 1, [], [], null));
   await asGuest(readFile(inherited), 404);
-  await asOwner(share(inherited, 2, [], [member]));
+  await shareAsOwner(share(inherited, 2, [], [member]));
   await commit({ kind: "delete", ...moment });
   await asGuest(readFile(inherited, "preview"), 404);
   assert.equal((await asOwner(initial)).value.linked, null);
   assert.ok((await asGuest(readFile(independent))).value.data);
-  await asOwner(share(independent, 3, [], [], null));
+  await shareAsOwner(share(independent, 3, [], [], null));
   await asGuest(readFile(independent), 404);
   assert.equal((await report()).files, 0);
   await external.send("endPrivacyRun", { ...ctx, run: alice });
