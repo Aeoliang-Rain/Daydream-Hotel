@@ -9,6 +9,14 @@ pub(crate) struct Merge {
     table: String,
     fields: Vec<String>,
 }
+#[derive(Clone)]
+pub(crate) struct PreparedMerge {
+    pub(crate) envelope: Value,
+    pub(crate) bound: Value,
+    pub(crate) id: Uuid,
+    pub(crate) current: String,
+}
+
 impl Merge {
     pub(crate) fn validate(&self, db: &Value, action: &Value) -> Res<()> {
         direct_access(db)?;
@@ -32,14 +40,15 @@ impl Merge {
         Ok(())
     }
 
-    pub(crate) async fn apply(
+    /// Phase 1: validates access, meters the write, and reads the current row
+    /// snapshot so WASM execution can proceed outside the PostgreSQL transaction.
+    pub(crate) async fn prepare(
         &self,
         t: &Transaction<'_>,
         (uid, app, epoch): (Uuid, Uuid, i64),
         manifest: &Value,
-        action: &Value,
         mut envelope: Value,
-    ) -> Res<(Value, u64)> {
+    ) -> Res<PreparedMerge> {
         let identity = &envelope["identity"];
         let bound =
             json!({"resource":self.resource,"epoch":identity["epoch"],"digest":identity["digest"]});
@@ -48,8 +57,6 @@ impl Merge {
         let id = crate::hotel::id(&envelope["input"], "id")?;
         let base = envelope["input"]["revision"].as_str().ok_or(BAD)?;
         ctx.meter(t, 2).await?;
-        // Do not permit the Wasm module to observe a row that its caller
-        // cannot write. Row and ACL are locked for the bounded computation.
         let item = Item::load(t, &ctx, &self.table, id).await?;
         if item.owner != ctx.actor
             && (table.share != Sharing::Write
@@ -65,8 +72,6 @@ impl Merge {
         let current = revision(id, rev, item.acl);
         let conflict = current != base;
         if conflict {
-            // Check an opaque base against recent versions and the current
-            // grant revision. Missing history must cause a deliberate reload.
             let bases = t
                 .query(
                     "SELECT change_id FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND k=$3
@@ -86,39 +91,54 @@ impl Merge {
             .ok_or(BAD)?
             .retain(|field, _| self.fields.contains(field));
         envelope["state"] = json!({"current":projection,"revision":current,"conflict":conflict});
-        let (patch, fuel) = crate::functions::execute_merge(manifest, action, envelope).await?;
+        Ok(PreparedMerge {
+            envelope,
+            bound,
+            id,
+            current,
+        })
+    }
+
+    /// Phase 3: validates the WASM patch and applies it via CAS against `prep.current`.
+    pub(crate) async fn finalize(
+        &self,
+        t: &Transaction<'_>,
+        (uid, app, epoch): (Uuid, Uuid, i64),
+        manifest: &Value,
+        prep: &PreparedMerge,
+        patch: Value,
+    ) -> Res<Value> {
         if patch
             .as_object()
             .is_none_or(|o| o.is_empty() || o.keys().any(|key| !self.fields.contains(key)))
         {
             return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
         }
+        let ctx = context(t, uid, app, epoch, manifest, &prep.bound).await?;
+        let table = ctx.table(&self.table)?;
         table.validate(&patch, false, false)?;
         let valid = t
             .query_opt(
                 "SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND NOT revoked
              AND (until_time IS NULL OR until_time>clock_timestamp()) FOR SHARE",
-                &[&app, &bound["digest"].as_str().ok_or(BAD)?],
+                &[&app, &prep.bound["digest"].as_str().ok_or(BAD)?],
             )
             .await?;
         if valid.is_none() {
             return Err(Fault(409, "UPDATE_REQUIRED"));
         }
-        // Re-check the revision through exactly the same path as an ordinary
-        // update. Grant changes, quota failure and traps roll back together.
-        let saved = change(
+        change(
             t,
             &ctx,
             &Change::Update {
                 table: self.table.clone(),
-                id,
-                revision: Some(current),
+                id: prep.id,
+                revision: Some(prep.current.clone()),
                 overwrite: false,
                 values: patch,
             },
         )
-        .await?;
-        Ok((saved, fuel))
+        .await
     }
 }
 

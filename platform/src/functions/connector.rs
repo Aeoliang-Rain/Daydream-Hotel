@@ -361,6 +361,34 @@ impl Invocation<'_> {
     }
 }
 
+pub(crate) struct PreparedConnector {
+    pub(super) instance: Uuid,
+    pub(super) uid: Uuid,
+    pub(super) app: Uuid,
+    pub(super) epoch: i64,
+    pub(super) package: String,
+    pub(super) name: String,
+    pub(super) version: i64,
+    pub(super) request: Uuid,
+    pub(super) payer: String,
+    pub(super) hash: String,
+    pub(super) fingerprint: String,
+    pub(super) binding: String,
+    pub(super) key: Uuid,
+    pub(super) ceiling: i64,
+    pub(super) network: String,
+    pub(super) policy_revision: i64,
+    pub(super) manifest: Value,
+    pub(super) action: Value,
+    pub(super) envelope: Value,
+}
+
+pub(super) enum ConnectorStep {
+    Done(Value),
+    Pending(Value),
+    Execute(Box<PreparedConnector>),
+}
+
 pub(super) async fn invoke(
     t: &Transaction<'_>,
     scope: (Uuid, Uuid, Uuid, i64, Uuid),
@@ -368,16 +396,16 @@ pub(super) async fn invoke(
     cmd: &str,
     data: &Value,
     p: &Policy,
-) -> Res<Value> {
+) -> Res<ConnectorStep> {
     let (instance, uid, app, epoch, member) = scope;
     let (m, a, spec) = request_data;
     let name = text(a, "name")?;
     let package = text(data, "digest")?;
     let version = a["version"].as_i64().ok_or(BAD)?;
     if cmd == "functionAccess" {
-        return Ok(
+        return Ok(ConnectorStep::Done(
             json!({"enabled":true,"allowed":false,"confirmEach":true,"connector":spec,"network":p.network}),
-        );
+        ));
     }
     let request = id(data, "request")?;
     if !device_runtime::matches(&a["input"], &data["input"])
@@ -415,7 +443,9 @@ pub(super) async fn invoke(
         t.execute("INSERT INTO connector_consent VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '90 seconds')",
             &[&uid,&app,&package,&request,&fingerprint]).await?;
         audit(t,uid,"allowFunction",json!({"dream":app,"package":package,"request":request,"name":name,"payer":payer,"ceiling":ceiling,"allow":true})).await?;
-        return Ok(json!({"enabled":true,"allowed":true,"confirmEach":true}));
+        return Ok(ConnectorStep::Done(
+            json!({"enabled":true,"allowed":true,"confirmEach":true}),
+        ));
     }
     if cmd != "callFunction" {
         return Err(BAD);
@@ -423,10 +453,15 @@ pub(super) async fn invoke(
     if let Some(row)=t.query_opt("SELECT id,state,fingerprint,result FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",&[&uid,&app,&request]).await?{
         if row.get::<_,String>(2)!=fingerprint{return Err(Fault(409,"IDEMPOTENCY_CONFLICT"));}
         if row.get::<_,String>(1)=="pending"{
-            // Only the call that reserved funds receives the ephemeral dispatch proof.
-            return Ok(json!({"pendingCharge":row.get::<_,Uuid>(0)}));
+            // Rate-limit pending charge retries before releasing the DB connection.
+            meter(t, uid, app, "", p.per_minute).await?;
+            meter(t, uid, app, name, a["maxCalls"].as_i64().ok_or(BAD)? as i32).await?;
+            return Ok(ConnectorStep::Pending(
+                json!({"pendingCharge":row.get::<_,Uuid>(0)}),
+            ));
         }
-        let mut answer:Value=row.get(3);answer["replay"]=json!(true);return Ok(answer);
+        let mut answer:Value=row.get(3);answer["replay"]=json!(true);
+        return Ok(ConnectorStep::Done(answer));
     }
     if t.query_opt(
         "SELECT 1 FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",
@@ -437,43 +472,184 @@ pub(super) async fn invoke(
     {
         return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
     }
+    // Consume single-use consent & meter inside the short pre-execution tx so
+    // any subsequent WASM trap, timeout, or {"accepted":false} never rolls them back.
     t.query_opt("DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND request=$3 AND fingerprint=$4 AND expires>clock_timestamp() RETURNING request",
          &[&uid,&app,&request,&fingerprint]).await?.ok_or(Fault(403,"PAYMENT_CONFIRMATION_REQUIRED"))?;
     meter(t, uid, app, "", p.per_minute).await?;
     meter(t, uid, app, name, a["maxCalls"].as_i64().ok_or(BAD)? as i32).await?;
-    let (value,fuel)=engine::execute(m,a,json!({"identity":{"dream":app,"instance":instance,"member":member,"name":name,"version":version,"request":request,"source":data["source"],"digest":package,"epoch":epoch},"input":data["input"]})).await?;
-    if value != json!({"accepted":true}) {
-        return Err(DENIED);
-    }
-    if p.network == "approval" {
-        // Across all travelers, independent of the chosen payer.
-        t.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1,611))",
-            &[&format!("{app}/{hash}")],
-        )
-        .await?;
-        t.query_opt("SELECT 1 FROM connector_scope s WHERE s.dream=$1 AND s.scope=$2 AND s.cap>
-            (SELECT count(*) FROM connector_charge c WHERE c.dream=s.dream AND c.scope=s.scope AND c.created>=date_trunc('day',clock_timestamp(),'UTC'))",
-            &[&app,&hash]).await?.ok_or(LIMIT)?;
-    }
-    t.query_opt("UPDATE connector_key SET held=held+$2 WHERE id=$1 AND sealed IS NOT NULL AND held+spent+$2<=budget RETURNING held",&[&key,&ceiling]).await?.ok_or(Fault(409,"BUDGET_EXCEEDED"))?;
-    let charge = Uuid::new_v4();
-    let dispatch = crate::secret();
-    let answer = json!({"name":name,"version":version,"request":request,"replay":false,"value":value,"billing":{"id":charge,"payer":payer,"ceiling":ceiling}});
-    t.execute("INSERT INTO connector_charge(id,actor,dream,package,request,scope,operation,fingerprint,binding,dispatch,key_id,ceiling,result)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",&[&charge,&uid,&app,&package,&request,&hash,&name,&fingerprint,&binding,&digest(dispatch.as_bytes()),&key,&ceiling,&answer]).await?;
-    audit(t,uid,"reserveConnector",json!({"dream":app,"package":package,"name":name,"scope":hash,"id":charge,"payer":payer,"ceiling":ceiling,"network":p.network,"fuel":fuel})).await?;
-    let revision: i64 = t
+    let policy_revision: i64 = t
         .query_one("SELECT policy_revision FROM hotel_instance", &[])
         .await?
         .get(0);
-    Ok(json!({"pendingCharge":charge,"dispatch":dispatch,"policyRevision":revision}))
+    let envelope = json!({
+        "identity":{
+            "dream":app,"instance":instance,"member":member,"name":name,
+            "version":version,"request":request,"source":data["source"],
+            "digest":package,"epoch":epoch
+        },
+        "input":data["input"]
+    });
+    Ok(ConnectorStep::Execute(Box::new(PreparedConnector {
+        instance,
+        uid,
+        app,
+        epoch,
+        package: package.to_owned(),
+        name: name.to_owned(),
+        version,
+        request,
+        payer: payer.to_owned(),
+        hash,
+        fingerprint,
+        binding,
+        key,
+        ceiling,
+        network: p.network.clone(),
+        policy_revision,
+        manifest: m.clone(),
+        action: a.clone(),
+        envelope,
+    })))
+}
+
+/// Phase 2 & 3 for connectors: executes WASM outside DB tx, reserves hold in
+/// a short tx, executes outbound `route.send()` outside DB tx, and finalizes via CAS.
+pub(super) async fn execute_and_settle(
+    pool: &deadpool_postgres::Pool,
+    trusted: Option<&[u8]>,
+    data: &Value,
+    prep: PreparedConnector,
+) -> Res<Value> {
+    let (value, fuel) = engine::execute(&prep.manifest, &prep.action, prep.envelope).await?;
+    if value != json!({"accepted":true}) {
+        return Err(DENIED);
+    }
+    let pending_result = {
+        let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+        let t = db.transaction().await?;
+        t.query_opt(
+            "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
+            &[&prep.uid],
+        )
+        .await?
+        .ok_or(DENIED)?;
+        control::lock(&t, false).await?;
+        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+            .await?;
+        let cur_rev: i64 = t
+            .query_one("SELECT policy_revision FROM hotel_instance", &[])
+            .await?
+            .get(0);
+        if cur_rev != prep.policy_revision {
+            return Err(Fault(409, "POLICY_CHANGED"));
+        }
+        let p = settings(&t).await?;
+        if !p.enabled {
+            return Err(BLOCKED);
+        }
+        let epoch: i64 = t
+            .query_one("SELECT epoch FROM hotel_instance", &[])
+            .await?
+            .get(0);
+        if epoch != prep.epoch {
+            return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+        }
+        if let Some(row) = t
+            .query_opt(
+                "SELECT id,state,fingerprint,result FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",
+                &[&prep.uid, &prep.app, &prep.request],
+            )
+            .await?
+        {
+            if row.get::<_, String>(2) != prep.fingerprint {
+                return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+            }
+            if row.get::<_, String>(1) == "pending" {
+                let pending = json!({"pendingCharge": row.get::<_, Uuid>(0)});
+                t.commit().await?;
+                pending
+            } else {
+                let mut answer: Value = row.get(3);
+                answer["replay"] = json!(true);
+                t.commit().await?;
+                return Ok(answer);
+            }
+        } else {
+            if prep.network == "approval" {
+                t.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1,611))",
+                    &[&format!("{}/{}", prep.app, prep.hash)],
+                )
+                .await?;
+                t.query_opt(
+                    "SELECT 1 FROM connector_scope s WHERE s.dream=$1 AND s.scope=$2 AND s.cap>
+                    (SELECT count(*) FROM connector_charge c WHERE c.dream=s.dream AND c.scope=s.scope AND c.created>=date_trunc('day',clock_timestamp(),'UTC'))",
+                    &[&prep.app, &prep.hash],
+                )
+                .await?
+                .ok_or(LIMIT)?;
+            }
+            t.query_opt(
+                "UPDATE connector_key SET held=held+$2 WHERE id=$1 AND sealed IS NOT NULL AND held+spent+$2<=budget RETURNING held",
+                &[&prep.key, &prep.ceiling],
+            )
+            .await?
+            .ok_or(Fault(409, "BUDGET_EXCEEDED"))?;
+            let charge = Uuid::new_v4();
+            let dispatch = crate::secret();
+            let answer = json!({
+                "name":prep.name,"version":prep.version,"request":prep.request,
+                "replay":false,"value":value,
+                "billing":{"id":charge,"payer":prep.payer,"ceiling":prep.ceiling}
+            });
+            t.execute(
+                "INSERT INTO connector_charge(id,actor,dream,package,request,scope,operation,fingerprint,binding,dispatch,key_id,ceiling,result)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                &[
+                    &charge,
+                    &prep.uid,
+                    &prep.app,
+                    &prep.package,
+                    &prep.request,
+                    &prep.hash,
+                    &prep.name,
+                    &prep.fingerprint,
+                    &prep.binding,
+                    &digest(dispatch.as_bytes()),
+                    &prep.key,
+                    &prep.ceiling,
+                    &answer,
+                ],
+            )
+            .await?;
+            audit(
+                &t,
+                prep.uid,
+                "reserveConnector",
+                json!({
+                    "dream":prep.app,"package":prep.package,"name":prep.name,
+                    "scope":prep.hash,"id":charge,"payer":prep.payer,
+                    "ceiling":prep.ceiling,"network":prep.network,"fuel":fuel
+                }),
+            )
+            .await?;
+            t.commit().await?;
+            json!({
+                "pendingCharge": charge,
+                "dispatch": dispatch,
+                "policyRevision": prep.policy_revision,
+            })
+        }
+    };
+    settle(pool, (prep.instance, prep.uid, trusted), data, pending_result).await
 }
 
 // No new POST can originate from a retry, a stored receipt or a restored DB.
-// Locks here order a concurrent revocation against the actual short egress.
+// Outbound HTTP executes completely outside any DB connection/transaction;
+// finalization uses a short CAS transaction (`WHERE state='pending'`).
 pub(crate) async fn settle(
-    db: &mut tokio_postgres::Client,
+    pool: &deadpool_postgres::Pool,
     scope: (Uuid, Uuid, Option<&[u8]>),
     data: &Value,
     result: Value,
@@ -482,7 +658,7 @@ pub(crate) async fn settle(
         return Ok(result);
     }
     let mut in_flight = false;
-    let answer = settle_inner(db, scope, data, &result, &mut in_flight).await;
+    let answer = settle_inner(pool, scope, data, &result, &mut in_flight).await;
     // Only the fresh call has the in-memory dispatch proof. A retry or a
     // timeout must reconcile against the provider, never release this hold.
     if let Err(Fault(_, reason)) = &answer
@@ -492,6 +668,7 @@ pub(crate) async fn settle(
         let uid = scope.1;
         let id = id(&result, "pendingCharge")?;
         let proof = digest(dispatch.as_bytes());
+        let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
         if let Some(row) = t
             .query_opt(
@@ -528,7 +705,7 @@ pub(crate) async fn settle(
     answer
 }
 async fn settle_inner(
-    db: &mut tokio_postgres::Client,
+    pool: &deadpool_postgres::Pool,
     scope: (Uuid, Uuid, Option<&[u8]>),
     data: &Value,
     result: &Value,
@@ -537,95 +714,117 @@ async fn settle_inner(
     let pending = &result["pendingCharge"];
     let (instance, uid, trusted) = scope;
     let charge: Uuid = pending.as_str().ok_or(BAD)?.parse().map_err(|_| BAD)?;
-    let t = db.transaction().await?;
-    t.query_opt(
-        "SELECT id FROM traveler WHERE id=$1 AND enabled FOR UPDATE",
-        &[&uid],
-    )
-    .await?
-    .ok_or(DENIED)?;
-    control::lock(&t, false).await?;
-    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-        .await?;
     let app = id(data, "dream")?;
     let package = text(data, "digest")?;
-    if result["dispatch"].is_string() {
-        let revision: i64 = t
-            .query_one("SELECT policy_revision FROM hotel_instance", &[])
-            .await?
-            .get(0);
-        if result["policyRevision"] != revision {
-            return Err(Fault(409, "POLICY_CHANGED"));
+    let payer = text(data, "payer")?.to_owned();
+
+    // Short pre-send transaction: validate live policy/grants & load encrypted key,
+    // then commit and DROP the DB connection BEFORE outbound HTTPS I/O.
+    let (route, key, ceiling, hash, sealed, aad_bytes, send, mut answer) = {
+        let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+        let t = db.transaction().await?;
+        t.query_opt(
+            "SELECT id FROM traveler WHERE id=$1 AND enabled",
+            &[&uid],
+        )
+        .await?
+        .ok_or(DENIED)?;
+        control::lock(&t, false).await?;
+        if result["dispatch"].is_string() {
+            let revision: i64 = t
+                .query_one("SELECT policy_revision FROM hotel_instance", &[])
+                .await?
+                .get(0);
+            if result["policyRevision"] != revision {
+                return Err(Fault(409, "POLICY_CHANGED"));
+            }
         }
-    }
-    let p = settings(&t).await?;
-    if !p.enabled {
-        return Err(BLOCKED);
-    }
-    control::allowed(&t, uid, Some(app), "open").await?;
-    control::allowed(&t, uid, Some(app), "cloudCompute").await?;
-    let epoch:i64=t.query_opt("SELECT h.epoch FROM hotel_instance h JOIN edition e ON e.dream_id=$1 AND e.digest=$2
-        JOIN grants_v2 g ON g.dream_id=e.dream_id AND g.traveler_id=$3 AND g.cap='open'
-        WHERE h.id=$4 AND NOT e.revoked AND (e.until_time IS NULL OR e.until_time>clock_timestamp()) FOR SHARE OF e,g",
-          &[&app,&package,&uid,&instance]).await?.ok_or(DENIED)?.get(0);
-    if data["epoch"] != epoch {
-        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
-    }
-    let m = crate::builder::verify(&t, trusted, instance, app, package).await?;
-    for cap in crate::program::features(&m) {
-        control::allowed(&t, uid, Some(app), cap).await?;
-        t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.ok_or(DENIED)?;
-    }
-    let a = declared(&m, "callFunction", data)?;
-    let Operation::Connector(spec) = operation(&m, a)? else {
-        return Err(BAD);
+        let p = settings(&t).await?;
+        if !p.enabled {
+            return Err(BLOCKED);
+        }
+        control::allowed(&t, uid, Some(app), "open").await?;
+        control::allowed(&t, uid, Some(app), "cloudCompute").await?;
+        let epoch:i64=t.query_opt("SELECT h.epoch FROM hotel_instance h JOIN edition e ON e.dream_id=$1 AND e.digest=$2
+            JOIN grants_v2 g ON g.dream_id=e.dream_id AND g.traveler_id=$3 AND g.cap='open'
+            WHERE h.id=$4 AND NOT e.revoked AND (e.until_time IS NULL OR e.until_time>clock_timestamp())",
+              &[&app,&package,&uid,&instance]).await?.ok_or(DENIED)?.get(0);
+        if data["epoch"] != epoch {
+            return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+        }
+        let m = crate::builder::verify(&t, trusted, instance, app, package).await?;
+        for cap in crate::program::features(&m) {
+            control::allowed(&t, uid, Some(app), cap).await?;
+            t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4",&[&uid,&app,&package,&cap]).await?.ok_or(DENIED)?;
+        }
+        let a = declared(&m, "callFunction", data)?;
+        let Operation::Connector(spec) = operation(&m, a)? else {
+            return Err(BAD);
+        };
+        let invoke = Invocation {
+            instance,
+            uid,
+            app,
+            epoch,
+            a,
+            spec: &spec,
+            data,
+        };
+        let Selection {
+            key,
+            route,
+            account,
+            hash,
+            ceiling,
+            fingerprint,
+            binding,
+        } = invoke.select(&t, &p).await?;
+        let row=t.query_opt("SELECT c.result,c.state,c.dispatch,k.sealed,k.budget FROM connector_charge c JOIN connector_key k ON k.id=c.key_id
+            WHERE c.actor=$1 AND c.dream=$2 AND c.id=$3 AND c.fingerprint=$4 AND c.binding=$5 AND c.key_id=$6 AND k.sealed IS NOT NULL",
+            &[&uid,&app,&charge,&fingerprint,&binding,&key]).await?.ok_or(DENIED)?;
+        let mut answer: Value = row.get(0);
+        if row.get::<_, String>(1) != "pending" {
+            answer["replay"] = json!(true);
+            t.commit().await?;
+            return Ok(answer);
+        }
+        let send = result
+            .get("dispatch")
+            .and_then(Value::as_str)
+            .is_some_and(|d| digest(d.as_bytes()) == row.get::<_, String>(2));
+        let sealed: Vec<u8> = row.get(3);
+        let budget: i64 = row.get(4);
+        let context = spec.context(instance, app, &payer, account);
+        let aad_bytes = aad(&context, &hash, &route.binding, key, budget);
+        t.commit().await?;
+        (route, key, ceiling, hash, sealed, aad_bytes, send, answer)
     };
-    let invoke = Invocation {
-        instance,
-        uid,
-        app,
-        epoch,
-        a,
-        spec: &spec,
-        data,
-    };
-    let Selection {
-        key,
-        route,
-        account,
-        hash,
-        ceiling,
-        fingerprint,
-        binding,
-    } = invoke.select(&t, &p).await?;
-    let row=t.query_opt("SELECT c.result,c.state,c.dispatch,k.sealed,k.budget FROM connector_charge c JOIN connector_key k ON k.id=c.key_id
-        WHERE c.actor=$1 AND c.dream=$2 AND c.id=$3 AND c.fingerprint=$4 AND c.binding=$5 AND c.key_id=$6 AND k.sealed IS NOT NULL FOR UPDATE OF c,k",
-        &[&uid,&app,&charge,&fingerprint,&binding,&key]).await?.ok_or(DENIED)?;
-    let mut answer: Value = row.get(0);
-    if row.get::<_, String>(1) != "pending" {
-        answer["replay"] = json!(true);
-        return Ok(answer);
-    }
-    let send = result
-        .get("dispatch")
-        .and_then(Value::as_str)
-        .is_some_and(|d| digest(d.as_bytes()) == row.get::<_, String>(2));
-    let payer = text(data, "payer")?;
-    let context = spec.context(instance, app, payer, account);
+
+    // Outbound HTTP executes completely outside any PostgreSQL connection or lock!
     *in_flight = true;
     let response = route
         .send(
             charge,
             ceiling,
-            row.get(3),
-            &aad(&context, &hash, &route.binding, key, row.get(4)),
+            sealed,
+            &aad_bytes,
             send.then_some(&data["input"]),
         )
         .await;
+
+    // Short CAS finalize transaction.
+    let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+    let t = db.transaction().await?;
     let (state, cost) = match response {
         Ok(value) => value,
         Err(fault) => {
-            audit(&t,uid,"pendingConnector",json!({"dream":app,"id":charge,"scope":hash,"payer":payer,"reason":fault.1,"lookup":!send})).await?;
+            audit(
+                &t,
+                uid,
+                "pendingConnector",
+                json!({"dream":app,"id":charge,"scope":hash,"payer":payer,"reason":fault.1,"lookup":!send}),
+            )
+            .await?;
             t.commit().await?;
             return Err(fault);
         }
@@ -633,13 +832,40 @@ async fn settle_inner(
     answer["billing"]["state"] = json!(state);
     answer["billing"]["cost"] = json!(cost);
     answer["value"]["accepted"] = json!(state == "charged");
+    let updated = t
+        .query_opt(
+            "UPDATE connector_charge
+             SET cost=$2,state=$3,result=$4,settled=clock_timestamp()
+             WHERE id=$1 AND actor=$5 AND state='pending'
+             RETURNING key_id, ceiling",
+            &[&charge, &cost, &state, &answer, &uid],
+        )
+        .await?;
+    if updated.is_none() {
+        let existing = t
+            .query_opt(
+                "SELECT result FROM connector_charge WHERE id=$1 AND actor=$2",
+                &[&charge, &uid],
+            )
+            .await?
+            .ok_or(DENIED)?;
+        let mut stored: Value = existing.get(0);
+        stored["replay"] = json!(true);
+        t.commit().await?;
+        return Ok(stored);
+    }
     t.execute(
         "UPDATE connector_key SET held=held-$2,spent=spent+$3 WHERE id=$1",
         &[&key, &ceiling, &cost],
     )
     .await?;
-    t.execute("UPDATE connector_charge SET cost=$2,state=$3,result=$4,settled=clock_timestamp() WHERE id=$1",&[&charge,&cost,&state,&answer]).await?;
-    audit(&t,uid,"settleConnector",json!({"dream":app,"id":charge,"scope":hash,"cost":cost,"payer":payer,"state":state,"lookup":!send})).await?;
+    audit(
+        &t,
+        uid,
+        "settleConnector",
+        json!({"dream":app,"id":charge,"scope":hash,"cost":cost,"payer":payer,"state":state,"lookup":!send}),
+    )
+    .await?;
     t.commit().await?;
     answer["replay"] = json!(!send);
     Ok(answer)

@@ -290,6 +290,68 @@ async fn status(t: &Transaction<'_>, a: &Access, enabled: bool) -> Res<Value> {
     "currentDigest":a.current,"authority":a.authority,"enabled":enabled,"tasks":tasks,"recent":recent,"delegates":delegates}),
     )
 }
+pub(super) struct PredecodedImport {
+    task_id: Uuid,
+    fingerprint: String,
+    doc: Document,
+    files: std::collections::HashMap<String, Vec<u8>>,
+}
+
+/// Loads and decodes import attachments (including bounded image thumbnailing)
+/// completely OUTSIDE the main write DB transaction so image decoding never pins
+/// PostgreSQL pool connections (`SEC-21`).
+pub(super) async fn predecode_import(
+    s: &Hotel,
+    subject: &str,
+    v: &Value,
+) -> Res<Option<PredecodedImport>> {
+    let Ok(op) = field(v, "op", 16) else {
+        return Ok(None);
+    };
+    if !matches!(op, "preview" | "activate") {
+        return Ok(None);
+    }
+    let Some(key) = s.data_key.as_ref() else {
+        return Ok(None);
+    };
+    let Ok(app) = id(v, "dream") else {
+        return Ok(None);
+    };
+    let mut db = s.db().await?;
+    let t = db.transaction().await?;
+    let Some(user_row) = t
+        .query_opt(
+            "SELECT id FROM traveler WHERE subject=$1 AND enabled AND creator",
+            &[&subject],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let uid: Uuid = user_row.get(0);
+    let Ok(a) = Access::load(&t, s.instance, uid, app, false).await else {
+        return Ok(None);
+    };
+    let Ok(task) = Task::load(&t, &a, v, key).await else {
+        return Ok(None);
+    };
+    if task.state != "ready" || task.kind != "import" {
+        return Ok(None);
+    }
+    let mut doc = task.document(&t, &a, key).await?;
+    let task_id = task.id;
+    let fingerprint = task.fingerprint;
+    drop(t);
+    drop(db);
+    let files = package::predecode_document(&mut doc).await?;
+    Ok(Some(PredecodedImport {
+        task_id,
+        fingerprint,
+        doc,
+        files,
+    }))
+}
+
 pub(super) async fn execute(
     s: &Hotel,
     t: &Transaction<'_>,
@@ -297,13 +359,14 @@ pub(super) async fn execute(
     v: &Value,
     auth: Option<u64>,
     publication: &builder::Publication,
+    predecoded: Option<PredecodedImport>,
 ) -> Res<Value> {
     let op = field(v, "op", 16)?;
     if op == "projects" {
         return Ok(list(t.query("SELECT jsonb_strip_nulls(jsonb_build_object('dream',d.id,'title',title,'owner',owner_id=$1,
      'permissions',CASE WHEN owner_id=$1 THEN $2::text[] ELSE m.permissions END,'expires',m.expires))
      FROM dream d LEFT JOIN studio_delegate m ON d.id=m.dream AND m.actor=$1 AND m.expires>clock_timestamp() AND d.owner_id=m.grantor
-     WHERE d.owner_id=$1 OR m.actor=$1 ORDER BY title,d.id",&[&uid,&&PERMISSIONS[..]]).await?));
+     WHERE d.owner_id=$1 OR m.actor=$1 ORDER BY title,d.id LIMIT 500",&[&uid,&&PERMISSIONS[..]]).await?));
     }
     if matches!(op, "activate" | "grant")
         && auth.filter(|&a| a <= now() && now() - a <= 120).is_none()
@@ -350,7 +413,7 @@ pub(super) async fn execute(
         _ => {
             let task = Task::load(t, &a, v, key).await?;
             if matches!(op, "preview" | "activate") {
-                candidate::apply(s, t, &a, task, v, publication).await?
+                candidate::apply(s, t, &a, task, v, publication, predecoded).await?
             } else {
                 task.operate(t, &a, key, op, v).await?
             }

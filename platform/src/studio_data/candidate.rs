@@ -50,6 +50,7 @@ impl Delta {
         a: &Access,
         d: &mut package::Dataset,
         doc: Document,
+        mut predecoded: Option<std::collections::HashMap<String, Vec<u8>>>,
         source: &str,
     ) -> Res<()> {
         doc.check()?;
@@ -60,18 +61,22 @@ impl Delta {
         d.schema = doc.schema;
         let mut seen = BTreeSet::new();
         let mut files = BTreeSet::new();
+        let mut remaining_pixels = package::MAX_DOC_DECODED_PIXELS;
         for mut f in doc.files {
             if !files.insert(f.id.clone()) {
                 return Err(BAD);
             }
-            f.check().await?;
+            let bytes = if let Some(raw) = predecoded.as_mut().and_then(|m| m.remove(&f.id)) {
+                raw
+            } else {
+                f.check(&mut remaining_pixels).await?
+            };
             if d.files.get(&f.id) == Some(&f) {
                 self.unchanged += 1;
                 continue;
             }
             let old = d.files.insert(f.id.clone(), f.clone());
             self.change(old.is_some());
-            let bytes = f.body()?;
             f.content.clear();
             self.add(a.owner, format!("@content/file/{}", f.id), &f)?;
             let mut count = 0;
@@ -190,6 +195,7 @@ pub(super) async fn apply(
     task: Task,
     v: &Value,
     publication: &builder::Publication,
+    predecoded: Option<PredecodedImport>,
 ) -> Res<Value> {
     let apply = v["op"] == "activate";
     if apply && id(v, "confirmDream")? != a.app {
@@ -215,11 +221,25 @@ pub(super) async fn apply(
     let before = (data.revision, data.schema, data.bytes());
     let mut delta = Delta::default();
     if task.kind == "import" {
-        let doc = task
-            .document(t, a, s.data_key.as_ref().ok_or(DISABLED)?)
-            .await?;
+        let (doc, raw_files) = match predecoded {
+            Some(pre) if pre.task_id == task.id && pre.fingerprint == task.fingerprint => {
+                (pre.doc, Some(pre.files))
+            }
+            _ => (
+                task.document(t, a, s.data_key.as_ref().ok_or(DISABLED)?)
+                    .await?,
+                None,
+            ),
+        };
         delta
-            .import(t, a, &mut data, doc, field(&task.opts, "source", 240)?)
+            .import(
+                t,
+                a,
+                &mut data,
+                doc,
+                raw_files,
+                field(&task.opts, "source", 240)?,
+            )
             .await?;
         if let Some(h) = task.opts["package"].as_str() {
             if a.current.is_some() {

@@ -38,7 +38,8 @@ pub(crate) async fn prepare<'a>(
     if data["resource"] != resource {
         return Err(DENIED);
     }
-    let access = run(t, scope, m, "functionAccess", &target).await?;
+    let mut unused = None;
+    let access = run(t, scope, m, "functionAccess", &target, &mut unused).await?;
     if access["enabled"] != true {
         return Err(Fault(403, "FUNCTION_DISABLED"));
     }

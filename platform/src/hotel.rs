@@ -302,13 +302,28 @@ async fn community_proxy(
     let gate=forge::active(&s.forge)?.community.clone().ok_or(DENY)?;
     forge::web::open(gate,s.pool.clone(),subject,request).await
 }
+struct GitCreatorSlot(String);
+static GIT_CREATOR_SLOTS: std::sync::OnceLock<Mutex<HashMap<String, usize>>> =
+    std::sync::OnceLock::new();
+impl Drop for GitCreatorSlot {
+    fn drop(&mut self) {
+        if let Some(m) = GIT_CREATOR_SLOTS.get()
+            && let Ok(mut map) = m.lock()
+            && let Some(c) = map.get_mut(&self.0)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
 async fn git_proxy(
     State(s): State<Arc<Hotel>>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Res<Response> {
-    static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
-    let _slot=SLOTS.try_acquire().map_err(|_|Fault(429,"GIT_LIMIT"))?;
     let key = &s.keys[1];
     if key.is_empty() {return Err(Fault(403,"GIT_DENIED"))}
     check(&headers, "x-hotel-key", key)?;
@@ -316,6 +331,20 @@ async fn git_proxy(
     let ticket:forge::git::Ticket=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket.as_bytes()).map_err(|_|Fault(403,"GIT_DENIED"))?)
         .map_err(|_|Fault(403,"GIT_DENIED"))?;
     if ticket.instance != s.instance {return Err(Fault(403,"GIT_DENIED"))}
+    let _creator_slot = {
+        let mut map = GIT_CREATOR_SLOTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        let entry = map.entry(ticket.subject.clone()).or_insert(0);
+        if *entry >= 2 {
+            return Err(Fault(429, "GIT_LIMIT"));
+        }
+        *entry += 1;
+        GitCreatorSlot(ticket.subject.clone())
+    };
+    static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
+    let _slot=SLOTS.try_acquire().map_err(|_|Fault(429,"GIT_LIMIT"))?;
     let forge=forge::active(&s.forge)?;
     let body = axum::body::to_bytes(request.into_body(),forge::git::LIMIT).await.map_err(|_|Fault(413,"GIT_LIMIT"))?;
     forge.git(&s.pool,ticket,body).await
@@ -383,6 +412,11 @@ async fn api(
     };
     let publication = builder::Publication { forge: preflight, public };
     let preflight = &publication.forge;
+    let predecoded = if product == "studio" && cmd == "studioData" {
+        studio_data::predecode_import(&s, subject, data).await?
+    } else {
+        None
+    };
     let mut db = s.db().await?;
     let t = db.transaction().await?;
     let actor = enrollment::actor(&t, s.enrollment.as_ref(), subject, &v).await?;
@@ -432,6 +466,7 @@ async fn api(
     }
     let mut http_status = StatusCode::OK;
     let mut sync_plan: Option<privacy::SyncPullPlan> = None;
+    let mut call_plan: Option<functions::CallPlan> = None;
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
@@ -614,7 +649,7 @@ async fn api(
  "review"|"deleteReview" if product=="traveler"=>listing::review(&t,uid,cmd=="deleteReview",data).await?,
  "reviews"=>listing::reviews(&t,uid,data).await?,
  "originReceipt"|"importOrigin"|"renameDream" if studio=>dream_identity::manage(&s,&t,uid,cmd,data).await?,
- "projects" if studio=>list(t.query("SELECT to_jsonb(d)-'builder_lock' FROM dream d WHERE owner_id=$1 ORDER BY created DESC",&[&uid]).await?),
+ "projects" if studio=>list(t.query("SELECT to_jsonb(d)-'builder_lock' FROM dream d WHERE owner_id=$1 ORDER BY created DESC LIMIT 500",&[&uid]).await?),
  "create" if studio=>{
  let slug=field(data,"slug",50)?;let raw=field(data,"source",512)?;
  let repo=if raw.starts_with("forgejo:"){
@@ -622,6 +657,8 @@ async fn api(
    preflight.as_ref().filter(|e|e.view.owner==uid).map(|e|e.view.source.as_str()).ok_or(Fault(403,"SOURCE_DENIED"))?
  }else{s.sources.validate(raw)?;raw};
  if !slug.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'){return Err(Fault(400,"INVALID_SOURCE"))}
+ let owned:i64=t.query_one("SELECT count(*) FROM dream WHERE owner_id=$1",&[&uid]).await?.get(0);
+ if owned>=200{return Err(Fault(429,"DREAM_LIMIT"))}
  let row=t.query_one("INSERT INTO dream(owner_id,slug,title,about,category,source) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",&[&uid,&slug,&field(data,"title",90)?,&field(data,"summary",500)?,&field(data,"category",48)?,&repo]).await?;
  json!({"id":row.get::<_,Uuid>(0)})},
  "queue" if studio=>{
@@ -648,7 +685,7 @@ async fn api(
    if data["op"] == "activate" {
      s.visits.require_permission(&v, uid, "studio", "studioPublish", true)?;
    }
-   studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication).await?
+   studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication,predecoded).await?
  },
  "publish" if studio=>{
    s.visits.require_permission(&v, uid, "studio", "studioPublish", true)?;
@@ -670,7 +707,7 @@ async fn api(
  "purgePreview"|"resumeCleanup" if operator=>{
  if v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  recovery::purge(&t,&s.volume,uid,cmd).await?},
- "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id",&[]).await?),
+ "storage" if operator=>list(t.query("SELECT jsonb_build_object('traveler',traveler_id,'dream',dream_id,'bytes',sum(octet_length(payload)),'changes',count(*)) FROM journal LEFT JOIN record_blob USING(digest) GROUP BY traveler_id,dream_id ORDER BY sum(octet_length(payload)) DESC NULLS LAST LIMIT 500",&[]).await?),
  "checkpoint" if operator=>{
  let detail=json!({"point":history::capture(&t,false).await?});
  t.execute("INSERT INTO event_log(actor,action,detail) VALUES($1,'checkpoint',$2)",&[&uid,&detail]).await?;
@@ -755,7 +792,7 @@ async fn api(
     http_status = status;
     payload
  },
- "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan,&mut call_plan).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -808,13 +845,14 @@ async fn api(
     if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"setProtocol"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
         edition_watch::changed();
     }
-    if cmd == "callFunction" {
+    if let Some(plan) = call_plan {
+        drop(db);
         return Ok(Json(
-            functions::settle(
-                &mut db,
+            functions::complete_call(
+                &s.pool,
                 (s.instance, uid, s.trusted.as_deref()),
                 data,
-                result,
+                plan,
             )
             .await?,
         )
@@ -1045,7 +1083,8 @@ fn is_destructive_commit(op: &Value) -> bool {
 }
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let mut unused = None;
-    run_with_sync(s, t, uid, cmd, envelope, &mut unused).await
+    let mut unused_call = None;
+    run_with_sync(s, t, uid, cmd, envelope, &mut unused, &mut unused_call).await
 }
 async fn run_with_sync(
     s: &Hotel,
@@ -1054,6 +1093,7 @@ async fn run_with_sync(
     cmd: &str,
     envelope: &Value,
     sync_plan: &mut Option<privacy::SyncPullPlan>,
+    call_plan: &mut Option<functions::CallPlan>,
 ) -> Res<Value> {
     let data = &envelope["data"];
     // Delegation is a one-hop eligibility check. The probe is never
@@ -1282,7 +1322,7 @@ async fn run_with_sync(
                     _ => {}
                 }
             }
-            return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data).await;
+            return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data, call_plan).await;
         }
         if cmd == "records" {
             let op = &data["operation"];

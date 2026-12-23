@@ -58,19 +58,52 @@ async fn relay(
     }
     Ok((kind, data))
 }
+struct CreatorSlot {
+    subject: String,
+}
+impl Drop for CreatorSlot {
+    fn drop(&mut self) {
+        if let Some(m) = PER_CREATOR_SLOTS.get()
+            && let Ok(mut map) = m.lock()
+            && let Some(c) = map.get_mut(&self.subject)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.subject);
+            }
+        }
+    }
+}
+static PER_CREATOR_SLOTS: std::sync::OnceLock<Mutex<HashMap<String, usize>>> =
+    std::sync::OnceLock::new();
+
 pub(super) async fn route(
     State(s): State<Shared>,
     h: HeaderMap,
     request: axum::extract::Request,
 ) -> Res<Response> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _slot = SLOTS.try_acquire().map_err(|_| DENIED)?;
     if s.product != "studio" {
         return Err(DENIED);
     }
     s.source(&h)?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let session = live(&s, &id)?;
+    let _creator_slot = {
+        let mut map = PER_CREATOR_SLOTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        let entry = map.entry(session.subject.clone()).or_insert(0);
+        if *entry >= 2 {
+            return Err(Fault(429, "GIT_LIMIT"));
+        }
+        *entry += 1;
+        CreatorSlot {
+            subject: session.subject.clone(),
+        }
+    };
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = SLOTS.try_acquire().map_err(|_| Fault(429, "GIT_LIMIT"))?;
     let value = h
         .get("x-daydream-git")
         .filter(|v| v.len() <= 4096)

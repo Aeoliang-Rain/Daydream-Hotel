@@ -9,8 +9,7 @@ use uuid::Uuid;
 mod connector;
 mod engine;
 pub(crate) mod own;
-pub(crate) use connector::{directory, manage, settle};
-pub(crate) use engine::execute as execute_merge;
+pub(crate) use connector::{directory, manage};
 #[cfg(test)]
 mod tests;
 
@@ -245,12 +244,51 @@ async fn meter(t: &Transaction<'_>, uid: Uuid, app: Uuid, operation: &str, limit
     Ok(())
 }
 
+pub(crate) enum CallPlan {
+    ExecuteFunction(Box<PreparedFunction>),
+    ExecuteConnector(Box<connector::PreparedConnector>),
+    SettlePending(Value),
+}
+
+enum PreparedKind {
+    Compute,
+    Daily {
+        key: String,
+        day: String,
+        amount: i64,
+        revision: Value,
+        expected: Value,
+    },
+    Merge {
+        spec: records::Merge,
+        prep: records::PreparedMerge,
+    },
+}
+
+pub(crate) struct PreparedFunction {
+    instance: Uuid,
+    uid: Uuid,
+    app: Uuid,
+    epoch: i64,
+    package: String,
+    source: String,
+    name: String,
+    version: i64,
+    request: Uuid,
+    fingerprint: String,
+    manifest: Value,
+    action: Value,
+    envelope: Value,
+    kind: PreparedKind,
+}
+
 pub(crate) async fn run(
     t: &Transaction<'_>,
     scope: (Uuid, Uuid, Uuid, i64),
     m: &Value,
     cmd: &str,
     data: &Value,
+    plan: &mut Option<CallPlan>,
 ) -> Res<Value> {
     let (instance, uid, app, epoch) = scope;
     if data["epoch"] != epoch {
@@ -292,7 +330,7 @@ pub(crate) async fn run(
     }
     control::allowed(t, uid, Some(app), "cloudCompute").await?;
     if let Operation::Connector(ref spec) = op {
-        return connector::invoke(
+        return match connector::invoke(
             t,
             (instance, uid, app, epoch, member),
             (m, a, spec),
@@ -300,7 +338,18 @@ pub(crate) async fn run(
             data,
             &p,
         )
-        .await;
+        .await?
+        {
+            connector::ConnectorStep::Done(v) => Ok(v),
+            connector::ConnectorStep::Pending(v) => {
+                *plan = Some(CallPlan::SettlePending(v));
+                Ok(Value::Null)
+            }
+            connector::ConnectorStep::Execute(prep) => {
+                *plan = Some(CallPlan::ExecuteConnector(prep));
+                Ok(Value::Null)
+            }
+        };
     }
     if let Operation::ReadOwn { .. } = &op {
         control::allowed(t, uid, Some(app), "read").await?;
@@ -381,6 +430,8 @@ pub(crate) async fn run(
     {
         return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
     }
+    // Commit metering in this short pre-execution transaction BEFORE running WASM
+    // so traps, timeouts, or invalid guest outputs never erase rate limits.
     meter(t, uid, app, "", p.per_minute).await?;
     meter(t, uid, app, name, a["maxCalls"].as_i64().ok_or(BAD)? as i32).await?;
     let day: String = t
@@ -392,47 +443,195 @@ pub(crate) async fn run(
         .get(0);
     let identity = json!({"instance":instance,"dream":app,"member":member,"name":name,"version":version,"source":source,"request":request,"day":day,"digest":package,"epoch":epoch,"module":m["layers"][a["layer"].as_str().ok_or(BAD)?]["sha256"]});
     let mut envelope = json!({"identity":identity,"input":data["input"]});
-    let mut pending = None;
-    if let Operation::Daily { resource, amount } = &op {
-        let key = format!(
-            "@record/function/{}",
-            digest(json!([app, resource, name]).to_string().as_bytes())
-        );
-        let previous = history::apply(t, uid, app, "read", &json!({"key":key})).await?;
-        let balance = if previous["value"].is_null() {
-            0
-        } else {
-            previous["value"]["balance"]
-                .as_i64()
-                .filter(|b| *b >= 0)
-                .ok_or(Fault(503, "INVALID_LEDGER"))?
-        };
-        // Reserve in this transaction. A trap, bad result, quota failure or
-        // disconnect before commit rolls back the reservation and the meter.
-        let fresh=t.execute("INSERT INTO function_award VALUES($1,$2,$3,$4,$5::text::date,$6,$7) ON CONFLICT DO NOTHING",&[&instance,&app,&uid,&name,&day,&amount,&request]).await?==1;
-        envelope["state"] = json!({"claimed":!fresh,"balance":balance});
-        envelope["configuration"] = json!({"amount":amount});
-        let delta = if fresh { *amount } else { 0 };
-        let expected = json!({"balance":balance.checked_add(delta).ok_or(BAD)?,"awarded":fresh,"amount":delta,"day":day});
-        pending = Some((key, previous["revision"].clone(), expected));
-    }
-    let (value, fuel) = if let Operation::Merge(spec) = &op {
-        spec.apply(t, (uid, app, epoch), m, a, envelope).await?
-    } else {
-        engine::execute(m, a, envelope).await?
+    let kind = match op {
+        Operation::Daily { resource, amount } => {
+            let ledger_key = format!(
+                "@record/function/{}",
+                digest(json!([app, resource, name]).to_string().as_bytes())
+            );
+            let previous = history::apply(t, uid, app, "read", &json!({"key":ledger_key})).await?;
+            let balance = if previous["value"].is_null() {
+                0
+            } else {
+                previous["value"]["balance"]
+                    .as_i64()
+                    .filter(|b| *b >= 0)
+                    .ok_or(Fault(503, "INVALID_LEDGER"))?
+            };
+            let already_claimed = t
+                .query_opt(
+                    "SELECT 1 FROM function_award WHERE instance=$1 AND dream=$2 AND actor=$3 AND operation=$4 AND day=$5::text::date",
+                    &[&instance, &app, &uid, &name, &day],
+                )
+                .await?
+                .is_some();
+            let fresh = !already_claimed;
+            envelope["state"] = json!({"claimed":already_claimed,"balance":balance});
+            envelope["configuration"] = json!({"amount":amount});
+            let delta = if fresh { amount } else { 0 };
+            let expected = json!({"balance":balance.checked_add(delta).ok_or(BAD)?,"awarded":fresh,"amount":delta,"day":day});
+            PreparedKind::Daily {
+                key: ledger_key,
+                day,
+                amount,
+                revision: previous["revision"].clone(),
+                expected,
+            }
+        }
+        Operation::Merge(spec) => {
+            let prep = spec.prepare(t, (uid, app, epoch), m, envelope).await?;
+            envelope = prep.envelope.clone();
+            PreparedKind::Merge { spec, prep }
+        }
+        Operation::Compute {} => PreparedKind::Compute,
+        Operation::ReadOwn { .. } | Operation::Connector(_) => return Err(DENIED),
     };
-    if let Some((key, revision, expected)) = pending {
-        if value != expected {
-            return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+    *plan = Some(CallPlan::ExecuteFunction(Box::new(PreparedFunction {
+        instance,
+        uid,
+        app,
+        epoch,
+        package: package.to_owned(),
+        source: source.to_owned(),
+        name: name.to_owned(),
+        version,
+        request,
+        fingerprint,
+        manifest: m.clone(),
+        action: a.clone(),
+        envelope,
+        kind,
+    })));
+    Ok(Value::Null)
+}
+
+/// Phase 2 & 3 of `callFunction`: executes WASM and any outbound connector I/O
+/// completely outside any PostgreSQL connection, then finalizes via a short CAS tx.
+pub(crate) async fn complete_call(
+    pool: &deadpool_postgres::Pool,
+    scope: (Uuid, Uuid, Option<&[u8]>),
+    data: &Value,
+    plan: CallPlan,
+) -> Res<Value> {
+    match plan {
+        CallPlan::SettlePending(pending) => connector::settle(pool, scope, data, pending).await,
+        CallPlan::ExecuteConnector(prep) => {
+            connector::execute_and_settle(pool, scope.2, data, *prep).await
         }
-        if expected["awarded"] == true {
-            history::apply(t,uid,app,"write",&json!({"key":key,"revision":revision,"request":Uuid::new_v4(),"value":{"balance":value["balance"]}})).await?;
+        CallPlan::ExecuteFunction(prep) => {
+            let (raw_value, fuel) =
+                engine::execute(&prep.manifest, &prep.action, prep.envelope).await?;
+            let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+            let t = db.transaction().await?;
+            t.query_opt(
+                "SELECT id FROM traveler WHERE id=$1 AND enabled",
+                &[&prep.uid],
+            )
+            .await?
+            .ok_or(DENIED)?;
+            control::lock(&t, false).await?;
+            t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+                .await?;
+            let cur_epoch: i64 = t
+                .query_one("SELECT epoch FROM hotel_instance", &[])
+                .await?
+                .get(0);
+            if cur_epoch != prep.epoch {
+                return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+            }
+            let p = settings(&t).await?;
+            if !p.enabled {
+                return Err(Fault(403, "FUNCTION_DISABLED"));
+            }
+            control::allowed(&t, prep.uid, Some(prep.app), "cloudCompute").await?;
+            let grant_ok = t
+                .query_opt(
+                    "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",
+                    &[&prep.uid, &prep.app, &prep.package, &prep.source, &prep.name, &prep.version],
+                )
+                .await?
+                .is_some();
+            if !grant_ok {
+                return Err(Fault(403, "FUNCTION_CONSENT_REQUIRED"));
+            }
+            if let Some(row) = t
+                .query_opt(
+                    "SELECT fingerprint,result FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",
+                    &[&prep.uid, &prep.app, &prep.request],
+                )
+                .await?
+            {
+                if row.get::<_, String>(0) != prep.fingerprint {
+                    return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+                }
+                let mut out: Value = row.get(1);
+                out["replay"] = json!(true);
+                t.commit().await?;
+                return Ok(out);
+            }
+            let final_value = match prep.kind {
+                PreparedKind::Compute => raw_value,
+                PreparedKind::Daily {
+                    key,
+                    day,
+                    amount,
+                    revision,
+                    expected,
+                } => {
+                    if raw_value != expected {
+                        return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+                    }
+                    if expected["awarded"] == true {
+                        let inserted = t
+                            .execute(
+                                "INSERT INTO function_award VALUES($1,$2,$3,$4,$5::text::date,$6,$7) ON CONFLICT DO NOTHING",
+                                &[&prep.instance, &prep.app, &prep.uid, &prep.name, &day, &amount, &prep.request],
+                            )
+                            .await?
+                            == 1;
+                        if !inserted {
+                            return Err(Fault(409, "WRITE_CONFLICT"));
+                        }
+                        history::apply(
+                            &t,
+                            prep.uid,
+                            prep.app,
+                            "write",
+                            &json!({"key":key,"revision":revision,"request":Uuid::new_v4(),"value":{"balance":raw_value["balance"]}}),
+                        )
+                        .await?;
+                    }
+                    raw_value
+                }
+                PreparedKind::Merge { spec, prep: mp } => {
+                    spec.finalize(&t, (prep.uid, prep.app, prep.epoch), &prep.manifest, &mp, raw_value)
+                        .await?
+                }
+            };
+            let out = json!({
+                "name":prep.name,"version":prep.version,"request":prep.request,
+                "replay":false,"value":final_value
+            });
+            t.execute(
+                "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
+                &[&prep.uid, &prep.app, &prep.request, &prep.fingerprint, &out],
+            )
+            .await?;
+            audit(
+                &t,
+                prep.uid,
+                "callFunction",
+                json!({
+                    "dream":prep.app,"package":prep.package,"name":prep.name,
+                    "version":prep.version,"source":prep.source,"request":prep.request,
+                    "fuel":fuel,"network":"off"
+                }),
+            )
+            .await?;
+            t.commit().await?;
+            Ok(out)
         }
     }
-    let out = json!({"name":name,"version":version,"request":request,"replay":false,"value":value});
-    t.execute("INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",&[&uid,&app,&request,&fingerprint,&out]).await?;
-    audit(t,uid,"callFunction",json!({"dream":app,"package":package,"name":name,"version":version,"source":source,"request":request,"fuel":fuel,"network":"off"})).await?;
-    Ok(out)
 }
 
 // Resolve only active declarations with effective grants. A pending paid

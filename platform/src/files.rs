@@ -30,6 +30,24 @@ fn text(s: &Value, n: usize) -> Res<&str> {
         .filter(|x| !x.trim().is_empty() && x.len() <= n && !x.chars().any(char::is_control))
         .ok_or(BAD)
 }
+pub(crate) fn valid_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && name.len() <= 240
+        && !matches!(trimmed, "." | "..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+}
 pub(super) fn key(user: Uuid, app: Uuid, h: &str) -> String {
     digest(format!("{user}/{app}/{h}").as_bytes())
 }
@@ -132,7 +150,7 @@ async fn begin(
         .filter(|i| (1..=1073741824).contains(i))
         .ok_or(BAD)? as i32;
     let name = text(&v["name"], 240)?;
-    if name.contains(['/', '\\']) || matches!(name, "." | "..") {
+    if !valid_filename(name) {
         return Err(BAD);
     }
     let kind = text(&v["kind"], 40)?;
@@ -824,5 +842,30 @@ mod preview_tests {
         assert_eq!(mode(9 * m, 4 * m), PreviewMode::Temporary);
         assert_eq!(mode(9 * m, 4 * m - 1), PreviewMode::Cache);
         assert_eq!(preview_mode(3 * m, 0, 2 * m, 2 * m), PreviewMode::Temporary);
+    }
+    #[test]
+    fn valid_filename_rejects_traversal_colons_control_and_bidi_controls() {
+        assert!(valid_filename("photo-01.png"));
+        assert!(valid_filename("旅途笔记.txt"));
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            " . ",
+            " .. ",
+            "a/b.png",
+            "a\\b.png",
+            "C:evil.png",
+            "bad\0name.png",
+            "bad\nname.png",
+            "invoice\u{202e}gpj.exe",
+            "hidden\u{200b}space.txt",
+            "\u{feff}bom.txt",
+            "rtl\u{061c}mark.png",
+            "isolate\u{2066}name.png",
+        ] {
+            assert!(!valid_filename(bad), "expected reject for {bad:?}");
+        }
     }
 }

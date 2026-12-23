@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 pub(crate) mod attachment_access;
 mod mutation;
-pub(crate) use mutation::Merge;
+pub(crate) use mutation::{Merge, PreparedMerge};
 mod read;
 mod schema;
 use schema::{Schema, Sharing};

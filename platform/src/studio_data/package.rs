@@ -99,13 +99,12 @@ impl Record {
         Ok(())
     }
 }
+pub(super) const MAX_DOC_DECODED_PIXELS: u64 = 64_000_000;
+
 impl Attachment {
     pub fn body(&self) -> Res<Vec<u8>> {
         if !identifier(&self.id)
-            || self.name.trim().is_empty()
-            || self.name.len() > 255
-            || self.name.contains(['/', '\\', ':'])
-            || self.name.chars().any(char::is_control)
+            || !crate::files::valid_filename(&self.name)
             || !matches!(
                 &*self.kind,
                 "image/png"
@@ -129,41 +128,75 @@ impl Attachment {
         }
         Ok(bytes)
     }
-    pub async fn check(&mut self) -> Res<()> {
+    pub async fn check(&mut self, remaining_pixels: &mut u64) -> Res<Vec<u8>> {
         let b = self.body()?;
-        let thumb = if self.kind.starts_with("image/") {
+        let (thumb, b) = if self.kind.starts_with("image/") {
+            static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let slot = DECODERS
+                .try_acquire()
+                .map_err(|_| Fault(429, "PREVIEW_BUSY"))?;
             let fmt = image::ImageFormat::from_mime_type(&self.kind).ok_or(BAD)?;
-            Some(
-                tokio::task::spawn_blocking(move || -> Res<String> {
-                    let mut reader = image::ImageReader::with_format(Cursor::new(b), fmt);
-                    let mut limits = image::Limits::default();
-                    limits.max_alloc = Some(64 * 1024 * 1024);
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    reader.limits(limits);
-                    let small = reader
-                        .decode()
-                        .map_err(|_| BAD)?
-                        .thumbnail(160, 160)
-                        .to_rgb8();
-                    let mut buf = vec![];
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 78)
-                        .encode_image(&small)
-                        .map_err(|_| BAD)?;
-                    Ok(STANDARD.encode(buf))
-                })
-                .await
-                .map_err(|_| BAD)??,
-            )
+            let pixel_budget = *remaining_pixels;
+            let (encoded, pixels, raw) = tokio::task::spawn_blocking(move || -> Res<(String, u64, Vec<u8>)> {
+                let _guard = slot;
+                let mut reader = image::ImageReader::with_format(Cursor::new(&b), fmt);
+                let mut limits = image::Limits::default();
+                limits.max_alloc = Some(64 * 1024 * 1024);
+                limits.max_image_width = Some(4096);
+                limits.max_image_height = Some(4096);
+                reader.limits(limits);
+                let (w, h) = reader.into_dimensions().map_err(|_| BAD)?;
+                let pixels = u64::from(w).saturating_mul(u64::from(h));
+                if pixels == 0 || pixels > pixel_budget {
+                    return Err(BAD);
+                }
+                let mut reader = image::ImageReader::with_format(Cursor::new(&b), fmt);
+                let mut limits = image::Limits::default();
+                limits.max_alloc = Some(64 * 1024 * 1024);
+                limits.max_image_width = Some(4096);
+                limits.max_image_height = Some(4096);
+                reader.limits(limits);
+                let small = reader
+                    .decode()
+                    .map_err(|_| BAD)?
+                    .thumbnail(160, 160)
+                    .to_rgb8();
+                let mut buf = vec![];
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 78)
+                    .encode_image(&small)
+                    .map_err(|_| BAD)?;
+                Ok((STANDARD.encode(buf), pixels, b))
+            })
+            .await
+            .map_err(|_| BAD)??;
+            *remaining_pixels = remaining_pixels.saturating_sub(pixels);
+            (Some(encoded), raw)
         } else {
-            None
+            (None, b)
         };
         if self.thumbnail.is_some() && self.thumbnail != thumb {
             return Err(BAD);
         }
         self.thumbnail = thumb;
-        Ok(())
+        Ok(b)
     }
+}
+
+pub(super) async fn predecode_document(
+    doc: &mut Document,
+) -> Res<std::collections::HashMap<String, Vec<u8>>> {
+    doc.check()?;
+    let mut remaining_pixels = MAX_DOC_DECODED_PIXELS;
+    let mut decoded = std::collections::HashMap::with_capacity(doc.files.len());
+    let mut seen = BTreeSet::new();
+    for f in &mut doc.files {
+        if !seen.insert(f.id.clone()) {
+            return Err(BAD);
+        }
+        let bytes = f.check(&mut remaining_pixels).await?;
+        decoded.insert(f.id.clone(), bytes);
+    }
+    Ok(decoded)
 }
 impl Document {
     pub fn check(&self) -> Res<()> {
