@@ -1,14 +1,1 @@
-{
-  "packageManifestDigest": "6c9a9586a226522c71ce054a8cd3e8cda4687ad9a70e281b7e8db97ab64ccb4d",
-  "bytes": 13465,
-  "layers": {
-    "bridge": "6b620ca744c770ad668a69724b40b78ac48d7379149e8c07a255dee004b89cf4",
-    "main": "4ae444a00e4d4968df720747753cee539ac401f88ba7344fb726dc9005650070"
-  },
-  "sdkVersion": "0.5.0",
-  "compiler": "0.25.12",
-  "sources": {
-    "frontend/main.ts": "e795ed590ebdaacaab447dfe600c5d73bf5099973caf4b017a0187264c2b5856",
-    "local/bridge.js": "32f280b780b1aa800e7fdd22ab36f1887496c9d6c913b5c09765ff9df63ffb24"
-  }
-}
+{"packageManifestDigest":"4f38fd227ec139ada81d3a88dcd8c687e52a8ae347ef6e05c1e243feddae19e0","bytes":13466,"layers":{"bridge":"6b620ca744c770ad668a69724b40b78ac48d7379149e8c07a255dee004b89cf4","main":"3e6e8a70e96945419b1b0ed3fb2930be66a27399157662131aacf4d34badc4e3"},"sdkVersion":"0.5.0","compiler":"0.25.12","sources":{"frontend/main.ts":"bbbd76232d48592946f60cc197d14e5183fd2b3d2a7b81e1d3b02c6fc4abdc77","local/bridge.js":"32f280b780b1aa800e7fdd22ab36f1887496c9d6c913b5c09765ff9df63ffb24"}}

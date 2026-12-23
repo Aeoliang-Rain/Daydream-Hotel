@@ -61,7 +61,7 @@ export function interact(id: string, state: State, _env: unknown, text = "") {
             resource,
             operation: {
               kind: "commit",
-              items: [{ op: "put", id: object, collection: "entries", value: { text } }],
+              actions: [{ kind: "kvSet", key: object, value: { text }, overwrite: true }],
             },
           },
         },
