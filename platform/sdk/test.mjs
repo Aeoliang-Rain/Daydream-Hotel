@@ -407,4 +407,49 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
   }
   assert.ok(maxReadConcurrency >= 2, "stream should prefetch upcoming chunks");
   assert.deepEqual(Buffer.concat(chunks), Buffer.from(payload));
+
+  // Fail-fast regression: when part 0 fails on a 10-part upload, workers stop without uploading remaining parts
+  const failBlob = new Blob([new Uint8Array(partSize * 10)], {
+    type: "application/octet-stream",
+  });
+  const attemptedParts = [];
+  let committedAfterFail = false;
+  let progressAfterFail = 0;
+  let part0Failed = false;
+  const failingFiles = dream({
+    async request(cmd, v) {
+      if (cmd === "fileBegin") return { id: "file-fail", received: [], committed: false };
+      if (cmd === "filePart") {
+        attemptedParts.push(v.part);
+        if (v.part === 0) {
+          await new Promise((r) => setTimeout(r, 5));
+          part0Failed = true;
+          throw Error("STORAGE_FULL");
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return;
+      }
+      if (cmd === "fileCommit") {
+        committedAfterFail = true;
+        return;
+      }
+      throw Error(`unexpected ${cmd}`);
+    },
+  }).files;
+  await assert.rejects(
+    failingFiles.upload(failBlob, {
+      name: "fail.bin",
+      request: "fail-req",
+      onProgress: () => {
+        if (part0Failed) progressAfterFail += 1;
+      },
+    }),
+    /STORAGE_FULL/,
+  );
+  assert.ok(
+    attemptedParts.length <= 4,
+    `expected fail-fast <= 4 in-flight parts, got ${attemptedParts.length}`,
+  );
+  assert.equal(committedAfterFail, false);
+  assert.equal(progressAfterFail, 0);
 });

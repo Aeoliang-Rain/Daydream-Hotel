@@ -141,34 +141,53 @@ export function attachments(b: Pick<Bridge, "request">) {
           }
         }
         let cursor = 0;
+        let hasFailed = false;
         let failed: unknown;
         const workerCount = Math.min(UPLOAD_CONCURRENCY, pending.length);
-        const workers = Array.from({ length: workerCount }, async () => {
-          while (failed === undefined) {
-            signal?.throwIfAborted();
-            const index = cursor++;
-            const part = pending[index];
-            if (part === undefined) return;
-            const buf = part < cached.length ? cached[part] : undefined;
-            if (part < cached.length) cached[part] = undefined;
-            const payload = buf ?? (await slice(part));
-            signal?.throwIfAborted();
-            await b.request("filePart", {
-              request,
-              id,
-              part,
-              sha256: hashes[part]!,
-              data: encode(payload),
-            });
-            doneBytes = Math.min(source.size, doneBytes + payload.byteLength);
-            onProgress?.(doneBytes, source.size);
+        try {
+          const workers = Array.from({ length: workerCount }, async () => {
+            try {
+              while (!hasFailed) {
+                signal?.throwIfAborted();
+                const index = cursor++;
+                const part = pending[index];
+                if (part === undefined) return;
+                const buf = part < cached.length ? cached[part] : undefined;
+                if (part < cached.length) cached[part] = undefined;
+                const payload = buf ?? (await slice(part));
+                signal?.throwIfAborted();
+                if (hasFailed) return;
+                await b.request("filePart", {
+                  request,
+                  id,
+                  part,
+                  sha256: hashes[part]!,
+                  data: encode(payload),
+                });
+                if (!hasFailed) {
+                  doneBytes = Math.min(source.size, doneBytes + payload.byteLength);
+                  onProgress?.(doneBytes, source.size);
+                }
+              }
+            } catch (err) {
+              if (!hasFailed) {
+                hasFailed = true;
+                failed = err;
+              }
+              throw err;
+            }
+          });
+          const settled = await Promise.allSettled(workers);
+          for (const outcome of settled) {
+            if (outcome.status === "rejected" && !hasFailed) {
+              hasFailed = true;
+              failed = outcome.reason;
+            }
           }
-        });
-        const settled = await Promise.allSettled(workers);
-        for (const outcome of settled) {
-          if (outcome.status === "rejected" && failed === undefined) failed = outcome.reason;
+        } finally {
+          cached.fill(undefined);
         }
-        if (failed !== undefined) throw failed;
+        if (hasFailed) throw failed;
         signal?.throwIfAborted();
         await b.request("fileCommit", { request, id });
       }
