@@ -60,7 +60,7 @@ fn only_signed_safe_names_and_lengths_are_accepted() {
     let pair = device_pair();
     let payload = vec![55; 100];
     let key = hash(&payload);
-    let mut v = json!({"format":"daydream.transfer/1","instance":id(),"package":id(),"started":now(),"version":"0.3.0",
+    let mut v = json!({"format":"daydream.transfer/1","instance":id(),"package":id(),"started":now(),"version":"0.3.1",
         "revision":"local","channel":"local","checkpoints":5,"oldest":null,"newest":null,"catalog":[key],"blocks":{key.clone():100}});
     let sign = |v: Value| {
         let index: Index = serde_json::from_value(v).unwrap();

@@ -175,7 +175,7 @@ export async function verifyPushStream({ db, alice, session, send }) {
     sdk: 5,
     protocolVersion: 5,
     manifestVersion: 1,
-    hostSdkVersion: "0.5.0",
+    hostSdkVersion: "0.5.1",
     source: "main",
   });
   const request = (command, data = {}) => send("rpc", session, alice.context, { command, data });

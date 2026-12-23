@@ -38,7 +38,7 @@ test("clearing snapshots offline keeps the verified package installed", async ()
   expect(screen.getByRole("button", { name: "移除离线包" })).toBeTruthy();
 });
 test("device snapshots never use remote Web storage, local resources or the private prompt path", async () => {
-  const id = { dream: "a", digest: "d", epoch: 2, version: "1", hostSdkVersion: "0.5.0" };
+  const id = { dream: "a", digest: "d", epoch: 2, version: "1", hostSdkVersion: "0.5.1" };
   const ordinary = {
     id: "prefs",
     access: "owner",

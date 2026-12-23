@@ -6,7 +6,7 @@ import { type Intent, clipboardBridge } from "./ClipboardBridge";
 import { References, checked, lifetime, pasted, textPart } from "./ClipboardData";
 import { rpc } from "./connection";
 vi.mock("./connection", () => ({ rpc: vi.fn() }));
-const ctx = { dream: "test", digest: "x", version: "1.0.0", epoch: 1, hostSdkVersion: "0.5.0" };
+const ctx = { dream: "test", digest: "x", version: "1.0.0", epoch: 1, hostSdkVersion: "0.5.1" };
 const program = {
   clipboard: [
     {

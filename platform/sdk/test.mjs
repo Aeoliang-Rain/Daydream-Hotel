@@ -165,7 +165,7 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
   assert.deepEqual(release.defaultProtocols, defaultProtocols);
   assert.deepEqual(release.formats["daydream.library"].protocols, libraryProtocols);
   assert.ok(supportsLibrary(read("../examples/library/protocol4.fixture.json").manifest));
-  assert.equal(sdkVersion, "0.5.0");
+  assert.equal(sdkVersion, "0.5.1");
   assert.equal(protocolVersion, 5);
   assert.equal(manifestVersion, 1);
   const data = { format: "daydream.library/1", sdk: 4 };

@@ -1,6 +1,6 @@
 # Daydream Hotel
 
-当前开发目标为软件 **0.3.0**、预览 **0.3.0-preview**、SDK **0.5.0**、通信协议 **5** 和清单格式 **1**。当前实现与限制见 [平台说明](platform/README.md) 和 [版本对照](platform/versions.md)。跨编号安装请先备份本地数据，再手动卸载旧版。历史发布保留原始安装包与校验文件。
+当前开发目标为软件 **0.3.1**、预览 **0.3.1-preview**、SDK **0.5.1**、通信协议 **5** 和清单格式 **1**。当前实现与限制见 [平台说明](platform/README.md) 和 [版本对照](platform/versions.md)。跨编号安装请先备份本地数据，再手动卸载旧版。历史发布保留原始安装包与校验文件。
 
 ## 旧版架构与兼容测试
 
@@ -22,7 +22,7 @@ pnpm dev
 
 在 http://localhost:5173 登录。开发种子的管理员为 `admin`，默认测试口令为 `daydream-dev-password`。生产禁止种子，按[部署说明](docs/deployment.md)配置首个管理员。用 `pnpm miniapp:new sample-tool` 试用 [MIT 模板](templates/miniapp-starter/LICENSE)。
 
-## 0.3.0 核心更新
+## 0.3.1 核心更新
 
 - 零权限代理边界：凡需权限的梦境请求须经梦境本地后端（`local` 层）发起，禁止 `frontend → cloud` 直连。
 - 5 项合一登录预设：账号保留方式与权限清单合为“个人 / 临时 / 无痕 / 脚本（含 AI）/ 自定义”，高风险与隐私默认关闭，本地取消原子回滚云端会话。

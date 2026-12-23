@@ -890,7 +890,7 @@ mod retry_tests {
             "instance": instance,
             "package": package,
             "started": now(),
-            "version": "0.3.0",
+            "version": "0.3.1",
             "revision": "local",
             "channel": "local",
             "checkpoints": 1,

@@ -487,7 +487,7 @@ mod tests {
     async fn separate_audiences_bind_live_actor_and_stop_on_revocation() {
         let runs = Sessions::default();
         let id = key();
-        let context = json!({"dream":id,"digest":"bound","hostSdkVersion":"0.5.0","epoch":3});
+        let context = json!({"dream":id,"digest":"bound","hostSdkVersion":"0.5.1","epoch":3});
         let radio: Value =
             serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
         let mut result = json!({"result":radio,"epoch":3});
@@ -545,8 +545,8 @@ mod tests {
     #[tokio::test]
     async fn peer_ticket_file_lifetime_and_single_hop() {
         let runs = Sessions::default();
-        let source = json!({"dream":key(),"digest":"app","epoch":3,"version":"0.1.0","layer":"main","hostSdkVersion":"0.5.0"});
-        let target = json!({"dream":key(),"digest":"report","epoch":3,"version":"0.1.0","hostSdkVersion":"0.5.0"});
+        let source = json!({"dream":key(),"digest":"app","epoch":3,"version":"0.1.0","layer":"main","hostSdkVersion":"0.5.1"});
+        let target = json!({"dream":key(),"digest":"report","epoch":3,"version":"0.1.0","hostSdkVersion":"0.5.1"});
         let sg: Value =
             serde_json::from_slice(include_bytes!("examples/conductor/dream.json")).unwrap();
         let rpt: Value =

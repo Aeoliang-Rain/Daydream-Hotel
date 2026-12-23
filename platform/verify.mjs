@@ -373,7 +373,7 @@ async function runSuite() {
   assert.deepEqual(health.protocols, [5, 4]);
   assert.equal(health.manifestVersion, 1);
   assert.equal(health.protocolVersion, 5);
-  assert.equal((await rpc("me")).version, "0.3.0");
+  assert.equal((await rpc("me")).version, "0.3.1");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [5, 4]);
   const { verifyProtocol } = await import("./verify-protocol.mjs");
   await verifyProtocol({ rpc, db, hotel, data });
@@ -699,7 +699,7 @@ async function runSuite() {
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
     };
     const media = {
       dream: radio.dream,
@@ -803,7 +803,7 @@ async function runSuite() {
       digest: sum,
       version: pkg.version,
       sdk: 5,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
       protocolVersion: 5,
       manifestVersion: 1,
     };

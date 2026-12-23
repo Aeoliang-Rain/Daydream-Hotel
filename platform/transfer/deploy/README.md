@@ -17,7 +17,7 @@ umask 077
 R=/srv/daydream/install
 A=/srv/daydream/incoming
 install -d -m 700 "$R"
-python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.0
+python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.1
 python3 -I release.py "$R" verify
 python3 -I release.py "$R" activate --expect empty --target "$RELEASE_ID"
 python3 -I release.py "$R" verify
@@ -66,6 +66,6 @@ python3 -I release.py "$R" verify
 
 4. 切换指针只替换程序，不回滚数据库或文件。若新站已接受写入或权限发生变化，继续隔离新站，先保留最新数据和审计记录，完成逆向迁移或使用已验证兼容的旧程序接管同一份数据。若需还原，必须在独立空目标验证，重放最新撤销和权限限制，核对新写入、密钥、身份、仓库和附件。未达成一致时保持停写，不得让旧站带着过期状态直接恢复服务。人工批准后只允许一台写入。
 
-## 0.3.0 升级与异步校验说明
+## 0.3.1 升级与异步校验说明
 
-0.3.0 候选采用 5 项合一预设登录、RFC 9420 MLS 控制面（含 `mls/schema.sql` 与 `sync_object_key_one_active`）以及异步分批恢复点校验（`verify_job`、`startVerifyPoint`、`verifyPointStatus`、`cancelVerifyPoint`），可在保持 25 秒全局请求超时下避免大库空响应 HTTP 408。切换与回退期间绝不放宽超时或跳过撤销见证核对。
+0.3.1 候选采用 5 项合一预设登录、RFC 9420 MLS 控制面（含 `mls/schema.sql` 与 `sync_object_key_one_active`）以及异步分批恢复点校验（`verify_job`、`startVerifyPoint`、`verifyPointStatus`、`cancelVerifyPoint`），可在保持 25 秒全局请求超时下避免大库空响应 HTTP 408。切换与回退期间绝不放宽超时或跳过撤销见证核对。

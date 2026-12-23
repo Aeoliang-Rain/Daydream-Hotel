@@ -36,8 +36,8 @@ case "$target" in
 esac
 for product in "${products[@]}"; do
   for channel in stable preview; do
-    version=0.3.0
-    if [[ "$channel" == preview ]]; then version=0.3.0-preview; fi
+    version=0.3.1
+    if [[ "$channel" == preview ]]; then version=0.3.1-preview; fi
     VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
     web="apps/web/v2/dist/$product"
     test -s "$web/device/program.worker.js"
@@ -59,11 +59,11 @@ if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "
   export CC_x86_64_linux_android=x86_64-linux-android29-clang AR_x86_64_linux_android=llvm-ar
   export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=x86_64-linux-android29-clang
   export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-  cargo build --manifest-path platform/host/Cargo.toml --target x86_64-linux-android --lib --locked --release --offline
+  cargo build --manifest-path platform/host/Cargo.toml --target x86_64-linux-android --lib --locked --release --offline --features loopback-test-ca
   testdir="$RUNNER_TEMP/ddh-emulator"
   mkdir "$testdir"
   for product in traveler admin; do
-    python3 platform/package-android.py "$product" 0.3.0-preview "apps/web/v2/dist/$product" \
+    python3 platform/package-android.py "$product" 0.3.1-preview "apps/web/v2/dist/$product" \
         "$testdir/$product-emulator-unsigned.apk" "$CARGO_TARGET_DIR/x86_64-linux-android/release/libdaydream_native.so" --emulator
   done
   (cd "$testdir" && sha256sum *.apk > SHA256SUMS)

@@ -136,7 +136,7 @@ mod tests {
         notes["background"] = json!([target]);
         target.as_object_mut().unwrap().remove("purpose");
         let mut opened = json!({"result":notes,"epoch":3,"computeLimits":limits()});
-        let mut data = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.0","version":notes["version"],"target":target,"input":{}});
+        let mut data = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.1","version":notes["version"],"target":target,"input":{}});
         runs.accepted("open", &data, &mut opened).await.unwrap();
         data["session"] = opened["local"]["session"].clone();
         data["owner"] = opened["local"]["owner"].clone();

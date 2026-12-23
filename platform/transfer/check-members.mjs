@@ -76,7 +76,7 @@ export async function verifyMembers({
       sdk: 5,
       manifestVersion: 1,
       protocolVersion: 5,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
     };
     await studio("publish", { ...pkg, base, policy: "compatible" });
     return pkg;

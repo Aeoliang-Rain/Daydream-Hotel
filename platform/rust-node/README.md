@@ -4,7 +4,7 @@
 
 ## 准备
 
-1. 将单独校验过的 daydream-rust-node-linux-x64-0.5.0-candidate.tar.gz 解包到 /opt/daydream/rust。使用不带生产凭据的准备账号，安装 Python 3.11+、bubblewrap、Rust 1.100.1 和 wasm32-unknown-unknown 标准库。依赖缓存由管理员提供，工具链须位于只读、非家目录的固定位置。验证节点可创建隔离的用户、文件系统、PID 和网络命名空间。若主机不支持，请保持源码编译关闭。
+1. 将单独校验过的 daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz 解包到 /opt/daydream/rust。使用不带生产凭据的准备账号，安装 Python 3.11+、bubblewrap、Rust 1.100.1 和 wasm32-unknown-unknown 标准库。依赖缓存由管理员提供，工具链须位于只读、非家目录的固定位置。验证节点可创建隔离的用户、文件系统、PID 和网络命名空间。若主机不支持，请保持源码编译关闭。
 2. 从受信的内部镜像准备离线 Cargo 缓存，或提供与 Cargo.lock 一致的 cargo vendor 目录。在该目录外执行以下命令，新目标必须不存在。此步骤仅编译随包附带的官方 SDK 与锁定依赖。
 
 ```sh

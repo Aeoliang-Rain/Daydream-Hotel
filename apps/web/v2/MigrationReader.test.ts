@@ -9,7 +9,7 @@ const context = {
   dream: "fixture",
   version: "0.1.0",
   digest: "a".repeat(64),
-  hostSdkVersion: "0.5.0",
+  hostSdkVersion: "0.5.1",
   epoch: 2,
   owner: "never-forwarded",
 };
@@ -35,7 +35,7 @@ describe("signed public content channel", () => {
         dream: context.dream,
         version: context.version,
         digest: context.digest,
-        hostSdkVersion: "0.5.0",
+        hostSdkVersion: "0.5.1",
         epoch: 2,
         sdk: 5,
         manifestVersion: 1,

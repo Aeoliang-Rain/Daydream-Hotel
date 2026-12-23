@@ -12,7 +12,7 @@ def make_src(lib, bindings=None):
     src = {
         "format": "daydream.rust/1",
         "lock": worker.LOCK,
-        "sdk": "0.5.0",
+        "sdk": "0.5.1",
         "toolchain": "1.100.1",
         "lib": lib,
     }

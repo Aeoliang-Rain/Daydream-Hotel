@@ -84,7 +84,7 @@ export default defineConfig(({ command }) => ({
       apply: "build",
       generateBundle(_options, bundle) {
         const version =
-          process.env.VITE_BUILD_VERSION === "0.3.0-preview" ? "0.3.0-preview" : "0.3.0";
+          process.env.VITE_BUILD_VERSION === "0.3.1-preview" ? "0.3.1-preview" : "0.3.1";
         const template = readFileSync(new URL("./legal/notice.md", import.meta.url), "utf8");
         const text = formatNotice(template, product, version);
         const summary = summaryOf(text);

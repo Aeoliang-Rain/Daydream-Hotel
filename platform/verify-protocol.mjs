@@ -49,7 +49,7 @@ export async function verifyProtocol({ rpc, db, hotel, data }) {
   await ready([5, 4]);
   const watch = () =>
     rpc("watchEditions", {
-      bindings: [{ ...data, protocolVersion: 4, hostSdkVersion: "0.5.0", manifestVersion: 1 }],
+      bindings: [{ ...data, protocolVersion: 4, hostSdkVersion: "0.5.1", manifestVersion: 1 }],
     });
   const active = await watch();
   const stop = await preview(4, "hold");

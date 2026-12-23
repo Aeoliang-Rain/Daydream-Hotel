@@ -33,7 +33,7 @@ function dependencies(text) {
   requireInput(
     sha(rows.sort().join("\n")) === lock &&
       local.length === 2 &&
-      local.some(([name, version]) => name === "daydream-guest" && version === "0.5.0"),
+      local.some(([name, version]) => name === "daydream-guest" && version === "0.5.1"),
     "RUST_LOCK_MISMATCH",
   );
 }
@@ -53,7 +53,7 @@ export function rustInput(root, entry, read) {
     JSON.stringify({
       format: "daydream.rust/1",
       toolchain: "1.100.1",
-      sdk: "0.5.0",
+      sdk: "0.5.1",
       lock,
       lib,
       bindings,

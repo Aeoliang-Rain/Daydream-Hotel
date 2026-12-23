@@ -12,7 +12,7 @@ const ctx = {
   digest: "c",
   epoch: 2,
   version: "0.1.0",
-  hostSdkVersion: "0.5.0",
+  hostSdkVersion: "0.5.1",
 };
 const spec = { name: "report.show", kind: "route", layer: "main", version: 1, timeoutMs: 500 };
 const to = { dream: "report", digest: "d", epoch: 2 };

@@ -49,7 +49,7 @@ export async function signedExample({ rpc, db, builder, instance }, name, title,
     version: pkg.version,
     sdk: 5,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.0",
+    hostSdkVersion: "0.5.1",
     manifestVersion: 1,
     source: pkg.defaultFrontend,
   };

@@ -282,7 +282,7 @@ fn parse(data: &[u8]) -> Result<Input, String> {
     let source: Input = serde_json::from_slice(data).map_err(|_| INVALID)?;
     if source.format != "daydream.rust/1"
         || source.toolchain != "1.100.1"
-        || source.sdk != "0.5.0"
+        || source.sdk != "0.5.1"
         || source.lock != "6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c"
     {
         return Err("RUST_LOCK".into());
@@ -324,7 +324,7 @@ fn build(
         return Err("PACKAGE_TOO_LARGE".into());
     }
     let mut m: Value = serde_json::from_str(raw).map_err(|_| INVALID)?;
-    if m["format"] != "daydream.dream/1" || m["sdk"] != 5 || m["sdkVersion"] != "0.5.0" {
+    if m["format"] != "daydream.dream/1" || m["sdk"] != 5 || m["sdkVersion"] != "0.5.1" {
         return Err(INVALID.into());
     }
     let memory = m["requirements"]["memoryMiB"]
@@ -507,7 +507,7 @@ mod tests {
     fn input(lib: &str, bindings: Option<&str>) -> String {
         let mut m: Value =
             serde_json::from_slice(include_bytes!("../../examples/notes/dream.json")).unwrap();
-        let src=json!({"format":"daydream.rust/1","sdk":"0.5.0","toolchain":"1.100.1","lock":"6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c","lib":lib,"bindings":bindings}).to_string();
+        let src=json!({"format":"daydream.rust/1","sdk":"0.5.1","toolchain":"1.100.1","lock":"6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c","lib":lib,"bindings":bindings}).to_string();
         let layer = &mut m["layers"]["notebook"];
         layer["kind"] = json!("rust");
         layer["body"] = json!(URL_SAFE_NO_PAD.encode(src.as_bytes()));
@@ -543,7 +543,7 @@ mod tests {
         // Legitimate include!("bindings.rs") with comments is still accepted by parse().
         let ok_src = json!({
             "format": "daydream.rust/1",
-            "sdk": "0.5.0",
+            "sdk": "0.5.1",
             "toolchain": "1.100.1",
             "lock": "6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c",
             "lib": "// safe comment mentioning path and include_bytes\ninclude!(\"bindings.rs\");\npub fn demo() { let s = \"http://example.invalid/*not-a-comment*/\"; let _ = s; }",

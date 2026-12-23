@@ -139,7 +139,7 @@ describe("R11 C4 dynamic prefers-color-scheme listener", () => {
   it("supports 3-state theme selector resetting to follow-system and hints OS reduced-motion (UI-13)", async () => {
     const prepared = {
       app: "traveler",
-      version: "0.3.0",
+      version: "0.3.1",
       text: "声明",
       digest: "a".repeat(64),
       summary: ["摘要"],
@@ -151,7 +151,7 @@ describe("R11 C4 dynamic prefers-color-scheme listener", () => {
         at: Date.now() - 1000,
         digest: "a".repeat(64),
         status: "acknowledged",
-        version: "0.3.0",
+        version: "0.3.1",
       }),
     );
     motionQuery.matches = true;

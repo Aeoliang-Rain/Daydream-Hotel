@@ -45,7 +45,7 @@ const baseAccount: Account = {
   product: "traveler",
   revision: 1,
   favorites: [],
-  version: "0.3.0",
+  version: "0.3.1",
   channel: "stable",
 };
 
@@ -159,7 +159,7 @@ describe("Web UI, Performance & Requirement regressions", () => {
       <LegalNotice
         notice={{
           app: "traveler",
-          version: "0.3.0",
+          version: "0.3.1",
           text: "完整声明",
           digest: "b".repeat(64),
           summary: ["第一条", "第二条"],

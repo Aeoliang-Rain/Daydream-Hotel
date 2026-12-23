@@ -53,7 +53,7 @@ export { mls } from "./mls-guest.js";
 export { sync } from "./sync-guest.js";
 export * from "./windows.js";
 export * from "./functions.js";
-export const sdkVersion = "0.5.0";
+export const sdkVersion = "0.5.1";
 export const protocolVersion = 5;
 export const manifestVersion = 1;
 export const libraryProtocols = Object.freeze([4, 3, 2, 1]);

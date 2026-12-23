@@ -1,6 +1,6 @@
 {
   "name": "@daydream/sdk",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Daydream Hotel · Dream, client and creator interfaces",
   "type": "module",
   "license": "MIT",

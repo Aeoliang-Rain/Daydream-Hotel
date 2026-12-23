@@ -4,7 +4,7 @@
 
 ## 构建与运行
 
-使用 SDK 0.5.0、协议 5 和清单 1。解压的独立开发包包含本地 Rust SDK 和已生成的接口。安装 Rust 1.100.1 的 wasm32-unknown-unknown 目标并在 scan 目录运行以下命令。
+使用 SDK 0.5.1、协议 5 和清单 1。解压的独立开发包包含本地 Rust SDK 和已生成的接口。安装 Rust 1.100.1 的 wasm32-unknown-unknown 目标并在 scan 目录运行以下命令。
 
 ```sh
 cargo build --manifest-path local/Cargo.toml --locked --release --target wasm32-unknown-unknown --target-dir target

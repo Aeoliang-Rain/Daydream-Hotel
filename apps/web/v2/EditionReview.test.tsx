@@ -17,7 +17,7 @@ function listing(id: string) {
     uses: 0,
     online: 0,
     title: "旅途打卡簿",
-    version: "0.3.0",
+    version: "0.3.1",
     digest: "b".repeat(64),
     manifest: { sdk: 5 },
   } satisfies Listing;

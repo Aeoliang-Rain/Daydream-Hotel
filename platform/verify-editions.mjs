@@ -45,7 +45,7 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
       sdk: 4,
       protocolVersion: 4,
       manifestVersion: 1,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
     };
   }
   const first = await publish(1, "compatible");

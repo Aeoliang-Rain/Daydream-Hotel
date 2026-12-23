@@ -4,7 +4,7 @@
 
 ## 构建
 
-在项目目录使用 SDK 0.5.0 的 `daydream build .` 生成组合包和锁文件，执行 `daydream verify .` 检查摘要。设备模块复用 [窗边便笺](../notes/local/src/lib.rs)，云端模块复用 [晨光积分](../points/cloud/src/lib.rs)。两个 Wasm 文件均与对应示例逐字节相同。更新任何模块时同步更新此处的副本，再重新构建并提交。
+在项目目录使用 SDK 0.5.1 的 `daydream build .` 生成组合包和锁文件，执行 `daydream verify .` 检查摘要。设备模块复用 [窗边便笺](../notes/local/src/lib.rs)，云端模块复用 [晨光积分](../points/cloud/src/lib.rs)。两个 Wasm 文件均与对应示例逐字节相同。更新任何模块时同步更新此处的副本，再重新构建并提交。
 
 ## 运行
 

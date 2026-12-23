@@ -993,7 +993,7 @@ mod module_tests {
             serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
         let (one, two) = (key(), key());
         for app in [&one, &two] {
-            let ctx = json!({"dream":app,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+            let ctx = json!({"dream":app,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
             let mut reply = json!({"result":radio,"epoch":1});
             runs.accepted("open", &ctx, &mut reply).await.unwrap();
         }
@@ -1013,7 +1013,7 @@ mod module_tests {
         let radio: Value =
             serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
         let mut reply = json!({"result":radio,"epoch":1});
-        let mut ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+        let mut ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
         ctx["session"] = reply["local"]["session"].clone();
         ctx["owner"] = reply["local"]["owner"].clone();
@@ -1099,7 +1099,7 @@ mod module_tests {
         let lower = key();
         let upper = lower.to_uppercase();
         let mut reply = json!({"result":radio,"epoch":1});
-        let ctx = json!({"dream":upper,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+        let ctx = json!({"dream":upper,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
         assert!(runs.0.lock().unwrap().contains_key(&lower));
         assert!(!runs.0.lock().unwrap().contains_key(&upper));
@@ -1117,13 +1117,13 @@ mod module_tests {
         let budget_b = Arc::new(Budget::new(1, 2, 4));
         let tenant_a = Sessions::with_budget(budget_a.clone());
         let tenant_b = Sessions::with_budget(budget_b);
-        let ctx1 = json!({"dream":key(),"digest":"a1","epoch":1,"hostSdkVersion":"0.5.0"});
+        let ctx1 = json!({"dream":key(),"digest":"a1","epoch":1,"hostSdkVersion":"0.5.1"});
         tenant_a
             .accepted("open", &ctx1, &mut json!({"result":radio,"epoch":1}))
             .await
             .unwrap();
         // Tenant A's 2nd WASM dream hits its own budget cap...
-        let ctx2 = json!({"dream":key(),"digest":"a2","epoch":1,"hostSdkVersion":"0.5.0"});
+        let ctx2 = json!({"dream":key(),"digest":"a2","epoch":1,"hostSdkVersion":"0.5.1"});
         assert_eq!(
             tenant_a
                 .accepted("open", &ctx2, &mut json!({"result":radio,"epoch":1}))
@@ -1132,7 +1132,7 @@ mod module_tests {
             "SESSION_LIMIT"
         );
         // ...while Tenant B is completely unaffected.
-        let ctx_b = json!({"dream":key(),"digest":"b1","epoch":1,"hostSdkVersion":"0.5.0"});
+        let ctx_b = json!({"dream":key(),"digest":"b1","epoch":1,"hostSdkVersion":"0.5.1"});
         tenant_b
             .accepted("open", &ctx_b, &mut json!({"result":radio,"epoch":1}))
             .await
@@ -1149,7 +1149,7 @@ mod module_tests {
             "resources": [],
             "requirements": {"memoryMiB": 4}
         });
-        let ctx_js = json!({"dream":key(),"digest":"js1","epoch":1,"hostSdkVersion":"0.5.0"});
+        let ctx_js = json!({"dream":key(),"digest":"js1","epoch":1,"hostSdkVersion":"0.5.1"});
         tenant_a
             .accepted("open", &ctx_js, &mut json!({"result":js_pkg,"epoch":1}))
             .await

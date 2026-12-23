@@ -238,7 +238,7 @@ def contents(src):
         set(src) - {"lock", "format", "sdk", "toolchain", "lib", "bindings"}
         or src["format"] != "daydream.rust/1"
         or src["lock"] != LOCK
-        or src["sdk"] != "0.5.0"
+        or src["sdk"] != "0.5.1"
         or src["toolchain"] != "1.100.1"
     ):
         raise ValueError("RUST_LOCK")

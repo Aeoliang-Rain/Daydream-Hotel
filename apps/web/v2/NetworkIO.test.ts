@@ -10,7 +10,7 @@ const identity = {
   version: "0.1.0",
   digest: "digest",
   epoch: 4,
-  hostSdkVersion: "0.5.0",
+  hostSdkVersion: "0.5.1",
 };
 const address = "https://203.0.113.12/weather";
 const base = {

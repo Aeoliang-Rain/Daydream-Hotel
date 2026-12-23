@@ -171,7 +171,7 @@ const ctx = (dream, digest) => ({
   version: library.version,
   sdk: 4,
   protocolVersion: 4,
-  hostSdkVersion: "0.5.0",
+  hostSdkVersion: "0.5.1",
   manifestVersion: 1,
 });
 const created = [];

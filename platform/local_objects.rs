@@ -339,7 +339,7 @@ mod tests {
         r["verification"] = json!({"mode":"each"});
         assert_ne!(normal, storage_key(&app, r).unwrap());
         let mut reply = json!({"result":program,"epoch":1,"vaultPolicy":{"revision":1,"rule":{"mode":"timed"}}});
-        let mut v = json!({"dream":app,"digest":"verified","epoch":1,"hostSdkVersion":"0.5.0"});
+        let mut v = json!({"dream":app,"digest":"verified","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &v, &mut reply).await.unwrap();
         for k in ["owner", "session"] {
             v[k] = reply["local"][k].clone();
@@ -405,7 +405,7 @@ mod tests {
         let program: Value =
             serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
         let mut reply = json!({"result":program,"epoch":1});
-        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":1,"hostSdkVersion":"0.5.0"});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
         for k in ["owner", "session"] {
             ctx[k] = reply["local"][k].clone();

@@ -65,7 +65,7 @@ export async function verifyBackground({ db, rpc, builder, instance }) {
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
       source: "main",
     };
   };

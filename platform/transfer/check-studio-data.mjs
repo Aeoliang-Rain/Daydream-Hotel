@@ -294,7 +294,7 @@ export async function verifyStudio({
       sdk: 5,
       manifestVersion: 1,
       protocolVersion: 5,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
     };
   }
   const publish = (opts, code = 200) =>

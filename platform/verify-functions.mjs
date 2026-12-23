@@ -553,7 +553,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,
-      hostSdkVersion: "0.5.0",
+      hostSdkVersion: "0.5.1",
     };
     const listing = (await rpc("catalog")).find((v) => v.id === dream);
     const managed = pkg.resources.some((r) => r.access === "owner");

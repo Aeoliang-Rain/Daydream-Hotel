@@ -33,7 +33,7 @@ const account: Account = {
   product: "traveler",
   revision: 1,
   favorites: [],
-  version: "0.3.0-preview",
+  version: "0.3.1-preview",
   channel: "preview",
 };
 
@@ -330,7 +330,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
         digest: "a".repeat(64),
         version: "0.1.0",
         epoch: 1,
-        hostSdkVersion: "0.5.0",
+        hostSdkVersion: "0.5.1",
       },
       program,
       "main",

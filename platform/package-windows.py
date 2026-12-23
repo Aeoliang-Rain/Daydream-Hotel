@@ -91,10 +91,10 @@ def package(product, version, web, out, cli, *, fixture=False):
 if __name__ == "__main__":
     cli = [shutil.which("pnpm.cmd"), "dlx", "@tauri-apps/cli@2.10.0"]
     product, version, web, out = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
-    if version not in ("0.3.0", "0.3.0-preview"):
+    if version not in ("0.3.1", "0.3.1-preview"):
         raise ValueError("Unexpected version")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         fixtures = Path(os.environ["RUNNER_TEMP"]) / "platform-install-fixtures"
         fixtures.mkdir(exist_ok=True)
-        package(product, version.replace("0.3.0", "0.2.1"), web, fixtures, cli, fixture=True)
+        package(product, version.replace("0.3.1", "0.2.1"), web, fixtures, cli, fixture=True)
     package(product, version, web, out, cli)

@@ -19,7 +19,7 @@ test("offline dreams keep their account context and subscribe again only on reco
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.0",
+    hostSdkVersion: "0.5.1",
   };
   // Hold each ticket request open to exercise the disconnect race.
   connection.rpc.mockImplementation(() => new Promise<never>(() => {}));
@@ -74,7 +74,7 @@ test("reconnect discards late sockets and a closed sibling in the same update ba
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.0",
+    hostSdkVersion: "0.5.1",
   };
   const b = { ...a, dream: ticket, digest: "2".repeat(64) };
   const message = {

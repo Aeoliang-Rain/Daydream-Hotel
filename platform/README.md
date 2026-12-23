@@ -1,4 +1,4 @@
-# Daydream Hotel 0.3.0 · integration candidates
+# Daydream Hotel 0.3.1 · integration candidates
 
 These binaries are for isolated testing. Both channels are built and tested from one revision. Neither channel is approved for a production installation. No automatic deployment or migration of an existing hotel is performed.
 
@@ -36,12 +36,12 @@ For isolated development only, run from the repository root with a disposable Po
 
 Visit http://127.0.0.1:5173/ for the test login and http://127.0.0.1:5173/lab.html for the multi-device canvas. Use Codex Annotation or your IDE to mark a control. A change must preserve the account, selected page and unaffected component state during CSS hot updates. Check each layout for unobstructed navigation. Verify that no custom picker, position-copy action or floating annotation toolbar appears in development or packaged software.
 
-## 可执行项目与 SDK 0.5.0
+## 可执行项目与 SDK 0.5.1
 
 在独立目录安装本次构建的 SDK 压缩包。下面以仓库中的 `platform/examples/manual` 为例。编译器版本锁定为 esbuild 0.25.12。把源文件、清单及两份生成文件一起提交。在造梦空间选定公开仓库和完整提交号。平台侧检验包和签署来源，发布操作由造梦者完成。酒店尚未独立从源码复编译，不能用当前的包签名证明公布的源码产生了相同字节。
 
 ```sh
-npm install --ignore-scripts ./daydream-sdk-0.5.0.tgz
+npm install --ignore-scripts ./daydream-sdk-0.5.1.tgz
 npx --no-install daydream init MyDream
 npx --no-install daydream check MyDream
 npx --no-install daydream build MyDream
@@ -75,7 +75,7 @@ A restore review expires after two minutes. A new review supersedes the previous
 
 云端计算模块可使用 `wasm32-wasip1` 编译为无导入的反应器，按同一接口导出内存、`ddh_input` 和 `ddh_invoke`。运行环境不会提供 WASI 的系统时钟、文件描述符或网络访问。兼容性检查在实际引擎中执行 `platform/fixtures/wasi_reactor.rs` 的两个构建，验证结果格式并拒绝包含 `clock_res_get` 导入的模块。
 
-解压 `daydream-guest-0.5.0.zip`。它包含独立项目 `manual`、`radio`、`notes`，两个 Rust 项目各有自己的 `sdk` 目录。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
+解压 `daydream-guest-0.5.1.zip`。它包含独立项目 `manual`、`radio`、`notes`，两个 Rust 项目各有自己的 `sdk` 目录。安装上述 SDK 软件包后，在解压目录中运行以下命令。构建环境为 Rust 1.100.1，目标为 `wasm32-unknown-unknown`。示例关闭跨库链接时优化，CI 还指定单线程链接和编译路径映射。如设置了自定义 Cargo 输出目录，请相应修改复制路径。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -106,7 +106,7 @@ npx --no-install daydream verify notes
 
 宿主在环境快照中分别提供 `deviceOnline` 与 `hotelReachable`。前者来自设备的联网状态，后者表示最近一次已知的酒店连接结果，未知时省略。示例使用 `ViewModel.input` 的标签、长度限制和修订号描述输入框。点击动作后，当前输入作为第四个参数交给 `interact`。后端确认提交并更新修订后再清空。
 
-## SDK 0.5.0 access and live record budgets
+## SDK 0.5.1 access and live record budgets
 
 Use the administration app to control opening dreams, reading records, changing records (including deletion), favorites, reviews, creating projects, submitting builds, publishing, reading files, uploading files and removing files. These operations start open to callers who already meet the other authorization requirements. The four encryption operations have separate settings. Protected display and sending require session consent. Plaintext reading and exporting decrypted files are disabled by default. Each may be disabled, explicitly assigned, approved on request, or open. Changing the mode cancels pending requests and invalidates existing assignments for that operation. Dream operations target a dream. The remaining operations target a traveler. Studio requests build rights even when no project exists. The client exposes requests under account settings. Application owners can tighten dream rules for members of their own project. The operator and the owner use different user identifiers. Roles and groups currently use UUIDs. Assignment to people is explicit. No organization directory synchronization is provided.
 
@@ -168,6 +168,6 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 
 先按本页说明构建 SDK、设备模块和服务。在独立测试库运行 `node platform/verify.mjs platform/target/debug --preview traveler --test-reader`。此开关只在测试入口为临时书库核准读取，正常预览保留关闭状态。另开终端运行 `python platform/check-sealed-ui.py`，需安装 Playwright 与 Chromium。可以用 `DDH_TEST_BROWSER=chrome` 选择 Chrome。使用全新临时库复验。检查两台模拟设备、明文读取和展示隔离、请求内容、刷新、图片预览、后台撤权与关闭按钮。另用不带预览参数的集成测试核对签名、批准版本、成员范围、并发重试、撤回和物理清理。
 
-## 0.3.0 标准 MLS（RFC 9420）控制面
+## 0.3.1 标准 MLS（RFC 9420）控制面
 
 协议 5 新增 `/v2` MLS 控制面（`mlsPublishKeyPackages`、`mlsClaimKeyPackage`、`mlsCreateGroup`、`mlsSubmitCommit`、`mlsFetchCommits`、`mlsFetchWelcomes`、`mlsAckWelcome`），设备端由 `platform/device`（`mls-rs 0.58.2`，原生 + WASM）承担密钥状态、前向/移除保密与 `MLS_EPOCH_CONFLICT`（HTTP 409）丢弃-重放-重试收敛；`node platform/verify-mls.mjs <hotel-bin>` 可在一次性 PostgreSQL 17 上验证完整闭环。

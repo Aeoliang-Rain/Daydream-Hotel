@@ -14,7 +14,7 @@ it.each(["image", "file"] as const)(
   "requires explicit upload for a pasted %s and consumes its handle",
   async (format) => {
     vi.stubGlobal("ClipboardEvent", class {});
-    const ctx = { dream: "test", digest: "x", version: "1.0.0", epoch: 1, hostSdkVersion: "0.5.0" };
+    const ctx = { dream: "test", digest: "x", version: "1.0.0", epoch: 1, hostSdkVersion: "0.5.1" };
     const program = {
       clipboard: [{ layer: "main", read: [format], write: [] }],
       resources: [{ id: "files", kind: "folder", location: "cloud", access: "owner" }],
