@@ -41,6 +41,7 @@ pub const MLS_CIPHERSUITE_ID: u16 = 1;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_RETAINED_EPOCHS: usize = 0;
+const MAX_LEGACY_RESTORE_EPOCHS: usize = 8;
 const MAX_GROUPS: usize = 256;
 const MAX_PACKAGES: usize = 1024;
 const MAX_BATCH_PACKAGES: usize = 64;
@@ -242,14 +243,13 @@ impl SnapshotGroupStore {
         for (encoded_gid, rec) in map {
             let gid = decode_bounded(&encoded_gid, 128)?;
             valid_gid(&gid)?;
-            require(rec.epochs.len() == MAX_RETAINED_EPOCHS, Error::Invalid)?;
+            require(rec.epochs.len() <= MAX_LEGACY_RESTORE_EPOCHS, Error::Invalid)?;
 
             let state_data = Zeroizing::new(decode_bounded(
                 &rec.state_b64.0,
                 MAX_SNAPSHOT_BYTES,
             )?);
 
-            let mut epochs = VecDeque::new();
             let mut previous = None;
 
             for ep in rec.epochs {
@@ -259,10 +259,12 @@ impl SnapshotGroupStore {
                     Error::Invalid,
                 )?;
                 previous = Some(ep.id);
-
-                let data = decode_bounded(&ep.data_b64.0, MAX_SNAPSHOT_BYTES)?;
-                epochs.push_back(EpochRecord::new(ep.id, data.into()));
+                let _ = Zeroizing::new(decode_bounded(&ep.data_b64.0, MAX_SNAPSHOT_BYTES)?);
             }
+
+            // Drop any legacy retained prior-epoch secrets on load so upgrades
+            // succeed cleanly and re-persisted snapshots retain 0 prior epochs.
+            let epochs = VecDeque::new();
 
             require(
                 out.insert(gid, GroupMemory { state_data, epochs }).is_none(),
@@ -1874,5 +1876,33 @@ mod tests {
         // Restoring from zero-prior-epoch snapshot still works cleanly.
         let restored = MlsDevice::import_snapshot(&snap_str).unwrap();
         assert_eq!(restored.group_summary(b"epoch-test").unwrap().epoch, 5);
+
+        // Legacy pre-0.5.1 vault snapshot with 1..=8 retained prior epochs restores cleanly
+        // and strips all prior epochs on re-export; >8 epochs is still rejected.
+        let mut legacy_snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
+        let gid_key = encode(b"epoch-test");
+        legacy_snap["groups"][&gid_key]["epochs"] = serde_json::json!([
+            { "id": 3, "data_b64": encode(b"legacy-epoch-3") },
+            { "id": 4, "data_b64": encode(b"legacy-epoch-4") }
+        ]);
+        let upgraded = MlsDevice::import_snapshot(&legacy_snap.to_string()).unwrap();
+        assert_eq!(upgraded.group_summary(b"epoch-test").unwrap().epoch, 5);
+        let upgraded_snap: serde_json::Value =
+            serde_json::from_str(&upgraded.export_snapshot().unwrap()).unwrap();
+        assert_eq!(
+            upgraded_snap["groups"][&gid_key]["epochs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let mut too_many_epochs = legacy_snap.clone();
+        too_many_epochs["groups"][&gid_key]["epochs"] = serde_json::Value::Array(
+            (0..9u64)
+                .map(|id| serde_json::json!({ "id": id, "data_b64": encode(b"legacy") }))
+                .collect(),
+        );
+        assert!(MlsDevice::import_snapshot(&too_many_epochs.to_string()).is_err());
     }
 }
