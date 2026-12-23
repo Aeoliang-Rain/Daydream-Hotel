@@ -174,6 +174,8 @@ where
         .layer(axum::Extension(tx))
         .with_state::<()>(g);
     let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
         .max_buf_size(65536)
         .serve_connection(
             TokioIo::new(tls),

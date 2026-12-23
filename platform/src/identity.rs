@@ -21,9 +21,21 @@ use std::{
 const COOKIE: &str = "__Host-ddh-identity";
 const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
+const TICKET_TTL_SECS: u64 = 60;
+const ACTIVE_TTL_SECS: u64 = 300;
+
+fn product_slot_cap(product: &str) -> usize {
+    match product {
+        "admin" => 128,
+        "studio" => 128,
+        _ => 768,
+    }
+}
+
 mod approval;
 mod independent_ui;
 struct Login {
+    product: &'static str,
     tool: Option<visit::LoginTool>,
     request: Option<(uuid::Uuid, &'static str, String)>,
     verified: Mutex<Option<String>>,
@@ -34,6 +46,7 @@ struct Login {
     screen: tokio::sync::Mutex<independent_ui::Screen>,
     tunnel: Option<tls_channel::Window>,
     account_key: String,
+    ticket_expires: u64,
     expires: u64,
     authorize: String,
     callback: String,
@@ -50,9 +63,12 @@ struct Gateway {
     origin: String,
     private: String,
     http: reqwest::Client,
+    hotel_http: reqwest::Client,
     keys: Vec<String>,
     tickets: Mutex<Entries>,
     active: Mutex<Entries>,
+    launch_rate: RateLimiter,
+    approval_rate: RateLimiter,
 }
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
@@ -159,15 +175,18 @@ async fn grant(
         return Err(deny());
     }
     let mut t = g.tickets.lock().unwrap();
-    t.retain(|_, v| v.expires > now());
-    if t.len() >= 1024 {
+    let ts = now();
+    t.retain(|_, v| v.ticket_expires > ts);
+    let product_count = t.values().filter(|v| v.product == product).count();
+    if t.len() >= 1024 || product_count >= product_slot_cap(product) {
         return Err(Fault(429, "LOGIN_LIMIT"));
     }
     let token = secret();
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
-            tool:p.tool,
+            product,
+            tool: p.tool,
             request: if let (Some(_), Some(instance)) = (&g.visit_key, p.instance) {
                 Some((instance, product, field("nonce")?))
             } else {
@@ -184,7 +203,8 @@ async fn grant(
             screen: Default::default(),
             tunnel: p.tunnel.then(tls_channel::Window::new),
             account_key,
-            expires: now() + 300,
+            ticket_expires: ts + TICKET_TTL_SECS,
+            expires: ts + ACTIVE_TTL_SECS,
             authorize,
             callback,
             jar: Jar::default(),
@@ -196,10 +216,11 @@ async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) ->
     let account = key(&g, &h, &p.handle)?;
     let mut t = g.tickets.lock().unwrap();
     let mut a = g.active.lock().unwrap();
+    let ts = now();
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Some(l) = a
         .values()
-        .find(|l| l.account_key == account && l.expires > now())
+        .find(|l| l.account_key == account && l.expires > ts)
         && let Some(proof) = l.verified.lock().unwrap().take()
     {
         let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
@@ -208,16 +229,15 @@ async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) ->
     }
     if let Some(l) = a
         .values()
-        .find(|l| l.account_key == account && l.expires > now())
+        .find(|l| l.account_key == account && l.expires > ts)
         && let Some(proof) = l.interaction.lock().unwrap().take()
     {
         let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
         v.set_sensitive(true);
         response.headers_mut().insert(privacy::ATTEST, v);
     }
-    for list in [&mut *t, &mut *a] {
-        list.retain(|_, v| v.account_key != account && v.expires > now());
-    }
+    t.retain(|_, v| v.account_key != account && v.ticket_expires > ts);
+    a.retain(|_, v| v.account_key != account && v.expires > ts);
     Ok(response)
 }
 fn check_host(g: &Gateway, h: &HeaderMap) -> Res<()> {
@@ -233,26 +253,32 @@ fn check_host(g: &Gateway, h: &HeaderMap) -> Res<()> {
 }
 async fn launch(
     State(g): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
     scope: Option<axum::Extension<Bound>>,
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Res<Response> {
     check_host(&g, &h)?;
+    if scope.is_none() && !g.launch_rate.allow(client_ip(peer.map(|p| p.0), &h)) {
+        return Err(Fault(429, "LOGIN_LIMIT"));
+    }
     if !opaque(&id) {
         return Err(deny());
     }
+    let ts = now();
     let mut t = g.tickets.lock().unwrap();
     let hash = digest(id.as_bytes());
     if !t
         .get(&hash)
-        .is_some_and(|v| v.expires > now() && matches_scope(v, scope.as_ref()))
+        .is_some_and(|v| v.ticket_expires > ts && matches_scope(v, scope.as_ref()))
     {
         return Err(deny());
     }
     let l = t.remove(&hash).ok_or_else(deny)?;
     let mut a = g.active.lock().unwrap();
-    a.retain(|_, v| v.expires > now());
-    if a.len() >= 1024 {
+    a.retain(|_, v| v.expires > ts);
+    let product_count = a.values().filter(|v| v.product == l.product).count();
+    if a.len() >= 1024 || product_count >= product_slot_cap(l.product) {
         return Err(Fault(429, "LOGIN_LIMIT"));
     }
     let token = secret();
@@ -260,7 +286,7 @@ async fn launch(
     r.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300"
+            "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ACTIVE_TTL_SECS}"
         ))
         .unwrap(),
     );
@@ -501,8 +527,9 @@ async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) ->
         let a = g.active.lock().unwrap();
         let login = t
             .values()
-            .chain(a.values())
-            .find(|l| l.account_key == account_key && l.expires > now())
+            .filter(|l| l.ticket_expires > now())
+            .chain(a.values().filter(|l| l.expires > now()))
+            .find(|l| l.account_key == account_key)
             .ok_or_else(deny)?;
         login
             .tunnel
@@ -513,7 +540,10 @@ async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) ->
     };
     let up = hyper::upgrade::on(&mut request);
     tokio::spawn(lease.run(async move {
-        use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+        use hyper_util::{
+            rt::{TokioIo, TokioTimer},
+            service::TowerToHyperService,
+        };
         let Ok(raw) = up.await else { return };
         let Ok(Ok(tls)) =
             tokio::time::timeout(Duration::from_secs(12), tls.accept(TokioIo::new(raw))).await
@@ -524,6 +554,8 @@ async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) ->
             .layer(axum::Extension(Bound(account_key)))
             .with_state::<()>(g);
         let _ = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(10))
             .max_buf_size(65536)
             .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
             .await;
@@ -626,6 +658,13 @@ pub async fn start() {
         .default_headers(routing)
         .build()
         .unwrap();
+    // Separate shared client for hotel /private/cloud-approval without identity routing headers.
+    let hotel_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap();
     let g = Arc::new(Gateway {
         web_callbacks,
         visit_key: visit::configured(),
@@ -640,24 +679,30 @@ pub async fn start() {
         origin,
         private,
         http,
+        hotel_http,
         keys,
         tickets: Mutex::default(),
         active: Mutex::default(),
+        launch_rate: RateLimiter::new(120, Duration::from_secs(60)),
+        approval_rate: RateLimiter::new(180, Duration::from_secs(60)),
     });
     let sweep = g.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
+            let ts = now();
             sweep
                 .tickets
                 .lock()
                 .unwrap()
-                .retain(|_, l| l.expires > now());
+                .retain(|_, l| l.ticket_expires > ts);
             sweep
                 .active
                 .lock()
                 .unwrap()
-                .retain(|_, l| l.expires > now());
+                .retain(|_, l| l.expires > ts);
+            sweep.launch_rate.prune();
+            sweep.approval_rate.prune();
         }
     });
     let app = public_routes()

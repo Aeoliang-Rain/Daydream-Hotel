@@ -38,8 +38,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env,
-    time::{SystemTime, UNIX_EPOCH},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub mod builder;
 pub mod client;
@@ -136,6 +139,107 @@ pub fn web_url(s: &str) -> Res<url::Url> {
     }
     Ok(u)
 }
+#[derive(Clone, Copy)]
+pub(crate) struct PeerAddr(pub SocketAddr);
+
+/// Extracts the effective client IP for rate limiting.
+/// Trusts `X-Real-IP` ONLY when the TCP peer is loopback (trusted reverse proxy).
+/// Never trusts raw `X-Forwarded-For`.
+pub(crate) fn client_ip(peer: Option<PeerAddr>, h: &HeaderMap) -> IpAddr {
+    let peer_ip = peer.map(|p| p.0.ip());
+    if peer_ip.is_none_or(|ip| ip.is_loopback())
+        && let Some(raw) = h.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(parsed) = raw.trim().parse::<IpAddr>()
+    {
+        return parsed;
+    }
+    peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+pub(crate) struct RateLimiter {
+    limit: u32,
+    window: Duration,
+    entries: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+impl RateLimiter {
+    pub(crate) fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            entries: Mutex::default(),
+        }
+    }
+    pub(crate) fn allow(&self, ip: IpAddr) -> bool {
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if map.len() >= 4096 {
+            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            if map.len() >= 4096 {
+                return false;
+            }
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= self.limit {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+    pub(crate) fn prune(&self) {
+        if let Ok(mut map) = self.entries.lock() {
+            let now = Instant::now();
+            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        }
+    }
+}
+
+pub(crate) async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    max_connections: usize,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    tokio::pin!(shutdown);
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut shutdown => break,
+            res = listener.accept() => res,
+        };
+        let Ok((stream, peer)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let app = router.clone().layer(axum::Extension(PeerAddr(peer)));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
+                .max_buf_size(65536)
+                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
 pub async fn serve(router: axum::Router, default: &str) {
     use tower_http::{set_header::SetResponseHeaderLayer, timeout::TimeoutLayer};
     let host: std::net::SocketAddr = env::var("HOTEL_BIND")
@@ -165,20 +269,45 @@ pub async fn serve(router: axum::Router, default: &str) {
         "Daydream Hotel {VERSION} {CHANNEL} {BUILD} listening on {}",
         listener.local_addr().unwrap()
     );
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .unwrap();
-                tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        })
-        .await
-        .expect("server");
+    serve_listener(listener, router, 1024, async {
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    #[test]
+    fn client_ip_ignores_x_forwarded_for_and_trusts_x_real_ip_only_from_loopback() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        let loop_peer = Some(PeerAddr("127.0.0.1:5000".parse().unwrap()));
+        assert_eq!(client_ip(loop_peer, &h), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        h.insert("x-real-ip", "198.51.100.42".parse().unwrap());
+        assert_eq!(client_ip(loop_peer, &h), "198.51.100.42".parse::<IpAddr>().unwrap());
+
+        let remote_peer = Some(PeerAddr("192.0.2.7:5000".parse().unwrap()));
+        assert_eq!(client_ip(remote_peer, &h), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
+    #[test]
+    fn rate_limiter_enforces_per_ip_window() {
+        let rl = RateLimiter::new(2, Duration::from_secs(60));
+        let ip_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip_b: IpAddr = "198.51.100.2".parse().unwrap();
+        assert!(rl.allow(ip_a));
+        assert!(rl.allow(ip_a));
+        assert!(!rl.allow(ip_a));
+        assert!(rl.allow(ip_b));
+    }
 }

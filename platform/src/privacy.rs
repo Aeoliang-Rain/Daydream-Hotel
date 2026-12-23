@@ -151,7 +151,54 @@ pub(crate) async fn establish(
          ON CONFLICT DO NOTHING RETURNING operation",&[&current.operation,&uid,&binding,&current.expires]).await?.ok_or(SESSION)?;
     Ok(())
 }
-pub(crate) async fn end(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Value> {
+pub(crate) async fn rotate_all_sync_keys(
+    t: &Transaction<'_>,
+    master_key: Option<&[u8; 32]>,
+    actor: Uuid,
+    dream: Option<Uuid>,
+) -> Res<()> {
+    let rows = if let Some(app) = dream {
+        t.query(
+            "SELECT DISTINCT s.object_id
+             FROM sync_object_key s
+             JOIN cloud_object o ON o.object_id = s.object_id
+             WHERE s.actor = $1 AND s.revoked_at IS NULL AND o.dream = $2
+             ORDER BY s.object_id",
+            &[&actor, &app],
+        )
+        .await?
+    } else {
+        t.query(
+            "SELECT DISTINCT object_id
+             FROM sync_object_key
+             WHERE actor = $1 AND revoked_at IS NULL
+             ORDER BY object_id",
+            &[&actor],
+        )
+        .await?
+    };
+    for row in rows {
+        let object_id: Uuid = row.get(0);
+        if let Some(key) = master_key {
+            crate::mls::rotate_sync_key(t, key, actor, object_id).await?;
+        } else {
+            t.execute(
+                "UPDATE sync_object_key SET revoked_at=clock_timestamp()
+                 WHERE actor=$1 AND object_id=$2 AND revoked_at IS NULL",
+                &[&actor, &object_id],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn end(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    auth: &Value,
+    master_key: Option<&[u8; 32]>,
+) -> Res<Value> {
     if let Some(op) = auth["privacySession"]["operation"].as_str() {
         t.execute(
             "UPDATE cloud_login SET ended=true WHERE actor=$1 AND operation=$2",
@@ -163,6 +210,7 @@ pub(crate) async fn end(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Val
             &[&uid, &op],
         )
         .await?;
+        rotate_all_sync_keys(t, master_key, uid, None).await?;
     }
     Ok(json!({"closed":true}))
 }
@@ -376,6 +424,17 @@ pub(crate) async fn open_manage(
         &[],
     )
     .await?;
+    let active_manage: i64 = t
+        .query_one(
+            "SELECT count(*) FROM cloud_manage_prompt
+             WHERE actor=$1 AND operation=$2 AND action_taken IS NULL AND expires>clock_timestamp()",
+            &[&uid, &sess.operation],
+        )
+        .await?
+        .get(0);
+    if active_manage >= 8 {
+        return Err(Fault(429, "PRIVACY_LIMIT"));
+    }
     let data = &auth["data"];
     let focus = match data["kind"].as_str() {
         Some("login") => "login",
@@ -622,8 +681,33 @@ pub(crate) async fn run(
     let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND reader=$7 AND expires>clock_timestamp() FOR UPDATE",
         &[&run,&uid,&app,&package,&session,&epoch,&reader]).await?.ok_or(CHANGED)?.get(0);
     if cmd == "endPrivacyRun" {
+        let run_objects: Vec<Uuid> = t
+            .query(
+                "SELECT object_id FROM cloud_run_preference WHERE run=$1",
+                &[&run],
+            )
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
         t.execute("DELETE FROM cloud_run WHERE id=$1", &[&run])
             .await?;
+        if login_allowed {
+            rotate_all_sync_keys(t, sync_key, uid, Some(app)).await?;
+        } else {
+            for object_id in run_objects {
+                if let Some(key) = sync_key {
+                    crate::mls::rotate_sync_key(t, key, uid, object_id).await?;
+                } else {
+                    t.execute(
+                        "UPDATE sync_object_key SET revoked_at=clock_timestamp()
+                         WHERE actor=$1 AND object_id=$2 AND revoked_at IS NULL",
+                        &[&uid, &object_id],
+                    )
+                    .await?;
+                }
+            }
+        }
         return Ok(json!({"closed":true}));
     }
     if cmd == "cancelPrivacy" {
@@ -650,6 +734,7 @@ pub(crate) async fn run(
     let is_folder = db["kind"] == "folder";
     let op = &data["operation"];
     let encrypted = db["encrypted"] == true;
+    let is_file_share = !encrypted && is_folder && op["command"] == "fileShare";
     let (read, cap) = if encrypted {
         crate::vault::access(is_folder, text(op, "command")?)?
     } else if is_folder {
@@ -684,8 +769,10 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let mut sync_mode = "once";
-    if read && db["classification"] == "private" && !login_allowed {
+    let mut sync_mode = if login_allowed { "running" } else { "once" };
+    if (read && db["classification"] == "private" && !login_allowed)
+        || (is_file_share && db["classification"] == "private")
+    {
         let sess = interactive.as_ref().ok_or(SESSION)?;
         let tool;
         let frontend = if let Some(label) = tool_label {
@@ -696,8 +783,10 @@ pub(crate) async fn run(
         };
         let trust = permanent_trust(sess.web, sess.origin, sess.client, local_digest, &reader);
         let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
-        let permanent = t
-            .query_opt(
+        let permanent = if is_file_share {
+            None
+        } else {
+            t.query_opt(
                 "SELECT trust,package,local_digest FROM cloud_preference WHERE actor=$1 AND object_id=$2 AND epoch=$3 AND revision=$4 FOR SHARE",
                 &[&uid, &object, &epoch, &revision],
             )
@@ -708,16 +797,19 @@ pub(crate) async fn run(
                     r.get::<_, Option<String>>(1),
                     r.get::<_, Option<String>>(2),
                 )
-            });
+            })
+        };
         let upgraded = permanent.as_ref().is_some_and(|(_, saved_pkg, saved_local)| {
             saved_pkg.as_deref() != Some(package) || saved_local.as_deref() != Some(local_digest)
         });
-        let permanent_matches = permanent.as_ref().is_some_and(|(saved_trust, saved_pkg, saved_local)| {
-            saved_trust == &trust
-                && saved_pkg.as_deref() == Some(package)
-                && saved_local.as_deref() == Some(local_digest)
-        });
-        let run_remembered = !permanent_matches
+        let permanent_matches = !is_file_share
+            && permanent.as_ref().is_some_and(|(saved_trust, saved_pkg, saved_local)| {
+                saved_trust == &trust
+                    && saved_pkg.as_deref() == Some(package)
+                    && saved_local.as_deref() == Some(local_digest)
+            });
+        let run_remembered = !is_file_share
+            && !permanent_matches
             && t.query_opt(
                 "SELECT 1 FROM cloud_run_preference WHERE run=$1 AND object_id=$2 AND revision=$3",
                 &[&run, &object, &revision],
@@ -729,7 +821,7 @@ pub(crate) async fn run(
         } else if run_remembered {
             sync_mode = "running";
         }
-        let remembered = permanent_matches || run_remembered;
+        let remembered = !is_file_share && (permanent_matches || run_remembered);
         if !remembered {
             let chunks = is_folder
                 && (op["command"] == "fileRead" || (encrypted && op["command"] == "vaultGet"))
@@ -791,6 +883,24 @@ pub(crate) async fn run(
                    "upgraded":upgraded,"trustChanged":permanent.is_some(),
                    "encryption":sec["encryption"],"cloudFunctionReadable":sec["cloudFunctionReadable"],"backupDecryptable":sec["backupDecryptable"],
                    "other":source!=m["defaultFrontend"],"clientVerified":false});
+                if is_file_share {
+                    let file_id = id(op, "id")?;
+                    let file_name: Option<String> = t
+                        .query_opt(
+                            "SELECT a.name FROM visible_attachment a JOIN cloud_folder f ON f.file_id=a.id
+                             WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND f.object_id=$4",
+                            &[&file_id, &uid, &app, &object],
+                        )
+                        .await?
+                        .map(|r| r.get(0));
+                    display["operation"] = json!("fileShare");
+                    display["fileId"] = json!(file_id.to_string());
+                    display["fileName"] = json!(file_name.unwrap_or_else(|| file_id.to_string()));
+                    display["independent"] = op.get("independent").cloned().unwrap_or_else(|| json!([]));
+                    display["linked"] = op.get("linked").cloned().unwrap_or(Value::Null);
+                    display["ceiling"] = op.get("ceiling").cloned().unwrap_or_else(|| json!([]));
+                    display["onlyOnce"] = json!(true);
+                }
                 if let Some(action) = &own {
                     display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
                 }
@@ -808,11 +918,11 @@ pub(crate) async fn run(
                 Some("once") => {
                     sync_mode = "once";
                 }
-                Some("running") => {
+                Some("running") if !is_file_share => {
                     sync_mode = "running";
                     t.execute("INSERT INTO cloud_run_preference VALUES($1,$2,$3) ON CONFLICT(run,object_id) DO UPDATE SET revision=excluded.revision",&[&run,&object,&revision]).await?;
                 }
-                Some("remember") => {
+                Some("remember") if !is_file_share => {
                     sync_mode = "remember";
                     t.execute(
                         "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch,package,local_digest) VALUES($1,$2,$3,$4,$5,$6,$7)
@@ -870,9 +980,12 @@ pub(crate) async fn run(
         out["security"] = crate::program::resource_security(db);
     }
     if read
+        && !is_file_share
         && db["classification"] == "private"
         && !is_own
         && !is_paired_tool
+        && sync_mode != "once"
+        && interactive.as_ref().is_some_and(|s| !s.web)
         && let Some(master_key) = sync_key
     {
         let sk = crate::mls::active_sync_key(t, master_key, uid, object).await?;
@@ -887,20 +1000,86 @@ pub(crate) async fn run(
     Ok(out)
 }
 
-/// Auto-sync pull for cloud private databases and folders (`V28` / `S3.12`):
-/// Encrypts every owned record and folder file on the hotel server using the
-/// per-object ephemeral sync key (`active_sync_key` + `SyncObjectKey::seal_item`)
-/// WITHOUT triggering any privacy prompt and WITHOUT releasing plaintext or keys.
-/// The client caches only ciphertext until explicit cloud privacy consent releases
-/// that single object's sync key via `privacyRead`.
-pub(crate) async fn sync_pull(
+const SYNC_PULL_BUDGET: usize = 2 * 1024 * 1024;
+
+pub(crate) struct SyncPullPlan {
+    instance: Uuid,
+    uid: Uuid,
+    app: Uuid,
+    epoch: i64,
+    local_digest: String,
+    objects: Vec<SyncObjectPlan>,
+    next_cursor: Option<String>,
+}
+
+struct SyncObjectPlan {
+    object_id: Uuid,
+    resource: String,
+    kind: String,
+    key_version: u64,
+    packets: Vec<Value>,
+    pending_files: Vec<PendingSyncFile>,
+    sync_key: Option<daydream_device::sync_cipher::SyncObjectKey>,
+}
+
+struct PendingSyncFile {
+    file_id: Uuid,
+    name: String,
+    mime: String,
+    bytes_len: usize,
+    expected: String,
+    file_epoch: i64,
+    chunks: Vec<(String, String)>,
+}
+
+fn parse_sync_cursor(raw: Option<&str>) -> Res<Option<(usize, Uuid)>> {
+    let Some(s) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let (idx, id_str) = s.split_once(':').ok_or(BAD)?;
+    let res_idx: usize = idx.parse().map_err(|_| BAD)?;
+    let last_id = Uuid::parse_str(id_str).map_err(|_| BAD)?;
+    if last_id.to_string() != id_str {
+        return Err(BAD);
+    }
+    Ok(Some((res_idx, last_id)))
+}
+
+fn encode_record_sync_payload(
+    item_uuid: Uuid,
+    collection: &str,
+    alias: Option<&str>,
+    payload: &[u8],
+) -> Res<Vec<u8>> {
+    let valid_raw = serde_json::from_slice::<serde::de::IgnoredAny>(payload).is_ok()
+        && std::str::from_utf8(payload).is_ok();
+    let mut out = Vec::with_capacity(payload.len() + 128);
+    out.extend_from_slice(br#"{"kind":"record","id":"#);
+    serde_json::to_writer(&mut out, &item_uuid).map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+    out.extend_from_slice(br#","collection":"#);
+    serde_json::to_writer(&mut out, collection).map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+    out.extend_from_slice(br#","alias":"#);
+    serde_json::to_writer(&mut out, &alias).map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+    out.extend_from_slice(br#","value":"#);
+    if valid_raw {
+        out.extend_from_slice(payload);
+    } else {
+        out.extend_from_slice(b"null");
+    }
+    out.push(b'}');
+    Ok(out)
+}
+
+/// Phase 1 of `syncPull`: validates policy (`read`/`fileRead`), collects DB records
+/// and folder chunk metadata under a `<= 2 MiB` byte budget, so the caller can commit
+/// and release the DB connection before performing bounded-concurrency disk reads.
+pub(crate) async fn sync_pull_prepare(
     t: &Transaction<'_>,
     scope: (Uuid, Uuid, Uuid, i64),
-    disk: &Volume,
     m: &Value,
     data: &Value,
     sync_key: Option<&[u8; 32]>,
-) -> Res<Value> {
+) -> Res<SyncPullPlan> {
     let (instance, uid, app, epoch) = scope;
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
@@ -910,11 +1089,23 @@ pub(crate) async fn sync_pull(
         .as_object()
         .and_then(|o| o.iter().find(|(_, l)| l["role"] == "local"))
         .and_then(|(_, l)| l["sha256"].as_str())
-        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?;
+        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?
+        .to_owned();
     let filter_resource = data.get("resource").and_then(Value::as_str);
-    let mut objects = Vec::new();
+    let cursor = parse_sync_cursor(data.get("cursor").and_then(Value::as_str))?;
     let resources = m["resources"].as_array().ok_or(BAD)?;
-    for db in resources {
+
+    let mut objects = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut emitted_items = 0usize;
+    let mut next_cursor = None;
+
+    for (res_idx, db) in resources.iter().enumerate() {
+        if let Some((start_idx, _)) = cursor
+            && res_idx < start_idx
+        {
+            continue;
+        }
         if db["location"] != "cloud"
             || db["access"] != "owner"
             || db["classification"] != "private"
@@ -937,9 +1128,12 @@ pub(crate) async fn sync_pull(
         if !matches!(kind, "database" | "folder") {
             continue;
         }
+        let cap = if kind == "folder" { "fileRead" } else { "read" };
+        control::allowed(t, uid, Some(app), cap).await?;
+
         let Some(obj_row) = t
             .query_opt(
-                "SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",
+                "SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3",
                 &[&app, &res_id, &db["privacy"]],
             )
             .await?
@@ -948,7 +1142,10 @@ pub(crate) async fn sync_pull(
         };
         let object_id: Uuid = obj_row.get(0);
         let sk = crate::mls::active_sync_key(t, master_key, uid, object_id).await?;
-        let mut packets = Vec::new();
+        let after_id = cursor
+            .filter(|(idx, _)| *idx == res_idx)
+            .map(|(_, id)| id);
+
         if kind == "database" {
             let rows = t
                 .query(
@@ -961,10 +1158,14 @@ pub(crate) async fn sync_pull(
                      ) j ON true
                      JOIN record_blob b ON b.digest=j.digest
                      WHERE m.dream=$2 AND m.resource=$3 AND m.owner=$1
-                     ORDER BY m.id LIMIT 128",
-                    &[&uid, &app, &res_id],
+                       AND ($4::uuid IS NULL OR m.id > $4)
+                     ORDER BY m.id LIMIT 129",
+                    &[&uid, &app, &res_id, &after_id],
                 )
                 .await?;
+            let mut packets = Vec::new();
+            let mut last_emitted = after_id;
+            let mut truncated = false;
             for r in rows {
                 let item_uuid: Uuid = r.get(0);
                 let collection: String = r.get(1);
@@ -976,17 +1177,23 @@ pub(crate) async fn sync_pull(
                 } else {
                     format!("{collection}/{item_uuid}")
                 };
-                let parsed: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
-                let clear = serde_json::to_vec(&json!({
-                    "kind": "record",
-                    "id": item_uuid,
-                    "collection": collection,
-                    "alias": alias,
-                    "value": parsed,
-                }))
-                .map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+                let clear = encode_record_sync_payload(
+                    item_uuid,
+                    &collection,
+                    alias.as_deref(),
+                    &payload,
+                )?;
                 if clear.len() > 768 * 1024 {
                     continue;
+                }
+                let est_bytes = clear.len().div_ceil(3) * 4 + 384;
+                if emitted_items > 0 && used_bytes + est_bytes > SYNC_PULL_BUDGET {
+                    truncated = true;
+                    break;
+                }
+                if packets.len() >= 128 {
+                    truncated = true;
+                    break;
                 }
                 let pkt = sk
                     .seal_item(
@@ -1002,7 +1209,24 @@ pub(crate) async fn sync_pull(
                         &clear,
                     )
                     .map_err(|_| Fault(500, "SYNC_SEAL_FAILED"))?;
+                used_bytes += est_bytes;
+                emitted_items += 1;
+                last_emitted = Some(item_uuid);
                 packets.push(json!(pkt));
+            }
+            objects.push(SyncObjectPlan {
+                object_id,
+                resource: res_id.to_owned(),
+                kind: kind.to_owned(),
+                key_version: sk.key_version,
+                packets,
+                pending_files: Vec::new(),
+                sync_key: None,
+            });
+            if truncated {
+                let cur_id = last_emitted.unwrap_or_else(Uuid::nil);
+                next_cursor = Some(format!("{res_idx}:{cur_id}"));
+                break;
             }
         } else {
             let files = t
@@ -1011,10 +1235,14 @@ pub(crate) async fn sync_pull(
                      FROM visible_attachment a
                      JOIN cloud_folder f ON f.file_id=a.id
                      WHERE a.traveler_id=$1 AND a.dream_id=$2 AND f.object_id=$3
-                     ORDER BY a.id LIMIT 64",
-                    &[&uid, &app, &object_id],
+                       AND ($4::uuid IS NULL OR a.id > $4)
+                     ORDER BY a.id LIMIT 65",
+                    &[&uid, &app, &object_id, &after_id],
                 )
                 .await?;
+            let mut chosen = Vec::new();
+            let mut last_emitted = after_id;
+            let mut truncated = false;
             for f in files {
                 let file_id: Uuid = f.get(0);
                 let name: String = f.get(1);
@@ -1025,59 +1253,161 @@ pub(crate) async fn sync_pull(
                 if bytes_len <= 0 || bytes_len > 512 * 1024 {
                     continue;
                 }
-                let chunks = t
+                let blen = bytes_len as usize;
+                // Double base64 expansion: file bytes -> dataB64 -> sealed ciphertextB64.
+                let est_bytes = (blen.div_ceil(3) * 4).div_ceil(3) * 4 + 512;
+                if emitted_items > 0 && used_bytes + est_bytes > SYNC_PULL_BUDGET {
+                    truncated = true;
+                    break;
+                }
+                if chosen.len() >= 64 {
+                    truncated = true;
+                    break;
+                }
+                used_bytes += est_bytes;
+                emitted_items += 1;
+                last_emitted = Some(file_id);
+                chosen.push(PendingSyncFile {
+                    file_id,
+                    name,
+                    mime,
+                    bytes_len: blen,
+                    expected,
+                    file_epoch,
+                    chunks: Vec::new(),
+                });
+            }
+            if !chosen.is_empty() {
+                let file_ids: Vec<Uuid> = chosen.iter().map(|f| f.file_id).collect();
+                let chunk_rows = t
                     .query(
-                        "SELECT hash, object_key FROM attachment_chunk
-                         WHERE file_id=$1 AND part>=0 ORDER BY part",
-                        &[&file_id],
+                        "SELECT file_id, hash, object_key FROM attachment_chunk
+                         WHERE file_id = ANY($1) AND part >= 0
+                         ORDER BY file_id, part",
+                        &[&file_ids],
                     )
                     .await?;
-                let mut content = Vec::with_capacity(bytes_len as usize);
-                for ch in chunks {
-                    let h: String = ch.get(0);
-                    let k: String = ch.get(1);
-                    content.extend_from_slice(&disk.read(&k, &h).await?);
+                let mut by_file: std::collections::HashMap<Uuid, Vec<(String, String)>> =
+                    std::collections::HashMap::new();
+                for ch in chunk_rows {
+                    by_file
+                        .entry(ch.get(0))
+                        .or_default()
+                        .push((ch.get(1), ch.get(2)));
                 }
-                let clear = serde_json::to_vec(&json!({
-                    "kind": "file",
-                    "id": file_id,
-                    "name": name,
-                    "mime": mime,
-                    "bytes": content.len(),
-                    "checksum": expected,
-                    "dataB64": STANDARD.encode(&content),
-                }))
-                .map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
-                let pkt = sk
-                    .seal_item(
-                        daydream_device::sync_cipher::SyncItemScope {
-                            instance_id: instance.to_string(),
-                            user_id: uid.to_string(),
-                            dream_id: app.to_string(),
-                            object_id: object_id.to_string(),
-                            key_version: sk.key_version,
-                            item_id: file_id.to_string(),
-                            revision: u64::try_from(file_epoch.max(1)).unwrap_or(1),
-                        },
-                        &clear,
-                    )
-                    .map_err(|_| Fault(500, "SYNC_SEAL_FAILED"))?;
-                packets.push(json!(pkt));
+                for item in &mut chosen {
+                    if let Some(list) = by_file.remove(&item.file_id) {
+                        item.chunks = list;
+                    }
+                }
+            }
+            let key_version = sk.key_version;
+            objects.push(SyncObjectPlan {
+                object_id,
+                resource: res_id.to_owned(),
+                kind: kind.to_owned(),
+                key_version,
+                packets: Vec::new(),
+                pending_files: chosen,
+                sync_key: Some(sk),
+            });
+            if truncated {
+                let cur_id = last_emitted.unwrap_or_else(Uuid::nil);
+                next_cursor = Some(format!("{res_idx}:{cur_id}"));
+                break;
             }
         }
-        objects.push(json!({
-            "objectId": object_id,
-            "resource": res_id,
-            "kind": kind,
-            "keyVersion": sk.key_version,
-            "localDigest": local_digest,
+    }
+
+    Ok(SyncPullPlan {
+        instance,
+        uid,
+        app,
+        epoch,
+        local_digest,
+        objects,
+        next_cursor,
+    })
+}
+
+/// Phase 2 of `syncPull`: reads folder chunks with bounded concurrency (4) outside any
+/// PostgreSQL transaction and seals them with the object's ephemeral sync key.
+pub(crate) async fn sync_pull_finish(plan: SyncPullPlan, disk: &Volume) -> Res<Value> {
+    use futures_util::stream::{self, StreamExt};
+
+    let mut out_objects = Vec::with_capacity(plan.objects.len());
+    for obj in plan.objects {
+        let mut packets = obj.packets;
+        if !obj.pending_files.is_empty() {
+            let sk = obj.sync_key.ok_or(Fault(500, "SYNC_SEAL_FAILED"))?;
+            let instance_str = plan.instance.to_string();
+            let uid_str = plan.uid.to_string();
+            let app_str = plan.app.to_string();
+            let object_str = obj.object_id.to_string();
+            let results: Vec<Res<(usize, Value)>> = stream::iter(
+                obj.pending_files.into_iter().enumerate().map(|(idx, f)| {
+                    let sk = &sk;
+                    let instance_str = &instance_str;
+                    let uid_str = &uid_str;
+                    let app_str = &app_str;
+                    let object_str = &object_str;
+                    async move {
+                        let mut content = Vec::with_capacity(f.bytes_len);
+                        for (h, k) in &f.chunks {
+                            content.extend_from_slice(&disk.read(k, h).await?);
+                        }
+                        let clear = serde_json::to_vec(&json!({
+                            "kind": "file",
+                            "id": f.file_id,
+                            "name": f.name,
+                            "mime": f.mime,
+                            "bytes": content.len(),
+                            "checksum": f.expected,
+                            "dataB64": STANDARD.encode(&content),
+                        }))
+                        .map_err(|_| Fault(500, "SYNC_ENCODE_FAILED"))?;
+                        let pkt = sk
+                            .seal_item(
+                                daydream_device::sync_cipher::SyncItemScope {
+                                    instance_id: instance_str.clone(),
+                                    user_id: uid_str.clone(),
+                                    dream_id: app_str.clone(),
+                                    object_id: object_str.clone(),
+                                    key_version: sk.key_version,
+                                    item_id: f.file_id.to_string(),
+                                    revision: u64::try_from(f.file_epoch.max(1)).unwrap_or(1),
+                                },
+                                &clear,
+                            )
+                            .map_err(|_| Fault(500, "SYNC_SEAL_FAILED"))?;
+                        Ok((idx, json!(pkt)))
+                    }
+                }),
+            )
+            .buffer_unordered(4)
+            .collect()
+            .await;
+            let mut indexed = Vec::with_capacity(results.len());
+            for item in results {
+                indexed.push(item?);
+            }
+            indexed.sort_unstable_by_key(|(idx, _)| *idx);
+            packets.extend(indexed.into_iter().map(|(_, v)| v));
+        }
+        out_objects.push(json!({
+            "objectId": obj.object_id,
+            "resource": obj.resource,
+            "kind": obj.kind,
+            "keyVersion": obj.key_version,
+            "localDigest": plan.local_digest,
             "items": packets,
         }));
     }
     Ok(json!({
-        "epoch": epoch,
-        "dream": app,
-        "objects": objects,
+        "epoch": plan.epoch,
+        "dream": plan.app,
+        "objects": out_objects,
+        "nextCursor": plan.next_cursor,
     }))
 }
 
@@ -1149,6 +1479,7 @@ pub(crate) async fn gateway(
                 match scope {
                     "all" | "cloudPrivacy" => {
                         visits.revoke_all(&operation, actor, &product);
+                        rotate_all_sync_keys(t, sync_key, actor, None).await?;
                         let detail = json!({"id": prompt, "scope": scope, "product": product});
                         t.execute(
                             "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
@@ -1159,6 +1490,9 @@ pub(crate) async fn gateway(
                     }
                     cap if crate::visit::is_cloud_capability(cap) => {
                         visits.revoke_one(&operation, actor, &product, cap);
+                        if cap == "cloudPrivacyRead" {
+                            rotate_all_sync_keys(t, sync_key, actor, None).await?;
+                        }
                         let detail = json!({"id": prompt, "scope": cap, "product": product});
                         t.execute(
                             "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
@@ -1237,17 +1571,20 @@ pub(crate) async fn gateway(
     let operation: String = row.get(1);
     let mode: String = row.get(2);
     let transport: String = row.get(3);
+    let display: Value = row.get(4);
     let dream: Uuid = row.get(5);
     if payload["action"] == "show" {
         return Ok(
-            json!({"operation":operation,"mode":mode,"transport":transport,"display":row.get::<_,Value>(4)}),
+            json!({"operation":operation,"mode":mode,"transport":transport,"display":display}),
         );
     }
     let choice = text(payload, "choice")?;
-    if payload["action"] != "choose"
-        || payload["operation"] != operation
-        || !matches!(choice, "once" | "running" | "remember" | "cancel")
-    {
+    let allowed_choice = if display["onlyOnce"] == true {
+        matches!(choice, "once" | "cancel")
+    } else {
+        matches!(choice, "once" | "running" | "remember" | "cancel")
+    };
+    if payload["action"] != "choose" || payload["operation"] != operation || !allowed_choice {
         return Err(DENIED);
     }
     t.execute(
@@ -1295,5 +1632,32 @@ mod tests {
             a,
             permanent_trust(false, "https://id.example.test", "native", "local_v1", "tool-fp")
         );
+    }
+
+    #[test]
+    fn sync_pull_cursor_and_raw_record_encoding_work_without_dom_parse() {
+        let id = Uuid::new_v4();
+        assert_eq!(parse_sync_cursor(None).unwrap(), None);
+        assert_eq!(
+            parse_sync_cursor(Some(&format!("2:{id}"))).unwrap(),
+            Some((2, id))
+        );
+        assert!(parse_sync_cursor(Some("bad")).is_err());
+        assert!(parse_sync_cursor(Some(&format!("0:{}", id.to_string().to_uppercase()))).is_err());
+
+        let encoded = encode_record_sync_payload(
+            id,
+            "notes",
+            Some("k1"),
+            br#"{"title":"hello","n":42}"#,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(parsed["kind"], "record");
+        assert_eq!(parsed["id"], id.to_string());
+        assert_eq!(parsed["collection"], "notes");
+        assert_eq!(parsed["alias"], "k1");
+        assert_eq!(parsed["value"]["title"], "hello");
+        assert_eq!(parsed["value"]["n"], 42);
     }
 }

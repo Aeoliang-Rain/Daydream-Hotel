@@ -7,7 +7,29 @@ pub(super) async fn upgrade(
     h: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    channel::upgrade(site.origin.clone(), h, ws)
+    let Ok(sid) = cookie(&h, &site.name("session")) else {
+        return Fault(401, "SIGNED_OUT").into_response();
+    };
+    let id = digest(sid.as_bytes());
+    let guard = {
+        let Ok(mut sessions) = site.sessions.lock() else {
+            return Fault(503, "UNAVAILABLE").into_response();
+        };
+        let Some(b) = sessions.get_mut(&id) else {
+            return Fault(401, "SIGNED_OUT").into_response();
+        };
+        if !b.expire() || !b.web {
+            return Fault(401, "SIGNED_OUT").into_response();
+        }
+        let Some(active) = b.active.as_ref() else {
+            return Fault(401, "SIGNED_OUT").into_response();
+        };
+        match active.auth.ws_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Fault(429, "LISTENER_LIMIT").into_response(),
+        }
+    };
+    channel::upgrade_with_guard(site.origin.clone(), h, ws, Some(guard))
 }
 
 pub(super) fn issue(

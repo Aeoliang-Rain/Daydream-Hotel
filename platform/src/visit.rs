@@ -192,6 +192,35 @@ impl Ledger {
     pub(crate) fn cloud(&self, v: &Value, uid: Uuid, product: &str, close: bool) -> bool {
         self.allows(v, uid, product, "cloudPrivacyRead", close)
     }
+    /// Enforces a cloud high-risk login permission fail-closed (`403 LOGIN_PERMISSION_DENIED`)
+    /// whenever the request carries an active visit token, a `privacySession`, or arrives via
+    /// the client proxy (`fromClientProxy`). When `strict` is true (e.g. `studioPublish`), any
+    /// client-proxy session without an active grant is rejected even without `privacySession`.
+    pub(crate) fn require_permission(
+        &self,
+        v: &Value,
+        uid: Uuid,
+        product: &str,
+        capability: &str,
+        strict: bool,
+    ) -> Res<()> {
+        let enforced = if strict {
+            v["visit"].is_string()
+                || v["fromClientProxy"] == true
+                || v["privacySession"].is_object()
+        } else {
+            v["visit"].is_string()
+                || (v["fromClientProxy"] == true && v["privacySession"].is_object())
+        };
+        if !enforced {
+            return Ok(());
+        }
+        if self.allows(v, uid, product, capability, false) {
+            Ok(())
+        } else {
+            Err(Fault(403, "LOGIN_PERMISSION_DENIED"))
+        }
+    }
     pub(crate) fn allows(
         &self,
         v: &Value,
@@ -528,5 +557,30 @@ mod tests {
         assert!(st3.get("preset").is_none());
         assert!(is_cloud_capability("studioPublish"));
         assert!(!is_cloud_capability("login"));
+
+        // SEC-11 & SEC-24: fail-closed enforcement for studioPublish + 4 high-risk capabilities.
+        let proxy_no_visit = json!({"fromClientProxy": true, "data": {}});
+        assert!(ledger.require_permission(&proxy_no_visit, actor, "studio", "studioPublish", true).is_err());
+        let proxy_gated = json!({"fromClientProxy": true, "privacySession": {"mode": "external"}, "data": {}});
+        for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(ledger.require_permission(&proxy_gated, actor, "traveler", cap, false).is_err());
+        }
+        // Visit token lacking a specific high-risk permission must fail closed.
+        let mut only_pay = BTreeSet::new();
+        only_pay.insert("payment".to_owned());
+        let op4 = operation(hotel, "traveler", "n4", "c4");
+        let signed4 = receipt_v2(&key, &op4, None, "custom", &only_pay);
+        let req4 = json!({
+            "visit": op4,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed4,
+            "data": {}
+        });
+        assert!(ledger.require_permission(&req4, actor, "traveler", "payment", false).is_ok());
+        let poll4 = json!({"visit": op4, "data": {}});
+        assert!(ledger.require_permission(&poll4, actor, "traveler", "payment", false).is_ok());
+        for denied in ["destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(ledger.require_permission(&poll4, actor, "traveler", denied, false).is_err());
+        }
     }
 }

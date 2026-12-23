@@ -99,12 +99,9 @@ async fn forward(g: &Gateway, body: Value) -> Res<Value> {
     if url.origin().ascii_serialization() == g.origin || url.path() != "/" {
         return Err(deny());
     }
-    // Never forward the private identity provider's routing credentials.
-    let result = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
-        .build()?
+    // Reuse shared hotel_http client without identity provider routing credentials.
+    let result = g
+        .hotel_http
         .post(url.join("/private/cloud-approval").map_err(|_| deny())?)
         .header(privacy::PRIVATE, privacy::sign(key, "gateway", &body))
         .json(&body)
@@ -114,6 +111,61 @@ async fn forward(g: &Gateway, body: Value) -> Res<Value> {
         return Err(deny());
     }
     Ok(result.json().await?)
+}
+
+fn has_valid_privacy_cookie(h: &HeaderMap) -> bool {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|x| x.to_str().ok())
+        .flat_map(|x| x.split(';'))
+        .filter_map(|x| x.trim().split_once('='))
+        .any(|(name, value)| {
+            name.strip_prefix("__Host-ddh-privacy-")
+                .is_some_and(|hex| {
+                    hex.len() == 24
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+                && value.len() == 43
+                && URL_SAFE_NO_PAD
+                    .decode(value)
+                    .is_ok_and(|bytes| bytes.len() == 32)
+        })
+}
+
+/// Fail-closed local pre-check run BEFORE contacting `hotel /private/cloud-approval`.
+/// Rejects unauthenticated public floods locally without spending hotel DB pool slots.
+fn pre_auth(
+    g: &Gateway,
+    peer: Option<PeerAddr>,
+    h: &HeaderMap,
+    id: Uuid,
+    scope: Option<&axum::Extension<Isolated>>,
+    initial: bool,
+) -> Res<()> {
+    if let Some(bound) = scope {
+        if bound.0.0 != id {
+            return Err(deny());
+        }
+        return Ok(());
+    }
+    if initial && h.contains_key(APPROVAL) {
+        let proof = attribute(h, APPROVAL)?;
+        let entries = g.activations.0.lock().unwrap();
+        let valid = entries
+            .get(&digest(proof.as_bytes()))
+            .is_some_and(|grant| grant.id == id && grant.expires > now());
+        if !valid {
+            return Err(deny());
+        }
+    } else if !has_valid_privacy_cookie(h) {
+        return Err(deny());
+    }
+    if !g.approval_rate.allow(client_ip(peer, h)) {
+        return Err(Fault(429, "PRIVACY_LIMIT"));
+    }
+    Ok(())
 }
 
 async fn show(g: &Gateway, id: Uuid) -> Res<Value> {
@@ -195,7 +247,10 @@ pub(super) async fn tunnel(
     tokio::spawn(async move {
         let _slot = slot;
         let _ = tokio::time::timeout(Duration::from_secs(180), async move {
-            use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+            use hyper_util::{
+                rt::{TokioIo, TokioTimer},
+                service::TowerToHyperService,
+            };
             let Ok(raw) = pending.await else {
                 return;
             };
@@ -209,6 +264,8 @@ pub(super) async fn tunnel(
                 .layer(axum::Extension(isolated))
                 .with_state::<()>(g);
             let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
                 .max_buf_size(65536)
                 .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
                 .await;
@@ -298,7 +355,19 @@ fn escape(v: &Value) -> String {
         .replace('\'', "&#39;")
 }
 fn render(body: String) -> Response {
-    let markup = include_str!("../../identity/privacy.html").replace("{{CONTENT}}", &body);
+    render_with_header("酒店隐私授权 · 白日梦酒店", "云端隐私授权", body)
+}
+fn render_with_header(title: &str, badge: &str, body: String) -> Response {
+    let markup = include_str!("../../identity/privacy.html")
+        .replace("{{TITLE}}", title)
+        .replace("{{HEADER}}", badge)
+        .replace("{{BADGE}}", badge)
+        .replace(
+            "<title>酒店隐私授权 · 白日梦酒店</title>",
+            &format!("<title>{title}</title>"),
+        )
+        .replace("<span>云端隐私授权</span>", &format!("<span>{badge}</span>"))
+        .replace("{{CONTENT}}", &body);
     let mut response = Html(markup).into_response();
     for (key, value) in [
         ("x-frame-options", "DENY"),
@@ -320,6 +389,50 @@ fn render(body: String) -> Response {
 }
 
 fn render_prompt_body(d: &Value, token: &str) -> Res<String> {
+    if d["operation"] == "fileShare" {
+        let format_list = |v: &Value| -> String {
+            let list = v
+                .as_array()
+                .map(|a| a.iter().map(escape).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if list.is_empty() {
+                "无".to_owned()
+            } else {
+                list.join("、")
+            }
+        };
+        let linked = d
+            .get("linked")
+            .and_then(Value::as_str)
+            .map(|s| escape(&json!(s)))
+            .unwrap_or_else(|| "无".to_owned());
+        return Ok(format!(
+            r#"<h1>确认共享隐私文件</h1>
+<p class="warn danger">此操作将向其他成员开放云端私有文件的访问权限，仅支持逐次确认，不会被免提醒偏好自动放行。</p>
+<p>「{}」申请在云端文件夹「{}」中修改文件共享权限（fileShare）。请核对目标文件与受众范围。</p>
+<dl><dt>目标文件</dt><dd>{} <br><small>文件编号 {}</small></dd>
+<dt>独立受众（independent）</dt><dd>{}</dd>
+<dt>关联记录（linked）</dt><dd>{linked}</dd>
+<dt>关联上限受众（ceiling）</dt><dd>{}</dd>
+<dt>客户端</dt><dd>{} · 设备与客户端版本未经独立核验</dd>
+<dt>唯一业务消费者（梦境本地后端）</dt><dd>梦境本地后端<br><small>本地后端摘要 {}</small></dd>
+<dt>当前前端实例</dt><dd>{}（{}）<br><small>前端组件摘要 {}</small></dd></dl>
+<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}">
+<button name="choice" value="once" class="danger">单次确认共享</button>
+<button name="choice" value="cancel" class="cancel">取消本次共享</button></form>"#,
+            escape(&d["title"]),
+            escape(&d["label"]),
+            escape(&d["fileName"]),
+            escape(&d["fileId"]),
+            format_list(&d["independent"]),
+            format_list(&d["ceiling"]),
+            escape(&d["client"]),
+            escape(&d["localDigest"]),
+            escape(&d["frontend"]),
+            escape(&d["source"]),
+            escape(&d["sha256"]),
+        ));
+    }
     let kind = if d["kind"] == "folder" {
         "文件夹"
     } else {
@@ -349,8 +462,8 @@ fn render_prompt_body(d: &Value, token: &str) -> Res<String> {
 <dt>负责提醒</dt><dd>酒店服务端</dd></dl>
 <form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}">
 <button name="choice" value="once">单次</button><button name="choice" value="running">单运行</button>
-<button name="choice" value="remember" class="danger" style="flex-basis:100%;border-color:#c62828;color:#c62828">永久</button>
-<p class="warn" style="flex-basis:100%;margin:0;font-size:13px;color:#c62828">不再问（危险：梦境升级或撤销后会失效）</p>
+<button name="choice" value="remember" class="danger">永久</button>
+<p class="warn danger">不再问（危险：梦境升级或撤销后会失效）</p>
 <button name="choice" value="cancel" class="cancel">取消本次读取</button></form>"#,
         escape(&d["title"]),
         escape(&d["label"]),
@@ -365,6 +478,7 @@ fn render_prompt_body(d: &Value, token: &str) -> Res<String> {
 
 async fn page(
     State(g): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
     scope: Option<axum::Extension<Isolated>>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
@@ -373,6 +487,7 @@ async fn page(
     if h.get("sec-fetch-dest").is_some_and(|s| s != "document") {
         return Err(deny());
     }
+    pre_auth(&g, peer.map(|p| p.0), &h, id, scope.as_ref(), true)?;
     let info = show(&g, id).await?;
     let set = verify(&g, &h, id, scope.as_ref(), &info, true)?;
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
@@ -396,6 +511,7 @@ struct Answer {
 }
 async fn submit(
     State(g): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
     scope: Option<axum::Extension<Isolated>>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
@@ -408,6 +524,7 @@ async fn submit(
     {
         return Err(deny());
     }
+    pre_auth(&g, peer.map(|p| p.0), &h, id, scope.as_ref(), false)?;
     let info = show(&g, id).await?;
     verify(&g, &h, id, scope.as_ref(), &info, false)?;
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
@@ -509,6 +626,7 @@ fn render_manage_body(d: &Value, token: &str) -> String {
 
 async fn manage_page(
     State(g): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
     scope: Option<axum::Extension<Isolated>>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
@@ -517,6 +635,7 @@ async fn manage_page(
     if h.get("sec-fetch-dest").is_some_and(|s| s != "document") {
         return Err(deny());
     }
+    pre_auth(&g, peer.map(|p| p.0), &h, id, scope.as_ref(), true)?;
     let info = show_manage(&g, id).await?;
     let set = verify(&g, &h, id, scope.as_ref(), &info, true)?;
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
@@ -526,7 +645,7 @@ async fn manage_page(
         &json!([id, info["operation"], info["display"]]),
     );
     let body = render_manage_body(&info["display"], &token);
-    let mut out = render(body);
+    let mut out = render_with_header("云端权限与隐私管理 · 白日梦酒店", "云端权限管理", body);
     if let Some(cookie) = set {
         out.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -544,6 +663,7 @@ struct ManageAnswer {
 
 async fn manage_submit(
     State(g): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
     scope: Option<axum::Extension<Isolated>>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
@@ -556,6 +676,7 @@ async fn manage_submit(
     {
         return Err(deny());
     }
+    pre_auth(&g, peer.map(|p| p.0), &h, id, scope.as_ref(), false)?;
     let info = show_manage(&g, id).await?;
     verify(&g, &h, id, scope.as_ref(), &info, false)?;
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
@@ -589,9 +710,11 @@ async fn manage_submit(
     } else {
         "已撤销所选云端权限"
     };
-    Ok(render(format!(
-        "<h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p>"
-    )))
+    Ok(render_with_header(
+        "云端权限与隐私管理 · 白日梦酒店",
+        "云端权限管理",
+        format!("<h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p>"),
+    ))
 }
 
 #[cfg(test)]
@@ -649,6 +772,69 @@ mod tests {
         assert!(html.contains("不再问（危险：梦境升级或撤销后会失效）"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
+        // UI-04: no inline #c62828 style attributes; uses semantic .danger classes instead.
+        assert!(!html.contains("#c62828"));
+        assert!(html.contains(r#"class="warn danger""#));
+
+        // SEC-03: fileShare prompt displays file details and only once/cancel choices.
+        let share = serde_json::json!({
+            "operation": "fileShare",
+            "title": "私密相册",
+            "label": "旅行照片",
+            "fileId": "11111111-1111-4111-8111-111111111111",
+            "fileName": "sunset.jpg",
+            "independent": ["22222222-2222-4222-8222-222222222222"],
+            "linked": null,
+            "ceiling": [],
+            "client": "酒店原生客户端后端 · desktop",
+            "frontend": "主视图",
+            "source": "main",
+            "sha256": "fe_sha_123",
+            "localDigest": "local_backend_digest_abc",
+            "onlyOnce": true,
+        });
+        let share_html = super::render_prompt_body(&share, "csrf-share").unwrap();
+        assert!(share_html.contains("fileShare"));
+        assert!(share_html.contains("sunset.jpg"));
+        assert!(share_html.contains("22222222-2222-4222-8222-222222222222"));
+        assert!(share_html.contains(r#"value="once""#));
+        assert!(share_html.contains(r#"value="cancel""#));
+        assert!(!share_html.contains(r#"value="running""#));
+        assert!(!share_html.contains(r#"value="remember""#));
+    }
+
+    #[tokio::test]
+    async fn manage_header_parameterizes_title_and_badge_and_cookie_precheck_rejects_unauthenticated() {
+        let resp = super::render_with_header(
+            "云端权限与隐私管理 · 白日梦酒店",
+            "云端权限管理",
+            "<h1>管理</h1>".to_owned(),
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("<title>云端权限与隐私管理 · 白日梦酒店</title>"));
+        assert!(text.contains("<span>云端权限管理</span>"));
+
+        let mut h = axum::http::HeaderMap::new();
+        assert!(!super::has_valid_privacy_cookie(&h));
+        h.insert(
+            axum::http::header::COOKIE,
+            "__Host-ddh-privacy-invalid=bad".parse().unwrap(),
+        );
+        assert!(!super::has_valid_privacy_cookie(&h));
+        let valid_tag = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [3u8; 32],
+        );
+        h.insert(
+            axum::http::header::COOKIE,
+            format!("__Host-ddh-privacy-0123456789abcdef01234567={valid_tag}")
+                .parse()
+                .unwrap(),
+        );
+        assert!(super::has_valid_privacy_cookie(&h));
     }
 
     #[test]

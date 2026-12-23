@@ -239,6 +239,7 @@ async fn tick(s: &Hotel) -> Res<()> {
     t.execute("DELETE FROM push_meter WHERE greatest(stamp,delivery)<=now()-interval '1 hour'",&[]).await?;
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
+    t.execute("DELETE FROM cloud_manage_prompt WHERE expires<=clock_timestamp()", &[]).await?;
     mls::prune(&t).await?;
     history::capture(&t, true).await?;
     t.commit().await?;
@@ -430,12 +431,13 @@ async fn api(
         return Err(Fault(403, "HIGHER_PRIVILEGE_REQUIRED"));
     }
     let mut http_status = StatusCode::OK;
+    let mut sync_plan: Option<privacy::SyncPullPlan> = None;
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
  "endCloudLogin" if matches!(product, "traveler" | "studio" | "admin") =>{
  if product=="traveler" && let Ok(login)=id(&v,"pushSession"){t.execute("DELETE FROM background_execution WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;}
- privacy::end(&t,uid,&v).await?},
+ privacy::end(&t,uid,&v,s.sync_key.as_ref()).await?},
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => devices::member(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "deviceRecoveries"|"recoverDevice" if operator => devices::operator(&t,s.instance,uid,cmd,data,v["authenticated"].as_u64()).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
@@ -522,6 +524,7 @@ async fn api(
      match scope {
          "all" | "cloudPrivacy" => {
              s.visits.cloud(&v, uid, product, true);
+             privacy::rotate_all_sync_keys(&t, s.sync_key.as_ref(), uid, None).await?;
              json!({"cloudPrivacy": false})
          }
          "localPrivacy" | "device" => {
@@ -539,6 +542,9 @@ async fn api(
          cap => {
              if let Some(op) = v["visit"].as_str() {
                  s.visits.revoke_one(op, uid, product, cap);
+             }
+             if cap == "cloudPrivacyRead" {
+                 privacy::rotate_all_sync_keys(&t, s.sync_key.as_ref(), uid, None).await?;
              }
              let cloud_privacy = s.visits.cloud(&v, uid, product, false);
              let mut out = json!({"cloudPrivacy": cloud_privacy, "revoked": cap});
@@ -638,11 +644,14 @@ async fn api(
     control::allowed(&t,uid,None,"publish").await?;
     studio::withdraw(&t,uid,data).await?
  },
- "studioData" if studio=>studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication).await?,
- "publish" if studio=>{
-   if v["visit"].is_string() && !s.visits.allows(&v,uid,"studio","studioPublish",false) {
-     return Err(Fault(403,"LOGIN_PERMISSION_REQUIRED"));
+ "studioData" if studio=>{
+   if data["op"] == "activate" {
+     s.visits.require_permission(&v, uid, "studio", "studioPublish", true)?;
    }
+   studio_data::execute(&s,&t,uid,data,v["authenticated"].as_u64(),&publication).await?
+ },
+ "publish" if studio=>{
+   s.visits.require_permission(&v, uid, "studio", "studioPublish", true)?;
    publish_build(&s,&t,uid,data,&publication,false).await?
  },
  "protocolPolicy"|"previewProtocol"|"setProtocol" if operator=>protocol_policy::manage(&s,&t,uid,cmd,&v).await?,
@@ -746,7 +755,7 @@ async fn api(
     http_status = status;
     payload
  },
- "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run(&s,&t,uid,cmd,&v).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -757,10 +766,14 @@ async fn api(
  },
  "permissions" if product=="traveler"=>list(t.query("SELECT to_jsonb(cap) FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?),
  "close" if product=="traveler"=>{
+ let dream = id(data, "dream")?;
  if let Some(operation)=v["privacySession"]["operation"].as_str(){
- t.execute("DELETE FROM cloud_run WHERE actor=$1 AND dream=$2 AND operation=$3",&[&uid,&id(data,"dream")?,&operation]).await?;
+   let deleted = t.execute("DELETE FROM cloud_run WHERE actor=$1 AND dream=$2 AND operation=$3",&[&uid,&dream,&operation]).await?;
+   if deleted > 0 {
+     privacy::rotate_all_sync_keys(&t, s.sync_key.as_ref(), uid, Some(dream)).await?;
+   }
  }
- t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&id(data,"dream")?]).await?;json!({"closed":true})},
+ t.execute("UPDATE activity SET stamp='-infinity' WHERE traveler_id=$1 AND dream_id=$2",&[&uid,&dream]).await?;json!({"closed":true})},
  _=>return Err(Fault(403,"DENIED"))
  };
     if matches!(
@@ -788,6 +801,10 @@ async fn api(
         .await?;
     }
     t.commit().await?;
+    if let Some(plan) = sync_plan {
+        drop(db);
+        return Ok(Json(privacy::sync_pull_finish(plan, &s.volume).await?).into_response());
+    }
     if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"setProtocol"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
         edition_watch::changed();
     }
@@ -1018,7 +1035,26 @@ async fn run_mls(
         mls::MlsRpcOutcome::EpochConflict(value) => Ok((StatusCode::CONFLICT, value)),
     }
 }
+fn is_destructive_commit(op: &Value) -> bool {
+    op["kind"] == "commit"
+        && op["actions"].as_array().is_some_and(|actions| {
+            actions
+                .iter()
+                .any(|a| matches!(a["kind"].as_str(), Some("delete" | "kvDelete")))
+        })
+}
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
+    let mut unused = None;
+    run_with_sync(s, t, uid, cmd, envelope, &mut unused).await
+}
+async fn run_with_sync(
+    s: &Hotel,
+    t: &Transaction<'_>,
+    uid: Uuid,
+    cmd: &str,
+    envelope: &Value,
+    sync_plan: &mut Option<privacy::SyncPullPlan>,
+) -> Res<Value> {
     let data = &envelope["data"];
     // Delegation is a one-hop eligibility check. The probe is never
     // an authority for reading resources or issuing other commands.
@@ -1141,6 +1177,7 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
                 if !program::features(&manifest).contains(&"mediaPlayback"){return Err(Fault(403,"UNDECLARED_OPERATION"))}
             }
             value=if cap=="dreamInvoke"{
+                s.visits.require_permission(envelope, uid, "traveler", "crossDreamDelegation", false)?;
                 peer::peer(s,t,uid,app,epoch,&manifest,probe).await?
             }else{json!({"allowed":true,"cap":cap})};
         } else if cmd=="backgroundRun"{
@@ -1163,9 +1200,15 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             value=control::effective_limits(t,uid,app).await?;
         }
         if cmd == "notifications" {
+            if data["op"] == "send" {
+                s.visits.require_permission(envelope, uid, "traveler", "outboundSend", false)?;
+            }
             return push::request(t,uid,app,epoch,&manifest,data).await;
         }
         if cmd == "network" {
+            if data["op"] != "status" {
+                s.visits.require_permission(envelope, uid, "traveler", "outboundSend", false)?;
+            }
             return crate::network::flow(t,uid,app,epoch,&manifest,data).await;
         }
         if cmd == "studioContent" {
@@ -1182,21 +1225,34 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             if data["epoch"] != epoch {
                 return Err(Fault(409, "DATA_GENERATION_CHANGED"));
             }
+            if data["sealed"]["command"] == "vaultDelete" {
+                s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+            }
             let result=secure::run(t,(s.instance,&s.volume), (uid,app,h,epoch), &data["sealed"], Some((&manifest,field(data,"source",64)?))).await?;
             return Ok(json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":result}));
         }
         if cmd == "syncPull" {
-            return privacy::sync_pull(
-                t,
-                (s.instance, uid, app, epoch),
-                &s.volume,
-                &manifest,
-                data,
-                s.sync_key.as_ref(),
-            )
-            .await;
+            *sync_plan = Some(
+                privacy::sync_pull_prepare(
+                    t,
+                    (s.instance, uid, app, epoch),
+                    &manifest,
+                    data,
+                    s.sync_key.as_ref(),
+                )
+                .await?,
+            );
+            return Ok(Value::Null);
         }
         if cloud {
+            if cmd == "privacyRead" {
+                let op = &data["operation"];
+                if matches!(op["command"].as_str(), Some("fileDelete" | "vaultDelete"))
+                    || is_destructive_commit(op)
+                {
+                    s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+                }
+            }
             return privacy::run(
                 t,
                 (s.instance, uid, app, epoch),
@@ -1209,10 +1265,30 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             .await;
         }
         if function {
+            if cmd == "callFunction"
+                && let Some(action) = manifest["actions"].as_array().and_then(|actions| {
+                    actions
+                        .iter()
+                        .find(|a| a["name"] == data["name"] && a["version"] == data["version"])
+                })
+            {
+                match action["sideEffect"].as_str() {
+                    Some("payment") => {
+                        s.visits.require_permission(envelope, uid, "traveler", "payment", false)?;
+                    }
+                    Some("external") => {
+                        s.visits.require_permission(envelope, uid, "traveler", "outboundSend", false)?;
+                    }
+                    _ => {}
+                }
+            }
             return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data).await;
         }
         if cmd == "records" {
             let op = &data["operation"];
+            if is_destructive_commit(op) {
+                s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+            }
             if op["kind"] != "cacheGet" {
                 return records::run(t, uid, app, epoch, &manifest, data).await;
             }
@@ -1286,8 +1362,14 @@ async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Va
             )
             .await?;
         } else if cmd.starts_with("file") {
+            if cmd == "fileDelete" {
+                s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+            }
             value = files::execute(t, &s.volume, (uid,app,epoch), cmd, envelope).await?;
         } else {
+            if cmd == "delete" {
+                s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+            }
             let cap = if cmd == "read" { "read" } else { "write" };
             if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
             control::allowed(t, uid, Some(app), cap).await?;

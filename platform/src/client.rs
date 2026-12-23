@@ -11,8 +11,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 #[path = "privacy/client.rs"]
@@ -34,6 +37,7 @@ struct Session {
     community: Arc<tls_channel::Window>,
     push: Uuid,
     listeners: Arc<tokio::sync::Semaphore>,
+    ws_slots: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
     ordinary_restore: bool,
     operation: Option<String>,
@@ -56,21 +60,31 @@ struct Browser {
     web: bool,
 }
 impl Browser {
-    fn new(web: bool) -> Self {
+    fn new(web: bool, budget: Arc<device_runtime::Budget>) -> Self {
         Self {
-            runs: Default::default(),
+            runs: device_runtime::Sessions::with_budget(budget),
             active: None,
             others: Vec::new(),
             context: Uuid::new_v4(),
             web,
         }
     }
+    fn reset_runs(&mut self, s: &Site) {
+        let budget = self
+            .active
+            .as_ref()
+            .map(|a| s.subject_budget(&a.auth.subject))
+            .unwrap_or_else(|| Arc::new(device_runtime::Budget::new(8, 2, 4)));
+        self.runs = device_runtime::Sessions::with_budget(budget);
+    }
     fn expire(&mut self) -> bool {
         let time = now();
         self.others.retain(|a| a.auth.expires > time);
         if self.active.as_ref().is_some_and(|a| a.auth.expires <= time) {
             self.active = None;
-            self.runs = Default::default();
+            self.runs = device_runtime::Sessions::with_budget(Arc::new(
+                device_runtime::Budget::new(8, 2, 4),
+            ));
             self.context = Uuid::new_v4();
         }
         self.active.is_some() || !self.others.is_empty()
@@ -95,7 +109,7 @@ impl Browser {
         json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),"others":accounts})
     }
     fn install(mut self, s: &Site, lock: &mut HashMap<String, Browser>, r: &mut Response) {
-        self.runs = Default::default();
+        self.reset_runs(s);
         self.context = Uuid::new_v4();
         let until = self
             .others
@@ -217,8 +231,17 @@ struct Site {
     jwks: String,
     http: reqwest::Client,
     pending: Mutex<HashMap<String, Pending>>,
+    pending_inflight: AtomicUsize,
     sessions: Mutex<HashMap<String, Browser>>,
+    budgets: Mutex<HashMap<String, (Arc<device_runtime::Budget>, u64)>>,
+    login_rate: RateLimiter,
+    jwks_cache: tokio::sync::Mutex<Option<(JwkSet, Instant)>>,
+    info_cache: tokio::sync::Mutex<Option<(Value, Instant)>>,
 }
+const MAX_SESSIONS_PER_SUBJECT: usize = 16;
+const MAX_UPSTREAM_JSON_BYTES: usize = 4 * 1024 * 1024;
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+const INFO_CACHE_TTL: Duration = Duration::from_secs(2);
 type Shared = Arc<Site>;
 // Exactly one web client may own this origin. A dedicated proxy can
 // strip this static mount before forwarding requests to the loopback site.
@@ -255,6 +278,45 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
     Ok(value)
 }
 impl Site {
+    fn subject_budget(&self, subject: &str) -> Arc<device_runtime::Budget> {
+        let mut map = self.budgets.lock().unwrap();
+        let t = now();
+        if map.len() > 2048 {
+            map.retain(|_, (_, seen)| t.saturating_sub(*seen) < 3600);
+        }
+        let entry = map
+            .entry(subject.to_owned())
+            .or_insert_with(|| (Arc::new(device_runtime::Budget::new(8, 2, 4)), t));
+        entry.1 = t;
+        entry.0.clone()
+    }
+    async fn fetch_jwk(&self, kid: &str) -> Res<jsonwebtoken::jwk::Jwk> {
+        let bad = || Fault(401, "INVALID_IDENTITY");
+        let mut cache = self.jwks_cache.lock().await;
+        if let Some((keys, fetched)) = cache.as_ref()
+            && fetched.elapsed() < JWKS_CACHE_TTL
+            && let Some(jwk) = keys.find(kid)
+        {
+            return Ok(jwk.clone());
+        }
+        let mut res = self
+            .http
+            .get(&self.jwks)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            if buf.len() + chunk.len() > 256 * 1024 {
+                return Err(Fault(502, "UPSTREAM_RESPONSE"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let keys: JwkSet = serde_json::from_slice(&buf).map_err(|_| bad())?;
+        let found = keys.find(kid).cloned();
+        *cache = Some((keys, Instant::now()));
+        found.ok_or_else(bad)
+    }
     async fn retire(&self, handle: &str) -> Option<(Option<String>, Option<String>)> {
         let base = self.identity.as_ref()?;
         let res = self
@@ -321,7 +383,7 @@ impl Site {
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
            "fromClientProxy":true,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
-        let res = self
+        let mut res = self
             .http
             .post(format!("{}/v2", self.upstream))
             .header("x-hotel-key", &self.key)
@@ -332,7 +394,15 @@ impl Site {
         if status.is_redirection() {
             return Err(Fault(502, "UPSTREAM_REDIRECT"));
         }
-        let body: Value = res.json().await?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            if buf.len() + chunk.len() > MAX_UPSTREAM_JSON_BYTES {
+                return Err(Fault(502, "UPSTREAM_RESPONSE"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body: Value =
+            serde_json::from_slice(&buf).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
         Ok((status, Json(body)).into_response())
     }
 }
@@ -438,7 +508,34 @@ pub async fn start(product: &'static str) {
         jwks: url("OIDC_JWKS"),
         http,
         pending: Mutex::default(),
+        pending_inflight: AtomicUsize::new(0),
         sessions: Mutex::default(),
+        budgets: Mutex::default(),
+        login_rate: RateLimiter::new(120, Duration::from_secs(60)),
+        jwks_cache: tokio::sync::Mutex::new(None),
+        info_cache: tokio::sync::Mutex::new(None),
+    });
+    let reaper = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let t = now();
+            reaper.pending.lock().unwrap().retain(|_, p| p.expires > t);
+            let live_runs: Vec<device_runtime::Sessions> = {
+                let mut sessions = reaper.sessions.lock().unwrap();
+                sessions.retain(|_, b| b.expire());
+                sessions.values().map(|b| b.runs.clone()).collect()
+            };
+            for runs in live_runs {
+                runs.prune_idle(Duration::from_secs(900));
+            }
+            reaper
+                .budgets
+                .lock()
+                .unwrap()
+                .retain(|_, (_, seen)| t.saturating_sub(*seen) < 3600);
+            reaper.login_rate.prune();
+        }
     });
     let _community=portal::start(&state).await;
     let app = Router::new()
@@ -572,10 +669,16 @@ async fn snapshot(State(s):State<Shared>,axum::extract::Path(key):axum::extract:
  Ok(Json(v))
 }
 async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
-    let (modes, rev,_,legal) = login_policy(&s).await?;
-    Ok(Json(
-        json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL}),
-    ))
+    let mut cache = s.info_cache.lock().await;
+    if let Some((cached, at)) = cache.as_ref()
+        && at.elapsed() < INFO_CACHE_TTL
+    {
+        return Ok(Json(cached.clone()));
+    }
+    let (modes, rev, _, legal) = login_policy(&s).await?;
+    let payload = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
+    *cache = Some((payload.clone(), Instant::now()));
+    Ok(Json(payload))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
     v["id"].as_str()?.parse().ok()
@@ -584,17 +687,36 @@ fn id_check(v: &Value) -> Option<Uuid> {
 struct Mode {
     mode: Option<String>,
 }
-async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>,body:axum::body::Bytes) -> Res<Response> {
+struct InflightGuard<'a>(&'a AtomicUsize);
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+async fn login(
+    State(s): State<Shared>,
+    peer: Option<axum::Extension<PeerAddr>>,
+    h: HeaderMap,
+    Query(q): Query<Mode>,
+    body: axum::body::Bytes,
+) -> Res<Response> {
     s.source(&h)?;
+    let ip = client_ip(peer.map(|p| p.0), &h);
+    if !s.login_rate.allow(ip) {
+        return Err(Fault(429, "BUSY"));
+    }
     let mode = q.mode.as_deref().unwrap_or("external");
-    let (available, policy_revision, policy,snapshot) = login_policy(&s).await?;
+    let (available, policy_revision, policy, snapshot) = login_policy(&s).await?;
     let selected=if body.is_empty(){Value::Null}else{serde_json::from_slice::<Value>(&body).map_err(|_|Fault(400,"INVALID_ISSUE"))?["legal"].clone()};
     let legal=if snapshot.is_null(){
       if s.product!="admin"{return Err(Fault(409,"POLICY_NOT_PUBLISHED"))}
       Value::Null
     }else{
       let expected=json!({"issue":snapshot["digest"],"accepted":snapshot["agreementDigest"],"informed":snapshot["privacyDigest"]});
-      if selected!=expected{return Err(Fault(409,"LEGAL_REVIEW_STALE"))}
+      if selected!=expected{
+        *s.info_cache.lock().await = None;
+        return Err(Fault(409,"LEGAL_REVIEW_STALE"))
+      }
       expected
     };
     if !available.iter().any(|m| m == mode) {
@@ -648,6 +770,16 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>,body
         check(&h, "x-identity-transport", "tunnel")?
     } else if h.contains_key("x-identity-transport") {
         return Err(Fault(409, "TRANSPORT_CHANGED"));
+    }
+    // Check pending capacity BEFORE calling /private/grant so full pending maps never leak orphan tickets.
+    let inflight = InflightGuard(&s.pending_inflight);
+    let current_inflight = s.pending_inflight.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut pending = s.pending.lock().unwrap();
+        pending.retain(|_, p| p.expires > now());
+        if pending.len() + current_inflight > 1024 {
+            return Err(Fault(429, "BUSY"));
+        }
     }
     let p = Pending {
         legal,
@@ -714,12 +846,23 @@ async fn login(State(s): State<Shared>, h: HeaderMap, Query(q): Query<Mode>,body
             value["nativeIdentityTransport"] = json!("tunnel");
         }
     }
-    let mut pending = s.pending.lock().unwrap();
-    pending.retain(|_, p| p.expires > now());
-    if pending.len() >= 1024 {
+    let inserted = {
+        let mut pending = s.pending.lock().unwrap();
+        pending.retain(|_, p| p.expires > now());
+        if pending.len() >= 1024 {
+            false
+        } else {
+            pending.insert(digest(handle.as_bytes()), p);
+            true
+        }
+    };
+    drop(inflight);
+    if !inserted {
+        if s.identity.is_some() {
+            let _ = s.retire(&handle).await;
+        }
         return Err(Fault(429, "BUSY"));
     }
-    pending.insert(digest(handle.as_bytes()), p);
     let mut r = Json(value).into_response();
     s.set(&mut r, "pending", &handle, 300);
     Ok(r)
@@ -784,18 +927,8 @@ async fn callback(
     ) {
         return Err(bad());
     }
-    let keys: JwkSet = s
-        .http
-        .get(&s.jwks)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let jwk = keys
-        .find(header.kid.as_deref().ok_or_else(bad)?)
-        .ok_or_else(bad)?;
-    let key = DecodingKey::from_jwk(jwk).map_err(|_| bad())?;
+    let jwk = s.fetch_jwk(header.kid.as_deref().ok_or_else(bad)?).await?;
+    let key = DecodingKey::from_jwk(&jwk).map_err(|_| bad())?;
     let mut validation = Validation::new(header.alg);
     validation.set_audience(&[&pending.client]);
     validation.set_issuer(&[&s.issuer]);
@@ -847,6 +980,7 @@ async fn callback(
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
+        ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
         interaction: cloud_consent::Interactive::create(
             &s,
@@ -861,7 +995,7 @@ async fn callback(
             .as_ref()
             .map(|_| visit::operation(s.instance, s.product, &pending.nonce, &code)),
         native_guard: guard.as_ref().map(|v| digest(v.as_bytes())),
-        subject,
+        subject: subject.clone(),
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
@@ -884,14 +1018,21 @@ async fn callback(
         header.set_sensitive(true);
         r.headers_mut().insert("x-hotel-visit", header);
     }
+    let budget = s.subject_budget(&subject);
     let mut sessions = s.sessions.lock().unwrap();
     sessions.retain(|_, p| p.expire());
-    if sessions.len() >= 10000 && pending.browser.is_none() {
-        return Err(Fault(429, "BUSY"));
+    if pending.browser.is_none() {
+        let per_subject = sessions
+            .values()
+            .filter(|b| b.active.as_ref().is_some_and(|a| a.auth.subject == subject))
+            .count();
+        if sessions.len() >= 10000 || per_subject >= MAX_SESSIONS_PER_SUBJECT {
+            return Err(Fault(429, "BUSY"));
+        }
     }
     let mut b = match pending.browser {
         Some(old) => sessions.remove(&old).ok_or(Fault(409, "ACCOUNT_CHANGED"))?,
-        None => Browser::new(pending.web),
+        None => Browser::new(pending.web, budget),
     };
     b.others.retain(|a| a.id != id);
     b.active = Some(Account {
@@ -1016,6 +1157,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             let mut probe=binding.clone();
             probe["delegationProbe"]["webUpload"]=json!(true);
             let response=s.rpc(&actor,"check",probe).await?;
+            still_active()?;
             if !response.status().is_success(){return Ok(response)}
             let bytes=axum::body::to_bytes(response.into_body(),16384).await.map_err(|_|Fault(502,"UPSTREAM_RESPONSE"))?;
             serde_json::from_slice(&bytes).map_err(|_|Fault(502,"UPSTREAM_RESPONSE"))?
@@ -1060,19 +1202,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         return listen::listen(s,id,actor).await
     }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
-    if matches!(cmd,"pushDevice"|"pushInbox"|"notifications"|"watchEditions") {
-        still_active()?;
-    }
-    if matches!(
-        cmd,
-        "privacyRead"
-            | "startPrivacyRun"
-            | "endPrivacyRun"
-            | "cancelPrivacy"
-            | "openCloudManage"
-            | "checkManagePrompt"
-    ) {
-        still_active()?;
+    still_active()?;
+    if matches!(cmd, "setLoginPolicy" | "legalPublish") && response.status().is_success() {
+        *s.info_cache.lock().await = None;
     }
     if local && matches!(cmd, "open" | "check" | "revoke" | "close" | "legalWithdraw") {
         let status = response.status();

@@ -105,7 +105,13 @@ pub(super) async fn start(s: &Shared) -> Option<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(p.bind)
         .await
         .expect("bind isolated Studio community");
-    let app = Router::new().fallback(forward).with_state(s.clone());
+    let app = Router::new()
+        .fallback(forward)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(25),
+        ))
+        .with_state(s.clone());
     let state = s.clone();
     Some(tokio::spawn(async move {
         let prune = async {
@@ -121,7 +127,7 @@ pub(super) async fn start(s: &Shared) -> Option<tokio::task::JoinHandle<()>> {
         };
         tokio::select! {
            _=prune=>{},
-           result=axum::serve(listener,app)=>result.expect("community transport")
+           _=crate::serve_listener(listener, app, 512, std::future::pending::<()>())=>{}
         }
     }))
 }

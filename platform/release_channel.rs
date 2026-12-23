@@ -56,6 +56,7 @@ where
     Some(json!({"ticket":key.to_string()}))
 }
 
+#[allow(dead_code)]
 pub fn upgrade(origin: String, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
     upgrade_with_guard(origin, h, ws, None)
 }
