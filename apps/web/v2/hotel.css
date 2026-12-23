@@ -251,6 +251,16 @@ body,
 .content > .stack {
   max-width: 1080px;
 }
+.content [role="tablist"] {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.content [role="tablist"] [role="tab"] {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .content .search {
   justify-content: space-between;
   display: grid;
@@ -446,6 +456,13 @@ body,
 .visitOptions p {
   font-size: var(--fontSizeBase300);
   color: var(--colorNeutralForeground2);
+}
+.visitGroup,
+.visitOption {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
 }
 .visitOption {
   display: flex;

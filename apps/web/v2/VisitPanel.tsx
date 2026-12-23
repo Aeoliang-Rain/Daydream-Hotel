@@ -335,8 +335,12 @@ export function VisitPanel({ account }: { account: Account }) {
       <output aria-live="polite" aria-label={`当前预设：${activePreset}`}>
         当前预设：<strong>{activePreset}</strong>
       </output>
-      <output aria-label={`本次登录期限：${expiryText}`}>本次登录期限：{expiryText}</output>
-      <output aria-label="本次登录的账号保留方式">保留方式：{retentionText}</output>
+      <fieldset className="visitGroup" aria-label={`本次登录期限：${expiryText}`}>
+        本次登录期限：{expiryText}
+      </fieldset>
+      <fieldset className="visitGroup" aria-label="本次登录的账号保留方式">
+        保留方式：{retentionText}
+      </fieldset>
       {choices &&
         (tool ? (
           <p>
@@ -346,7 +350,7 @@ export function VisitPanel({ account }: { account: Account }) {
           <p>当前未包含 AI。</p>
         ))}
 
-      <section className="stack" aria-label="云端逐项权限状态">
+      <fieldset className="stack visitGroup" aria-label="云端逐项权限状态">
         <strong>
           云端权限（酒店服务端鉴权 · {choices ? `已开启 ${cloudSet.size} 项` : "未核验"}）
         </strong>
@@ -354,15 +358,15 @@ export function VisitPanel({ account }: { account: Account }) {
           const enabled = cloudSet.has(cap);
           const state = !choices ? "未核验" : enabled ? "已开启" : "已关闭";
           return (
-            <output key={cap} className="visitOption" aria-label={`${label}：${state}`}>
+            <fieldset key={cap} className="visitOption" aria-label={`${label}：${state}`}>
               <span>{label}</span>
               <span>{state}</span>
-            </output>
+            </fieldset>
           );
         })}
-      </section>
+      </fieldset>
 
-      <section className="stack" aria-label="本机逐项权限状态">
+      <fieldset className="stack visitGroup" aria-label="本机逐项权限状态">
         <strong>
           本机权限（酒店本地后端鉴权 ·{" "}
           {!native ? "仅本机客户端" : choices ? `已开启 ${localSet.size} 项` : "未核验"}）
@@ -378,13 +382,13 @@ export function VisitPanel({ account }: { account: Account }) {
                   ? "已开启"
                   : "已关闭";
           return (
-            <output key={cap} className="visitOption" aria-label={`${label}：${state}`}>
+            <fieldset key={cap} className="visitOption" aria-label={`${label}：${state}`}>
               <span>{label}</span>
               <span>{state}</span>
-            </output>
+            </fieldset>
           );
         })}
-      </section>
+      </fieldset>
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
       {statusMsg && <output>{statusMsg}</output>}

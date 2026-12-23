@@ -88,16 +88,16 @@
   padding: var(--spacingHorizontalS);
 }
 .fui-Button.dh-danger {
-  background-color: var(--colorPaletteRedBackground3);
-  color: var(--colorNeutralForegroundOnBrand);
+  background-color: var(--colorStatusDangerBackground3);
+  color: var(--colorNeutralForegroundStaticInverted);
 }
 .fui-Button.dh-danger:hover {
   background-color: var(--colorStatusDangerBackground3Hover);
-  color: var(--colorNeutralForegroundOnBrand);
+  color: var(--colorNeutralForegroundStaticInverted);
 }
 .fui-Button.dh-danger:active {
   background-color: var(--colorStatusDangerBackground3Pressed);
-  color: var(--colorNeutralForegroundOnBrand);
+  color: var(--colorNeutralForegroundStaticInverted);
 }
 
 .dh-inset-head {

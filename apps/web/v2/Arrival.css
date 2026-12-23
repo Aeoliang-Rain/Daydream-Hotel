@@ -40,10 +40,12 @@
   min-height: 44px;
   white-space: normal;
 }
-.sky .entry > .row:last-child:has(.fui-Select) {
-  justify-content: space-between;
+.sky .entry > :last-child:has(.fui-Select) {
   padding-top: 16px;
   border-top: 1px solid var(--colorNeutralStroke2);
+}
+.sky .entry > :last-child:has(.fui-Select) > .row {
+  justify-content: space-between;
 }
 .sky .entry :is(.fui-Field, .fui-Input, .fui-Textarea, .fui-Select, .fui-Button) {
   min-width: 0;
@@ -111,9 +113,11 @@
   .sky .entry .brand {
     margin-bottom: 0;
   }
-  .sky .entry > .row:last-child:has(.fui-Select) {
-    gap: 4px;
+  .sky .entry > :last-child:has(.fui-Select) {
     padding-top: 10px;
+  }
+  .sky .entry > :last-child:has(.fui-Select) > .row {
+    gap: 4px;
   }
 }
 @media (max-height: 520px) {
