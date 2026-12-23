@@ -294,10 +294,16 @@ ${site}
       assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576))).status, 403);
       assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576 + 1))).status, 413);
     }
-    // Same-port allow, forged port 421, and malformed port 400 on default gateway template
+    // Same-port allow, bare-Host/forged port 421, and malformed port 400 on default gateway template
     assert.equal((await sendRawHost(port, "/account", `127.0.0.1:${port}`)).status, 200);
     assert.equal((await sendRawHost(port, "/account", `unit.invalid:${port}`)).status, 200);
     for (const forged of [
+      "unit.invalid",
+      "127.0.0.1",
+      "auth.unit.invalid",
+      "git.unit.invalid",
+      "unit.invalid:80",
+      "unit.invalid:443",
       "unit.invalid:65534",
       "127.0.0.1:65534",
       "auth.unit.invalid:65534",
@@ -359,16 +365,19 @@ ${site}
     assert.match(mappedSite, /set \$daydream_allowed_port 443;/);
     assert.match(mappedSite, /set \$daydream_allowed_port 9443;/);
     await withLiveNginx(mappedSite, mappedPort, async () => {
-      // App (:8443)
+      // App (:8443 — bare Host implies 443 and must be rejected with 421)
       assert.equal((await sendRawHost(mappedPort, "/account", "unit.invalid:8443")).status, 200);
-      assert.equal(
-        (await sendRawHost(mappedPort, "/account", `unit.invalid:${mappedPort}`)).status,
-        421,
-      );
-      assert.equal((await sendRawHost(mappedPort, "/account", "unit.invalid:65534")).status, 421);
+      for (const rejected of [
+        "unit.invalid",
+        "unit.invalid:80",
+        "unit.invalid:443",
+        `unit.invalid:${mappedPort}`,
+        "unit.invalid:65534",
+      ])
+        assert.equal((await sendRawHost(mappedPort, "/account", rejected)).status, 421, rejected);
       for (const bad of ["unit.invalid:0", "unit.invalid:99999", "unit.invalid:abc"])
         assert.equal((await sendRawHost(mappedPort, "/account", bad)).status, 400, bad);
-      // Auth (:443 upstream TLS termination: both bare host and explicit :443 allowed)
+      // Auth (:443 upstream TLS termination: both bare host and explicit :443 allowed; :80 rejected)
       assert.equal(
         (await sendRawHost(mappedPort, "/api/v1/port-probe", "auth.unit.invalid")).status,
         200,
@@ -378,31 +387,36 @@ ${site}
         200,
       );
       assert.equal(gwAuthLog.at(-1).headers.host, "auth.unit.invalid:443");
-      assert.equal(
-        (await sendRawHost(mappedPort, "/api/v1/port-probe", `auth.unit.invalid:${mappedPort}`))
-          .status,
-        421,
-      );
-      assert.equal(
-        (await sendRawHost(mappedPort, "/api/v1/port-probe", "auth.unit.invalid:65534")).status,
-        421,
-      );
+      for (const rejected of [
+        "auth.unit.invalid:80",
+        `auth.unit.invalid:${mappedPort}`,
+        "auth.unit.invalid:65534",
+      ])
+        assert.equal(
+          (await sendRawHost(mappedPort, "/api/v1/port-probe", rejected)).status,
+          421,
+          rejected,
+        );
       for (const bad of ["auth.unit.invalid:0", "auth.unit.invalid:99999", "auth.unit.invalid:abc"])
         assert.equal((await sendRawHost(mappedPort, "/api/v1/port-probe", bad)).status, 400, bad);
-      // Git (:9443 independent override)
+      // Git (:9443 independent override — bare Host, :80, :443, :8443 all rejected)
       assert.equal(
         (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:9443")).status,
         200,
       );
       assert.equal(gwGitLog.at(-1).headers.host, "git.unit.invalid:9443");
-      assert.equal(
-        (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:8443")).status,
-        421,
-      );
-      assert.equal(
-        (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:65534")).status,
-        421,
-      );
+      for (const rejected of [
+        "git.unit.invalid",
+        "git.unit.invalid:80",
+        "git.unit.invalid:443",
+        "git.unit.invalid:8443",
+        "git.unit.invalid:65534",
+      ])
+        assert.equal(
+          (await sendRawHost(mappedPort, "/api/v1/port-probe", rejected)).status,
+          421,
+          rejected,
+        );
       for (const bad of ["git.unit.invalid:0", "git.unit.invalid:99999", "git.unit.invalid:abc"])
         assert.equal((await sendRawHost(mappedPort, "/api/v1/port-probe", bad)).status, 400, bad);
     });
@@ -897,7 +911,14 @@ ${singleSite}
       ).status,
       200,
     );
-    for (const forged of ["hotel.example.test:65534", "127.0.0.1:65534"]) {
+    for (const forged of [
+      "hotel.example.test",
+      "127.0.0.1",
+      "hotel.example.test:80",
+      "hotel.example.test:443",
+      "hotel.example.test:65534",
+      "127.0.0.1:65534",
+    ]) {
       assert.equal(
         (
           await sendRawHost(singlePort, "/api/v1/port-probe", forged, {
@@ -954,25 +975,22 @@ ${singleSite}
         200,
       );
       assert.equal(authLog.at(-1).headers.host, "hotel.example.test:8443");
-      assert.equal(
-        (
-          await sendRawHost(
-            mappedSinglePort,
-            "/api/v1/port-probe",
-            `hotel.example.test:${mappedSinglePort}`,
-            { "X-Gateway-Route": "platform" },
-          )
-        ).status,
-        421,
-      );
-      assert.equal(
-        (
-          await sendRawHost(mappedSinglePort, "/api/v1/port-probe", "hotel.example.test:65534", {
-            "X-Gateway-Route": "platform",
-          })
-        ).status,
-        421,
-      );
+      for (const rejected of [
+        "hotel.example.test",
+        "hotel.example.test:80",
+        "hotel.example.test:443",
+        `hotel.example.test:${mappedSinglePort}`,
+        "hotel.example.test:65534",
+      ])
+        assert.equal(
+          (
+            await sendRawHost(mappedSinglePort, "/api/v1/port-probe", rejected, {
+              "X-Gateway-Route": "platform",
+            })
+          ).status,
+          421,
+          rejected,
+        );
       for (const bad of [
         "hotel.example.test:0",
         "hotel.example.test:99999",
@@ -1013,25 +1031,20 @@ ${singleSite}
         ).status,
         200,
       );
-      assert.equal(
-        (
-          await sendRawHost(
-            mappedTlsPort,
-            "/api/v1/port-probe",
-            `hotel.example.test:${mappedTlsPort}`,
-            { "X-Gateway-Route": "platform" },
-          )
-        ).status,
-        421,
-      );
-      assert.equal(
-        (
-          await sendRawHost(mappedTlsPort, "/api/v1/port-probe", "hotel.example.test:65534", {
-            "X-Gateway-Route": "platform",
-          })
-        ).status,
-        421,
-      );
+      for (const rejected of [
+        "hotel.example.test:80",
+        `hotel.example.test:${mappedTlsPort}`,
+        "hotel.example.test:65534",
+      ])
+        assert.equal(
+          (
+            await sendRawHost(mappedTlsPort, "/api/v1/port-probe", rejected, {
+              "X-Gateway-Route": "platform",
+            })
+          ).status,
+          421,
+          rejected,
+        );
       for (const bad of [
         "hotel.example.test:0",
         "hotel.example.test:99999",

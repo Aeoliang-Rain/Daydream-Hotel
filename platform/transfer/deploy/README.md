@@ -53,7 +53,7 @@ openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'
 - **`HOTEL_SYNC_KEY`（云端隐私自动同步主封装密钥）**：
   - **格式**：32 字节密码学随机数，无填充 Base64URL 编码，仅注入 `hotel` 进程。
   - **严格隔离**：必须独立于 `HOTEL_VISIT_KEY`、`HOTEL_DATA_KEY`、产品 RPC 密钥（`KEY_TRAVELER` / `KEY_STUDIO` / `KEY_ADMIN`）、`IDENTITY_KEY_*`、TLS 密钥、数据库口令及包签名密钥。`hotel` 启动时校验格式及分离约束：若编码错误、长度不足/超出 32 字节，或与 `HOTEL_VISIT_KEY` 相同，进程直接拒绝启动（`SYNC_KEY_INVALID`）。
-  - **禁止泄露与排除备份**：严禁下发给 `identity`、产品客户端后端、构建/编译服务、原生客户端或浏览器，亦严禁写入备份或迁移清单（`hotel-transfer` 的 `keys/` 不含 `HOTEL_SYNC_KEY`；异机接管在目标机重新生成）。
+  - **禁止泄露与排除备份**：严禁下发给 `identity`、产品客户端后端、构建/编译服务、原生客户端或浏览器，亦严禁写入备份或迁移清单（`hotel-transfer` 的 `keys/` 不含 `HOTEL_SYNC_KEY`；异机接管在目标机重新生成，并在启动目标机 `hotel` 前对恢复后的目标库执行 `UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;`，以免读取源机密钥封装的活动行时报错 `SYNC_KEY_CORRUPT`）。
   - **缺失行为**：未设置或为空时，`hotel` 仍可启动且不会回退复用 `HOTEL_VISIT_KEY`，但自动同步功能不可用——云端隐私授权不再签发对象同步密钥，`syncPull` 返回 `409 SYNC_KEY_UNAVAILABLE`，主密钥读取返回 `503 SYNC_KEY_UNCONFIGURED`。新部署实例应在首次启动前填入该密钥，避免开箱后自动同步静默失效。
   - **轮换步骤**：在维护窗口停止 `hotel`；在酒店库撤销现有活动封装行（`UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;`）；将 `/etc/daydream/hotel.env` 中的 `HOTEL_SYNC_KEY` 替换为全新生成的 32 字节独立无填充 Base64URL 密钥；启动 `hotel` 并核查 `/ready`。切勿在未撤销旧活动记录前直接换钥，否则读取旧封装密钥会返回 `SYNC_KEY_CORRUPT`。
 - **`HOTEL_VISIT_KEY`**：同样为独立 32 字节无填充 Base64URL 密钥，仅注入 `hotel` 与 `identity` 两端，不进备份清单，详见 `identity.md`。

@@ -63,7 +63,7 @@ Windows 与 Android 客户端在新的交互登录完成并核对旅者身份后
   - `python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode())'`
   - `openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'`
 - **密钥分离与启动校验**：每家酒店独立生成，严禁与 `HOTEL_VISIT_KEY`、`HOTEL_DATA_KEY`、产品 RPC 密钥（`KEY_TRAVELER` / `KEY_STUDIO` / `KEY_ADMIN`）、`IDENTITY_KEY_*`、TLS 密钥、数据库口令或包签名密钥共用。`hotel` 启动时校验该变量：若编码非法、解码长度不是 32 字节，或与 `HOTEL_VISIT_KEY` 相同（含原始串或解码后 32 字节相同），服务会直接拒绝启动（`SYNC_KEY_INVALID`）。
-- **存放与备份排除**：仅通过服务管理器的私有凭据存储或 `0600` 受保护环境文件注入 `hotel` 进程；严禁下发到 `identity`、产品客户端后端、梦境构建/编译进程、原生客户端、浏览器、命令行参数、日志、代码仓库或任何备份/迁移清单（`hotel-transfer` 的 `keys/` 不包含 `HOTEL_SYNC_KEY`，异机接管目标机应独立生成新密钥）。
+- **存放与备份排除**：仅通过服务管理器的私有凭据存储或 `0600` 受保护环境文件注入 `hotel` 进程；严禁下发到 `identity`、产品客户端后端、梦境构建/编译进程、原生客户端、浏览器、命令行参数、日志、代码仓库或任何备份/迁移清单（`hotel-transfer` 的 `keys/` 不包含 `HOTEL_SYNC_KEY`；异机接管在目标机生成新密钥，且须在首次启动目标机 `hotel` 前对恢复后的目标库执行 `UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;`，清理源机主密钥封装的活动记录，避免首次同步触发 `SYNC_KEY_CORRUPT`）。
 - **缺失行为**：未设置或留空时，`hotel` 不会回退到 `HOTEL_VISIT_KEY`，服务仍可启动且普通登录与非同步读写可用，但自动同步静默不可用——云端隐私授权后不签发对象同步密钥，`syncPull` 返回 `SYNC_KEY_UNAVAILABLE`（HTTP 409），主同步密钥读取返回 `SYNC_KEY_UNCONFIGURED`（HTTP 503）。新部署实例务必在首次启动前配置 `HOTEL_SYNC_KEY`。
 - **轮换策略**：单个对象的临时同步密钥会在旅者退出、撤回隐私授权、结束会话或卸载梦境时自动轮换或撤销。计划轮换主密钥 `HOTEL_SYNC_KEY` 时，先在维护窗口停止 `hotel`（或暂停同步写入），在酒店库执行 `UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;` 撤销旧主密钥封装的活动记录，再于服务管理器替换为全新 32 字节独立随机值并重启 `hotel`。旅者下次经隐私授权同步时会自动按新主密钥签发新一代对象密钥。切勿未撤销旧活动记录直接更换 `HOTEL_SYNC_KEY`，否则旧密文解封会返回 `SYNC_KEY_CORRUPT`。
 

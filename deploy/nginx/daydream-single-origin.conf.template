@@ -134,7 +134,7 @@ server {
     if ($daydream_host_name_ok = "") { return 421; }
     set $daydream_allowed_port @@PUBLIC_PORT@@;
     set $daydream_effective_port $daydream_host_port;
-    if ($daydream_effective_port = "") { set $daydream_effective_port $daydream_allowed_port; }
+    if ($daydream_effective_port = "") { set $daydream_effective_port "443"; }
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
     proxy_http_version 1.1;
     proxy_read_timeout 90s;

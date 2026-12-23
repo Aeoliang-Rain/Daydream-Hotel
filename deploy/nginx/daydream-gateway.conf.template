@@ -59,7 +59,7 @@ server {
     if ($daydream_app_host_ok = "") { return 421; }
     set $daydream_allowed_port @@APP_PUBLIC_PORT@@;
     set $daydream_effective_port $daydream_host_port;
-    if ($daydream_effective_port = "") { set $daydream_effective_port $daydream_allowed_port; }
+    if ($daydream_effective_port = "") { set $daydream_effective_port "443"; }
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
     root "@@WEB@@";
     location / {
@@ -230,7 +230,7 @@ server {
     if ($daydream_auth_host_ok = "") { return 421; }
     set $daydream_allowed_port @@AUTH_PUBLIC_PORT@@;
     set $daydream_effective_port $daydream_host_port;
-    if ($daydream_effective_port = "") { set $daydream_effective_port $daydream_allowed_port; }
+    if ($daydream_effective_port = "") { set $daydream_effective_port "443"; }
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
     add_header Content-Security-Policy $daydream_upstream_csp_fallback always;
     add_header X-Content-Type-Options nosniff always;
@@ -265,7 +265,7 @@ server {
     if ($daydream_git_host_ok = "") { return 421; }
     set $daydream_allowed_port @@GIT_PUBLIC_PORT@@;
     set $daydream_effective_port $daydream_host_port;
-    if ($daydream_effective_port = "") { set $daydream_effective_port $daydream_allowed_port; }
+    if ($daydream_effective_port = "") { set $daydream_effective_port "443"; }
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
     add_header Content-Security-Policy $daydream_upstream_csp_fallback always;
     add_header X-Content-Type-Options nosniff always;
