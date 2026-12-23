@@ -60,7 +60,7 @@ export default defineConfig(({ command }) => ({
         if (product !== "studio" && source === "./StudioView") return "\0stub:StudioView";
         if (product !== "traveler" && source === "./TravelerView") return "\0stub:TravelerView";
         if (product !== "admin" && source === "./AdminView") return "\0stub:AdminView";
-        if (product !== "admin" && source === "./LegalEditor") return "\0stub:LegalEditor";
+        if (product === "traveler" && source === "./LegalEditor") return "\0stub:LegalEditor";
         if (product !== "admin" && source === "./TransferPanel") return "\0stub:TransferPanel";
         if (product !== "traveler" && source === "./AutomationPanel")
           return "\0stub:AutomationPanel";
