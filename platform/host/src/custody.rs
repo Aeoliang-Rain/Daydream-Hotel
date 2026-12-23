@@ -358,7 +358,7 @@ where
     result.map_err(|_| ())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "android", target_arch = "x86_64")))]
 fn local(
     root: &Path,
     label: &str,
@@ -370,7 +370,7 @@ fn local(
     local_at(root, label, instance, user, v, now_unix, crypt)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "android", target_arch = "x86_64")))]
 fn local_at<F>(
     root: &Path,
     label: &str,

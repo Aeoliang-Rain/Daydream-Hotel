@@ -1157,6 +1157,7 @@ async fn login(
     {
         return Err(upstream());
     }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut channel = if tunnel {
         Some(BrowserChannel::new(&url).ok_or_else(upstream)?)
     } else {

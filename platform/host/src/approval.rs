@@ -163,6 +163,7 @@ pub(super) async fn present(
         return Err(invalid());
     }
     let internal = account.login.internal;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut channel = if internal && account.login.tunnel {
         Some(BrowserChannel::new_single_stream(&url).ok_or_else(invalid)?)
     } else {

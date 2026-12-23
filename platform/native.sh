@@ -34,8 +34,11 @@ case "$target" in
     ;;
   *) exit 2;;
 esac
-for product in "${products[@]}"; do
-  for channel in stable preview; do
+for channel in stable preview; do
+  if [[ "$target" == windows && "$channel" == preview && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
+    cargo build --manifest-path platform/host/Cargo.toml --locked --offline --release --bin daydream --features loopback-test-ca
+  fi
+  for product in "${products[@]}"; do
     version=0.3.1
     if [[ "$channel" == preview ]]; then version=0.3.1-preview; fi
     VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
