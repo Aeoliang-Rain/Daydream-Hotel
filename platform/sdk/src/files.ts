@@ -37,26 +37,49 @@ export interface UploadOptions {
   ) => Promise<void>;
 }
 const size = 524288;
-const sha = async (buf: ArrayBuffer) =>
-  Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", buf)), (n) =>
-    n.toString(16).padStart(2, "0"),
+const UPLOAD_CONCURRENCY = 4;
+const STREAM_PREFETCH = 2;
+const MAX_CACHED_PARTS = 64; // 32 MiB bounded cache eliminates double Blob read for normal attachments
+
+type NativeBase64Bytes = Uint8Array & { toBase64?: () => string };
+type NativeBase64Ctor = typeof Uint8Array & {
+  fromBase64?: (value: string) => Uint8Array<ArrayBuffer>;
+};
+
+const sha = async (buf: ArrayBuffer | Uint8Array<ArrayBuffer>) =>
+  Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", buf instanceof Uint8Array ? buf : new Uint8Array(buf)),
+    ),
+    (n) => n.toString(16).padStart(2, "0"),
   ).join("");
-const manifest = (hashes: string[]) => sha(new TextEncoder().encode(hashes.join("\n")).buffer);
-function encode(buf: ArrayBuffer) {
-  const bytes = new Uint8Array(buf);
+const manifest = (hashes: string[]) => sha(new TextEncoder().encode(hashes.join("\n")));
+function encode(buf: ArrayBuffer | Uint8Array) {
+  const bytes = (buf instanceof Uint8Array ? buf : new Uint8Array(buf)) as NativeBase64Bytes;
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
   let text = "";
   for (let i = 0; i < bytes.length; i += 8192)
     text += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return btoa(text);
 }
-type Reply = { sha256: string; data: string; checksum: string; bytes: number; kind: string };
-type Transfer = { id: string; committed: boolean; received: number[] };
-async function unpack(reply: Reply) {
-  const raw = atob(reply.data);
+function decodeBase64(data: string): Uint8Array<ArrayBuffer> {
+  const ctor = Uint8Array as NativeBase64Ctor;
+  if (typeof ctor.fromBase64 === "function") return ctor.fromBase64(data);
+  const raw = atob(data);
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  if (bytes.length > size || (await sha(bytes.buffer)) !== reply.sha256)
+  return bytes;
+}
+type Reply = { sha256: string; data: string; checksum: string; bytes: number; kind: string };
+type Transfer = { id: string; committed: boolean; received: number[] };
+async function unpack(reply: Reply): Promise<Uint8Array<ArrayBuffer>> {
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = decodeBase64(reply.data);
+  } catch {
     throw Error("FILE_CORRUPT");
+  }
+  if (bytes.length > size || (await sha(bytes)) !== reply.sha256) throw Error("FILE_CORRUPT");
   return bytes;
 }
 export function attachments(b: Pick<Bridge, "request">) {
@@ -79,11 +102,15 @@ export function attachments(b: Pick<Bridge, "request">) {
       ].includes(source.type)
         ? source.type
         : "application/octet-stream";
-      const hashes: string[] = [];
+      const totalParts = Math.ceil(source.size / size);
+      const hashes: string[] = new Array(totalParts);
+      const cached: (ArrayBuffer | undefined)[] = new Array(Math.min(totalParts, MAX_CACHED_PARTS));
       const slice = (part: number) => source.slice(part * size, part * size + size).arrayBuffer();
-      for (let part = 0; part * size < source.size; part++) {
+      for (let part = 0; part < totalParts; part++) {
         signal?.throwIfAborted();
-        hashes.push(await sha(await slice(part)));
+        const buf = await slice(part);
+        hashes[part] = await sha(buf);
+        if (part < cached.length) cached[part] = buf;
       }
       signal?.throwIfAborted();
       const descriptor = Object.freeze({
@@ -101,18 +128,47 @@ export function attachments(b: Pick<Bridge, "request">) {
       const id = first.id;
       if (!first.committed) {
         const received = new Set(first.received);
-        for (const [part, sha256] of hashes.entries()) {
-          signal?.throwIfAborted();
-          if (!received.has(part))
+        let doneBytes = 0;
+        const pending: number[] = [];
+        for (let part = 0; part < totalParts; part++) {
+          const partSize = Math.min(size, source.size - part * size);
+          if (received.has(part)) {
+            if (part < cached.length) cached[part] = undefined;
+            doneBytes += partSize;
+            onProgress?.(doneBytes, source.size);
+          } else {
+            pending.push(part);
+          }
+        }
+        let cursor = 0;
+        let failed: unknown;
+        const workerCount = Math.min(UPLOAD_CONCURRENCY, pending.length);
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (failed === undefined) {
+            signal?.throwIfAborted();
+            const index = cursor++;
+            const part = pending[index];
+            if (part === undefined) return;
+            const buf = part < cached.length ? cached[part] : undefined;
+            if (part < cached.length) cached[part] = undefined;
+            const payload = buf ?? (await slice(part));
+            signal?.throwIfAborted();
             await b.request("filePart", {
               request,
               id,
               part,
-              sha256,
-              data: encode(await slice(part)),
+              sha256: hashes[part]!,
+              data: encode(payload),
             });
-          onProgress?.(Math.min((part + 1) * size, source.size), source.size);
+            doneBytes = Math.min(source.size, doneBytes + payload.byteLength);
+            onProgress?.(doneBytes, source.size);
+          }
+        });
+        const settled = await Promise.allSettled(workers);
+        for (const outcome of settled) {
+          if (outcome.status === "rejected" && failed === undefined) failed = outcome.reason;
         }
+        if (failed !== undefined) throw failed;
         signal?.throwIfAborted();
         await b.request("fileCommit", { request, id });
       }
@@ -125,30 +181,53 @@ export function attachments(b: Pick<Bridge, "request">) {
     },
     async *stream(id: string, signal?: AbortSignal) {
       const hashes: string[] = [];
-      let total = 0;
-      let checksum = "";
-      for (let part = 0; ; part++) {
-        signal?.throwIfAborted();
-        const reply = await b.request<Reply>("fileRead", { id, part });
-        if (!part) {
-          total = reply.bytes;
-          checksum = reply.checksum;
+      const prefetched = new Map<number, Promise<Reply>>();
+      const schedule = (part: number) => {
+        if (!prefetched.has(part)) {
+          const p = b.request<Reply>("fileRead", { id, part });
+          // Prevent unhandled rejections if the consumer aborts or an earlier chunk fails.
+          p.catch(() => {});
+          prefetched.set(part, p);
         }
-        const bytes = await unpack(reply);
-        if (
-          !Number.isSafeInteger(total) ||
-          total < 1 ||
-          total > 1073741824 ||
-          reply.checksum !== checksum ||
-          reply.bytes !== total ||
-          bytes.length !== Math.min(total - part * size, size)
-        )
-          throw Error("FILE_CORRUPT");
-        hashes.push(reply.sha256);
-        const end = (part + 1) * size >= total;
-        if (end && (await manifest(hashes)) !== checksum) throw Error("FILE_CORRUPT");
-        yield bytes;
-        if (end) break;
+      };
+      let total = 0;
+      let totalParts = 0;
+      let checksum = "";
+      try {
+        for (let part = 0; ; part++) {
+          signal?.throwIfAborted();
+          const reply = prefetched.has(part)
+            ? await prefetched.get(part)!
+            : await b.request<Reply>("fileRead", { id, part });
+          prefetched.delete(part);
+          if (!part) {
+            total = reply.bytes;
+            checksum = reply.checksum;
+          }
+          const bytes = await unpack(reply);
+          if (
+            !Number.isSafeInteger(total) ||
+            total < 1 ||
+            total > 1073741824 ||
+            reply.checksum !== checksum ||
+            reply.bytes !== total ||
+            bytes.length !== Math.min(total - part * size, size)
+          )
+            throw Error("FILE_CORRUPT");
+          if (!part) totalParts = Math.ceil(total / size);
+          hashes.push(reply.sha256);
+          const end = (part + 1) * size >= total;
+          if (end && (await manifest(hashes)) !== checksum) throw Error("FILE_CORRUPT");
+          if (!end && !signal?.aborted) {
+            for (let ahead = 1; ahead <= STREAM_PREFETCH && part + ahead < totalParts; ahead++) {
+              schedule(part + ahead);
+            }
+          }
+          yield bytes;
+          if (end) break;
+        }
+      } finally {
+        prefetched.clear();
       }
     },
   };

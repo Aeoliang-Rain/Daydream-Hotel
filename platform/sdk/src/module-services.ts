@@ -10,15 +10,17 @@ export type ModuleService = {
 
 // The same permissions must still be satisfied by the parent frontend.
 // Do not infer approval from a valid declaration.
-function supported(p: Program, rule: ModuleService) {
+function supported(p: Program, moduleId: string, rule: ModuleService) {
   const { source, operation: name, scope } = rule;
   const front = p.layers[source];
   if (front?.role !== "frontend") return false;
-  const localSecure = Object.entries(front.requires).find(([id, iface]) => {
-    const layer = p.layers[id];
-    return layer?.role === "local" && layer.interface === iface && layer.secure?.length;
-  });
-  const secureFlags = localSecure ? p.layers[localSecure[0]]?.secure : undefined;
+  const localLayer = p.layers[moduleId];
+  const secureFlags =
+    localLayer?.role === "local" &&
+    front.requires[moduleId] === localLayer.interface &&
+    localLayer.secure?.length
+      ? localLayer.secure
+      : undefined;
   switch (name) {
     case "net.request":
     case "net.status":
@@ -126,7 +128,7 @@ export function validModuleServices(p: Program) {
         [...purpose].length > 160 ||
         /[\p{Cc}\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(purpose) ||
         !/^[a-zA-Z0-9._-]{0,96}$/.test(scope) ||
-        !supported(p, rule) ||
+        !supported(p, id, rule) ||
         !front?.allow?.includes(action) ||
         front.requires[id] !== layer.interface ||
         !p.actions.some(

@@ -21,6 +21,124 @@
         "type": "http",
         "scheme": "bearer"
       }
+    },
+    "schemas": {
+      "ObjectSelection": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": { "type": "string", "format": "uuid" },
+              "mode": { "const": "get" }
+            },
+            "required": ["resource", "object", "mode"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": { "type": "string", "format": "uuid" },
+              "mode": { "const": "preview" }
+            },
+            "required": ["resource", "object", "mode"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": { "type": "string", "format": "uuid" },
+              "mode": { "const": "search" },
+              "query": { "type": "string", "minLength": 1, "maxLength": 128 }
+            },
+            "required": ["resource", "object", "mode", "query"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": { "type": "string", "format": "uuid" },
+              "mode": { "const": "changed" },
+              "revision": { "type": "string", "format": "uuid" }
+            },
+            "required": ["resource", "object", "mode", "revision"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+              },
+              "mode": { "const": "get" },
+              "cloud": { "const": true }
+            },
+            "required": ["resource", "object", "mode", "cloud"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+              },
+              "mode": { "const": "preview" },
+              "cloud": { "const": true }
+            },
+            "required": ["resource", "object", "mode", "cloud"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+              },
+              "mode": { "const": "search" },
+              "query": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "cloud": { "const": true }
+            },
+            "required": ["resource", "object", "mode", "query", "cloud"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "resource": { "type": "string", "minLength": 1 },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": "^[^@\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+                "description": "Exact authorized cloud key, at most 96 UTF-8 bytes."
+              },
+              "mode": { "const": "changed" },
+              "revision": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "cloud": { "const": true }
+            },
+            "required": ["resource", "object", "mode", "revision", "cloud"],
+            "additionalProperties": false
+          }
+        ]
+      }
     }
   },
   "paths": {
@@ -307,7 +425,7 @@
                         "const": "invoke"
                       },
                       "kind": {
-                        "enum": ["open", "read", "control", "visual", "point"]
+                        "enum": ["requestMicrophone", "open", "read", "control", "visual", "point"]
                       },
                       "request": {
                         "type": "string",
@@ -405,8 +523,21 @@
                         "views": {
                           "type": "array",
                           "items": {
-                            "enum": ["open", "read", "control", "visual", "point"]
+                            "enum": [
+                              "requestMicrophone",
+                              "open",
+                              "read",
+                              "control",
+                              "visual",
+                              "point"
+                            ]
                           }
+                        },
+                        "object": {
+                          "oneOf": [
+                            { "type": "null" },
+                            { "$ref": "#/components/schemas/ObjectSelection" }
+                          ]
                         },
                         "viewsPaused": {
                           "type": "boolean"
@@ -487,6 +618,125 @@
           "502": {
             "description": "Upstream unavailable"
           }
+        }
+      }
+    },
+    "/agent/v1/studio-build": {
+      "post": {
+        "operationId": "studioBuildRequest",
+        "summary": "Windows Studio local Rust build automation",
+        "description": "Only pair omits Authorization. Each explicit approval is bound to one exact source bundle and expires after a single compile.",
+        "security": [
+          {},
+          {
+            "runtime": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": { "const": "pair" },
+                      "caller": {
+                        "type": "string",
+                        "maxLength": 56,
+                        "minLength": 1
+                      }
+                    },
+                    "required": ["op", "caller"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": { "const": "compile" },
+                      "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 786432
+                      },
+                      "trial": {
+                        "type": "object",
+                        "properties": {
+                          "name": { "type": "string", "minLength": 1 },
+                          "input": { "type": "object" },
+                          "state": {}
+                        },
+                        "required": ["name", "input"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["op", "source"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": { "const": "revoke" }
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "pairing": { "type": "string", "format": "uuid" },
+                        "credential": {
+                          "type": "string",
+                          "writeOnly": false,
+                          "pattern": "^dhr1_[A-Za-z0-9_-]{43}$"
+                        },
+                        "expiresIn": { "type": "integer" }
+                      },
+                      "required": ["pairing", "credential", "expiresIn"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "package": { "type": "string" },
+                        "source": { "type": "string" },
+                        "trial": {}
+                      },
+                      "required": ["package", "source", "trial"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": { "const": true }
+                      },
+                      "required": ["ok"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid input" },
+          "401": { "description": "Session ended" },
+          "403": { "description": "No live grant or policy denial" },
+          "422": { "description": "Compilation or trial failed" },
+          "429": { "description": "Compiler busy or rate limit reached" },
+          "502": { "description": "Upstream unavailable" }
         }
       }
     }

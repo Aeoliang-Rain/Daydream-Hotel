@@ -142,6 +142,7 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
       userId: account.id,
       dreamId: identity.dream,
       resourceId: resource.id,
+      location: resource.location,
       keyVersion: 1,
     };
   }
@@ -149,27 +150,32 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
     if (resource.encryption !== "server_password_wrapped") return text;
     const pwScope = passwordScope(resource);
     const plainBytes = new TextEncoder().encode(text);
-    if (host.nativePasswordPrompt) {
-      const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayloadPrompt", {
-        deviceId: here.device.deviceId,
-        location: resource.location,
-        scope: pwScope,
-        plaintextB64: bytesToBase64(plainBytes),
-      });
-      return JSON.stringify(sealed);
-    }
-    if (!host.passwordPrompt) throw Error("PASSWORD_PROMPT_REQUIRED");
-    const secret = await host.passwordPrompt("create", resource);
-    if (!secret || secret.length === 0) throw Error("PASSWORD_CANCELLED");
     try {
-      const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayload", {
-        scope: pwScope,
-        password: secret,
-        plaintext: plainBytes,
-      });
-      return JSON.stringify(sealed);
+      if (host.nativePasswordPrompt) {
+        const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayloadPrompt", {
+          deviceId: here.device.deviceId,
+          location: resource.location,
+          scope: pwScope,
+          plaintextB64: bytesToBase64(plainBytes),
+        });
+        return JSON.stringify(sealed);
+      }
+      if (!host.passwordPrompt) throw Error("PASSWORD_PROMPT_REQUIRED");
+      const secret = await host.passwordPrompt("create", resource);
+      if (!secret || secret.length === 0) throw Error("PASSWORD_CANCELLED");
+      try {
+        const sealed = await device<PasswordSealedEnvelope>(here, "passwordSealPayload", {
+          deviceId: here.device.deviceId,
+          scope: pwScope,
+          password: secret,
+          plaintext: plainBytes,
+        });
+        return JSON.stringify(sealed);
+      } finally {
+        secret.fill(0);
+      }
     } finally {
-      secret.fill(0);
+      plainBytes.fill(0);
     }
   }
   async function unwrapPasswordPayload(here: Handle, resource: Resource, text: string) {
@@ -197,11 +203,20 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
     if (!secret || secret.length === 0) throw Error("PASSWORD_CANCELLED");
     try {
       const raw = await device<Uint8Array>(here, "passwordOpenPayload", {
+        deviceId: here.device.deviceId,
         scope: pwScope,
         password: secret,
         sealed: parsed,
       });
-      return new TextDecoder().decode(raw);
+      try {
+        return new TextDecoder().decode(raw);
+      } finally {
+        if (
+          raw instanceof Uint8Array ||
+          (ArrayBuffer.isView(raw) && Object.prototype.toString.call(raw) === "[object Uint8Array]")
+        )
+          raw.fill(0);
+      }
     } finally {
       secret.fill(0);
     }

@@ -33,4 +33,6 @@ export { net } from "./network.js";
 export { notifications } from "./push.js";
 export { dreamMembers, type DreamMember, type MemberPage } from "./members.js";
 export { recordCache, type CachedEntry } from "./record-cache.js";
+export { mls } from "./mls-guest.js";
+export { sync } from "./sync-guest.js";
 export { peers } from "./peer.js";

@@ -5,7 +5,9 @@ export {
   type MlsCommit,
   type MlsCommitBundle,
   type MlsCommitDriver,
+  type MlsCommitPage,
   type MlsEpochConflict,
+  type MlsGroupStatus,
   type MlsGroupSummary,
   type MlsHistoryMode,
   type MlsMemberIdentity,
@@ -47,6 +49,8 @@ export * from "./capture.js";
 export * from "./peer.js";
 export * from "./content.js";
 export * from "./privacy.js";
+export { mls } from "./mls-guest.js";
+export { sync } from "./sync-guest.js";
 export * from "./windows.js";
 export * from "./functions.js";
 export const sdkVersion = "0.5.0";

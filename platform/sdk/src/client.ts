@@ -6,7 +6,26 @@ export {
   type ProtocolReview,
 } from "./protocol-policy.js";
 export { manage } from "./policy.js";
+export {
+  openCloudManage,
+  checkManagePrompt,
+  checkPrivacyPrompt,
+  manageLocalPermissions,
+  type CloudManageKind,
+  type CloudManageRequest,
+  type CloudManagePrompt,
+  type ManagePromptStatus,
+  type PrivacyPromptStatus,
+  type LocalPermissionManageResult,
+} from "./privacy.js";
 import type { Transport } from "./host.js";
+import {
+  type CloudManageRequest,
+  checkManagePrompt,
+  checkPrivacyPrompt,
+  manageLocalPermissions,
+  openCloudManage,
+} from "./privacy.js";
 export type LoginMethod = "internal" | "external";
 export type LoginPolicy = { modes: LoginMethod[]; revision: number };
 export interface AccountRetention {
@@ -145,5 +164,9 @@ export function client(call: Transport = rpc) {
     review: (dream: string, text: string, score: number, revision = 0) =>
       call("review", { dream, text, score, revision }),
     deleteReview: (dream: string, revision: number) => call("deleteReview", { dream, revision }),
+    openCloudManage: (params?: CloudManageRequest) => openCloudManage(call, params),
+    checkManagePrompt: (prompt: string) => checkManagePrompt(call, prompt),
+    checkPrivacyPrompt: (prompt: string) => checkPrivacyPrompt(call, prompt),
+    manageLocalPermissions: (params?: { object?: string }) => manageLocalPermissions(call, params),
   };
 }

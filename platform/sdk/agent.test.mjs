@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -212,4 +213,145 @@ test("Studio reuses local pairing for a single compile and has no traveler actio
   assert.equal((await client.compile("test", trial)).package, "sample");
   assert.deepEqual(f.calls[1], { op: "compile", source: "test", trial });
   await assert.rejects(client.compile("test", trial), /PAIR_REQUIRED/);
+});
+
+test("REQ-08: automation.openapi.json validates discover, requestMicrophone, nullable object, and studio-build", () => {
+  const spec = JSON.parse(
+    readFileSync(new URL("./automation.openapi.json", import.meta.url), "utf8"),
+  );
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function resolveRef(node) {
+    if (!node || typeof node !== "object" || !node.$ref) return node;
+    const parts = node.$ref.replace(/^#\//, "").split("/");
+    let cur = spec;
+    for (const part of parts) cur = cur[part];
+    return cur;
+  }
+
+  function matches(rawSchema, value) {
+    const schema = resolveRef(rawSchema);
+    if (!schema || typeof schema !== "object") return true;
+    if (schema.oneOf) return schema.oneOf.filter((s) => matches(s, value)).length === 1;
+    if (schema.anyOf) return schema.anyOf.some((s) => matches(s, value));
+    if (Object.hasOwn(schema, "const")) return value === schema.const;
+    if (schema.enum) return schema.enum.includes(value);
+    if (schema.type === "null") return value === null;
+    if (schema.type === "boolean") return typeof value === "boolean";
+    if (schema.type === "integer") {
+      if (typeof value !== "number" || !Number.isInteger(value)) return false;
+      if (schema.minimum !== undefined && value < schema.minimum) return false;
+      return true;
+    }
+    if (schema.type === "string") {
+      if (typeof value !== "string") return false;
+      if (schema.minLength !== undefined && value.length < schema.minLength) return false;
+      if (schema.maxLength !== undefined && value.length > schema.maxLength) return false;
+      if (schema.format === "uuid" && !UUID_RE.test(value)) return false;
+      if (schema.pattern && !new RegExp(schema.pattern).test(value)) return false;
+      return true;
+    }
+    if (schema.type === "array") {
+      if (!Array.isArray(value)) return false;
+      return schema.items ? value.every((item) => matches(schema.items, item)) : true;
+    }
+    if (schema.type === "object") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      if (schema.required && !schema.required.every((k) => Object.hasOwn(value, k))) return false;
+      const props = schema.properties ?? {};
+      for (const [k, v] of Object.entries(value)) {
+        if (Object.hasOwn(props, k)) {
+          if (!matches(props[k], v)) return false;
+        } else if (schema.additionalProperties === false) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return true;
+  }
+
+  const v1Req = spec.paths["/agent/v1"].post.requestBody.content["application/json"].schema;
+  const v1Res = spec.paths["/agent/v1"].post.responses["200"].content["application/json"].schema;
+  const studioReq =
+    spec.paths["/agent/v1/studio-build"].post.requestBody.content["application/json"].schema;
+  const studioRes =
+    spec.paths["/agent/v1/studio-build"].post.responses["200"].content["application/json"].schema;
+
+  // 1. invoke with requestMicrophone
+  assert.equal(
+    matches(v1Req, {
+      op: "invoke",
+      kind: "requestMicrophone",
+      dream: randomUUID(),
+      request: randomUUID(),
+      input: {},
+    }),
+    true,
+  );
+  // Unknown kind rejected
+  assert.equal(
+    matches(v1Req, {
+      op: "invoke",
+      kind: "adminShell",
+      dream: randomUUID(),
+      request: randomUUID(),
+      input: {},
+    }),
+    false,
+  );
+
+  // 2. discover 200 with requestMicrophone + object: null, local object, and cloud object
+  const baseDiscover = {
+    dream: randomUUID(),
+    actions: [],
+    views: ["requestMicrophone", "read"],
+    viewsPaused: false,
+    perMinute: 10,
+    once: true,
+    expiresIn: 600,
+    foreground: true,
+  };
+  assert.equal(matches(v1Res, { ...baseDiscover, object: null }), true);
+  assert.equal(
+    matches(v1Res, {
+      ...baseDiscover,
+      object: { resource: "journal", object: randomUUID(), mode: "get" },
+    }),
+    true,
+  );
+  assert.equal(
+    matches(v1Res, {
+      ...baseDiscover,
+      object: { resource: "journal", object: "first", mode: "preview", cloud: true },
+    }),
+    true,
+  );
+  // Extra undeclared property rejected under additionalProperties: false
+  assert.equal(matches(v1Res, { ...baseDiscover, object: null, leakedSecret: "x" }), false);
+
+  // 3. /agent/v1/studio-build pair, compile (with & without trial), revoke + responses
+  assert.equal(matches(studioReq, { op: "pair", caller: "Build Helper" }), true);
+  assert.equal(matches(studioReq, { op: "compile", source: "{}" }), true);
+  assert.equal(
+    matches(studioReq, {
+      op: "compile",
+      source: "{}",
+      trial: { name: "notes.list", input: {}, state: { lines: [] } },
+    }),
+    true,
+  );
+  assert.equal(matches(studioReq, { op: "compile", source: "{}", unexpected: true }), false);
+  assert.equal(matches(studioReq, { op: "revoke" }), true);
+  assert.equal(
+    matches(studioRes, {
+      pairing: randomUUID(),
+      credential: `dhr1_${"A".repeat(43)}`,
+      expiresIn: 180,
+    }),
+    true,
+  );
+  assert.equal(matches(studioRes, { package: "pkg", source: "hash", trial: null }), true);
+  assert.equal(matches(studioRes, { package: "pkg", source: "hash", trial: { ok: true } }), true);
+  assert.equal(matches(studioRes, { ok: true }), true);
 });

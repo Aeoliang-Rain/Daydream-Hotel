@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bindings } from "./bin/bindings.mjs";
 import { compileProject, verifyProject } from "./bin/daydream.mjs";
-import { recordCache } from "./dist/guest.js";
+import { mls, recordCache, sync } from "./dist/guest.js";
 import { peers, validPeerManifest } from "./dist/peer.js";
 import { verifyProgram } from "./dist/program.js";
 import { selectSurface, surfaceFailures, windowPolicy } from "./dist/windows.js";
@@ -24,7 +24,7 @@ test("bundled guest modules use remapped paths and match their source packages",
     const bytes = readFileSync(join(root, path));
     assert.doesNotMatch(
       bytes.toString("latin1"),
-      /[a-z]:\\|\/(?:users|home)\/|\.wf_workspace/i,
+      /[a-z]:\\|\/(?:users|home)\/|\/\.(?:[a-z0-9_-]*workspace)/i,
       path,
     );
     const project = path.split(/[\\/]/)[0];
@@ -545,4 +545,122 @@ test("offline snapshot requests cannot supply another account, TTL, generation o
     resource: "prefs",
     operation: { kind: "cacheClear" },
   });
+});
+
+test("SEC-28: local module without secure flags cannot borrow sibling module's secure flags", async () => {
+  const dir = fileURLToPath(new URL("../examples/compass/", import.meta.url));
+  const { pkg, report } = await compileProject(dir, web("esbuild"));
+  const dual = structuredClone(pkg);
+  // Add sibling local module `modB` with empty `secure` declaring `secure.messages.read`.
+  dual.layers.modB = {
+    role: "local",
+    version: "0.1.0",
+    kind: "js",
+    interface: 1,
+    requires: {},
+    secure: [],
+    sha256: dual.layers.compass.sha256,
+    body: dual.layers.compass.body,
+    services: [
+      {
+        source: "main",
+        action: "check.impersonate",
+        operation: "secure.messages.read",
+        scope: "",
+        purpose: "尝试借用兄弟模块密文权限",
+      },
+    ],
+  };
+  dual.layers.main.requires.modB = 1;
+  dual.layers.main.allow.push("check.impersonate");
+  dual.actions.push({
+    name: "check.impersonate",
+    layer: "modB",
+    version: 1,
+    audience: ["ui"],
+    permission: "compute",
+    sideEffect: "none",
+    risk: "low",
+    input: {},
+    output: {},
+    idempotent: true,
+    cancelable: true,
+    errors: [],
+    timeoutMs: 1000,
+    maxCalls: 1,
+  });
+  await assert.rejects(verifyProgram(dual, report.packageManifestDigest), /INVALID_MODULE_ACCESS/);
+});
+
+test("REQ-04: satchel privatePlain write uses kvSet action and compiles cleanly", async () => {
+  const satchelDir = fileURLToPath(new URL("../examples/satchel/", import.meta.url));
+  const { pkg, report } = await compileProject(satchelDir, web("esbuild"));
+  assert.deepEqual(pkg, JSON.parse(readFileSync(`${satchelDir}dream.json`, "utf8")));
+  assert.deepEqual(report, JSON.parse(readFileSync(`${satchelDir}dream.lock.json`, "utf8")));
+  assert.equal(report.packageManifestDigest, verifyProject(satchelDir).packageManifestDigest);
+  await verifyProgram(pkg, report.packageManifestDigest);
+
+  const ui = await import("../examples/satchel/frontend/main.ts");
+  const selected = ui.interact("use.privatePlain", {});
+  const writeCall = ui.interact("put", selected.state, {}, "secret-note").call;
+  assert.deepEqual(writeCall, {
+    name: "records.request",
+    version: 1,
+    input: {
+      resource: "privatePlain",
+      operation: {
+        kind: "commit",
+        actions: [
+          {
+            kind: "kvSet",
+            key: "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+            value: { text: "secret-note" },
+            overwrite: true,
+          },
+        ],
+      },
+    },
+  });
+});
+
+test("REQ-09: guest SDK exports portable mls and sync request builders", async (t) => {
+  const gid = "11111111-1111-4111-8111-111111111111";
+  assert.deepEqual(mls.ensureKeyPackages(true), {
+    name: "secure.mls.ensureKeyPackages",
+    version: 1,
+    input: { force: true },
+  });
+  assert.deepEqual(mls.exportSnapshotKey(gid, 4), {
+    name: "secure.mls.exportSnapshotKey",
+    version: 1,
+    input: { groupId: gid, epoch: 4 },
+  });
+  assert.deepEqual(mls.encrypt(gid, "hi", "aad-1"), {
+    name: "secure.mls.encrypt",
+    version: 1,
+    input: { groupId: gid, text: "hi", aad: "aad-1" },
+  });
+  assert.deepEqual(sync.pull("privatePlain"), {
+    name: "records.request",
+    version: 1,
+    input: { resource: "privatePlain", operation: { kind: "syncPull" } },
+  });
+  assert.deepEqual(sync.readCached("privatePlain", false), {
+    name: "records.request",
+    version: 1,
+    input: { resource: "privatePlain", operation: { kind: "syncCachedRead", authorize: false } },
+  });
+
+  // Verify dream compiler bundles mls and sync imports from @daydream/sdk/guest
+  const root = mkdtempSync(join(tmpdir(), "daydream-guest-mls-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "frontend"));
+  writeFileSync(join(root, "manifest.json"), JSON.stringify(read("manifest.json")));
+  writeFileSync(
+    join(root, "frontend/main.ts"),
+    'import { mls, sync } from "@daydream/sdk/guest"; export function view(){return {title:"t",text:"",actions:[]}} export function interact(){return {call:mls.exportSnapshotKey("11111111-1111-4111-8111-111111111111",1)}} export const p=sync.pull("d");',
+  );
+  const built = await compileProject(root, web("esbuild"));
+  assert.match(built.report.guestSdk["mls-guest.js"], /^[a-f0-9]{64}$/);
+  assert.match(built.report.guestSdk["sync-guest.js"], /^[a-f0-9]{64}$/);
 });

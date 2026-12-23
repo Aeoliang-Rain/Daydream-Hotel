@@ -35,6 +35,7 @@ export type SyncPullResult = {
   epoch: number;
   dream: string;
   objects: SyncPulledObject[];
+  nextCursor?: string | null;
 };
 export type SyncKeyGrant = {
   objectId: string;
@@ -43,9 +44,7 @@ export type SyncKeyGrant = {
   version: number;
   keyB64: string;
 };
-export type CloudDecision<T> =
-  | { state: "approved"; value: T; syncKey?: SyncKeyGrant }
-  | CloudPrompt;
+export type CloudDecision<T> = { state: "approved"; value: T } | CloudPrompt;
 export type CloudPreference = {
   object: string;
   resource: string;
@@ -54,8 +53,46 @@ export type CloudPreference = {
   updated: string;
   declaration: { purpose: string; contents: string[]; revision: number };
 };
+export type CloudManageKind = "login" | "privacy" | "all";
+export type CloudManageRequest = {
+  kind?: CloudManageKind;
+  object?: string;
+};
+export type CloudManagePrompt = {
+  state: "pending";
+  id: string;
+  promptId?: string;
+  mode: "external" | "internal";
+  transport: "direct" | "tunnel";
+  url: string;
+  expires: number;
+  fallbackPollSupported?: boolean;
+};
+export type ManagePromptStatus = {
+  state: "pending" | "completed" | "cancelled" | "expired";
+  expires?: number;
+  actionTaken?: Record<string, unknown>;
+  discardSyncKey?: boolean;
+  objectId?: string;
+};
+export type PrivacyPromptStatus = {
+  state: "pending" | "approved" | "cancelled" | "expired";
+  choice?: "once" | "running" | "remember" | "cancel" | null;
+  expires?: number;
+};
+export type LocalPermissionManageResult = {
+  managed?: boolean;
+  changed: boolean;
+  revoked: string[];
+  clearedLocal: string[];
+};
 
-export function pullEncryptedSync(call: Transport, context: RecordContext, resource?: string) {
+export function pullEncryptedSync(
+  call: Transport,
+  context: RecordContext,
+  resource?: string,
+  cursor?: string,
+) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
   return call<SyncPullResult>("syncPull", {
     dream,
@@ -67,6 +104,7 @@ export function pullEncryptedSync(call: Transport, context: RecordContext, resou
     protocolVersion: 5,
     manifestVersion: 1,
     ...(resource ? { resource } : {}),
+    ...(cursor ? { cursor } : {}),
   });
 }
 
@@ -77,20 +115,51 @@ export function readCachedSync(
     resource: string;
     localDigest: string;
     run?: string;
+    /** @deprecated Host-managed `SyncKeyCache` supplies keys; renderer-supplied keys are never forwarded. */
     syncKey?: Pick<SyncKeyGrant, "version" | "keyB64">;
   },
 ) {
+  const { dream, resource, localDigest, run } = args;
   return call<{
     objectId: string;
     resource: string;
     keyVersion: number;
     items: { itemId: string; revision: number; value: unknown }[];
-  }>("syncCachedRead", args);
+  }>("syncCachedRead", {
+    dream,
+    resource,
+    localDigest,
+    ...(run ? { run } : {}),
+  });
+}
+
+export function openCloudManage(call: Transport, params: CloudManageRequest = {}) {
+  return call<CloudManagePrompt>("openCloudManage", params);
+}
+
+export function checkManagePrompt(call: Transport, prompt: string) {
+  return call<ManagePromptStatus>("checkManagePrompt", { prompt });
+}
+
+export function checkPrivacyPrompt(call: Transport, prompt: string) {
+  return call<PrivacyPromptStatus>("checkPrivacyPrompt", { prompt });
+}
+
+export function manageLocalPermissions(call: Transport, params: { object?: string } = {}) {
+  return call<LocalPermissionManageResult>("manageLocalPermissions", params);
 }
 
 export function cloudPreferences(call: Transport) {
   return {
     list: () => call<CloudPreference[]>("privacyPreferences"),
+    openManage: (object?: string) =>
+      openCloudManage(call, object ? { kind: "privacy", object } : { kind: "privacy" }),
+    checkManage: (prompt: string) => checkManagePrompt(call, prompt),
+    checkPrompt: (prompt: string) => checkPrivacyPrompt(call, prompt),
+    /**
+     * @deprecated Direct `forgetPrivacy` RPC is blocked by the server (`403 HIGHER_PRIVILEGE_REQUIRED`).
+     * Use `openCloudManage(call, { kind: "privacy", object })` and `checkManagePrompt(call, prompt)` instead.
+     */
     forget: (object: string) => call<{ cleared: boolean }>("forgetPrivacy", { object }),
   };
 }
@@ -118,7 +187,6 @@ export async function startCloudSession(
   };
   const { run } = await call<{ run: string }>("startPrivacyRun", { ...fixed, source });
   let active = true;
-  const onceSyncKeys = new Map<string, SyncKeyGrant>();
   const cancel = (prompt: string) => call("cancelPrivacy", { ...fixed, run, prompt });
   const request = async <T>(
     resource: string,
@@ -138,7 +206,6 @@ export async function startCloudSession(
     if (response.state === "approved") {
       signal?.throwIfAborted();
       if (!active) throw Error("PRIVACY_CONTEXT_CHANGED");
-      if (response.syncKey) onceSyncKeys.set(resource, response.syncKey);
       return response.value;
     }
     const prompt = response.id;
@@ -158,7 +225,6 @@ export async function startCloudSession(
         signal?.throwIfAborted();
         if (!active) break;
         if (response.state === "approved") {
-          if (response.syncKey) onceSyncKeys.set(resource, response.syncKey);
           return response.value;
         }
         if (response.id !== prompt || response.expires <= Date.now() / 1000)
@@ -173,10 +239,9 @@ export async function startCloudSession(
   };
   return {
     run,
-    takeSyncKey(resource: string) {
-      const key = onceSyncKeys.get(resource);
-      onceSyncKeys.delete(resource);
-      return key;
+    /** @deprecated Sync keys are managed exclusively inside the host `SyncKeyCache` and never retained in the renderer. */
+    takeSyncKey(_resource: string): SyncKeyGrant | undefined {
+      return undefined;
     },
     records: (resource: string) =>
       cloudRecords(call, context, resource, <T>(operation: unknown) =>
@@ -186,7 +251,6 @@ export async function startCloudSession(
     async close() {
       if (!active) return;
       active = false;
-      onceSyncKeys.clear();
       await call("endPrivacyRun", { ...fixed, run });
     },
   };

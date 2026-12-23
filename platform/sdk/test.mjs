@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import {
+  checkManagePrompt,
+  checkPrivacyPrompt,
+  client,
+  manageLocalPermissions,
+  openCloudManage,
+} from "./dist/client.js";
 import { bindHost } from "./dist/host.js";
 import {
+  cloudPreferences,
   defaultProtocols,
   dream,
   evaluate,
   libraryProtocols,
   manifestVersion,
   protocolVersion,
+  pullEncryptedSync,
+  readCachedSync,
   sdkVersion,
+  startCloudSession,
   supportsLibrary,
   transferQueue,
 } from "./dist/index.js";
@@ -229,4 +240,171 @@ test("sealed bridge denies raw RPC, detaches references and disposes pending rea
   await assert.rejects(readable.e2ee.attachments.prepare("one"), /PRIVATE_SESSION/);
   await assert.rejects(readable.e2ee.sessions.open("body in purpose"), /PRIVATE_SESSION/);
   opened.close();
+});
+
+test("SEC-04 & REQ-07: renderer never caches or forwards raw syncKey and exposes R11 management APIs", async () => {
+  const seen = [];
+  const call = async (cmd, data) => {
+    seen.push([cmd, data]);
+    if (cmd === "startPrivacyRun") return { run: "run-1" };
+    if (cmd === "privacyRead") {
+      return {
+        state: "approved",
+        value: { ok: true },
+        syncKey: {
+          objectId: "obj-1",
+          localDigest: "d".repeat(64),
+          mode: "once",
+          version: 1,
+          keyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        },
+      };
+    }
+    if (cmd === "syncCachedRead") {
+      assert.equal(Object.hasOwn(data, "syncKey"), false);
+      return { objectId: "obj-1", resource: "diary", keyVersion: 1, items: [] };
+    }
+    if (cmd === "syncPull") {
+      return { epoch: 2, dream: data.dream, objects: [], nextCursor: "cursor-2" };
+    }
+    if (cmd === "openCloudManage") {
+      return {
+        state: "pending",
+        id: "11111111-1111-4111-8111-111111111111",
+        mode: "external",
+        transport: "direct",
+        url: "https://id.example/_ddh/manage/11111111-1111-4111-8111-111111111111",
+        expires: 9999999999,
+      };
+    }
+    if (cmd === "checkManagePrompt") return { state: "completed", discardSyncKey: true };
+    if (cmd === "checkPrivacyPrompt") return { state: "approved", choice: "once" };
+    if (cmd === "manageLocalPermissions") {
+      return { managed: true, changed: true, revoked: ["clipboardRead"], clearedLocal: [] };
+    }
+    if (cmd === "endPrivacyRun") return { ended: true };
+    throw Error(`unexpected ${cmd}`);
+  };
+  const ctx = {
+    dream: "22222222-2222-4222-8222-222222222222",
+    digest: "a".repeat(64),
+    version: "0.1.0",
+    epoch: 2,
+    hostSdkVersion: sdkVersion,
+  };
+  const session = await startCloudSession(call, ctx, "main", async () => {});
+  const res = await session.request("diary", { kind: "list", limit: 1 });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(session.takeSyncKey("diary"), undefined);
+  await readCachedSync(call, {
+    dream: ctx.dream,
+    resource: "diary",
+    localDigest: "d".repeat(64),
+    run: session.run,
+    syncKey: { version: 1, keyB64: "forged-key" },
+  });
+  const pulled = await pullEncryptedSync(call, ctx, "diary", "cursor-1");
+  assert.equal(pulled.nextCursor, "cursor-2");
+  assert.equal(seen.find(([c]) => c === "syncPull")[1].cursor, "cursor-1");
+  await session.close();
+
+  // REQ-07 typed R11 governance APIs
+  const api = client(call);
+  const manage = await openCloudManage(call, { kind: "login" });
+  assert.equal(manage.state, "pending");
+  assert.equal((await checkManagePrompt(call, manage.id)).discardSyncKey, true);
+  assert.equal((await checkPrivacyPrompt(call, manage.id)).state, "approved");
+  assert.deepEqual((await manageLocalPermissions(call, { object: "obj-1" })).revoked, [
+    "clipboardRead",
+  ]);
+  assert.equal((await api.openCloudManage({ kind: "privacy", object: "obj-1" })).state, "pending");
+  assert.equal((await api.checkManagePrompt(manage.id)).state, "completed");
+  assert.equal((await api.checkPrivacyPrompt(manage.id)).choice, "once");
+  assert.equal((await api.manageLocalPermissions()).changed, true);
+  const prefs = cloudPreferences(call);
+  assert.equal((await prefs.openManage("obj-1")).state, "pending");
+  assert.equal((await prefs.checkManage(manage.id)).state, "completed");
+  assert.equal((await prefs.checkPrompt(manage.id)).state, "approved");
+});
+
+test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, and stream prefetches", async () => {
+  const partSize = 524288;
+  const totalParts = 6;
+  const payload = new Uint8Array(partSize * totalParts);
+  for (let i = 0; i < totalParts; i++) payload.fill(i + 1, i * partSize, (i + 1) * partSize);
+  const rawBlob = new Blob([payload], { type: "application/octet-stream" });
+  let sliceCalls = 0;
+  const trackedBlob = new Proxy(rawBlob, {
+    get(target, prop) {
+      if (prop === "slice") {
+        return (...args) => {
+          sliceCalls += 1;
+          return target.slice(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const { createHash } = await import("node:crypto");
+  const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  let checksum = "";
+  let inFlightUpload = 0;
+  let maxUploadConcurrency = 0;
+  let inFlightRead = 0;
+  let maxReadConcurrency = 0;
+  const uploadedParts = new Map();
+  const progress = [];
+
+  const files = dream({
+    async request(cmd, v) {
+      if (cmd === "fileBegin") {
+        checksum = v.checksum;
+        return { id: "file-perf", received: [], committed: false };
+      }
+      if (cmd === "filePart") {
+        inFlightUpload += 1;
+        maxUploadConcurrency = Math.max(maxUploadConcurrency, inFlightUpload);
+        await new Promise((r) => setTimeout(r, 15));
+        uploadedParts.set(v.part, Buffer.from(v.data, "base64"));
+        inFlightUpload -= 1;
+        return;
+      }
+      if (cmd === "fileCommit") return;
+      if (cmd === "fileRead") {
+        inFlightRead += 1;
+        maxReadConcurrency = Math.max(maxReadConcurrency, inFlightRead);
+        await new Promise((r) => setTimeout(r, 10));
+        const piece = uploadedParts.get(v.part);
+        inFlightRead -= 1;
+        return {
+          data: piece.toString("base64"),
+          sha256: hash(piece),
+          checksum,
+          bytes: payload.byteLength,
+          kind: "application/octet-stream",
+        };
+      }
+      throw Error(`unexpected ${cmd}`);
+    },
+  }).files;
+
+  const id = await files.upload(trackedBlob, {
+    name: "big.bin",
+    request: "perf-req",
+    onProgress: (done, total) => progress.push([done, total]),
+  });
+  assert.equal(id, "file-perf");
+  assert.equal(sliceCalls, totalParts, "each Blob chunk must be read only once");
+  assert.ok(maxUploadConcurrency >= 2 && maxUploadConcurrency <= 4);
+  assert.equal(progress.at(-1)[0], payload.byteLength);
+
+  const chunks = [];
+  for await (const chunk of files.stream("file-perf")) {
+    chunks.push(chunk);
+    await new Promise((r) => setTimeout(r, 12));
+  }
+  assert.ok(maxReadConcurrency >= 2, "stream should prefetch upcoming chunks");
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(payload));
 });

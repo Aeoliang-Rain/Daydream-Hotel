@@ -35,6 +35,7 @@ export type SealedCommand =
   | "mlsCreateGroup"
   | "mlsSubmitCommit"
   | "mlsFetchCommits"
+  | "mlsGroupStatus"
   | "mlsFetchWelcomes"
   | "mlsAckWelcome";
 export type Completion = { completed: boolean };
@@ -165,6 +166,19 @@ export type MlsCommit = {
   actorDevice: string;
   commitB64: string;
   treeHash: string;
+};
+
+export type MlsCommitPage = {
+  commits: MlsCommit[];
+  revokedDeviceIds?: string[];
+  hasMore?: boolean;
+};
+
+export type MlsGroupStatus = {
+  groupId: string;
+  epoch: number;
+  treeHash: string;
+  revokedDeviceIds: string[];
 };
 
 export type MlsAccepted = {
@@ -326,10 +340,14 @@ export function createMlsClient(call: SecureRequest) {
     return result;
   };
 
-  const fetchCommits = async (groupId: string, afterEpoch: number): Promise<MlsCommit[]> => {
+  const fetchCommitsPage = async (groupId: string, afterEpoch: number): Promise<MlsCommitPage> => {
     if (!isEpoch(afterEpoch)) throw Error("INVALID_MLS_EPOCH");
 
-    const result = await call<{ commits: MlsCommit[] }>("mlsFetchCommits", { groupId, afterEpoch });
+    const result = await call<{
+      commits: MlsCommit[];
+      revokedDeviceIds?: unknown;
+      hasMore?: unknown;
+    }>("mlsFetchCommits", { groupId, afterEpoch });
 
     if (
       !Array.isArray(result?.commits) ||
@@ -338,7 +356,46 @@ export function createMlsClient(call: SecureRequest) {
     )
       throw Error("INVALID_MLS_RESPONSE");
 
-    return result.commits;
+    let revokedDeviceIds: string[] | undefined;
+    if (result.revokedDeviceIds !== undefined) {
+      if (
+        !Array.isArray(result.revokedDeviceIds) ||
+        !result.revokedDeviceIds.every((id) => typeof id === "string" && id.length > 0)
+      )
+        throw Error("INVALID_MLS_RESPONSE");
+      revokedDeviceIds = result.revokedDeviceIds;
+    }
+
+    let hasMore: boolean | undefined;
+    if (result.hasMore !== undefined) {
+      if (typeof result.hasMore !== "boolean") throw Error("INVALID_MLS_RESPONSE");
+      hasMore = result.hasMore;
+    }
+
+    return {
+      commits: result.commits,
+      ...(revokedDeviceIds !== undefined ? { revokedDeviceIds } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
+    };
+  };
+
+  const fetchCommits = async (groupId: string, afterEpoch: number): Promise<MlsCommit[]> =>
+    (await fetchCommitsPage(groupId, afterEpoch)).commits;
+
+  const groupStatus = async (groupId: string): Promise<MlsGroupStatus> => {
+    groupIdB64(groupId);
+    const result = await call<MlsGroupStatus>("mlsGroupStatus", { groupId });
+    if (
+      !result ||
+      typeof result !== "object" ||
+      result.groupId !== groupId ||
+      !isEpoch(result.epoch) ||
+      !isTreeHash(result.treeHash) ||
+      !Array.isArray(result.revokedDeviceIds) ||
+      !result.revokedDeviceIds.every((id) => typeof id === "string" && id.length > 0)
+    )
+      throw Error("INVALID_MLS_RESPONSE");
+    return result;
   };
 
   const fetchWelcomes = async (): Promise<MlsWelcome[]> => {
@@ -458,6 +515,8 @@ export function createMlsClient(call: SecureRequest) {
     createGroup,
     submitCommit,
     fetchCommits,
+    fetchCommitsPage,
+    groupStatus,
     fetchWelcomes,
     ackWelcome,
     commitWithRetry,
