@@ -15,12 +15,42 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub(super) const VERIFIED_CUSTODY_TTL: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifiedCustody {
     pub(super) instance: String,
     pub(super) owner: String,
     pub(super) generation: String,
     pub(super) session_gen: u64,
+    pub(super) verified_at: Instant,
+}
+
+fn allows_cached_custody_verification(op: &str) -> bool {
+    matches!(
+        op,
+        "status"
+            | "issue"
+            | "prepare"
+            | "delivery"
+            | "settle"
+            | "reopen"
+            | "mlsGenerateKeyPackage"
+            | "mlsGenerateKeyPackages"
+            | "mlsCreateGroup"
+            | "mlsPrepareAddMember"
+            | "mlsPrepareRemoveMember"
+            | "mlsPrepareSelfUpdate"
+            | "mlsConfirmPendingCommit"
+            | "mlsDiscardPendingCommit"
+            | "mlsJoinFromWelcome"
+            | "mlsProcessCommit"
+            | "mlsEncryptApplication"
+            | "mlsDecryptApplication"
+            | "mlsExportSecret"
+            | "mlsGroupSummary"
+            | "mlsLeaveLocal"
+    )
 }
 
 struct CachedVaultEntry {
@@ -39,6 +69,11 @@ pub(super) struct VaultSessionCache {
 impl VaultSessionCache {
     pub(super) fn clear(&mut self) {
         self.entry = None;
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entry.is_none()
     }
 
     fn take_if_fresh(&mut self, label: &str, file_len: u64, modified: Option<SystemTime>) -> Option<DeviceVault> {
@@ -1374,16 +1409,19 @@ pub(super) async fn handle(
         };
         let cached_owner = if local_only {
             c.binding.owner.clone()
-        } else {
+        } else if allows_cached_custody_verification(op) {
             c.verified_custody
                 .as_ref()
                 .filter(|vc| {
                     vc.instance == c.instance
                         && vc.generation == c.binding.generation
                         && vc.session_gen == c.session_gen
+                        && vc.verified_at.elapsed() < VERIFIED_CUSTODY_TTL
                         && c.binding.owner.as_deref() == Some(vc.owner.as_str())
                 })
                 .map(|vc| vc.owner.clone())
+        } else {
+            None
         };
         (
             c.http.clone(),
@@ -1447,12 +1485,30 @@ pub(super) async fn handle(
             owner: user.clone(),
             generation: context_gen.clone(),
             session_gen,
+            verified_at: Instant::now(),
         });
         user
     };
 
     if op == "clear" {
-        let list = read_account_snapshot(&http, &entry, &routing, &cookie, "devices").await?;
+        let list = match read_account_snapshot(&http, &entry, &routing, &cookie, "devices").await {
+            Ok(list) => list,
+            Err(err) => {
+                if err.0 == StatusCode::UNAUTHORIZED {
+                    let mut lock = s.connection.lock().await;
+                    if let Some(c) = lock.as_mut()
+                        && c.session_gen == session_gen
+                    {
+                        c.verified_custody = None;
+                        c.sync_keys.discard_all();
+                        let cache = c.custody_cache.clone();
+                        drop(lock);
+                        cache.lock().await.clear();
+                    }
+                }
+                return Err(err);
+            }
+        };
         let active = list["devices"].as_array().ok_or_else(upstream)?;
         if !v["generation"].is_string()
             || active.iter().any(|e| {
@@ -1518,6 +1574,17 @@ pub(super) async fn handle(
         )
     })
     .await;
+    // Re-check session generation after blocking vault I/O returns so an in-flight
+    // decrypt/sign cannot return output after a concurrent logout or account switch.
+    {
+        let lock = s.connection.lock().await;
+        let Some(c) = lock.as_ref() else {
+            return Err(signed_out());
+        };
+        if c.session_gen != session_gen || c.binding.generation != context_gen {
+            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+        }
+    }
     result
         .unwrap_or(Err(CustodyError::Unavailable))
         .map(Json)
@@ -2887,5 +2954,215 @@ mod tests {
             assert_eq!(err.0, StatusCode::FORBIDDEN);
             assert_eq!(err.1.0["error"], "PASSWORD_PROMPT_REQUIRED");
         }
+    }
+
+    #[tokio::test]
+    async fn sec07_cloud_unlock_and_enrollment_ops_never_bypass_live_me_and_purge_cache_on_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let me_calls = Arc::new(AtomicUsize::new(0));
+        let me_calls_srv = me_calls.clone();
+        let mock = Router::new().route(
+            "/client/rpc",
+            post(move |Json(body): Json<Value>| {
+                let counter = me_calls_srv.clone();
+                async move {
+                    if body["command"] == "me" {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (StatusCode::UNAUTHORIZED, Json(json!({"error": "SIGNED_OUT"})))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let entry = format!("http://{addr}");
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: entry.clone(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(user.clone());
+        binding.policy.keys = true;
+
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:43213"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+        let context_gen = binding.generation.clone();
+        let c = Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry,
+            routing: String::new(),
+            instance: instance.clone(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=revoked".into()),
+            modes: vec![],
+            legal: Value::Null,
+            session_gen: 7,
+            verified_custody: None,
+            custody_cache: Arc::new(Mutex::new(VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 43213,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(c)),
+        });
+
+        let cases = [
+            json!({
+                "op": "storageOpen",
+                "instance": instance,
+                "user": user,
+                "generation": "dev-1",
+                "args": {
+                    "context": { "location": "cloud", "resource": "diary" },
+                    "delivery": {}
+                }
+            }),
+            json!({
+                "op": "attest",
+                "instance": instance,
+                "user": user,
+                "generation": "dev-1",
+                "args": { "challenge": "abc" }
+            }),
+            json!({
+                "op": "permit",
+                "instance": instance,
+                "user": user,
+                "generation": "dev-1",
+                "args": { "dream": "d1" }
+            }),
+            json!({
+                "op": "passwordOpenPayloadPrompt",
+                "instance": instance,
+                "user": user,
+                "generation": "dev-1",
+                "args": {
+                    "deviceId": "dev-1",
+                    "scope": {
+                        "instanceId": instance,
+                        "userId": user,
+                        "dreamId": "d1",
+                        "resourceId": "r1",
+                        "keyVersion": 1,
+                        "location": "cloud"
+                    },
+                    "sealed": {}
+                }
+            }),
+        ];
+
+        for (idx, req) in cases.iter().enumerate() {
+            // Pre-populate a FRESH VerifiedCustody AND a warm VaultSessionCache entry before each op.
+            {
+                let mut guard = host.connection.lock().await;
+                let conn = guard.as_mut().unwrap();
+                conn.verified_custody = Some(VerifiedCustody {
+                    instance: instance.clone(),
+                    owner: user.clone(),
+                    generation: context_gen.clone(),
+                    session_gen: 7,
+                    verified_at: Instant::now(),
+                });
+                let dummy_vault = DeviceVault::new(&instance, &user, "dev-1").unwrap();
+                conn.custody_cache.lock().await.store(
+                    "dummy-label".into(),
+                    128,
+                    None,
+                    dummy_vault,
+                );
+            }
+
+            let err = handle(State(host.clone()), h.clone(), Json(req.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED, "case {idx} must hit live me and return 401");
+            assert_eq!(err.1.0["error"], "SIGNED_OUT");
+            assert_eq!(me_calls.load(Ordering::SeqCst), idx + 1);
+
+            let guard = host.connection.lock().await;
+            let conn = guard.as_ref().unwrap();
+            assert!(
+                conn.verified_custody.is_none(),
+                "case {idx} must clear verified_custody on 401"
+            );
+            assert!(
+                conn.custody_cache.lock().await.is_empty(),
+                "case {idx} must clear custody_cache on 401"
+            );
+        }
+
+        // Expired VerifiedCustody (>30s TTL) on a hot-path op (mlsGroupSummary) MUST also hit live me!
+        {
+            let mut guard = host.connection.lock().await;
+            let conn = guard.as_mut().unwrap();
+            conn.verified_custody = Some(VerifiedCustody {
+                instance: instance.clone(),
+                owner: user.clone(),
+                generation: context_gen.clone(),
+                session_gen: 7,
+                verified_at: Instant::now() - (VERIFIED_CUSTODY_TTL + Duration::from_secs(1)),
+            });
+            let dummy_vault = DeviceVault::new(&instance, &user, "dev-1").unwrap();
+            conn.custody_cache
+                .lock()
+                .await
+                .store("dummy-label".into(), 128, None, dummy_vault);
+        }
+        let expired_err = handle(
+            State(host.clone()),
+            h,
+            Json(json!({
+                "op": "mlsGroupSummary",
+                "instance": instance,
+                "user": user,
+                "generation": "dev-1",
+                "args": { "deviceId": "dev-1", "groupIdB64": "YWJj" }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(expired_err.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(me_calls.load(Ordering::SeqCst), cases.len() + 1);
+        {
+            let guard = host.connection.lock().await;
+            let conn = guard.as_ref().unwrap();
+            assert!(conn.verified_custody.is_none());
+            assert!(conn.custody_cache.lock().await.is_empty());
+        }
+
+        srv.abort();
     }
 }

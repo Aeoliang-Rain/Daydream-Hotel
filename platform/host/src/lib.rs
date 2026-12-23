@@ -2518,7 +2518,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
             c.disconnected = false;
             // PERF-04: Bind verified `(instance, owner, generation)` in `Connection`
-            // so subsequent custody ops avoid redundant cloud `me` RTTs.
+            // with bounded TTL (`SEC-07`) so hot-path session/MLS ops avoid redundant
+            // cloud `me` RTTs without allowing indefinite stale cloud unlock.
             #[cfg(any(windows, target_os = "android"))]
             if let Some(owner) = c.binding.owner.as_ref() {
                 c.verified_custody = Some(custody::VerifiedCustody {
@@ -2526,6 +2527,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     owner: owner.clone(),
                     generation: c.binding.generation.clone(),
                     session_gen: c.session_gen,
+                    verified_at: std::time::Instant::now(),
                 });
             }
         }

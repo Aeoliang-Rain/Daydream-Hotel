@@ -940,14 +940,22 @@ mod retry_tests {
     }
 
     fn test_panel() -> (Arc<crate::Local>, Arc<Panel>) {
-        static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
         let local = Arc::new(crate::Local {
             access: Mutex::new(crate::Access::new("owner")),
-            port: NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            port: 1,
             product: "admin".to_owned(),
             connection: tokio::sync::Mutex::new(None),
         });
-        let p = panel(&local, None).unwrap();
+        let context = hash(local.access.lock().unwrap().ticket.as_bytes());
+        let p = Arc::new(Panel {
+            owner: None,
+            context,
+            local: Arc::downgrade(&local),
+            control: AtomicU8::new(ACTIVE),
+            running: false.into(),
+            settings: Mutex::new(Selection::default()),
+            progress: Mutex::new(json!({"phase": "idle"})),
+        });
         p.begin().unwrap();
         (local, p)
     }
