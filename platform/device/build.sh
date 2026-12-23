@@ -26,5 +26,8 @@ out=platform/device/dist/device
 mkdir -p "$out"
 "$tmp/wasm-bindgen$exe" --target web --no-typescript --out-name device --out-dir "$out" \
     "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/daydream_device.wasm"
+if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int "$out/device_bg.wasm" -o "$out/device_bg.wasm"
+fi
 cp platform/device/worker.js "$out/"
 node platform/device/check.mjs

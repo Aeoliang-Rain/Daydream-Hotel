@@ -114,15 +114,26 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
 
   const g0 = JSON.parse(alice.mlsCreateGroup(gid));
   assert.equal(g0.epoch, 0);
-  const ct0 = alice.mlsEncryptApplication(gid, new TextEncoder().encode("before-bob"), new Uint8Array());
-  const secret0 = alice.mlsExportSecret(gid, new TextEncoder().encode("sync"), new Uint8Array(), 32);
+  const ct0 = alice.mlsEncryptApplication(
+    gid,
+    new TextEncoder().encode("before-bob"),
+    new Uint8Array(),
+  );
+  const secret0 = alice.mlsExportSecret(
+    gid,
+    new TextEncoder().encode("sync"),
+    new Uint8Array(),
+    32,
+  );
 
   // Add Bob -> epoch 1
   const kpBob = JSON.parse(bob.mlsGenerateKeyPackage());
   const addBob = JSON.parse(alice.mlsPrepareAddMember(gid, kpBob.packageB64));
   // Duplicate pending commit rejected
   assert.throws(() => alice.mlsPrepareSelfUpdate(gid));
-  const g1 = JSON.parse(alice.mlsConfirmPendingCommit(gid, addBob.commitB64, 1n, addBob.nextTreeHashHex));
+  const g1 = JSON.parse(
+    alice.mlsConfirmPendingCommit(gid, addBob.commitB64, 1n, addBob.nextTreeHashHex),
+  );
   assert.equal(g1.epoch, 1);
   const bobJoined = JSON.parse(bob.mlsJoinFromWelcome(addBob.welcomeB64, gid, 1n));
   assert.equal(bobJoined.treeHashHex, g1.treeHashHex);
@@ -146,7 +157,9 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   const bobLoser = JSON.parse(bob.mlsPrepareSelfUpdate(gid));
   const kpCarol = JSON.parse(carol.mlsGenerateKeyPackage());
   const addCarol = JSON.parse(alice2.mlsPrepareAddMember(gid, kpCarol.packageB64));
-  const g2 = JSON.parse(alice2.mlsConfirmPendingCommit(gid, addCarol.commitB64, 2n, addCarol.nextTreeHashHex));
+  const g2 = JSON.parse(
+    alice2.mlsConfirmPendingCommit(gid, addCarol.commitB64, 2n, addCarol.nextTreeHashHex),
+  );
   // Bob discards losing pending commit, replays Alice's winning commit, converges
   bob.mlsDiscardPendingCommit(gid, bobLoser.commitB64);
   const bob2 = JSON.parse(bob.mlsProcessCommit(gid, addCarol.commitB64, g2.treeHashHex));
@@ -157,16 +170,32 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   // Removal secrecy: remove Bob -> epoch 3, Bob cannot decrypt post-removal ciphertext
   const bobMlsId = { instanceId: bobId.instanceId, userId: bobId.userId, deviceId: bobId.deviceId };
   const rmBob = JSON.parse(alice2.mlsPrepareRemoveMember(gid, JSON.stringify(bobMlsId)));
-  const g3 = JSON.parse(alice2.mlsConfirmPendingCommit(gid, rmBob.commitB64, 3n, rmBob.nextTreeHashHex));
+  const g3 = JSON.parse(
+    alice2.mlsConfirmPendingCommit(gid, rmBob.commitB64, 3n, rmBob.nextTreeHashHex),
+  );
   carol.mlsProcessCommit(gid, rmBob.commitB64, g3.treeHashHex);
-  const ct3 = alice2.mlsEncryptApplication(gid, new TextEncoder().encode("after-bob"), new Uint8Array());
+  const ct3 = alice2.mlsEncryptApplication(
+    gid,
+    new TextEncoder().encode("after-bob"),
+    new Uint8Array(),
+  );
   const pt3 = JSON.parse(carol.mlsDecryptApplication(gid, ct3));
   assert.equal(Buffer.from(pt3.plaintextB64, "base64").toString("utf8"), "after-bob");
   assert.throws(() => bob.mlsDecryptApplication(gid, ct3));
   bob.mlsProcessCommit(gid, rmBob.commitB64, g3.treeHashHex);
   assert.throws(() => bob.mlsGroupSummary(gid));
 
-  // Password wrap/unwrap with production Argon2id cost floor & mismatch rejection
+  // Batch KeyPackage generation (`PERF-05`)
+  const batchKps = JSON.parse(carol.mlsGenerateKeyPackages(4));
+  assert.equal(batchKps.packages.length, 4);
+  for (const kp of batchKps.packages) {
+    assert.equal(kp.ciphersuite, 1);
+    assert.ok(typeof kp.packageB64 === "string" && kp.packageB64.length > 0);
+  }
+  assert.throws(() => carol.mlsGenerateKeyPackages(0));
+  assert.throws(() => carol.mlsGenerateKeyPackages(65));
+
+  // Password wrap/unwrap with production Argon2id cost floor & location/scope mismatch rejection
   const dataKey = crypto.getRandomValues(new Uint8Array(32));
   const pw = new TextEncoder().encode("correct horse battery staple!");
   const scope = JSON.stringify({
@@ -174,13 +203,17 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     userId: "alice",
     dreamId: "dream-1",
     resourceId: "diary",
+    location: "local",
     keyVersion: 1,
   });
   const wrapped = alice2.passwordWrapKey(pw, dataKey, scope);
   const unwrapped = alice2.passwordUnwrapKey(pw, wrapped, scope);
   assert.deepEqual(unwrapped, dataKey);
-  assert.throws(() => alice2.passwordUnwrapKey(new TextEncoder().encode("wrong password"), wrapped, scope));
+  assert.throws(() =>
+    alice2.passwordUnwrapKey(new TextEncoder().encode("wrong password"), wrapped, scope),
+  );
   assert.throws(() => alice2.passwordUnwrapKey(pw, wrapped, scope.replace("diary", "other")));
+  assert.throws(() => alice2.passwordUnwrapKey(pw, wrapped, scope.replace('"local"', '"cloud"')));
   const weak = JSON.parse(wrapped);
   weak.memoryKiB = 1024;
   assert.throws(() => alice2.passwordUnwrapKey(pw, JSON.stringify(weak), scope));
@@ -198,9 +231,16 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     itemId: "entry-1",
     revision: 1,
   });
-  const syncPacketA1 = alice2.syncSealItem(syncKeyA1, scopeA1, new TextEncoder().encode("private-sync-payload"));
+  const syncPacketA1 = alice2.syncSealItem(
+    syncKeyA1,
+    scopeA1,
+    new TextEncoder().encode("private-sync-payload"),
+  );
   assert(!syncPacketA1.includes("private-sync-payload"));
-  assert.equal(new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1)), "private-sync-payload");
+  assert.equal(
+    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1)),
+    "private-sync-payload",
+  );
   assert.throws(() => alice2.syncOpenItem(syncKeyB1, syncPacketA1));
   const tamperedSync = JSON.parse(syncPacketA1);
   tamperedSync.scope.objectId = "obj-b";
@@ -214,12 +254,265 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     itemId: "entry-2",
     revision: 2,
   });
-  const syncPacketA2 = alice2.syncSealItem(syncKeyA2, scopeA2, new TextEncoder().encode("post-rotate"));
+  const syncPacketA2 = alice2.syncSealItem(
+    syncKeyA2,
+    scopeA2,
+    new TextEncoder().encode("post-rotate"),
+  );
   assert.throws(() => alice2.syncOpenItem(syncKeyA1, syncPacketA2));
-  assert.equal(new TextDecoder().decode(alice2.syncOpenItem(syncKeyA2, syncPacketA2)), "post-rotate");
+  assert.equal(
+    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA2, syncPacketA2)),
+    "post-rotate",
+  );
 
   alice2.free();
   bob.free();
   carol.free();
-  console.log("MLS WASM 3-device lifecycle, forward/removal secrecy, conflict convergence, resume & Argon2id wrap OK");
+  console.log(
+    "MLS WASM 3-device lifecycle, forward/removal secrecy, conflict convergence, resume & Argon2id wrap OK",
+  );
+}
+
+{
+  // Real worker.js + real device_bg.wasm verification for SEC-06, SEC-22 & PERF-05:
+  // - Single open IDB handle + 0 readwrite commits on read-only ops
+  // - Batch mlsGenerateKeyPackages commits once
+  // - Uint8Array buffers passed to mlsEncryptApplication / passwordSealPayload / passwordOpenPayload are wiped
+  // - Sealed UnlockGuard in IDB enforces 3-strike lockout (4th wrong password -> PASSWORD_LOCKED)
+  const storeData = new Map();
+  let idbOpens = 0;
+  let idbWriteCommits = 0;
+  const makeRequest = (fn) => {
+    const req = {};
+    queueMicrotask(() => {
+      try {
+        req.result = fn();
+        req.onsuccess?.();
+      } catch (e) {
+        req.error = e;
+        req.onerror?.();
+      }
+    });
+    return req;
+  };
+  const fakeDb = {
+    createObjectStore() {},
+    transaction(_store, mode = "readonly") {
+      const tx = { oncomplete: null, onabort: null };
+      let aborted = false;
+      let writes = 0;
+      tx.abort = () => {
+        aborted = true;
+        queueMicrotask(() => tx.onabort?.());
+      };
+      const os = {
+        get: (key) =>
+          makeRequest(() => {
+            const val = storeData.get(key);
+            if (mode === "readonly") queueMicrotask(() => tx.oncomplete?.());
+            return val;
+          }),
+        put: (val, key) => {
+          writes += 1;
+          storeData.set(key, val);
+          queueMicrotask(() => {
+            if (!aborted) {
+              idbWriteCommits += 1;
+              tx.oncomplete?.();
+            }
+          });
+        },
+        delete: (key) => {
+          writes += 1;
+          storeData.delete(key);
+          queueMicrotask(() => {
+            if (!aborted) {
+              idbWriteCommits += 1;
+              tx.oncomplete?.();
+            }
+          });
+        },
+      };
+      return {
+        ...tx,
+        objectStore: () => os,
+        set oncomplete(fn) {
+          tx.oncomplete = fn;
+        },
+        set onabort(fn) {
+          tx.onabort = fn;
+        },
+      };
+    },
+    close() {},
+  };
+  globalThis.indexedDB = {
+    open() {
+      idbOpens += 1;
+      const req = { result: fakeDb };
+      queueMicrotask(() => {
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("device_bg.wasm")) {
+      const bytes = await readFile(new URL("./dist/device/device_bg.wasm", import.meta.url));
+      return new Response(bytes, { headers: { "content-type": "application/wasm" } });
+    }
+    return origFetch(url);
+  };
+  const replies = new Map();
+  globalThis.self = {
+    onmessage: null,
+    postMessage(msg, transfer) {
+      const resolve = replies.get(msg.id);
+      if (resolve) {
+        replies.delete(msg.id);
+        const delivered =
+          msg.value instanceof Uint8Array &&
+          Array.isArray(transfer) &&
+          transfer.includes(msg.value.buffer)
+            ? { ...msg, value: new Uint8Array(msg.value) }
+            : msg;
+        resolve(delivered);
+      }
+    },
+  };
+  await import("./dist/device/worker.js");
+  let nextId = 1;
+  const callWorker = (payload) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      replies.set(id, resolve);
+      globalThis.self.onmessage({ data: { id, ...payload } });
+    });
+
+  const created = await callWorker({ instance: "inst-w", user: "alice-w", op: "create" });
+  assert.equal(created.ok, true);
+  const { generation, device } = created.value;
+  const base = { instance: "inst-w", user: "alice-w", generation };
+
+  // Missing deviceId rejected with DEVICE_CHANGED
+  const noDev = await callWorker({ ...base, op: "mlsGenerateKeyPackages", args: { count: 4 } });
+  assert.deepEqual(noDev, { id: noDev.id, ok: false, code: "DEVICE_CHANGED" });
+
+  // PERF-05: Batch 4 KeyPackages commits exactly once
+  const commitsBeforeBatch = idbWriteCommits;
+  const batchRes = await callWorker({
+    ...base,
+    op: "mlsGenerateKeyPackages",
+    args: { deviceId: device.deviceId, count: 4 },
+  });
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.value.packages.length, 4);
+  assert.equal(idbWriteCommits - commitsBeforeBatch, 1);
+
+  // Create group, read-only summary skips commit, encrypt wipes Uint8Array
+  const gid = Buffer.from("worker-mls-room").toString("base64");
+  const grp = await callWorker({
+    ...base,
+    op: "mlsCreateGroup",
+    args: { deviceId: device.deviceId, groupIdB64: gid },
+  });
+  assert.equal(grp.ok, true);
+  const commitsBeforeSummary = idbWriteCommits;
+  const sum = await callWorker({
+    ...base,
+    op: "mlsGroupSummary",
+    args: { deviceId: device.deviceId, groupIdB64: gid },
+  });
+  assert.equal(sum.ok, true);
+  assert.equal(idbWriteCommits, commitsBeforeSummary, "read-only mlsGroupSummary must not commit");
+
+  const pt = new TextEncoder().encode("worker-secret-msg");
+  const aad = new TextEncoder().encode("worker-aad");
+  const enc = await callWorker({
+    ...base,
+    op: "mlsEncryptApplication",
+    args: { deviceId: device.deviceId, groupIdB64: gid, plaintext: pt, aad },
+  });
+  assert.equal(enc.ok, true);
+  assert.ok(
+    pt.every((b) => b === 0),
+    "worker must wipe plaintext Uint8Array",
+  );
+  assert.ok(
+    aad.every((b) => b === 0),
+    "worker must wipe aad Uint8Array",
+  );
+
+  // SEC-07 & SEC-22: passwordSealPayload (0 IDB commits!) + 3 wrong passwordOpenPayload -> 4th PASSWORD_LOCKED
+  const pwScope = {
+    instanceId: "inst-w",
+    userId: "alice-w",
+    dreamId: "dream-w",
+    resourceId: "diary-w",
+    location: "local",
+    keyVersion: 1,
+  };
+  const commitsBeforeSeal = idbWriteCommits;
+  const sealPw = new TextEncoder().encode("correct-worker-pass");
+  const sealPt = new TextEncoder().encode('{"secret":"ok"}');
+  const sealed = await callWorker({
+    ...base,
+    op: "passwordSealPayload",
+    args: { deviceId: device.deviceId, scope: pwScope, password: sealPw, plaintext: sealPt },
+  });
+  assert.equal(sealed.ok, true);
+  assert.equal(idbWriteCommits, commitsBeforeSeal, "read-only passwordSealPayload must not commit");
+  assert.ok(sealPw.every((b) => b === 0));
+  assert.ok(sealPt.every((b) => b === 0));
+
+  // Normal unlocked open succeeds with 0 IDB commits
+  const okOpen = await callWorker({
+    ...base,
+    op: "passwordOpenPayload",
+    args: {
+      deviceId: device.deviceId,
+      scope: pwScope,
+      password: new TextEncoder().encode("correct-worker-pass"),
+      sealed: sealed.value,
+    },
+  });
+  assert.equal(okOpen.ok, true);
+  assert.equal(new TextDecoder().decode(okOpen.value), '{"secret":"ok"}');
+  assert.equal(idbWriteCommits, commitsBeforeSeal, "normal passwordOpenPayload must not commit");
+
+  // 3 wrong password attempts -> 4th attempt returns PASSWORD_LOCKED (even with correct password!)
+  for (let i = 0; i < 3; i++) {
+    const wrong = await callWorker({
+      ...base,
+      op: "passwordOpenPayload",
+      args: {
+        deviceId: device.deviceId,
+        scope: pwScope,
+        password: new TextEncoder().encode(`wrong-pass-${i}`),
+        sealed: sealed.value,
+      },
+    });
+    assert.equal(wrong.ok, false);
+    assert.equal(wrong.code, "INTEGRITY");
+  }
+  const locked = await callWorker({
+    ...base,
+    op: "passwordOpenPayload",
+    args: {
+      deviceId: device.deviceId,
+      scope: pwScope,
+      password: new TextEncoder().encode("correct-worker-pass"),
+      sealed: sealed.value,
+    },
+  });
+  assert.equal(locked.ok, false);
+  assert.equal(locked.code, "PASSWORD_LOCKED");
+  assert.equal(idbOpens, 1, "worker must reuse single open IDB handle");
+  globalThis.fetch = origFetch;
+  console.log(
+    "Worker.js IDB handle reuse, read-only zero-commit, buffer wipe & sealed UnlockGuard lockout OK",
+  );
 }

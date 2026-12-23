@@ -129,7 +129,7 @@ impl SyncObjectKey {
         Ok(SyncCiphertext {
             format: "daydream.autosync/1".into(),
             scope,
-            nonce_b64: encode(&*nonce_bytes),
+            nonce_b64: encode(*nonce_bytes),
             ciphertext_b64: encode(&ct),
         })
     }
@@ -197,7 +197,7 @@ pub fn wrap_sync_key_at_rest(
     Ok(WrappedSyncKey {
         object_id: obj_key.object_id.clone(),
         key_version: obj_key.key_version,
-        nonce_b64: encode(&*nonce_bytes),
+        nonce_b64: encode(*nonce_bytes),
         wrapped_b64: encode(&wrapped),
     })
 }

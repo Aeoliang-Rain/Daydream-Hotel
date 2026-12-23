@@ -25,6 +25,7 @@ use mls_rs::{
 use mls_rs_core::{
     group::{EpochRecord, GroupState, GroupStateStorage},
     key_package::{KeyPackageData, KeyPackageStorage},
+    time::MlsTime,
 };
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
 use serde::{Deserialize, Serialize};
@@ -39,9 +40,10 @@ pub const MLS_CIPHERSUITE_ID: u16 = 1;
 
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
-const MAX_RETAINED_EPOCHS: usize = 8;
+const MAX_RETAINED_EPOCHS: usize = 0;
 const MAX_GROUPS: usize = 256;
 const MAX_PACKAGES: usize = 1024;
+const MAX_BATCH_PACKAGES: usize = 64;
 const MAX_USED_PACKAGES: usize = 32768;
 const MAX_PACKAGE_BYTES: usize = 65536;
 const MAX_CONTROL_BYTES: usize = 262144;
@@ -240,7 +242,7 @@ impl SnapshotGroupStore {
         for (encoded_gid, rec) in map {
             let gid = decode_bounded(&encoded_gid, 128)?;
             valid_gid(&gid)?;
-            require(rec.epochs.len() <= MAX_RETAINED_EPOCHS, Error::Invalid)?;
+            require(rec.epochs.len() == MAX_RETAINED_EPOCHS, Error::Invalid)?;
 
             let state_data = Zeroizing::new(decode_bounded(
                 &rec.state_b64.0,
@@ -380,6 +382,28 @@ impl SnapshotKeyPackageStore {
                 locked(&self.inner).map_err(|_| Error::Integrity)?.clone(),
             )),
         })
+    }
+
+    fn prune_for_insert(&mut self, now_secs: u64, needed: usize) -> Result<()> {
+        require(needed <= MAX_PACKAGES, Error::Invalid)?;
+        let mut map = locked(&self.inner).map_err(|_| Error::Integrity)?;
+        map.retain(|_, pkg| pkg.expiration > now_secs);
+        let limit = MAX_PACKAGES - needed;
+        while map.len() > limit {
+            let oldest = map
+                .iter()
+                .min_by(|(id_a, pkg_a), (id_b, pkg_b)| {
+                    pkg_a.expiration.cmp(&pkg_b.expiration).then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    map.remove(&id);
+                }
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     fn dump(&self) -> Result<BTreeMap<String, KeyPackageData>> {
@@ -984,37 +1008,53 @@ impl MlsDevice {
     }
 
     pub fn generate_key_package(&mut self) -> Result<MlsKeyPackageBundle> {
+        self.generate_key_packages(1)?
+            .pop()
+            .ok_or(Error::Invalid)
+    }
+
+    pub fn generate_key_packages(&mut self, count: usize) -> Result<Vec<MlsKeyPackageBundle>> {
+        require((1..=MAX_BATCH_PACKAGES).contains(&count), Error::Invalid)?;
+        let now_secs = MlsTime::now().seconds_since_epoch();
+
         self.transaction(|next| {
-            let msg = next
-                .client()?
-                .generate_key_package_message(
-                    Default::default(),
-                    Default::default(),
-                    None,
-                )
-                .map_err(|_| Error::Invalid)?;
+            next.kp_store.prune_for_insert(now_secs, count)?;
+            let client = next.client()?;
+            let mut bundles = Vec::with_capacity(count);
 
-            let kp = msg.as_key_package().ok_or(Error::Invalid)?;
-            let reference = package_reference(kp)?;
+            for _ in 0..count {
+                let msg = client
+                    .generate_key_package_message(
+                        Default::default(),
+                        Default::default(),
+                        None,
+                    )
+                    .map_err(|_| Error::Invalid)?;
 
-            require(
-                !next.used_packages.contains(&reference)
-                    && credential_id(kp.signing_identity())? == next.identity,
-                Error::Replay,
-            )?;
+                let kp = msg.as_key_package().ok_or(Error::Invalid)?;
+                let reference = package_reference(kp)?;
 
-            let bytes = msg.to_bytes().map_err(|_| Error::Invalid)?;
+                require(
+                    !next.used_packages.contains(&reference)
+                        && credential_id(kp.signing_identity())? == next.identity,
+                    Error::Replay,
+                )?;
 
-            require(
-                (64..=MAX_PACKAGE_BYTES).contains(&bytes.len()),
-                Error::Invalid,
-            )?;
+                let bytes = msg.to_bytes().map_err(|_| Error::Invalid)?;
 
-            Ok(MlsKeyPackageBundle {
-                ciphersuite: MLS_CIPHERSUITE_ID,
-                digest_sha256: hash(&bytes),
-                package_b64: encode(&bytes),
-            })
+                require(
+                    (64..=MAX_PACKAGE_BYTES).contains(&bytes.len()),
+                    Error::Invalid,
+                )?;
+
+                bundles.push(MlsKeyPackageBundle {
+                    ciphersuite: MLS_CIPHERSUITE_ID,
+                    digest_sha256: hash(&bytes),
+                    package_b64: encode(&bytes),
+                });
+            }
+
+            Ok(bundles)
         })
     }
 
@@ -1772,5 +1812,67 @@ mod tests {
 
         assert!(b.group_summary(b"one").is_err());
         assert!(b.encrypt_application(b"one", b"removed", b"").is_err());
+    }
+
+    #[test]
+    fn key_package_pruning_prevents_cap_exhaustion_and_prior_epochs_are_not_retained() {
+        let mut device = MlsDevice::generate("hotel", "alice", "pc").unwrap();
+        // Fill the KeyPackage store to MAX_PACKAGES with expired entries.
+        {
+            let mut map = locked(&device.kp_store.inner).unwrap();
+            for i in 0..MAX_PACKAGES {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                map.insert(
+                    id.to_vec(),
+                    KeyPackageData::new(vec![1; 16], vec![2; 32].into(), vec![3; 32].into(), 1),
+                );
+            }
+            assert_eq!(map.len(), MAX_PACKAGES);
+        }
+        // 1025th generation prunes expired entries and succeeds.
+        let fresh = device.generate_key_package().unwrap();
+        assert_eq!(fresh.ciphersuite, MLS_CIPHERSUITE_ID);
+        assert_eq!(locked(&device.kp_store.inner).unwrap().len(), 1);
+
+        // Fill to MAX_PACKAGES with non-expired entries, then batch-generate 16:
+        // oldest unused entries are evicted cleanly so cap is never wedged.
+        let far_future = MlsTime::now().seconds_since_epoch().saturating_add(86_400);
+        {
+            let mut map = locked(&device.kp_store.inner).unwrap();
+            for i in 0..(MAX_PACKAGES - 1) {
+                let mut id = [0xAAu8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                map.insert(
+                    id.to_vec(),
+                    KeyPackageData::new(
+                        vec![1; 16],
+                        vec![2; 32].into(),
+                        vec![3; 32].into(),
+                        far_future + i as u64,
+                    ),
+                );
+            }
+            assert_eq!(map.len(), MAX_PACKAGES);
+        }
+        let batch = device.generate_key_packages(16).unwrap();
+        assert_eq!(batch.len(), 16);
+        assert_eq!(locked(&device.kp_store.inner).unwrap().len(), MAX_PACKAGES);
+
+        // Advance 5 epochs and verify snapshot retains 0 prior-epoch secrets.
+        let mut alice = MlsDevice::generate("hotel", "alice", "pc-epochs").unwrap();
+        alice.create_group(b"epoch-test").unwrap();
+        for expected in 1..=5 {
+            alice.prepare_self_update(b"epoch-test").unwrap();
+            let summary = alice.confirm_pending_commit(b"epoch-test").unwrap();
+            assert_eq!(summary.epoch, expected);
+        }
+        let snap_str = alice.export_snapshot().unwrap();
+        let snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
+        let group_entry = &snap["groups"][encode(b"epoch-test")];
+        assert_eq!(group_entry["epochs"].as_array().unwrap().len(), 0);
+        // Restoring from zero-prior-epoch snapshot still works cleanly.
+        let restored = MlsDevice::import_snapshot(&snap_str).unwrap();
+        assert_eq!(restored.group_summary(b"epoch-test").unwrap().epoch, 5);
     }
 }

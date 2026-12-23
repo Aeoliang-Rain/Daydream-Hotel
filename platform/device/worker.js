@@ -16,11 +16,14 @@ const failures = new Set([
   "UNKNOWN_OPERATION",
   "OUTBOX_FULL",
   "REQUEST_CONFLICT",
+  "PASSWORD_LOCKED",
 ]);
 const store = "identities";
+const MAX_GUARD_ENTRIES = 256;
 
 const mlsOperations = new Set([
   "mlsGenerateKeyPackage",
+  "mlsGenerateKeyPackages",
   "mlsCreateGroup",
   "mlsPrepareAddMember",
   "mlsPrepareRemoveMember",
@@ -42,7 +45,16 @@ const passwordOperations = new Set([
   "passwordSealPayload",
   "passwordOpenPayload",
 ]);
+const passwordUnlockOperations = new Set(["passwordUnwrapKey", "passwordOpenPayload"]);
 const syncOperations = new Set(["syncSealItem", "syncOpenItem"]);
+const readOnlySecureOperations = new Set([
+  "mlsGroupSummary",
+  "mlsExportSecret",
+  "passwordWrapKey",
+  "passwordSealPayload",
+  "syncSealItem",
+  "syncOpenItem",
+]);
 
 function epoch(value) {
   if (!Number.isSafeInteger(value) || value < 0) throw "INVALID_RECORD";
@@ -64,6 +76,82 @@ function wipe(value) {
   if (value instanceof Uint8Array) value.fill(0);
 }
 
+function guardKeyForScope(owner, rawScope) {
+  if (!rawScope || typeof rawScope !== "object" || Array.isArray(rawScope)) throw "INVALID_RECORD";
+  const { instanceId, userId, dreamId, resourceId, keyVersion } = rawScope;
+  const location = rawScope.location === undefined ? "cloud" : rawScope.location;
+  if (
+    typeof instanceId !== "string" ||
+    typeof userId !== "string" ||
+    typeof dreamId !== "string" ||
+    !dreamId.length ||
+    dreamId.length > 256 ||
+    typeof resourceId !== "string" ||
+    !resourceId.length ||
+    resourceId.length > 256 ||
+    (location !== "local" && location !== "cloud") ||
+    !Number.isSafeInteger(keyVersion) ||
+    keyVersion <= 0
+  )
+    throw "INVALID_RECORD";
+  if (instanceId !== owner.instanceId || userId !== owner.userId) throw "UNTRUSTED_DEVICE";
+  return JSON.stringify([instanceId, userId, dreamId, resourceId, location, keyVersion]);
+}
+
+function backoffDelaySecs(consecutiveFailures) {
+  if (consecutiveFailures <= 2) return 0;
+  if (consecutiveFailures === 3) return 5;
+  if (consecutiveFailures === 4) return 15;
+  if (consecutiveFailures === 5) return 60;
+  if (consecutiveFailures <= 9) return 300;
+  return 900;
+}
+
+async function loadGuards(prior, scope) {
+  if (!prior.guardSealed) return {};
+  try {
+    const plain = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: prior.guardIv,
+          additionalData: new TextEncoder().encode(`guard:${scope}`),
+        },
+        prior.root,
+        prior.guardSealed,
+      ),
+    );
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(plain));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
+      return parsed;
+    } finally {
+      plain.fill(0);
+    }
+  } catch {
+    throw "INTEGRITY";
+  }
+}
+
+async function sealGuards(root, scope, guards) {
+  const guardIv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(guards));
+  try {
+    const guardSealed = await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: guardIv,
+        additionalData: new TextEncoder().encode(`guard:${scope}`),
+      },
+      root,
+      plain,
+    );
+    return { guardIv, guardSealed };
+  } finally {
+    plain.fill(0);
+  }
+}
+
 function performSecureDeviceOperation(device, op, a) {
   const gid = () => stringArg(a.groupIdB64, 172);
   const commit = () => stringArg(a.commitB64, 349528);
@@ -75,6 +163,9 @@ function performSecureDeviceOperation(device, op, a) {
   switch (op) {
     case "mlsGenerateKeyPackage":
       return JSON.parse(device.mlsGenerateKeyPackage());
+    case "mlsGenerateKeyPackages":
+      if (!Number.isSafeInteger(a.count) || a.count < 1 || a.count > 64) throw "INVALID_RECORD";
+      return JSON.parse(device.mlsGenerateKeyPackages(a.count));
     case "mlsCreateGroup":
       return JSON.parse(device.mlsCreateGroup(gid()));
     case "mlsPrepareAddMember":
@@ -155,13 +246,31 @@ function performSecureDeviceOperation(device, op, a) {
       throw "UNKNOWN_OPERATION";
   }
 }
+
+let cachedDbPromise;
 function open() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open("daydream-device-v1", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(store);
-    request.onsuccess = () => resolve(request.result);
-    request.onblocked = request.onerror = () => reject(Error("STORAGE"));
-  });
+  if (!cachedDbPromise) {
+    cachedDbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open("daydream-device-v1", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(store);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onclose = () => {
+          cachedDbPromise = undefined;
+        };
+        db.onversionchange = () => {
+          cachedDbPromise = undefined;
+          db.close();
+        };
+        resolve(db);
+      };
+      request.onblocked = request.onerror = () => {
+        cachedDbPromise = undefined;
+        reject(Error("STORAGE"));
+      };
+    });
+  }
+  return cachedDbPromise;
 }
 
 function load(db, scope) {
@@ -210,10 +319,13 @@ async function create(instance, user, scope) {
       root,
       key,
     );
+    const { guardIv, guardSealed } = await sealGuards(root, scope, {});
     return {
       root,
       iv,
       sealed,
+      guardIv,
+      guardSealed,
       generation: crypto.randomUUID(),
       pending: [],
       identity: device.publicIdentity(),
@@ -332,9 +444,57 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
       let result;
       let released = false;
       try {
+        if (passwordUnlockOperations.has(op)) {
+          const guardKey = guardKeyForScope(owner, args.scope);
+          bytes(args.password, 1024, 1);
+          const guards = await loadGuards(prior, scope);
+          const nowUnix = Math.floor(Date.now() / 1000);
+          const existing = guards[guardKey];
+          if (
+            existing &&
+            typeof existing.lockedUntilUnix === "number" &&
+            nowUnix < existing.lockedUntilUnix
+          ) {
+            throw "PASSWORD_LOCKED";
+          }
+          try {
+            result = performSecureDeviceOperation(vault, op, args);
+          } catch (unlockError) {
+            const postNow = Math.floor(Date.now() / 1000);
+            if (
+              !Object.hasOwn(guards, guardKey) &&
+              Object.keys(guards).length >= MAX_GUARD_ENTRIES
+            ) {
+              for (const [k, g] of Object.entries(guards)) {
+                if (!g || (g.consecutiveFailures === 0 && g.lockedUntilUnix <= postNow)) {
+                  delete guards[k];
+                }
+              }
+              if (Object.keys(guards).length >= MAX_GUARD_ENTRIES) throw "PASSWORD_LOCKED";
+            }
+            const nextFailures = ((existing?.consecutiveFailures ?? 0) | 0) + 1;
+            const delaySecs = backoffDelaySecs(nextFailures);
+            guards[guardKey] = {
+              consecutiveFailures: nextFailures,
+              lockedUntilUnix: postNow + delaySecs,
+            };
+            const sealedGuard = await sealGuards(prior.root, scope, guards);
+            await commit(db, scope, prior, { ...prior, ...sealedGuard });
+            throw unlockError;
+          }
+          if (existing && (existing.consecutiveFailures > 0 || existing.lockedUntilUnix > 0)) {
+            delete guards[guardKey];
+            const sealedGuard = await sealGuards(prior.root, scope, guards);
+            await commit(db, scope, prior, { ...prior, ...sealedGuard });
+          }
+          released = true;
+          return result;
+        }
         result = performSecureDeviceOperation(vault, op, args);
-        const protectedState = vault.protect(key);
-        await commit(db, scope, prior, { ...prior, protectedState });
+        if (!readOnlySecureOperations.has(op)) {
+          const protectedState = vault.protect(key);
+          await commit(db, scope, prior, { ...prior, protectedState });
+        }
         released = true;
         return result;
       } finally {
@@ -342,10 +502,14 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
         wipe(args.password);
         wipe(args.dataKey);
         wipe(args.plaintext);
+        wipe(args.aad);
+        wipe(args.label);
+        wipe(args.context);
+        wipe(args.keyBytes);
       }
     }
     // Immutable object operations never advance the messaging ratchet.
-    if (["storageSeal", "storageOpen", "storageShare"].includes(op))
+    if (["storageSeal", "storageOpen", "storageShare", "attest", "permit", "delivery"].includes(op))
       return perform(vault, op, args);
     const { request, context } = args;
     const pending = prior.pending;
@@ -387,10 +551,9 @@ self.onmessage = ({ data }) => {
   serial = serial.then(async () => {
     const id = data?.id;
     if (!Number.isSafeInteger(id)) return;
-    let db;
     try {
       await ready;
-      db = await open();
+      const db = await open();
       const value = await execute(db, data);
       if (
         value instanceof Uint8Array &&
@@ -419,8 +582,14 @@ self.onmessage = ({ data }) => {
         wipe(data?.args?.keyBytes);
         wipe(data?.args?.plaintext);
       }
-      if (data?.op === "mlsEncryptApplication") wipe(data?.args?.plaintext);
-      db?.close();
+      if (data?.op === "mlsEncryptApplication") {
+        wipe(data?.args?.plaintext);
+        wipe(data?.args?.aad);
+      }
+      if (data?.op === "mlsExportSecret") {
+        wipe(data?.args?.label);
+        wipe(data?.args?.context);
+      }
     }
   });
 };

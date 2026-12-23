@@ -483,6 +483,14 @@ impl DeviceVault {
         wire(&self.mls.generate_key_package()?)
     }
 
+    #[wasm_bindgen(js_name = mlsGenerateKeyPackages)]
+    pub fn mls_generate_key_packages(&mut self, count: u32) -> Result<String> {
+        let count = usize::try_from(count).map_err(|_| Error::Invalid)?;
+        require((1..=64).contains(&count), Error::Invalid)?;
+        let packages = self.mls.generate_key_packages(count)?;
+        wire(&serde_json::json!({ "packages": packages }))
+    }
+
     #[wasm_bindgen(js_name = mlsCreateGroup)]
     pub fn mls_create_group(&mut self, group_id_b64: &str) -> Result<String> {
         wire(&self.mls.create_group(&mls_gid(group_id_b64)?)?)

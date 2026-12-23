@@ -26,6 +26,10 @@ pub const MAX_T_COST: u32 = 16;
 pub const MAX_P_COST: u32 = 8;
 const AAD_DOMAIN: &[u8] = b"daydream-password-key-wrap-v1\0";
 
+fn default_scope_location() -> String {
+    "cloud".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasswordWrapScope {
@@ -33,6 +37,8 @@ pub struct PasswordWrapScope {
     pub user_id: String,
     pub dream_id: String,
     pub resource_id: String,
+    #[serde(default = "default_scope_location")]
+    pub location: String,
     pub key_version: u32,
 }
 
@@ -43,6 +49,7 @@ impl PasswordWrapScope {
                 && label(&self.user_id)
                 && label(&self.dream_id)
                 && label(&self.resource_id)
+                && matches!(self.location.as_str(), "local" | "cloud")
                 && self.key_version > 0,
             Error::Invalid,
         )
@@ -106,6 +113,7 @@ fn build_aad(
             "userId": scope.user_id,
             "dreamId": scope.dream_id,
             "resourceId": scope.resource_id,
+            "location": scope.location,
             "keyVersion": scope.key_version,
             "mCostKib": m_cost_kib,
             "tCost": t_cost,
@@ -138,7 +146,7 @@ fn wrap_key_with_params(
     let salt = random::<16>()?;
     let nonce_bytes = random::<12>()?;
     let kek = derive_kek(password, &salt, params)?;
-    let salt_b64 = encode(&*salt);
+    let salt_b64 = encode(*salt);
     let aad = build_aad(&scope, m_cost_kib, t_cost, p_cost, &salt_b64)?;
     let cipher = Aes256Gcm::new_from_slice(kek.as_ref()).map_err(|_| Error::Invalid)?;
     let ciphertext = cipher
@@ -157,7 +165,7 @@ fn wrap_key_with_params(
         t_cost,
         p_cost,
         salt_b64,
-        nonce_b64: encode(&*nonce_bytes),
+        nonce_b64: encode(*nonce_bytes),
         wrapped_key_b64: encode(&ciphertext),
         scope,
     })
@@ -292,7 +300,7 @@ pub fn seal_payload_with_password(
     Ok(PasswordSealedPayload {
         format: "daydream.pwstorage/1".into(),
         wrapped_key,
-        nonce_b64: encode(&*nonce_bytes),
+        nonce_b64: encode(*nonce_bytes),
         ciphertext_b64: encode(&ciphertext),
     })
 }
@@ -330,6 +338,7 @@ mod tests {
             user_id: "user-1".into(),
             dream_id: "dream-1".into(),
             resource_id: "diary".into(),
+            location: "local".into(),
             key_version: 1,
         }
     }
@@ -356,6 +365,38 @@ mod tests {
             unwrap_key_with_password(b"correct-horse-battery", &wrapped, &other_scope).unwrap_err(),
             Error::Untrusted
         );
+
+        // Cross-location unwrap (local envelope claimed as cloud) fails Untrusted
+        let mut cloud_scope = scope.clone();
+        cloud_scope.location = "cloud".into();
+        assert_eq!(
+            unwrap_key_with_password(b"correct-horse-battery", &wrapped, &cloud_scope).unwrap_err(),
+            Error::Untrusted
+        );
+
+        // Mutating wrapped.scope.location to match cloud_scope fails AAD Integrity
+        let mut relocated = wrapped.clone();
+        relocated.scope.location = "cloud".into();
+        assert_eq!(
+            unwrap_key_with_password(b"correct-horse-battery", &relocated, &cloud_scope)
+                .unwrap_err(),
+            Error::Integrity
+        );
+
+        // Invalid location rejected
+        let mut bad_loc = scope.clone();
+        bad_loc.location = "offline".into();
+        assert_eq!(
+            wrap_key_with_password(b"correct-horse-battery", &key, bad_loc).unwrap_err(),
+            Error::Invalid
+        );
+
+        // Legacy JSON omitting `location` defaults conservatively to `"cloud"`
+        let legacy: PasswordWrapScope = serde_json::from_str(
+            r#"{"instanceId":"inst-1","userId":"user-1","dreamId":"dream-1","resourceId":"diary","keyVersion":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.location, "cloud");
 
         // Downgraded weak KDF params rejected on production unwrap
         let weak = wrap_key_with_params(b"pw", &key, scope.clone(), 1024, 1, 1, false).unwrap();
