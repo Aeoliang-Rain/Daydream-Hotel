@@ -24,7 +24,12 @@ def make_src(lib, bindings=None):
 class RustNodeWorkerTests(unittest.TestCase):
     def test_accepts_clean_source_and_string_literals(self):
         # compass/local/src/lib.rs legitimately references "env.getLimits" inside a string literal.
-        lib = 'pub fn run() -> &\'static str { let _ = "env.getLimits"; let _ = "path/link"; "ok" }\n'
+        lib = (
+            "pub fn run() -> &'static str {\n"
+            "    let _ = ('\\'', '\"', '\\\\', '\\u{27}', b'\\'', b'\\\\', b'\\x27');\n"
+            '    let _ = "env.getLimits"; let _ = "path/link"; "ok"\n'
+            "}\n"
+        )
         files = worker.contents(make_src(lib))
         self.assertEqual(files, {"lib.rs": lib})
 
@@ -60,6 +65,11 @@ class RustNodeWorkerTests(unittest.TestCase):
             '/* unclosed block comment',
             'let s = "unclosed string;',
             'let s = r#"unclosed raw string;',
+            "let _ = ('\\'','\"'); let data = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\'','\"');",
+            "let _ = ('\\\\','\"'); let data = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\\\','\"');",
+            "let _ = (b'\\'',b'\"'); let data = include_bytes!(\"/proc/self/mountinfo\"); let _ = (b'\\'',b'\"');",
+            "let _ = ('\\; include_bytes!(\"/proc/self/mountinfo\");",
+            "let _ = (b'\\; include_bytes!(\"/proc/self/mountinfo\");",
         ]
         for payload in attacks:
             with self.subTest(payload=payload):

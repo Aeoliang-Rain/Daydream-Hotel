@@ -144,27 +144,71 @@ def strip_rust_comments(body, blank_strings=False):
             if not prev_is_ident:
                 start = i
                 j = i + 2
-                if j < n and body[j] == "\\":
-                    j += 2
-                    while j < n and body[j] != "'" and body[j] != "\n":
-                        j += 1
-                elif j < n:
+                if j >= n:
+                    raise ValueError("RUST_SOURCE")
+                if body[j] == "\\":
+                    if j + 1 >= n:
+                        raise ValueError("RUST_SOURCE")
+                    esc = body[j + 1]
+                    if esc in ("n", "r", "t", "\\", "0", "'", '"'):
+                        j += 2
+                    elif esc == "x":
+                        if j + 3 >= n or not all(
+                            c in "0123456789abcdefABCDEF" for c in body[j + 2 : j + 4]
+                        ):
+                            raise ValueError("RUST_SOURCE")
+                        j += 4
+                    else:
+                        raise ValueError("RUST_SOURCE")
+                elif body[j] not in ("'", "\n", "\r"):
                     j += 1
+                else:
+                    raise ValueError("RUST_SOURCE")
                 if j >= n or body[j] != "'":
                     raise ValueError("RUST_SOURCE")
                 i = j + 1
                 out.append("''" if blank_strings else body[start:i])
                 continue
         if ch == "'":
-            if i + 2 < n and body[i + 1] == "\\":
+            if i + 1 < n and body[i + 1] == "\\":
                 j = i + 2
-                while j < n and body[j] != "'" and body[j] != "\n":
+                if j >= n:
+                    raise ValueError("RUST_SOURCE")
+                esc = body[j]
+                if esc in ("n", "r", "t", "\\", "0", "'", '"'):
                     j += 1
-                if j < n and body[j] == "'":
-                    out.append("''" if blank_strings else body[i : j + 1])
-                    i = j + 1
-                    continue
-            elif i + 2 < n and body[i + 1] != "'" and body[i + 1] != "\n" and body[i + 2] == "'":
+                elif esc == "x":
+                    if j + 2 >= n or not all(
+                        c in "0123456789abcdefABCDEF" for c in body[j + 1 : j + 3]
+                    ):
+                        raise ValueError("RUST_SOURCE")
+                    j += 3
+                elif esc == "u":
+                    if j + 2 >= n or body[j + 1] != "{":
+                        raise ValueError("RUST_SOURCE")
+                    k = j + 2
+                    digits = 0
+                    while k < n and body[k] != "}":
+                        if body[k] in "0123456789abcdefABCDEF":
+                            digits += 1
+                        elif body[k] != "_":
+                            raise ValueError("RUST_SOURCE")
+                        k += 1
+                    if k >= n or body[k] != "}" or not (1 <= digits <= 6):
+                        raise ValueError("RUST_SOURCE")
+                    j = k + 1
+                else:
+                    raise ValueError("RUST_SOURCE")
+                if j >= n or body[j] != "'":
+                    raise ValueError("RUST_SOURCE")
+                out.append("''" if blank_strings else body[i : j + 1])
+                i = j + 1
+                continue
+            elif (
+                i + 2 < n
+                and body[i + 1] not in ("'", "\n", "\r")
+                and body[i + 2] == "'"
+            ):
                 out.append("''" if blank_strings else body[i : i + 3])
                 i += 3
                 continue
