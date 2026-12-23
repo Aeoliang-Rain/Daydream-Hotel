@@ -355,19 +355,23 @@ fn escape(v: &Value) -> String {
         .replace('\'', "&#39;")
 }
 fn render(body: String) -> Response {
-    render_with_header("酒店隐私授权 · 白日梦酒店", "云端隐私授权", body)
+    render_with_header("酒店隐私授权", "云端隐私授权", body)
 }
-fn render_with_header(title: &str, badge: &str, body: String) -> Response {
-    let markup = include_str!("../../identity/privacy.html")
-        .replace("{{TITLE}}", title)
+fn render_template(template: &str, title: &str, badge: &str, body: &str) -> String {
+    let short = title.strip_suffix(" · 白日梦酒店").unwrap_or(title);
+    template
+        .replace("{{TITLE}}", short)
         .replace("{{HEADER}}", badge)
         .replace("{{BADGE}}", badge)
         .replace(
             "<title>酒店隐私授权 · 白日梦酒店</title>",
-            &format!("<title>{title}</title>"),
+            &format!("<title>{short} · 白日梦酒店</title>"),
         )
         .replace("<span>云端隐私授权</span>", &format!("<span>{badge}</span>"))
-        .replace("{{CONTENT}}", &body);
+        .replace("{{CONTENT}}", body)
+}
+fn render_with_header(title: &str, badge: &str, body: String) -> Response {
+    let markup = render_template(include_str!("../../identity/privacy.html"), title, badge, &body);
     let mut response = Html(markup).into_response();
     for (key, value) in [
         ("x-frame-options", "DENY"),
@@ -645,7 +649,7 @@ async fn manage_page(
         &json!([id, info["operation"], info["display"]]),
     );
     let body = render_manage_body(&info["display"], &token);
-    let mut out = render_with_header("云端权限与隐私管理 · 白日梦酒店", "云端权限管理", body);
+    let mut out = render_with_header("云端权限与隐私管理", "云端权限管理", body);
     if let Some(cookie) = set {
         out.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -711,7 +715,7 @@ async fn manage_submit(
         "已撤销所选云端权限"
     };
     Ok(render_with_header(
-        "云端权限与隐私管理 · 白日梦酒店",
+        "云端权限与隐私管理",
         "云端权限管理",
         format!("<h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p>"),
     ))
@@ -806,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn manage_header_parameterizes_title_and_badge_and_cookie_precheck_rejects_unauthenticated() {
         let resp = super::render_with_header(
-            "云端权限与隐私管理 · 白日梦酒店",
+            "云端权限与隐私管理",
             "云端权限管理",
             "<h1>管理</h1>".to_owned(),
         );
@@ -815,7 +819,19 @@ mod tests {
             .unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains("<title>云端权限与隐私管理 · 白日梦酒店</title>"));
+        assert!(!text.contains("白日梦酒店 · 白日梦酒店"));
         assert!(text.contains("<span>云端权限管理</span>"));
+
+        // Verify post-merge template with `{{TITLE}} · 白日梦酒店` does not duplicate suffix.
+        let merged = super::render_template(
+            "<title>{{TITLE}} · 白日梦酒店</title><span>{{HEADER}}</span>{{CONTENT}}",
+            "云端权限与隐私管理",
+            "云端权限管理",
+            "<h1>管理</h1>",
+        );
+        assert!(merged.contains("<title>云端权限与隐私管理 · 白日梦酒店</title>"));
+        assert!(!merged.contains("白日梦酒店 · 白日梦酒店"));
+        assert!(merged.contains("<span>云端权限管理</span>"));
 
         let mut h = axum::http::HeaderMap::new();
         assert!(!super::has_valid_privacy_cookie(&h));
