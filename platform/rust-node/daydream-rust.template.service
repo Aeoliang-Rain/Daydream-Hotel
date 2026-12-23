@@ -11,7 +11,9 @@ StandardError=null
 ExecStart=/usr/bin/python3 -I /opt/daydream/rust/worker.py /opt/daydream/rust/kit
 UMask=0077
 RuntimeMaxSec=20
+TimeoutStopSec=5
 LimitCORE=0
+LimitNOFILE=128
 KillMode=control-group
 TasksMax=48
 MemoryMax=1G
@@ -29,4 +31,5 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX
 TemporaryFileSystem=/tmp:rw,nodev,nosuid,noexec,size=72M,mode=1777
-InaccessiblePaths=-/etc/daydream -/run/credentials
+InaccessiblePaths=-/etc/daydream -/run/credentials -/run/postgresql -/var/lib/daydream -/srv/daydream
+SystemCallArchitectures=native
