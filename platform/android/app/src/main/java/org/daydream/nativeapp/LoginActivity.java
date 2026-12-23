@@ -1,6 +1,7 @@
 package org.daydream.nativeapp;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.*;
@@ -52,6 +53,11 @@ public final class LoginActivity extends Activity {
         }catch(RuntimeException|LinkageError unsupported){failed.run();}
     }
     @Override protected void onCreate(Bundle state) {
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+        setTheme(night
+            ? android.R.style.Theme_Material_Dialog_NoActionBar
+            : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");

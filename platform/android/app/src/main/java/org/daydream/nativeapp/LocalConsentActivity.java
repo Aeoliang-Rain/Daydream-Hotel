@@ -2,19 +2,25 @@ package org.daydream.nativeapp;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -44,6 +50,14 @@ public final class LocalConsentActivity extends Activity {
     public static final String EXTRA_REQUEST_JSON = "requestJson";
     public static final String EXTRA_DECISION_JSON = "decisionJson";
 
+    private static final String[][] CLOUD_PERMS = new String[][] {
+        {"cloudPrivacyRead", "云端隐私读取（高风险）"},
+        {"payment", "付费与扣费（高风险）"},
+        {"destructiveDelete", "不可逆删除（高风险）"},
+        {"outboundSend", "代为对外发送（高风险）"},
+        {"crossDreamDelegation", "跨梦境委托（高风险）"},
+        {"studioPublish", "造梦空间发布与上架（高风险）"},
+    };
     private static final String[][] NORMAL_LOCAL_PERMS = new String[][] {
         {"notifications", "通知"},
         {"backgroundRun", "后台运行"},
@@ -98,7 +112,14 @@ public final class LocalConsentActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        setTheme(night
+                ? android.R.style.Theme_Material_Dialog_NoActionBar
+                : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(savedInstanceState);
+        int errorColor = night ? 0xFFFFA7B7 : 0xFFB00020;
+        int mutedColor = night ? 0xFFC4D0E5 : 0xFF52607A;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().setDimAmount(0.45f);
@@ -167,6 +188,7 @@ public final class LocalConsentActivity extends Activity {
                 TextView warning = new TextView(this);
                 warning.setText(PASSWORD_LOSS_WARNING);
                 warning.setTextSize(13f);
+                warning.setTextColor(errorColor);
                 warning.setPadding(0, pad / 2, 0, pad / 2);
                 bodyBox.addView(warning);
             }
@@ -175,6 +197,9 @@ public final class LocalConsentActivity extends Activity {
             primaryPasswordField.setHint(passwordCreateMode ? "输入新加密密码" : "输入解锁密码");
             primaryPasswordField.setInputType(
                     InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            primaryPasswordField.setSingleLine(true);
+            primaryPasswordField.setImeOptions(
+                    passwordCreateMode ? EditorInfo.IME_ACTION_NEXT : EditorInfo.IME_ACTION_DONE);
             primaryPasswordField.setFilterTouchesWhenObscured(true);
             bodyBox.addView(primaryPasswordField);
 
@@ -184,6 +209,8 @@ public final class LocalConsentActivity extends Activity {
                 confirmPasswordField.setHint("再次输入密码确认");
                 confirmPasswordField.setInputType(
                         InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                confirmPasswordField.setSingleLine(true);
+                confirmPasswordField.setImeOptions(EditorInfo.IME_ACTION_DONE);
                 confirmPasswordField.setFilterTouchesWhenObscured(true);
                 bodyBox.addView(confirmPasswordField);
 
@@ -195,6 +222,9 @@ public final class LocalConsentActivity extends Activity {
 
             TextView validation = new TextView(this);
             validation.setTextSize(13f);
+            validation.setTextColor(errorColor);
+            validation.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            validation.setPadding(0, pad / 4, 0, 0);
             bodyBox.addView(validation);
 
             scroll.addView(bodyBox);
@@ -223,14 +253,14 @@ public final class LocalConsentActivity extends Activity {
                     validation.setText("请先勾选不可恢复风险确认");
                     return;
                 }
-                byte[] first = primaryPasswordField.getText().toString().getBytes(StandardCharsets.UTF_8);
+                byte[] first = extractUtf8(primaryPasswordField.getText());
                 if (first.length == 0 || first.length > 1024) {
                     Arrays.fill(first, (byte) 0);
                     validation.setText("密码长度需为 1–1024 字节");
                     return;
                 }
                 if (passwordCreateMode && confirmPasswordField != null) {
-                    byte[] second = confirmPasswordField.getText().toString().getBytes(StandardCharsets.UTF_8);
+                    byte[] second = extractUtf8(confirmPasswordField.getText());
                     boolean same = Arrays.equals(first, second);
                     Arrays.fill(second, (byte) 0);
                     if (!same) {
@@ -242,6 +272,18 @@ public final class LocalConsentActivity extends Activity {
                 clearPasswordFields();
                 finishWithPassword(first);
             });
+            EditText doneField = passwordCreateMode ? confirmPasswordField : primaryPasswordField;
+            if (doneField != null) {
+                doneField.setOnEditorActionListener((v, actionId, event) -> {
+                    if (actionId == EditorInfo.IME_ACTION_DONE) {
+                        submit.performClick();
+                        return true;
+                    }
+                    return false;
+                });
+            }
+            primaryPasswordField.requestFocus();
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
             actions.addView(submit);
             root.addView(actions);
         } else if (loginMode) {
@@ -273,7 +315,7 @@ public final class LocalConsentActivity extends Activity {
             if (cloudArr != null && cloudArr.length() > 0) {
                 for (int i = 0; i < cloudArr.length(); i++) {
                     if (i > 0) cloudSummary.append("、");
-                    cloudSummary.append(cloudArr.optString(i, ""));
+                    cloudSummary.append(cloudPermLabel(cloudArr.optString(i, "")));
                 }
             } else {
                 cloudSummary.append("无（仅普通登录）");
@@ -334,40 +376,66 @@ public final class LocalConsentActivity extends Activity {
 
             final JSONObject baselineRet = initRetention;
             final String cloudDisplay = cloudSummary.toString();
+            final boolean[] syncing = new boolean[] {false};
             Runnable syncState = () -> {
-                CheckBox rem = retBoxes.get("rememberAccount");
-                CheckBox data = retBoxes.get("retainLocalData");
-                CheckBox stay = retBoxes.get("keepLoggedIn");
-                CheckBox auto = retBoxes.get("autoLogin");
-                CheckBox keys = retBoxes.get("retainDeviceKeys");
-                if (rem != null && !rem.isChecked()) {
-                    if (data != null) data.setChecked(false);
-                    if (stay != null) stay.setChecked(false);
-                    if (auto != null) auto.setChecked(false);
-                    if (keys != null) keys.setChecked(false);
-                }
-                if (stay != null && !stay.isChecked() && auto != null) {
-                    auto.setChecked(false);
-                }
-                boolean unchanged = true;
-                for (String[] entry : RETENTION_FIELDS) {
-                    CheckBox cb = retBoxes.get(entry[0]);
-                    if (cb != null && cb.isChecked() != baselineRet.optBoolean(entry[0], false)) {
-                        unchanged = false;
-                        break;
+                if (syncing[0]) return;
+                syncing[0] = true;
+                try {
+                    CheckBox rem = retBoxes.get("rememberAccount");
+                    CheckBox data = retBoxes.get("retainLocalData");
+                    CheckBox stay = retBoxes.get("keepLoggedIn");
+                    CheckBox auto = retBoxes.get("autoLogin");
+                    CheckBox bg = retBoxes.get("backgroundOnline");
+                    CheckBox keys = retBoxes.get("retainDeviceKeys");
+                    RetentionState st = computeRetentionState(
+                            rem != null && rem.isChecked(),
+                            data != null && data.isChecked(),
+                            stay != null && stay.isChecked(),
+                            auto != null && auto.isChecked(),
+                            bg != null && bg.isChecked(),
+                            keys != null && keys.isChecked());
+                    if (data != null) {
+                        if (data.isChecked() != st.retainLocalData) data.setChecked(st.retainLocalData);
+                        data.setEnabled(st.retainLocalDataEnabled);
                     }
-                }
-                if (unchanged) {
-                    for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
-                        if (item.getValue().isChecked() != initLocalAllowed.contains(item.getKey())) {
+                    if (stay != null) {
+                        if (stay.isChecked() != st.keepLoggedIn) stay.setChecked(st.keepLoggedIn);
+                        stay.setEnabled(st.keepLoggedInEnabled);
+                    }
+                    if (auto != null) {
+                        if (auto.isChecked() != st.autoLogin) auto.setChecked(st.autoLogin);
+                        auto.setEnabled(st.autoLoginEnabled);
+                    }
+                    if (bg != null) {
+                        if (bg.isChecked() != st.backgroundOnline) bg.setChecked(st.backgroundOnline);
+                        bg.setEnabled(st.backgroundOnlineEnabled);
+                    }
+                    if (keys != null) {
+                        if (keys.isChecked() != st.retainDeviceKeys) keys.setChecked(st.retainDeviceKeys);
+                        keys.setEnabled(st.retainDeviceKeysEnabled);
+                    }
+                    boolean unchanged = true;
+                    for (String[] entry : RETENTION_FIELDS) {
+                        CheckBox cb = retBoxes.get(entry[0]);
+                        if (cb != null && cb.isChecked() != baselineRet.optBoolean(entry[0], false)) {
                             unchanged = false;
                             break;
                         }
                     }
+                    if (unchanged) {
+                        for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
+                            if (item.getValue().isChecked() != initLocalAllowed.contains(item.getKey())) {
+                                unchanged = false;
+                                break;
+                            }
+                        }
+                    }
+                    statusBadge.setText(
+                            "当前预设：" + (unchanged ? initialPreset : "自定义")
+                                    + "　·　云端已确认（只读）：" + cloudDisplay);
+                } finally {
+                    syncing[0] = false;
                 }
-                statusBadge.setText(
-                        "当前预设：" + (unchanged ? initialPreset : "自定义")
-                                + "　·　云端已确认（只读）：" + cloudDisplay);
             };
             for (CheckBox cb : retBoxes.values()) {
                 cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
@@ -375,6 +443,7 @@ public final class LocalConsentActivity extends Activity {
             for (CheckBox cb : permBoxes.values()) {
                 cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
             }
+            syncState.run();
 
             scroll.addView(bodyBox);
             LinearLayout.LayoutParams bodyParams =
@@ -475,6 +544,16 @@ public final class LocalConsentActivity extends Activity {
                 }
             }
 
+            boolean hasItems = !revokeBoxes.isEmpty() || !forgetBoxes.isEmpty();
+            if (!hasItems) {
+                TextView emptyView = new TextView(this);
+                emptyView.setText("当前会话没有已开启的本机预选权限或永久免提醒偏好。");
+                emptyView.setTextSize(14f);
+                emptyView.setTextColor(mutedColor);
+                emptyView.setPadding(0, pad / 2, 0, pad / 2);
+                bodyBox.addView(emptyView);
+            }
+
             scroll.addView(bodyBox);
             LinearLayout.LayoutParams bodyParams =
                     new LinearLayout.LayoutParams(
@@ -484,7 +563,7 @@ public final class LocalConsentActivity extends Activity {
             LinearLayout actions = new LinearLayout(this);
             actions.setOrientation(LinearLayout.HORIZONTAL);
             actions.setGravity(Gravity.END);
-            actions.setPadding(0, pad, 0, 0);
+            actions.setPadding(0, pad, 0, pad / 2);
 
             Button cancel = new Button(this);
             cancel.setText("关闭");
@@ -492,30 +571,9 @@ public final class LocalConsentActivity extends Activity {
             cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
             actions.addView(cancel);
 
-            Button revokeAll = new Button(this);
-            revokeAll.setText("一键关闭全部本机");
-            revokeAll.setFilterTouchesWhenObscured(true);
-            revokeAll.setOnClickListener(v -> {
-                try {
-                    JSONObject decision = new JSONObject();
-                    JSONArray permsOut = new JSONArray();
-                    permsOut.put("localPrivacy");
-                    permsOut.put("device");
-                    JSONArray forgetOut = new JSONArray();
-                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
-                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
-                    }
-                    decision.put("revokePermissions", permsOut);
-                    decision.put("forgetLocalObjects", forgetOut);
-                    finishWithLoginDecision(decision.toString());
-                } catch (JSONException err) {
-                    finishWithResult(RESULT_CANCELED, -1);
-                }
-            });
-            actions.addView(revokeAll);
-
             Button apply = new Button(this);
             apply.setText("应用所选撤销");
+            apply.setEnabled(hasItems);
             apply.setFilterTouchesWhenObscured(true);
             apply.setOnClickListener(v -> {
                 try {
@@ -537,6 +595,32 @@ public final class LocalConsentActivity extends Activity {
             });
             actions.addView(apply);
             root.addView(actions);
+
+            Button revokeAll = new Button(this);
+            revokeAll.setText("一键关闭全部本机");
+            revokeAll.setEnabled(!revokeBoxes.isEmpty());
+            revokeAll.setFilterTouchesWhenObscured(true);
+            revokeAll.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+            revokeAll.setOnClickListener(v -> {
+                try {
+                    JSONObject decision = new JSONObject();
+                    JSONArray permsOut = new JSONArray();
+                    permsOut.put("localPrivacy");
+                    permsOut.put("device");
+                    JSONArray forgetOut = new JSONArray();
+                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
+                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
+                    }
+                    decision.put("revokePermissions", permsOut);
+                    decision.put("forgetLocalObjects", forgetOut);
+                    finishWithLoginDecision(decision.toString());
+                } catch (JSONException err) {
+                    finishWithResult(RESULT_CANCELED, -1);
+                }
+            });
+            root.addView(revokeAll);
         } else {
             scroll.addView(bodyBox);
             LinearLayout.LayoutParams bodyParams =
@@ -593,6 +677,126 @@ public final class LocalConsentActivity extends Activity {
         }
     }
 
+    static final class RetentionState {
+        final boolean rememberAccount;
+        final boolean retainLocalData;
+        final boolean keepLoggedIn;
+        final boolean autoLogin;
+        final boolean backgroundOnline;
+        final boolean retainDeviceKeys;
+        final boolean retainLocalDataEnabled;
+        final boolean keepLoggedInEnabled;
+        final boolean autoLoginEnabled;
+        final boolean backgroundOnlineEnabled;
+        final boolean retainDeviceKeysEnabled;
+
+        RetentionState(
+                boolean rememberAccount,
+                boolean retainLocalData,
+                boolean keepLoggedIn,
+                boolean autoLogin,
+                boolean backgroundOnline,
+                boolean retainDeviceKeys,
+                boolean retainLocalDataEnabled,
+                boolean keepLoggedInEnabled,
+                boolean autoLoginEnabled,
+                boolean backgroundOnlineEnabled,
+                boolean retainDeviceKeysEnabled) {
+            this.rememberAccount = rememberAccount;
+            this.retainLocalData = retainLocalData;
+            this.keepLoggedIn = keepLoggedIn;
+            this.autoLogin = autoLogin;
+            this.backgroundOnline = backgroundOnline;
+            this.retainDeviceKeys = retainDeviceKeys;
+            this.retainLocalDataEnabled = retainLocalDataEnabled;
+            this.keepLoggedInEnabled = keepLoggedInEnabled;
+            this.autoLoginEnabled = autoLoginEnabled;
+            this.backgroundOnlineEnabled = backgroundOnlineEnabled;
+            this.retainDeviceKeysEnabled = retainDeviceKeysEnabled;
+        }
+    }
+
+    static RetentionState computeRetentionState(
+            boolean rememberAccount,
+            boolean retainLocalData,
+            boolean keepLoggedIn,
+            boolean autoLogin,
+            boolean backgroundOnline,
+            boolean retainDeviceKeys) {
+        if (!rememberAccount) {
+            return new RetentionState(
+                    false, false, false, false, false, false,
+                    false, false, false, false, false);
+        }
+        boolean nextAuto = keepLoggedIn && autoLogin;
+        boolean nextBg = keepLoggedIn && backgroundOnline;
+        return new RetentionState(
+                true,
+                retainLocalData,
+                keepLoggedIn,
+                nextAuto,
+                nextBg,
+                retainDeviceKeys,
+                true,
+                true,
+                keepLoggedIn,
+                keepLoggedIn,
+                true);
+    }
+
+    static String cloudPermLabel(String wire) {
+        for (String[] e : CLOUD_PERMS) {
+            if (e[0].equals(wire)) return e[1];
+        }
+        return wire;
+    }
+
+    static byte[] extractUtf8(Editable editable) {
+        if (editable == null) {
+            return new byte[0];
+        }
+        int len = editable.length();
+        if (len == 0) {
+            return new byte[0];
+        }
+        char[] chars = new char[len];
+        try {
+            editable.getChars(0, len, chars, 0);
+            return encodeCharsUtf8(chars);
+        } finally {
+            Arrays.fill(chars, '\0');
+        }
+    }
+
+    static byte[] encodeCharsUtf8(char[] chars) {
+        if (chars == null || chars.length == 0) {
+            return new byte[0];
+        }
+        CharBuffer cb = CharBuffer.wrap(chars);
+        ByteBuffer bb = StandardCharsets.UTF_8.encode(cb);
+        byte[] out = new byte[bb.remaining()];
+        bb.get(out);
+        if (bb.hasArray()) {
+            Arrays.fill(bb.array(), (byte) 0);
+        }
+        return out;
+    }
+
+    private static void wipeEditable(EditText field) {
+        if (field == null) {
+            return;
+        }
+        Editable ed = field.getText();
+        if (ed == null) {
+            return;
+        }
+        int len = ed.length();
+        for (int i = 0; i < len; i++) {
+            ed.replace(i, i + 1, "\0");
+        }
+        ed.clear();
+    }
+
     private static String localPermLabel(String wire) {
         for (String[] e : NORMAL_LOCAL_PERMS) {
             if (e[0].equals(wire)) return e[1] + "（普通）";
@@ -638,12 +842,8 @@ public final class LocalConsentActivity extends Activity {
     }
 
     private void clearPasswordFields() {
-        if (primaryPasswordField != null && primaryPasswordField.getText() != null) {
-            primaryPasswordField.getText().clear();
-        }
-        if (confirmPasswordField != null && confirmPasswordField.getText() != null) {
-            confirmPasswordField.getText().clear();
-        }
+        wipeEditable(primaryPasswordField);
+        wipeEditable(confirmPasswordField);
     }
 
     @SuppressWarnings("deprecation")
@@ -687,7 +887,7 @@ public final class LocalConsentActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        finishWithResult(RESULT_CANCELED, loginMode ? -1 : 0);
+        finishWithResult(RESULT_CANCELED, (loginMode || manageMode) ? -1 : 0);
     }
 
     @Override

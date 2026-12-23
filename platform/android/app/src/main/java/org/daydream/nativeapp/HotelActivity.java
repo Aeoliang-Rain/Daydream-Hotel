@@ -239,7 +239,7 @@ public final class HotelActivity extends Activity {
             done.countDown();
         }
     }
-    private static final class PendingLoginDecision {
+    static final class PendingLoginDecision {
         final String requestId;
         final long until;
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
@@ -248,34 +248,60 @@ public final class HotelActivity extends Activity {
             this.requestId = requestId;
             this.until = until;
         }
-        void complete(String json) {
+        synchronized void complete(String json) {
+            if (done.getCount() == 0) return;
             this.decisionJson = json;
             done.countDown();
         }
-        void cancel() {
+        synchronized void cancel() {
+            this.decisionJson = null;
             done.countDown();
         }
     }
-    private static final class PendingPassword {
+    static final class PendingPassword {
         final String requestId;
         final long until;
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
-        volatile byte[] password;
+        private byte[] password;
         PendingPassword(String requestId, long until) {
             this.requestId = requestId;
             this.until = until;
         }
-        void complete(byte[] secret) {
+        synchronized void complete(byte[] secret) {
+            if (done.getCount() == 0) {
+                if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
+                return;
+            }
             this.password = secret;
             done.countDown();
         }
-        void cancel() {
+        synchronized void cancel() {
+            byte[] secret = this.password;
+            this.password = null;
+            if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
             done.countDown();
+        }
+        synchronized byte[] takePassword() {
+            byte[] secret = this.password;
+            this.password = null;
+            return secret;
         }
     }
     private volatile PendingConsent pendingConsent;
     private volatile PendingLoginDecision pendingLoginDecision;
     private volatile PendingPassword pendingPassword;
+
+    void cancelPendingPrompts() {
+        PendingConsent consent = pendingConsent;
+        pendingConsent = null;
+        if (consent != null) consent.cancel();
+        PendingLoginDecision login = pendingLoginDecision;
+        pendingLoginDecision = null;
+        if (login != null) login.cancel();
+        PendingPassword pwd = pendingPassword;
+        pendingPassword = null;
+        if (pwd != null) pwd.cancel();
+    }
 
     // Called by Rust host via JNI only; password never enters WebView JS.
     private static byte[] promptPasswordForCreate(String summary) { return askPassword(summary, true); }
@@ -322,8 +348,7 @@ public final class HotelActivity extends Activity {
                     Math.max(0L, until - android.os.SystemClock.elapsedRealtime()),
                     java.util.concurrent.TimeUnit.MILLISECONDS);
             if (!finished) return null;
-            byte[] secret = pending.password;
-            pending.password = null;
+            byte[] secret = pending.takePassword();
             if (secret == null || secret.length == 0 || secret.length > 1024) {
                 if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
                 return null;
@@ -336,9 +361,6 @@ public final class HotelActivity extends Activity {
             return null;
         } finally {
             if (activity.pendingPassword == pending) activity.pendingPassword = null;
-            byte[] leftover = pending.password;
-            pending.password = null;
-            if (leftover != null) java.util.Arrays.fill(leftover, (byte) 0);
             pending.cancel();
         }
     }
@@ -465,16 +487,20 @@ public final class HotelActivity extends Activity {
         if (requestCode == LOCAL_PASSWORD_REQUEST) {
             PendingPassword current = pendingPassword;
             pendingPassword = null;
-            if (current == null) return;
+            byte[] secret = data != null ? data.getByteArrayExtra(LocalConsentActivity.EXTRA_PASSWORD) : null;
+            if (data != null) data.removeExtra(LocalConsentActivity.EXTRA_PASSWORD);
+            if (current == null) {
+                if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
+                return;
+            }
             if (resultCode == RESULT_OK && data != null &&
                     current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
-                    android.os.SystemClock.elapsedRealtime() < current.until) {
-                byte[] secret = data.getByteArrayExtra(LocalConsentActivity.EXTRA_PASSWORD);
-                if (secret != null && secret.length > 0 && secret.length <= 1024) {
-                    current.complete(secret);
-                    return;
-                }
+                    android.os.SystemClock.elapsedRealtime() < current.until &&
+                    secret != null && secret.length > 0 && secret.length <= 1024) {
+                current.complete(secret);
+                return;
             }
+            if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
             current.cancel();
             return;
         }
@@ -561,10 +587,13 @@ public final class HotelActivity extends Activity {
         v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
             insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
     }
+    private boolean isDebugBuild() {
+        return (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+    }
     private void show(String url){
         Uri entry=Uri.parse(url);
         SystemVerification.bind(this, entry.getPort());
-        if (getPackageName().endsWith(".emulator")) {
+        if (isDebugBuild()) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
         browser=new WebView(this);
@@ -616,9 +645,7 @@ public final class HotelActivity extends Activity {
         super.onStop();
     }
     @Override protected void onDestroy(){
-        PendingConsent current = pendingConsent;
-        pendingConsent = null;
-        if (current != null) current.cancel();
+        cancelPendingPrompts();
         CaptureConsent.release(this);
         if(owner==this) {
             owner=null;

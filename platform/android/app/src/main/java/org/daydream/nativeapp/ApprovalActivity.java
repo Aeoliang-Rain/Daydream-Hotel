@@ -1,6 +1,7 @@
 package org.daydream.nativeapp;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.WindowManager;
@@ -19,12 +20,24 @@ public final class ApprovalActivity extends Activity {
     private static boolean isolated;
     private WebView approval;
     static boolean valid(Uri url) {
-        return "https".equals(url.getScheme()) && url.getHost()!=null
-            && url.getUserInfo()==null && url.getQuery()==null && url.getFragment()==null
-            && url.getEncodedPath()!=null
-            && url.getEncodedPath().matches("/_ddh/privacy/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+        return url != null && validParts(
+            url.getScheme(), url.getHost(), url.getUserInfo(),
+            url.getQuery(), url.getFragment(), url.getEncodedPath());
+    }
+    static boolean validParts(
+            String scheme, String host, String userInfo,
+            String query, String fragment, String encodedPath) {
+        return "https".equals(scheme) && host!=null && !host.isEmpty()
+            && userInfo==null && query==null && fragment==null
+            && encodedPath!=null
+            && encodedPath.matches("/_ddh/(?:privacy|manage)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     }
     @Override protected void onCreate(Bundle state) {
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+        setTheme(night
+            ? android.R.style.Theme_Material_Dialog_NoActionBar
+            : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");

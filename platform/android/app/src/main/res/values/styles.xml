@@ -1,0 +1,4 @@
+<resources>
+    <style name="Theme.Daydream.App" parent="@android:style/Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Daydream.Dialog" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
+</resources>
