@@ -96,7 +96,7 @@ for channel in development stable; do
 done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
-cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,routes.disabled.json,routes.example.json} "$deploy/"
+cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,hotel.env.example,daydream-hotel.service,routes.disabled.json,routes.example.json} "$deploy/"
 cp builder-role.sql builder.md daydream-compiler.socket daydream-builder.service "$deploy/"
 # systemd requires @ in the installed template. Repository paths exclude it.
 install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"

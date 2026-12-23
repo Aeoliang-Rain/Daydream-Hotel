@@ -47,7 +47,7 @@ COMMIT;
 
 ## 本次登录的自动允许
 
-在 `identity` 与酒店服务进程 `hotel` 中配置同一份独立的 `HOTEL_VISIT_KEY`，使用密码学安全来源生成的 32 字节随机数，以无填充 Base64URL 编码。多家酒店使用不同的密钥。使用进程管理器的私有凭据存储，严禁下发到产品客户端后端、原生客户端、浏览器或备份清单。不要复用产品 RPC、身份转发、TLS 或包签名密钥。两端时钟应同步。轮换时重启这两个服务，原有登录选择失效。当前选择保存在单进程内存，部署单个活动酒店服务进程。多副本切换时按未开启处理。
+在 `identity` 与酒店服务进程 `hotel` 中配置同一份独立的 `HOTEL_VISIT_KEY`，使用密码学安全来源生成的 32 字节随机数，以无填充 Base64URL 编码。多家酒店使用不同的密钥。使用进程管理器的私有凭据存储，严禁下发到产品客户端后端、原生客户端、浏览器或备份清单。不要复用 `HOTEL_SYNC_KEY`、`HOTEL_DATA_KEY`、产品 RPC、身份转发、TLS 或包签名密钥。两端时钟应同步。轮换时重启这两个服务，原有登录选择失效。当前选择保存在单进程内存，部署单个活动酒店服务进程。多副本切换时按未开启处理。
 
 只在酒店独立认证页显示云端隐私数据读取这一项。没有配置密钥、使用原版认证页面或未完成确认时，普通登录仍然可用。酒店核验一次性凭据、产品、酒店、随机数与本次授权码，拒绝重放和超过两分钟的凭据。客户端后端丢弃未经验证的声明。认证回调验证和酒店成员检查必须成功。回调、请求头、登录状态标识及一次性凭据都不得写入日志或监控标签。
 
@@ -55,12 +55,24 @@ Windows 与 Android 客户端在新的交互登录完成并核对旅者身份后
 
 本节描述登录期选择。实际隐私读取、设备 API、系统授权与自动化连接需要按对应能力分别验收。不能用登录后的界面状态证明某项读取已执行或已获业务授权。
 
+### 云端隐私自动同步密钥（`HOTEL_SYNC_KEY`）
+
+仅在酒店服务进程 `hotel` 中配置独立的 `HOTEL_SYNC_KEY`，用于按旅者与隐私对象静态封装 `sync_object_key` 中的临时自动同步密钥，使云端私有资源的自动同步（`syncPull` 与隐私授权签发同步密钥）在首次部署后立即可用。
+
+- **格式与生成**：使用密码学安全随机源生成 32 字节随机数，以无填充 Base64URL 编码（43 位 Base64URL 字符，不含 `=` 填充）。可用以下命令之一生成：
+  - `python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode())'`
+  - `openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'`
+- **密钥分离与启动校验**：每家酒店独立生成，严禁与 `HOTEL_VISIT_KEY`、`HOTEL_DATA_KEY`、产品 RPC 密钥（`KEY_TRAVELER` / `KEY_STUDIO` / `KEY_ADMIN`）、`IDENTITY_KEY_*`、TLS 密钥、数据库口令或包签名密钥共用。`hotel` 启动时校验该变量：若编码非法、解码长度不是 32 字节，或与 `HOTEL_VISIT_KEY` 相同（含原始串或解码后 32 字节相同），服务会直接拒绝启动（`SYNC_KEY_INVALID`）。
+- **存放与备份排除**：仅通过服务管理器的私有凭据存储或 `0600` 受保护环境文件注入 `hotel` 进程；严禁下发到 `identity`、产品客户端后端、梦境构建/编译进程、原生客户端、浏览器、命令行参数、日志、代码仓库或任何备份/迁移清单（`hotel-transfer` 的 `keys/` 不包含 `HOTEL_SYNC_KEY`，异机接管目标机应独立生成新密钥）。
+- **缺失行为**：未设置或留空时，`hotel` 不会回退到 `HOTEL_VISIT_KEY`，服务仍可启动且普通登录与非同步读写可用，但自动同步静默不可用——云端隐私授权后不签发对象同步密钥，`syncPull` 返回 `SYNC_KEY_UNAVAILABLE`（HTTP 409），主同步密钥读取返回 `SYNC_KEY_UNCONFIGURED`（HTTP 503）。新部署实例务必在首次启动前配置 `HOTEL_SYNC_KEY`。
+- **轮换策略**：单个对象的临时同步密钥会在旅者退出、撤回隐私授权、结束会话或卸载梦境时自动轮换或撤销。计划轮换主密钥 `HOTEL_SYNC_KEY` 时，先在维护窗口停止 `hotel`（或暂停同步写入），在酒店库执行 `UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;` 撤销旧主密钥封装的活动记录，再于服务管理器替换为全新 32 字节独立随机值并重启 `hotel`。旅者下次经隐私授权同步时会自动按新主密钥签发新一代对象密钥。切勿未撤销旧活动记录直接更换 `HOTEL_SYNC_KEY`，否则旧密文解封会返回 `SYNC_KEY_CORRUPT`。
+
 ## 最小部署
 
 1. 私有 Rauthy 配置唯一的 HTTPS 签发方，例如 `https://hotel.example/auth/v1/`。保留末尾斜线。只让受信的 Rust 服务访问上游。给每款软件分别注册公共客户端，启用授权码、openid 和 S256。原生回调注册 `http://127.0.0.1/client/callback`，运行时在同一路径使用随机回环端口。Web 回调注册该产品的独立 HTTPS 来源加 `/client/callback`。两者分别使用自己的客户端 ID。
 2. 运行同一发布包内的 `identity`，默认监听 `127.0.0.1:4935`。设置 `IDENTITY_ORIGIN=https://hotel.example` 与 `IDENTITY_UPSTREAM=http://127.0.0.1:端口`。前者只填浏览器所见的认证来源，后者只填私有代理或 Rauthy 的来源，不带路径或末尾斜线。若私有代理按请求头分流，设置 `IDENTITY_ROUTE_HEADER` 与 `IDENTITY_ROUTE_VALUE`。不从浏览器接收该路由值。上游只允许名单内的登录接口，禁止跟随未知来源跳转。
 3. 每个启用的产品各生成一个独立的至少 32 字节随机密钥。为 `identity` 注入 `IDENTITY_KEY_TRAVELER`、`IDENTITY_KEY_STUDIO` 或 `IDENTITY_KEY_ADMIN`。只给对应的客户端后端注入其自身的 `IDENTITY_KEY`。Web 启用时，每款产品分别指定完整的 `IDENTITY_WEB_CALLBACK_TRAVELER`、`IDENTITY_WEB_CALLBACK_STUDIO`、`IDENTITY_WEB_CALLBACK_ADMIN`，例如 `https://stay.example.test/hotel/client/callback`。该值等于对应 `PUBLIC_ORIGIN` 加 `PUBLIC_PATH` 加 `client/callback`，必须与 Rauthy 注册地址精确一致。每个 Web 产品使用独立 HTTPS 来源。没有配置回调的产品拒绝 Web 登录，不影响原生回环回调。不得与酒店 RPC 密钥、数据库口令或路由值共用。让进程管理器从受保护的配置读取，禁止写进前端构建、命令行、仓库或访问日志。
-4. 在对应的 Rust 客户端后端上配置 `IDENTITY_GATEWAY=http://127.0.0.1:4935`、`OIDC_ISSUER=https://hotel.example/auth/v1/`、`OIDC_AUTHORIZE=https://hotel.example/auth/v1/oidc/authorize`。令牌和公钥地址仍是后端可访问的私有 `OIDC_TOKEN` 和 `OIDC_JWKS`。设置 `OIDC_NATIVE_CLIENT` 或 Web 的 `OIDC_CLIENT`。还须按 README 设置酒店地址、实例标识、产品凭据和对外来源。每个监听器只绑定回环地址。
+4. 在对应的 Rust 客户端后端上配置 `IDENTITY_GATEWAY=http://127.0.0.1:4935`、`OIDC_ISSUER=https://hotel.example/auth/v1/`、`OIDC_AUTHORIZE=https://hotel.example/auth/v1/oidc/authorize`。令牌和公钥地址仍是后端可访问的私有 `OIDC_TOKEN` 和 `OIDC_JWKS`。设置 `OIDC_NATIVE_CLIENT` 或 Web 的 `OIDC_CLIENT`。酒店服务 `hotel` 除按 README 配置数据库、实例标识、产品 RPC 密钥与 `HOTEL_VISIT_KEY` 外，还须配置独立的 32 字节无填充 Base64URL `HOTEL_SYNC_KEY`（见上文）以启用自动同步。每个监听器只绑定回环地址。
 5. `AUTH_METHODS` 设置本进程具备的方式，支持 `internal`、`external` 或两者按默认顺序用逗号隔开。省略时仅外部。内置认证缺少网关时启动失败。白日梦酒店后台的酒店管理页配置实例允许的方式，最终取交集。调整前核对各端已部署能力，保持至少一个可用后台方法。修改要求近期认证，记录修订与操作者，旧请求须重新发起。
 6. 无 Web 业务页面的原生入口可与认证窗口使用同一域名。Web 部署必须将业务站点和认证站点分在独立可信来源，不得共享业务脚本、Service Worker 或登录文档。不要在认证来源托管不受信的内容。
 

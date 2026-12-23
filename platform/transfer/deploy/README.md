@@ -39,6 +39,26 @@ python3 -I release.py "$R" run admin
 
 各进程使用独立的 `HOTEL_BIND`，只绑定 `127.0.0.1`。`hotel` 要连接隔离授权的数据库和实例自己的卷。默认本地卷要按 `storage.md` 初始化身份标记。可选 S3 使用本实例专用私有桶或前缀，限制读取、写入、分段和清理权限，启用 TLS 与证书验证。启动后检查 `/ready` 的实例 ID、`/health` 的渠道和修订。真实写入测试文件并重启读回核对 SHA-256。管理后台的异机备份继续使用独立 SSH 通道和原有人工审批。
 
+### 酒店进程环境模板与 `HOTEL_SYNC_KEY`
+
+首次部署 `hotel` 前，按本目录的 [`hotel.env.example`](hotel.env.example) 与 [`daydream-hotel.service`](daydream-hotel.service) 准备 `0600` 受保护环境文件（例如 `/etc/daydream/hotel.env`），由 systemd 或受控凭据存储注入。每项高熵密钥都须使用密码学安全随机源独立生成，严禁跨用途、跨实例复用：
+
+```sh
+# 分别执行生成互不相同的 32 字节无填充 Base64URL 密钥（43 字符，不含 "="）
+python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode())'
+# 或使用 OpenSSL：
+openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'
+```
+
+- **`HOTEL_SYNC_KEY`（云端隐私自动同步主封装密钥）**：
+  - **格式**：32 字节密码学随机数，无填充 Base64URL 编码，仅注入 `hotel` 进程。
+  - **严格隔离**：必须独立于 `HOTEL_VISIT_KEY`、`HOTEL_DATA_KEY`、产品 RPC 密钥（`KEY_TRAVELER` / `KEY_STUDIO` / `KEY_ADMIN`）、`IDENTITY_KEY_*`、TLS 密钥、数据库口令及包签名密钥。`hotel` 启动时校验格式及分离约束：若编码错误、长度不足/超出 32 字节，或与 `HOTEL_VISIT_KEY` 相同，进程直接拒绝启动（`SYNC_KEY_INVALID`）。
+  - **禁止泄露与排除备份**：严禁下发给 `identity`、产品客户端后端、构建/编译服务、原生客户端或浏览器，亦严禁写入备份或迁移清单（`hotel-transfer` 的 `keys/` 不含 `HOTEL_SYNC_KEY`；异机接管在目标机重新生成）。
+  - **缺失行为**：未设置或为空时，`hotel` 仍可启动且不会回退复用 `HOTEL_VISIT_KEY`，但自动同步功能不可用——云端隐私授权不再签发对象同步密钥，`syncPull` 返回 `409 SYNC_KEY_UNAVAILABLE`，主密钥读取返回 `503 SYNC_KEY_UNCONFIGURED`。新部署实例应在首次启动前填入该密钥，避免开箱后自动同步静默失效。
+  - **轮换步骤**：在维护窗口停止 `hotel`；在酒店库撤销现有活动封装行（`UPDATE sync_object_key SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;`）；将 `/etc/daydream/hotel.env` 中的 `HOTEL_SYNC_KEY` 替换为全新生成的 32 字节独立无填充 Base64URL 密钥；启动 `hotel` 并核查 `/ready`。切勿在未撤销旧活动记录前直接换钥，否则读取旧封装密钥会返回 `SYNC_KEY_CORRUPT`。
+- **`HOTEL_VISIT_KEY`**：同样为独立 32 字节无填充 Base64URL 密钥，仅注入 `hotel` 与 `identity` 两端，不进备份清单，详见 `identity.md`。
+- **`HOTEL_DATA_KEY`（可选）**：启用造梦空间数据维护时独立生成 32 字节无填充 Base64URL 密钥，原始 32 字节需按 `studio-data.md` / `transfer.md` 归档至 `keys/studio.key`。
+
 ## 可选浏览器入口
 
 1. `routes.disabled.json` 对应默认状态，不生成任何监听。仅部署原生客户端服务时省略 `--web` 且不设置 `ENABLE_WEB`。只配置相应的 `OIDC_NATIVE_CLIENT`。禁用独立网站时也应从代理撤下旧配置并停止旧网站进程，核对原 URL 已不可达。
@@ -68,4 +88,4 @@ python3 -I release.py "$R" verify
 
 ## 0.3.1 升级与异步校验说明
 
-0.3.1 候选采用 5 项合一预设登录、RFC 9420 MLS 控制面（含 `mls/schema.sql` 与 `sync_object_key_one_active`）以及异步分批恢复点校验（`verify_job`、`startVerifyPoint`、`verifyPointStatus`、`cancelVerifyPoint`），可在保持 25 秒全局请求超时下避免大库空响应 HTTP 408。切换与回退期间绝不放宽超时或跳过撤销见证核对。
+0.3.1 候选采用 5 项合一预设登录、RFC 9420 MLS 控制面（含 `mls/schema.sql` 与 `sync_object_key_one_active`）以及异步分批恢复点校验（`verify_job`、`startVerifyPoint`、`verifyPointStatus`、`cancelVerifyPoint`），可在保持 25 秒全局请求超时下避免大库空响应 HTTP 408。新部署与升级到 0.3.1 时请确认 `hotel` 已独立配置 `HOTEL_SYNC_KEY`（见上文模板），确保自动同步可用。切换与回退期间绝不放宽超时或跳过撤销见证核对。
