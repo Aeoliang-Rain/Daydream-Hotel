@@ -1,5 +1,4 @@
-//! Per-privacy-object ephemeral key encryption for auto-synced cloud data
-//! (DEC-CoreReviewer-5b5d3af9-004 #7, #14, #8).
+//! Per-privacy-object ephemeral key encryption for auto-synced cloud data.
 //!
 //! Security properties:
 //! - Each privacy object (`object_id`, one database or one folder) has its own

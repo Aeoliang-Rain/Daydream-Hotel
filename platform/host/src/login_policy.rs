@@ -1,5 +1,5 @@
 //! Unified 5-preset login policy, risk-tiered permission checklist, and atomic
-//! two-stage login handshake state machine (DEC-005, DEC-006, DEC-014).
+//! two-stage login handshake state machine.
 //!
 //! Core invariants enforced in Rust types so UI/frontend layers cannot violate them:
 //! 1. Five unified presets combine account retention + login permission defaults:
@@ -15,7 +15,7 @@
 //!    (including S4.7 strong vault) are structurally excluded and rejected if supplied.
 //! 5. `Publish` is rejected on non-Studio products (`traveler`, `admin`).
 //! 6. Cancelling or timing out local confirmation after cloud auth ALWAYS emits
-//!    `HandshakeOutcome::RollbackCloudSession` (DEC-014 Option A: no half-logged-in state).
+//!    `HandshakeOutcome::RollbackCloudSession` (no half-logged-in state).
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -435,7 +435,7 @@ impl UnifiedLoginPolicy {
     }
 }
 
-/// Atomic two-stage login handshake (DEC-014 Option A):
+/// Atomic two-stage login handshake (no half-logged-in state):
 /// 1. Unified cloud login + cloud auth UI completes (`complete_cloud`).
 /// 2. Hotel local backend confirms retention + local permissions (`confirm_local`).
 /// 3. If local confirmation is cancelled or times out, `cancel_or_timeout_local`

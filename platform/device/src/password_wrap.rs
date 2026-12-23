@@ -1,10 +1,10 @@
-//! User-password re-encryption of storage keys (DEC-CoreReviewer-5b5d3af9-004 #13/#19).
+//! User-password re-encryption of storage keys.
 //!
 //! Security properties:
 //! - Uses RFC 9106 Argon2id (v0x13) with strict minimum cost floor (`m >= 65536 KiB`,
 //!   `t >= 3`, `p >= 1`) to resist offline brute-force and KDF downgrade attacks.
 //! - Wraps the 32-byte data key with AES-256-GCM bound to AAD containing
-//!   `(instanceId, userId, dreamId, resourceId, keyVersion, mCost, tCost, pCost, salt)`.
+//!   `(instanceId, userId, dreamId, resourceId, location, keyVersion, mCostKib, tCost, pCost, saltB64)`.
 //! - Passwords and derived KEKs are stored in `Zeroizing` buffers and scrubbed on drop.
 //! - Includes `UnlockGuard` anti-bruteforce exponential backoff / lockout tracker.
 //! - Password input MUST occur exclusively inside the trusted hotel local backend UI;

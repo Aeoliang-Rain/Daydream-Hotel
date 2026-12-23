@@ -1,7 +1,7 @@
 BEGIN;
 SELECT pg_advisory_xact_lock(208000);
 
--- RFC 9420 MLS Delivery Service control plane (DEC-CoreReviewer-5b5d3af9-012).
+-- RFC 9420 MLS Delivery Service control plane.
 -- Security state is intentionally separate from rewindable dream/traveler journals:
 -- restoring dream data MUST NEVER roll back MLS epochs, consumed KeyPackages, or removals.
 
@@ -83,7 +83,7 @@ CREATE INDEX IF NOT EXISTS mls_welcome_pending
 CREATE INDEX IF NOT EXISTS mls_welcome_cleanup
     ON mls_welcome(consumed_at, created_at);
 
--- Per-privacy-object ephemeral sync keys wrapped under HOTEL_SYNC_KEY (DEC-004 #7/#14).
+-- Per-privacy-object ephemeral sync keys wrapped under HOTEL_SYNC_KEY.
 -- Each privacy object (one DB or one folder) has independent key versions rotated on revoke.
 CREATE TABLE IF NOT EXISTS sync_object_key (
     actor uuid NOT NULL REFERENCES traveler,

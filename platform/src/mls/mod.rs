@@ -1,6 +1,6 @@
 //! RFC 9420 MLS Delivery Service control plane + per-object auto-sync key store.
 //!
-//! Responsibilities (DEC-CoreReviewer-5b5d3af9-012 & DEC-004 #7/#14):
+//! Responsibilities:
 //! 1. Atomic one-time KeyPackage publication and claiming (`FOR UPDATE SKIP LOCKED`).
 //! 2. Linearizable MLS Commit arbitration: serializes concurrent commits per group
 //!    via `SELECT ... FROM mls_group WHERE id=$1 FOR UPDATE`. A stale `expected_epoch`

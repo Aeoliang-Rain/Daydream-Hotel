@@ -1,6 +1,6 @@
 //! RFC 9420 Messaging Layer Security (MLS) device engine built on `mls-rs`.
 //!
-//! Architectural boundaries (DEC-CoreReviewer-5b5d3af9-012):
+//! Architectural boundaries (RFC 9420 Delivery Service split):
 //! - Control plane (KeyPackage distribution, group roster & strict linearizable
 //!   Commit epoch arbitration) is hosted by the hotel platform Delivery Service.
 //! - Cryptographic group state, TreeKEM secrets, and signing keys NEVER leave
