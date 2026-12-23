@@ -41,7 +41,7 @@ fn cap<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
     }
 }
 
-fn enabled(pkg: &Value, source: &str, op: &str, scope: &str) -> bool {
+fn enabled(pkg: &Value, module: &str, source: &str, op: &str, scope: &str) -> bool {
     let front = &pkg["layers"][source];
     if front["role"] != "frontend" {
         return false;
@@ -91,15 +91,13 @@ fn enabled(pkg: &Value, source: &str, op: &str, scope: &str) -> bool {
             r["id"] == scope && includes(&r["layers"], source)
         }),
         s if s.starts_with("secure.") => {
-            let Some(flags) = front["requires"].as_object().and_then(|req| {
-                req.iter().find_map(|(id, iface)| {
-                    let local = &pkg["layers"][id];
-                    (local["role"] == "local"
-                        && local["interface"] == *iface
-                        && local["secure"].as_array().is_some_and(|a| !a.is_empty()))
-                    .then(|| &local["secure"])
-                })
-            }) else {
+            let local = &pkg["layers"][module];
+            if local["role"] != "local"
+                || front["requires"][module] != local["interface"]
+            {
+                return false;
+            }
+            let Some(flags) = local.get("secure").filter(|a| a.as_array().is_some_and(|v| !v.is_empty())) else {
                 return false;
             };
             match s {
@@ -148,7 +146,7 @@ pub(crate) fn validate(pkg: &Value) -> Result<()> {
                 || !(4..=160).contains(&purpose.chars().count()) || purpose!=purpose.trim()
                 || scope.len()>96 || !scope.bytes().all(|b| b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'_'))
                 || purpose.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
-                || !enabled(pkg,source,op,scope)
+                || !enabled(pkg,id,source,op,scope)
                 || !includes(&front["allow"],action) || front["requires"][id]!=layer["interface"]
                 || !pkg["actions"].as_array().is_some_and(|a| a.iter().any(|v|v["layer"]==*id
                     && v["name"]==action && v["permission"]=="compute" && v["risk"]=="low"
@@ -193,7 +191,7 @@ pub(super) fn offer(
         .into_iter()
         .find(|r| r["action"] == command["name"] && r["operation"] == op && r["scope"] == scope)
         .ok_or("MODULE_UNDECLARED")?;
-    if !enabled(pkg, source, op, scope) {
+    if !enabled(pkg, module, source, op, scope) {
         return Err(DENIED);
     }
     let ticket = key();
@@ -273,5 +271,25 @@ mod tests {
         validate(&m).unwrap();
         m["layers"]["fetcher"]["services"][0]["operation"] = json!("secure.messages.send");
         assert!(validate(&m).is_err());
+
+        // SEC-28: a sibling local module without `secure` cannot impersonate another module's `secure` flags.
+        let mut sibling = json!({
+            "layers": {
+                "ui": {"role":"frontend","allow":["a.run","b.run"],"requires":{"modA":1,"modB":1}},
+                "modA": {"role":"local","sha256":"a","interface":1,"secure":["read","send"]},
+                "modB": {"role":"local","sha256":"b","interface":1,"secure":[],"services":[
+                    {"source":"ui","action":"b.run","operation":"secure.messages.read","scope":"","purpose":"读取安全会话消息"}
+                ]}
+            },
+            "actions": [
+                {"layer":"modA","name":"a.run","risk":"low","permission":"compute","audience":["ui"]},
+                {"layer":"modB","name":"b.run","risk":"low","permission":"compute","audience":["ui"]}
+            ]
+        });
+        assert!(validate(&sibling).is_err());
+        let cmd_b = json!({"name":"b.run","id":key()});
+        assert!(offer(&sibling, "ui", "modB", &cmd_b, &json!({"name":"secure.messages.read","input":{}})).is_err());
+        sibling["layers"]["modB"]["secure"] = json!(["read"]);
+        assert!(validate(&sibling).is_ok());
     }
 }

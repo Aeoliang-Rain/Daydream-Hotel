@@ -105,6 +105,14 @@ pub(crate) fn address(input: &str, socket: bool) -> Option<(Url, &'static str)> 
                 | "oauth"
                 | "auth"
                 | "login"
+                | "agent"
+                | "private"
+                | "_ddh"
+                | "git"
+                | ".daydream-community"
+                | "health"
+                | "ready"
+                | "legal"
         )
     {
         return None;
@@ -127,6 +135,15 @@ mod tests {
             "http://[::ffff:127.0.0.1]/",
             "https://host.test/a%2Fb",
             "http://127.0.0.1/client/rpc",
+            "http://127.0.0.1/_ddh/start/x",
+            "http://127.0.0.1/private/grant",
+            "http://127.0.0.1/agent/v1",
+            "http://127.0.0.1/git/repo",
+            "http://127.0.0.1/.daydream-community",
+            "http://127.0.0.1/health",
+            "http://127.0.0.1/ready",
+            "http://127.0.0.1/legal/abc",
+            "https://192.168.1.5/_ddh/privacy/1",
             "https://host.test:0/",
             "ws://site.test/",
         ] {

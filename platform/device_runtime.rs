@@ -36,15 +36,63 @@ fn digest(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+fn canonical_dream(raw: &str) -> Result<String> {
+    Ok(Uuid::parse_str(raw).map_err(|_| INVALID)?.to_string())
+}
+fn canonical_dream_opt(v: &Value) -> Option<String> {
+    v.as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .map(|u| u.to_string())
+}
+const IDLE_TTL: Duration = Duration::from_secs(900);
+
+pub(crate) struct Budget {
+    capacity: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new(24, 4, 8)
+    }
+}
+impl Budget {
+    pub(crate) fn new(capacity: usize, slots: usize, admission: usize) -> Self {
+        Self {
+            capacity: Arc::new(Semaphore::new(capacity)),
+            slots: Arc::new(Semaphore::new(slots)),
+            admission: Arc::new(Semaphore::new(admission)),
+        }
+    }
+    pub(crate) fn try_capacity(&self) -> Result<OwnedSemaphorePermit> {
+        self.capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "SESSION_LIMIT")
+    }
+    pub(crate) async fn slot(&self) -> Result<OwnedSemaphorePermit> {
+        let _waiting = self.admission.try_acquire().map_err(|_| "BUSY")?;
+        tokio::time::timeout(Duration::from_millis(250), self.slots.clone().acquire_owned())
+            .await
+            .map_err(|_| "BUSY")?
+            .map_err(|_| "BUSY")
+    }
+}
+#[allow(dead_code)]
 async fn slot() -> Result<OwnedSemaphorePermit> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     // Keep execution bounded while absorbing simultaneous foreground starts.
     // Bound queued work too. Cancellation releases the admission immediately.
     static ADMISSION: OnceLock<Semaphore> = OnceLock::new();
-    let _waiting = ADMISSION.get_or_init(|| Semaphore::new(8)).try_acquire().map_err(|_| "BUSY")?;
+    let _waiting = ADMISSION
+        .get_or_init(|| Semaphore::new(8))
+        .try_acquire()
+        .map_err(|_| "BUSY")?;
     let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(4))).clone();
     tokio::time::timeout(Duration::from_millis(250), slots.acquire_owned())
-        .await.map_err(|_| "BUSY")?.map_err(|_| "BUSY")
+        .await
+        .map_err(|_| "BUSY")?
+        .map_err(|_| "BUSY")
 }
 pub(crate) struct Machine {
     engine: Engine,
@@ -197,7 +245,7 @@ struct LocalModule {
     revision: u64,
 }
 struct Running {
-    _capacity: OwnedSemaphorePermit,
+    _capacity: Option<OwnedSemaphorePermit>,
     modules: BTreeMap<String, LocalModule>,
     tasks: computation::Tasks,
     choices: BTreeSet<String>,
@@ -217,17 +265,21 @@ struct Running {
     epoch: i64,
     selected: String,
     checked: Instant,
+    last_active: Instant,
     rates: BTreeMap<String, (Instant, u64)>,
     history: VecDeque<(Uuid, String, Value)>,
 }
 impl Running {
+    #[allow(dead_code)]
     fn create(meta: Value, body: &Value, storage: Option<Arc<dyn Journal>>) -> Result<Self> {
-        static CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
-        let capacity = CAPACITY
-            .get_or_init(|| Arc::new(Semaphore::new(24)))
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "SESSION_LIMIT")?;
+        Self::create_with_budget(meta, body, storage, &Budget::default())
+    }
+    fn create_with_budget(
+        meta: Value,
+        body: &Value,
+        storage: Option<Arc<dyn Journal>>,
+        budget: &Budget,
+    ) -> Result<Self> {
         let objects = if local_objects::available(&meta) {
             Some(storage.clone().ok_or("LOCAL_STORAGE_UNAVAILABLE")?)
         } else {
@@ -236,6 +288,16 @@ impl Running {
         module_calls::validate(&meta)?;
         let mut modules = BTreeMap::new();
         let mut has_js_local = false;
+        let has_wasm_local = meta["layers"]
+            .as_object()
+            .ok_or(INVALID)?
+            .values()
+            .any(|v| v["role"] == "local" && v["kind"] == "wasm");
+        let capacity = if has_wasm_local {
+            Some(budget.try_capacity()?)
+        } else {
+            None
+        };
         for (id, layer) in meta["layers"]
             .as_object()
             .ok_or(INVALID)?
@@ -354,6 +416,7 @@ impl Running {
             protected,
             running: false,
             checked: Instant::now(),
+            last_active: Instant::now(),
             rates: BTreeMap::new(),
             history: VecDeque::new(),
         })
@@ -438,6 +501,7 @@ impl Running {
     }
     fn handle(&mut self, v: &Value, permit: Option<(Value, bool)>) -> Result<Value> {
         self.check(v)?;
+        self.last_active = Instant::now();
         match text(v, "method")? {
             "attach" if v["owner"] == self.owner => {
                 let id = text(v, "frontend")?;
@@ -600,6 +664,39 @@ impl Running {
 }
 
 impl Sessions {
+    #[allow(dead_code)]
+    pub(crate) fn with_budget(budget: Arc<Budget>) -> Self {
+        Self(
+            Default::default(),
+            None,
+            Arc::new(Mutex::new(delegated::Peers::with_budget(budget))),
+        )
+    }
+    pub(super) fn budget(&self) -> Result<Arc<Budget>> {
+        self.2.lock().map(|p| p.budget.clone()).map_err(|_| CLOSED)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn prune_idle(&self, ttl: Duration) {
+        let mut stale = Vec::new();
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|id, run| {
+                let keep = run
+                    .try_lock()
+                    .map_or(true, |active| active.last_active.elapsed() < ttl);
+                if !keep {
+                    stale.push(id.clone());
+                }
+                keep
+            });
+        }
+        if !stale.is_empty()
+            && let Ok(mut broker) = self.2.lock()
+        {
+            for id in stale {
+                broker.close(&id);
+            }
+        }
+    }
     #[cfg(any(windows, target_os = "android"))]
     #[allow(dead_code)] // The Web service shares this file but never binds a native vault.
     pub(crate) fn bind(&mut self, storage: Arc<dyn Journal>) {
@@ -610,7 +707,7 @@ impl Sessions {
     #[cfg(windows)]
     #[allow(dead_code)]
     pub(crate) fn end_window(&self) {
-        if let Ok(mut p)=self.2.lock(){*p=delegated::Peers::default();}
+        if let Ok(mut p)=self.2.lock(){p.clear_all();}
         if let Ok(sessions)=self.0.lock(){
             for run in sessions.values(){
                 if let Ok(mut active)=run.lock(){
@@ -630,15 +727,17 @@ impl Sessions {
     #[cfg(windows)]
     #[allow(dead_code)]
     pub(crate) fn resume_playing(&self, request:&Value, response:&mut Value)->bool{
-        let Some(id)=request["dream"].as_str() else {return false};
+        let Some(id)=canonical_dream_opt(&request["dream"]) else {return false};
         let Ok(sessions)=self.0.lock() else {return false};
-        let Some(run)=sessions.get(id) else {return false};
+        let Some(run)=sessions.get(&id) else {return false};
         let Ok(mut active)=run.lock() else {return false};
         if !active.selected.is_empty() || request["digest"]!=active.hash ||
            request["hostSdkVersion"]!=active.host_sdk || response["epoch"]!=active.epoch ||
            response["result"]!=active.package { return false }
         active.tasks.sync(&response["computeLimits"]);
-        active.checked=Instant::now();
+        let now = Instant::now();
+        active.checked = now;
+        active.last_active = now;
         response["local"]=json!({"session":active.session,"owner":active.owner});
         drop(active);
         drop(sessions);
@@ -649,9 +748,9 @@ impl Sessions {
     // compute. Return a clean, session-derived base check to disambiguate.
     #[allow(dead_code)]
     pub(crate) fn revoke_capture(&self, request: &Value) -> Option<Value> {
-        let id = request["dream"].as_str()?;
+        let id = canonical_dream_opt(&request["dream"])?;
         let map = self.0.lock().ok()?;
-        let mut run = map.get(id)?.lock().ok()?;
+        let mut run = map.get(&id)?.lock().ok()?;
         let probe = request.get("captureProbe")?;
         if request["digest"] != run.hash || request["epoch"] != run.epoch
             || probe["source"] != run.selected || run.selected.is_empty()
@@ -667,9 +766,16 @@ impl Sessions {
         }))
     }
     pub(crate) fn forget(&self, dream: &Value) {
-        if let (Ok(mut broker),Some(id))=(self.2.lock(),dream.as_str()){broker.close(id);}
-        if let (Ok(mut sessions), Some(k)) = (self.0.lock(), dream.as_str()) {
-            sessions.remove(k);
+        let Some(id) = canonical_dream_opt(dream)
+            .or_else(|| dream.as_str().map(str::to_owned))
+        else {
+            return;
+        };
+        if let Ok(mut broker) = self.2.lock() {
+            broker.close(&id);
+        }
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.remove(&id);
         }
     }
     pub(crate) async fn accepted(
@@ -683,16 +789,16 @@ impl Sessions {
                 let app = Uuid::parse_str(dream.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
                 self.forget(&json!(app.to_string()));
             } else {
-                *self.2.lock().map_err(|_| CLOSED)? = Default::default();
+                self.2.lock().map_err(|_| CLOSED)?.clear_all();
                 self.0.lock().map_err(|_| CLOSED)?.clear();
             }
             return Ok(());
         }
-        let Some(id) = request["dream"].as_str() else {
+        let Some(raw_id) = request["dream"].as_str() else {
             return Ok(());
         };
         if cmd == "revoke" && closes_run(&request["cap"]) {
-            let dream = Uuid::parse_str(id).map_err(|_| INVALID)?;
+            let dream = Uuid::parse_str(raw_id).map_err(|_| INVALID)?;
             self.forget(&json!(dream.to_string()));
             return Ok(());
         }
@@ -700,9 +806,10 @@ impl Sessions {
             self.forget(&request["dream"]);
             return Ok(());
         }
+        let id = canonical_dream(raw_id)?;
         if cmd == "check" {
             let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-            let Some(run) = sessions.get(id) else {
+            let Some(run) = sessions.get(&id) else {
                 return Ok(());
             };
             let mut active = run.lock().map_err(|_| CLOSED)?;
@@ -715,49 +822,54 @@ impl Sessions {
             if request["digest"] == active.hash {
                 if response["epoch"] != active.epoch {
                     drop(active);
-                    sessions.remove(id);
+                    sessions.remove(&id);
                     return Err("DATA_GENERATION_CHANGED");
                 }
                 active.vault_policy=response["vaultPolicy"].clone();
                 active.tasks.sync(&response["computeLimits"]);
-                active.checked = Instant::now();
+                let now = Instant::now();
+                active.checked = now;
+                active.last_active = now;
             }
             return Ok(());
         }
         if cmd != "open" {
             return Ok(());
         }
+        self.prune_idle(IDLE_TTL);
         let meta = &response["result"];
         if !local_objects::available(meta)
             && !meta["layers"]
                 .as_object()
                 .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
         {
-            if let Ok(mut sessions)=self.0.lock(){sessions.remove(id);}
+            if let Ok(mut sessions)=self.0.lock(){sessions.remove(&id);}
             self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
             return Ok(());
         }
         let mut context = request.clone();
+        context["dream"] = json!(id);
         context["epoch"] = response["epoch"].clone();
         context["computeLimits"] = response["computeLimits"].clone();
         context["vaultPolicy"] = response["vaultPolicy"].clone();
-        let permit = slot().await?;
+        let budget = self.budget()?;
+        let permit = budget.slot().await?;
         let package = meta.clone();
         let storage = self.1.clone();
         let run = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Running::create(package, &context, storage)
+            Running::create_with_budget(package, &context, storage, &budget)
         })
         .await
         .map_err(|_| INVALID)??;
         let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-        if sessions.len() >= 8 && !sessions.contains_key(id) {
+        if sessions.len() >= 8 && !sessions.contains_key(&id) {
             return Err("SESSION_LIMIT");
         }
         response["local"] = json!({"session":run.session,"owner":run.owner});
         let run = Arc::new(Mutex::new(run));
         computation::collect_idle(Arc::downgrade(&run));
-        sessions.insert(id.into(), run);
+        sessions.insert(id, run);
         drop(sessions);
         self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
         Ok(())
@@ -768,9 +880,9 @@ impl Sessions {
         if matches!(v["method"].as_str(), Some("release" | "detach")) {
             return Ok(None);
         }
-        let id = text(v, "dream")?;
+        let id = canonical_dream(text(v, "dream")?)?;
         let runs = self.0.lock().map_err(|_| CLOSED)?;
-        let run = runs.get(id).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+        let run = runs.get(&id).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
         run.identity(v)?;
         match v["method"].as_str() {
             Some("attach") if v["owner"] == run.owner => {}
@@ -788,11 +900,12 @@ impl Sessions {
     }
     #[allow(dead_code)]
     pub(crate) fn disclosure(&self, v: &Value) -> Result<Option<Value>> {
+        let id = canonical_dream(text(v, "dream")?)?;
         let run = self
             .0
             .lock()
             .map_err(|_| CLOSED)?
-            .get(text(v, "dream")?)
+            .get(&id)
             .cloned()
             .ok_or(CLOSED)?;
         run.lock().map_err(|_| CLOSED)?.request(v)
@@ -811,21 +924,21 @@ impl Sessions {
     pub(crate) async fn call_verified(
         &self, v:Value, permit:Option<(Value,bool)>, verification: Option<vault_rules::Proof>,
     )->Result<Value>{
-        let id = text(&v, "dream")?;
+        let id = canonical_dream(text(&v, "dream")?)?;
         let run = {
             let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-            let run = sessions.get(id).cloned().ok_or(CLOSED)?;
+            let run = sessions.get(&id).cloned().ok_or(CLOSED)?;
             if v["method"] == "release" {
                 let active = run.lock().map_err(|_| CLOSED)?;
                 if v["owner"] != active.owner || v["session"] != active.session {
                     return Err(DENIED);
                 }
-                sessions.remove(id);
+                sessions.remove(&id);
                 return Ok(json!({}));
             }
             run
         };
-        let capacity = slot().await?;
+        let capacity = self.budget()?.slot().await?;
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = capacity;
@@ -851,7 +964,7 @@ impl Sessions {
                 .0
                 .lock()
                 .map_err(|_| CLOSED)?
-                .get(text(&v, "dream")?)
+                .get(&id)
                 .is_some_and(|r| Arc::ptr_eq(r, &run))
             {
                 return Err(CLOSED);
@@ -977,5 +1090,79 @@ mod module_tests {
         let module = include_bytes!("examples/radio/local/radio.wasm");
         assert!(Machine::compile(module, 17).is_err());
         assert!(Machine::compile(module, 1).is_err());
+    }
+    #[tokio::test]
+    async fn non_canonical_dream_uuid_is_canonicalized_and_evicted_on_revoke() {
+        let runs = Sessions::default();
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let lower = key();
+        let upper = lower.to_uppercase();
+        let mut reply = json!({"result":radio,"epoch":1});
+        let ctx = json!({"dream":upper,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.0"});
+        runs.accepted("open", &ctx, &mut reply).await.unwrap();
+        assert!(runs.0.lock().unwrap().contains_key(&lower));
+        assert!(!runs.0.lock().unwrap().contains_key(&upper));
+        let mut rev = json!({});
+        runs.accepted("revoke", &json!({"dream":lower,"cap":"open"}), &mut rev)
+            .await
+            .unwrap();
+        assert!(runs.0.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn per_tenant_budget_isolates_capacity_and_js_local_does_not_hold_wasm_permit() {
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let budget_a = Arc::new(Budget::new(1, 2, 4));
+        let budget_b = Arc::new(Budget::new(1, 2, 4));
+        let tenant_a = Sessions::with_budget(budget_a.clone());
+        let tenant_b = Sessions::with_budget(budget_b);
+        let ctx1 = json!({"dream":key(),"digest":"a1","epoch":1,"hostSdkVersion":"0.5.0"});
+        tenant_a
+            .accepted("open", &ctx1, &mut json!({"result":radio,"epoch":1}))
+            .await
+            .unwrap();
+        // Tenant A's 2nd WASM dream hits its own budget cap...
+        let ctx2 = json!({"dream":key(),"digest":"a2","epoch":1,"hostSdkVersion":"0.5.0"});
+        assert_eq!(
+            tenant_a
+                .accepted("open", &ctx2, &mut json!({"result":radio,"epoch":1}))
+                .await
+                .unwrap_err(),
+            "SESSION_LIMIT"
+        );
+        // ...while Tenant B is completely unaffected.
+        let ctx_b = json!({"dream":key(),"digest":"b1","epoch":1,"hostSdkVersion":"0.5.0"});
+        tenant_b
+            .accepted("open", &ctx_b, &mut json!({"result":radio,"epoch":1}))
+            .await
+            .unwrap();
+        // JS-only local layer does not consume a WASM capacity permit even when budget_a has 0 left.
+        let js_body = b"export default {};";
+        let js_pkg = json!({
+            "sdk": 5,
+            "layers": {
+                "ui": {"role":"frontend","kind":"js","interface":1,"requires":{"bridge":1},"allow":[]},
+                "bridge": {"role":"local","kind":"js","interface":1,"body":URL_SAFE_NO_PAD.encode(js_body),"sha256":digest(js_body)}
+            },
+            "actions": [],
+            "resources": [],
+            "requirements": {"memoryMiB": 4}
+        });
+        let ctx_js = json!({"dream":key(),"digest":"js1","epoch":1,"hostSdkVersion":"0.5.0"});
+        tenant_a
+            .accepted("open", &ctx_js, &mut json!({"result":js_pkg,"epoch":1}))
+            .await
+            .unwrap();
+        // Idle pruning reclaims stale WASM permits.
+        {
+            let map = tenant_a.0.lock().unwrap();
+            for run in map.values() {
+                run.lock().unwrap().last_active = Instant::now() - Duration::from_secs(1000);
+            }
+        }
+        tenant_a.prune_idle(IDLE_TTL);
+        assert!(tenant_a.0.lock().unwrap().is_empty());
+        assert_eq!(budget_a.capacity.available_permits(), 1);
     }
 }

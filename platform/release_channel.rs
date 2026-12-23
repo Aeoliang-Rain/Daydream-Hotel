@@ -24,6 +24,7 @@ struct Listener {
     query: Query,
 }
 static TICKETS: LazyLock<Mutex<HashMap<Uuid, Listener>>> = LazyLock::new(Default::default);
+static HANDSHAKE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(64)));
 static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1024)));
 pub fn register<F, Fut>(site: String, query: F) -> Option<Value>
 where
@@ -56,21 +57,35 @@ where
 }
 
 pub fn upgrade(origin: String, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    upgrade_with_guard(origin, h, ws, None)
+}
+
+#[allow(dead_code)]
+pub fn upgrade_with_guard(
+    origin: String,
+    h: HeaderMap,
+    ws: WebSocketUpgrade,
+    session_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
     if h.get("origin").and_then(|v| v.to_str().ok()) != Some(origin.as_str()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(slot) = SLOTS.clone().try_acquire_owned() else {
+    let Ok(handshake) = HANDSHAKE_SLOTS.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_message_size(128)
         .max_frame_size(128)
         .on_upgrade(move |socket| async move {
-            let _permit = slot;
-            let _ = deliver(socket, origin).await;
+            let _session = session_permit;
+            let _ = deliver(socket, origin, handshake).await;
         })
 }
 
-async fn deliver(mut socket: WebSocket, origin: String) -> Option<()> {
+async fn deliver(
+    mut socket: WebSocket,
+    origin: String,
+    handshake: tokio::sync::OwnedSemaphorePermit,
+) -> Option<()> {
     let first = tokio::time::timeout(Duration::from_secs(4), socket.recv())
         .await
         .ok()??
@@ -80,9 +95,11 @@ async fn deliver(mut socket: WebSocket, origin: String) -> Option<()> {
     };
     let ticket = Uuid::parse_str(&text).ok()?;
     let lease = TICKETS.lock().ok()?.remove(&ticket)?;
+    drop(handshake);
     if lease.site != origin || lease.expires <= Instant::now() {
         return None;
     }
+    let _slot = SLOTS.clone().try_acquire_owned().ok()?;
     let mut next = json!({});
     let mut prior = Value::Null;
     loop {

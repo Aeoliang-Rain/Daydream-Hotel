@@ -12,6 +12,32 @@ const MISSING: Fault = Fault(400, "INVALID_PROGRAM");
 fn require(v: bool) -> Res<()> {
     if v { Ok(()) } else { Err(MISSING) }
 }
+fn valid_wasm_structure(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\0asm\x01\0\0\0") || bytes.len() > 384 * 1024 {
+        return false;
+    }
+    for part in wasmparser::Parser::new(0).parse_all(bytes) {
+        let Ok(payload) = part else {
+            return false;
+        };
+        if matches!(
+            payload,
+            wasmparser::Payload::StartSection { .. } | wasmparser::Payload::ImportSection(_)
+        ) {
+            return false;
+        }
+    }
+    let mut config = wasmi::Config::default();
+    config
+        .consume_fuel(true)
+        .set_max_recursion_depth(256)
+        .wasm_multi_memory(false);
+    let engine = wasmi::Engine::new(&config);
+    let Ok(module) = wasmi::Module::new(&engine, bytes) else {
+        return false;
+    };
+    module.imports().next().is_none()
+}
 fn label(s: &str, n: usize) -> bool {
     !s.is_empty() && s.trim()==s && s.len()<=n && !s.chars().any(|c|c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
 }
@@ -365,9 +391,15 @@ impl Package {
                         && !s.contains("-----BEGIN PRIVATE KEY")
                 }),
                 "rust" if build_input => {
-                    layer.role != "frontend" && crate::builder::rust::valid(&bytes)
+                    layer.role != "frontend"
+                        && self.requirements.memory_mib <= 16
+                        && crate::builder::rust::valid(&bytes)
                 }
-                "wasm" => layer.role != "frontend" && bytes.starts_with(b"\0asm\x01\0\0\0"),
+                "wasm" => {
+                    layer.role != "frontend"
+                        && self.requirements.memory_mib <= 16
+                        && valid_wasm_structure(&bytes)
+                }
                 _ => false,
             };
             require(valid)?;
@@ -818,6 +850,24 @@ mod tests {
                 m["resources"][0]["classification"] = json!("ordinary");
                 assert!(check(&m).is_err());
             }
+        }
+    }
+    #[test]
+    fn rejects_invalid_wasm_structure_imports_start_and_excess_memory_before_signing() {
+        let base = compile(include_bytes!("../examples/radio/dream.json")).unwrap();
+        let mut over_mem = base.clone();
+        over_mem["requirements"]["memoryMiB"] = json!(17);
+        assert!(check(&over_mem).is_err());
+
+        for bad_wasm in [
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b".as_slice(), // StartSection
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0".as_slice(), // ImportSection
+            b"\0asm\x01\0\0\0\xff\xff".as_slice(), // Corrupt section
+        ] {
+            let mut bad = base.clone();
+            bad["layers"]["player"]["body"] = json!(URL_SAFE_NO_PAD.encode(bad_wasm));
+            bad["layers"]["player"]["sha256"] = json!(digest(bad_wasm));
+            assert!(check(&bad).is_err());
         }
     }
 }

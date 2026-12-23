@@ -25,8 +25,9 @@ impl Running {
 }
 impl Sessions {
     pub(crate) fn exposed(&self, app: &str, audience: &str) -> Result<Value> {
+        let app = canonical_dream(app)?;
         let guard = self.0.lock().map_err(|_| CLOSED)?;
-        let r = guard.get(app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+        let r = guard.get(&app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
         let actions: Vec<_> = r.delegated(audience).collect();
         Ok(
             json!({"dream":app,"session":r.session,"digest":r.hash,"version":r.package["version"],
@@ -43,7 +44,8 @@ impl Sessions {
         mut call: Value,
         valid: impl Fn() -> bool + Send + 'static,
     ) -> Result<Value> {
-        let permit = slot().await?;
+        let app = canonical_dream(&app)?;
+        let permit = self.budget()?.slot().await?;
         let runs = self.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = permit;
@@ -52,6 +54,7 @@ impl Sessions {
             let guard = runs.0.lock().map_err(|_| CLOSED)?;
             let mut r = guard.get(&app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
             r.check(&call)?;
+            r.last_active = Instant::now();
             let action = r
                 .delegated(audience)
                 .find(|a| a["name"] == call["name"] && a["version"] == call["version"])
@@ -73,12 +76,29 @@ const CHAIN: &str = "DELEGATION_CHAIN_DENIED";
 
 #[derive(Default)]
 pub(super) struct Peers {
+    pub(super) budget: Arc<Budget>,
     callers: BTreeMap<String, Value>,
     readers: BTreeMap<String, Value>,
     grants: BTreeMap<String, PeerGrant>,
     files: BTreeMap<String, PeerFile>,
     routes: BTreeMap<String, Route>,
     calls: VecDeque<(Instant, String, String)>,
+}
+impl Peers {
+    pub(super) fn with_budget(budget: Arc<Budget>) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+    pub(super) fn clear_all(&mut self) {
+        self.callers.clear();
+        self.readers.clear();
+        self.grants.clear();
+        self.files.clear();
+        self.routes.clear();
+        self.calls.clear();
+    }
 }
 struct PeerGrant {
     target: Value,
@@ -122,15 +142,18 @@ fn binding(v: &Value) -> Result<Value> {
 }
 impl Peers {
     pub(super) fn close(&mut self, dream: &str) {
-        self.callers.remove(dream);
-        self.readers.remove(dream);
+        let key = Uuid::parse_str(dream)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| dream.to_owned());
+        self.callers.remove(&key);
+        self.readers.remove(&key);
         self.grants.retain(|_, g| {
-            g.target["delegationProbe"]["from"]["dream"] != dream && g.target["dream"] != dream
+            g.target["delegationProbe"]["from"]["dream"] != key && g.target["dream"] != key
         });
         self.prune();
     }
     pub(super) fn opened(&mut self, request: &Value, body: &Value) {
-        let Some(app) = request["dream"].as_str() else {
+        let Some(app) = canonical_dream_opt(&request["dream"]) else {
             return;
         };
         let mut v = request.clone();
@@ -138,10 +161,10 @@ impl Peers {
         if let Ok(actor) = binding(&v)
             && body["result"]["sdk"] == 5
         {
-            if self.callers.get(app).is_some_and(|old| old != &actor) {
-                self.close(app);
+            if self.callers.get(&app).is_some_and(|old| old != &actor) {
+                self.close(&app);
             }
-            self.readers.entry(app.into()).or_insert_with(|| {
+            self.readers.entry(app.clone()).or_insert_with(|| {
                 let resources:Vec<_>=body["result"]["resources"].as_array().into_iter().flatten()
                     .filter(|r|r["location"]=="cloud" && r["access"]=="owner"
                         && r["kind"]=="database" && r["encrypted"]==false && r["schema"]["kv"]==true
@@ -153,14 +176,14 @@ impl Peers {
                 ).map(|r|json!({"source":r["layer"],"purpose":r["purpose"]}));
                 json!({"session":key(),"resources":resources,"microphone":microphone})
             });
-            self.callers.insert(app.into(), actor);
+            self.callers.insert(app, actor);
         }
     }
     #[allow(dead_code)]
     pub(super) fn cloud_sources(&self, target:&Value) -> Option<Value> {
-        let app=target["dream"].as_str()?;
-        if self.callers.get(app)? != &binding(target).ok()? {return None}
-        self.readers.get(app).cloned()
+        let app = canonical_dream_opt(&target["dream"])?;
+        if self.callers.get(&app)? != &binding(target).ok()? {return None}
+        self.readers.get(&app).cloned()
     }
     fn prune(&mut self) {
         let now = Instant::now();

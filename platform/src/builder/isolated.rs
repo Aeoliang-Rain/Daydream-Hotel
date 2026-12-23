@@ -23,19 +23,38 @@ const FORBIDDEN_ENV: &[&str] = &[
     "HOTEL_DATA_KEY",
     "HOTEL_SYNC_KEY",
     "HOTEL_VISIT_KEY",
+    "HOTEL_BIND",
     "KEY_ADMIN",
     "KEY_TRAVELER",
     "KEY_STUDIO",
+    "CLIENT_KEY",
     "FORGEJO_READERS",
     "FORGEJO_GIT_USERS",
+    "FORGEJO_UI_KEY",
+    "IDENTITY_KEY",
+    "IDENTITY_KEY_TRAVELER",
+    "IDENTITY_KEY_STUDIO",
+    "IDENTITY_KEY_ADMIN",
+    "IDENTITY_TLS_KEY",
+    "IDENTITY_ROUTE_VALUE",
+    "FILE_S3_ACCESS_KEY",
+    "FILE_S3_SECRET_KEY",
+    "FILE_S3_ENDPOINT",
+    "FILE_S3_BUCKET",
+    "FILE_S3_REGION",
+    "FILE_S3_PREFIX",
+    "PUSH_SYSTEM_KEY",
+    "PUSH_HOSTED_KEY",
 ];
+fn forbidden_compiler_env(name: &str) -> bool {
+    FORBIDDEN_ENV.contains(&name)
+        || name.starts_with("FILE_S3_")
+        || name.starts_with("IDENTITY_KEY")
+}
 pub async fn compiler() -> Res<()> {
     // Reject accidental injection of hotel credentials or signing configuration,
     // even if the process is invoked outside the production service manager.
-    if FORBIDDEN_ENV
-        .iter()
-        .any(|name| env::var_os(name).is_some())
-    {
+    if env::vars().any(|(name, _)| forbidden_compiler_env(&name)) {
         return Err(BROKEN);
     }
     let mut input = tokio::io::stdin();
@@ -187,8 +206,19 @@ mod tests {
     }
     #[test]
     fn isolated_compiler_forbids_sync_and_visit_keys() {
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_SYNC_KEY"));
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_VISIT_KEY"));
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_DATA_KEY"));
+        for key in [
+            "HOTEL_SYNC_KEY",
+            "HOTEL_VISIT_KEY",
+            "HOTEL_DATA_KEY",
+            "FORGEJO_UI_KEY",
+            "FILE_S3_SECRET_KEY",
+            "FILE_S3_ACCESS_KEY",
+            "IDENTITY_KEY",
+            "IDENTITY_KEY_ADMIN",
+            "IDENTITY_TLS_KEY",
+            "CLIENT_KEY",
+        ] {
+            assert!(forbidden_compiler_env(key), "missing forbidden env: {key}");
+        }
     }
 }

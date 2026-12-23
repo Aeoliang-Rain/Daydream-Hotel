@@ -171,17 +171,37 @@ const FORBIDDEN_ENV: &[&str] = &[
     "KEY_STUDIO",
     "KEY_ADMIN",
     "KEY_TRAVELER",
+    "CLIENT_KEY",
     "HOTEL_DATA_KEY",
     "HOTEL_SYNC_KEY",
-    "FORGEJO_GIT_USERS",
-    "FORGEJO_UI_KEY",
     "HOTEL_VISIT_KEY",
     "HOTEL_BIND",
+    "FORGEJO_GIT_USERS",
+    "FORGEJO_UI_KEY",
+    "IDENTITY_KEY",
+    "IDENTITY_KEY_TRAVELER",
+    "IDENTITY_KEY_STUDIO",
+    "IDENTITY_KEY_ADMIN",
+    "IDENTITY_TLS_KEY",
+    "IDENTITY_ROUTE_VALUE",
+    "FILE_S3_ACCESS_KEY",
+    "FILE_S3_SECRET_KEY",
+    "FILE_S3_ENDPOINT",
+    "FILE_S3_BUCKET",
+    "FILE_S3_REGION",
+    "FILE_S3_PREFIX",
+    "PUSH_SYSTEM_KEY",
+    "PUSH_HOSTED_KEY",
 ];
+fn forbidden_env_name(name: &str) -> bool {
+    FORBIDDEN_ENV.contains(&name)
+        || name.starts_with("FILE_S3_")
+        || name.starts_with("IDENTITY_KEY")
+}
 pub async fn start() {
-    for key in FORBIDDEN_ENV {
+    for (k, _) in env::vars() {
         assert!(
-            env::var_os(key).is_none(),
+            !forbidden_env_name(&k),
             "unrelated credentials configured for builder"
         );
     }
@@ -423,8 +443,18 @@ mod tests {
     }
     #[test]
     fn forbidden_env_excludes_sync_and_visit_secrets() {
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_SYNC_KEY"));
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_VISIT_KEY"));
-        assert!(FORBIDDEN_ENV.contains(&"HOTEL_DATA_KEY"));
+        for key in [
+            "HOTEL_SYNC_KEY",
+            "HOTEL_VISIT_KEY",
+            "HOTEL_DATA_KEY",
+            "FORGEJO_UI_KEY",
+            "FILE_S3_SECRET_KEY",
+            "FILE_S3_ACCESS_KEY",
+            "IDENTITY_KEY_TRAVELER",
+            "IDENTITY_TLS_KEY",
+            "CLIENT_KEY",
+        ] {
+            assert!(forbidden_env_name(key), "missing forbidden env: {key}");
+        }
     }
 }

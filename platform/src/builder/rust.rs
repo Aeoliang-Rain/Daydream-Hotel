@@ -16,17 +16,247 @@ struct Source<'a> {
     lib: String,
     bindings: Option<String>,
 }
+const BANNED_RUST_IDENTS: &[&str] = &[
+    "include",
+    "include_bytes",
+    "include_str",
+    "env",
+    "option_env",
+    "path",
+    "link",
+    "link_section",
+    "link_args",
+    "link_arg",
+    "macro_rules",
+];
+
+fn strip_rust_comments(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        // Line comment: // ... \n
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Nested block comment: /* ... /* ... */ ... */
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < b.len() && depth > 0 {
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: r#"..."# / br#"..."#
+        let raw_start = if b[i] == b'r' {
+            Some(i + 1)
+        } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                out.push_str(&src[i..=j]);
+                j += 1;
+                let mut closed = false;
+                while j < b.len() {
+                    if b[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0;
+                        while matched < hashes && k < b.len() && b[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            out.push_str(&src[i + (j - i)..k]);
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    let ch = src[j..].chars().next()?;
+                    out.push(ch);
+                    j += ch.len_utf8();
+                }
+                if !closed {
+                    return None;
+                }
+                continue;
+            }
+        }
+        // Standard string literal: "..."
+        if b[i] == b'"' {
+            out.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < b.len() {
+                let ch = src[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < b.len() {
+                    let esc = src[i..].chars().next()?;
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        // Character literal (not lifetime)
+        if b[i] == b'\'' {
+            let after = i + 1;
+            if after < b.len() && b[after] == b'\\' {
+                let mut j = after + 1;
+                while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'\'' {
+                    out.push_str(&src[i..=j]);
+                    i = j + 1;
+                    continue;
+                }
+            } else if after < b.len() {
+                if let Some(ch) = src[after..].chars().next() {
+                    let end = after + ch.len_utf8();
+                    if end < b.len() && b[end] == b'\'' {
+                        out.push_str(&src[i..=end]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = src[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn safe_rust_source(src: &str, allow_bindings_include: bool) -> bool {
+    let Some(stripped) = strip_rust_comments(src) else {
+        return false;
+    };
+    let b = stripped.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Skip string literals so normal text does not false-positive.
+        let raw_start = if b[i] == b'r' {
+            Some(i + 1)
+        } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                j += 1;
+                while j < b.len() {
+                    if b[j] == b'"'
+                        && j + 1 + hashes <= b.len()
+                        && b[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &stripped[start..i];
+            if BANNED_RUST_IDENTS.contains(&ident) {
+                if ident == "include" && allow_bindings_include {
+                    let rest = stripped[i..].trim_start();
+                    if let Some(after_bang) = rest.strip_prefix('!') {
+                        let after_bang = after_bang.trim_start();
+                        if let Some(after_open) = after_bang.strip_prefix('(') {
+                            let after_open = after_open.trim_start();
+                            if let Some(after_lit) = after_open.strip_prefix("\"bindings.rs\"") {
+                                if after_lit.trim_start().starts_with(')') {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub(crate) fn valid(raw: &[u8]) -> bool {
     raw.len() <= 192 * 1024
         && serde_json::from_slice::<Source<'_>>(raw).is_ok_and(|s| {
+            let has_bindings = s.bindings.is_some();
             s.format == "daydream.rust/1"
                 && s.lock == LOCK
                 && s.sdk == "0.5.0"
                 && s.toolchain == "1.100.1"
                 && !s.lib.is_empty()
                 && !s.lib.contains('\0')
-                && s.bindings
-                    .is_none_or(|b| !b.is_empty() && !b.contains('\0'))
+                && safe_rust_source(&s.lib, has_bindings)
+                && s.bindings.is_none_or(|b| {
+                    !b.is_empty() && !b.contains('\0') && safe_rust_source(&b, false)
+                })
         })
 }
 pub(crate) async fn policy(t: &Transaction<'_>, user: Uuid, change: Option<&Value>) -> Res<Value> {
@@ -215,4 +445,48 @@ pub(super) async fn assemble(
         return Err(invalid());
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(lib: &str, bindings: Option<&str>) -> Vec<u8> {
+        let mut obj = json!({
+            "format": "daydream.rust/1",
+            "lock": LOCK,
+            "sdk": "0.5.0",
+            "toolchain": "1.100.1",
+            "lib": lib,
+        });
+        if let Some(b) = bindings {
+            obj["bindings"] = json!(b);
+        }
+        serde_json::to_vec(&obj).unwrap()
+    }
+
+    #[test]
+    fn rejects_comment_injected_rust_directives_and_banned_idents() {
+        assert!(valid(&pack("pub fn ok() -> i32 { 42 }", None)));
+        assert!(valid(&pack(
+            "include!(\"bindings.rs\"); pub fn ok() -> i32 { 1 }",
+            Some("pub const X: i32 = 1;")
+        )));
+        // Exact include!("bindings.rs") disallowed without bindings field.
+        assert!(!valid(&pack("include!(\"bindings.rs\");", None)));
+        for bad in [
+            "const S: &[u8] = include_bytes/*c*/!(\"/proc/self/mountinfo\");",
+            "const S: &str = include_str/*a/*b*/c*/!(\"/etc/passwd\");",
+            "#[path/*c*/=\"/etc/hosts\"] mod m;",
+            "const E: &str = env // comment\n !(\"HOME\");",
+            "const E: Option<&str> = option_env/*x*/!(\"SECRET\");",
+            "#[link(name = \"c\")] extern \"C\" {}",
+            "#[link_section = \".init_array\"] static X: usize = 0;",
+            "macro_rules! sneaky { () => {} }",
+            "include!(\"other.rs\");",
+            "/* unclosed comment",
+        ] {
+            assert!(!valid(&pack(bad, Some("pub const X: i32 = 1;"))), "{bad}");
+        }
+    }
 }
