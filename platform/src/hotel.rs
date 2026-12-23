@@ -927,15 +927,15 @@ async fn api(
     } else if matches!(cmd, "pushChannel" | "sealed") {
         push::wake_all();
     }
-    if let Some(notify) = push_wake_sub {
+    if let Some(mut rx) = push_wake_sub {
         if result["pending"] == true {
             return Ok((http_status, Json(result)).into_response());
         }
         drop(db);
         let wait_ms = data["waitMs"].as_u64().unwrap_or(15_000).clamp(100, 18_000);
-        if tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notify.notified())
+        if tokio::time::timeout(std::time::Duration::from_millis(wait_ms), rx.changed())
             .await
-            .is_ok()
+            .is_ok_and(|r| r.is_ok())
         {
             let mut db2 = s.db().await?;
             let t2 = db2.transaction().await?;
@@ -1065,19 +1065,28 @@ async fn run_mls(
     cmd: &str,
     envelope: &Value,
 ) -> Res<(StatusCode, Value)> {
+    let pure_read = is_read_only_command(cmd, envelope);
     let data = &envelope["data"];
     let app = id(data, "dream")?;
     let h = field(data, "digest", 64)?;
-    let row = t
-        .query_opt(
-            "SELECT e.version,e.sdk,e.revoked,e.operator_hold,d.current_digest,
+    let pkg_sql = if pure_read {
+        "SELECT e.version,e.sdk,e.revoked,e.operator_hold,d.current_digest,
              (SELECT epoch FROM hotel_instance),e.until_time<=clock_timestamp(),
              b.published AND b.status='verified',(SELECT protocol_rules FROM hotel_instance)
              FROM edition e JOIN dream d ON d.id=e.dream_id
              JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
-             WHERE e.dream_id=$1 AND e.digest=$2 FOR SHARE OF d,e",
-            &[&app, &h],
-        )
+             WHERE e.dream_id=$1 AND e.digest=$2"
+    } else {
+        "SELECT e.version,e.sdk,e.revoked,e.operator_hold,d.current_digest,
+             (SELECT epoch FROM hotel_instance),e.until_time<=clock_timestamp(),
+             b.published AND b.status='verified',(SELECT protocol_rules FROM hotel_instance)
+             FROM edition e JOIN dream d ON d.id=e.dream_id
+             JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
+             WHERE e.dream_id=$1 AND e.digest=$2 FOR SHARE OF d,e"
+    };
+    let pkg_stmt = t.prepare_cached(pkg_sql).await?;
+    let row = t
+        .query_opt(&pkg_stmt, &[&app, &h])
         .await?
         .ok_or(Fault(409, "UPDATE_REQUIRED"))?;
     let protocol: i32 = row.get(1);
@@ -1109,32 +1118,54 @@ async fn run_mls(
     if data["version"] != row.get::<_, String>(0) || data["sdk"] != protocol {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
-    control::allowed(t, uid, Some(app), "open").await?;
     legal::package(t, Some(uid), app, h).await?;
     let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
     let epoch: i64 = row.get(5);
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
-    let open = t
-        .query_opt(
-            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open'",
-            &[&uid, &app],
-        )
-        .await?
-        .is_some();
+    let open_stmt = t
+        .prepare_cached(if pure_read {
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open'"
+        } else {
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE"
+        })
+        .await?;
+    let open = t.query_opt(&open_stmt, &[&uid, &app]).await?.is_some();
     if !open {
         return Err(Fault(403, "DENIED"));
     }
-    for cap in program::features(&manifest) {
-        control::allowed(t, uid, Some(app), cap).await?;
-        if t.query_opt(
-            "SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4",
-            &[&uid, &app, &h, &cap],
-        )
-        .await?
-        .is_none()
-        {
+    let feats = program::features(&manifest);
+    let mut caps: Vec<&str> = Vec::with_capacity(feats.len() + 3);
+    caps.push("open");
+    caps.push("e2eeRead");
+    caps.push("e2eeSend");
+    for &c in &feats {
+        if !caps.contains(&c) {
+            caps.push(c);
+        }
+    }
+    let verdicts = control::check_many_verdicts(t, uid, Some(app), &caps).await?;
+    if let Some(reason) = verdicts.get("open").copied().flatten() {
+        return Err(Fault(403, reason));
+    }
+    for &cap in &feats {
+        if let Some(reason) = verdicts.get(cap).copied().flatten() {
+            return Err(Fault(403, reason));
+        }
+    }
+    if !feats.is_empty() {
+        let feat_list: Vec<String> = feats.iter().map(|c| (*c).to_owned()).collect();
+        let pg_stmt = t
+            .prepare_cached(
+                "SELECT count(*) FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=ANY($4)",
+            )
+            .await?;
+        let granted: i64 = t
+            .query_one(&pg_stmt, &[&uid, &app, &h, &feat_list])
+            .await?
+            .get(0);
+        if granted as usize != feats.len() {
             return Err(Fault(403, "CONSENT_REQUIRED"));
         }
     }
@@ -1160,17 +1191,17 @@ async fn run_mls(
             }
         }
     }
+    let mem_stmt = t
+        .prepare_cached("SELECT account FROM app_member WHERE dream=$1 AND account = ANY($2)")
+        .await?;
     let authorized_members: std::collections::HashSet<Uuid> = t
-        .query(
-            "SELECT account FROM app_member WHERE dream=$1 AND account = ANY($2)",
-            &[&app, &member_ids],
-        )
+        .query(&mem_stmt, &[&app, &member_ids])
         .await?
         .into_iter()
         .map(|r| r.get(0))
         .collect();
-    let read = control::allowed(t, uid, Some(app), "e2eeRead").await.is_ok();
-    let send = control::allowed(t, uid, Some(app), "e2eeSend").await.is_ok();
+    let read = verdicts.get("e2eeRead").copied().flatten().is_none();
+    let send = verdicts.get("e2eeSend").copied().flatten().is_none();
     let access = mls::MlsAccess {
         uid,
         app,
@@ -1282,7 +1313,12 @@ async fn run_with_sync(
     if data["version"] != row.get::<_, String>(0) || data["sdk"] != protocol {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
-    control::allowed(t, uid, Some(app), "open").await?;
+    if matches!(cmd, "read" | "write" | "delete") {
+        let cap = if cmd == "read" { "read" } else { "write" };
+        control::allowed_many(t, uid, Some(app), &["open", cap]).await?;
+    } else {
+        control::allowed_many(t, uid, Some(app), &["open"]).await?;
+    }
     legal::package(t,Some(uid),app,h).await?;
     let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
     if manifest["dataMigrations"].is_array() && !studio_data::compatible(&manifest,studio_data::current_schema(t,app).await?){
@@ -1549,8 +1585,16 @@ async fn run_with_sync(
                 s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
             }
             let cap = if cmd == "read" { "read" } else { "write" };
-            if t.query("SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE",&[&uid,&app,&cap]).await?.len()!=2{return Err(Fault(403,"DENIED"))}
-            control::allowed(t, uid, Some(app), cap).await?;
+            let g_stmt = t
+                .prepare_cached(if pure_read {
+                    "SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3)"
+                } else {
+                    "SELECT cap FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap IN ('open',$3) FOR SHARE"
+                })
+                .await?;
+            if t.query(&g_stmt, &[&uid, &app, &cap]).await?.len() != 2 {
+                return Err(Fault(403, "DENIED"));
+            }
             value = history::record(t, uid, app, cmd, data).await?;
         }
     }

@@ -181,7 +181,7 @@ pub async fn lock(t: &Transaction<'_>, exclusive: bool) -> Res<()> {
     Ok(())
 }
 pub async fn manage(
-    t: &Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     uid: Uuid,
     admin: bool,
     studio: bool,
@@ -418,16 +418,34 @@ pub async fn allowed_many(
     }
     Ok(())
 }
+pub async fn check_many_verdicts(
+    t: &deadpool_postgres::Transaction<'_>,
+    uid: Uuid,
+    app: Option<Uuid>,
+    ops: &[&str],
+) -> Res<std::collections::HashMap<String, Option<&'static str>>> {
+    access::check_many(t, uid, app, ops).await
+}
 pub struct Limit {
     pub exceeded: bool,
     pub record: i32,
     pub bytes: Option<i64>,
     pub remaining: Option<i64>,
 }
-pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) -> Res<Limit> {
-    let rows=t.query("SELECT DISTINCT ON (scope) scope,bytes,item FROM record_limits WHERE
+pub async fn limits(
+    t: &deadpool_postgres::Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    writing: bool,
+) -> Res<Limit> {
+    let stmt = t
+        .prepare_cached(
+            "SELECT DISTINCT ON (scope) scope,bytes,item FROM record_limits WHERE
  (scope='person' AND (target IS NULL OR target=$1)) OR (scope='dream' AND (target IS NULL OR target=$2)) OR (scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
- ORDER BY scope,target NULLS LAST",&[&uid,&app]).await?;
+ ORDER BY scope,target NULLS LAST",
+        )
+        .await?;
+    let rows = t.query(&stmt, &[&uid, &app]).await?;
     let mut out = Limit {
         exceeded: false,
         record: 65536,
@@ -445,10 +463,18 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
         )
         .await?;
     }
+    let used_stmt = t
+        .prepare_cached(
+            "SELECT coalesce(sum(bytes),0) FROM billed_size WHERE ($3='dream' OR traveler_id=$1) AND ($3='person' OR dream_id=$2)",
+        )
+        .await?;
     for row in rows {
         let n: i64 = row.get(1);
         let level: String = row.get(0);
-        let used:i64=t.query_one("SELECT coalesce(sum(bytes),0) FROM billed_size WHERE ($3='dream' OR traveler_id=$1) AND ($3='person' OR dream_id=$2)",&[&uid,&app,&level]).await?.get(0);
+        let used: i64 = t
+            .query_one(&used_stmt, &[&uid, &app, &level])
+            .await?
+            .get(0);
         out.exceeded |= used > n;
         let available = (n - used).max(0);
         out.bytes = Some(out.bytes.map_or(n, |x| x.min(n)));
@@ -457,7 +483,11 @@ pub async fn limits(t: &Transaction<'_>, uid: Uuid, app: Uuid, writing: bool) ->
     }
     Ok(out)
 }
-pub(crate) async fn effective_limits(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<Value> {
+pub(crate) async fn effective_limits(
+    t: &deadpool_postgres::Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+) -> Res<Value> {
     let mut report = budget::snapshot(t, uid, app).await?;
     crate::network::expose(t, uid, app, &mut report).await?;
     let storage = limits(t, uid, app, false).await?;

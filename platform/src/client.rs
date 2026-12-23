@@ -36,7 +36,7 @@ struct Session {
     legal_sequence:i64,
     community: Arc<tls_channel::Window>,
     push: Uuid,
-    push_wake: Arc<tokio::sync::Notify>,
+    push_wake: Arc<tokio::sync::watch::Sender<u64>>,
     listeners: Arc<tokio::sync::Semaphore>,
     ws_slots: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
@@ -182,7 +182,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
     if v["action"] != "forget"
         && let Some(prior) = prior
     {
-        prior.push_wake.notify_waiters();
+        prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
         let site = s.clone();
         tokio::spawn(async move {
             let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
@@ -1001,7 +1001,7 @@ async fn callback(
         legal_sequence:0,
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
-        push_wake: Arc::new(tokio::sync::Notify::new()),
+        push_wake: Arc::new(tokio::sync::watch::channel(0u64).0),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
@@ -1085,7 +1085,7 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
         }
     }
     if let Some(prior) = prior {
-        prior.push_wake.notify_waiters();
+        prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
         if s.product=="traveler" {
             let _ = s.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
         }
@@ -1228,7 +1228,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
     still_active()?;
     if cmd == "pushDevice" && v["data"]["op"] == "forget" && response.status().is_success() {
-        actor.push_wake.notify_waiters();
+        actor.push_wake.send_modify(|n| *n = n.wrapping_add(1));
     }
     if matches!(cmd, "setLoginPolicy" | "legalPublish") && response.status().is_success() {
         *s.info_cache.lock().await = None;

@@ -208,7 +208,7 @@ pub(crate) async fn enforce(t: &Transaction<'_>, user: Uuid, app: Uuid, unit: Un
 // outstanding reservations are rechecked. Physical chunks are then handled
 // by the same expiry/reclamation code as an explicit user cancellation.
 pub(super) async fn revoke(
-    t: &Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     scope: Option<Uuid>,
     cmd: &str,
     d: &Value,

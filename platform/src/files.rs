@@ -6,7 +6,8 @@ use crate::{
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio_postgres::{Row, Transaction};
+use deadpool_postgres::Transaction;
+use tokio_postgres::Row;
 use uuid::Uuid;
 const BAD: Fault = Fault(400, "INVALID_FILE");
 const MISSING: Fault = Fault(404, "FILE_NOT_FOUND");
@@ -98,7 +99,7 @@ async fn readable(t: &Transaction<'_>, user: Uuid, app: Uuid, record: &str) -> R
         .await?
         .is_some())
 }
-async fn parts(t: &Transaction<'_>, file: Uuid) -> Res<Vec<Row>> {
+async fn parts(t: &tokio_postgres::Transaction<'_>, file: Uuid) -> Res<Vec<Row>> {
     Ok(t.query("SELECT part,hash,object_key,bytes FROM attachment_chunk WHERE file_id=$1 AND part>=0 ORDER BY part",&[&file]).await?)
 }
 async fn put(
@@ -803,7 +804,7 @@ impl PrivateFile<'_> {
     }
 }
 pub async fn check_restore(
-    t: &Transaction<'_>,
+    t: &tokio_postgres::Transaction<'_>,
     disk: &Volume,
     user: Uuid,
     app: Uuid,
@@ -835,7 +836,7 @@ pub async fn check_restore(
 }
 // Measure each relation once. pg_total_relation_size would walk both
 // the table and its indexes again just to sort the same figures.
-pub async fn table_sizes(t: &Transaction<'_>) -> Res<Value> {
+pub async fn table_sizes(t: &tokio_postgres::Transaction<'_>) -> Res<Value> {
     let rows = t
         .query(
             "WITH sizes AS MATERIALIZED (

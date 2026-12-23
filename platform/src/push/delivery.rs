@@ -1,26 +1,26 @@
 use super::*;
-use std::sync::{Arc, OnceLock};
-use tokio::sync::Notify;
+use std::sync::OnceLock;
+use tokio::sync::watch;
 
-static USER_WAITERS: OnceLock<Mutex<HashMap<Uuid, Arc<Notify>>>> = OnceLock::new();
+static USER_WAITERS: OnceLock<Mutex<HashMap<Uuid, watch::Sender<u64>>>> = OnceLock::new();
 
-pub(crate) fn subscribe(uid: Uuid) -> Arc<Notify> {
+pub(crate) fn subscribe(uid: Uuid) -> watch::Receiver<u64> {
     let mut map = USER_WAITERS.get_or_init(Mutex::default).lock().unwrap();
     if map.len() > 4096 {
-        map.retain(|_, n| Arc::strong_count(n) > 1);
+        map.retain(|_, tx| tx.receiver_count() > 0);
     }
     map.entry(uid)
-        .or_insert_with(|| Arc::new(Notify::new()))
-        .clone()
+        .or_insert_with(|| watch::channel(0u64).0)
+        .subscribe()
 }
 
 pub(crate) fn wake_user(uid: Uuid) {
     if let Some(m) = USER_WAITERS.get()
         && let Ok(mut map) = m.lock()
     {
-        if let Some(n) = map.get(&uid) {
-            n.notify_waiters();
-            if Arc::strong_count(n) == 1 {
+        if let Some(tx) = map.get(&uid) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+            if tx.receiver_count() == 0 {
                 map.remove(&uid);
             }
         }
@@ -31,10 +31,10 @@ pub(crate) fn wake_all() {
     if let Some(m) = USER_WAITERS.get()
         && let Ok(mut map) = m.lock()
     {
-        for n in map.values() {
-            n.notify_waiters();
+        for tx in map.values() {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
         }
-        map.retain(|_, n| Arc::strong_count(n) > 1);
+        map.retain(|_, tx| tx.receiver_count() > 0);
     }
 }
 
@@ -248,4 +248,36 @@ pub(crate) async fn inbox(t: &Transaction<'_>, uid: Uuid, visit: Uuid, d: &Value
         .await?;
     }
     Ok(json!({"items":items}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watch_wake_never_loses_notification_between_subscribe_and_await() {
+        let uid = Uuid::new_v4();
+        let mut rx = subscribe(uid);
+        // Fire wake_user BEFORE rx.changed() is ever polled (would lose wakeup with Notify).
+        wake_user(uid);
+        tokio::time::timeout(Duration::from_millis(200), rx.changed())
+            .await
+            .expect("wake_user before await must not time out")
+            .expect("watch sender alive");
+
+        // Fire wake_all before polling as well.
+        wake_all();
+        tokio::time::timeout(Duration::from_millis(200), rx.changed())
+            .await
+            .expect("wake_all before await must not time out")
+            .expect("watch sender alive");
+
+        drop(rx);
+        wake_user(uid);
+        let pruned = USER_WAITERS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|map| !map.contains_key(&uid));
+        assert!(pruned, "entry with 0 receivers should be pruned on wake");
+    }
 }

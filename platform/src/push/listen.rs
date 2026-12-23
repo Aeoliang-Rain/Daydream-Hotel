@@ -14,11 +14,12 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
         .clone()
         .try_acquire_owned()
         .map_err(|_| Fault(429, "LISTENER_LIMIT"))?;
+    let wake_rx = session.push_wake.subscribe();
     let first = pending(&s, &session, None).await?;
-    let initial = (s, id, session, permit, Some(first), false);
+    let initial = (s, id, session, permit, wake_rx, Some(first), false);
     let body = stream::unfold(
         initial,
-        |(site, id, actor, permit, first, was_ready)| async move {
+        |(site, id, actor, permit, mut wake_rx, first, was_ready)| async move {
             let active = || {
                 site.sessions.lock().ok().and_then(|mut l| {
                     let b = l.get_mut(&id)?;
@@ -31,11 +32,14 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
                 ready
             } else {
                 // After emitting a wake, wait a short cooldown (raced against local
-                // forget/logout/switch) so unread notices do not hot-spin the SSE stream.
+                // watch-based forget/logout/switch) so unread notices do not busy-spin.
                 let mut woke_early = false;
                 if was_ready {
                     tokio::select! {
-                        _ = actor.push_wake.notified() => {
+                        changed = wake_rx.changed() => {
+                            if changed.is_err() {
+                                return None;
+                            }
                             active()?;
                             woke_early = true;
                         }
@@ -48,10 +52,12 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
                     pending(&site, &actor, None).await.ok()?
                 } else {
                     // Event-driven long-poll wake (zero DB connection held on hotel while
-                    // parked), raced against local session teardown / pushDevice forget.
-                    let local_wake = actor.push_wake.notified();
+                    // parked), raced against watch-based session teardown / pushDevice forget.
                     let result = tokio::select! {
-                        _ = local_wake => {
+                        changed = wake_rx.changed() => {
+                            if changed.is_err() {
+                                return None;
+                            }
                             active()?;
                             pending(&site, &actor, None).await.ok()?
                         }
@@ -69,7 +75,7 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
             };
             Some((
                 Ok::<_, Infallible>(event),
-                (site, id, actor, permit, None, ready),
+                (site, id, actor, permit, wake_rx, None, ready),
             ))
         },
     );
