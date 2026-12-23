@@ -204,14 +204,10 @@ impl Ledger {
         capability: &str,
         strict: bool,
     ) -> Res<()> {
-        let enforced = if strict {
-            v["visit"].is_string()
-                || v["fromClientProxy"] == true
-                || v["privacySession"].is_object()
-        } else {
-            v["visit"].is_string()
-                || (v["fromClientProxy"] == true && v["privacySession"].is_object())
-        };
+        let enforced = v["visit"].is_string()
+            || v["visitRequired"] == true
+            || v["privacySession"].is_object()
+            || (strict && v["fromClientProxy"] == true);
         if !enforced {
             return Ok(());
         }
@@ -564,6 +560,17 @@ mod tests {
         let proxy_gated = json!({"fromClientProxy": true, "privacySession": {"mode": "external"}, "data": {}});
         for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
             assert!(ledger.require_permission(&proxy_gated, actor, "traveler", cap, false).is_err());
+        }
+        // Native header-omission / cookie-only restore sets visitRequired=true with null visit & privacySession.
+        let stripped_native = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visit": null,
+            "privacySession": null,
+            "data": {}
+        });
+        for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(ledger.require_permission(&stripped_native, actor, "traveler", cap, false).is_err());
         }
         // Visit token lacking a specific high-risk permission must fail closed.
         let mut only_pay = BTreeSet::new();

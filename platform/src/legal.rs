@@ -554,6 +554,39 @@ pub(super) async fn package(t: &Transaction<'_>, uid: Option<Uuid>, app: Uuid, h
     Ok(())
 }
 
+/// Live legal re-check for multi-phase out-of-transaction execution (e.g. cloud
+/// functions and connectors): verifies no processing restriction, live hotel
+/// legal coverage + acceptance, and live dream package legal coverage + acceptance.
+pub(crate) async fn recheck_execution(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    h: &str,
+) -> Res<()> {
+    let rstmt = t
+        .prepare_cached("SELECT 1 FROM legal_restriction WHERE account=$1")
+        .await?;
+    if t.query_opt(&rstmt, &[&uid]).await?.is_some() {
+        return Err(Fault(403, "PROCESSING_LIMITED"));
+    }
+    let issue_stmt = t
+        .prepare_cached(
+            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb),
+                    (SELECT gen FROM legal_receiver_epoch WHERE id=1)
+             FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1",
+        )
+        .await?;
+    let row = t.query_opt(&issue_stmt, &[]).await?.ok_or(ABSENT)?;
+    let live = live_receivers(t, "hotel", row.get::<_, i64>(2)).await?;
+    if !receivers_covered(&row.get::<_, Value>(1), &live) {
+        return Err(STALE);
+    }
+    if !accepted(t, uid, &row.get::<_, String>(0)).await? {
+        return Err(Fault(401, "LEGAL_LOGIN_REQUIRED"));
+    }
+    package(t, Some(uid), app, h).await
+}
+
 async fn cancel(t: &Transaction<'_>, uid: Uuid, dream: Option<Uuid>) -> Res<()> {
     if dream.is_none() {
         t.execute(

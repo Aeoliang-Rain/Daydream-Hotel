@@ -41,6 +41,7 @@ struct Session {
     ws_slots: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
     ordinary_restore: bool,
+    visit_required: bool,
     operation: Option<String>,
     native_guard: Option<String>,
     subject: String,
@@ -403,7 +404,7 @@ impl Site {
         timeout: Duration,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "fromClientProxy":true,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "fromClientProxy":true,"visitRequired":session.visit_required,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let mut res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -1005,6 +1006,7 @@ async fn callback(
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
+        visit_required: s.identity.is_some(),
         interaction: cloud_consent::Interactive::create(
             &s,
             &pending,
@@ -1122,6 +1124,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             && !h.contains_key(visit::HEADER);
         let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
         let mut auth = current.auth.clone();
+        // Record whether this session is bound to an identity visit BEFORE stripping
+        // unverified native headers so omitting headers cannot bypass SEC-24 checks.
+        auth.visit_required = auth.visit_required
+            || s.identity.is_some()
+            || auth.operation.is_some()
+            || auth.interaction.is_some()
+            || auth.native_guard.is_some();
         // Only the per-request clone may mark a cookie-only native restore.
         // Never recover the visit, an approval, or a private run from disk.
         auth.ordinary_restore = native_profile

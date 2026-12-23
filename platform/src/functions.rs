@@ -505,6 +505,66 @@ pub(crate) async fn run(
     Ok(Value::Null)
 }
 
+/// Re-verifies live edition validity, `open` grant, capability policies,
+/// `program_grant`, and legal status/restrictions inside Phase-3 transactions
+/// after out-of-transaction WASM execution (`SEC-15`).
+pub(super) async fn recheck_phase3_authz(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    package: &str,
+    manifest: &Value,
+) -> Res<()> {
+    let pkg_stmt = t
+        .prepare_cached(
+            "SELECT e.revoked, e.until_time<=clock_timestamp(),
+                    EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),
+                    EXISTS(SELECT 1 FROM grants_v2 g WHERE g.traveler_id=$3 AND g.dream_id=e.dream_id AND g.cap='open')
+             FROM edition e JOIN dream d ON d.id=e.dream_id
+             WHERE e.dream_id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e",
+        )
+        .await?;
+    let row = t
+        .query_opt(&pkg_stmt, &[&app, &package, &uid])
+        .await?
+        .ok_or(Fault(403, "UNKNOWN_PACKAGE"))?;
+    if !row.get::<_, bool>(2) || row.get::<_, bool>(0) {
+        return Err(Fault(410, "VERSION_REVOKED"));
+    }
+    if row.get::<_, Option<bool>>(1) == Some(true) {
+        return Err(Fault(409, "UPDATE_REQUIRED"));
+    }
+    if !row.get::<_, bool>(3) {
+        return Err(Fault(403, "DENIED"));
+    }
+    let feats = crate::program::features(manifest);
+    let mut caps: Vec<&str> = Vec::with_capacity(feats.len() + 2);
+    caps.push("open");
+    caps.push("cloudCompute");
+    for &c in &feats {
+        if !caps.contains(&c) {
+            caps.push(c);
+        }
+    }
+    control::allowed_many(t, uid, Some(app), &caps).await?;
+    if !feats.is_empty() {
+        let feat_list: Vec<String> = feats.iter().map(|c| (*c).to_owned()).collect();
+        let pg_stmt = t
+            .prepare_cached(
+                "SELECT count(*) FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=ANY($4)",
+            )
+            .await?;
+        let granted: i64 = t
+            .query_one(&pg_stmt, &[&uid, &app, &package, &feat_list])
+            .await?
+            .get(0);
+        if granted as usize != feats.len() {
+            return Err(Fault(403, "CONSENT_REQUIRED"));
+        }
+    }
+    crate::hotel::recheck_execution_legal(t, uid, app, package).await
+}
+
 /// Phase 2 & 3 of `callFunction`: executes WASM and any outbound connector I/O
 /// completely outside any PostgreSQL connection, then finalizes via a short CAS tx.
 pub(crate) async fn complete_call(
@@ -544,7 +604,7 @@ pub(crate) async fn complete_call(
                 if !p.enabled {
                     return Err(Fault(403, "FUNCTION_DISABLED"));
                 }
-                control::allowed(&t, prep.uid, Some(prep.app), "cloudCompute").await?;
+                recheck_phase3_authz(&t, prep.uid, prep.app, &prep.package, &prep.manifest).await?;
                 let grant_ok = t
                     .query_opt(
                         "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",

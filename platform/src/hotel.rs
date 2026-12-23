@@ -369,6 +369,26 @@ async fn privacy_approval(
     t.commit().await?;
     Ok(Json(result))
 }
+pub(crate) async fn recheck_execution_legal(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    h: &str,
+) -> Res<()> {
+    legal::recheck_execution(t, uid, app, h).await
+}
+fn function_permission(manifest: &Value, data: &Value) -> Option<&'static str> {
+    let action = manifest["actions"].as_array().and_then(|actions| {
+        actions
+            .iter()
+            .find(|a| a["name"] == data["name"] && a["version"] == data["actionVersion"])
+    })?;
+    match action["sideEffect"].as_str() {
+        Some("payment") => Some("payment"),
+        Some("external") => Some("outboundSend"),
+        _ => None,
+    }
+}
 fn is_read_only_command(cmd: &str, v: &Value) -> bool {
     let data = &v["data"];
     match cmd {
@@ -405,19 +425,17 @@ fn is_read_only_command(cmd: &str, v: &Value) -> bool {
         | "mlsFetchCommits"
         | "mlsFetchWelcomes"
         | "mlsGroupStatus"
-        | "syncPull"
         | "studioContent"
         | "read"
         | "fileList"
         | "fileRead"
         | "functionAccess" => true,
         "me" => v["interactive"] != true,
-        "check" => data["validationOnly"] == true || data.get("delegationProbe").is_some()
-            || data.get("captureProbe").is_some()
-            || data.get("locationProbe").is_some()
-            || data.get("memberProbe").is_some()
-            || data.get("clipboardProbe").is_some()
-            || data["limits"] == true,
+        "check" => {
+            data["validationOnly"] == true
+                && data.get("delegationProbe").is_none()
+                && data.get("memberProbe").is_none()
+        }
         "records" => data["operation"]["kind"] != "commit"
             && !matches!(
                 data["operation"]["kind"].as_str(),
@@ -479,7 +497,7 @@ async fn api(
     let publication = builder::Publication { forge: preflight, public };
     let preflight = &publication.forge;
     let predecoded = if product == "studio" && cmd == "studioData" {
-        studio_data::predecode_import(&s, subject, data).await?
+        studio_data::predecode_import(&s, subject, &v).await?
     } else {
         None
     };
@@ -692,7 +710,14 @@ async fn api(
      json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":login_choices,"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL})
  },
  "legalRights"=>legal::rights::handle(&t,uid,operator,data,v["authenticated"].as_u64()).await?,
- "legalEditor"|"legalDraft"|"legalPublish"|"legalRead"|"legalAccept"|"legalChoice"|"legalWithdraw"=>legal::command(&s,&t,uid,operator,studio,cmd,data).await?,
+ "legalEditor"|"legalDraft"|"legalPublish"|"legalRead"|"legalAccept"|"legalChoice"|"legalWithdraw"=>{
+   let out = legal::command(&s,&t,uid,operator,studio,cmd,data).await?;
+   if cmd == "legalWithdraw" {
+     let dream_scope = data["dream"].as_str().and_then(|raw| Uuid::parse_str(raw).ok());
+     privacy::rotate_all_sync_keys(&t, s.sync_key.as_ref(), uid, dream_scope).await?;
+   }
+   out
+ },
  "listingDetails"=>listing::details(&t,uid,false,data).await?,
  "editListing" if studio=>listing::details(&t,uid,true,data).await?,
  "saveListing" if studio=>{
@@ -853,6 +878,9 @@ async fn api(
  t.execute("DELETE FROM connector_consent WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM function_grant WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
  t.execute("DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2",&[&uid,&app]).await?;
+ }
+ if matches!(cap,"open"|"read"){
+ privacy::rotate_all_sync_keys(&t, s.sync_key.as_ref(), uid, Some(app)).await?;
  }
  if cap=="open"{
  crate::members::leave(&t,uid,app).await?;
@@ -1480,21 +1508,9 @@ async fn run_with_sync(
         }
         if function {
             if cmd == "callFunction"
-                && let Some(action) = manifest["actions"].as_array().and_then(|actions| {
-                    actions
-                        .iter()
-                        .find(|a| a["name"] == data["name"] && a["version"] == data["version"])
-                })
+                && let Some(cap) = function_permission(&manifest, data)
             {
-                match action["sideEffect"].as_str() {
-                    Some("payment") => {
-                        s.visits.require_permission(envelope, uid, "traveler", "payment", false)?;
-                    }
-                    Some("external") => {
-                        s.visits.require_permission(envelope, uid, "traveler", "outboundSend", false)?;
-                    }
-                    _ => {}
-                }
+                s.visits.require_permission(envelope, uid, "traveler", cap, false)?;
             }
             return functions::run(t, (s.instance, uid, app, epoch), &manifest, cmd, data, call_plan).await;
         }
@@ -1656,5 +1672,67 @@ mod protocol_test {
         for v in ["0", "4", "5", "6", "0.4.1", "-1", "1,"] {
             assert!(protocols(v).is_err());
         }
+    }
+    #[test]
+    fn sec24_function_permission_matches_integer_action_version() {
+        let manifest = json!({
+            "actions": [
+                {"name": "buy", "version": 1, "sideEffect": "payment"},
+                {"name": "hook", "version": 2, "sideEffect": "external"},
+                {"name": "calc", "version": 1, "sideEffect": "none"}
+            ]
+        });
+        assert_eq!(
+            function_permission(
+                &manifest,
+                &json!({"name": "buy", "version": "1.0.0", "actionVersion": 1})
+            ),
+            Some("payment")
+        );
+        assert_eq!(
+            function_permission(
+                &manifest,
+                &json!({"name": "hook", "version": "1.0.0", "actionVersion": 2})
+            ),
+            Some("outboundSend")
+        );
+        assert_eq!(
+            function_permission(
+                &manifest,
+                &json!({"name": "calc", "version": "1.0.0", "actionVersion": 1})
+            ),
+            None
+        );
+        assert_eq!(
+            function_permission(
+                &manifest,
+                &json!({"name": "buy", "version": "1.0.0", "actionVersion": 99})
+            ),
+            None
+        );
+    }
+    #[test]
+    fn read_only_classifier_excludes_mutating_checks_and_sync_pull() {
+        assert!(!is_read_only_command("syncPull", &json!({"data": {}})));
+        assert!(is_read_only_command(
+            "check",
+            &json!({"data": {"validationOnly": true}})
+        ));
+        assert!(!is_read_only_command(
+            "check",
+            &json!({"data": {"delegationProbe": {"cap": "dreamInvoke"}}})
+        ));
+        assert!(!is_read_only_command(
+            "check",
+            &json!({"data": {"validationOnly": true, "delegationProbe": {"cap": "dreamInvoke"}}})
+        ));
+        assert!(!is_read_only_command(
+            "check",
+            &json!({"data": {"validationOnly": true, "memberProbe": {"op": "choose"}}})
+        ));
+        assert!(!is_read_only_command(
+            "check",
+            &json!({"data": {"limits": true}})
+        ));
     }
 }

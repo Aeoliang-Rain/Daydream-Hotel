@@ -299,12 +299,15 @@ pub(super) struct PredecodedImport {
 
 /// Loads and decodes import attachments (including bounded image thumbnailing)
 /// completely OUTSIDE the main write DB transaction so image decoding never pins
-/// PostgreSQL pool connections (`SEC-21`).
+/// PostgreSQL pool connections (`SEC-21`). Enforces creator/legal/permission/reauth/
+/// `studioPublish` gates before decrypting or acquiring the decode semaphore so
+/// unauthorized callers never burn CPU/semaphore slots or get pre-authz oracles.
 pub(super) async fn predecode_import(
     s: &Hotel,
     subject: &str,
-    v: &Value,
+    envelope: &Value,
 ) -> Res<Option<PredecodedImport>> {
+    let v = &envelope["data"];
     let Ok(op) = field(v, "op", 16) else {
         return Ok(None);
     };
@@ -317,11 +320,23 @@ pub(super) async fn predecode_import(
     let Ok(app) = id(v, "dream") else {
         return Ok(None);
     };
+    if op == "activate" {
+        if envelope["authenticated"]
+            .as_u64()
+            .filter(|&a| a <= now() && now() - a <= 120)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        if id(v, "confirmDream").ok() != Some(app) {
+            return Ok(None);
+        }
+    }
     let mut db = s.db().await?;
     let t = db.transaction().await?;
     let Some(user_row) = t
         .query_opt(
-            "SELECT id FROM traveler WHERE subject=$1 AND enabled AND creator",
+            "SELECT id, operator FROM traveler WHERE subject=$1 AND enabled AND creator",
             &[&subject],
         )
         .await?
@@ -329,16 +344,41 @@ pub(super) async fn predecode_import(
         return Ok(None);
     };
     let uid: Uuid = user_row.get(0);
+    let operator: bool = user_row.get(1);
+    if op == "activate"
+        && s.visits
+            .require_permission(envelope, uid, "studio", "studioPublish", true)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    if legal::gate(&t, uid, operator, envelope, "studioData")
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
     let Ok(a) = Access::load(&t, s.instance, uid, app, false).await else {
         return Ok(None);
     };
+    if a.require("import").is_err() {
+        return Ok(None);
+    }
     let Ok(task) = Task::load(&t, &a, v, key).await else {
         return Ok(None);
     };
     if task.state != "ready" || task.kind != "import" {
         return Ok(None);
     }
-    let mut doc = task.document(&t, &a, key).await?;
+    if task.opts["package"].is_string()
+        && (a.require("publish").is_err()
+            || control::allowed(&t, uid, None, "publish").await.is_err())
+    {
+        return Ok(None);
+    }
+    let Ok(mut doc) = task.document(&t, &a, key).await else {
+        return Ok(None);
+    };
     let task_id = task.id;
     let fingerprint = task.fingerprint;
     drop(t);

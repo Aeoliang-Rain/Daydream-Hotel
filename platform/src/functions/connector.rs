@@ -555,6 +555,7 @@ pub(super) async fn execute_and_settle(
         if epoch != prep.epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }
+        super::recheck_phase3_authz(&t, prep.uid, prep.app, &prep.package, &prep.manifest).await?;
         if let Some(row) = t
             .query_opt(
                 "SELECT id,state,fingerprint,result FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",
@@ -670,6 +671,15 @@ pub(crate) async fn settle(
         let proof = digest(dispatch.as_bytes());
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
+        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+            .await?;
+        let cur_epoch: i64 = t
+            .query_one("SELECT epoch FROM hotel_instance", &[])
+            .await?
+            .get(0);
+        if data["epoch"] != cur_epoch {
+            return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+        }
         if let Some(row) = t
             .query_opt(
                 "SELECT key_id,ceiling,result FROM connector_charge
@@ -720,7 +730,7 @@ async fn settle_inner(
 
     // Short pre-send transaction: validate live policy/grants & load encrypted key,
     // then commit and DROP the DB connection BEFORE outbound HTTPS I/O.
-    let (route, key, ceiling, hash, sealed, aad_bytes, send, mut answer) = {
+    let (route, key, ceiling, hash, sealed, aad_bytes, send, mut answer, expected_epoch) = {
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
         t.query_opt(
@@ -730,6 +740,8 @@ async fn settle_inner(
         .await?
         .ok_or(DENIED)?;
         control::lock(&t, false).await?;
+        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+            .await?;
         if result["dispatch"].is_string() {
             let revision: i64 = t
                 .query_one("SELECT policy_revision FROM hotel_instance", &[])
@@ -752,6 +764,7 @@ async fn settle_inner(
         if data["epoch"] != epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }
+        crate::hotel::recheck_execution_legal(&t, uid, app, package).await?;
         let m = crate::builder::verify(&t, trusted, instance, app, package).await?;
         for cap in crate::program::features(&m) {
             control::allowed(&t, uid, Some(app), cap).await?;
@@ -797,7 +810,7 @@ async fn settle_inner(
         let context = spec.context(instance, app, &payer, account);
         let aad_bytes = aad(&context, &hash, &route.binding, key, budget);
         t.commit().await?;
-        (route, key, ceiling, hash, sealed, aad_bytes, send, answer)
+        (route, key, ceiling, hash, sealed, aad_bytes, send, answer, epoch)
     };
 
     // Outbound HTTP executes completely outside any PostgreSQL connection or lock!
@@ -812,9 +825,18 @@ async fn settle_inner(
         )
         .await;
 
-    // Short CAS finalize transaction.
+    // Short CAS finalize transaction synchronized with the 208001 quiesce barrier.
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
+    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+        .await?;
+    let cur_epoch: i64 = t
+        .query_one("SELECT epoch FROM hotel_instance", &[])
+        .await?
+        .get(0);
+    if cur_epoch != expected_epoch {
+        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+    }
     let (state, cost) = match response {
         Ok(value) => value,
         Err(fault) => {
