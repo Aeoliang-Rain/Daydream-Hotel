@@ -189,11 +189,55 @@ describe("local Studio previews", () => {
     );
     expect(() => boundWasm(tagSectionWasm, 256)).toThrow("INVALID_WASM");
 
-    // End-to-end validateSource must reject WasmGC layer before invoking StudioWorker / WebAssembly.compile.
-    const pkg = JSON.parse(notes) as Program;
-    const wasmLayer = pkg.layers.notebook!;
-    wasmLayer.body = Buffer.from(gcArrayWasm).toString("base64url");
-    wasmLayer.sha256 = await hash(gcArrayWasm);
-    await expect(validateSource(JSON.stringify(pkg))).rejects.toThrow("INVALID_WASM");
+    // boundWasm rejects out-of-range page caps (must be integer 1..=256).
+    const validWasm = bytes((JSON.parse(notes) as Program).layers.notebook!);
+    expect(() => boundWasm(validWasm, 0)).toThrow("INVALID_WASM");
+    expect(() => boundWasm(validWasm, 257)).toThrow("INVALID_WASM");
+    expect(() => boundWasm(validWasm, 16.5)).toThrow("INVALID_WASM");
+
+    // End-to-end validateSource accepts real bundled Rust WASM dreams (minPages=17) using 16*16=256 pages,
+    // while rejecting WasmGC layers before invoking StudioWorker.
+    const prevWorker = globalThis.Worker;
+    const prevWindow = globalThis.window;
+    let workerCalls = 0;
+    class FakeWorker {
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      onmessageerror: (() => void) | null = null;
+      onerror: ((e: { preventDefault: () => void }) => void) | null = null;
+      postMessage(msg: { code: Uint8Array<ArrayBuffer>; mib: number }) {
+        workerCalls++;
+        const bounded = boundWasm(msg.code, msg.mib * 16);
+        void WebAssembly.compile(bounded).then(
+          () => this.onmessage?.({ data: { value: { value: undefined } } }),
+          () => this.onmessage?.({ data: { error: "BAD_MODULE" } }),
+        );
+      }
+      terminate() {}
+    }
+    try {
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      if (!globalThis.window) {
+        globalThis.window = {
+          setTimeout: globalThis.setTimeout.bind(globalThis),
+          clearTimeout: globalThis.clearTimeout.bind(globalThis),
+        } as unknown as Window & typeof globalThis;
+      }
+      const notesResult = await validateSource(notes);
+      expect(notesResult.program.layers.notebook?.kind).toBe("wasm");
+      const compassResult = await validateSource(compass);
+      expect(compassResult.program.layers.compass?.kind).toBe("wasm");
+      expect(workerCalls).toBe(2);
+
+      // WasmGC layer must fail inside validateSource before Worker is ever constructed.
+      const pkg = JSON.parse(notes) as Program;
+      const wasmLayer = pkg.layers.notebook!;
+      wasmLayer.body = Buffer.from(gcArrayWasm).toString("base64url");
+      wasmLayer.sha256 = await hash(gcArrayWasm);
+      await expect(validateSource(JSON.stringify(pkg))).rejects.toThrow("INVALID_WASM");
+      expect(workerCalls).toBe(2);
+    } finally {
+      globalThis.Worker = prevWorker;
+      globalThis.window = prevWindow;
+    }
   });
 });

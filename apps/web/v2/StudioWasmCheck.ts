@@ -11,6 +11,7 @@ export function boundWasm(wasm: Uint8Array<ArrayBuffer>, pages: number): Uint8Ar
   const bad = (): never => {
     throw Error("INVALID_WASM");
   };
+  if (!Number.isInteger(pages) || pages < 1 || pages > 256) bad();
   if (
     wasm.length < 8 ||
     wasm[0] !== 0x00 ||

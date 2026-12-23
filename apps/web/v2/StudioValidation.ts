@@ -168,7 +168,7 @@ export async function validateSource(raw: string, lock?: string) {
     }
     check((await hash(content)) === l.sha256, "LAYER_DIGEST_MISMATCH");
     if (l.kind === "wasm") {
-      boundWasm(content, 16);
+      boundWasm(content, 16 * 16);
       await invokeWorker(content, undefined, 16, 3000, new AbortController().signal);
     }
     for (const name of l.allow ?? []) {
