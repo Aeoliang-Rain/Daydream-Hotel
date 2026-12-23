@@ -312,6 +312,127 @@ describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
     expect(synced.epoch).toBe(2);
   });
 
+  it("SEC-06: syncs stale epoch before PCS eviction when mlsGroupStatus reports newer epoch with revoked peer", async () => {
+    const order: string[] = [];
+    const removedTargets: unknown[] = [];
+    let localEpoch = 0;
+
+    const session = createMlsHostSession({
+      controlCall: async <T>(command: SealedCommand, data: unknown) => {
+        if (command === "mlsGroupStatus") {
+          order.push("groupStatus");
+          return {
+            groupId: GROUP_ID,
+            epoch: 1,
+            treeHash: TREE_1,
+            revokedDeviceIds: ["carol-revoked"],
+          } as T;
+        }
+        if (command === "mlsFetchCommits") {
+          order.push("fetchCommits");
+          expect((data as { afterEpoch: number }).afterEpoch).toBe(0);
+          return {
+            commits: [{ epoch: 1, actorDevice: "bob-active", commitB64: "YWRk", treeHash: TREE_1 }],
+            hasMore: false,
+            revokedDeviceIds: ["carol-revoked"],
+          } as T;
+        }
+        if (command === "mlsSubmitCommit") {
+          order.push("submitRemove");
+          expect((data as { expectedEpoch: number }).expectedEpoch).toBe(1);
+          return { accepted: true, epoch: 2, treeHash: TREE_2 } as T;
+        }
+        throw Error(`unexpected ${command}`);
+      },
+      localOp: async <T>(op: string, args: unknown) => {
+        order.push(op);
+        if (op === "mlsGroupSummary") {
+          return {
+            groupIdB64: GROUP_B64,
+            epoch: localEpoch,
+            treeHashHex: localEpoch === 0 ? TREE_0 : TREE_1,
+            members:
+              localEpoch === 0
+                ? [{ instanceId: "inst-1", userId: "alice", deviceId: "alice-active" }]
+                : [
+                    { instanceId: "inst-1", userId: "alice", deviceId: "alice-active" },
+                    { instanceId: "inst-1", userId: "carol", deviceId: "carol-revoked" },
+                  ],
+          } as T;
+        }
+        if (op === "mlsProcessCommit") {
+          localEpoch = 1;
+          return {
+            groupIdB64: GROUP_B64,
+            epoch: 1,
+            treeHashHex: TREE_1,
+            members: [
+              { instanceId: "inst-1", userId: "alice", deviceId: "alice-active" },
+              { instanceId: "inst-1", userId: "carol", deviceId: "carol-revoked" },
+            ],
+          } as T;
+        }
+        if (op === "mlsPrepareRemoveMember") {
+          removedTargets.push((args as { target: unknown }).target);
+          return {
+            groupIdB64: GROUP_B64,
+            expectedEpoch: 1,
+            nextEpoch: 2,
+            commitB64: "cmVtb3Zl",
+            welcomeB64: null,
+            nextTreeHashHex: TREE_2,
+          } as T;
+        }
+        if (op === "mlsConfirmPendingCommit") {
+          localEpoch = 2;
+          return {
+            groupIdB64: GROUP_B64,
+            epoch: 2,
+            treeHashHex: TREE_2,
+            members: [{ instanceId: "inst-1", userId: "alice", deviceId: "alice-active" }],
+          } as T;
+        }
+        if (op === "mlsEncryptApplication") {
+          expect(localEpoch).toBe(2);
+          return "Y2lwaGVydGV4dDI=" as T;
+        }
+        throw Error(`unexpected ${op}`);
+      },
+      trustedDevices: async () => [
+        {
+          state: "trusted",
+          device: {
+            instanceId: "inst-1",
+            userId: "alice",
+            deviceId: "alice-active",
+            identitySignPubKeyBase64: "s",
+            identityDhPubKeyBase64: "d",
+            revokedAt: null,
+          },
+        },
+      ],
+    });
+
+    const result = await session.encryptMessage(GROUP_ID, new TextEncoder().encode("fresh"));
+    expect(result).toEqual({
+      ciphertextB64: "Y2lwaGVydGV4dDI=",
+      evictedDevices: ["carol-revoked"],
+    });
+    expect(removedTargets).toEqual([
+      { instanceId: "inst-1", userId: "carol", deviceId: "carol-revoked" },
+    ]);
+    expect(order).toEqual([
+      "mlsGroupSummary",
+      "groupStatus",
+      "fetchCommits",
+      "mlsProcessCommit",
+      "mlsPrepareRemoveMember",
+      "submitRemove",
+      "mlsConfirmPendingCommit",
+      "mlsEncryptApplication",
+    ]);
+  });
+
   it("exports 32-byte ddh-snapshot secret using Uint8Arrays bound to groupId and big-endian epoch", async () => {
     let seenLabel: Uint8Array | undefined;
     let seenContext: Uint8Array | undefined;

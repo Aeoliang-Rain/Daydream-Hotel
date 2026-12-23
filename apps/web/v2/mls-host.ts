@@ -261,12 +261,18 @@ export function createMlsHostSession(options: MlsHostOptions) {
     explicitRevokedDeviceIds: readonly string[] = [],
   ): Promise<string[]> {
     const groupIdB64 = groupIdUuidToB64(groupId);
-    const summary = await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
+    let summary = await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
     const [directory, serverStatus] = await Promise.all([
       options.trustedDevices(),
       mls.groupStatus(groupId),
     ]);
     noteRevokedDevices(groupId, serverStatus.revokedDeviceIds);
+    if (serverStatus.epoch > summary.epoch) {
+      const synced = await syncCommits(groupId, summary.epoch);
+      summary =
+        synced.summary ??
+        (await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 }));
+    }
     const trustedOwnIds = new Set<string>();
     const ownUserIds = new Set<string>();
     const revokedIds = new Set<string>([
