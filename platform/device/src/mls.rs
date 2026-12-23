@@ -40,7 +40,7 @@ pub const MLS_CIPHERSUITE_ID: u16 = 1;
 
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
-const MAX_RETAINED_EPOCHS: usize = 0;
+const MAX_RETAINED_EPOCHS: usize = 2;
 const MAX_LEGACY_RESTORE_EPOCHS: usize = 8;
 const MAX_GROUPS: usize = 256;
 const MAX_PACKAGES: usize = 1024;
@@ -250,6 +250,7 @@ impl SnapshotGroupStore {
                 MAX_SNAPSHOT_BYTES,
             )?);
 
+            let mut epochs = VecDeque::new();
             let mut previous = None;
 
             for ep in rec.epochs {
@@ -259,12 +260,17 @@ impl SnapshotGroupStore {
                     Error::Invalid,
                 )?;
                 previous = Some(ep.id);
-                let _ = Zeroizing::new(decode_bounded(&ep.data_b64.0, MAX_SNAPSHOT_BYTES)?);
+                let data = Zeroizing::new(decode_bounded(&ep.data_b64.0, MAX_SNAPSHOT_BYTES)?);
+                epochs.push_back(EpochRecord::new(ep.id, data));
             }
 
-            // Drop any legacy retained prior-epoch secrets on load so upgrades
-            // succeed cleanly and re-persisted snapshots retain 0 prior epochs.
-            let epochs = VecDeque::new();
+            // Retain only the newest MAX_RETAINED_EPOCHS prior epochs so legacy
+            // snapshots with a wider retention window upgrade cleanly.
+            while epochs.len() > MAX_RETAINED_EPOCHS {
+                if let Some(mut evicted) = epochs.pop_front() {
+                    evicted.data.zeroize();
+                }
+            }
 
             require(
                 out.insert(gid, GroupMemory { state_data, epochs }).is_none(),
@@ -277,10 +283,28 @@ impl SnapshotGroupStore {
         })
     }
 
-    fn delete_group(&self, gid: &[u8]) -> Result<()> {
-        locked(&self.inner)
+    fn clear_prior_epochs(&self, gid: &[u8]) -> Result<()> {
+        if let Some(mem) = locked(&self.inner)
             .map_err(|_| Error::Integrity)?
-            .remove(gid);
+            .get_mut(gid)
+        {
+            for mut ep in mem.epochs.drain(..) {
+                ep.data.zeroize();
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_group(&self, gid: &[u8]) -> Result<()> {
+        if let Some(mut mem) = locked(&self.inner)
+            .map_err(|_| Error::Integrity)?
+            .remove(gid)
+        {
+            mem.state_data.zeroize();
+            for mut ep in mem.epochs.drain(..) {
+                ep.data.zeroize();
+            }
+        }
         Ok(())
     }
 }
@@ -355,7 +379,9 @@ impl GroupStateStorage for SnapshotGroupStore {
         }
 
         while next.epochs.len() > MAX_RETAINED_EPOCHS {
-            next.epochs.pop_front();
+            if let Some(mut evicted) = next.epochs.pop_front() {
+                evicted.data.zeroize();
+            }
         }
 
         map.insert(state.id, next);
@@ -961,9 +987,24 @@ impl MlsDevice {
                 let record = guard.get(gid).ok_or(Error::Integrity)?;
 
                 require(
-                    record.epochs.iter().all(|e| e.id < live_epoch),
+                    record.epochs.len() <= MAX_RETAINED_EPOCHS
+                        && record.epochs.iter().all(|e| e.id < live_epoch),
                     Error::Integrity,
                 )?;
+                if let Some(last) = record.epochs.back() {
+                    let expected_first = live_epoch
+                        .checked_sub(record.epochs.len() as u64)
+                        .ok_or(Error::Integrity)?;
+                    require(
+                        last.id + 1 == live_epoch
+                            && record
+                                .epochs
+                                .iter()
+                                .enumerate()
+                                .all(|(idx, e)| e.id == expected_first + idx as u64),
+                        Error::Integrity,
+                    )?;
+                }
             }
 
             if let Some(bundle) = device.pending_commits.get(&encode(gid)) {
@@ -1267,11 +1308,17 @@ impl MlsDevice {
     }
 
     pub fn confirm_pending_commit(&mut self, gid: &[u8]) -> Result<MlsGroupSummary> {
+        use mls_rs::group::{CommitEffect, proposal::Proposal};
+
         valid_gid(gid)?;
 
         self.transaction(|next| {
             let bundle = next.pending_bundle(gid)?.clone();
             let mut group = next.load(gid, true)?;
+            let prior_devices: BTreeSet<String> = extract_members(&group)?
+                .into_iter()
+                .map(|m| m.device_id)
+                .collect();
 
             require(
                 group.has_pending_commit()
@@ -1280,7 +1327,7 @@ impl MlsDevice {
                 Error::Integrity,
             )?;
 
-            group.apply_pending_commit().map_err(|_| Error::Integrity)?;
+            let commit = group.apply_pending_commit().map_err(|_| Error::Integrity)?;
 
             let summary = next.check_group(gid, &group)?;
 
@@ -1290,7 +1337,28 @@ impl MlsDevice {
                 Error::Integrity,
             )?;
 
+            let has_remove_proposal = matches!(
+                &commit.effect,
+                CommitEffect::NewEpoch(epoch)
+                    if epoch
+                        .applied_proposals
+                        .iter()
+                        .any(|p| matches!(p.proposal, Proposal::Remove(_)))
+            );
+            let next_devices: BTreeSet<&str> = summary
+                .members
+                .iter()
+                .map(|m| m.device_id.as_str())
+                .collect();
+            let member_removed = has_remove_proposal
+                || prior_devices
+                    .iter()
+                    .any(|device_id| !next_devices.contains(device_id.as_str()));
+
             group.write_to_storage().map_err(|_| Error::Integrity)?;
+            if member_removed {
+                next.group_store.clear_prior_epochs(gid)?;
+            }
             next.pending_commits.remove(&encode(gid));
 
             let persisted = next.load(gid, false)?;
@@ -1390,6 +1458,10 @@ impl MlsDevice {
             let mut group = next.load(gid, false)?;
             let prior = group.context().epoch;
             let wanted = next_epoch(prior)?;
+            let prior_devices: BTreeSet<String> = extract_members(&group)?
+                .into_iter()
+                .map(|m| m.device_id)
+                .collect();
             let msg = read_message(commit_b64, MAX_CONTROL_BYTES)?;
 
             check_message(&msg, gid, prior)?;
@@ -1417,12 +1489,19 @@ impl MlsDevice {
                     )?;
 
                     let mut adds = 0usize;
+                    let mut has_remove_proposal = false;
 
                     for proposal in &epoch.applied_proposals {
-                        if let Proposal::Add(add) = &proposal.proposal {
-                            adds += 1;
-                            require(adds <= 1, Error::Invalid)?;
-                            next.remember_package(package_reference(add.key_package())?)?;
+                        match &proposal.proposal {
+                            Proposal::Add(add) => {
+                                adds += 1;
+                                require(adds <= 1, Error::Invalid)?;
+                                next.remember_package(package_reference(add.key_package())?)?;
+                            }
+                            Proposal::Remove(_) => {
+                                has_remove_proposal = true;
+                            }
+                            _ => {}
                         }
                     }
 
@@ -1435,7 +1514,20 @@ impl MlsDevice {
                         )?;
                     }
 
+                    let next_devices: BTreeSet<&str> = summary
+                        .members
+                        .iter()
+                        .map(|m| m.device_id.as_str())
+                        .collect();
+                    let member_removed = has_remove_proposal
+                        || prior_devices
+                            .iter()
+                            .any(|device_id| !next_devices.contains(device_id.as_str()));
+
                     group.write_to_storage().map_err(|_| Error::Integrity)?;
+                    if member_removed {
+                        next.group_store.clear_prior_epochs(gid)?;
+                    }
 
                     Ok(Some(summary))
                 }
@@ -1496,12 +1588,19 @@ impl MlsDevice {
 
         self.transaction(|next| {
             let mut group = next.load(gid, false)?;
-            let epoch = group.context().epoch;
+            let live_epoch = group.context().epoch;
 
             let msg = read_message(ciphertext_b64, MAX_CIPHERTEXT_BYTES)?;
+            let msg_epoch = msg.epoch().ok_or(Error::Integrity)?;
 
-            // Deliberate current-epoch-only delivery policy.
-            check_message(&msg, gid, epoch)?;
+            // Accept application messages from the current epoch or a bounded
+            // prior-epoch window for concurrent in-flight cross-epoch delivery.
+            require(
+                msg.group_id() == Some(gid)
+                    && msg_epoch <= live_epoch
+                    && live_epoch - msg_epoch <= MAX_RETAINED_EPOCHS as u64,
+                Error::Integrity,
+            )?;
 
             let ReceivedMessage::ApplicationMessage(app) = group
                 .process_incoming_message(msg)
@@ -1511,7 +1610,7 @@ impl MlsDevice {
             };
 
             require(
-                group.context().epoch == epoch
+                group.context().epoch == live_epoch
                     && app.data().len() <= MAX_APPLICATION_BYTES
                     && app.authenticated_data.len() <= MAX_AAD_BYTES,
                 Error::Integrity,
@@ -1530,7 +1629,7 @@ impl MlsDevice {
 
             let output = MlsDecryptedMessage {
                 group_id_b64: encode(gid),
-                epoch,
+                epoch: msg_epoch,
                 sender,
                 plaintext_b64: encode(app.data()),
                 aad_b64: encode(&app.authenticated_data),
@@ -1817,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn key_package_pruning_prevents_cap_exhaustion_and_prior_epochs_are_not_retained() {
+    fn key_package_pruning_prevents_cap_exhaustion_and_bounds_prior_epochs() {
         let mut device = MlsDevice::generate("hotel", "alice", "pc").unwrap();
         // Fill the KeyPackage store to MAX_PACKAGES with expired entries.
         {
@@ -1861,7 +1960,7 @@ mod tests {
         assert_eq!(batch.len(), 16);
         assert_eq!(locked(&device.kp_store.inner).unwrap().len(), MAX_PACKAGES);
 
-        // Advance 5 epochs and verify snapshot retains 0 prior-epoch secrets.
+        // Advance 5 self-update epochs and verify snapshot retains exactly MAX_RETAINED_EPOCHS (2).
         let mut alice = MlsDevice::generate("hotel", "alice", "pc-epochs").unwrap();
         alice.create_group(b"epoch-test").unwrap();
         for expected in 1..=5 {
@@ -1871,17 +1970,33 @@ mod tests {
         }
         let snap_str = alice.export_snapshot().unwrap();
         let snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
-        let group_entry = &snap["groups"][encode(b"epoch-test")];
-        assert_eq!(group_entry["epochs"].as_array().unwrap().len(), 0);
-        // Restoring from zero-prior-epoch snapshot still works cleanly.
+        let gid_key = encode(b"epoch-test");
+        let retained = snap["groups"][&gid_key]["epochs"].as_array().unwrap();
+        assert_eq!(retained.len(), MAX_RETAINED_EPOCHS);
+        assert_eq!(retained[0]["id"].as_u64(), Some(3));
+        assert_eq!(retained[1]["id"].as_u64(), Some(4));
+
+        // Restoring from snapshot preserves the bounded retained prior epochs.
         let restored = MlsDevice::import_snapshot(&snap_str).unwrap();
         assert_eq!(restored.group_summary(b"epoch-test").unwrap().epoch, 5);
+        let restored_snap: serde_json::Value =
+            serde_json::from_str(&restored.export_snapshot().unwrap()).unwrap();
+        assert_eq!(
+            restored_snap["groups"][&gid_key]["epochs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_RETAINED_EPOCHS
+        );
 
-        // Legacy pre-0.5.1 vault snapshot with 1..=8 retained prior epochs restores cleanly
-        // and strips all prior epochs on re-export; >8 epochs is still rejected.
+        // Legacy snapshot with >MAX_RETAINED_EPOCHS and <=MAX_LEGACY_RESTORE_EPOCHS (8)
+        // restores cleanly and trims down to the newest MAX_RETAINED_EPOCHS on re-export;
+        // >8 epochs is still rejected.
         let mut legacy_snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
-        let gid_key = encode(b"epoch-test");
         legacy_snap["groups"][&gid_key]["epochs"] = serde_json::json!([
+            { "id": 0, "data_b64": encode(b"legacy-epoch-0") },
+            { "id": 1, "data_b64": encode(b"legacy-epoch-1") },
+            { "id": 2, "data_b64": encode(b"legacy-epoch-2") },
             { "id": 3, "data_b64": encode(b"legacy-epoch-3") },
             { "id": 4, "data_b64": encode(b"legacy-epoch-4") }
         ]);
@@ -1889,13 +2004,12 @@ mod tests {
         assert_eq!(upgraded.group_summary(b"epoch-test").unwrap().epoch, 5);
         let upgraded_snap: serde_json::Value =
             serde_json::from_str(&upgraded.export_snapshot().unwrap()).unwrap();
-        assert_eq!(
-            upgraded_snap["groups"][&gid_key]["epochs"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
-        );
+        let upgraded_epochs = upgraded_snap["groups"][&gid_key]["epochs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(upgraded_epochs.len(), MAX_RETAINED_EPOCHS);
+        assert_eq!(upgraded_epochs[0]["id"].as_u64(), Some(3));
+        assert_eq!(upgraded_epochs[1]["id"].as_u64(), Some(4));
 
         let mut too_many_epochs = legacy_snap.clone();
         too_many_epochs["groups"][&gid_key]["epochs"] = serde_json::Value::Array(
@@ -1904,5 +2018,214 @@ mod tests {
                 .collect(),
         );
         assert!(MlsDevice::import_snapshot(&too_many_epochs.to_string()).is_err());
+    }
+
+    #[test]
+    fn concurrent_cross_epoch_application_delivery_succeeds_within_window() {
+        let gid = b"concurrent-cross-epoch-room";
+        let mut dev_a = MlsDevice::generate("hotel", "alice", "dev-a").unwrap();
+        let mut dev_b = MlsDevice::generate("hotel", "bob", "dev-b").unwrap();
+        let mut dev_c = MlsDevice::generate("hotel", "carol", "dev-c").unwrap();
+        let mut dev_d = MlsDevice::generate("hotel", "dave", "dev-d").unwrap();
+
+        // Establish 3-device group at Epoch 2.
+        dev_a.create_group(gid).unwrap();
+        let kp_b = dev_b.generate_key_package().unwrap();
+        let add_b = dev_a.prepare_add_member(gid, &kp_b.package_b64).unwrap();
+        dev_a.confirm_pending_commit(gid).unwrap();
+        dev_b
+            .join_from_welcome(add_b.welcome_b64.as_deref().unwrap())
+            .unwrap();
+
+        let kp_c = dev_c.generate_key_package().unwrap();
+        let add_c = dev_a.prepare_add_member(gid, &kp_c.package_b64).unwrap();
+        dev_a.confirm_pending_commit(gid).unwrap();
+        dev_b.process_commit(gid, &add_c.commit_b64).unwrap();
+        dev_c
+            .join_from_welcome(add_c.welcome_b64.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(dev_c.group_summary(gid).unwrap().epoch, 2);
+
+        // Case 1: Device A sends in-flight messages at Epoch 2 while Device B concurrently
+        // commits a Self-Update to Epoch 3. Device C applies Commit 3 FIRST, then decrypts A's
+        // Epoch 2 messages (including across a snapshot reload).
+        let ct_e2_first = dev_a
+            .encrypt_application(gid, b"in-flight-epoch-2-a", b"aad-2a")
+            .unwrap();
+        let ct_e2_second = dev_a
+            .encrypt_application(gid, b"in-flight-epoch-2-b", b"aad-2b")
+            .unwrap();
+
+        let upd_e3 = dev_b.prepare_self_update(gid).unwrap();
+        dev_b.confirm_pending_commit(gid).unwrap();
+        let c_e3 = dev_c.process_commit(gid, &upd_e3.commit_b64).unwrap();
+        assert_eq!(c_e3.epoch, 3);
+
+        let dec_first = dev_c.decrypt_application(gid, &ct_e2_first).unwrap();
+        assert_eq!(dec_first.epoch, 2);
+        assert_eq!(dec_first.sender.device_id, "dev-a");
+        assert_eq!(
+            STANDARD.decode(&dec_first.plaintext_b64).unwrap(),
+            b"in-flight-epoch-2-a"
+        );
+        assert_eq!(STANDARD.decode(&dec_first.aad_b64).unwrap(), b"aad-2a");
+        // Replay of the decrypted prior-epoch ciphertext is still rejected.
+        assert!(dev_c.decrypt_application(gid, &ct_e2_first).is_err());
+
+        // Reload Device C from snapshot and decrypt the second in-flight Epoch 2 message.
+        let c_snap = dev_c.export_snapshot().unwrap();
+        let mut dev_c = MlsDevice::import_snapshot(&c_snap).unwrap();
+        let dec_second = dev_c.decrypt_application(gid, &ct_e2_second).unwrap();
+        assert_eq!(dec_second.epoch, 2);
+        assert_eq!(
+            STANDARD.decode(&dec_second.plaintext_b64).unwrap(),
+            b"in-flight-epoch-2-b"
+        );
+
+        // Case 2: Device A catches up to Epoch 3 and sends two messages at Epoch 3 while
+        // Device B concurrently commits Add(Device D) -> Epoch 4 and Self-Update -> Epoch 5.
+        dev_a.process_commit(gid, &upd_e3.commit_b64).unwrap();
+        let ct_e3_within = dev_a
+            .encrypt_application(gid, b"in-flight-epoch-3-ok", b"aad-3")
+            .unwrap();
+        let ct_e3_expired = dev_a
+            .encrypt_application(gid, b"in-flight-epoch-3-too-old", b"aad-3-old")
+            .unwrap();
+
+        let kp_d = dev_d.generate_key_package().unwrap();
+        let add_d = dev_b.prepare_add_member(gid, &kp_d.package_b64).unwrap();
+        dev_b.confirm_pending_commit(gid).unwrap();
+        let c_e4 = dev_c.process_commit(gid, &add_d.commit_b64).unwrap();
+        assert_eq!(c_e4.epoch, 4);
+        dev_d
+            .join_from_welcome(add_d.welcome_b64.as_deref().unwrap())
+            .unwrap();
+
+        let upd_e5 = dev_b.prepare_self_update(gid).unwrap();
+        dev_b.confirm_pending_commit(gid).unwrap();
+        let c_e5 = dev_c.process_commit(gid, &upd_e5.commit_b64).unwrap();
+        assert_eq!(c_e5.epoch, 5);
+
+        // Device C at Epoch 5 decrypts Epoch 3 (distance 2 == MAX_RETAINED_EPOCHS) cleanly.
+        let dec_e3 = dev_c.decrypt_application(gid, &ct_e3_within).unwrap();
+        assert_eq!(dec_e3.epoch, 3);
+        assert_eq!(
+            STANDARD.decode(&dec_e3.plaintext_b64).unwrap(),
+            b"in-flight-epoch-3-ok"
+        );
+        // Newly added Device D cannot decrypt Epoch 3 (forward secrecy intact).
+        assert!(dev_d.decrypt_application(gid, &ct_e3_within).is_err());
+
+        // Advance one more epoch to Epoch 6: Epoch 3 (distance 3 > MAX_RETAINED_EPOCHS) is evicted.
+        let upd_e6 = dev_b.prepare_self_update(gid).unwrap();
+        dev_b.confirm_pending_commit(gid).unwrap();
+        dev_c.process_commit(gid, &upd_e6.commit_b64).unwrap();
+        assert!(dev_c.decrypt_application(gid, &ct_e3_expired).is_err());
+    }
+
+    #[test]
+    fn remove_commit_purges_retained_prior_epochs_and_enforces_pcs() {
+        let gid = b"remove-pcs-epoch-purge";
+        let other_gid = b"other-group-unaffected";
+        let mut alice = MlsDevice::generate("hotel", "alice", "alice-pc").unwrap();
+        let mut bob = MlsDevice::generate("hotel", "bob", "bob-phone").unwrap();
+        let mut carol = MlsDevice::generate("hotel", "carol", "carol-tablet").unwrap();
+
+        // Create a second independent group on Alice with 2 retained epochs to prove purge scoping.
+        alice.create_group(other_gid).unwrap();
+        for _ in 0..2 {
+            alice.prepare_self_update(other_gid).unwrap();
+            alice.confirm_pending_commit(other_gid).unwrap();
+        }
+
+        // Build 3-member group and advance to Epoch 4 so Alice and Carol both retain 2 prior epochs.
+        alice.create_group(gid).unwrap();
+        let kp_bob = bob.generate_key_package().unwrap();
+        let add_bob = alice.prepare_add_member(gid, &kp_bob.package_b64).unwrap();
+        alice.confirm_pending_commit(gid).unwrap();
+        bob.join_from_welcome(add_bob.welcome_b64.as_deref().unwrap())
+            .unwrap();
+
+        let kp_carol = carol.generate_key_package().unwrap();
+        let add_carol = alice.prepare_add_member(gid, &kp_carol.package_b64).unwrap();
+        alice.confirm_pending_commit(gid).unwrap();
+        bob.process_commit(gid, &add_carol.commit_b64).unwrap();
+        carol
+            .join_from_welcome(add_carol.welcome_b64.as_deref().unwrap())
+            .unwrap();
+
+        for _ in 0..2 {
+            let upd = alice.prepare_self_update(gid).unwrap();
+            alice.confirm_pending_commit(gid).unwrap();
+            bob.process_commit(gid, &upd.commit_b64).unwrap();
+            carol.process_commit(gid, &upd.commit_b64).unwrap();
+        }
+        assert_eq!(alice.group_summary(gid).unwrap().epoch, 4);
+        assert_eq!(carol.group_summary(gid).unwrap().epoch, 4);
+
+        let retained_count = |dev: &MlsDevice, group_id: &[u8]| -> usize {
+            let snap: serde_json::Value =
+                serde_json::from_str(&dev.export_snapshot().unwrap()).unwrap();
+            snap["groups"][encode(group_id)]["epochs"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+
+        assert_eq!(retained_count(&alice, gid), MAX_RETAINED_EPOCHS);
+        assert_eq!(retained_count(&carol, gid), MAX_RETAINED_EPOCHS);
+        assert_eq!(retained_count(&alice, other_gid), MAX_RETAINED_EPOCHS);
+
+        // Encrypt a pre-removal Epoch 4 message before removing Bob.
+        let ct_pre_remove = carol
+            .encrypt_application(gid, b"pre-removal-epoch-4", b"aad-pre")
+            .unwrap();
+
+        // Remove Bob (Epoch 4 -> 5) and verify both committer and remaining member purge all
+        // retained prior epochs for this group.
+        let rm_bob = alice.prepare_remove_member(gid, bob.identity()).unwrap();
+        let g5_alice = alice.confirm_pending_commit(gid).unwrap();
+        let g5_carol = carol.process_commit(gid, &rm_bob.commit_b64).unwrap();
+        assert_eq!(g5_alice.epoch, 5);
+        assert_eq!(g5_carol.epoch, 5);
+        assert_eq!(g5_alice.members.len(), 2);
+
+        assert_eq!(retained_count(&alice, gid), 0);
+        assert_eq!(retained_count(&carol, gid), 0);
+        // Unrelated group retains its own prior epochs.
+        assert_eq!(retained_count(&alice, other_gid), MAX_RETAINED_EPOCHS);
+
+        // Pre-removal Epoch 4 message cannot be decrypted after Remove PCS purge.
+        assert!(alice.decrypt_application(gid, &ct_pre_remove).is_err());
+
+        // Post-removal Epoch 5 message decrypts for remaining members and fails for removed Bob.
+        let ct_post_remove = alice
+            .encrypt_application(gid, b"post-removal-epoch-5", b"aad-post")
+            .unwrap();
+        let dec_carol = carol.decrypt_application(gid, &ct_post_remove).unwrap();
+        assert_eq!(dec_carol.epoch, 5);
+        assert_eq!(
+            STANDARD.decode(&dec_carol.plaintext_b64).unwrap(),
+            b"post-removal-epoch-5"
+        );
+        assert!(bob.decrypt_application(gid, &ct_post_remove).is_err());
+
+        // Subsequent non-remove Commit (5 -> 6) continues normally and retains only post-removal
+        // Epoch 5 (never pre-removal epochs).
+        let ct_e5_inflight = carol
+            .encrypt_application(gid, b"post-removal-inflight-5", b"")
+            .unwrap();
+        let upd_e6 = alice.prepare_self_update(gid).unwrap();
+        alice.confirm_pending_commit(gid).unwrap();
+        carol.process_commit(gid, &upd_e6.commit_b64).unwrap();
+        assert_eq!(retained_count(&alice, gid), 1);
+        assert_eq!(retained_count(&carol, gid), 1);
+        let dec_e5 = alice.decrypt_application(gid, &ct_e5_inflight).unwrap();
+        assert_eq!(dec_e5.epoch, 5);
+        assert_eq!(
+            STANDARD.decode(&dec_e5.plaintext_b64).unwrap(),
+            b"post-removal-inflight-5"
+        );
+        assert!(bob.decrypt_application(gid, &ct_e5_inflight).is_err());
     }
 }

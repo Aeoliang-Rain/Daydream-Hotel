@@ -167,22 +167,53 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   const carol2 = JSON.parse(carol.mlsJoinFromWelcome(addCarol.welcomeB64, gid, 2n));
   assert.equal(carol2.treeHashHex, g2.treeHashHex);
 
-  // Removal secrecy: remove Bob -> epoch 3, Bob cannot decrypt post-removal ciphertext
+  // Concurrent cross-epoch delivery: Alice sends at epoch 2 while Bob commits Self-Update
+  // to epoch 3; Carol processes epoch 3 commit FIRST, then decrypts Alice's in-flight epoch 2 message.
+  const ct2InFlight = alice2.mlsEncryptApplication(
+    gid,
+    new TextEncoder().encode("in-flight-epoch-2"),
+    new Uint8Array(),
+  );
+  const updBob = JSON.parse(bob.mlsPrepareSelfUpdate(gid));
+  const g3Upd = JSON.parse(
+    bob.mlsConfirmPendingCommit(gid, updBob.commitB64, 3n, updBob.nextTreeHashHex),
+  );
+  carol.mlsProcessCommit(gid, updBob.commitB64, g3Upd.treeHashHex);
+  alice2.mlsProcessCommit(gid, updBob.commitB64, g3Upd.treeHashHex);
+  const pt2InFlight = JSON.parse(carol.mlsDecryptApplication(gid, ct2InFlight));
+  assert.equal(pt2InFlight.epoch, 2);
+  assert.equal(
+    Buffer.from(pt2InFlight.plaintextB64, "base64").toString("utf8"),
+    "in-flight-epoch-2",
+  );
+  // Replay of decrypted prior-epoch ciphertext is rejected.
+  assert.throws(() => carol.mlsDecryptApplication(gid, ct2InFlight));
+
+  // Removal secrecy + PCS prior-epoch purge: remove Bob -> epoch 4.
+  // Pre-removal epoch 3 ciphertext cannot be decrypted after Remove PCS purge,
+  // and removed Bob cannot decrypt post-removal epoch 4 ciphertext.
+  const ct3PreRemove = alice2.mlsEncryptApplication(
+    gid,
+    new TextEncoder().encode("pre-remove-epoch-3"),
+    new Uint8Array(),
+  );
   const bobMlsId = { instanceId: bobId.instanceId, userId: bobId.userId, deviceId: bobId.deviceId };
   const rmBob = JSON.parse(alice2.mlsPrepareRemoveMember(gid, JSON.stringify(bobMlsId)));
-  const g3 = JSON.parse(
-    alice2.mlsConfirmPendingCommit(gid, rmBob.commitB64, 3n, rmBob.nextTreeHashHex),
+  const g4 = JSON.parse(
+    alice2.mlsConfirmPendingCommit(gid, rmBob.commitB64, 4n, rmBob.nextTreeHashHex),
   );
-  carol.mlsProcessCommit(gid, rmBob.commitB64, g3.treeHashHex);
-  const ct3 = alice2.mlsEncryptApplication(
+  carol.mlsProcessCommit(gid, rmBob.commitB64, g4.treeHashHex);
+  assert.throws(() => carol.mlsDecryptApplication(gid, ct3PreRemove));
+  const ct4 = alice2.mlsEncryptApplication(
     gid,
     new TextEncoder().encode("after-bob"),
     new Uint8Array(),
   );
-  const pt3 = JSON.parse(carol.mlsDecryptApplication(gid, ct3));
-  assert.equal(Buffer.from(pt3.plaintextB64, "base64").toString("utf8"), "after-bob");
-  assert.throws(() => bob.mlsDecryptApplication(gid, ct3));
-  bob.mlsProcessCommit(gid, rmBob.commitB64, g3.treeHashHex);
+  const pt4 = JSON.parse(carol.mlsDecryptApplication(gid, ct4));
+  assert.equal(pt4.epoch, 4);
+  assert.equal(Buffer.from(pt4.plaintextB64, "base64").toString("utf8"), "after-bob");
+  assert.throws(() => bob.mlsDecryptApplication(gid, ct4));
+  bob.mlsProcessCommit(gid, rmBob.commitB64, g4.treeHashHex);
   assert.throws(() => bob.mlsGroupSummary(gid));
 
   // Batch KeyPackage generation (`PERF-05`)
