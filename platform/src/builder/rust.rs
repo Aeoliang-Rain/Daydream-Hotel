@@ -30,7 +30,67 @@ const BANNED_RUST_IDENTS: &[&str] = &[
     "macro_rules",
 ];
 
-fn strip_rust_comments(src: &str) -> Option<String> {
+fn parse_char_escape(b: &[u8], start: usize, byte_only: bool) -> Option<usize> {
+    // `start` points to the byte immediately after `\` inside `'...'` or `b'...'`.
+    if start >= b.len() {
+        return None;
+    }
+    let close = match b[start] {
+        b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => start + 1,
+        b'x' => {
+            if start + 2 >= b.len()
+                || !b[start + 1].is_ascii_hexdigit()
+                || !b[start + 2].is_ascii_hexdigit()
+            {
+                return None;
+            }
+            if !byte_only && !matches!(b[start + 1], b'0'..=b'7') {
+                return None;
+            }
+            start + 3
+        }
+        b'u' if !byte_only => {
+            if start + 1 >= b.len() || b[start + 1] != b'{' {
+                return None;
+            }
+            let mut j = start + 2;
+            let mut digits = 0usize;
+            while j < b.len() && b[j] != b'}' {
+                if b[j].is_ascii_hexdigit() {
+                    digits += 1;
+                    if digits > 6 {
+                        return None;
+                    }
+                } else if b[j] == b'_' && digits > 0 {
+                    // Rust allows `_` separators after at least one hex digit.
+                } else {
+                    return None;
+                }
+                j += 1;
+            }
+            if digits == 0 || j >= b.len() || b[j] != b'}' {
+                return None;
+            }
+            j + 1
+        }
+        _ => return None,
+    };
+    if close < b.len() && b[close] == b'\'' {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Single-pass Rust lexer that removes comments and replaces all string/char
+/// literals with spaces (preserving only exact `"bindings.rs"` for the
+/// declared bindings include check). Rejects any unclosed comment, string,
+/// raw string, or malformed escaped char/byte-char literal.
+fn sanitize_rust_tokens(src: &str, preserve_bindings_lit: bool) -> Option<String> {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
@@ -65,10 +125,13 @@ fn strip_rust_comments(src: &str) -> Option<String> {
             out.push(' ');
             continue;
         }
-        // Raw string literal: r#"..."# / br#"..."#
-        let raw_start = if b[i] == b'r' {
+        let prev_is_ident = i > 0 && is_ident_byte(b[i - 1]);
+        // Raw string literal: r#"..."# / br#"..."# / cr#"..."#
+        let raw_start = if prev_is_ident {
+            None
+        } else if b[i] == b'r' {
             Some(i + 1)
-        } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' {
+        } else if matches!(b[i], b'b' | b'c') && i + 1 < b.len() && b[i + 1] == b'r' {
             Some(i + 2)
         } else {
             None
@@ -80,7 +143,6 @@ fn strip_rust_comments(src: &str) -> Option<String> {
                 j += 1;
             }
             if j < b.len() && b[j] == b'"' {
-                out.push_str(&src[i..=j]);
                 j += 1;
                 let mut closed = false;
                 while j < b.len() {
@@ -92,35 +154,45 @@ fn strip_rust_comments(src: &str) -> Option<String> {
                             k += 1;
                         }
                         if matched == hashes {
-                            out.push_str(&src[i + (j - i)..k]);
                             i = k;
                             closed = true;
                             break;
                         }
                     }
                     let ch = src[j..].chars().next()?;
-                    out.push(ch);
                     j += ch.len_utf8();
                 }
                 if !closed {
                     return None;
                 }
+                out.push(' ');
                 continue;
             }
         }
-        // Standard string literal: "..."
-        if b[i] == b'"' {
-            out.push('"');
-            i += 1;
+        // Byte string / C-string / standard string literal: b"..." / c"..." / "..."
+        let str_start = if b[i] == b'"' {
+            Some(i)
+        } else if !prev_is_ident
+            && matches!(b[i], b'b' | b'c')
+            && i + 1 < b.len()
+            && b[i + 1] == b'"'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(quote) = str_start {
+            let mut j = quote + 1;
             let mut closed = false;
-            while i < b.len() {
-                let ch = src[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '\\' && i < b.len() {
-                    let esc = src[i..].chars().next()?;
-                    out.push(esc);
-                    i += esc.len_utf8();
+            while j < b.len() {
+                let ch = src[j..].chars().next()?;
+                j += ch.len_utf8();
+                if ch == '\\' {
+                    if j >= b.len() {
+                        return None;
+                    }
+                    let esc = src[j..].chars().next()?;
+                    j += esc.len_utf8();
                 } else if ch == '"' {
                     closed = true;
                     break;
@@ -129,29 +201,56 @@ fn strip_rust_comments(src: &str) -> Option<String> {
             if !closed {
                 return None;
             }
+            if preserve_bindings_lit && quote == i && &src[i..j] == "\"bindings.rs\"" {
+                out.push_str("\"bindings.rs\"");
+            } else {
+                out.push(' ');
+            }
+            i = j;
             continue;
         }
-        // Character literal (not lifetime)
+        // Byte character literal: b'...'
+        if !prev_is_ident && b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'\'' {
+            let after = i + 2;
+            if after >= b.len() {
+                return None;
+            }
+            if b[after] == b'\\' {
+                let next = parse_char_escape(b, after + 1, true)?;
+                out.push(' ');
+                i = next;
+                continue;
+            }
+            if b[after] <= 0x7f
+                && !matches!(b[after], b'\'' | b'\\' | b'\n' | b'\r')
+                && after + 1 < b.len()
+                && b[after + 1] == b'\''
+            {
+                out.push(' ');
+                i = after + 2;
+                continue;
+            }
+            return None;
+        }
+        // Character literal (distinguished from lifetime `'a`)
         if b[i] == b'\'' {
             let after = i + 1;
             if after < b.len() && b[after] == b'\\' {
-                let mut j = after + 1;
-                while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
-                    j += 1;
-                }
-                if j < b.len() && b[j] == b'\'' {
-                    out.push_str(&src[i..=j]);
-                    i = j + 1;
+                // Lifetimes never begin with `\`; must be a valid escaped char literal.
+                let next = parse_char_escape(b, after + 1, false)?;
+                out.push(' ');
+                i = next;
+                continue;
+            }
+            if after < b.len()
+                && !matches!(b[after], b'\'' | b'\n' | b'\r')
+                && let Some(ch) = src[after..].chars().next()
+            {
+                let end = after + ch.len_utf8();
+                if end < b.len() && b[end] == b'\'' {
+                    out.push(' ');
+                    i = end + 1;
                     continue;
-                }
-            } else if after < b.len() {
-                if let Some(ch) = src[after..].chars().next() {
-                    let end = after + ch.len_utf8();
-                    if end < b.len() && b[end] == b'\'' {
-                        out.push_str(&src[i..=end]);
-                        i = end + 1;
-                        continue;
-                    }
                 }
             }
         }
@@ -163,56 +262,12 @@ fn strip_rust_comments(src: &str) -> Option<String> {
 }
 
 fn safe_rust_source(src: &str, allow_bindings_include: bool) -> bool {
-    let Some(stripped) = strip_rust_comments(src) else {
+    let Some(stripped) = sanitize_rust_tokens(src, allow_bindings_include) else {
         return false;
     };
     let b = stripped.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        // Skip string literals so normal text does not false-positive.
-        let raw_start = if b[i] == b'r' {
-            Some(i + 1)
-        } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_start {
-            let mut hashes = 0usize;
-            while j < b.len() && b[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < b.len() && b[j] == b'"' {
-                j += 1;
-                while j < b.len() {
-                    if b[j] == b'"'
-                        && j + 1 + hashes <= b.len()
-                        && b[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
-                    {
-                        j += 1 + hashes;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             let start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -472,6 +527,10 @@ mod tests {
             "include!(\"bindings.rs\"); pub fn ok() -> i32 { 1 }",
             Some("pub const X: i32 = 1;")
         )));
+        assert!(valid(&pack(
+            "pub fn ok<'a>(s: &'a str) -> (char, u8, &'a str) { ('\\'', b'\"', s) }",
+            None
+        )));
         // Exact include!("bindings.rs") disallowed without bindings field.
         assert!(!valid(&pack("include!(\"bindings.rs\");", None)));
         for bad in [
@@ -485,6 +544,12 @@ mod tests {
             "macro_rules! sneaky { () => {} }",
             "include!(\"other.rs\");",
             "/* unclosed comment",
+            "let _ = ('\\'','\"'); let d = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\'','\"');",
+            "let _ = ('\\\\','\"'); let d = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\\\','\"');",
+            "let _ = (b'\\'',b'\"'); let d = include_bytes!(\"/proc/self/mountinfo\"); let _ = (b'\\'',b'\"');",
+            "let _ = '\"'; let d = include_bytes!(\"/proc/self/mountinfo\"); let _ = '\"';",
+            "let _ = '\\\n; include_bytes!(\"/etc/passwd\");",
+            "let _ = b'\\\n; include_bytes!(\"/etc/passwd\");",
         ] {
             assert!(!valid(&pack(bad, Some("pub const X: i32 = 1;"))), "{bad}");
         }
