@@ -11,7 +11,7 @@ import {
   Subtitle2,
 } from "@fluentui/react-components";
 import { AddRegular, SubtractRegular } from "@fluentui/react-icons";
-import { type ComponentProps, type HTMLAttributes, forwardRef } from "react";
+import { type ComponentProps, type HTMLAttributes, forwardRef, useEffect, useState } from "react";
 import { cn } from "./utils.js";
 export {
   Accordion,
@@ -110,6 +110,25 @@ export function NumberStepper({
   className?: string;
 }) {
   const clamp = (v: number) => Math.min(max, Math.max(min, Number.isFinite(v) ? v : min));
+  const [draft, setDraft] = useState(() => String(value));
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    if (!editing) setDraft(String(value));
+  }, [value, editing]);
+
+  const commit = (raw: string) => {
+    const parsed = Number.parseFloat(raw);
+    const next = clamp(Number.isNaN(parsed) ? min : parsed);
+    setDraft(String(next));
+    if (next !== value) onChange(next);
+  };
+
+  const adjust = (delta: number) => {
+    const next = clamp(Number((value + delta).toFixed(2)));
+    setDraft(String(next));
+    onChange(next);
+  };
 
   return (
     <div className={cn("inline-flex items-center gap-2", className)}>
@@ -119,19 +138,34 @@ export function NumberStepper({
         size="icon"
         aria-label={`减少${ariaLabel}`}
         disabled={value <= min}
-        onClick={() => onChange(clamp(Number((value - step).toFixed(2))))}
+        onClick={() => adjust(-step)}
       >
         <SubtractRegular />
       </Button>
       <Input
         type="number"
         aria-label={ariaLabel}
-        value={String(value)}
+        value={draft}
         min={min}
         max={max}
+        onFocus={() => setEditing(true)}
         onChange={(e) => {
-          const parsed = Number.parseFloat(e.target.value);
-          onChange(clamp(Number.isNaN(parsed) ? min : parsed));
+          const raw = e.target.value;
+          setDraft(raw);
+          if (raw.trim() === "") return;
+          const parsed = Number.parseFloat(raw);
+          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+            onChange(parsed);
+          }
+        }}
+        onBlur={(e) => {
+          setEditing(false);
+          commit(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            commit(draft);
+          }
         }}
         className="h-11 w-24 text-center text-sm font-semibold tabular-nums"
       />
@@ -141,7 +175,7 @@ export function NumberStepper({
         size="icon"
         aria-label={`增加${ariaLabel}`}
         disabled={value >= max}
-        onClick={() => onChange(clamp(Number((value + step).toFixed(2))))}
+        onClick={() => adjust(step)}
       >
         <AddRegular />
       </Button>

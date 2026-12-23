@@ -89,6 +89,15 @@
 }
 .fui-Button.dh-danger {
   background-color: var(--colorPaletteRedBackground3);
+  color: var(--colorNeutralForegroundOnBrand);
+}
+.fui-Button.dh-danger:hover {
+  background-color: var(--colorStatusDangerBackground3Hover);
+  color: var(--colorNeutralForegroundOnBrand);
+}
+.fui-Button.dh-danger:active {
+  background-color: var(--colorStatusDangerBackground3Pressed);
+  color: var(--colorNeutralForegroundOnBrand);
 }
 
 .dh-inset-head {
