@@ -584,8 +584,11 @@ pub(crate) async fn complete_call(
                     engine::execute(&prep.manifest, &prep.action, prep.envelope.clone()).await?;
                 let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
                 let t = db.transaction().await?;
+                // Acquire traveler FOR SHARE before advisory locks 208002/208001
+                // to preserve the global lock order (enrollment::actor -> control::lock -> 208001)
+                // and prevent deadlocks when FK inserts lock traveler FOR KEY SHARE.
                 t.query_opt(
-                    "SELECT id FROM traveler WHERE id=$1 AND enabled",
+                    "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
                     &[&prep.uid],
                 )
                 .await?

@@ -671,6 +671,8 @@ pub(crate) async fn settle(
         let proof = digest(dispatch.as_bytes());
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
+        t.query_opt("SELECT id FROM traveler WHERE id=$1 FOR SHARE", &[&uid])
+            .await?;
         t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
             .await?;
         let cur_epoch: i64 = t
@@ -734,7 +736,7 @@ async fn settle_inner(
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
         t.query_opt(
-            "SELECT id FROM traveler WHERE id=$1 AND enabled",
+            "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
             &[&uid],
         )
         .await?
@@ -828,6 +830,8 @@ async fn settle_inner(
     // Short CAS finalize transaction synchronized with the 208001 quiesce barrier.
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
+    t.query_opt("SELECT id FROM traveler WHERE id=$1 FOR SHARE", &[&uid])
+        .await?;
     t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
         .await?;
     let cur_epoch: i64 = t

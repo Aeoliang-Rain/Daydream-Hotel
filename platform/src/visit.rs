@@ -193,9 +193,9 @@ impl Ledger {
         self.allows(v, uid, product, "cloudPrivacyRead", close)
     }
     /// Enforces a cloud high-risk login permission fail-closed (`403 LOGIN_PERMISSION_DENIED`)
-    /// whenever the request carries an active visit token, a `privacySession`, or arrives via
-    /// the client proxy (`fromClientProxy`). When `strict` is true (e.g. `studioPublish`), any
-    /// client-proxy session without an active grant is rejected even without `privacySession`.
+    /// whenever the request carries an active visit token, marks `visitRequired`, or arrives via
+    /// the client proxy with a `privacySession`. When `strict` is true (e.g. `studioPublish`), any
+    /// client-proxy or `privacySession` request without an active grant is rejected.
     pub(crate) fn require_permission(
         &self,
         v: &Value,
@@ -206,8 +206,8 @@ impl Ledger {
     ) -> Res<()> {
         let enforced = v["visit"].is_string()
             || v["visitRequired"] == true
-            || v["privacySession"].is_object()
-            || (strict && v["fromClientProxy"] == true);
+            || (v["fromClientProxy"] == true && v["privacySession"].is_object())
+            || (strict && (v["fromClientProxy"] == true || v["privacySession"].is_object()));
         if !enforced {
             return Ok(());
         }

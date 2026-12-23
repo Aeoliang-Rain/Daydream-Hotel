@@ -1341,9 +1341,14 @@ async fn run_with_sync(
     if data["version"] != row.get::<_, String>(0) || data["sdk"] != protocol {
         return Err(Fault(409, "SDK_INCOMPATIBLE"));
     }
+    let mut sdk4_cap_denial: Option<&'static str> = None;
     if matches!(cmd, "read" | "write" | "delete") {
         let cap = if cmd == "read" { "read" } else { "write" };
-        control::allowed_many(t, uid, Some(app), &["open", cap]).await?;
+        let verdicts = control::check_many_verdicts(t, uid, Some(app), &["open", cap]).await?;
+        if let Some(reason) = verdicts.get("open").copied().flatten() {
+            return Err(Fault(403, reason));
+        }
+        sdk4_cap_denial = verdicts.get(cap).copied().flatten();
     } else {
         control::allowed_many(t, uid, Some(app), &["open"]).await?;
     }
@@ -1610,6 +1615,9 @@ async fn run_with_sync(
                 .await?;
             if t.query(&g_stmt, &[&uid, &app, &cap]).await?.len() != 2 {
                 return Err(Fault(403, "DENIED"));
+            }
+            if let Some(reason) = sdk4_cap_denial {
+                return Err(Fault(403, reason));
             }
             value = history::record(t, uid, app, cmd, data).await?;
         }
