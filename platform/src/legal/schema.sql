@@ -102,4 +102,26 @@ CREATE OR REPLACE VIEW legal_attachment_protection AS
       SELECT FROM legal_preservation h WHERE h.account=a.traveler_id AND h.category='files' AND h.expires>now())
     THEN 'protected' ELSE p.reason END AS reason, p.point,p.locked,p.captured
  FROM attachment_protection p JOIN attachment a ON a.id=p.id;
+CREATE SEQUENCE IF NOT EXISTS legal_receiver_seq;
+CREATE TABLE IF NOT EXISTS legal_receiver_epoch(
+ id int PRIMARY KEY CHECK(id=1),
+ gen bigint NOT NULL DEFAULT 0
+);
+INSERT INTO legal_receiver_epoch(id,gen) VALUES(1,0) ON CONFLICT DO NOTHING;
+CREATE OR REPLACE FUNCTION legal_bump_receivers() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ UPDATE legal_receiver_epoch SET gen=nextval('legal_receiver_seq') WHERE id=1;
+ RETURN NULL;
+END;
+$$;
+DROP TRIGGER IF EXISTS legal_receivers_push ON push_channel;
+CREATE TRIGGER legal_receivers_push AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON push_channel
+ FOR EACH STATEMENT EXECUTE FUNCTION legal_bump_receivers();
+DROP TRIGGER IF EXISTS legal_receivers_net ON net_endpoint;
+CREATE TRIGGER legal_receivers_net AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON net_endpoint
+ FOR EACH STATEMENT EXECUTE FUNCTION legal_bump_receivers();
+DROP TRIGGER IF EXISTS legal_receivers_conn ON connector_scope;
+CREATE TRIGGER legal_receivers_conn AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON connector_scope
+ FOR EACH STATEMENT EXECUTE FUNCTION legal_bump_receivers();
+
 COMMIT;

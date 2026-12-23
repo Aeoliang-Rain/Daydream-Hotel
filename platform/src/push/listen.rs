@@ -15,40 +15,64 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
         .try_acquire_owned()
         .map_err(|_| Fault(429, "LISTENER_LIMIT"))?;
     let first = pending(&s, &session, None).await?;
-    let initial = (s, id, session, permit, Some(first));
-    let body = stream::unfold(initial, |(site, id, actor, permit, first)| async move {
-        let active = || {
-            site.sessions.lock().ok().and_then(|mut l| {
-                let b = l.get_mut(&id)?;
-                b.expire();
-                (b.active.as_ref()?.auth.push == actor.push).then_some(())
-            })
-        };
-        active()?;
-        let ready = if let Some(ready) = first {
-            ready
-        } else {
-            // Event-driven long-poll wake (zero DB connection held on hotel while parked),
-            // raced against local session teardown / pushDevice forget notifications.
-            let local_wake = actor.push_wake.notified();
-            let result = tokio::select! {
-                _ = local_wake => {
-                    active()?;
-                    pending(&site, &actor, None).await.ok()?
-                }
-                res = pending(&site, &actor, Some(15_000)) => res.ok()?,
+    let initial = (s, id, session, permit, Some(first), false);
+    let body = stream::unfold(
+        initial,
+        |(site, id, actor, permit, first, was_ready)| async move {
+            let active = || {
+                site.sessions.lock().ok().and_then(|mut l| {
+                    let b = l.get_mut(&id)?;
+                    b.expire();
+                    (b.active.as_ref()?.auth.push == actor.push).then_some(())
+                })
             };
             active()?;
-            result
-        };
-        active()?;
-        let event = if ready {
-            Event::default().event("wake").data("1")
-        } else {
-            Event::default().comment("live")
-        };
-        Some((Ok::<_, Infallible>(event), (site, id, actor, permit, None)))
-    });
+            let ready = if let Some(ready) = first {
+                ready
+            } else {
+                // After emitting a wake, wait a short cooldown (raced against local
+                // forget/logout/switch) so unread notices do not hot-spin the SSE stream.
+                let mut woke_early = false;
+                if was_ready {
+                    tokio::select! {
+                        _ = actor.push_wake.notified() => {
+                            active()?;
+                            woke_early = true;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(4)) => {
+                            active()?;
+                        }
+                    }
+                }
+                if woke_early {
+                    pending(&site, &actor, None).await.ok()?
+                } else {
+                    // Event-driven long-poll wake (zero DB connection held on hotel while
+                    // parked), raced against local session teardown / pushDevice forget.
+                    let local_wake = actor.push_wake.notified();
+                    let result = tokio::select! {
+                        _ = local_wake => {
+                            active()?;
+                            pending(&site, &actor, None).await.ok()?
+                        }
+                        res = pending(&site, &actor, Some(15_000)) => res.ok()?,
+                    };
+                    active()?;
+                    result
+                }
+            };
+            active()?;
+            let event = if ready {
+                Event::default().event("wake").data("1")
+            } else {
+                Event::default().comment("live")
+            };
+            Some((
+                Ok::<_, Infallible>(event),
+                (site, id, actor, permit, None, ready),
+            ))
+        },
+    );
     Ok((
         [("x-accel-buffering", "no"), ("cache-control", "no-store")],
         Sse::new(body),

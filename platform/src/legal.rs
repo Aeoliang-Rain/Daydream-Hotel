@@ -11,10 +11,8 @@ const STALE: Fault = Fault(409, "LEGAL_REVIEW_STALE");
 const INVALID: Fault = Fault(400, "LEGAL_INVALID");
 const ABSENT: Fault = Fault(409, "POLICY_NOT_PUBLISHED");
 
-static RECEIVER_CACHE: std::sync::OnceLock<
-    Mutex<HashMap<String, (Vec<String>, Instant)>>,
-> = std::sync::OnceLock::new();
-const RECEIVER_TTL: Duration = Duration::from_secs(5);
+static RECEIVER_CACHE: std::sync::OnceLock<Mutex<HashMap<String, (i64, Vec<String>)>>> =
+    std::sync::OnceLock::new();
 
 pub(super) fn invalidate_receivers() {
     if let Some(cache) = RECEIVER_CACHE.get()
@@ -24,10 +22,10 @@ pub(super) fn invalidate_receivers() {
     }
 }
 
-async fn live_receivers(t: &Transaction<'_>, target: &str) -> Res<Vec<String>> {
+async fn live_receivers(t: &Transaction<'_>, target: &str, epoch_gen: i64) -> Res<Vec<String>> {
     if let Ok(map) = RECEIVER_CACHE.get_or_init(Mutex::default).lock()
-        && let Some((cached, at)) = map.get(target)
-        && at.elapsed() < RECEIVER_TTL
+        && let Some((cached_gen, cached)) = map.get(target)
+        && *cached_gen == epoch_gen
     {
         return Ok(cached.clone());
     }
@@ -43,12 +41,12 @@ async fn live_receivers(t: &Transaction<'_>, target: &str) -> Res<Vec<String>> {
         .unwrap_or_default();
     if let Ok(mut map) = RECEIVER_CACHE.get_or_init(Mutex::default).lock() {
         if map.len() >= 512 {
-            map.retain(|_, (_, at)| at.elapsed() < RECEIVER_TTL);
+            map.retain(|_, (g, _)| *g == epoch_gen);
             if map.len() >= 512 {
                 map.clear();
             }
         }
-        map.insert(target.to_owned(), (list.clone(), Instant::now()));
+        map.insert(target.to_owned(), (epoch_gen, list.clone()));
     }
     Ok(list)
 }
@@ -461,15 +459,19 @@ pub(super) async fn gate(
 ) -> Res<bool> {
     let issue_stmt = t
         .prepare_cached(
-            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb)
+            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb),
+                    (SELECT gen FROM legal_receiver_epoch WHERE id=1)
              FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1",
         )
         .await?;
     let issue = t.query_opt(&issue_stmt, &[]).await?;
-    let live = live_receivers(t, "hotel").await?;
-    let setup = !issue
-        .as_ref()
-        .is_some_and(|row| receivers_covered(&row.get::<_, Value>(1), &live));
+    let setup = match issue.as_ref() {
+        Some(row) => {
+            let live = live_receivers(t, "hotel", row.get::<_, i64>(2)).await?;
+            !receivers_covered(&row.get::<_, Value>(1), &live)
+        }
+        None => true,
+    };
     // A processing restriction leaves only privacy controls and rights tickets.
     if !matches!(
         cmd,
@@ -534,12 +536,13 @@ pub(super) async fn package(t: &Transaction<'_>, uid: Option<Uuid>, app: Uuid, h
     let target = format!("{app}@{h}");
     let stmt = t
         .prepare_cached(
-            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb)
+            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb),
+                    (SELECT gen FROM legal_receiver_epoch WHERE id=1)
              FROM legal_issue WHERE scope=$1 ORDER BY revision DESC LIMIT 1",
         )
         .await?;
     let row = t.query_opt(&stmt, &[&target]).await?.ok_or(ABSENT)?;
-    let live = live_receivers(t, &target).await?;
+    let live = live_receivers(t, &target, row.get::<_, i64>(2)).await?;
     if !receivers_covered(&row.get::<_, Value>(1), &live) {
         return Err(STALE);
     }

@@ -131,6 +131,8 @@ struct VerifiedManifest {
     source: String,
     version: String,
     sdk: i32,
+    xmin: String,
+    ctid: String,
     manifest: Arc<Value>,
 }
 type VerifiedKey = (Uuid, Uuid, String, Vec<u8>);
@@ -153,7 +155,7 @@ pub async fn verify(
     let pub_key = public.ok_or(Fault(403, "BUILDER_DISABLED"))?;
     let meta_stmt = t
         .prepare_cached(
-            "SELECT e.revision,d.source,e.version,e.sdk
+            "SELECT e.revision,d.source,e.version,e.sdk,e.xmin::text,e.ctid::text
              FROM edition e JOIN dream d ON d.id=e.dream_id
              JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
              WHERE e.dream_id=$1 AND e.digest=$2 AND b.status='verified'",
@@ -167,6 +169,8 @@ pub async fn verify(
     let source: String = meta.get(1);
     let version: String = meta.get(2);
     let sdk: i32 = meta.get(3);
+    let xmin: String = meta.get(4);
+    let ctid: String = meta.get(5);
 
     let cache_key = (instance, app, h.to_owned(), pub_key.to_vec());
     if let Ok(mut cache) = verified_cache().lock()
@@ -177,6 +181,8 @@ pub async fn verify(
             && entry.source == source
             && entry.version == version
             && entry.sdk == sdk
+            && entry.xmin == xmin
+            && entry.ctid == ctid
         {
             let cloned = entry.manifest.as_ref().clone();
             cache.push_back((k, entry));
@@ -221,6 +227,8 @@ pub async fn verify(
                 source,
                 version,
                 sdk,
+                xmin,
+                ctid,
                 manifest: Arc::new(m.clone()),
             }),
         ));

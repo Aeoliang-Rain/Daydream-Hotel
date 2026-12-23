@@ -460,7 +460,7 @@ pub(crate) async fn run(
             };
             let already_claimed = t
                 .query_opt(
-                    "SELECT 1 FROM function_award WHERE instance=$1 AND dream=$2 AND actor=$3 AND operation=$4 AND day=$5::text::date",
+                    "SELECT 1 FROM function_award WHERE instance=$1 AND dream=$2 AND actor=$3 AND operation=$4 AND business_day=$5::text::date",
                     &[&instance, &app, &uid, &name, &day],
                 )
                 .await?
@@ -518,118 +518,176 @@ pub(crate) async fn complete_call(
         CallPlan::ExecuteConnector(prep) => {
             connector::execute_and_settle(pool, scope.2, data, *prep).await
         }
-        CallPlan::ExecuteFunction(prep) => {
-            let (raw_value, fuel) =
-                engine::execute(&prep.manifest, &prep.action, prep.envelope).await?;
-            let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-            let t = db.transaction().await?;
-            t.query_opt(
-                "SELECT id FROM traveler WHERE id=$1 AND enabled",
-                &[&prep.uid],
-            )
-            .await?
-            .ok_or(DENIED)?;
-            control::lock(&t, false).await?;
-            t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-                .await?;
-            let cur_epoch: i64 = t
-                .query_one("SELECT epoch FROM hotel_instance", &[])
-                .await?
-                .get(0);
-            if cur_epoch != prep.epoch {
-                return Err(Fault(409, "DATA_GENERATION_CHANGED"));
-            }
-            let p = settings(&t).await?;
-            if !p.enabled {
-                return Err(Fault(403, "FUNCTION_DISABLED"));
-            }
-            control::allowed(&t, prep.uid, Some(prep.app), "cloudCompute").await?;
-            let grant_ok = t
-                .query_opt(
-                    "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",
-                    &[&prep.uid, &prep.app, &prep.package, &prep.source, &prep.name, &prep.version],
+        CallPlan::ExecuteFunction(mut prep) => {
+            for attempt in 0..8usize {
+                let (raw_value, fuel) =
+                    engine::execute(&prep.manifest, &prep.action, prep.envelope.clone()).await?;
+                let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+                let t = db.transaction().await?;
+                t.query_opt(
+                    "SELECT id FROM traveler WHERE id=$1 AND enabled",
+                    &[&prep.uid],
                 )
                 .await?
-                .is_some();
-            if !grant_ok {
-                return Err(Fault(403, "FUNCTION_CONSENT_REQUIRED"));
-            }
-            if let Some(row) = t
-                .query_opt(
-                    "SELECT fingerprint,result FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",
-                    &[&prep.uid, &prep.app, &prep.request],
-                )
-                .await?
-            {
-                if row.get::<_, String>(0) != prep.fingerprint {
-                    return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+                .ok_or(DENIED)?;
+                control::lock(&t, false).await?;
+                t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+                    .await?;
+                let cur_epoch: i64 = t
+                    .query_one("SELECT epoch FROM hotel_instance", &[])
+                    .await?
+                    .get(0);
+                if cur_epoch != prep.epoch {
+                    return Err(Fault(409, "DATA_GENERATION_CHANGED"));
                 }
-                let mut out: Value = row.get(1);
-                out["replay"] = json!(true);
+                let p = settings(&t).await?;
+                if !p.enabled {
+                    return Err(Fault(403, "FUNCTION_DISABLED"));
+                }
+                control::allowed(&t, prep.uid, Some(prep.app), "cloudCompute").await?;
+                let grant_ok = t
+                    .query_opt(
+                        "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",
+                        &[&prep.uid, &prep.app, &prep.package, &prep.source, &prep.name, &prep.version],
+                    )
+                    .await?
+                    .is_some();
+                if !grant_ok {
+                    return Err(Fault(403, "FUNCTION_CONSENT_REQUIRED"));
+                }
+                if let Some(row) = t
+                    .query_opt(
+                        "SELECT fingerprint,result FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",
+                        &[&prep.uid, &prep.app, &prep.request],
+                    )
+                    .await?
+                {
+                    if row.get::<_, String>(0) != prep.fingerprint {
+                        return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+                    }
+                    let mut out: Value = row.get(1);
+                    out["replay"] = json!(true);
+                    t.commit().await?;
+                    return Ok(out);
+                }
+                let final_value = match &mut prep.kind {
+                    PreparedKind::Compute => raw_value,
+                    PreparedKind::Daily {
+                        key,
+                        day,
+                        amount,
+                        revision,
+                        expected,
+                    } => {
+                        if raw_value != *expected {
+                            return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+                        }
+                        if expected["awarded"] == true {
+                            let inserted = t
+                                .execute(
+                                    "INSERT INTO function_award VALUES($1,$2,$3,$4,$5::text::date,$6,$7) ON CONFLICT DO NOTHING",
+                                    &[&prep.instance, &prep.app, &prep.uid, &prep.name, &*day, &*amount, &prep.request],
+                                )
+                                .await?
+                                == 1;
+                            if !inserted {
+                                if attempt + 1 < 8 {
+                                    // A concurrent daily claim won while WASM ran outside DB;
+                                    // refresh balance/claimed state and re-run outside DB tx.
+                                    let previous = history::apply(
+                                        &t,
+                                        prep.uid,
+                                        prep.app,
+                                        "read",
+                                        &json!({"key":&*key}),
+                                    )
+                                    .await?;
+                                    let balance = if previous["value"].is_null() {
+                                        0
+                                    } else {
+                                        previous["value"]["balance"]
+                                            .as_i64()
+                                            .filter(|b| *b >= 0)
+                                            .ok_or(Fault(503, "INVALID_LEDGER"))?
+                                    };
+                                    prep.envelope["state"] =
+                                        json!({"claimed":true,"balance":balance});
+                                    *revision = previous["revision"].clone();
+                                    *expected = json!({"balance":balance,"awarded":false,"amount":0,"day":&*day});
+                                    drop(t);
+                                    drop(db);
+                                    continue;
+                                }
+                                return Err(Fault(409, "WRITE_CONFLICT"));
+                            }
+                            history::apply(
+                                &t,
+                                prep.uid,
+                                prep.app,
+                                "write",
+                                &json!({"key":&*key,"revision":*revision,"request":Uuid::new_v4(),"value":{"balance":raw_value["balance"]}}),
+                            )
+                            .await?;
+                        }
+                        raw_value
+                    }
+                    PreparedKind::Merge { spec, prep: mp } => {
+                        match spec
+                            .finalize(
+                                &t,
+                                (prep.uid, prep.app, prep.epoch),
+                                &prep.manifest,
+                                mp,
+                                raw_value,
+                            )
+                            .await
+                        {
+                            Ok(val) => val,
+                            Err(Fault(409, "WRITE_CONFLICT")) if attempt + 1 < 8 => {
+                                // Another concurrent merge committed while WASM ran outside DB;
+                                // re-snapshot cleanly and retry outside any DB transaction.
+                                let refreshed = spec
+                                    .refresh(
+                                        &t,
+                                        (prep.uid, prep.app, prep.epoch),
+                                        &prep.manifest,
+                                        prep.envelope.clone(),
+                                    )
+                                    .await?;
+                                prep.envelope = refreshed.envelope.clone();
+                                *mp = refreshed;
+                                drop(t);
+                                drop(db);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                };
+                let out = json!({
+                    "name":prep.name,"version":prep.version,"request":prep.request,
+                    "replay":false,"value":final_value
+                });
+                t.execute(
+                    "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
+                    &[&prep.uid, &prep.app, &prep.request, &prep.fingerprint, &out],
+                )
+                .await?;
+                audit(
+                    &t,
+                    prep.uid,
+                    "callFunction",
+                    json!({
+                        "dream":prep.app,"package":prep.package,"name":prep.name,
+                        "version":prep.version,"source":prep.source,"request":prep.request,
+                        "fuel":fuel,"network":"off"
+                    }),
+                )
+                .await?;
                 t.commit().await?;
                 return Ok(out);
             }
-            let final_value = match prep.kind {
-                PreparedKind::Compute => raw_value,
-                PreparedKind::Daily {
-                    key,
-                    day,
-                    amount,
-                    revision,
-                    expected,
-                } => {
-                    if raw_value != expected {
-                        return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
-                    }
-                    if expected["awarded"] == true {
-                        let inserted = t
-                            .execute(
-                                "INSERT INTO function_award VALUES($1,$2,$3,$4,$5::text::date,$6,$7) ON CONFLICT DO NOTHING",
-                                &[&prep.instance, &prep.app, &prep.uid, &prep.name, &day, &amount, &prep.request],
-                            )
-                            .await?
-                            == 1;
-                        if !inserted {
-                            return Err(Fault(409, "WRITE_CONFLICT"));
-                        }
-                        history::apply(
-                            &t,
-                            prep.uid,
-                            prep.app,
-                            "write",
-                            &json!({"key":key,"revision":revision,"request":Uuid::new_v4(),"value":{"balance":raw_value["balance"]}}),
-                        )
-                        .await?;
-                    }
-                    raw_value
-                }
-                PreparedKind::Merge { spec, prep: mp } => {
-                    spec.finalize(&t, (prep.uid, prep.app, prep.epoch), &prep.manifest, &mp, raw_value)
-                        .await?
-                }
-            };
-            let out = json!({
-                "name":prep.name,"version":prep.version,"request":prep.request,
-                "replay":false,"value":final_value
-            });
-            t.execute(
-                "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
-                &[&prep.uid, &prep.app, &prep.request, &prep.fingerprint, &out],
-            )
-            .await?;
-            audit(
-                &t,
-                prep.uid,
-                "callFunction",
-                json!({
-                    "dream":prep.app,"package":prep.package,"name":prep.name,
-                    "version":prep.version,"source":prep.source,"request":prep.request,
-                    "fuel":fuel,"network":"off"
-                }),
-            )
-            .await?;
-            t.commit().await?;
-            Ok(out)
+            Err(Fault(409, "WRITE_CONFLICT"))
         }
     }
 }

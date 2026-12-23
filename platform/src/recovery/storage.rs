@@ -91,7 +91,7 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
             ORDER BY change_id DESC LIMIT 1
         ) j ON j.digest IS NOT NULL
         UNION
-        SELECT DISTINCT ON (traveler) digest FROM recovery_profile ORDER BY traveler, n DESC
+        (SELECT DISTINCT ON (traveler) digest FROM recovery_profile ORDER BY traveler, n DESC)
     )
     SELECT jsonb_build_object(
         'current', (SELECT coalesce(sum(bytes),0) FROM billed_size),

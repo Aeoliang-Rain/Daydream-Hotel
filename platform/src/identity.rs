@@ -684,7 +684,7 @@ pub async fn start() {
         tickets: Mutex::default(),
         active: Mutex::default(),
         launch_rate: RateLimiter::new(120, Duration::from_secs(60)),
-        approval_rate: RateLimiter::new(180, Duration::from_secs(60)),
+        approval_rate: RateLimiter::new(600, Duration::from_secs(60)),
     });
     let sweep = g.clone();
     tokio::spawn(async move {

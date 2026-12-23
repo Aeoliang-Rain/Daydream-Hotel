@@ -45,9 +45,32 @@ impl Merge {
     pub(crate) async fn prepare(
         &self,
         t: &Transaction<'_>,
+        scope: (Uuid, Uuid, i64),
+        manifest: &Value,
+        envelope: Value,
+    ) -> Res<PreparedMerge> {
+        self.prepare_inner(t, scope, manifest, envelope, true).await
+    }
+
+    /// Re-reads the current row snapshot after a Phase-3 CAS conflict without
+    /// double-metering the already-admitted call.
+    pub(crate) async fn refresh(
+        &self,
+        t: &Transaction<'_>,
+        scope: (Uuid, Uuid, i64),
+        manifest: &Value,
+        envelope: Value,
+    ) -> Res<PreparedMerge> {
+        self.prepare_inner(t, scope, manifest, envelope, false).await
+    }
+
+    async fn prepare_inner(
+        &self,
+        t: &Transaction<'_>,
         (uid, app, epoch): (Uuid, Uuid, i64),
         manifest: &Value,
         mut envelope: Value,
+        meter: bool,
     ) -> Res<PreparedMerge> {
         let identity = &envelope["identity"];
         let bound =
@@ -56,7 +79,9 @@ impl Merge {
         let table = ctx.table(&self.table)?;
         let id = crate::hotel::id(&envelope["input"], "id")?;
         let base = envelope["input"]["revision"].as_str().ok_or(BAD)?;
-        ctx.meter(t, 2).await?;
+        if meter {
+            ctx.meter(t, 2).await?;
+        }
         let item = Item::load(t, &ctx, &self.table, id).await?;
         if item.owner != ctx.actor
             && (table.share != Sharing::Write
