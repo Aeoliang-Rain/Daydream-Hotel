@@ -10,7 +10,7 @@ CREATE OR REPLACE FUNCTION hold_release_job() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 BEGIN
  IF EXISTS (SELECT 1 FROM jsonb_array_elements_text(NEW.runs_on::jsonb) AS label
-            WHERE lower(trim(label))='daydream-release') AND NOT EXISTS (
+            WHERE lower(btrim(label, E' \t\r\n'))='daydream-release') AND NOT EXISTS (
    SELECT 1 FROM public.release_dispatch d WHERE d.job_id=NEW.id
    AND d.run_id=NEW.run_id AND d.commit_sha=NEW.commit_sha AND d.attempt=NEW.attempt
    AND d.payload_digest=sha256(NEW.workflow_payload)
@@ -21,7 +21,7 @@ BEGIN
  RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS hold_release ON action_run_job;
-CREATE TRIGGER hold_release BEFORE INSERT OR UPDATE OF attempt,runs_on,workflow_payload ON action_run_job
+CREATE TRIGGER hold_release BEFORE INSERT OR UPDATE ON action_run_job
 FOR EACH ROW EXECUTE FUNCTION hold_release_job();
 UPDATE action_run_job SET runs_on=runs_on WHERE runs_on ILIKE '%daydream-release%';
 COMMIT;

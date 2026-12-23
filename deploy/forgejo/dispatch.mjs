@@ -8,10 +8,273 @@ import { ForgeReader } from "../../apps/api/dist/modules/forgejo/client.js";
 
 const expected = "f64f0e4926383c9777a4b65251ac03401ba03ba74a7c4fdb20531360bc3be52d";
 const sha = (b) => createHash("sha256").update(b).digest("hex");
+const MAX_WORKFLOW_PAYLOAD_BYTES = 16384;
+const ALLOWED_TOP_KEYS = new Set(["name", "on", "permissions", "jobs"]);
+const ALLOWED_JOB_KEYS = new Set([
+  "name",
+  "runs-on",
+  "enable-openid-connect",
+  "permissions",
+  "steps",
+]);
+const ALLOWED_STEP_KEYS = new Set(["name", "env", "run"]);
+
+function parseYamlScalar(raw) {
+  const s = raw.trim();
+  if (s === "") return "";
+  if (s === "true") return true;
+  if (s === "false") return false;
+  if (s === "null" || s === "~") return null;
+  if (/^[&*!]|^<<$/.test(s)) throw Error("Disallowed YAML directive");
+  if (s.startsWith('"')) {
+    if (!s.endsWith('"') || s.length < 2) throw Error("Unterminated double-quoted scalar");
+    return JSON.parse(s);
+  }
+  if (s.startsWith("'")) {
+    if (!s.endsWith("'") || s.length < 2) throw Error("Unterminated single-quoted scalar");
+    return s.slice(1, -1).replaceAll("''", "'");
+  }
+  if (s.startsWith("[") && s.endsWith("]")) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const items = [];
+    let cur = "";
+    let quote = null;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (quote) {
+        cur += ch;
+        if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+          cur += inner[++i];
+        } else if (ch === quote) {
+          quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        cur += ch;
+      } else if (ch === ",") {
+        items.push(parseYamlScalar(cur));
+        cur = "";
+      } else if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+        throw Error("Nested flow collection rejected");
+      } else {
+        cur += ch;
+      }
+    }
+    if (quote) throw Error("Unterminated flow string");
+    items.push(parseYamlScalar(cur));
+    return items;
+  }
+  if (s.startsWith("{") || s.startsWith("[")) throw Error("Disallowed YAML flow construct");
+  return s;
+}
+
+function splitKeyValue(text) {
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ":" && (i + 1 === text.length || text[i + 1] === " ")) {
+      const rawKey = text.slice(0, i).trim();
+      const key =
+        (rawKey.startsWith('"') && rawKey.endsWith('"')) ||
+        (rawKey.startsWith("'") && rawKey.endsWith("'"))
+          ? parseYamlScalar(rawKey)
+          : rawKey;
+      if (typeof key !== "string" || !key || key === "<<" || key === "__proto__")
+        throw Error("Invalid YAML mapping key");
+      return [key, text.slice(i + 1).trim()];
+    }
+  }
+  return null;
+}
+
+function parseStrictYaml(text) {
+  if (text.includes("\0")) throw Error("NUL byte in workflow payload");
+  const rawLines = text.replaceAll("\r\n", "\n").split("\n");
+  const lines = [];
+  let sawContent = false;
+  let docEnded = false;
+  for (const line of rawLines) {
+    if (/^\t/.test(line) || /^ +\t/.test(line)) throw Error("Tab indentation rejected");
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed === "---") {
+      if (sawContent) throw Error("Multi-document YAML rejected");
+      continue;
+    }
+    if (trimmed === "...") {
+      docEnded = true;
+      continue;
+    }
+    if (docEnded) throw Error("Trailing content after YAML document end");
+    sawContent = true;
+    const indent = line.length - line.trimStart().length;
+    lines.push({ indent, text: trimmed });
+  }
+  if (!lines.length) throw Error("Empty workflow payload");
+
+  let pos = 0;
+
+  function parseBlock(minIndent) {
+    if (pos >= lines.length || lines[pos].indent < minIndent) return null;
+    const baseIndent = lines[pos].indent;
+    if (lines[pos].text === "-" || lines[pos].text.startsWith("- ")) {
+      return parseSequence(baseIndent);
+    }
+    return parseMapping(baseIndent);
+  }
+
+  function parseSequence(baseIndent) {
+    const arr = [];
+    while (pos < lines.length && lines[pos].indent === baseIndent) {
+      const { text: lineText } = lines[pos];
+      if (lineText !== "-" && !lineText.startsWith("- ")) break;
+      const rest = lineText.slice(1).trim();
+      pos++;
+      if (!rest) {
+        arr.push(parseBlock(baseIndent + 1));
+        continue;
+      }
+      const kv = splitKeyValue(rest);
+      if (kv) {
+        const obj = Object.create(null);
+        const [k, v] = kv;
+        obj[k] = parseValue(v, baseIndent + 2);
+        while (pos < lines.length && lines[pos].indent > baseIndent) {
+          const itemIndent = lines[pos].indent;
+          const nextKv = splitKeyValue(lines[pos].text);
+          if (!nextKv) throw Error("Invalid mapping inside sequence item");
+          const [nk, nv] = nextKv;
+          if (Object.hasOwn(obj, nk)) throw Error(`Duplicate YAML key: ${nk}`);
+          pos++;
+          obj[nk] = parseValue(nv, itemIndent + 1);
+        }
+        arr.push(obj);
+      } else {
+        arr.push(parseYamlScalar(rest));
+      }
+    }
+    return arr;
+  }
+
+  function parseMapping(baseIndent) {
+    const obj = Object.create(null);
+    while (pos < lines.length && lines[pos].indent === baseIndent) {
+      const kv = splitKeyValue(lines[pos].text);
+      if (!kv) throw Error("Expected YAML mapping entry");
+      const [k, v] = kv;
+      if (Object.hasOwn(obj, k)) throw Error(`Duplicate YAML key: ${k}`);
+      pos++;
+      obj[k] = parseValue(v, baseIndent + 1);
+    }
+    return obj;
+  }
+
+  function parseValue(rawVal, childMinIndent) {
+    if (rawVal === "") {
+      if (pos < lines.length && lines[pos].indent >= childMinIndent) {
+        return parseBlock(childMinIndent);
+      }
+      return null;
+    }
+    if (/^[|>][+-]?$/.test(rawVal)) {
+      const blockLines = [];
+      let blockIndent = null;
+      while (pos < lines.length && lines[pos].indent >= childMinIndent) {
+        if (blockIndent === null) blockIndent = lines[pos].indent;
+        if (lines[pos].indent < blockIndent) break;
+        blockLines.push(lines[pos].text);
+        pos++;
+      }
+      return blockLines.join("\n");
+    }
+    return parseYamlScalar(rawVal);
+  }
+
+  const parsed = parseBlock(0);
+  if (pos !== lines.length) throw Error("Unparsed trailing YAML lines");
+  return parsed;
+}
+
+export function verifyWorkflowPayload(rawPayload) {
+  const bytes =
+    typeof rawPayload === "string"
+      ? Buffer.from(rawPayload, "utf8")
+      : Buffer.isBuffer(rawPayload)
+        ? rawPayload
+        : rawPayload instanceof Uint8Array
+          ? Buffer.from(rawPayload)
+          : null;
+  assert(bytes && bytes.length > 0 && bytes.length <= MAX_WORKFLOW_PAYLOAD_BYTES);
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const doc = parseStrictYaml(text);
+  assert(doc && typeof doc === "object" && !Array.isArray(doc));
+  for (const key of Object.keys(doc)) {
+    assert(ALLOWED_TOP_KEYS.has(key), `Unexpected workflow key: ${key}`);
+  }
+  if (doc.permissions !== undefined) {
+    assert(
+      doc.permissions && typeof doc.permissions === "object" && !Array.isArray(doc.permissions),
+    );
+    assert.deepEqual(Object.keys(doc.permissions), ["contents"]);
+    assert.equal(doc.permissions.contents, "read");
+  }
+  assert(doc.jobs && typeof doc.jobs === "object" && !Array.isArray(doc.jobs));
+  assert.deepEqual(Object.keys(doc.jobs), ["package"]);
+  const job = doc.jobs.package;
+  assert(job && typeof job === "object" && !Array.isArray(job));
+  for (const key of Object.keys(job)) {
+    assert(ALLOWED_JOB_KEYS.has(key), `Unexpected job key: ${key}`);
+  }
+  const runsOn = job["runs-on"];
+  const labels = typeof runsOn === "string" ? [runsOn] : Array.isArray(runsOn) ? runsOn : null;
+  assert(
+    labels &&
+      labels.length === 1 &&
+      typeof labels[0] === "string" &&
+      labels[0].trim().toLowerCase() === "daydream-release",
+    "Unexpected runs-on label",
+  );
+  if (job["enable-openid-connect"] !== undefined) {
+    assert.equal(job["enable-openid-connect"], true);
+  }
+  if (job.permissions !== undefined) {
+    assert(
+      job.permissions && typeof job.permissions === "object" && !Array.isArray(job.permissions),
+    );
+    assert.deepEqual(Object.keys(job.permissions), ["contents"]);
+    assert.equal(job.permissions.contents, "read");
+  }
+  assert(Array.isArray(job.steps) && job.steps.length === 1, "Expected single release step");
+  const [step] = job.steps;
+  assert(step && typeof step === "object" && !Array.isArray(step));
+  for (const key of Object.keys(step)) {
+    assert(ALLOWED_STEP_KEYS.has(key), `Unexpected step key: ${key}`);
+  }
+  if (step.name !== undefined) {
+    assert.equal(step.name, "Build and submit");
+  }
+  assert(typeof step.run === "string");
+  assert.equal(step.run.replace(/\n$/, ""), "/opt/daydream/submit");
+  assert(step.env && typeof step.env === "object" && !Array.isArray(step.env));
+  assert.deepEqual(Object.keys(step.env), ["SOURCE_TOKEN"]);
+  assert.equal(step.env.SOURCE_TOKEN, "${{ secrets.GITHUB_TOKEN }}");
+  return doc;
+}
+
 export async function admit(db, client) {
   assert.equal(client.config.workflowDigest, expected);
   const { rows } = await db.query(`SELECT j.id,j.run_id,j.repo_id,j.attempt,j.commit_sha,j.job_id,
-   sha256(j.workflow_payload) payload,r.workflow_id,r.workflow_directory,r.event,r.trigger_event,r.ref,r.trigger_user_id
+   j.workflow_payload,sha256(j.workflow_payload) payload,r.workflow_id,r.workflow_directory,r.event,r.trigger_event,r.ref,r.trigger_user_id
    FROM action_run_job j JOIN action_run r ON j.run_id=r.id AND j.repo_id=r.repo_id AND j.commit_sha=r.commit_sha
    WHERE j.runs_on::jsonb='["daydream-held"]'::jsonb AND NOT r.is_fork_pull_request
    AND r.pull_request_id=0 AND coalesce(r.workflow_source_commit,'')=''
@@ -28,6 +291,14 @@ export async function admit(db, client) {
     )
       continue;
     try {
+      verifyWorkflowPayload(row.workflow_payload);
+      const rawPayload =
+        typeof row.workflow_payload === "string"
+          ? Buffer.from(row.workflow_payload, "utf8")
+          : Buffer.from(row.workflow_payload);
+      if (Buffer.isBuffer(row.payload)) {
+        assert.equal(sha(rawPayload), row.payload.toString("hex"));
+      }
       const repo = await client.repository(row.repo_id);
       await client.source(repo, row.ref, row.commit_sha);
       const result = await db.query(

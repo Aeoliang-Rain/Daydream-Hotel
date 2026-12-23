@@ -9,6 +9,10 @@ ExecStart=/usr/bin/node deploy/forgejo/executor.mjs
 Restart=on-failure
 UMask=0077
 PrivateTmp=yes
+LimitCORE=0
+MemoryMax=1G
+CPUQuota=150%
+TasksMax=128
 TimeoutStopSec=320
 [Install]
 WantedBy=default.target

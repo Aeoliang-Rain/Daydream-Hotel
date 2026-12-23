@@ -10,7 +10,8 @@ Preserve its Authorization and X-Catalog-Service headers.
 
 Create a dedicated PostgreSQL database for Forgejo with TLS enabled. Set
 FORGE_DB_HOST, FORGE_DB_NAME, FORGE_DB_USER, and data/secrets/forge_database.
-Set INSTANCE_ID, INSTANCE_TIMEZONE, GIT_ORIGIN and SIGNING_KID. Supply a PEM
+Set INSTANCE_ID, INSTANCE_TIMEZONE, GIT_ORIGIN, SIGNING_KID,
+TRUSTED_WORKFLOW_DIGEST and BUILDER_IMAGE_DIGEST. Supply a PEM
 Ed25519 private key in data/secrets/signing_key and a separate random bearer
 secret in data/secrets/signing_token. Restrict these files to the service
 accounts. For a shared single-origin deployment keep GIT_ORIGIN as the public

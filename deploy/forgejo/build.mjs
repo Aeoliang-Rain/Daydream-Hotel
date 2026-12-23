@@ -11,75 +11,155 @@ import {
   realpathSync,
   rmSync,
 } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { gzipSync } from "node:zlib";
-import ts from "typescript";
-import {
-  CatalogTier1ItemSchema,
-  ForgeBuildContextSchema,
-  ForgePortableBuildOutputSchema,
-  PackageTier2Schema,
-  inspectWasm,
-  parseWireJson,
-  resolveCatalogMetadata,
-} from "../../packages/contracts/dist/index.js";
-import { parseLockedGraph } from "../../scripts/box-policy.mjs";
-import { guardCompiledCss } from "../../scripts/check-guards.mjs";
-import { inspectBundleAst } from "../../scripts/plugin-build.mjs";
+import { ForgeBuildContextSchema, parseWireJson } from "../../packages/contracts/dist/index.js";
 import { fetchLockedTarballs } from "./npm-fetch.mjs";
-import { WASM_COMPONENT_MAGIC, WASM_CORE_MAGIC, hasMagic } from "./wasi-compile.mjs";
+import { freezeCore } from "./verify-worker.mjs";
+export { lowerComponent } from "./wasi-compile.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
+const verifyWorkerPath = fileURLToPath(new URL("./verify-worker.mjs", import.meta.url));
 const lock = JSON.parse(readFileSync(join(root, "deploy/images.lock.json")));
 const digest = (b) => createHash("sha256").update(b).digest("hex");
-const forbidden =
-  /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}]|\u20e3|\ufe0f/u;
-function inspectCode(source, filename) {
-  assert(!forbidden.test(source));
-  const scriptKind = /\.[cm]?js$/i.test(filename) ? ts.ScriptKind.JS : ts.ScriptKind.TSX;
-  const tree = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, scriptKind);
-  assert.equal(tree.parseDiagnostics.length, 0);
-  function check(node) {
-    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
-      assert(!forbidden.test(node.text));
-      assert(
-        !/(?:#[\da-f]{3,8}\b|(?:rgb|hsl)a?\s*\(|font-weight:\s*(?:bold|[789]00))/i.test(node.text),
-      );
+const MAX_OIDC_TOKEN_BYTES = 16384;
+const WORKER_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+export function verifyWorkerEnv(sourceEnv = process.env) {
+  const clean = {
+    NODE_ENV: "production",
+    PATH: sourceEnv.PATH ?? "",
+  };
+  if (process.platform === "win32") {
+    for (const key of ["SystemRoot", "TEMP", "TMP"]) {
+      if (sourceEnv[key]) clean[key] = sourceEnv[key];
     }
-    ts.forEachChild(node, check);
+  } else if (sourceEnv.TMPDIR) {
+    clean.TMPDIR = sourceEnv.TMPDIR;
   }
-  check(tree);
+  return clean;
 }
-function inspectSource(dir) {
-  let rootDeps = [];
-  function visit(base, rootLevel) {
-    const names = readdirSync(base);
-    if (names.includes("package.json")) {
-      const pkg = parseWireJson(readFileSync(join(base, "package.json"), "utf8"));
-      const lock = names.includes("pnpm-lock.yaml")
-        ? readFileSync(join(base, "pnpm-lock.yaml"), "utf8")
-        : undefined;
-      const deps = parseLockedGraph(pkg, lock).directDeps;
-      if (rootLevel) rootDeps = deps;
-    }
-    for (const f of names) {
-      assert(![".git", ".npmrc", ".env", ".ssh", "node_modules"].includes(f));
-      const path = join(base, f);
-      const st = lstatSync(path);
-      assert(!st.isSymbolicLink());
-      if (st.isDirectory()) visit(path, false);
-      else {
-        assert(st.isFile() && st.nlink === 1);
-        if (/\.[cm]?[jt]sx?$/.test(f)) inspectCode(readFileSync(path, "utf8"), f);
+
+export function runVerifyWorker(op, payload, options = {}) {
+  const timeoutMs = options.timeoutMs ?? (op === "freeze" ? 60000 : 30000);
+  const maxHeapMb = options.maxHeapMb ?? 256;
+  const scriptPath = options.workerPath ?? verifyWorkerPath;
+  const workerEnv = verifyWorkerEnv(options.env ?? process.env);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [`--max-old-space-size=${maxHeapMb}`, scriptPath, op], {
+      env: workerEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolvePromise(val);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      finish(Error(`Verifier worker timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      outBytes += chunk.length;
+      if (outBytes > WORKER_MAX_OUTPUT_BYTES) {
+        child.kill("SIGKILL");
+        finish(Error("Verifier worker output exceeded limit"));
+        return;
       }
-    }
-  }
-  visit(dir, true);
-  return rootDeps;
+      outChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      errBytes += chunk.length;
+      if (errBytes > 1048576) {
+        child.kill("SIGKILL");
+        finish(Error("Verifier worker stderr exceeded limit"));
+      }
+    });
+    child.on("error", (err) => finish(err));
+    child.on("close", (code) => {
+      if (timedOut) return;
+      const text = Buffer.concat(outChunks, outBytes).toString("utf8");
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        finish(Error(`Verifier worker exited with code ${code}`));
+        return;
+      }
+      if (code === 0 && parsed?.ok === true) {
+        finish(null, parsed);
+      } else {
+        finish(Error(parsed?.error || `Verifier worker failed (${code})`));
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
+  });
 }
+
+export async function inspectSourceIsolated(dir, options = {}) {
+  const res = await runVerifyWorker("inspect-source", { dir }, options);
+  assert(Array.isArray(res.deps));
+  return res.deps;
+}
+
+export async function freezeIsolated(bytes, context, options = {}) {
+  assert(Buffer.isBuffer(bytes) || bytes instanceof Uint8Array);
+  assert(bytes.length <= 16777216);
+  const res = await runVerifyWorker(
+    "freeze",
+    {
+      bytesBase64: Buffer.from(bytes).toString("base64"),
+      context,
+      builderDigest: bytes.builderDigest,
+    },
+    options,
+  );
+  return {
+    data: Buffer.from(res.dataBase64, "base64"),
+    artifact_sha256_map: res.artifact_sha256_map,
+    total_bytes: res.total_bytes,
+    base_image_digest: res.base_image_digest,
+  };
+}
+
+export function validateActionsTokenUrl(rawUrl, gitOrigin) {
+  assert(typeof rawUrl === "string" && rawUrl.length > 0 && rawUrl.length <= 2048);
+  assert(typeof gitOrigin === "string" && gitOrigin.length > 0);
+  const origin = new URL(gitOrigin);
+  assert.equal(origin.protocol, "https:");
+  assert.equal(origin.origin, gitOrigin);
+  const rawWithoutQuery = rawUrl.split(/[?#]/, 1)[0];
+  assert(
+    !/%2e|%2f|%5c|\\/i.test(rawWithoutQuery),
+    "Encoded traversal rejected in ACTIONS_ID_TOKEN_REQUEST_URL",
+  );
+  const rawPath = rawWithoutQuery.startsWith(gitOrigin)
+    ? rawWithoutQuery.slice(gitOrigin.length)
+    : "";
+  assert(
+    rawPath.startsWith("/api/actions/") && !/(?:^|\/)\.\.?(?:\/|$)/.test(rawPath),
+    "Traversal rejected in ACTIONS_ID_TOKEN_REQUEST_URL",
+  );
+  const url = new URL(rawUrl);
+  assert.equal(url.origin, gitOrigin);
+  assert(!url.username && !url.password && !url.hash);
+  assert(/^\/api\/actions\/[A-Za-z0-9._/-]+$/.test(url.pathname));
+  assert(!url.pathname.includes("..") && !url.pathname.includes("//"));
+  return url;
+}
+
 // Resolve only the immutable event commit. No hooks, filters, submodules,
 // credentials or .git metadata enter the bind mount.
 export async function buildEvent(env) {
@@ -182,6 +262,7 @@ export async function buildEvent(env) {
     rmSync(work, { recursive: true, force: true });
   }
 }
+
 export async function isolatedBuild(directory, env = process.env) {
   const source = realpathSync(directory);
   assert(!source.includes(","));
@@ -194,9 +275,8 @@ export async function isolatedBuild(directory, env = process.env) {
   );
   const builderDigest = env.BUILDER_IMAGE_DIGEST;
   assert(/^sha256:[a-f0-9]{64}$/.test(builderDigest ?? ""));
-  const builderImage = env.BUILDER_IMAGE || "daydream-hotel-builder:1.2.0";
   const metadata = JSON.parse(
-    execFileSync("podman", ["image", "inspect", builderImage], { encoding: "utf8" }),
+    execFileSync("podman", ["image", "inspect", builderDigest], { encoding: "utf8" }),
   )[0];
   assert(typeof metadata.Id === "string" && /^(?:sha256:)?[a-f0-9]{64}$/.test(metadata.Id));
   const normalizedId = metadata.Id.startsWith("sha256:") ? metadata.Id : `sha256:${metadata.Id}`;
@@ -205,7 +285,7 @@ export async function isolatedBuild(directory, env = process.env) {
   assert.equal(metadata.RootFS.Layers.length, lock.node.diffIds.length + 1);
   assert.deepEqual(metadata.RootFS.Layers.slice(0, lock.node.diffIds.length), lock.node.diffIds);
   assert.equal(metadata.Config?.User, "65534:65534");
-  const deps = inspectSource(source);
+  const deps = await inspectSourceIsolated(source);
   const name = `build-${randomUUID()}`;
   let tarballDir;
   let proc;
@@ -244,7 +324,7 @@ export async function isolatedBuild(directory, env = process.env) {
       "--workdir",
       "/src",
       "--log-driver=none",
-      builderImage,
+      builderDigest,
     ];
     // stdout is the sole output channel. No writable host mounts or engine socket.
     proc = spawn("podman", args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -282,141 +362,93 @@ export async function isolatedBuild(directory, env = process.env) {
     if (tarballDir) rmSync(tarballDir, { recursive: true, force: true });
   }
 }
-export async function lowerComponent(component) {
-  const { transpile } = await import("@bytecodealliance/jco");
-  const output = await transpile(component, {
-    name: "compute",
-    instantiation: "async",
-    base64Cutoff: 0,
-    wasiShim: false,
-  });
-  // Reject adapters and resolve imports only against our static core ABI.
-  // Never ship generated JS or execute a component-supplied adapter.
-  const modules = Object.entries(output.files).filter(([name]) => name.endsWith(".wasm"));
-  assert.equal(modules.length, 1);
-  for (const path of output.imports)
-    assert(
-      /^wasi:(?:random\/random|clocks\/(?:monotonic-clock|wall-clock)|cli\/(?:environment|stdin|stdout|stderr|exit)|io\/(?:streams|error)|filesystem\/(?:preopens|types))(?:@0\.2\.\d+)?$/.test(
-        path,
-      ),
-    );
-  const core = modules[0][1];
-  inspectWasm(core, "0.2");
-  assert(WebAssembly.validate(core));
-  return Buffer.from(core);
-}
+
 export async function freeze(bytes, context) {
-  assert(bytes.length <= 16777216);
-  const result = parseWireJson(new TextDecoder("utf8", { fatal: true }).decode(bytes));
-  assert(result && typeof result === "object" && !Array.isArray(result));
-  const portable = Object.hasOwn(result, "formatVersion");
-  if (context !== undefined) assert(portable, "Portable build output required");
-  let item;
-  let manifestBase;
-  let files;
-  let wasiVersion;
-  if (portable) {
-    const output = ForgePortableBuildOutputSchema.parse(result);
-    const ctx = ForgeBuildContextSchema.parse(context);
-    const metadata = resolveCatalogMetadata(output.appManifest, ctx);
-    item = metadata.item;
-    manifestBase = metadata.manifestBase;
-    wasiVersion = output.appManifest.wasiVersion ?? "none";
-    files = output.files;
-    const seen = new Set();
-    let entries = 0;
-    let styles = 0;
-    for (const file of files) {
-      assert(!seen.has(file.path), "Duplicate output path");
-      seen.add(file.path);
-      if (file.path === "entry.js") {
-        assert.equal(file.kind, "js");
-        entries++;
-      } else if (file.path === "style.css") {
-        assert.equal(file.kind, "css");
-        styles++;
-      } else {
-        assert(metadata.expectedWasmOutputs.includes(file.path) && file.kind === "wasm");
-      }
-    }
-    assert.equal(entries, 1);
-    assert(styles <= 1);
-    for (const outputPath of metadata.expectedWasmOutputs) assert(seen.has(outputPath));
-    assert.equal(files.length, 1 + styles + metadata.expectedWasmOutputs.length);
-  } else {
-    item = CatalogTier1ItemSchema.parse({
-      ...result.item,
-      packageManifestDigest: "0".repeat(64),
-      packageManifestSize: 1,
-    });
-    assert(
-      result.manifest && typeof result.manifest === "object" && !Array.isArray(result.manifest),
-    );
-    assert(Array.isArray(result.files) && result.files.length > 0 && result.files.length <= 256);
-    files = result.files;
-    wasiVersion = result.manifest.wasiVersion;
-  }
-  const parts = [];
-  const assets = [];
-  let total = 0;
-  for (const file of files) {
-    const { path, kind } = file;
-    let raw = Buffer.from(file.base64, "base64");
-    assert.equal(raw.toString("base64"), file.base64);
-    if (kind === "js") {
-      const code = new TextDecoder("utf8", { fatal: true }).decode(raw);
-      inspectBundleAst(code, path, { compiled: true });
-      inspectCode(code, path);
-    } else if (kind === "css") {
-      assert(raw.length > 0);
-      const css = new TextDecoder("utf8", { fatal: true }).decode(raw);
-      await guardCompiledCss(css, path);
-    } else if (kind === "wasm") {
-      assert(wasiVersion === "0.2" || wasiVersion === "preview1");
-      if (wasiVersion === "0.2") {
-        if (hasMagic(raw, WASM_COMPONENT_MAGIC)) raw = await lowerComponent(raw);
-        else assert(hasMagic(raw, WASM_CORE_MAGIC));
-        inspectWasm(raw, "0.2");
-      } else {
-        assert(hasMagic(raw, WASM_CORE_MAGIC));
-        inspectWasm(raw, "preview1");
-      }
-      assert(WebAssembly.validate(raw));
-    }
-    const a = { path, kind, size: raw.length, sha256: digest(raw) };
-    if (kind === "wasm") a.wasmMaxPages = inspectWasm(raw, wasiVersion);
-    assets.push(a);
-    total += a.size;
-    parts.push(raw);
-  }
-  const manifest = PackageTier2Schema.parse({
-    ...(portable ? manifestBase : result.manifest),
-    assets,
-  });
-  if (!portable) {
-    for (const field of [
-      "sourceId",
-      "localAppUuid",
-      "version",
-      "platforms",
-      "formFactors",
-      "capabilities",
-      "wasiVersion",
-      "sdkRange",
-    ])
-      assert.deepEqual(item[field], manifest[field]);
-  }
-  const pack = Buffer.concat([Buffer.from(`${JSON.stringify({ item, manifest })}\n`), ...parts]);
-  assert(pack.length <= 8388608);
-  const data = gzipSync(pack);
-  assert(data.length <= 4194304);
-  return {
-    data,
-    artifact_sha256_map: Object.fromEntries(assets.map((a) => [a.path, a.sha256])),
-    total_bytes: total,
-    base_image_digest: context?.builderDigest ?? bytes.builderDigest ?? lock.node.manifestDigest,
-  };
+  return await freezeCore(bytes, context);
 }
+
+export function fetchActionsOidcToken(tokenUrl, requestToken) {
+  const target = tokenUrl instanceof URL ? tokenUrl : new URL(String(tokenUrl));
+  assert(["http:", "https:"].includes(target.protocol));
+  const requester = target.protocol === "https:" ? request : httpRequest;
+  return new Promise((resolvePromise, reject) => {
+    const req = requester(
+      target,
+      {
+        method: "GET",
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          Authorization: `Bearer ${requestToken}`,
+          "Accept-Encoding": "identity",
+        },
+      },
+      (res) => {
+        let settled = false;
+        const chunks = [];
+        let length = 0;
+        const done = (error, value) => {
+          if (settled) return;
+          settled = true;
+          if (error) reject(error);
+          else resolvePromise(value);
+        };
+        res.on("error", (error) => done(error));
+        if (res.statusCode !== 200) {
+          res.resume();
+          done(Error(`OIDC token rejected ${res.statusCode}`));
+          return;
+        }
+        if (res.headers["content-encoding"] !== undefined) {
+          res.resume();
+          done(Error("OIDC token content encoding"));
+          return;
+        }
+        if (
+          res.headers["content-length"] !== undefined &&
+          (!/^\d+$/.test(String(res.headers["content-length"])) ||
+            Number(res.headers["content-length"]) > MAX_OIDC_TOKEN_BYTES)
+        ) {
+          res.resume();
+          done(Error("OIDC token response too large"));
+          return;
+        }
+        res.on("data", (chunk) => {
+          length += chunk.length;
+          if (length > MAX_OIDC_TOKEN_BYTES) {
+            res.destroy();
+            done(Error("OIDC token response too large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (!res.complete) {
+            done(Error("OIDC token incomplete"));
+            return;
+          }
+          try {
+            const parsed = parseWireJson(
+              new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks, length)),
+            );
+            assert(
+              parsed &&
+                typeof parsed === "object" &&
+                typeof parsed.value === "string" &&
+                parsed.value.length > 0 &&
+                parsed.value.length <= MAX_OIDC_TOKEN_BYTES,
+            );
+            done(null, parsed.value);
+          } catch (error) {
+            done(error);
+          }
+        });
+      },
+    );
+    req.on("error", (error) => reject(error));
+    req.end();
+  });
+}
+
 export function fetchBuildContext(ingest, jwt, serviceToken) {
   return new Promise((resolvePromise, reject) => {
     const req = request(
@@ -483,57 +515,17 @@ export function fetchBuildContext(ingest, jwt, serviceToken) {
     req.end();
   });
 }
-export async function submit(env) {
-  assert(/^sha256:[a-f0-9]{64}$/.test(env.BUILDER_IMAGE_DIGEST ?? ""));
-  const origin = new URL(env.GIT_ORIGIN);
-  const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-  assert.equal(origin.protocol, "https:");
-  assert.equal(url.origin, env.GIT_ORIGIN);
-  assert(url.pathname.startsWith("/api/actions/") && !url.username && !url.password);
-  const internal = env.GIT_INTERNAL_ORIGIN ?? env.GIT_ORIGIN;
-  const internalUrl = new URL(internal);
-  assert(
-    ["http:", "https:"].includes(internalUrl.protocol) &&
-      internalUrl.origin === internal &&
-      !internalUrl.username &&
-      !internalUrl.password &&
-      !internalUrl.search &&
-      !internalUrl.hash,
-  );
-  const ingest = new URL(env.INGEST_ORIGIN);
-  assert(
-    ingest.origin === env.INGEST_ORIGIN &&
-      ingest.protocol === "https:" &&
-      env.INGEST_SERVICE_TOKEN?.length >= 32,
-  );
-  const output = await buildEvent(env);
-  url.searchParams.set("audience", "daydream-package-ingest");
-  const tokenUrl =
-    internal === env.GIT_ORIGIN ? url : new URL(`${internal}${url.pathname}${url.search}`);
-  const response = await fetch(tokenUrl, {
-    redirect: "error",
-    headers: { Authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
-    signal: AbortSignal.timeout(5000),
-  });
-  assert(response.ok);
-  const { value } = await response.json();
-  assert(typeof value === "string" && value.length > 0);
-  const context = await fetchBuildContext(ingest, value, env.INGEST_SERVICE_TOKEN);
-  assert(
-    context.builderDigest === env.BUILDER_IMAGE_DIGEST &&
-      output.builderDigest === context.builderDigest,
-  );
-  const { data } = await freeze(output, context);
-  // Native service transport. Never send browser headers to the internal listener.
-  await new Promise((resolvePromise, reject) => {
+
+function postProvenanceDraft(ingest, jwt, serviceToken, data) {
+  return new Promise((resolvePromise, reject) => {
     const req = request(
       new URL("/api/v1/internal/catalog/provenance-drafts", ingest),
       {
         method: "POST",
         signal: AbortSignal.timeout(60000),
         headers: {
-          Authorization: `Bearer ${value}`,
-          "X-Catalog-Service": env.INGEST_SERVICE_TOKEN,
+          Authorization: `Bearer ${jwt}`,
+          "X-Catalog-Service": serviceToken,
           "Content-Type": "application/octet-stream",
           "Content-Length": data.length,
         },
@@ -551,6 +543,54 @@ export async function submit(env) {
     req.on("error", reject);
     req.end(data);
   });
+}
+
+export async function submit(env, deps = {}) {
+  assert(/^sha256:[a-f0-9]{64}$/.test(env.BUILDER_IMAGE_DIGEST ?? ""));
+  const url = validateActionsTokenUrl(env.ACTIONS_ID_TOKEN_REQUEST_URL, env.GIT_ORIGIN);
+  const internal = env.GIT_INTERNAL_ORIGIN ?? env.GIT_ORIGIN;
+  const internalUrl = new URL(internal);
+  assert(
+    ["http:", "https:"].includes(internalUrl.protocol) &&
+      internalUrl.origin === internal &&
+      !internalUrl.username &&
+      !internalUrl.password &&
+      !internalUrl.search &&
+      !internalUrl.hash,
+  );
+  const ingest = new URL(env.INGEST_ORIGIN);
+  assert(
+    ingest.origin === env.INGEST_ORIGIN &&
+      ingest.protocol === "https:" &&
+      env.INGEST_SERVICE_TOKEN?.length >= 32,
+  );
+  assert(
+    typeof env.ACTIONS_ID_TOKEN_REQUEST_TOKEN === "string" &&
+      env.ACTIONS_ID_TOKEN_REQUEST_TOKEN.length > 0,
+  );
+  url.searchParams.set("audience", "daydream-package-ingest");
+  const tokenUrl =
+    internal === env.GIT_ORIGIN ? url : new URL(`${internal}${url.pathname}${url.search}`);
+  const runOidcFetch = deps.fetchActionsOidcToken ?? fetchActionsOidcToken;
+  const runContextFetch = deps.fetchBuildContext ?? fetchBuildContext;
+  const runBuildEvent = deps.buildEvent ?? buildEvent;
+  const runFreeze = deps.freeze ?? freezeIsolated;
+  const runPostDraft = deps.postDraft ?? postProvenanceDraft;
+
+  // Authorize repository, maintainer, tag, and builder digest BEFORE cloning or building.
+  const value = await runOidcFetch(tokenUrl, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
+  assert(typeof value === "string" && value.length > 0);
+  const context = await runContextFetch(ingest, value, env.INGEST_SERVICE_TOKEN);
+  assert(context.builderDigest === env.BUILDER_IMAGE_DIGEST);
+  assert(context.sourceCommitSha === env.GITHUB_SHA);
+  if (typeof env.GITHUB_REPOSITORY === "string") {
+    assert.equal(env.GITHUB_REPOSITORY.split("/")[1], context.slug);
+  }
+  const output = await runBuildEvent(env);
+  assert(output.builderDigest === context.builderDigest);
+  const { data } = await runFreeze(output, context);
+  // Native service transport. Never send browser headers to the internal listener.
+  await runPostDraft(ingest, value, env.INGEST_SERVICE_TOKEN, data);
 }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url)
   await submit(process.env);
