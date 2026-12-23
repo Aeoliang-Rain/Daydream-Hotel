@@ -187,15 +187,28 @@ impl Ledger {
             choices: Mutex::default(),
         }
     }
+    pub(crate) fn is_configured(&self) -> bool {
+        self.key.is_some()
+    }
     // Only the private gateway's envelope may supply the operation and proof.
     // No entry is written for a missing, old or invalid grant.
     pub(crate) fn cloud(&self, v: &Value, uid: Uuid, product: &str, close: bool) -> bool {
         self.allows(v, uid, product, "cloudPrivacyRead", close)
     }
     /// Enforces a cloud high-risk login permission fail-closed (`403 LOGIN_PERMISSION_DENIED`)
-    /// whenever the request carries an active visit token, marks `visitRequired`, or arrives via
-    /// the client proxy with a `privacySession`. When `strict` is true (e.g. `studioPublish`), any
-    /// client-proxy or `privacySession` request without an active grant is rejected.
+    /// for non-interactive, script (`preset == "script"`), automation, or paired-tool callers
+    /// while allowing ordinary interactive human sessions (`personal` / `temporary` / `incognito`
+    /// / non-automation UI) to proceed through normal business authorization, `program_grant`,
+    /// interactive confirmation, and `reauth` gates.
+    ///
+    /// Provenance is strictly server-trusted and NEVER reads client-supplied `data.interactive`:
+    /// - `visitEnforced == true`, `data.pairedReader`, or a ledger entry with `preset == "script"`
+    ///   or a login-bound automation `tool` ALWAYS enforces fail-closed.
+    /// - From `client.rs` (`fromClientProxy == true`), `visitEnforced == false` indicates a
+    ///   verified interactive human session; omitting `visitEnforced` fails closed whenever
+    ///   `visitRequired`, `visit`, `privacySession`, or `strict` is present.
+    /// - Direct non-proxy requests carrying `visit`, `visitRequired`, `visitEnforced`, or
+    ///   `data.pairedReader` fail closed unless actively allowed in the verified visit ledger.
     pub(crate) fn require_permission(
         &self,
         v: &Value,
@@ -204,18 +217,182 @@ impl Ledger {
         capability: &str,
         strict: bool,
     ) -> Res<()> {
-        let enforced = v["visit"].is_string()
-            || v["visitRequired"] == true
-            || (v["fromClientProxy"] == true && v["privacySession"].is_object())
-            || (strict && (v["fromClientProxy"] == true || v["privacySession"].is_object()));
+        let has_paired_reader = v["data"].get("pairedReader").is_some();
+        let from_proxy = v["fromClientProxy"] == true;
+        let explicit_enforced = v["visitEnforced"].as_bool();
+        let op = v["visit"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut table = self
+            .choices
+            .lock()
+            .map_err(|_| Fault(403, "LOGIN_PERMISSION_DENIED"))?;
+        let time = clock();
+        let receipt_ok = match op {
+            Some(op) => self.redeem_locked(&mut table, v, uid, product, op, false, time),
+            None => v["visitReceipt"].is_null(),
+        };
+        let ledger_requires_enforcement = op.is_some_and(|op| {
+            table.get(op).is_some_and(|entry| {
+                entry.uid == uid
+                    && entry.product == product
+                    && (entry.preset.as_deref() == Some("script") || entry.tool.is_some())
+            })
+        });
+        let enforced = has_paired_reader
+            || explicit_enforced == Some(true)
+            || ledger_requires_enforcement
+            || if from_proxy {
+                match explicit_enforced {
+                    Some(false) => false,
+                    None => {
+                        v["visitRequired"] == true
+                            || v["visit"].is_string()
+                            || v["privacySession"].is_object()
+                            || strict
+                    }
+                    Some(true) => true,
+                }
+            } else {
+                v["visitRequired"] == true || v["visit"].is_string()
+            };
         if !enforced {
             return Ok(());
         }
-        if self.allows(v, uid, product, capability, false) {
+        let allowed = self.key.is_some()
+            && receipt_ok
+            && op.is_some_and(|op| {
+                let Some(current) = table.get_mut(op) else {
+                    return false;
+                };
+                if current.uid != uid || current.product != product {
+                    return false;
+                }
+                if current.expires <= time {
+                    current.enabled = false;
+                    current.cloud_allowed.clear();
+                }
+                if let Some(caller) = v["data"].get("pairedReader") {
+                    return current.enabled
+                        && current.cloud_allowed.contains(capability)
+                        && current
+                            .tool
+                            .as_deref()
+                            .is_some_and(|expected| LoginTool::matches(caller, expected));
+                }
+                current.enabled && current.cloud_allowed.contains(capability)
+            });
+        if allowed {
             Ok(())
         } else {
             Err(Fault(403, "LOGIN_PERMISSION_DENIED"))
         }
+    }
+    fn redeem_locked(
+        &self,
+        table: &mut HashMap<String, Choice>,
+        v: &Value,
+        uid: Uuid,
+        product: &str,
+        op: &str,
+        close: bool,
+        time: u64,
+    ) -> bool {
+        let Some(value) = v["visitReceipt"].as_str() else {
+            return true;
+        };
+        let Some(key) = &self.key else {
+            return false;
+        };
+        let (issued, tool, preset, cloud_allowed, message, mac) =
+            if let Some(rest) = value.strip_prefix("v2.") {
+                let parts: Vec<&str> = rest.split('.').collect();
+                let (issued, tool, preset, perms_b64, mac) = match parts.as_slice() {
+                    [issued, preset, perms_b64, mac] => {
+                        (*issued, None, *preset, *perms_b64, *mac)
+                    }
+                    [issued, binding, preset, perms_b64, mac]
+                        if binding.len() == 43 && product == "traveler" =>
+                    {
+                        (*issued, Some((*binding).to_owned()), *preset, *perms_b64, *mac)
+                    }
+                    _ => return false,
+                };
+                if !valid_preset(preset) {
+                    return false;
+                }
+                let Ok(perms_bytes) = URL_SAFE_NO_PAD.decode(perms_b64) else {
+                    return false;
+                };
+                let Ok(perms_str) = std::str::from_utf8(&perms_bytes) else {
+                    return false;
+                };
+                let parsed: Vec<String> = if perms_str.is_empty() {
+                    Vec::new()
+                } else {
+                    perms_str.split(',').map(str::to_owned).collect()
+                };
+                let Ok(allowed) = validate_cloud_allowed(product, &parsed) else {
+                    return false;
+                };
+                let perms = allowed.iter().cloned().collect::<Vec<_>>().join(",");
+                if perms != perms_str {
+                    return false;
+                }
+                let binding = tool.as_deref().unwrap_or_default();
+                let msg = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
+                (issued, tool, Some(preset.to_owned()), allowed, msg, mac)
+            } else {
+                let Some((issued, mac)) = value.split_once('.') else {
+                    return false;
+                };
+                let (tool, mac) = match mac.split_once('.') {
+                    Some((digest, mac)) if digest.len() == 43 && product == "traveler" => {
+                        (Some(digest.to_owned()), mac)
+                    }
+                    Some(_) => return false,
+                    None => (None, mac),
+                };
+                let msg = match tool.as_ref() {
+                    Some(binding) => format!("ddh.login-tool/1.{issued}.{op}.{binding}"),
+                    None => format!("{issued}.{op}"),
+                };
+                let mut allowed = BTreeSet::new();
+                allowed.insert("cloudPrivacyRead".to_owned());
+                (issued, tool, None, allowed, msg, mac)
+            };
+        let (Ok(issued), Ok(tag)) = (issued.parse::<u64>(), URL_SAFE_NO_PAD.decode(mac)) else {
+            return false;
+        };
+        if issued < self.started
+            || issued > time.saturating_add(5000)
+            || time.saturating_sub(issued) > 120000
+            || hmac::verify(key, message.as_bytes(), &tag).is_err()
+        {
+            return false;
+        }
+        table.retain(|_, entry| entry.expires > time || entry.spent_until > time);
+        let expires = v["visitExpires"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_mul(1000);
+        if close || table.len() >= 10000 || expires <= time || table.contains_key(op) {
+            return false;
+        }
+        table.insert(
+            op.to_owned(),
+            Choice {
+                tool,
+                uid,
+                product: product.to_owned(),
+                preset,
+                cloud_allowed,
+                expires: expires.min(time + 3600000),
+                spent_until: issued + 120001,
+                enabled: true,
+            },
+        );
+        true
     }
     pub(crate) fn allows(
         &self,
@@ -225,7 +402,7 @@ impl Ledger {
         capability: &str,
         close: bool,
     ) -> bool {
-        let (Some(key), Some(op)) = (&self.key, v["visit"].as_str()) else {
+        let (Some(_), Some(op)) = (&self.key, v["visit"].as_str()) else {
             return false;
         };
         if op.len() != 64 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -235,95 +412,8 @@ impl Ledger {
             return false;
         };
         let time = clock();
-        if let Some(value) = v["visitReceipt"].as_str() {
-            let (issued, tool, preset, cloud_allowed, message, mac) =
-                if let Some(rest) = value.strip_prefix("v2.") {
-                    let parts: Vec<&str> = rest.split('.').collect();
-                    let (issued, tool, preset, perms_b64, mac) = match parts.as_slice() {
-                        [issued, preset, perms_b64, mac] => {
-                            (*issued, None, *preset, *perms_b64, *mac)
-                        }
-                        [issued, binding, preset, perms_b64, mac]
-                            if binding.len() == 43 && product == "traveler" =>
-                        {
-                            (*issued, Some((*binding).to_owned()), *preset, *perms_b64, *mac)
-                        }
-                        _ => return false,
-                    };
-                    if !valid_preset(preset) {
-                        return false;
-                    }
-                    let Ok(perms_bytes) = URL_SAFE_NO_PAD.decode(perms_b64) else {
-                        return false;
-                    };
-                    let Ok(perms_str) = std::str::from_utf8(&perms_bytes) else {
-                        return false;
-                    };
-                    let parsed: Vec<String> = if perms_str.is_empty() {
-                        Vec::new()
-                    } else {
-                        perms_str.split(',').map(str::to_owned).collect()
-                    };
-                    let Ok(allowed) = validate_cloud_allowed(product, &parsed) else {
-                        return false;
-                    };
-                    let perms = allowed.iter().cloned().collect::<Vec<_>>().join(",");
-                    if perms != perms_str {
-                        return false;
-                    }
-                    let binding = tool.as_deref().unwrap_or_default();
-                    let msg = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
-                    (issued, tool, Some(preset.to_owned()), allowed, msg, mac)
-                } else {
-                    let Some((issued, mac)) = value.split_once('.') else {
-                        return false;
-                    };
-                    let (tool, mac) = match mac.split_once('.') {
-                        Some((digest, mac)) if digest.len() == 43 && product == "traveler" => {
-                            (Some(digest.to_owned()), mac)
-                        }
-                        Some(_) => return false,
-                        None => (None, mac),
-                    };
-                    let msg = match tool.as_ref() {
-                        Some(binding) => format!("ddh.login-tool/1.{issued}.{op}.{binding}"),
-                        None => format!("{issued}.{op}"),
-                    };
-                    let mut allowed = BTreeSet::new();
-                    allowed.insert("cloudPrivacyRead".to_owned());
-                    (issued, tool, None, allowed, msg, mac)
-                };
-            let (Ok(issued), Ok(tag)) = (issued.parse::<u64>(), URL_SAFE_NO_PAD.decode(mac)) else {
-                return false;
-            };
-            if issued < self.started
-                || issued > time.saturating_add(5000)
-                || time.saturating_sub(issued) > 120000
-                || hmac::verify(key, message.as_bytes(), &tag).is_err()
-            {
-                return false;
-            }
-            table.retain(|_, entry| entry.expires > time || entry.spent_until > time);
-            let expires = v["visitExpires"]
-                .as_u64()
-                .unwrap_or_default()
-                .saturating_mul(1000);
-            if close || table.len() >= 10000 || expires <= time || table.contains_key(op) {
-                return false;
-            }
-            table.insert(
-                op.to_owned(),
-                Choice {
-                    tool,
-                    uid,
-                    product: product.to_owned(),
-                    preset,
-                    cloud_allowed,
-                    expires: expires.min(time + 3600000),
-                    spent_until: issued + 120001,
-                    enabled: true,
-                },
-            );
+        if !self.redeem_locked(&mut table, v, uid, product, op, close, time) {
+            return false;
         }
         let Some(current) = table.get_mut(op) else {
             return false;
@@ -554,25 +644,41 @@ mod tests {
         assert!(is_cloud_capability("studioPublish"));
         assert!(!is_cloud_capability("login"));
 
-        // SEC-11 & SEC-24: fail-closed enforcement for studioPublish + 4 high-risk capabilities.
-        let proxy_no_visit = json!({"fromClientProxy": true, "data": {}});
-        assert!(ledger.require_permission(&proxy_no_visit, actor, "studio", "studioPublish", true).is_err());
+        // SEC-11 & SEC-24: fail-closed enforcement for missing provenance, script preset,
+        // tool-bound sessions, paired automation callers, and stripped native headers, while
+        // allowing ordinary interactive human presets (`personal` / `temporary` / `incognito`).
+        let proxy_missing_provenance = json!({"fromClientProxy": true, "data": {}});
+        assert!(
+            ledger
+                .require_permission(&proxy_missing_provenance, actor, "studio", "studioPublish", true)
+                .is_err()
+        );
         let proxy_gated = json!({"fromClientProxy": true, "privacySession": {"mode": "external"}, "data": {}});
         for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
             assert!(ledger.require_permission(&proxy_gated, actor, "traveler", cap, false).is_err());
         }
-        // Native header-omission / cookie-only restore sets visitRequired=true with null visit & privacySession.
+        // Native header-omission on an enforced session sets visitEnforced=true with null visit & privacySession.
         let stripped_native = json!({
             "fromClientProxy": true,
             "visitRequired": true,
+            "visitEnforced": true,
             "visit": null,
             "privacySession": null,
-            "data": {}
+            "data": {"interactive": true}
         });
         for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
-            assert!(ledger.require_permission(&stripped_native, actor, "traveler", cap, false).is_err());
+            assert!(
+                ledger
+                    .require_permission(&stripped_native, actor, "traveler", cap, false)
+                    .is_err()
+            );
         }
-        // Visit token lacking a specific high-risk permission must fail closed.
+        assert!(
+            ledger
+                .require_permission(&stripped_native, actor, "studio", "studioPublish", true)
+                .is_err()
+        );
+        // Visit token lacking a specific high-risk permission must fail closed (direct / non-proxy).
         let mut only_pay = BTreeSet::new();
         only_pay.insert("payment".to_owned());
         let op4 = operation(hotel, "traveler", "n4", "c4");
@@ -589,5 +695,154 @@ mod tests {
         for denied in ["destructiveDelete", "outboundSend", "crossDreamDelegation"] {
             assert!(ledger.require_permission(&poll4, actor, "traveler", denied, false).is_err());
         }
+
+        // Ordinary interactive human sessions (`personal`, `temporary`, `incognito`, non-automation `custom`)
+        // with `fromClientProxy: true`, `visitRequired: true`, `visitEnforced: false`, `cloudAllowed: []`
+        // must NOT fail with LOGIN_PERMISSION_DENIED.
+        for (preset, idx) in [("personal", 1), ("temporary", 2), ("incognito", 3)] {
+            let op_h = operation(hotel, "traveler", "human", &format!("c{idx}"));
+            let signed_h = receipt_v2(&key, &op_h, None, preset, &BTreeSet::new());
+            let init_h = json!({
+                "fromClientProxy": true,
+                "visitRequired": true,
+                "visitEnforced": false,
+                "visit": op_h,
+                "visitExpires": now() + 60,
+                "visitReceipt": signed_h,
+                "privacySession": {"mode": "external"},
+                "data": {}
+            });
+            assert!(!ledger.cloud(&init_h, actor, "traveler", false));
+            let call_h = json!({
+                "fromClientProxy": true,
+                "visitRequired": true,
+                "visitEnforced": false,
+                "visit": op_h,
+                "privacySession": {"mode": "external"},
+                "data": {}
+            });
+            for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+                assert!(
+                    ledger
+                        .require_permission(&call_h, actor, "traveler", cap, false)
+                        .is_ok(),
+                    "human preset {preset} should not be blocked on {cap}"
+                );
+            }
+            // Injecting pairedReader into a human session MUST still fail closed!
+            let forged_pair = json!({
+                "fromClientProxy": true,
+                "visitRequired": true,
+                "visitEnforced": false,
+                "visit": op_h,
+                "privacySession": {"mode": "external"},
+                "data": {"pairedReader": {"pair": Uuid::new_v4(), "name": "Bot", "loginProof": "x"}, "interactive": true}
+            });
+            for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+                assert!(
+                    ledger
+                        .require_permission(&forged_pair, actor, "traveler", cap, false)
+                        .is_err()
+                );
+            }
+        }
+        // Studio human `personal` preset must not fail on `studioPublish`.
+        let op_studio_h = operation(hotel, "studio", "human-s", "cs1");
+        let signed_studio_h = receipt_v2(&key, &op_studio_h, None, "personal", &BTreeSet::new());
+        let init_studio_h = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visitEnforced": false,
+            "visit": op_studio_h,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed_studio_h,
+            "privacySession": {"mode": "external"},
+            "data": {}
+        });
+        assert!(!ledger.cloud(&init_studio_h, actor, "studio", false));
+        let call_studio_h = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visitEnforced": false,
+            "visit": op_studio_h,
+            "privacySession": {"mode": "external"},
+            "data": {}
+        });
+        assert!(
+            ledger
+                .require_permission(&call_studio_h, actor, "studio", "studioPublish", true)
+                .is_ok()
+        );
+
+        // Defense-in-depth: even if `visitEnforced` were falsely `false`, a ledger entry with
+        // `preset == "script"` OR a login-bound `LoginTool` MUST STILL fail closed!
+        let op_script = operation(hotel, "traveler", "script", "sc1");
+        let signed_script = receipt_v2(&key, &op_script, None, "script", &BTreeSet::new());
+        let init_script = json!({
+            "visit": op_script,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed_script,
+            "data": {}
+        });
+        assert!(!ledger.cloud(&init_script, actor, "traveler", false));
+        let bypass_attempt = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visitEnforced": false,
+            "visit": op_script,
+            "interactive": true,
+            "data": {"interactive": true}
+        });
+        for cap in ["payment", "destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(
+                ledger
+                    .require_permission(&bypass_attempt, actor, "traveler", cap, false)
+                    .is_err()
+            );
+        }
+
+        // Login-bound tool with `personal` preset MUST fail closed even without `pairedReader`!
+        use ring::digest::{SHA256, digest};
+        let tool_pair = Uuid::new_v4();
+        let tool_proof = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let login_tool = LoginTool {
+            pair: tool_pair,
+            name: "Agent".into(),
+            commitment: URL_SAFE_NO_PAD.encode(digest(&SHA256, tool_proof.as_bytes()).as_ref()),
+        };
+        let op_tool = operation(hotel, "traveler", "tool", "t1");
+        let signed_tool = receipt_v2(&key, &op_tool, Some(&login_tool), "personal", &only_pay);
+        let init_tool = json!({
+            "visit": op_tool,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed_tool,
+            "data": {}
+        });
+        assert!(!ledger.cloud(&init_tool, actor, "traveler", false));
+        let tool_bypass = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visitEnforced": false,
+            "visit": op_tool,
+            "data": {"interactive": true}
+        });
+        assert!(
+            ledger
+                .require_permission(&tool_bypass, actor, "traveler", "payment", false)
+                .is_ok()
+        );
+        for denied in ["destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(
+                ledger
+                    .require_permission(&tool_bypass, actor, "traveler", denied, false)
+                    .is_err()
+            );
+        }
+        assert!(ledger.revoke_one(&op_tool, actor, "traveler", "payment"));
+        assert!(
+            ledger
+                .require_permission(&tool_bypass, actor, "traveler", "payment", false)
+                .is_err()
+        );
     }
 }

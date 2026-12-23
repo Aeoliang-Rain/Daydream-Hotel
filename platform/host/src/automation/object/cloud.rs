@@ -21,6 +21,7 @@ async fn call(s: &Shared, a: &Action, command: &str, data: &Value) -> Outcome<Va
             .header(header::COOKIE, combine(&c.routing, cookie)?)
             .header("origin", &c.entry)
             .header("x-daydream", "4")
+            .header("x-hotel-automation", "1")
             .header("x-hotel-privacy", privacy.guard.clone())
             .timeout(Duration::from_secs(8))
             .json(&json!({"command":command,"data":body}));

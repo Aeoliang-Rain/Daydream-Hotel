@@ -178,14 +178,17 @@ pub(super) fn complete(
             .ok_or_else(deny)?
             .1;
         let operation = visit::operation(*instance, product, nonce, &code);
-        if ui.cloud || !ui.cloud_allowed.is_empty() || ui.preset != "personal" {
-            let receipt = if ui.cloud && ui.cloud_allowed.len() == 1 && ui.preset == "personal" {
-                visit::receipt_for(key, &operation, l.tool.as_ref())
-            } else {
-                visit::receipt_v2(key, &operation, l.tool.as_ref(), &ui.preset, &ui.cloud_allowed)
-            };
-            *l.verified.lock().unwrap() = Some(receipt);
-        }
+        let preset = if visit::valid_preset(&ui.preset) {
+            ui.preset.as_str()
+        } else {
+            "personal"
+        };
+        let receipt = if ui.cloud && ui.cloud_allowed.len() == 1 && preset == "personal" {
+            visit::receipt_for(key, &operation, l.tool.as_ref())
+        } else {
+            visit::receipt_v2(key, &operation, l.tool.as_ref(), preset, &ui.cloud_allowed)
+        };
+        *l.verified.lock().unwrap() = Some(receipt);
         approval::complete(g, l, &operation, &mut response)?;
     }
     ui.closed = true;

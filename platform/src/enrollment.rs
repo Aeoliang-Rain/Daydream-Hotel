@@ -87,7 +87,7 @@ pub(super) async fn actor(
     const READ_QUERY: &str =
         "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1";
     const WRITE_QUERY: &str =
-        "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1 FOR UPDATE";
+        "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1 FOR NO KEY UPDATE";
     const DENIED: Fault = Fault(403, "NOT_MEMBER");
     let query = if mutating || policy.is_some_and(|p| p.admits(request)) {
         WRITE_QUERY

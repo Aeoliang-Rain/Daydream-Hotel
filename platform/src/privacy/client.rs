@@ -176,6 +176,7 @@ mod tests {
         let mut p = Pending {
             legal: Value::Null,
             enrollment: false,
+            tool_bound: false,
             tunnel: Some(tls_channel::Window::new()),
             browser: None,
             web: false,

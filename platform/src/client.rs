@@ -42,6 +42,8 @@ struct Session {
     interaction: Option<cloud_consent::Interactive>,
     ordinary_restore: bool,
     visit_required: bool,
+    tool_bound: bool,
+    visit_enforced: bool,
     operation: Option<String>,
     native_guard: Option<String>,
     subject: String,
@@ -201,6 +203,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
 struct Pending {
     legal: Value,
     enrollment: bool,
+    tool_bound: bool,
     tunnel: Option<tls_channel::Window>,
     browser: Option<String>,
     web: bool,
@@ -404,7 +407,7 @@ impl Site {
         timeout: Duration,
     ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "fromClientProxy":true,"visitRequired":session.visit_required,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+           "fromClientProxy":true,"visitRequired":session.visit_required,"visitEnforced":session.visit_enforced,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let mut res = self
             .http
             .post(format!("{}/v2", self.upstream))
@@ -807,6 +810,7 @@ async fn login(
     let p = Pending {
         legal,
         enrollment: policy.is_some_and(|p| p.allows(s.product, &s.issuer, &client)),
+        tool_bound: tool.is_some(),
         tunnel: tunnel.then(tls_channel::Window::new),
         web,
         browser,
@@ -1007,6 +1011,8 @@ async fn callback(
         ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
         visit_required: s.identity.is_some(),
+        tool_bound: pending.tool_bound,
+        visit_enforced: pending.tool_bound,
         interaction: cloud_consent::Interactive::create(
             &s,
             &pending,
@@ -1036,8 +1042,13 @@ async fn callback(
     session.legal_sequence=me["legalSequence"].as_i64().unwrap_or(0);
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
-    if !has_active_visit(&me["loginChoices"]) {
+    let preset = me["loginChoices"]["preset"].as_str().unwrap_or("personal");
+    let visit_active = me["visitActive"] == true || has_active_visit(&me["loginChoices"]);
+    let visit_unverified = pending.gated && me["visitConfigured"] == true && !visit_active;
+    session.visit_enforced = session_enforces_visit(session.tool_bound, preset, visit_unverified);
+    if !visit_active {
         session.operation = None;
+        session.native_guard = None;
     } else if let Some(key) = guard {
         let mut header = HeaderValue::from_str(&key).map_err(|_| bad())?;
         header.set_sensitive(true);
@@ -1121,7 +1132,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         }
         let native_profile = !b.web
             && !h.contains_key(privacy::GUARD)
-            && !h.contains_key(visit::HEADER);
+            && !h.contains_key(visit::HEADER)
+            && !h.contains_key("x-hotel-visit");
         let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
         let mut auth = current.auth.clone();
         // Record whether this session is bound to an identity visit BEFORE stripping
@@ -1131,26 +1143,36 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             || auth.operation.is_some()
             || auth.interaction.is_some()
             || auth.native_guard.is_some();
+        let privacy_invalid = auth
+            .interaction
+            .as_ref()
+            .is_some_and(|i| !i.authenticated(&h));
+        let visit_invalid = auth.native_guard.as_ref().is_some_and(|guard| {
+            h.get("x-hotel-visit")
+                .map(|v| digest(v.as_bytes()))
+                .as_ref()
+                != Some(guard)
+        });
+        let tampered_native = !b.web
+            && ((h.contains_key("x-hotel-visit") && visit_invalid)
+                || (h.contains_key(privacy::GUARD) && privacy_invalid));
+        auth.visit_enforced = request_enforces_visit(
+            auth.visit_enforced || auth.tool_bound,
+            &h,
+            &v["data"],
+            tampered_native,
+        );
         // Only the per-request clone may mark a cookie-only native restore.
         // Never recover the visit, an approval, or a private run from disk.
         auth.ordinary_restore = native_profile
             && auth.interaction.as_ref().is_some_and(|i| i.envelope["web"] == false)
             && matches!(cmd, "startPrivacyRun" | "endPrivacyRun" | "privacyRead");
-        if auth
-            .interaction
-            .as_ref()
-            .is_some_and(|i| !i.authenticated(&h))
-        {
+        if privacy_invalid {
             auth.interaction = None;
         }
         // A persisted native profile only stores the login cookie. A new
         // process never receives the in-memory proof from this interaction.
-        if let Some(guard) = &auth.native_guard
-            && h.get("x-hotel-visit")
-                .map(|v| digest(v.as_bytes()))
-                .as_ref()
-                != Some(guard)
-        {
+        if visit_invalid {
             auth.operation = None;
         }
         // Bind every in-flight response to the actual session generation.
@@ -1286,6 +1308,22 @@ fn has_active_visit(choices: &Value) -> bool {
             .is_some_and(|items| !items.is_empty())
 }
 
+fn session_enforces_visit(tool_bound: bool, preset: &str, visit_unverified: bool) -> bool {
+    visit_unverified || tool_bound || preset == "script"
+}
+
+fn request_enforces_visit(
+    session_enforced: bool,
+    headers: &HeaderMap,
+    data: &Value,
+    tampered_native: bool,
+) -> bool {
+    session_enforced
+        || data.get("pairedReader").is_some()
+        || headers.contains_key("x-hotel-automation")
+        || tampered_native
+}
+
 #[cfg(test)]
 fn clears_visit_operation(scope: Option<&str>) -> bool {
     matches!(scope, Some("all" | "cloudPrivacy"))
@@ -1308,5 +1346,52 @@ mod visit_tests {
         assert!(!clears_visit_operation(Some("payment")));
         assert!(!clears_visit_operation(Some("localPrivacy")));
         assert!(!clears_visit_operation(Some("device")));
+    }
+
+    #[test]
+    fn provenance_enforces_script_tool_and_automation_without_trusting_body_flags() {
+        assert!(!session_enforces_visit(false, "personal", false));
+        assert!(!session_enforces_visit(false, "temporary", false));
+        assert!(!session_enforces_visit(false, "incognito", false));
+        assert!(!session_enforces_visit(false, "custom", false));
+        assert!(session_enforces_visit(false, "script", false));
+        assert!(session_enforces_visit(true, "personal", false));
+        assert!(session_enforces_visit(true, "custom", false));
+        // Stripping or tampering `&visit=` on an identity-gated callback MUST fail closed.
+        assert!(session_enforces_visit(false, "personal", true));
+
+        let empty_headers = HeaderMap::new();
+        assert!(!request_enforces_visit(
+            false,
+            &empty_headers,
+            &json!({"interactive": true}),
+            false
+        ));
+        assert!(request_enforces_visit(
+            true,
+            &empty_headers,
+            &json!({"interactive": true}),
+            false
+        ));
+        assert!(request_enforces_visit(
+            false,
+            &empty_headers,
+            &json!({"pairedReader": {"pair": "1"}, "interactive": true}),
+            false
+        ));
+        let mut auto_headers = HeaderMap::new();
+        auto_headers.insert("x-hotel-automation", HeaderValue::from_static("1"));
+        assert!(request_enforces_visit(
+            false,
+            &auto_headers,
+            &json!({"interactive": true}),
+            false
+        ));
+        assert!(request_enforces_visit(
+            false,
+            &empty_headers,
+            &json!({"interactive": true}),
+            true
+        ));
     }
 }

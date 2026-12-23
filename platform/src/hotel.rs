@@ -694,9 +694,11 @@ async fn api(
          "preset": "personal",
          "cloudAllowed": if cloud_privacy { json!(["cloudPrivacyRead"]) } else { json!([]) },
      });
+     let mut visit_active = false;
      if let Some(op) = v["visit"].as_str()
          && let Some(st) = s.visits.status(op, uid, product)
      {
+         visit_active = true;
          if let Some(preset) = st.get("preset") {
              login_choices["preset"] = preset.clone();
          }
@@ -707,7 +709,16 @@ async fn api(
      } else if let Some(exp) = v["visitExpires"].as_u64().or_else(|| v["privacySession"]["expires"].as_u64()) {
          login_choices["expires"] = json!(exp);
      }
-     json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":login_choices,"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL})
+     let mut me_out = json!({"legalSequence":if !setup_only && v["interactive"]==true {legal::sequence(&t,uid).await?}else{0},"setupOnly":setup_only,"loginChoices":login_choices,"id":uid,"name":actor.get::<_,String>(1),"favorites":actor.get::<_,Vec<Uuid>>(5),"revision":actor.get::<_,i64>(4),"product":product,"instance":s.instance,"version":VERSION,"channel":CHANNEL});
+     if v["interactive"] == true {
+         if visit_active {
+             me_out["visitActive"] = json!(true);
+         }
+         if s.visits.is_configured() {
+             me_out["visitConfigured"] = json!(true);
+         }
+     }
+     me_out
  },
  "legalRights"=>legal::rights::handle(&t,uid,operator,data,v["authenticated"].as_u64()).await?,
  "legalEditor"|"legalDraft"|"legalPublish"|"legalRead"|"legalAccept"|"legalChoice"|"legalWithdraw"=>{
@@ -1588,6 +1599,9 @@ async fn run_with_sync(
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }
         if cmd == "sealed" {
+            if data["sealed"]["command"] == "vaultDelete" {
+                s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
+            }
             value = secure::run(
                 t,
                 (s.instance, &s.volume),
