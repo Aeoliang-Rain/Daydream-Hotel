@@ -28,6 +28,7 @@ pub(super) struct Screen {
     provider: bool,
     cloud: bool,
     preset: String,
+    script_enforced: bool,
     cloud_allowed: std::collections::BTreeSet<String>,
     factor: factor::Stage,
     closed: bool,
@@ -83,6 +84,8 @@ struct Credentials {
     #[serde(rename = "cloudPrivacy")]
     cloud: Option<bool>,
     preset: Option<String>,
+    #[serde(rename = "scriptEnforced")]
+    script_enforced: Option<bool>,
     #[serde(rename = "cloudAllowed")]
     cloud_allowed: Option<Vec<String>>,
 }
@@ -453,6 +456,7 @@ pub(super) async fn handle(
     if path == PROVIDER {
         ui.reset = None;
         ui.cloud = false;
+        ui.script_enforced = false;
         ui.provider = true;
         ui.factor = factor::Stage::default();
         ui.csrf = None;
@@ -569,12 +573,14 @@ pub(super) async fn handle(
     ui.manage = input.manage.unwrap_or(false);
     ui.cloud_allowed.clear();
     ui.preset = "personal".to_owned();
+    ui.script_enforced = false;
     if !ui.manage && let Some((_, product, _)) = l.request.as_ref() {
         let preset = input.preset.as_deref().unwrap_or("personal");
         if !visit::valid_preset(preset) {
             return Err(deny());
         }
         ui.preset = preset.to_owned();
+        ui.script_enforced = preset == "script" || input.script_enforced == Some(true);
         if let Some(items) = input.cloud_allowed.as_deref() {
             ui.cloud_allowed = visit::validate_cloud_allowed(product, items).map_err(|_| deny())?;
         }

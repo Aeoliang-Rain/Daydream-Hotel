@@ -744,6 +744,8 @@ async function runSuite() {
     product = "traveler",
     preset = "personal",
     cloudAllowed = [],
+    scriptEnforced = false,
+    providerFallback = false,
     native = false,
     loginTool = undefined,
     email = "alice@example.test",
@@ -796,31 +798,79 @@ async function runSuite() {
     });
     assert.equal(getAuthRes.status, 200, `identity GET authorize failed: ${getAuthRes.status}`);
 
-    const submitPayload = {
-      email,
-      password: "valid-password",
-      pow: "test-proof",
-      preset,
-      cloudAllowed,
-    };
-    if (cloudAllowed.includes("cloudPrivacyRead")) submitPayload.cloudPrivacy = true;
-    const postAuthRes = await rawHttp({
-      port: identityPort,
-      path: "/auth/v1/oidc/authorize",
-      method: "POST",
-      headers: {
-        host: identityHost,
-        origin: identityOrigin,
-        cookie: idCookie,
-        "x-hotel-identity": "1",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(submitPayload),
-    });
-    assert.equal(postAuthRes.status, 202, `identity POST authorize failed: ${postAuthRes.text}`);
-    const privacyCookie = cookiePair(postAuthRes.headers["set-cookie"], "__Host-ddh-privacy-");
-    assert(privacyCookie, "missing privacy browser cookie from identity");
-    const cbUrl = new URL(postAuthRes.json().callback);
+    let cbUrl;
+    let privacyCookie;
+    if (providerFallback) {
+      // Simulate user clicking "其他验证方式" (`POST /auth/v1/hotel/provider`) and completing
+      // upstream Rauthy OIDC auth directly through `identity.rs::forward()`.
+      const switchRes = await rawHttp({
+        port: identityPort,
+        path: "/auth/v1/hotel/provider",
+        method: "POST",
+        headers: {
+          host: identityHost,
+          origin: identityOrigin,
+          cookie: idCookie,
+          "x-hotel-identity": "1",
+        },
+      });
+      assert.equal(switchRes.status, 200, `hotel/provider switch failed: ${switchRes.text}`);
+      assert.equal(switchRes.json().result, "provider");
+      const provGet = await rawHttp({
+        port: identityPort,
+        path: authUrl.pathname + authUrl.search,
+        method: "GET",
+        headers: { host: identityHost, cookie: idCookie },
+      });
+      assert.equal(provGet.status, 200, `provider GET authorize failed: ${provGet.status}`);
+      const provPost = await rawHttp({
+        port: identityPort,
+        path: "/auth/v1/oidc/authorize",
+        method: "POST",
+        headers: {
+          host: identityHost,
+          origin: identityOrigin,
+          cookie: idCookie,
+          "x-csrf-token": antiForgery,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email, password: "valid-password", pow: "test-proof" }),
+      });
+      assert.equal(
+        provPost.status,
+        202,
+        `provider POST authorize failed: ${provPost.status} ${provPost.text}`,
+      );
+      assert(provPost.headers.location, "provider fallback must redirect to client callback");
+      cbUrl = new URL(provPost.headers.location);
+    } else {
+      const submitPayload = {
+        email,
+        password: "valid-password",
+        pow: "test-proof",
+        preset,
+        cloudAllowed,
+      };
+      if (scriptEnforced) submitPayload.scriptEnforced = true;
+      if (cloudAllowed.includes("cloudPrivacyRead")) submitPayload.cloudPrivacy = true;
+      const postAuthRes = await rawHttp({
+        port: identityPort,
+        path: "/auth/v1/oidc/authorize",
+        method: "POST",
+        headers: {
+          host: identityHost,
+          origin: identityOrigin,
+          cookie: idCookie,
+          "x-hotel-identity": "1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(submitPayload),
+      });
+      assert.equal(postAuthRes.status, 202, `identity POST authorize failed: ${postAuthRes.text}`);
+      privacyCookie = cookiePair(postAuthRes.headers["set-cookie"], "__Host-ddh-privacy-");
+      assert(privacyCookie, "missing privacy browser cookie from identity");
+      cbUrl = new URL(postAuthRes.json().callback);
+    }
     if (dropIdentityReceipt) {
       const handle = pendingCookie.split("=")[1];
       const retireRes = await rawHttp({
@@ -852,7 +902,9 @@ async function runSuite() {
     const privacyGuard = cbRes.headers["x-hotel-privacy"];
     if (native && !dropIdentityReceipt) {
       assert(visitGuard, "native login with identity visit receipt must return x-hotel-visit");
-      assert(privacyGuard, "native login with identity must return x-hotel-privacy");
+      if (!providerFallback) {
+        assert(privacyGuard, "native login with identity must return x-hotel-privacy");
+      }
     }
 
     const state = { ctxToken: undefined };
@@ -930,7 +982,17 @@ async function runSuite() {
       assert.equal(checkRes.state, "completed");
     }
 
-    return { me, visitGuard, privacyGuard, rpc, revokeOnManage };
+    async function logout() {
+      const res = await rawHttp({
+        port: clientPort,
+        path: "/client/logout",
+        method: "POST",
+        headers: baseHeaders(false),
+      });
+      assert.ok([200, 204].includes(res.status), `logout failed: ${res.status} ${res.text}`);
+    }
+
+    return { me, visitGuard, privacyGuard, rpc, revokeOnManage, logout };
   }
 
   // Helpers to prepare fresh state for each traveler action so we prove real execution (200 OK).
@@ -1108,6 +1170,7 @@ async function runSuite() {
       403,
     );
     assert.equal(forgedPair.error, "LOGIN_PERMISSION_DENIED");
+    await s.logout();
   }
   console.log(
     "R1 Phase 1a OK: personal preset (Web + Native, cloudAllowed=[]) succeeds on delete, fileDelete, records kvDelete, network, notifications send, dreamInvoke, callFunction(payment)",
@@ -1135,6 +1198,7 @@ async function runSuite() {
     });
     const inv = await s.rpc("check", dreamInvokePayload());
     assert.equal(inv.result.allowed, true);
+    await s.logout();
   }
   console.log(
     "R1 Phase 1b OK: temporary, incognito, and human custom presets succeed without false 403",
@@ -1181,6 +1245,7 @@ async function runSuite() {
       { extraHeaders: { "x-hotel-automation": "1" } },
     );
     assert.equal(deniedAuto.error, "LOGIN_PERMISSION_DENIED");
+    await st.logout();
   }
   console.log(
     "R1 Phase 1c OK: Studio personal preset (Web + Native, cloudAllowed=[]) succeeds on publish & studioData activate",
@@ -1312,6 +1377,7 @@ async function runSuite() {
         "LOGIN_PERMISSION_DENIED",
       );
     }
+    await sc.logout();
   }
 
   // Native `script` with all 4 traveler permissions granted -> succeeds WITH headers,
@@ -1441,6 +1507,7 @@ async function runSuite() {
       ).error,
       "LOGIN_PERMISSION_DENIED",
     );
+    await scGranted.logout();
   }
   console.log(
     "R1 Phase 2a OK: Traveler script preset fail-closed, selective grant, stripped headers, forged interactive:true, and /_ddh/manage revocation verified",
@@ -1575,9 +1642,238 @@ async function runSuite() {
       ).error,
       "LOGIN_PERMISSION_DENIED",
     );
+    await stDenied.logout();
+    await stGranted.logout();
   }
   console.log(
     "R1 Phase 2b OK: Studio script preset fail-closed, studioPublish grant, stripped headers, and /_ddh/manage revocation verified",
+  );
+
+  // =========================================================================
+  // PHASE 2c: `script` + checkbox customization (`access.js` submits
+  //           `preset: "custom", scriptEnforced: true`) MUST keep unchecked
+  //           capabilities fail-closed AND enforce `/_ddh/manage` revocation!
+  // =========================================================================
+  {
+    const scCustom = await loginViaClient({
+      product: "traveler",
+      preset: "custom",
+      scriptEnforced: true,
+      cloudAllowed: ["payment"],
+      native: true,
+    });
+    assert.equal(scCustom.me.loginChoices.preset, "custom");
+    assert.deepEqual(scCustom.me.loginChoices.cloudAllowed, ["payment"]);
+
+    // Granted `payment` succeeds WITH native headers
+    const paySel1 = await preparePayment(scCustom);
+    assert.equal(
+      (
+        await scCustom.rpc("callFunction", {
+          ...payCtx,
+          ...connTarget,
+          source: "main",
+          ...paySel1,
+        })
+      ).billing.cost,
+      10,
+    );
+    // Stripped native headers fail closed even on granted `payment`
+    const paySel2 = await preparePayment(scCustom);
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "callFunction",
+          { ...payCtx, ...connTarget, source: "main", ...paySel2, interactive: true },
+          403,
+          { stripNativeHeaders: true },
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    // All unchecked high-risk ops MUST fail closed (`403 LOGIN_PERMISSION_DENIED`)!
+    const ck = `scc-${uuid()}`;
+    const cr = await writeSdk4Key(scCustom, ck);
+    const cf = await uploadSdk4File(scCustom);
+    const ckv = `scckv-${uuid()}`;
+    const ckvRev = await setKvKey(scCustom, ckv);
+    const cNet = await scCustom.rpc("network", {
+      ...weatherCtx,
+      service: "forecast",
+      provider: "developer",
+      op: "status",
+    });
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "delete",
+          { ...sdk4Ctx, key: ck, revision: cr, request: uuid(), interactive: true },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "fileDelete",
+          { ...sdk4Ctx, id: cf, request: uuid(), interactive: true },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "records",
+          {
+            ...payCtx,
+            resource: "invoice",
+            interactive: true,
+            operation: {
+              kind: "commit",
+              request: uuid(),
+              actions: [{ kind: "kvDelete", key: ckv, revision: ckvRev }],
+            },
+          },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "network",
+          {
+            ...weatherCtx,
+            service: "forecast",
+            provider: "developer",
+            op: "acquire",
+            approval: cNet.approval,
+            interactive: true,
+          },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "notifications",
+          {
+            ...reminderCtx,
+            op: "send",
+            kind: "instant",
+            category: "timer",
+            request: uuid(),
+            interactive: true,
+          },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await scCustom.rpc("check", { ...dreamInvokePayload(), interactive: true }, 403)).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    // Revoking `payment` on `/_ddh/manage/{id}` MUST turn `payment` into `403 LOGIN_PERMISSION_DENIED`!
+    await scCustom.revokeOnManage("payment");
+    assert.equal(
+      (
+        await scCustom.rpc(
+          "callFunction",
+          { ...payCtx, ...connTarget, source: "main", ...paySel2, interactive: true },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+
+    // Studio `script` + checkbox customization (`preset: "custom", scriptEnforced: true`)
+    const stCustom = await loginViaClient({
+      product: "studio",
+      preset: "custom",
+      scriptEnforced: true,
+      cloudAllowed: ["studioPublish"],
+      native: true,
+    });
+    const digC1 = await stageStudioEdition();
+    await stCustom.rpc("publish", {
+      dream: studioDream,
+      digest: digC1,
+      base: currentStudioDigest,
+      policy: "compatible",
+    });
+    currentStudioDigest = digC1;
+    await stCustom.revokeOnManage("studioPublish");
+    const digC2 = await stageStudioEdition();
+    assert.equal(
+      (
+        await stCustom.rpc(
+          "publish",
+          {
+            dream: studioDream,
+            digest: digC2,
+            base: currentStudioDigest,
+            policy: "compatible",
+            interactive: true,
+          },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    await scCustom.logout();
+    await stCustom.logout();
+  }
+  console.log(
+    "R1 Phase 2c OK: script + checkbox customization (preset=custom, scriptEnforced=true) keeps unchecked caps fail-closed and enforces /_ddh/manage revocation",
+  );
+
+  // =========================================================================
+  // PHASE 2d: Human `custom` (`scriptEnforced: false`) with pre-granted `payment`:
+  //           explicitly revoking `payment` on `/_ddh/manage` MUST stay denied (403)!
+  // =========================================================================
+  {
+    const hc = await loginViaClient({
+      product: "traveler",
+      preset: "custom",
+      scriptEnforced: false,
+      cloudAllowed: ["payment"],
+      native: false,
+    });
+    const paySelBefore = await preparePayment(hc);
+    assert.equal(
+      (
+        await hc.rpc("callFunction", {
+          ...payCtx,
+          ...connTarget,
+          source: "main",
+          ...paySelBefore,
+        })
+      ).billing.cost,
+      10,
+    );
+    await hc.revokeOnManage("payment");
+    const paySelAfter = await preparePayment(hc);
+    assert.equal(
+      (
+        await hc.rpc(
+          "callFunction",
+          { ...payCtx, ...connTarget, source: "main", ...paySelAfter, interactive: true },
+          403,
+        )
+      ).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    await hc.logout();
+  }
+  console.log(
+    "R1 Phase 2d OK: Human custom pre-granted payment stays denied (403) after /_ddh/manage revocation",
   );
 
   // =========================================================================
@@ -1649,6 +1945,7 @@ async function runSuite() {
         "LOGIN_PERMISSION_DENIED",
       );
     }
+    await toolSession.logout();
   }
   console.log(
     "R1 Phase 3 OK: Native x-hotel-login-tool bound session fails closed even under personal preset, stripped headers, and forged interactive:true",
@@ -1788,9 +2085,106 @@ async function runSuite() {
     });
     assert.equal(missingProvRes.status, 403);
     assert.equal((await missingProvRes.json()).error, "LOGIN_PERMISSION_DENIED");
+    await tr.logout();
+    await st.logout();
+    await trHuman.logout();
   }
   console.log(
     "R1 Phase 4 OK: Dropped identity receipt, tampered x-hotel-visit, and omitted provenance all fail closed (403 LOGIN_PERMISSION_DENIED)",
+  );
+
+  // =========================================================================
+  // PHASE 5: `POST /auth/v1/hotel/provider` fallback (and `IDENTITY_UI=provider` path
+  //          via `identity.rs::forward()`): ordinary interactive human MUST succeed,
+  //          while tool-bound and dropped `/private/finish` STILL fail closed (403)!
+  // =========================================================================
+  {
+    for (const native of [false, true]) {
+      const pf = await loginViaClient({
+        product: "traveler",
+        providerFallback: true,
+        native,
+      });
+      assert.equal(pf.me.loginChoices.preset, "personal");
+      const pk = `pf-${uuid()}`;
+      const pr = await writeSdk4Key(pf, pk);
+      await pf.rpc("delete", { ...sdk4Ctx, key: pk, revision: pr, request: uuid() });
+      const pkv = `pfkv-${uuid()}`;
+      const pkvRev = await setKvKey(pf, pkv);
+      await pf.rpc("records", {
+        ...payCtx,
+        resource: "invoice",
+        operation: {
+          kind: "commit",
+          request: uuid(),
+          actions: [{ kind: "kvDelete", key: pkv, revision: pkvRev }],
+        },
+      });
+      assert.equal((await pf.rpc("check", dreamInvokePayload())).result.allowed, true);
+      const pfPay = await preparePayment(pf);
+      assert.equal(
+        (
+          await pf.rpc("callFunction", {
+            ...payCtx,
+            ...connTarget,
+            source: "main",
+            ...pfPay,
+          })
+        ).billing.cost,
+        10,
+      );
+      await pf.logout();
+    }
+
+    const stPf = await loginViaClient({
+      product: "studio",
+      providerFallback: true,
+      native: false,
+    });
+    const digPf = await stageStudioEdition();
+    await stPf.rpc("publish", {
+      dream: studioDream,
+      digest: digPf,
+      base: currentStudioDigest,
+      policy: "compatible",
+    });
+    currentStudioDigest = digPf;
+
+    // Provider fallback with native `x-hotel-login-tool` MUST still fail closed!
+    const pfToolProof = randomBytes(32).toString("base64url");
+    const pfTool = await loginViaClient({
+      product: "traveler",
+      providerFallback: true,
+      native: true,
+      loginTool: {
+        pair: uuid(),
+        name: "Provider Fallback Agent",
+        commitment: createHash("sha256").update(pfToolProof).digest("base64url"),
+      },
+    });
+    assert.equal(
+      (await pfTool.rpc("check", { ...dreamInvokePayload(), interactive: true }, 403)).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+
+    // Provider fallback with dropped `/private/finish` receipt MUST still fail closed!
+    const pfDrop = await loginViaClient({
+      product: "traveler",
+      providerFallback: true,
+      native: true,
+      dropIdentityReceipt: true,
+    });
+    assert.equal(pfDrop.visitGuard, undefined);
+    assert.equal(
+      (await pfDrop.rpc("check", { ...dreamInvokePayload(), interactive: true }, 403)).error,
+      "LOGIN_PERMISSION_DENIED",
+    );
+    await stPf.logout();
+    await pfTool.logout();
+    await pfDrop.logout();
+  }
+  console.log(
+    "R1 Phase 5 OK: hotel/provider fallback succeeds for ordinary human (Traveler + Studio) while tool-bound & dropped receipt fail closed",
   );
   console.log("R1 ALL PRESET & PROVENANCE E2E CHECKS PASSED!");
 }

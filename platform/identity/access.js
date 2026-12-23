@@ -22,8 +22,10 @@ let passwordless = false;
 let view = "login";
 let visit;
 let selectedPreset = "personal";
+let scriptEnforced = false;
 function resetCloudChoices() {
   selectedPreset = "personal";
+  scriptEnforced = false;
   for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
     r.checked = r.value === "personal";
   }
@@ -42,6 +44,11 @@ for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
   r.addEventListener("change", () => {
     if (!r.checked) return;
     selectedPreset = r.value;
+    if (selectedPreset === "script") {
+      scriptEnforced = true;
+    } else if (selectedPreset !== "custom") {
+      scriptEnforced = false;
+    }
     if (selectedPreset !== "custom") {
       // High-risk cloud permissions are never pre-checked by any preset.
       byId("cloudPrivacy").checked = false;
@@ -485,6 +492,7 @@ document.querySelector("form").addEventListener("submit", async (e) => {
           const allowed = selectedCloudAllowed();
           data.preset = selectedPreset;
           data.cloudAllowed = allowed;
+          if (scriptEnforced || selectedPreset === "script") data.scriptEnforced = true;
           if (allowed.includes("cloudPrivacyRead")) data.cloudPrivacy = true;
         }
         if (passwordless) data.passwordless = true;

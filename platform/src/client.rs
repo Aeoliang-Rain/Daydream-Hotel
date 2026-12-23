@@ -1045,7 +1045,9 @@ async fn callback(
     let preset = me["loginChoices"]["preset"].as_str().unwrap_or("personal");
     let visit_active = me["visitActive"] == true || has_active_visit(&me["loginChoices"]);
     let visit_unverified = pending.gated && me["visitConfigured"] == true && !visit_active;
-    session.visit_enforced = session_enforces_visit(session.tool_bound, preset, visit_unverified);
+    let server_enforced = me["visitEnforced"] == true;
+    session.visit_enforced =
+        session_enforces_visit(session.tool_bound, preset, visit_unverified || server_enforced);
     if !visit_active {
         session.operation = None;
         session.native_guard = None;

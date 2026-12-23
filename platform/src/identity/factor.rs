@@ -183,10 +183,21 @@ pub(super) fn complete(
         } else {
             "personal"
         };
-        let receipt = if ui.cloud && ui.cloud_allowed.len() == 1 && preset == "personal" {
+        let receipt = if !ui.script_enforced
+            && ui.cloud
+            && ui.cloud_allowed.len() == 1
+            && preset == "personal"
+        {
             visit::receipt_for(key, &operation, l.tool.as_ref())
         } else {
-            visit::receipt_v2(key, &operation, l.tool.as_ref(), preset, &ui.cloud_allowed)
+            visit::receipt_v2_enforced(
+                key,
+                &operation,
+                l.tool.as_ref(),
+                preset,
+                &ui.cloud_allowed,
+                ui.script_enforced,
+            )
         };
         *l.verified.lock().unwrap() = Some(receipt);
         approval::complete(g, l, &operation, &mut response)?;

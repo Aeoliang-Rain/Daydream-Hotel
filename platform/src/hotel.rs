@@ -695,10 +695,12 @@ async fn api(
          "cloudAllowed": if cloud_privacy { json!(["cloudPrivacyRead"]) } else { json!([]) },
      });
      let mut visit_active = false;
+     let mut visit_enforced = false;
      if let Some(op) = v["visit"].as_str()
          && let Some(st) = s.visits.status(op, uid, product)
      {
          visit_active = true;
+         visit_enforced = s.visits.is_enforced(op, uid, product);
          if let Some(preset) = st.get("preset") {
              login_choices["preset"] = preset.clone();
          }
@@ -713,6 +715,9 @@ async fn api(
      if v["interactive"] == true {
          if visit_active {
              me_out["visitActive"] = json!(true);
+         }
+         if visit_enforced {
+             me_out["visitEnforced"] = json!(true);
          }
          if s.visits.is_configured() {
              me_out["visitConfigured"] = json!(true);

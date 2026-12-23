@@ -464,10 +464,40 @@ async fn forward(
         let u = public
             .join(v.to_str().map_err(|_| deny())?)
             .map_err(|_| deny())?;
-        if !((u.origin() == public.origin() && target(u.path()))
-            || u.as_str().split('?').next() == Some(l.callback.as_str()))
-        {
+        let is_callback = u.as_str().split('?').next() == Some(l.callback.as_str());
+        if !((u.origin() == public.origin() && target(u.path())) || is_callback) {
             return Err(deny());
+        }
+        if is_callback
+            && u.fragment().is_none()
+            && l.expires > now()
+            && let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key)
+        {
+            let params: Vec<_> = u.query_pairs().collect();
+            let codes: Vec<_> = params.iter().filter(|(k, _)| k == "code").collect();
+            let states: Vec<_> = params.iter().filter(|(k, _)| k == "state").collect();
+            let expected_state = allowed_url(&g, &l.authorize).ok().and_then(|auth| {
+                auth.query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+            });
+            if codes.len() == 1
+                && !codes[0].1.is_empty()
+                && states.len() == 1
+                && expected_state.as_deref() == Some(states[0].1.as_ref())
+            {
+                let operation = visit::operation(*instance, product, nonce, &codes[0].1);
+                let mut verified = l.verified.lock().unwrap();
+                if verified.is_none() {
+                    *verified = Some(visit::receipt_v2(
+                        key,
+                        &operation,
+                        l.tool.as_ref(),
+                        "personal",
+                        &std::collections::BTreeSet::new(),
+                    ));
+                }
+            }
         }
         out = out.header(header::LOCATION, u.as_str());
     }

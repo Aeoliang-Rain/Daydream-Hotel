@@ -164,12 +164,38 @@ pub(crate) fn receipt_v2(
         format!("v2.{issued}.{binding}.{preset}.{perms_b64}.{mac}")
     }
 }
+pub(crate) fn receipt_v2_enforced(
+    key: &hmac::Key,
+    op: &str,
+    tool: Option<&LoginTool>,
+    preset: &str,
+    cloud_allowed: &BTreeSet<String>,
+    script_enforced: bool,
+) -> String {
+    if !script_enforced || preset == "script" {
+        return receipt_v2(key, op, tool, preset, cloud_allowed);
+    }
+    let issued = clock();
+    let binding = tool.map(LoginTool::digest).unwrap_or_default();
+    let perms = cloud_allowed.iter().cloned().collect::<Vec<_>>().join(",");
+    let perms_b64 = URL_SAFE_NO_PAD.encode(perms.as_bytes());
+    let message = format!("ddh.visit/3.{issued}.{op}.{binding}.{preset}.1.{perms}");
+    let tag = hmac::sign(key, message.as_bytes());
+    let mac = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    if binding.is_empty() {
+        format!("v3.{issued}.{preset}.1.{perms_b64}.{mac}")
+    } else {
+        format!("v3.{issued}.{binding}.{preset}.1.{perms_b64}.{mac}")
+    }
+}
 struct Choice {
     tool: Option<String>,
     uid: Uuid,
     product: String,
     preset: Option<String>,
+    enforced: bool,
     cloud_allowed: BTreeSet<String>,
+    cloud_revoked: BTreeSet<String>,
     expires: u64,
     spent_until: u64,
     enabled: bool,
@@ -232,13 +258,24 @@ impl Ledger {
             Some(op) => self.redeem_locked(&mut table, v, uid, product, op, false, time),
             None => v["visitReceipt"].is_null(),
         };
-        let ledger_requires_enforcement = op.is_some_and(|op| {
-            table.get(op).is_some_and(|entry| {
-                entry.uid == uid
-                    && entry.product == product
-                    && (entry.preset.as_deref() == Some("script") || entry.tool.is_some())
+        let (ledger_requires_enforcement, explicitly_revoked) = op
+            .and_then(|op| {
+                table
+                    .get(op)
+                    .filter(|entry| entry.uid == uid && entry.product == product)
+                    .map(|entry| {
+                        (
+                            entry.enforced
+                                || entry.preset.as_deref() == Some("script")
+                                || entry.tool.is_some(),
+                            entry.cloud_revoked.contains(capability),
+                        )
+                    })
             })
-        });
+            .unwrap_or((false, false));
+        if explicitly_revoked {
+            return Err(Fault(403, "LOGIN_PERMISSION_DENIED"));
+        }
         let enforced = has_paired_reader
             || explicit_enforced == Some(true)
             || ledger_requires_enforcement
@@ -304,8 +341,46 @@ impl Ledger {
         let Some(key) = &self.key else {
             return false;
         };
-        let (issued, tool, preset, cloud_allowed, message, mac) =
-            if let Some(rest) = value.strip_prefix("v2.") {
+        let (issued, tool, preset, enforced, cloud_allowed, message, mac) =
+            if let Some(rest) = value.strip_prefix("v3.") {
+                let parts: Vec<&str> = rest.split('.').collect();
+                let (issued, tool, preset, flag, perms_b64, mac) = match parts.as_slice() {
+                    [issued, preset, flag, perms_b64, mac] => {
+                        (*issued, None, *preset, *flag, *perms_b64, *mac)
+                    }
+                    [issued, binding, preset, flag, perms_b64, mac]
+                        if binding.len() == 43 && product == "traveler" =>
+                    {
+                        (*issued, Some((*binding).to_owned()), *preset, *flag, *perms_b64, *mac)
+                    }
+                    _ => return false,
+                };
+                if !valid_preset(preset) || !matches!(flag, "0" | "1") {
+                    return false;
+                }
+                let Ok(perms_bytes) = URL_SAFE_NO_PAD.decode(perms_b64) else {
+                    return false;
+                };
+                let Ok(perms_str) = std::str::from_utf8(&perms_bytes) else {
+                    return false;
+                };
+                let parsed: Vec<String> = if perms_str.is_empty() {
+                    Vec::new()
+                } else {
+                    perms_str.split(',').map(str::to_owned).collect()
+                };
+                let Ok(allowed) = validate_cloud_allowed(product, &parsed) else {
+                    return false;
+                };
+                let perms = allowed.iter().cloned().collect::<Vec<_>>().join(",");
+                if perms != perms_str {
+                    return false;
+                }
+                let binding = tool.as_deref().unwrap_or_default();
+                let msg = format!("ddh.visit/3.{issued}.{op}.{binding}.{preset}.{flag}.{perms}");
+                let enforced = flag == "1" || preset == "script" || tool.is_some();
+                (issued, tool, Some(preset.to_owned()), enforced, allowed, msg, mac)
+            } else if let Some(rest) = value.strip_prefix("v2.") {
                 let parts: Vec<&str> = rest.split('.').collect();
                 let (issued, tool, preset, perms_b64, mac) = match parts.as_slice() {
                     [issued, preset, perms_b64, mac] => {
@@ -341,7 +416,8 @@ impl Ledger {
                 }
                 let binding = tool.as_deref().unwrap_or_default();
                 let msg = format!("ddh.visit/2.{issued}.{op}.{binding}.{preset}.{perms}");
-                (issued, tool, Some(preset.to_owned()), allowed, msg, mac)
+                let enforced = preset == "script" || tool.is_some();
+                (issued, tool, Some(preset.to_owned()), enforced, allowed, msg, mac)
             } else {
                 let Some((issued, mac)) = value.split_once('.') else {
                     return false;
@@ -359,7 +435,8 @@ impl Ledger {
                 };
                 let mut allowed = BTreeSet::new();
                 allowed.insert("cloudPrivacyRead".to_owned());
-                (issued, tool, None, allowed, msg, mac)
+                let enforced = tool.is_some();
+                (issued, tool, None, enforced, allowed, msg, mac)
             };
         let (Ok(issued), Ok(tag)) = (issued.parse::<u64>(), URL_SAFE_NO_PAD.decode(mac)) else {
             return false;
@@ -386,7 +463,9 @@ impl Ledger {
                 uid,
                 product: product.to_owned(),
                 preset,
+                enforced,
                 cloud_allowed,
+                cloud_revoked: BTreeSet::new(),
                 expires: expires.min(time + 3600000),
                 spent_until: issued + 120001,
                 enabled: true,
@@ -450,6 +529,19 @@ impl Ledger {
         }
         Some(out)
     }
+    pub(crate) fn is_enforced(&self, op: &str, uid: Uuid, product: &str) -> bool {
+        let Ok(table) = self.choices.lock() else {
+            return false;
+        };
+        table.get(op).is_some_and(|entry| {
+            entry.uid == uid
+                && entry.product == product
+                && entry.expires > clock()
+                && (entry.enforced
+                    || entry.preset.as_deref() == Some("script")
+                    || entry.tool.is_some())
+        })
+    }
     pub(crate) fn revoke_one(&self, op: &str, uid: Uuid, product: &str, cap: &str) -> bool {
         let Ok(mut table) = self.choices.lock() else {
             return false;
@@ -464,7 +556,11 @@ impl Ledger {
         {
             return false;
         }
-        entry.cloud_allowed.remove(cap)
+        let removed = entry.cloud_allowed.remove(cap);
+        if is_cloud_capability(cap) && cap != "cloudPrivacyRead" {
+            entry.cloud_revoked.insert(cap.to_owned());
+        }
+        removed
     }
     pub(crate) fn revoke_all(&self, op: &str, uid: Uuid, product: &str) -> bool {
         let Ok(mut table) = self.choices.lock() else {
@@ -475,6 +571,11 @@ impl Ledger {
         };
         if entry.uid != uid || entry.product != product || entry.expires <= clock() {
             return false;
+        }
+        for cap in entry.cloud_allowed.iter() {
+            if cap != "cloudPrivacyRead" {
+                entry.cloud_revoked.insert(cap.clone());
+            }
         }
         entry.enabled = false;
         entry.cloud_allowed.clear();
@@ -844,5 +945,98 @@ mod tests {
                 .require_permission(&tool_bypass, actor, "traveler", "payment", false)
                 .is_err()
         );
+
+        // `script` customized via checkbox -> `preset == "custom"` with `script_enforced == true`
+        // produces a v3 HMAC receipt that stays fail-closed on unchecked capabilities, rejects
+        // flag/version tampering, reports `is_enforced() == true`, and enforces `/_ddh/manage` revoke!
+        let op_sc_custom = operation(hotel, "traveler", "sc-custom", "sc2");
+        let signed_sc_custom =
+            receipt_v2_enforced(&key, &op_sc_custom, None, "custom", &only_pay, true);
+        assert!(signed_sc_custom.starts_with("v3."));
+        // Tampering flag `1` -> `0` or downgrading `v3.` -> `v2.` MUST fail HMAC verification!
+        let tampered_flag = signed_sc_custom.replacen(".custom.1.", ".custom.0.", 1);
+        let init_tampered_flag = json!({
+            "visit": op_sc_custom,
+            "visitExpires": now() + 60,
+            "visitReceipt": tampered_flag,
+            "data": {}
+        });
+        assert!(!ledger.cloud(&init_tampered_flag, actor, "traveler", false));
+        assert!(ledger.status(&op_sc_custom, actor, "traveler").is_none());
+        let init_sc_custom = json!({
+            "visit": op_sc_custom,
+            "visitExpires": now() + 60,
+            "visitReceipt": signed_sc_custom,
+            "data": {}
+        });
+        assert!(!ledger.cloud(&init_sc_custom, actor, "traveler", false));
+        assert!(ledger.is_enforced(&op_sc_custom, actor, "traveler"));
+        let sc_custom_call = json!({
+            "fromClientProxy": true,
+            "visitRequired": true,
+            "visitEnforced": false,
+            "visit": op_sc_custom,
+            "data": {"interactive": true}
+        });
+        assert!(
+            ledger
+                .require_permission(&sc_custom_call, actor, "traveler", "payment", false)
+                .is_ok()
+        );
+        for denied in ["destructiveDelete", "outboundSend", "crossDreamDelegation"] {
+            assert!(
+                ledger
+                    .require_permission(&sc_custom_call, actor, "traveler", denied, false)
+                    .is_err(),
+                "script-derived custom must still deny unchecked {denied}"
+            );
+        }
+        assert!(ledger.revoke_one(&op_sc_custom, actor, "traveler", "payment"));
+        assert!(
+            ledger
+                .require_permission(&sc_custom_call, actor, "traveler", "payment", false)
+                .is_err(),
+            "revoked payment on script-derived custom must stay denied"
+        );
+
+        // Human `custom` session (`enforced == false`) with `payment` pre-granted:
+        // explicitly revoking `payment` (via `revoke_one` or `revoke_all`) MUST keep `payment`
+        // denied instead of falling open!
+        for use_revoke_all in [false, true] {
+            let op_hc = operation(hotel, "traveler", "human-custom", if use_revoke_all { "hc2" } else { "hc1" });
+            let signed_hc = receipt_v2_enforced(&key, &op_hc, None, "custom", &only_pay, false);
+            assert!(signed_hc.starts_with("v2."));
+            let init_hc = json!({
+                "visit": op_hc,
+                "visitExpires": now() + 60,
+                "visitReceipt": signed_hc,
+                "data": {}
+            });
+            assert!(!ledger.cloud(&init_hc, actor, "traveler", false));
+            assert!(!ledger.is_enforced(&op_hc, actor, "traveler"));
+            let call_hc = json!({
+                "fromClientProxy": true,
+                "visitRequired": true,
+                "visitEnforced": false,
+                "visit": op_hc,
+                "data": {}
+            });
+            assert!(
+                ledger
+                    .require_permission(&call_hc, actor, "traveler", "payment", false)
+                    .is_ok()
+            );
+            if use_revoke_all {
+                assert!(ledger.revoke_all(&op_hc, actor, "traveler"));
+            } else {
+                assert!(ledger.revoke_one(&op_hc, actor, "traveler", "payment"));
+            }
+            assert!(
+                ledger
+                    .require_permission(&call_hc, actor, "traveler", "payment", false)
+                    .is_err(),
+                "revoked payment on human custom (all={use_revoke_all}) must stay denied"
+            );
+        }
     }
 }
