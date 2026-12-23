@@ -1085,6 +1085,135 @@ mod isolated_modal {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
+    const BRAND_EMBLEM_SVG: &str = concat!(
+        "<svg class=\"emblem\" width=\"32\" height=\"32\" viewBox=\"0 0 256 256\" aria-hidden=\"true\">",
+        "<defs>",
+        "<linearGradient id=\"ddhSq\" x1=\".15\" y1=\".01\" x2=\".75\" y2=\".95\">",
+        "<stop offset=\"0\" stop-color=\"#4A599D\"/><stop offset=\".5\" stop-color=\"#222E61\"/><stop offset=\"1\" stop-color=\"#141C40\"/>",
+        "</linearGradient>",
+        "<linearGradient id=\"ddhOc\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
+        "<stop offset=\"0\" stop-color=\"#99E5FE\"/><stop offset=\".5\" stop-color=\"#A1C3FF\"/><stop offset=\"1\" stop-color=\"#BDACFF\"/>",
+        "</linearGradient>",
+        "<linearGradient id=\"ddhFn\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
+        "<stop offset=\"0\" stop-color=\"#C9F2FF\"/><stop offset=\"1\" stop-color=\"#7BA3EC\"/>",
+        "</linearGradient>",
+        "</defs>",
+        "<rect width=\"256\" height=\"256\" rx=\"60\" fill=\"url(#ddhSq)\"/>",
+        "<g transform=\"translate(9 14) scale(.88)\">",
+        "<path fill=\"url(#ddhOc)\" fill-rule=\"evenodd\" d=\"M24 156C22 114 69 90 120 102C155 111 181 114 191 82C170 82 149 72 145 46C165 48 185 48 197 66C204 42 226 35 242 32C242 62 224 76 209 82C209 146 174 188 116 198C75 204 26 191 24 156ZM36 162C58 182 113 183 161 152C133 181 68 201 36 162ZM66 139a6 6 0 1 0 12 0a6 6 0 1 0-12 0Z\"/>",
+        "<path fill=\"url(#ddhFn)\" fill-rule=\"evenodd\" d=\"M98 161C116 162 135 197 138 221C111 217 88 196 88 177Q88 160 98 161Z\"/>",
+        "<path fill=\"#FFE4A7\" fill-rule=\"evenodd\" d=\"M27 111C32 84 51 61 75 54Q82 52 77 60C56 68 40 86 27 111Z\"/>",
+        "<g transform=\"translate(108 49) scale(1.167)\"><path fill=\"#FFDA89\" fill-rule=\"evenodd\" d=\"M0-24C3-7 7-3 23 0C7 3 3 7 0 24C-3 7-7 3-23 0C-7-3-3-7 0-24Z\"/></g>",
+        "<circle cx=\"48\" cy=\"48\" r=\"4.4\" fill=\"#FFDA89\"/>",
+        "</g></svg>"
+    );
+
+    const ICON_SHIELD: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"m7.2 10.2 1.9 1.9 3.7-4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+    const ICON_RETENTION: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"14\" height=\"12\" rx=\"2.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M7 8.5h6M7 11.5h4\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>";
+    const ICON_SDK: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"3\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/></svg>";
+    const ICON_WARN: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 3.2 17.2 16a1 1 0 0 1-.87 1.5H3.67A1 1 0 0 1 2.8 16L10 3.2Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"M10 7.8v4.2M10 14.4h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
+    const ICON_CLOCK: &str = "<svg width=\"15\" height=\"15\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 6v4.2l2.8 1.6\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+    const ICON_INFO: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 9v4.2M10 6.5h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
+    const ICON_KEY: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"M10 7.2v3.6M10 13.3h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
+
+    const MODAL_CSS: &str = concat!(
+        ":root{color-scheme:light dark;",
+        "--ddh-canvas:#f5f8ff;--ddh-surface:#ffffff;--ddh-tint:#e4edff;",
+        "--ddh-text:#1d3358;--ddh-muted:#425976;--ddh-line:#d7e2f3;--ddh-stroke:#697f9e;",
+        "--ddh-primary:#37598d;--ddh-hover:#294875;--ddh-pressed:#193760;--ddh-on-primary:#ffffff;",
+        "--ddh-focus:#234b93;--ddh-link:#234f9a;--ddh-success:#176747;--ddh-warning:#875009;",
+        "--ddh-danger:#aa283d;--ddh-on-danger:#ffffff;--ddh-danger-bg:#fdf2f4;--ddh-danger-bg-hover:#f9e3e7;--ddh-danger-line:#e4b5be;",
+        "--ddh-preset-line:#b4c8e8;--ddh-shadow-card:0 0 2px rgb(29 51 88 / 0.12),0 14px 28px rgb(29 51 88 / 0.14);}",
+        "@media (prefers-color-scheme:dark){:root{",
+        "--ddh-canvas:#151935;--ddh-surface:#202747;--ddh-tint:#2a3356;",
+        "--ddh-text:#faf6ff;--ddh-muted:#c7cfe9;--ddh-line:#394365;--ddh-stroke:#97a6c9;",
+        "--ddh-primary:#ffdca2;--ddh-hover:#ffe9c7;--ddh-pressed:#ffc571;--ddh-on-primary:#1b203c;",
+        "--ddh-focus:#a8daff;--ddh-link:#a8d9ff;--ddh-success:#8ae4bc;--ddh-warning:#ffda87;",
+        "--ddh-danger:#ffa7b7;--ddh-on-danger:#1b203c;--ddh-danger-bg:#32233b;--ddh-danger-bg-hover:#3e2a47;--ddh-danger-line:#6b435a;",
+        "--ddh-preset-line:#566389;--ddh-shadow-card:0 0 2px rgb(0 0 0 / 0.34),0 14px 28px rgb(0 0 0 / 0.44);}}",
+        "*{box-sizing:border-box;}",
+        "body{margin:0;min-height:100dvh;padding:20px 16px;display:grid;place-items:center;",
+        "background:linear-gradient(150deg,var(--ddh-canvas) 0%,var(--ddh-tint) 100%);",
+        "color:var(--ddh-text);font:400 14px/1.5 \"Segoe UI Variable Text\",\"Segoe UI\",\"Microsoft YaHei UI\",\"Noto Sans SC\",sans-serif;}",
+        "main.card{width:min(660px,100%);background:var(--ddh-surface);border:1px solid var(--ddh-line);",
+        "border-radius:16px;box-shadow:var(--ddh-shadow-card);padding:20px 22px;display:flex;flex-direction:column;gap:14px;min-width:0;}",
+        ".head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--ddh-line);}",
+        ".brand{display:flex;align-items:center;gap:12px;min-width:0;}",
+        ".emblem{width:32px;height:32px;flex:none;border-radius:8px;}",
+        ".eyebrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;font-size:12px;font-weight:600;color:var(--ddh-muted);}",
+        ".trust-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--ddh-tint);color:var(--ddh-primary);border:1px solid var(--ddh-line);font-size:11.5px;line-height:16px;font-weight:600;}",
+        "h1{font-size:20px;line-height:1.3;font-weight:600;margin:0;color:var(--ddh-text);}",
+        ".preset-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ddh-muted);font-weight:500;padding-top:2px;}",
+        ".badge{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;font-size:12.5px;line-height:18px;font-weight:600;}",
+        ".badge-preset{background:var(--ddh-tint);color:var(--ddh-primary);border:1px solid var(--ddh-preset-line);}",
+        ".context-card{border-radius:12px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);padding:12px 16px;display:flex;flex-direction:column;gap:10px;}",
+        ".cloud-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--ddh-muted);padding-bottom:10px;border-bottom:1px solid var(--ddh-line);}",
+        ".cloud-strip svg{color:var(--ddh-primary);flex:none;}",
+        ".cloud-val{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;background:var(--ddh-surface);border:1px solid var(--ddh-line);color:var(--ddh-text);font-size:12.5px;font-weight:600;}",
+        ".cloud-val.has-risk{background:var(--ddh-danger-bg);border-color:var(--ddh-danger-line);color:var(--ddh-danger);}",
+        ".summary{display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere;}",
+        ".sum-lead{margin:0;font-size:13.5px;font-weight:600;color:var(--ddh-text);line-height:1.45;}",
+        ".sum-line{margin:0;font-size:12.5px;color:var(--ddh-muted);line-height:1.5;}",
+        "form{display:flex;flex-direction:column;gap:10px;margin:0;}",
+        ".group{border-radius:12px;border:1px solid var(--ddh-line);background:var(--ddh-surface);overflow:hidden;}",
+        ".group-head{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;background:var(--ddh-canvas);border-bottom:1px solid var(--ddh-line);}",
+        ".group-head svg{color:var(--ddh-primary);flex:none;margin-top:1px;}",
+        ".group-head h2{margin:0;font-size:14px;line-height:20px;font-weight:600;color:var(--ddh-text);}",
+        ".group-sub{margin:2px 0 0;font-size:12px;line-height:1.4;color:var(--ddh-muted);}",
+        ".group-body{padding:10px 14px 12px;}",
+        ".group-danger{border-color:var(--ddh-danger-line);}",
+        ".group-danger .group-head{background:var(--ddh-danger-bg);border-bottom-color:var(--ddh-danger-line);}",
+        ".group-danger .group-head svg,.group-danger .group-head h2{color:var(--ddh-danger);}",
+        ".group-danger .group-sub{color:var(--ddh-muted);}",
+        ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}",
+        ".stack{display:flex;flex-direction:column;gap:8px;}",
+        ".row{display:flex;align-items:center;gap:10px;min-height:38px;padding:7px 10px;border-radius:8px;border:1px solid var(--ddh-line);background:var(--ddh-canvas);color:var(--ddh-text);font-size:13.5px;font-weight:500;line-height:1.35;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease;}",
+        ".row:hover{background:var(--ddh-surface);border-color:var(--ddh-stroke);}",
+        ".row:has(input:checked){background:var(--ddh-tint);border-color:var(--ddh-primary);font-weight:600;}",
+        ".row.warn:has(input:checked){background:var(--ddh-danger-bg);border-color:var(--ddh-danger);font-weight:600;}",
+        ".row:has(input:focus-visible){outline:2px solid var(--ddh-focus);outline-offset:2px;}",
+        ".row:has(input:disabled){opacity:0.48;cursor:not-allowed;background:var(--ddh-canvas);border-color:var(--ddh-line);}",
+        ".row input[type=\"checkbox\"]{appearance:none;-webkit-appearance:none;flex:none;width:18px;height:18px;margin:0;padding:0;border-radius:4px;border:1.5px solid var(--ddh-stroke);background:var(--ddh-surface);display:inline-grid;place-items:center;cursor:inherit;transition:background-color 120ms ease,border-color 120ms ease;}",
+        ".row input[type=\"checkbox\"]:focus-visible{outline:none;}",
+        ".row input[type=\"checkbox\"]::after{content:\"\";width:5px;height:9px;border-right:2px solid transparent;border-bottom:2px solid transparent;transform:translateY(-1px) rotate(42deg);}",
+        ".row input[type=\"checkbox\"]:checked{background:var(--ddh-primary);border-color:var(--ddh-primary);}",
+        ".row input[type=\"checkbox\"]:checked::after{border-right-color:var(--ddh-on-primary);border-bottom-color:var(--ddh-on-primary);}",
+        ".row.warn input[type=\"checkbox\"]:checked{background:var(--ddh-danger);border-color:var(--ddh-danger);}",
+        ".row.warn input[type=\"checkbox\"]:checked::after{border-right-color:var(--ddh-on-danger);border-bottom-color:var(--ddh-on-danger);}",
+        ".row-text{display:flex;flex-direction:column;gap:2px;min-width:0;}",
+        ".row-meta{font-size:12px;font-weight:400;color:var(--ddh-muted);line-height:1.4;}",
+        ".empty-note{margin:0;display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:var(--ddh-canvas);color:var(--ddh-muted);font-size:13px;}",
+        ".empty-note svg{color:var(--ddh-success);flex:none;}",
+        ".hint-strip{margin:0;display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border-radius:8px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);font-size:12.5px;line-height:1.5;color:var(--ddh-muted);}",
+        ".hint-strip svg{color:var(--ddh-primary);flex:none;margin-top:2px;}",
+        ".actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:16px;margin-top:4px;border-top:1px solid var(--ddh-line);}",
+        ".countdown-pill{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);color:var(--ddh-muted);font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;}",
+        ".countdown-pill svg{flex:none;}",
+        ".countdown-pill.urgent{background:var(--ddh-danger-bg);border-color:var(--ddh-danger-line);color:var(--ddh-danger);}",
+        ".btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto;}",
+        "button{font:600 14px/1.25 inherit;min-height:40px;padding:8px 18px;border-radius:8px;cursor:pointer;border:1px solid transparent;transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;}",
+        "button:focus-visible{outline:3px solid var(--ddh-focus);outline-offset:2px;}",
+        "button:disabled{opacity:0.48;cursor:not-allowed;}",
+        ".btn-secondary{background:var(--ddh-surface);border-color:var(--ddh-stroke);color:var(--ddh-text);}",
+        ".btn-secondary:hover:not(:disabled){background:var(--ddh-tint);border-color:var(--ddh-primary);}",
+        ".btn-danger-outline{background:var(--ddh-danger-bg);border-color:var(--ddh-danger);color:var(--ddh-danger);}",
+        ".btn-danger-outline:hover:not(:disabled){background:var(--ddh-danger-bg-hover);}",
+        ".btn-primary{background:var(--ddh-primary);color:var(--ddh-on-primary);}",
+        ".btn-primary:hover:not(:disabled){background:var(--ddh-hover);}",
+        ".btn-primary:active:not(:disabled){background:var(--ddh-pressed);}",
+        "@media (pointer:coarse){.row,button{min-height:44px;}}",
+        "@media (max-width:540px){body{padding:12px;}main.card{padding:18px 16px;}.grid{grid-template-columns:1fr;}.actions{flex-direction:column;align-items:stretch;}.btns{margin-left:0;flex-direction:column;}.btns button{width:100%;}.countdown-pill{justify-content:center;}}",
+        "@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;}}",
+        "@media (forced-colors:active){:root{",
+        "--ddh-canvas:Canvas;--ddh-surface:Canvas;--ddh-tint:Canvas;--ddh-text:CanvasText;--ddh-muted:CanvasText;",
+        "--ddh-line:CanvasText;--ddh-stroke:CanvasText;--ddh-primary:Highlight;--ddh-hover:Highlight;--ddh-pressed:Highlight;",
+        "--ddh-on-primary:HighlightText;--ddh-focus:Highlight;--ddh-link:LinkText;--ddh-success:CanvasText;--ddh-warning:CanvasText;",
+        "--ddh-danger:CanvasText;--ddh-on-danger:HighlightText;--ddh-danger-bg:Canvas;--ddh-danger-bg-hover:Canvas;--ddh-danger-line:CanvasText;",
+        "--ddh-preset-line:CanvasText;--ddh-shadow-card:none;}",
+        ".row input[type=\"checkbox\"]{appearance:auto;-webkit-appearance:auto;}",
+        "button{border:1px solid ButtonText;}.btn-primary{background:Highlight;color:HighlightText;border-color:Highlight;}}"
+    );
+
     fn html_escape(input: &str) -> String {
         input
             .replace('&', "&amp;")
@@ -1094,13 +1223,46 @@ mod isolated_modal {
             .replace('\'', "&#39;")
     }
 
+    fn format_summary_html(summary: &str) -> String {
+        let mut out = String::new();
+        for (idx, line) in summary
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .enumerate()
+        {
+            let cls = if idx == 0 { "sum-lead" } else { "sum-line" };
+            out.push_str(&format!("<p class=\"{cls}\">{}</p>", html_escape(line)));
+        }
+        if out.is_empty() {
+            out.push_str("<p class=\"sum-line\">白日梦酒店</p>");
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    fn render_done_html(message: &str, nonce: &str) -> String {
+        format!(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"referrer\" content=\"strict-origin\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"light dark\">\
+<title>白日梦酒店</title>\
+<style>{MODAL_CSS}main.done-card{{width:min(420px,100%);text-align:center;align-items:center;padding:28px 24px;}}p.done-msg{{margin:0;font-size:15px;font-weight:600;color:var(--ddh-text);}}</style>\
+</head><body><main class=\"card done-card\">{BRAND_EMBLEM_SVG}<p class=\"done-msg\">{}</p>\
+<script nonce=\"{nonce}\">window.close();</script></main></body></html>",
+            html_escape(message)
+        )
+    }
+
     pub(super) fn render_html(
         req: &LocalLoginRequest,
         action_path: &str,
         csrf: &str,
         nonce: &str,
     ) -> String {
-        let cloud_text = if req.cloud_allowed.is_empty() {
+        let cloud_has_risk = !req.cloud_allowed.is_empty();
+        let cloud_text = if !cloud_has_risk {
             "无（仅普通登录）".to_owned()
         } else {
             req.cloud_allowed
@@ -1108,6 +1270,11 @@ mod isolated_modal {
                 .map(|p| p.label_zh())
                 .collect::<Vec<_>>()
                 .join("、")
+        };
+        let cloud_cls = if cloud_has_risk {
+            "cloud-val has-risk"
+        } else {
+            "cloud-val"
         };
         let retention_items = [
             ("rememberAccount", "记住账号", req.retention.remember_account),
@@ -1157,41 +1324,45 @@ mod isolated_modal {
             "localAllowed": req.local_allowed,
         }))
         .unwrap_or_else(|_| "{}".into());
+        let summary_html = format_summary_html(&req.summary);
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"referrer\" content=\"strict-origin\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+<meta name=\"color-scheme\" content=\"light dark\">\
 <title>白日梦酒店 · 本次登录的本机权限确认</title>\
-<style>\
-:root{{color-scheme:light dark;font-family:\"Segoe UI\",\"Noto Sans SC\",sans-serif;}}\
-body{{margin:0;padding:18px;background:Canvas;color:CanvasText;line-height:1.5;}}\
-main{{max-width:620px;margin:0 auto;}}\
-h1{{font-size:18px;margin:0 0 8px;}}\
-pre.summary{{white-space:pre-wrap;font-family:inherit;background:Field;border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:0 0 12px;}}\
-.badge{{display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid GrayText;font-weight:600;}}\
-fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:10px 0;}}\
-legend{{font-weight:600;padding:0 6px;}}\
-.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;}}\
-.row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
-.row:has(input:disabled){{opacity:0.55;cursor:not-allowed;}}\
-.actions{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
-.btns{{display:flex;gap:10px;}}\
-button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
-@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important;}}}}\
-</style></head><body><main>\
-<h1>本次登录的本机权限确认（第二段隔离确认）</h1>\
-<p>当前预设：<span id=\"presetBadge\" class=\"badge\" aria-live=\"polite\">{preset_name}</span>　·　第一段云端已确认（只读）：<strong>{}</strong></p>\
-<pre class=\"summary\">{}</pre>\
+<style>{MODAL_CSS}</style></head><body><main class=\"card\">\
+<header class=\"head\">\
+<div class=\"brand\">{BRAND_EMBLEM_SVG}<div>\
+<div class=\"eyebrow\"><span>白日梦酒店</span><span class=\"trust-pill\">第二段本机确认</span></div>\
+<h1>本次登录的本机权限确认</h1>\
+</div></div>\
+<div class=\"preset-wrap\">当前预设：<span id=\"presetBadge\" class=\"badge badge-preset\" aria-live=\"polite\">{preset_name}</span></div>\
+</header>\
+<section class=\"context-card\" aria-label=\"本次登录摘要\">\
+<div class=\"cloud-strip\">{ICON_SHIELD}<span>第一段云端已确认（只读）</span><strong class=\"{cloud_cls}\">{}</strong></div>\
+<div class=\"summary\" role=\"note\">{summary_html}</div>\
+</section>\
 <form method=\"post\" action=\"{action_path}\" id=\"f\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-<fieldset><legend>账号保留方式（修改任一项将切换为自定义）</legend><div class=\"grid\">{retention_html}</div></fieldset>\
-<fieldset><legend>普通本机 SDK 能力（仅脚本预设默认开启）</legend><div class=\"grid\">{normal_html}</div></fieldset>\
-<fieldset><legend>高风险本机权限（所有预设默认关闭）</legend><div class=\"grid\">{high_html}</div></fieldset>\
-<p id=\"hint\" aria-live=\"polite\">登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。按 Esc 取消登录。</p>\
+<section class=\"group\" role=\"group\" aria-labelledby=\"g-ret\">\
+<div class=\"group-head\">{ICON_RETENTION}<div><h2 id=\"g-ret\">账号保留方式</h2><p class=\"group-sub\">修改任一项将自动切换为自定义</p></div></div>\
+<div class=\"group-body\"><div class=\"grid\">{retention_html}</div></div>\
+</section>\
+<section class=\"group\" role=\"group\" aria-labelledby=\"g-sdk\">\
+<div class=\"group-head\">{ICON_SDK}<div><h2 id=\"g-sdk\">普通本机 SDK 能力</h2><p class=\"group-sub\">仅脚本预设默认开启，其余预设默认关闭</p></div></div>\
+<div class=\"group-body\"><div class=\"grid\">{normal_html}</div></div>\
+</section>\
+<section class=\"group group-danger\" role=\"group\" aria-labelledby=\"g-high\">\
+<div class=\"group-head\">{ICON_WARN}<div><h2 id=\"g-high\">高风险本机权限</h2><p class=\"group-sub\">所有预设默认关闭；开启后将免除对应本机高风险操作的应用内询问，请仅在确有必要时勾选</p></div></div>\
+<div class=\"group-body\"><div class=\"grid\">{high_html}</div></div>\
+</section>\
+<p id=\"hint\" class=\"hint-strip\" aria-live=\"polite\">{ICON_INFO}<span>登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。按 Esc 取消登录。</span></p>\
 <div class=\"actions\">\
-<span id=\"countdown\" class=\"badge\" aria-live=\"off\">剩余 118 秒</span>\
+<span class=\"countdown-pill\" id=\"countdownWrap\">{ICON_CLOCK}<span id=\"countdown\" aria-live=\"off\">剩余 118 秒</span></span>\
 <div class=\"btns\">\
-<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\">取消登录</button>\
-<button type=\"submit\" name=\"action\" value=\"confirm\" id=\"confirmBtn\">确认继续</button>\
+<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\" class=\"btn-secondary\">取消登录</button>\
+<button type=\"submit\" name=\"action\" value=\"confirm\" id=\"confirmBtn\" class=\"btn-primary\">确认继续</button>\
 </div></div></form>\
 <script nonce=\"{nonce}\">const INIT={init_json};const f=document.getElementById('f');const b=document.getElementById('presetBadge');\
 const rem=document.getElementById('ret_rememberAccount');const data=document.getElementById('ret_retainLocalData');\
@@ -1209,11 +1380,10 @@ bg.checked===INIT.retention.backgroundOnline&&keys.checked===INIT.retention.reta
 const samePerm=perms.length===initPerms.length&&perms.every((v,i)=>v===initPerms[i]);\
 b.textContent=(sameRet&&samePerm)?'{preset_name}':'自定义';}}\
 f.addEventListener('change',sync);sync();\
-let sec=118;const cd=document.getElementById('countdown');\
-const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'确认已超时，请重新登录';if(sec===0){{clearInterval(timer);document.getElementById('confirmBtn').disabled=true;}}}},1000);\
+let sec=118;const cd=document.getElementById('countdown');const cw=document.getElementById('countdownWrap');\
+const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'确认已超时，请重新登录';if(sec<=20)cw.classList.add('urgent');if(sec===0){{clearInterval(timer);document.getElementById('confirmBtn').disabled=true;}}}},1000);\
 document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault();document.getElementById('cancelBtn').click();}}}});</script></main></body></html>",
-            html_escape(&cloud_text),
-            html_escape(&req.summary)
+            html_escape(&cloud_text)
         )
     }
 
@@ -1508,8 +1678,11 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
     ) -> String {
         let mut perms_html = String::new();
         if req.active_local.is_empty() {
-            perms_html.push_str("<p>当前没有已开启的本次登录本机预选权限。</p>");
+            perms_html.push_str(&format!(
+                "<p class=\"empty-note\">{ICON_SHIELD}<span>当前没有已开启的本次登录本机预选权限。</span></p>"
+            ));
         } else {
+            perms_html.push_str("<div class=\"grid\">");
             for &perm in &req.active_local {
                 let wire = perm.wire_name();
                 perms_html.push_str(&format!(
@@ -1517,11 +1690,15 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
                     html_escape(perm.label_zh())
                 ));
             }
+            perms_html.push_str("</div>");
         }
         let mut prefs_html = String::new();
         if req.local_preferences.is_empty() {
-            prefs_html.push_str("<p>当前没有记住的本机永久免提醒偏好。</p>");
+            prefs_html.push_str(&format!(
+                "<p class=\"empty-note\">{ICON_SHIELD}<span>当前没有记住的本机永久免提醒偏好。</span></p>"
+            ));
         } else {
+            prefs_html.push_str("<div class=\"stack\">");
             for item in &req.local_preferences {
                 let checked = if req.focus_object.as_deref() == Some(item.object.as_str()) {
                     " checked"
@@ -1530,13 +1707,14 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
                 };
                 let contents = html_escape(&item.contents.join("、"));
                 prefs_html.push_str(&format!(
-                    "<label class=\"row warn\"><input type=\"checkbox\" name=\"forgetObject\" value=\"{}\"{checked}><span>清除永久免提醒：{}（{} · {}）</span></label>\n",
+                    "<label class=\"row warn\"><input type=\"checkbox\" name=\"forgetObject\" value=\"{}\"{checked}><span class=\"row-text\"><span>清除永久免提醒：{}</span><span class=\"row-meta\">{} · {}</span></span></label>\n",
                     html_escape(&item.object),
                     html_escape(&item.label),
                     html_escape(&item.purpose),
                     contents
                 ));
             }
+            prefs_html.push_str("</div>");
         }
         let preset_name = preset_label(req.preset);
         let empty_disabled = if req.active_local.is_empty() && req.local_preferences.is_empty() {
@@ -1544,42 +1722,45 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
         } else {
             ""
         };
+        let summary_html = format_summary_html(&req.summary);
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"referrer\" content=\"strict-origin\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+<meta name=\"color-scheme\" content=\"light dark\">\
 <title>白日梦酒店 · 独立本机权限与隐私管理</title>\
-<style>\
-:root{{color-scheme:light dark;font-family:\"Segoe UI\",\"Noto Sans SC\",sans-serif;}}\
-body{{margin:0;padding:18px;background:Canvas;color:CanvasText;line-height:1.5;}}\
-main{{max-width:620px;margin:0 auto;}}\
-h1{{font-size:18px;margin:0 0 8px;}}\
-pre.summary{{white-space:pre-wrap;font-family:inherit;background:Field;border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:0 0 12px;}}\
-.badge{{display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid GrayText;font-weight:600;}}\
-fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:10px 0;}}\
-legend{{font-weight:600;padding:0 6px;}}\
-.row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
-.actions{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
-.btns{{display:flex;gap:10px;flex-wrap:wrap;}}\
-button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
-</style></head><body><main>\
-<h1>独立本机权限与隐私管理（高一级受信界面）</h1>\
-<p>当前预设：<span class=\"badge\">{preset_name}</span>（仅限本次登录；普通业务前端无权直接修改，按 Esc 关闭）</p>\
-<pre class=\"summary\">{}</pre>\
-<form method=\"post\" action=\"{action_path}\">\
+<style>{MODAL_CSS}</style></head><body><main class=\"card\">\
+<header class=\"head\">\
+<div class=\"brand\">{BRAND_EMBLEM_SVG}<div>\
+<div class=\"eyebrow\"><span>白日梦酒店</span><span class=\"trust-pill\">高一级受信界面</span></div>\
+<h1>独立本机权限与隐私管理</h1>\
+</div></div>\
+<div class=\"preset-wrap\">当前预设：<span id=\"presetBadge\" class=\"badge badge-preset\">{preset_name}</span></div>\
+</header>\
+<section class=\"context-card\" aria-label=\"管理范围说明\">\
+<div class=\"cloud-strip\">{ICON_KEY}<span>仅限本次登录 · 普通业务前端无权直接修改，按 Esc 关闭</span></div>\
+<div class=\"summary\" role=\"note\">{summary_html}</div>\
+</section>\
+<form method=\"post\" action=\"{action_path}\" id=\"f\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-<fieldset><legend>本次登录已开启的本机权限（勾选即立即撤销）</legend>{perms_html}</fieldset>\
-<fieldset><legend>本机永久免提醒偏好（勾选即清除并恢复读取提醒）</legend>{prefs_html}</fieldset>\
+<section class=\"group\" role=\"group\" aria-labelledby=\"g-active\">\
+<div class=\"group-head\">{ICON_SDK}<div><h2 id=\"g-active\">本次登录已开启的本机权限</h2><p class=\"group-sub\">勾选后提交即立即撤销对应本机预选权限</p></div></div>\
+<div class=\"group-body\">{perms_html}</div>\
+</section>\
+<section class=\"group group-danger\" role=\"group\" aria-labelledby=\"g-prefs\">\
+<div class=\"group-head\">{ICON_WARN}<div><h2 id=\"g-prefs\">本机永久免提醒偏好</h2><p class=\"group-sub\">勾选后提交即清除永久免提醒并恢复后续读取提醒</p></div></div>\
+<div class=\"group-body\">{prefs_html}</div>\
+</section>\
 <div class=\"actions\">\
-<span id=\"countdown\" class=\"badge\" aria-live=\"off\">剩余 118 秒</span>\
+<span class=\"countdown-pill\" id=\"countdownWrap\">{ICON_CLOCK}<span id=\"countdown\" aria-live=\"off\">剩余 118 秒</span></span>\
 <div class=\"btns\">\
-<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\">关闭</button>\
-<button type=\"submit\" name=\"action\" value=\"revoke_all_local\" id=\"revokeAllBtn\"{empty_disabled}>一键关闭全部本机预选</button>\
-<button type=\"submit\" name=\"action\" value=\"apply\" id=\"applyBtn\"{empty_disabled}>应用所选撤销</button>\
+<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\" class=\"btn-secondary\">关闭</button>\
+<button type=\"submit\" name=\"action\" value=\"revoke_all_local\" id=\"revokeAllBtn\" class=\"btn-danger-outline\"{empty_disabled}>一键关闭全部本机预选</button>\
+<button type=\"submit\" name=\"action\" value=\"apply\" id=\"applyBtn\" class=\"btn-primary\"{empty_disabled}>应用所选撤销</button>\
 </div></div></form>\
-<script nonce=\"{nonce}\">let sec=118;const cd=document.getElementById('countdown');\
-const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'管理会话已超时';if(sec===0){{clearInterval(timer);document.getElementById('applyBtn').disabled=true;document.getElementById('revokeAllBtn').disabled=true;}}}},1000);\
-document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault();document.getElementById('cancelBtn').click();}}}});</script></main></body></html>",
-            html_escape(&req.summary)
+<script nonce=\"{nonce}\">let sec=118;const cd=document.getElementById('countdown');const cw=document.getElementById('countdownWrap');\
+const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'管理会话已超时';if(sec<=20)cw.classList.add('urgent');if(sec===0){{clearInterval(timer);document.getElementById('applyBtn').disabled=true;document.getElementById('revokeAllBtn').disabled=true;}}}},1000);\
+document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault();document.getElementById('cancelBtn').click();}}}});</script></main></body></html>"
         )
     }
 
@@ -1627,27 +1808,23 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
         }
     }
 
-    #[cfg(windows)]
-    fn write_response(stream: &mut TcpStream, status: &str, nonce: &str, body: &str) {
-        let response = format!(
+    pub(super) fn format_response(status: &str, nonce: &str, body: &str) -> String {
+        format!(
             "HTTP/1.1 {status}\r\n\
 Content-Type: text/html; charset=utf-8\r\n\
 Cache-Control: no-store\r\n\
-Referrer-Policy: no-referrer\r\n\
+Referrer-Policy: strict-origin\r\n\
 X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{body}",
             body.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
+        )
     }
 
-    #[cfg(windows)]
-    fn write_redirect(stream: &mut TcpStream, location: &str) {
-        let response = format!(
+    pub(super) fn format_redirect(location: &str) -> String {
+        format!(
             "HTTP/1.1 303 See Other\r\n\
 Location: {location}\r\n\
 Cache-Control: no-store\r\n\
@@ -1656,7 +1833,19 @@ X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Content-Length: 0\r\n\
 Connection: close\r\n\r\n"
-        );
+        )
+    }
+
+    #[cfg(windows)]
+    fn write_response(stream: &mut TcpStream, status: &str, nonce: &str, body: &str) {
+        let response = format_response(status, nonce, body);
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[cfg(windows)]
+    fn write_redirect(stream: &mut TcpStream, location: &str) {
+        let response = format_redirect(location);
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     }
@@ -1691,7 +1880,7 @@ Connection: close\r\n\r\n"
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
-                "--window-size=680,760",
+                "--window-size=720,820",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={bootstrap_url}"))
@@ -1709,9 +1898,7 @@ Connection: close\r\n\r\n"
             }
         };
         let html = render_html(req, &path, &csrf, &nonce);
-        let done_html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><p>已收到本机确认结果，可关闭窗口。</p><script nonce=\"{nonce}\">window.close();</script>"
-        );
+        let done_html = render_done_html("已收到本机确认结果，可关闭窗口。", &nonce);
         let deadline = Instant::now() + Duration::from_secs(118);
         let mut state = ModalSessionState::default();
         let mut outcome: Option<LocalLoginDecision> = None;
@@ -1801,7 +1988,7 @@ Connection: close\r\n\r\n"
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
-                "--window-size=680,720",
+                "--window-size=720,760",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={bootstrap_url}"))
@@ -1819,9 +2006,7 @@ Connection: close\r\n\r\n"
             }
         };
         let html = render_manage_html(req, &path, &csrf, &nonce);
-        let done_html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><p>已更新本机权限与隐私偏好，可关闭窗口。</p><script nonce=\"{nonce}\">window.close();</script>"
-        );
+        let done_html = render_done_html("已更新本机权限与隐私偏好，可关闭窗口。", &nonce);
         let deadline = Instant::now() + Duration::from_secs(118);
         let mut state = ModalSessionState::default();
         let mut outcome: Option<LocalManageDecision> = None;
@@ -3584,5 +3769,61 @@ mod tests {
         let (preset_p, ret_p) = effective_staged_retention(Some("personal"), strict_binding);
         assert_eq!(preset_p, LoginPreset::Personal);
         assert!(!ret_p.auto_login && !ret_p.background_online);
+    }
+
+    #[test]
+    fn isolated_modal_sends_strict_origin_referrer_policy_and_fluent2_tokens() {
+        let base = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+        let login_html = isolated_modal::render_html(
+            &LocalLoginRequest {
+                summary: "白日梦酒店 · https://hotel.example\n旅者 小梦 · u-1".into(),
+                product: "traveler".into(),
+                preset: base.preset,
+                retention: base.retention,
+                cloud_allowed: BTreeSet::new(),
+                local_allowed: base.local_allowed,
+            },
+            "/_ddh/local-confirm/tok",
+            "csrf-a",
+            "nonce-a",
+        );
+        let manage_html = isolated_modal::render_manage_html(
+            &LocalManageRequest {
+                summary: "白日梦酒店 · 管理测试".into(),
+                preset: LoginPreset::Personal,
+                active_local: BTreeSet::new(),
+                local_preferences: Vec::new(),
+                focus_object: None,
+            },
+            "/_ddh/local-manage/tok",
+            "csrf-b",
+            "nonce-b",
+        );
+        for html in [&login_html, &manage_html] {
+            let (head, _) = html.split_once("</head>").expect("head element");
+            assert_eq!(head.matches("name=\"referrer\"").count(), 1);
+            assert!(head.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
+            // Official Daydream Hotel Fluent 2 Day & Night tokens + a11y media rules.
+            assert!(html.contains("--ddh-primary:#37598d"));
+            assert!(html.contains("--ddh-primary:#ffdca2"));
+            assert!(html.contains("--ddh-canvas:#151935"));
+            assert!(html.contains("forced-colors:active"));
+            assert!(html.contains("prefers-reduced-motion:reduce"));
+            assert!(html.contains("<svg class=\"emblem\""));
+            assert!(!html.contains("autofocus"));
+        }
+
+        let resp = isolated_modal::format_response("200 OK", "nonce-xyz", "<html>ok</html>");
+        assert!(resp.contains("Referrer-Policy: strict-origin\r\n"));
+        assert!(!resp.contains("Referrer-Policy: no-referrer"));
+        assert!(resp.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(resp.contains("X-Frame-Options: DENY\r\n"));
+        assert!(resp.contains("script-src 'nonce-nonce-xyz'"));
+        assert!(resp.contains("form-action 'self'"));
+
+        let redir = isolated_modal::format_redirect("/_ddh/local-confirm/tok");
+        assert!(redir.contains("HTTP/1.1 303 See Other\r\n"));
+        assert!(redir.contains("Location: /_ddh/local-confirm/tok\r\n"));
+        assert!(redir.contains("Referrer-Policy: no-referrer\r\n"));
     }
 }

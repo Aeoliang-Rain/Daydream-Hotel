@@ -5,36 +5,286 @@
 <!-- Chromium sends Origin: null on a no-referrer form POST. Keep the signed
      approval URL private while allowing the server to verify the exact origin. -->
 <meta name="referrer" content="strict-origin">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>{{TITLE}} · 白日梦酒店</title>
 <style>
 @font-face{font-family:Hotel;src:url("/_ddh/privacy-assets/hotel.woff2") format("woff2");font-weight:100 900;font-display:swap}
 *{box-sizing:border-box}
-:root{color-scheme:light dark;--ink:#162844;--second:#465f7c;--line:#cbd8ea;--panel:#fff;--action:#255da2;--wash:#f0f6ff;--sky:#dceaff;--danger:#aa283d}
-@media(prefers-color-scheme:dark){:root{--ink:#f6f9ff;--second:#b8cce8;--line:#40516b;--panel:#162338;--action:#9fc8ff;--wash:#1d2d46;--sky:#0a1426;--danger:#ffa7b7}}
-body{min-height:100dvh;margin:0;padding:20px 14px;display:grid;place-items:center;background:linear-gradient(150deg,var(--wash),var(--sky));font:400 15px/1.55 Hotel,sans-serif;color:var(--ink)}
-header{display:flex;align-items:center;gap:10px;font-weight:650}
-header span{margin-left:auto;font-size:13px;color:var(--second);font-weight:500}
-main{background:var(--panel);width:min(100%,518px);padding:clamp(16px,4vw,32px);border:1px solid var(--line);border-radius:16px;box-shadow:0 14px 40px #12336b17;overflow-wrap:anywhere}
-h1{font-size:25px;line-height:1.25;margin:24px 0 14px}
-p{margin:12px 0}
-dl{padding:16px 18px;border-radius:10px;background:var(--wash);margin:18px 0}
-dt{color:var(--second);font-size:13px}
-dd{margin:2px 0 10px}
-dd:last-child{margin-bottom:0}
-small{color:var(--second);font-size:12px}
-form{display:flex;flex-wrap:wrap;gap:10px}
-button{font:500 14px/1.25 Hotel,sans-serif;min-height:44px;cursor:pointer;padding:9px 12px;flex:1 0 auto;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px}
-button:hover{background:var(--wash);border-color:var(--action)}
-button:focus-visible{outline:3px solid var(--action);outline-offset:2px}
-button.danger{flex-basis:100%;border-color:var(--danger);color:var(--danger)}
-button.danger:hover{background:var(--wash);border-color:var(--danger)}
-button.danger:focus-visible{outline:3px solid var(--danger);outline-offset:2px}
-.cancel{flex-basis:100%;border-color:transparent;color:var(--action)}
-.warn{font-weight:650;color:var(--action)}
-.warn.danger{flex-basis:100%;margin:0;font-size:13px;color:var(--danger)}
-@media(max-width:380px){button{flex-basis:100%}}
+:root{
+  color-scheme:light dark;
+  --ddh-canvas:#f5f8ff;
+  --ddh-surface:#ffffff;
+  --ddh-tint:#e4edff;
+  --ddh-text:#1d3358;
+  --ddh-muted:#425976;
+  --ddh-line:#d7e2f3;
+  --ddh-stroke:#697f9e;
+  --ddh-primary:#37598d;
+  --ddh-hover:#294875;
+  --ddh-pressed:#193760;
+  --ddh-on-primary:#ffffff;
+  --ddh-focus:#234b93;
+  --ddh-link:#234f9a;
+  --ddh-success:#176747;
+  --ddh-warning:#875009;
+  --ddh-danger:#aa283d;
+  --ddh-danger-bg:#fdf2f4;
+  --ddh-danger-bg-hover:#f9e3e7;
+  --ddh-danger-line:#e4b5be;
+  --ddh-shadow-card:0 0 2px rgb(29 51 88 / 0.12),0 14px 28px rgb(29 51 88 / 0.14);
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --ddh-canvas:#151935;
+    --ddh-surface:#202747;
+    --ddh-tint:#2a3356;
+    --ddh-text:#faf6ff;
+    --ddh-muted:#c7cfe9;
+    --ddh-line:#394365;
+    --ddh-stroke:#97a6c9;
+    --ddh-primary:#ffdca2;
+    --ddh-hover:#ffe9c7;
+    --ddh-pressed:#ffc571;
+    --ddh-on-primary:#1b203c;
+    --ddh-focus:#a8daff;
+    --ddh-link:#a8d9ff;
+    --ddh-success:#8ae4bc;
+    --ddh-warning:#ffda87;
+    --ddh-danger:#ffa7b7;
+    --ddh-danger-bg:#32233b;
+    --ddh-danger-bg-hover:#3e2a47;
+    --ddh-danger-line:#6b435a;
+    --ddh-shadow-card:0 0 2px rgb(0 0 0 / 0.34),0 14px 28px rgb(0 0 0 / 0.44);
+  }
+}
+body{
+  min-height:100dvh;
+  margin:0;
+  padding:20px 16px;
+  display:grid;
+  place-items:center;
+  background:linear-gradient(150deg,var(--ddh-canvas) 0%,var(--ddh-tint) 100%);
+  font:400 14px/1.55 Hotel,"Segoe UI","Microsoft YaHei UI",sans-serif;
+  color:var(--ddh-text);
+}
+main{
+  background:var(--ddh-surface);
+  width:min(100%,544px);
+  padding:clamp(20px,4vw,32px);
+  border:1px solid var(--ddh-line);
+  border-radius:16px;
+  box-shadow:var(--ddh-shadow-card);
+  overflow-wrap:anywhere;
+}
+header{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  font-size:16px;
+  font-weight:600;
+  color:var(--ddh-text);
+  padding-bottom:16px;
+  border-bottom:1px solid var(--ddh-line);
+}
+header img{
+  width:32px;
+  height:32px;
+  border-radius:8px;
+  flex:none;
+}
+header span{
+  margin-left:auto;
+  font-size:12px;
+  line-height:16px;
+  font-weight:600;
+  color:var(--ddh-primary);
+  background:var(--ddh-tint);
+  border:1px solid var(--ddh-line);
+  border-radius:999px;
+  padding:4px 10px;
+  white-space:nowrap;
+}
+h1{
+  font-size:22px;
+  line-height:1.3;
+  font-weight:600;
+  margin:20px 0 12px;
+  color:var(--ddh-text);
+}
+h2{
+  font-size:15px;
+  line-height:1.4;
+  font-weight:600;
+  margin:0 0 12px;
+  color:var(--ddh-text);
+}
+p{
+  margin:10px 0;
+  color:var(--ddh-muted);
+}
+strong{
+  color:var(--ddh-text);
+  font-weight:600;
+}
+section{
+  margin:16px 0;
+  padding:16px;
+  border-radius:12px;
+  background:var(--ddh-canvas);
+  border:1px solid var(--ddh-line);
+}
+section p{
+  margin:0 0 10px;
+  font-size:13.5px;
+}
+section p:last-child{
+  margin-bottom:0;
+}
+section form+form{
+  margin-top:10px;
+}
+dl{
+  padding:16px 18px;
+  border-radius:12px;
+  background:var(--ddh-canvas);
+  border:1px solid var(--ddh-line);
+  margin:16px 0;
+}
+dt{
+  color:var(--ddh-muted);
+  font-size:12px;
+  font-weight:600;
+  line-height:1.4;
+}
+dd{
+  margin:3px 0 12px;
+  padding-bottom:12px;
+  border-bottom:1px solid var(--ddh-line);
+  color:var(--ddh-text);
+  font-size:14px;
+}
+dd:last-child{
+  margin-bottom:0;
+  padding-bottom:0;
+  border-bottom:0;
+}
+small{
+  color:var(--ddh-muted);
+  font-size:12px;
+  font-family:ui-monospace,Consolas,monospace;
+  word-break:break-all;
+}
+form{
+  display:flex;
+  flex-wrap:wrap;
+  gap:10px;
+}
+button{
+  font:600 14px/1.25 Hotel,"Segoe UI","Microsoft YaHei UI",sans-serif;
+  min-height:42px;
+  cursor:pointer;
+  padding:9px 14px;
+  flex:1 0 auto;
+  color:var(--ddh-text);
+  background:var(--ddh-surface);
+  border:1px solid var(--ddh-stroke);
+  border-radius:8px;
+  transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;
+}
+button:hover{
+  background:var(--ddh-tint);
+  border-color:var(--ddh-primary);
+}
+button:focus-visible{
+  outline:3px solid var(--ddh-focus);
+  outline-offset:2px;
+}
+button[value="once"]:not(.danger){
+  background:var(--ddh-primary);
+  color:var(--ddh-on-primary);
+  border-color:transparent;
+}
+button[value="once"]:not(.danger):hover{
+  background:var(--ddh-hover);
+  border-color:transparent;
+}
+button[value="once"]:not(.danger):active{
+  background:var(--ddh-pressed);
+}
+button.danger{
+  flex-basis:100%;
+  background:var(--ddh-danger-bg);
+  border-color:var(--ddh-danger);
+  color:var(--ddh-danger);
+}
+button.danger:hover{
+  background:var(--ddh-danger-bg-hover);
+  border-color:var(--ddh-danger);
+}
+button.danger:focus-visible{
+  outline:3px solid var(--ddh-focus);
+  outline-offset:2px;
+}
+.cancel{
+  flex-basis:100%;
+  background:transparent;
+  border-color:transparent;
+  color:var(--ddh-link);
+}
+.cancel:hover{
+  background:var(--ddh-tint);
+  border-color:transparent;
+}
+.warn{
+  padding:10px 12px;
+  border-radius:8px;
+  background:var(--ddh-tint);
+  border:1px solid var(--ddh-line);
+  border-left:3px solid var(--ddh-primary);
+  font-size:13px;
+  font-weight:600;
+  color:var(--ddh-text);
+}
+.warn.danger{
+  flex-basis:100%;
+  margin:2px 0;
+  background:var(--ddh-danger-bg);
+  border:1px solid var(--ddh-danger-line);
+  border-left:3px solid var(--ddh-danger);
+  color:var(--ddh-danger);
+}
+@media(max-width:420px){
+  button{flex-basis:100%}
+  header{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){
+  *{transition:none!important;animation:none!important}
+}
+@media(forced-colors:active){
+  :root{
+    --ddh-canvas:Canvas;
+    --ddh-surface:Canvas;
+    --ddh-tint:Canvas;
+    --ddh-text:CanvasText;
+    --ddh-muted:CanvasText;
+    --ddh-line:CanvasText;
+    --ddh-stroke:CanvasText;
+    --ddh-primary:Highlight;
+    --ddh-hover:Highlight;
+    --ddh-pressed:Highlight;
+    --ddh-on-primary:HighlightText;
+    --ddh-focus:Highlight;
+    --ddh-link:LinkText;
+    --ddh-danger:CanvasText;
+    --ddh-danger-bg:Canvas;
+    --ddh-danger-bg-hover:Canvas;
+    --ddh-danger-line:CanvasText;
+    --ddh-shadow-card:none;
+  }
+  button,.cancel{border:1px solid ButtonText}
+  button[value="once"]:not(.danger){background:Highlight;color:HighlightText;border-color:Highlight}
+}
 </style>
 </head>
 <body>

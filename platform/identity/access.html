@@ -49,20 +49,21 @@
 <fieldset id="presetGroup">
 <legend>本次登录预设</legend>
 <div class="row">
-<label><input type="radio" name="loginPreset" value="personal" checked>个人</label>
-<label><input type="radio" name="loginPreset" value="temporary">临时</label>
-<label><input type="radio" name="loginPreset" value="incognito">无痕</label>
-<label><input type="radio" name="loginPreset" value="script">脚本（含 AI）</label>
-<label><input type="radio" name="loginPreset" value="custom">自定义</label>
+<label><input type="radio" name="loginPreset" value="personal" checked><span>个人</span></label>
+<label><input type="radio" name="loginPreset" value="temporary"><span>临时</span></label>
+<label><input type="radio" name="loginPreset" value="incognito"><span>无痕</span></label>
+<label><input type="radio" name="loginPreset" value="script"><span>脚本（含 AI）</span></label>
+<label><input type="radio" name="loginPreset" value="custom"><span>自定义</span></label>
 </div>
 </fieldset>
 <div id="cloudPerms" class="stack">
-<label for="cloudPrivacy"><input id="cloudPrivacy" type="checkbox" autocomplete="off" aria-describedby="visitScope">允许本次登录跨数据组读取云端隐私数据（高风险）</label>
-<label><input type="checkbox" class="cloud-perm" data-perm="payment" autocomplete="off">允许付费或扣减积分（高风险）</label>
-<label><input type="checkbox" class="cloud-perm" data-perm="destructiveDelete" autocomplete="off">允许不可逆删除（高风险）</label>
-<label><input type="checkbox" class="cloud-perm" data-perm="outboundSend" autocomplete="off">允许代为对外发送（高风险）</label>
-<label><input type="checkbox" class="cloud-perm" data-perm="crossDreamDelegation" autocomplete="off">允许跨梦境委托（高风险）</label>
-<label id="studioPublishRow" hidden><input type="checkbox" class="cloud-perm" data-perm="studioPublish" autocomplete="off">允许构建与发布上架（仅造梦空间 · 高风险）</label>
+<div class="cloud-perms-head"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6.8v3.7M10 13.3h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>高风险云端预允许 · 默认全部关闭</span></div>
+<label for="cloudPrivacy"><input id="cloudPrivacy" type="checkbox" autocomplete="off" aria-describedby="visitScope"><span>允许本次登录跨数据组读取云端隐私数据（高风险）</span></label>
+<label><input type="checkbox" class="cloud-perm" data-perm="payment" autocomplete="off"><span>允许付费或扣减积分（高风险）</span></label>
+<label><input type="checkbox" class="cloud-perm" data-perm="destructiveDelete" autocomplete="off"><span>允许不可逆删除（高风险）</span></label>
+<label><input type="checkbox" class="cloud-perm" data-perm="outboundSend" autocomplete="off"><span>允许代为对外发送（高风险）</span></label>
+<label><input type="checkbox" class="cloud-perm" data-perm="crossDreamDelegation" autocomplete="off"><span>允许跨梦境委托（高风险）</span></label>
+<label id="studioPublishRow" hidden><input type="checkbox" class="cloud-perm" data-perm="studioPublish" autocomplete="off"><span>允许构建与发布上架（仅造梦空间 · 高风险）</span></label>
 </div>
 <p id="visitScope"></p>
 </div>
