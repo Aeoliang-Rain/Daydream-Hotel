@@ -37,6 +37,7 @@ DOCUMENTS = {
 WEB_TEXT = {
     "BUILD",
     "index.html",
+    "notice.json",
     "NOTICE.txt",
     "LICENSE",
     "THIRD-PARTY-NOTICES.txt",
@@ -47,6 +48,10 @@ WEB_TEXT = {
 }
 WEB_ASSET = re.compile(
     r"(?:assets|device)/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.(?:js|wasm|ttf|woff2?|css|svg|png|webp|ico|jpg)"
+    r"|device/snippets/[a-zA-Z0-9_-][a-zA-Z0-9._-]*/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.js"
+)
+WEB_DIR = re.compile(
+    r"(?:assets|device|device/snippets|device/snippets/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)"
 )
 HEX = re.compile("[0-9a-f]{64}")
 LIMIT = 512 * 1024 * 1024
@@ -116,8 +121,10 @@ def extract(path, expected, dest, web):
                 ensure(i < 2048, "too many archive members")
                 name = entry.name.removeprefix("./")
                 if entry.isdir():
+                    dir_name = name[:-1] if name.endswith("/") else name
                     ensure(
-                        name in (".", "") or web and name in ("assets", "device"),
+                        dir_name in (".", "")
+                        or (web and bool(WEB_DIR.fullmatch(dir_name))),
                         "unexpected directory",
                     )
                     continue
@@ -134,7 +141,7 @@ def extract(path, expected, dest, web):
                     0 <= entry.size <= LIMIT and size <= LIMIT, "expanded size exceeded"
                 )
                 target = dest / name
-                target.parent.mkdir(exist_ok=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
                 with tar.extractfile(entry) as item, target.open("xb") as out:
                     for chunk in iter(lambda: item.read(262144), b""):
                         out.write(chunk)
@@ -171,7 +178,7 @@ def tree(root):
         ensure(not p.is_symlink(), "unexpected symlink in deployment")
         if p.is_dir() or p.name == "RECEIPT" and p.parent == root:
             continue
-        key = str(p.relative_to(root))
+        key = p.relative_to(root).as_posix()
         first, name = key.split("/", 1)
         ensure(
             (first == "runtime" or first in PRODUCTS)
