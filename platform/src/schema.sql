@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS event_log(
  n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(),
  actor uuid REFERENCES traveler, action text NOT NULL, detail jsonb NOT NULL
 );
+CREATE INDEX IF NOT EXISTS event_log_action_n ON event_log(action, n DESC);
 CREATE TABLE IF NOT EXISTS grants_v2(
  traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, cap text NOT NULL,
  PRIMARY KEY(traveler_id,dream_id,cap)

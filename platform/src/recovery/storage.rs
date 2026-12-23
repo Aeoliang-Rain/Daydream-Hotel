@@ -13,8 +13,30 @@ fn number(v: &Value, field: &str, fallback: i32) -> Res<i32> {
 }
 
 pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value> {
-    let mut out = files::report(t, disk, v).await?;
-    out["thresholds"] = thresholds(disk).unwrap_or(Value::Null);
+    // Skip files::report()'s redundant visible_attachment/attachment_chunk aggregations
+    // since storage.sql overwrites files/logical/physical/thumbnails/groups immediately.
+    let tables = if v["includeTables"] == false {
+        Value::Null
+    } else {
+        files::table_sizes(t).await?
+    };
+    let (total, warning) = disk.capacity();
+    let status_res = disk.status().await;
+    let available = status_res.is_ok();
+    let free = status_res.ok().flatten();
+    let mut out = json!({
+        "previewCache": files::cache_status().await,
+        "reclamation": reclamation::status(t).await?,
+        "backend": disk.kind(),
+        "sampled": now(),
+        "total": total,
+        "warning": warning,
+        "available": available,
+        "free": free.map(|s| s.0),
+        "reserve": free.map(|s| s.1),
+        "tables": tables,
+        "thresholds": thresholds(disk).unwrap_or(Value::Null),
+    });
     let filter = |s| {
         if v[s].is_null() {
             Ok(None)
@@ -61,13 +83,20 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
         out[key] = value.clone();
     }
     let target = disk.target().ok();
-    let metrics:Value=t.query_one("SELECT jsonb_build_object(
+    let metrics:Value=t.query_one("WITH live_digests AS (
+        SELECT j.digest FROM live_record_size l
+        JOIN LATERAL (
+            SELECT digest FROM journal
+            WHERE traveler_id=l.traveler_id AND dream_id=l.dream_id AND k=l.k
+            ORDER BY change_id DESC LIMIT 1
+        ) j ON j.digest IS NOT NULL
+        UNION
+        SELECT DISTINCT ON (traveler) digest FROM recovery_profile ORDER BY traveler, n DESC
+    )
+    SELECT jsonb_build_object(
         'current', (SELECT coalesce(sum(bytes),0) FROM billed_size),
         'historical',(SELECT coalesce(sum(octet_length(b.payload)),0) FROM record_blob b
-           WHERE NOT EXISTS(SELECT FROM journal j WHERE j.digest=b.digest AND NOT EXISTS(
-                 SELECT FROM journal k WHERE (k.traveler_id,k.dream_id,k.k)=(j.traveler_id,j.dream_id,j.k) AND k.change_id>j.change_id))
-             AND NOT EXISTS(SELECT FROM recovery_profile p WHERE p.digest=b.digest AND NOT EXISTS(
-                 SELECT FROM recovery_profile x WHERE x.traveler=p.traveler AND x.n>p.n))),
+           WHERE NOT EXISTS(SELECT 1 FROM live_digests d WHERE d.digest=b.digest)),
         'staged',(SELECT coalesce(sum(c.bytes),0) FROM attachment_chunk c JOIN attachment a ON a.id=c.file_id WHERE a.committed IS NULL),
         'bytes',pg_database_size(current_database()),'audit',pg_total_relation_size('event_log'),
         'metadata',pg_total_relation_size('checkpoint')+pg_total_relation_size('checkpoint_seal')+
@@ -76,7 +105,7 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
         'source',pg_total_relation_size('build_source'),'packages',pg_total_relation_size('edition'),
         'recent',coalesce((SELECT jsonb_agg(jsonb_build_object('actor',actor,'at',at,'action',action,'detail',detail) ORDER BY n DESC)
            FROM (SELECT n,actor,at,action,detail FROM event_log WHERE action IN ('prunePoints','automaticCleanup','cleanupPaused',
-             'storageRecovered','setStorageThresholds','cleanStorage','resumeCleanup','purgePreview','compactVersions','restore','verifyPoint','checkpoint',
+             'storageRecovered','setStorageThresholds','cleanStorage','resumeCleanup','purgePreview','compactVersions','restore','verifyPoint','verifyPointQueued','cancelVerifyPoint','checkpoint',
              'setRecoveryDelegate','setPointLock','removedChunk','removalDeferred') ORDER BY n DESC LIMIT 30) a),'[]'),
         'pressure',(SELECT jsonb_build_object('phase',phase,'changed',changed,'pending',pending)
            FROM recovery_pressure WHERE destination=$1),

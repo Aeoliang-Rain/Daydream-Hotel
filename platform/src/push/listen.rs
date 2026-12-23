@@ -14,7 +14,7 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
         .clone()
         .try_acquire_owned()
         .map_err(|_| Fault(429, "LISTENER_LIMIT"))?;
-    let first = pending(&s, &session).await?;
+    let first = pending(&s, &session, None).await?;
     let initial = (s, id, session, permit, Some(first));
     let body = stream::unfold(initial, |(site, id, actor, permit, first)| async move {
         let active = || {
@@ -28,9 +28,18 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
         let ready = if let Some(ready) = first {
             ready
         } else {
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            // Event-driven long-poll wake (zero DB connection held on hotel while parked),
+            // raced against local session teardown / pushDevice forget notifications.
+            let local_wake = actor.push_wake.notified();
+            let result = tokio::select! {
+                _ = local_wake => {
+                    active()?;
+                    pending(&site, &actor, None).await.ok()?
+                }
+                res = pending(&site, &actor, Some(15_000)) => res.ok()?,
+            };
             active()?;
-            pending(&site, &actor).await.ok()?
+            result
         };
         active()?;
         let event = if ready {
@@ -47,8 +56,19 @@ pub(super) async fn listen(s: Shared, id: String, session: Session) -> Res<Respo
         .into_response())
 }
 
-async fn pending(s: &Site, actor: &Session) -> Res<bool> {
-    let r = s.rpc(actor, "pushInbox", json!({"op":"wake"})).await?;
+async fn pending(s: &Site, actor: &Session, wait_ms: Option<u64>) -> Res<bool> {
+    let payload = match wait_ms {
+        Some(ms) => json!({"op": "wake", "waitMs": ms}),
+        None => json!({"op": "wake"}),
+    };
+    let timeout = if wait_ms.is_some() {
+        Duration::from_secs(21)
+    } else {
+        Duration::from_secs(12)
+    };
+    let r = s
+        .send_with_timeout(actor, "pushInbox", payload, None, false, timeout)
+        .await?;
     if !r.status().is_success() {
         return Err(Fault(403, "PUSH_DISABLED"));
     }

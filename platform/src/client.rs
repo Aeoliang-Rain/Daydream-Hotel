@@ -36,6 +36,7 @@ struct Session {
     legal_sequence:i64,
     community: Arc<tls_channel::Window>,
     push: Uuid,
+    push_wake: Arc<tokio::sync::Notify>,
     listeners: Arc<tokio::sync::Semaphore>,
     ws_slots: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
@@ -181,6 +182,7 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
     if v["action"] != "forget"
         && let Some(prior) = prior
     {
+        prior.push_wake.notify_waiters();
         let site = s.clone();
         tokio::spawn(async move {
             let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
@@ -381,12 +383,32 @@ impl Site {
         proof: Option<String>,
         interactive: bool,
     ) -> Res<Response> {
+        self.send_with_timeout(
+            session,
+            command,
+            data,
+            proof,
+            interactive,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+    async fn send_with_timeout(
+        &self,
+        session: &Session,
+        command: &str,
+        data: Value,
+        proof: Option<String>,
+        interactive: bool,
+        timeout: Duration,
+    ) -> Res<Response> {
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
            "fromClientProxy":true,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
         let mut res = self
             .http
             .post(format!("{}/v2", self.upstream))
             .header("x-hotel-key", &self.key)
+            .timeout(timeout)
             .json(&payload)
             .send()
             .await?;
@@ -979,6 +1001,7 @@ async fn callback(
         legal_sequence:0,
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
+        push_wake: Arc::new(tokio::sync::Notify::new()),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
@@ -1062,6 +1085,7 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
         }
     }
     if let Some(prior) = prior {
+        prior.push_wake.notify_waiters();
         if s.product=="traveler" {
             let _ = s.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
         }
@@ -1203,6 +1227,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     }
     let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
     still_active()?;
+    if cmd == "pushDevice" && v["data"]["op"] == "forget" && response.status().is_success() {
+        actor.push_wake.notify_waiters();
+    }
     if matches!(cmd, "setLoginPolicy" | "legalPublish") && response.status().is_success() {
         *s.info_cache.lock().await = None;
     }

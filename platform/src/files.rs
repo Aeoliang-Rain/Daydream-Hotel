@@ -265,6 +265,26 @@ static PREVIEWS: std::sync::LazyLock<[PreviewSlot; 16]> =
 
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+static CACHE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+fn set_preview_slot(slot: &mut Option<(Uuid, Vec<u8>)>, next: Option<(Uuid, Vec<u8>)>) -> u64 {
+    let released = if let Some((_, old)) = slot.take() {
+        let len = old.len() as u64;
+        CACHE_BYTES.fetch_sub(len, Ordering::Relaxed);
+        CACHE_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+        len
+    } else {
+        0
+    };
+    if let Some((id, data)) = next {
+        let len = data.len() as u64;
+        *slot = Some((id, data));
+        CACHE_BYTES.fetch_add(len, Ordering::Relaxed);
+        CACHE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    }
+    released
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreviewMode {
@@ -301,24 +321,46 @@ async fn preview_capacity(t: &Transaction<'_>, disk: &Volume) -> Res<PreviewMode
 }
 
 pub async fn cache_status() -> Value {
-    purge_preview(true).await
+    json!({
+        "kind": "memory",
+        "bytes": CACHE_BYTES.load(Ordering::Relaxed),
+        "entries": CACHE_ENTRIES.load(Ordering::Relaxed),
+        "generated": GENERATED.load(Ordering::Relaxed),
+        "hits": HITS.load(Ordering::Relaxed),
+        "maxBytes": PREVIEWS.len() * CHUNK,
+        "released": 0u64,
+    })
 }
 pub async fn purge_preview(dry_run: bool) -> Value {
-    let mut bytes = 0_u64;
-    let mut entries = 0;
+    if dry_run {
+        return cache_status().await;
+    }
+    let mut released = 0_u64;
     for slot in PREVIEWS.iter() {
         let mut item = slot.lock().await;
-        if let Some((_, data)) = item.as_ref() {
-            bytes += data.len() as u64;
-            entries += 1;
-            if !dry_run {
-                *item = None;
-            }
-        }
+        released += set_preview_slot(&mut item, None);
     }
-    json!({"kind":"memory","bytes":bytes,"entries":entries,
-        "generated":GENERATED.load(Ordering::Relaxed),"hits":HITS.load(Ordering::Relaxed),
-        "maxBytes":PREVIEWS.len()*CHUNK,"released":if dry_run {0} else {bytes}})
+    json!({
+        "kind": "memory",
+        "bytes": CACHE_BYTES.load(Ordering::Relaxed),
+        "entries": CACHE_ENTRIES.load(Ordering::Relaxed),
+        "generated": GENERATED.load(Ordering::Relaxed),
+        "hits": HITS.load(Ordering::Relaxed),
+        "maxBytes": PREVIEWS.len() * CHUNK,
+        "released": released,
+    })
+}
+async fn preview_cached(file: Uuid) -> Option<Vec<u8>> {
+    let slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
+        .lock()
+        .await;
+    if let Some((id, data)) = slot.as_ref()
+        && *id == file
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(data.clone());
+    }
+    None
 }
 async fn preview(
     t: &Transaction<'_>,
@@ -328,19 +370,18 @@ async fn preview(
     kind: &str,
     mode: PreviewMode,
 ) -> Res<Vec<u8>> {
-    let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
-        .lock()
-        .await;
-    if let Some((id, data)) = slot.as_ref()
-        && *id == file
-    {
-        HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(data.clone());
+    if let Some(hit) = preview_cached(file).await {
+        return Ok(hit);
     }
+    // Render completely outside the preview slot mutex so slow image decoding
+    // never blocks other files sharing the slot or admin cache purges.
     let bytes = render(disk, chunks, kind, 1280).await?;
     GENERATED.fetch_add(1, Ordering::Relaxed);
     if mode == PreviewMode::Cache && preview_capacity(t, disk).await? == PreviewMode::Cache {
-        *slot = Some((file, bytes.clone()))
+        let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
+            .lock()
+            .await;
+        set_preview_slot(&mut slot, Some((file, bytes.clone())));
     }
     Ok(bytes)
 }
@@ -359,7 +400,19 @@ pub(super) async fn fetch(
         return Err(MISSING);
     }
     let kind: &str = row.get(0);
-    let (part, mode) = match v["variant"].as_str().unwrap_or("original") {
+    let variant = v["variant"].as_str().unwrap_or("original");
+    if variant == "preview" && kind.starts_with("image/")
+        && let Some(bytes) = preview_cached(file).await
+    {
+        return Ok(json!({
+            "data": STANDARD.encode(&bytes),
+            "checksum": row.get::<_, &str>(3),
+            "sha256": digest(&bytes),
+            "kind": "image/jpeg",
+            "bytes": row.get::<_, i32>(1),
+        }));
+    }
+    let (part, mode) = match variant {
         "original" => (index(v)?, None),
         "thumbnail" => (-1, None),
         "preview" if kind.starts_with("image/") => match preview_capacity(t, disk).await? {
@@ -796,6 +849,7 @@ pub async fn table_sizes(t: &Transaction<'_>) -> Res<Value> {
     Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()))
 }
 
+#[allow(dead_code)]
 pub async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res<Value> {
     let user = if v["traveler"].is_null() {
         None

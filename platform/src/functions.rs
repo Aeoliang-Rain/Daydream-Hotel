@@ -3,7 +3,7 @@
 use crate::{Fault, Res, control, device_runtime, digest, history, records};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio_postgres::Transaction;
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
 
 mod connector;

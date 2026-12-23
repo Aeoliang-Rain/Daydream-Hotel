@@ -126,33 +126,105 @@ pub fn trust() -> Option<Vec<u8>> {
         key
     })
 }
+struct VerifiedManifest {
+    rev: String,
+    source: String,
+    version: String,
+    sdk: i32,
+    manifest: Arc<Value>,
+}
+type VerifiedKey = (Uuid, Uuid, String, Vec<u8>);
+const MAX_VERIFIED_MANIFESTS: usize = 128;
+
+fn verified_cache() -> &'static Mutex<std::collections::VecDeque<(VerifiedKey, Arc<VerifiedManifest>)>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::VecDeque<(VerifiedKey, Arc<VerifiedManifest>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_VERIFIED_MANIFESTS)))
+}
+
 pub async fn verify(
-    t: &tokio_postgres::Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     public: Option<&[u8]>,
     instance: Uuid,
     app: Uuid,
     h: &str,
 ) -> Res<Value> {
-    let row=t.query_opt("SELECT e.manifest,e.revision,d.source,e.signature,e.version,e.sdk
-        FROM edition e JOIN dream d ON d.id=e.dream_id JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
-        WHERE e.dream_id=$1 AND e.digest=$2 AND b.status='verified' FOR SHARE OF e,b,d",&[&app,&h]).await?.ok_or(Fault(409,"BUILD_REQUIRED"))?;
+    let pub_key = public.ok_or(Fault(403, "BUILDER_DISABLED"))?;
+    let meta_stmt = t
+        .prepare_cached(
+            "SELECT e.revision,d.source,e.version,e.sdk
+             FROM edition e JOIN dream d ON d.id=e.dream_id
+             JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
+             WHERE e.dream_id=$1 AND e.digest=$2 AND b.status='verified'",
+        )
+        .await?;
+    let meta = t
+        .query_opt(&meta_stmt, &[&app, &h])
+        .await?
+        .ok_or(Fault(409, "BUILD_REQUIRED"))?;
+    let rev: String = meta.get(0);
+    let source: String = meta.get(1);
+    let version: String = meta.get(2);
+    let sdk: i32 = meta.get(3);
+
+    let cache_key = (instance, app, h.to_owned(), pub_key.to_vec());
+    if let Ok(mut cache) = verified_cache().lock()
+        && let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key)
+    {
+        let (k, entry) = cache.remove(pos).unwrap();
+        if entry.rev == rev
+            && entry.source == source
+            && entry.version == version
+            && entry.sdk == sdk
+        {
+            let cloned = entry.manifest.as_ref().clone();
+            cache.push_back((k, entry));
+            return Ok(cloned);
+        }
+    }
+
+    let row_stmt = t
+        .prepare_cached(
+            "SELECT e.manifest,e.signature
+             FROM edition e
+             WHERE e.dream_id=$1 AND e.digest=$2",
+        )
+        .await?;
+    let row = t
+        .query_opt(&row_stmt, &[&app, &h])
+        .await?
+        .ok_or(Fault(409, "BUILD_REQUIRED"))?;
     let m: Value = row.get(0);
-    let rev: String = row.get(1);
-    let source: String = row.get(2);
-    let sig: Option<Vec<u8>> = row.get(3);
+    let sig: Option<Vec<u8>> = row.get(1);
     let bytes = serde_json::to_vec(&m).map_err(|_| invalid())?;
     if program::package_digest(&m)? != h
         || compile(&bytes)? != m
-        || m["version"] != row.get::<_, String>(4)
-        || m["sdk"] != row.get::<_, i32>(5)
+        || m["version"] != version
+        || m["sdk"] != sdk
     {
         return Err(invalid());
     }
     validate(
-        public.ok_or(Fault(403, "BUILDER_DISABLED"))?,
+        pub_key,
         &sig.ok_or(invalid())?,
         &signed_message(&m, instance, app, &rev, &source, h),
     )?;
+    if let Ok(mut cache) = verified_cache().lock() {
+        if cache.len() >= MAX_VERIFIED_MANIFESTS {
+            cache.pop_front();
+        }
+        cache.push_back((
+            cache_key,
+            Arc::new(VerifiedManifest {
+                rev,
+                source,
+                version,
+                sdk,
+                manifest: Arc::new(m.clone()),
+            }),
+        ));
+    }
     Ok(m)
 }
 mod isolated;

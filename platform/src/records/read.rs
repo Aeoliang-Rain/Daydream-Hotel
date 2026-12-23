@@ -136,11 +136,60 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
         }
         return Ok(json!({"count":count}));
     }
-    let sql = format!(
-        "{VISIBLE} SELECT id,owner,member,readers,writers,change_id,grant_version,doc FROM visible ORDER BY id LIMIT {}",
-        PAGE + 1
-    );
-    let rows = t.query(&sql, args).await?;
+    let unfiltered = !q.count
+        && joined.is_none()
+        && s.filter.as_object().is_some_and(|m| m.is_empty());
+    let rows = if unfiltered {
+        // Fast path: push ORDER BY m.id LIMIT (PAGE+1) BEFORE joining record_blob
+        // and computing SHA-256 so large collections only hash the returned page.
+        let sql = format!(
+            "WITH page AS (
+              SELECT m.id,m.owner,m.readers,m.writers,m.grant_version,a.member,j.change_id,j.digest
+              FROM managed_item m
+              JOIN app_member a ON a.dream=m.dream AND a.account=m.owner
+              JOIN LATERAL (
+                SELECT change_id,digest FROM journal WHERE dream_id=m.dream AND traveler_id=m.owner AND k=m.ledger
+                ORDER BY change_id DESC LIMIT 1
+              ) j ON j.digest IS NOT NULL
+              WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
+                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean))
+                AND ($7::uuid IS NULL OR m.id=$7)
+                AND ($8::uuid IS NULL OR m.id>$8)
+              ORDER BY m.id
+              LIMIT {}
+            )
+            SELECT p.id,p.owner,p.member,p.readers,p.writers,p.change_id,p.grant_version,
+              CASE WHEN encode(sha256(b.payload),'hex')=p.digest THEN convert_from(b.payload,'UTF8')::jsonb
+                   WHEN encode(sha256(b.replica),'hex')=p.digest THEN convert_from(b.replica,'UTF8')::jsonb
+                   ELSE NULL END AS doc
+            FROM page p
+            LEFT JOIN record_blob b ON b.digest=p.digest
+            ORDER BY p.id",
+            PAGE + 1
+        );
+        let stmt = t.prepare_cached(&sql).await?;
+        t.query(
+            &stmt,
+            &[
+                &ctx.app,
+                &ctx.db,
+                &s.table,
+                &ctx.actor,
+                &ctx.member,
+                &share,
+                &s.id,
+                &q.after,
+            ],
+        )
+        .await?
+    } else {
+        let sql = format!(
+            "{VISIBLE} SELECT id,owner,member,readers,writers,change_id,grant_version,doc FROM visible ORDER BY id LIMIT {}",
+            PAGE + 1
+        );
+        let stmt = t.prepare_cached(&sql).await?;
+        t.query(&stmt, args).await?
+    };
     let hidden = table.hidden();
     let mut items = Vec::with_capacity(PAGE);
     for r in rows.iter().take(PAGE) {

@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use tokio::sync::watch;
 
-static WAKE: LazyLock<watch::Sender<Uuid>> = LazyLock::new(|| watch::channel(Uuid::new_v4()).0);
+static WAKE: LazyLock<watch::Sender<(Uuid, Option<Uuid>)>> =
+    LazyLock::new(|| watch::channel((Uuid::new_v4(), None)).0);
 
-pub(super) fn changed() {
-    WAKE.send_replace(Uuid::new_v4());
+pub(super) fn changed(dream: Option<Uuid>) {
+    WAKE.send_replace((Uuid::new_v4(), dream));
 }
 
 pub(super) async fn listen(s: &Hotel, subject: &str, envelope: &Value) -> Res<Value> {
@@ -29,23 +30,45 @@ pub(super) async fn listen(s: &Hotel, subject: &str, envelope: &Value) -> Res<Va
     }
     let mut events = WAKE.subscribe();
     // Do not occupy a PostgreSQL connection or any account lock while
-    // waiting. A missed signal (including a different server process)
-    // is bounded by the heartbeat. Deadlines can shorten the wait.
+    // waiting. Ignore wakeups scoped to unrelated dreams; add 50-300ms
+    // jitter on global policy changes to prevent thundering herds.
     let previous = data["cursor"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok());
-    let current = *events.borrow_and_update();
+    let (mut current, _) = *events.borrow_and_update();
     if previous == Some(current) {
         let delay = data["waitMs"].as_u64().unwrap_or(6000).clamp(100, 6000);
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(delay), events.changed()).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(delay);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(remaining, events.changed())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let (next_cursor, scope) = *events.borrow_and_update();
+            current = next_cursor;
+            match scope {
+                Some(changed_dream) if !seen.contains(&changed_dream) => continue,
+                None => {
+                    let jitter_ms = 50 + (u64::from(next_cursor.as_bytes()[0]) % 250);
+                    tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+                    break;
+                }
+                Some(_) => break,
+            }
+        }
     }
-    let cursor = *events.borrow_and_update();
+    let cursor = current;
     let mut connection = s.db().await?;
     let t = connection.transaction().await?;
     let uid: Uuid = t
         .query_opt(
-            "SELECT id FROM traveler WHERE subject=$1 AND enabled FOR SHARE",
+            "SELECT id FROM traveler WHERE subject=$1 AND enabled",
             &[&subject],
         )
         .await?

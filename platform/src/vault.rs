@@ -4,7 +4,7 @@
 use crate::{Fault, Res, files, history, hotel::id, secure, volume::Volume};
 use daydream_device::{Device, StorageBody, StorageGrant, StoragePacket};
 use serde_json::{Value, json};
-use tokio_postgres::Transaction;
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
 
 const INVALID: Fault = Fault(400, "INVALID_ENCRYPTED_OBJECT");

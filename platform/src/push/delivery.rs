@@ -1,4 +1,42 @@
 use super::*;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Notify;
+
+static USER_WAITERS: OnceLock<Mutex<HashMap<Uuid, Arc<Notify>>>> = OnceLock::new();
+
+pub(crate) fn subscribe(uid: Uuid) -> Arc<Notify> {
+    let mut map = USER_WAITERS.get_or_init(Mutex::default).lock().unwrap();
+    if map.len() > 4096 {
+        map.retain(|_, n| Arc::strong_count(n) > 1);
+    }
+    map.entry(uid)
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone()
+}
+
+pub(crate) fn wake_user(uid: Uuid) {
+    if let Some(m) = USER_WAITERS.get()
+        && let Ok(mut map) = m.lock()
+    {
+        if let Some(n) = map.get(&uid) {
+            n.notify_waiters();
+            if Arc::strong_count(n) == 1 {
+                map.remove(&uid);
+            }
+        }
+    }
+}
+
+pub(crate) fn wake_all() {
+    if let Some(m) = USER_WAITERS.get()
+        && let Ok(mut map) = m.lock()
+    {
+        for n in map.values() {
+            n.notify_waiters();
+        }
+        map.retain(|_, n| Arc::strong_count(n) > 1);
+    }
+}
 
 // Repeated request IDs consume at most one reservation per origin. A recipient
 // is always looked up using the application's own pseudonymous member id.
@@ -8,6 +46,7 @@ pub(super) async fn admit(
     app: Uuid,
     spec: &Category,
     d: &Value,
+    wake_targets: &mut Vec<Uuid>,
 ) -> Res<Value> {
     let request = id(d, "request")?;
     let kind = d["kind"].as_str().ok_or(BAD)?;
@@ -43,13 +82,16 @@ pub(super) async fn admit(
         return Err(Fault(409,"DUPLICATE_NOTIFICATION"))
     }
     if relay {
-        t.execute("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request)
+        let rows = t.query("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request)
  SELECT $1,$2,$3,a.account,$4,$5,$6 FROM app_member a JOIN app_member s ON s.dream=a.dream AND s.account=$4
  JOIN push_setting p ON p.dream=a.dream AND p.actor=a.account AND p.category=$5 AND p.digest=$2
  WHERE a.dream=$1 AND a.member=$7 AND (s.member=ANY(p.senders) OR a.account=$4)
  AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
  AND (SELECT count(*) FROM push_notice n WHERE n.actor=a.account AND n.dream=$1 AND n.category=$5 AND n.created>now()-interval '1 hour')<p.frequency
- ON CONFLICT DO NOTHING",&[&app,&digest,&epoch,&sender,&spec.id,&request,&target]).await?;
+ ON CONFLICT DO NOTHING RETURNING actor",&[&app,&digest,&epoch,&sender,&spec.id,&request,&target]).await?;
+        for row in rows {
+            wake_targets.push(row.get(0));
+        }
         // Deliberately reveal neither membership nor the other person's settings.
         return Ok(json!({"accepted":true}));
     }

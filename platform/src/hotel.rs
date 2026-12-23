@@ -20,10 +20,10 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
-use deadpool_postgres::{Manager, Object, Pool};
+use deadpool_postgres::{Manager, Object, Pool, Transaction};
 use serde_json::Value;
 use std::sync::Arc;
-use tokio_postgres::{NoTls, Transaction};
+use tokio_postgres::NoTls;
 use uuid::Uuid;
 fn protocols(earlier: &str) -> Res<Vec<i32>> {
     let mut versions = vec![PROTOCOL, PROTOCOL - 1];
@@ -85,8 +85,13 @@ pub(crate) fn pool() -> Pool {
             _ => (),
         }
     }
+    let max_size = env::var("HOTEL_DB_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(8, 256))
+        .unwrap_or(48);
     Pool::builder(Manager::new(config, NoTls))
-        .max_size(16)
+        .max_size(max_size)
         .build()
         .unwrap()
 }
@@ -364,6 +369,67 @@ async fn privacy_approval(
     t.commit().await?;
     Ok(Json(result))
 }
+fn is_read_only_command(cmd: &str, v: &Value) -> bool {
+    let data = &v["data"];
+    match cmd {
+        "catalog"
+        | "capabilities"
+        | "permissions"
+        | "reviews"
+        | "listingDetails"
+        | "myReports"
+        | "listingReports"
+        | "projects"
+        | "jobs"
+        | "releaseDetails"
+        | "points"
+        | "checkpointStatus"
+        | "verifyPointStatus"
+        | "fileStorage"
+        | "storageTables"
+        | "storage"
+        | "sdkPolicy"
+        | "functionPolicy"
+        | "recordPolicy"
+        | "vaultPolicy"
+        | "offlinePolicy"
+        | "loginPolicy"
+        | "protocolPolicy"
+        | "editionHistory"
+        | "listConnectors"
+        | "forgeState"
+        | "buildPolicy"
+        | "privacyPreferences"
+        | "checkPrivacyPrompt"
+        | "checkManagePrompt"
+        | "mlsFetchCommits"
+        | "mlsFetchWelcomes"
+        | "mlsGroupStatus"
+        | "syncPull"
+        | "studioContent"
+        | "read"
+        | "fileList"
+        | "fileRead"
+        | "functionAccess" => true,
+        "me" => v["interactive"] != true,
+        "check" => data["validationOnly"] == true || data.get("delegationProbe").is_some()
+            || data.get("captureProbe").is_some()
+            || data.get("locationProbe").is_some()
+            || data.get("memberProbe").is_some()
+            || data.get("clipboardProbe").is_some()
+            || data["limits"] == true,
+        "records" => data["operation"]["kind"] != "commit"
+            && !matches!(
+                data["operation"]["kind"].as_str(),
+                Some("subscribe" | "poll" | "unsubscribe")
+            ),
+        "pushInbox" => data["op"] == "wake",
+        "network" => data["op"] == "status",
+        "notifications" => matches!(data["op"].as_str(), Some("settings" | "status")),
+        _ => false,
+    }
+}
+
 async fn api(
     State(s): State<Arc<Hotel>>,
     headers: HeaderMap,
@@ -417,9 +483,10 @@ async fn api(
     } else {
         None
     };
+    let read_only = is_read_only_command(cmd, &v);
     let mut db = s.db().await?;
     let t = db.transaction().await?;
-    let actor = enrollment::actor(&t, s.enrollment.as_ref(), subject, &v).await?;
+    let actor = enrollment::actor(&t, s.enrollment.as_ref(), subject, &v, !read_only).await?;
     let uid: Uuid = actor.get(0);
     let admin: bool = actor.get(2);
     let creator: bool = actor.get(3);
@@ -467,6 +534,12 @@ async fn api(
     let mut http_status = StatusCode::OK;
     let mut sync_plan: Option<privacy::SyncPullPlan> = None;
     let mut call_plan: Option<functions::CallPlan> = None;
+    let mut wake_users: Vec<Uuid> = Vec::new();
+    let push_wake_sub = if cmd == "pushInbox" && data["op"] == "wake" && data["waitMs"].is_u64() {
+        Some(push::subscribe(uid))
+    } else {
+        None
+    };
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
@@ -792,7 +865,7 @@ async fn api(
     http_status = status;
     payload
  },
- "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan,&mut call_plan).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan,&mut call_plan,&mut wake_users).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -838,12 +911,51 @@ async fn api(
         .await?;
     }
     t.commit().await?;
+    if matches!(cmd, "pushChannel" | "networkSettings" | "reviewConnector" | "legalPublish" | "publish") {
+        legal::invalidate_receivers();
+    }
+    if !wake_users.is_empty() {
+        for target_uid in wake_users {
+            push::wake_user(target_uid);
+        }
+    }
+    if (cmd == "pushDevice" && data["op"] == "forget")
+        || (cmd == "revoke" && data["cap"] == "open")
+        || cmd == "legalWithdraw"
+    {
+        push::wake_user(uid);
+    } else if matches!(cmd, "pushChannel" | "sealed") {
+        push::wake_all();
+    }
+    if let Some(notify) = push_wake_sub {
+        if result["pending"] == true {
+            return Ok((http_status, Json(result)).into_response());
+        }
+        drop(db);
+        let wait_ms = data["waitMs"].as_u64().unwrap_or(15_000).clamp(100, 18_000);
+        if tokio::time::timeout(std::time::Duration::from_millis(wait_ms), notify.notified())
+            .await
+            .is_ok()
+        {
+            let mut db2 = s.db().await?;
+            let t2 = db2.transaction().await?;
+            let refreshed = push::inbox(&t2, uid, id(&v, "pushSession")?, data).await?;
+            t2.commit().await?;
+            return Ok(Json(refreshed).into_response());
+        }
+        return Ok(Json(result).into_response());
+    }
     if let Some(plan) = sync_plan {
         drop(db);
         return Ok(Json(privacy::sync_pull_finish(plan, &s.volume).await?).into_response());
     }
     if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"setProtocol"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
-        edition_watch::changed();
+        let dream_scope = if matches!(cmd, "publish" | "withdraw" | "restrictEdition" | "revoke") {
+            data["dream"].as_str().and_then(|raw| Uuid::parse_str(raw).ok())
+        } else {
+            None
+        };
+        edition_watch::changed(dream_scope);
     }
     if let Some(plan) = call_plan {
         drop(db);
@@ -1084,7 +1196,8 @@ fn is_destructive_commit(op: &Value) -> bool {
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let mut unused = None;
     let mut unused_call = None;
-    run_with_sync(s, t, uid, cmd, envelope, &mut unused, &mut unused_call).await
+    let mut unused_wake = Vec::new();
+    run_with_sync(s, t, uid, cmd, envelope, &mut unused, &mut unused_call, &mut unused_wake).await
 }
 async fn run_with_sync(
     s: &Hotel,
@@ -1094,6 +1207,7 @@ async fn run_with_sync(
     envelope: &Value,
     sync_plan: &mut Option<privacy::SyncPullPlan>,
     call_plan: &mut Option<functions::CallPlan>,
+    wake_users: &mut Vec<Uuid>,
 ) -> Res<Value> {
     let data = &envelope["data"];
     // Delegation is a one-hop eligibility check. The probe is never
@@ -1107,11 +1221,23 @@ async fn run_with_sync(
         cmd,
         "startPrivacyRun" | "endPrivacyRun" | "privacyRead" | "cancelPrivacy"
     );
+    let pure_read = is_read_only_command(cmd, envelope);
     let app = id(data, "dream")?;
     let h = field(data, "digest", 64)?;
-    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-        .await?;
-    let row=t.query_opt("SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),h.protocol_rules FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e",&[&app,&h]).await?.ok_or(Fault(403,"UNKNOWN_PACKAGE"))?;
+    if !pure_read {
+        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+            .await?;
+    }
+    let pkg_sql = if pure_read {
+        "SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),h.protocol_rules FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL"
+    } else {
+        "SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),h.protocol_rules FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e"
+    };
+    let pkg_stmt = t.prepare_cached(pkg_sql).await?;
+    let row = t
+        .query_opt(&pkg_stmt, &[&app, &h])
+        .await?
+        .ok_or(Fault(403, "UNKNOWN_PACKAGE"))?;
     if !row.get::<_, bool>(7) || row.get::<_, bool>(2) {
         return Err(Fault(410, "VERSION_REVOKED"));
     }
@@ -1177,21 +1303,33 @@ async fn run_with_sync(
     let guarded=protected_resources(&manifest).next().is_some();
     let mut local_compute = false;
     if function || cloud || (cmd=="sealed" && protocol==5) || matches!(cmd, "backgroundRun" | "open" | "check" | "records" | "network" | "notifications" | "studioContent" | "syncPull") {
-        if t.query_opt(
-            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
-            &[&uid, &app],
-        )
-        .await?
-        .is_none()
-        {
+        let open_stmt = t
+            .prepare_cached(if pure_read {
+                "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open'"
+            } else {
+                "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE"
+            })
+            .await?;
+        if t.query_opt(&open_stmt, &[&uid, &app]).await?.is_none() {
             return Err(Fault(403, "DENIED"));
         }
         if protocol == 5 {
-            for cap in program::features(&manifest) {
-                local_compute |= cap == "localCompute";
-                control::allowed(t, uid, Some(app), cap).await?;
-                if t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&h,&cap]).await?.is_none(){
-                    return Err(Fault(403,"CONSENT_REQUIRED"))
+            let feats = program::features(&manifest);
+            local_compute = feats.contains(&"localCompute");
+            if !feats.is_empty() {
+                control::allowed_many(t, uid, Some(app), &feats).await?;
+                let feat_list: Vec<String> = feats.iter().map(|c| (*c).to_owned()).collect();
+                let pg_stmt = t
+                    .prepare_cached(
+                        "SELECT count(*) FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=ANY($4)",
+                    )
+                    .await?;
+                let granted: i64 = t
+                    .query_one(&pg_stmt, &[&uid, &app, &h, &feat_list])
+                    .await?
+                    .get(0);
+                if granted as usize != feats.len() {
+                    return Err(Fault(403, "CONSENT_REQUIRED"));
                 }
             }
         }
@@ -1243,7 +1381,7 @@ async fn run_with_sync(
             if data["op"] == "send" {
                 s.visits.require_permission(envelope, uid, "traveler", "outboundSend", false)?;
             }
-            return push::request(t,uid,app,epoch,&manifest,data).await;
+            return push::request(t,uid,app,epoch,&manifest,data,wake_users).await;
         }
         if cmd == "network" {
             if data["op"] != "status" {

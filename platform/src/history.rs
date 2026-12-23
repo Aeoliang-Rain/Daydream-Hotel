@@ -2,7 +2,7 @@ use super::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use time::OffsetDateTime;
-use tokio_postgres::Transaction;
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
 pub fn bucket(at: i64, now: i64) -> (i64, i64) {
     let age = (now - at).max(0);
@@ -18,7 +18,7 @@ pub fn bucket(at: i64, now: i64) -> (i64, i64) {
         ),
     }
 }
-pub async fn capture(t: &Transaction<'_>, auto: bool) -> Res<Option<Uuid>> {
+pub async fn capture(t: &tokio_postgres::Transaction<'_>, auto: bool) -> Res<Option<Uuid>> {
     let slot = auto.then(|| (now() / 3600) as i64);
     if let Some(hour) = slot
         && t.query_opt("SELECT 1 FROM checkpoint WHERE slot=$1", &[&hour])
@@ -44,7 +44,7 @@ pub async fn capture(t: &Transaction<'_>, auto: bool) -> Res<Option<Uuid>> {
     }
     Ok(point.map(|r| r.get(0)))
 }
-async fn prune(t: &Transaction<'_>) -> Res<()> {
+async fn prune(t: &tokio_postgres::Transaction<'_>) -> Res<()> {
     let mut deleted = Vec::new();
     let rows=t.query("SELECT c.id,floor(extract(epoch from c.captured))::bigint,coalesce(h.checked>clock_timestamp()-interval '24 hours' AND h.problem IS NULL,false) FROM checkpoint c LEFT JOIN checkpoint_health h ON h.point=c.id WHERE NOT locked AND NOT EXISTS(SELECT FROM recovery_guard g WHERE g.point=c.id) ORDER BY captured DESC,c.id",&[]).await?;
     // A large catalog may straddle a UTC boundary while being scanned.
@@ -135,37 +135,71 @@ pub(super) async fn apply(
         .filter(|s| !s.is_empty() && !s.starts_with("@file/") && s.len() <= 128)
         .ok_or(Fault(400, "INVALID_KEY"))?;
     let read = cmd == "read";
-    if !read {
-        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-            .await?;
-        t.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
-            &[&format!("{user}-{app}")],
-        )
-        .await?;
-    }
-    let latest=t.query_opt("SELECT j.change_id, j.digest, b.payload,b.replica FROM journal j LEFT JOIN record_blob b USING(digest) WHERE traveler_id=$1 AND dream_id=$2 AND k=$3 ORDER BY change_id DESC LIMIT 1",&[&user,&app,&k]).await?;
-    let rev = latest.as_ref().map_or(0, |r| r.get::<_, i64>(0));
     if read {
+        let stmt = t
+            .prepare_cached(
+                "SELECT j.change_id, j.digest, b.payload
+                 FROM journal j LEFT JOIN record_blob b USING(digest)
+                 WHERE traveler_id=$1 AND dream_id=$2 AND k=$3
+                 ORDER BY change_id DESC LIMIT 1",
+            )
+            .await?;
+        let latest = t.query_opt(&stmt, &[&user, &app, &k]).await?;
+        let rev = latest.as_ref().map_or(0, |r| r.get::<_, i64>(0));
         let mut value = Value::Null;
         if let Some(r) = latest
             && let Some(h) = r.get::<_, Option<String>>(1)
         {
-            let b = verified(&h, r.get(2), r.get(3))?;
+            let primary: Vec<u8> = r.get(2);
+            let b = if digest(&primary) == h {
+                primary
+            } else {
+                // Only fetch replica on primary hash mismatch to cut read bandwidth in half.
+                let fallback: Vec<u8> = t
+                    .query_opt("SELECT replica FROM record_blob WHERE digest=$1", &[&h])
+                    .await?
+                    .ok_or(Fault(503, "BLOB_CORRUPT"))?
+                    .get(0);
+                verified(&h, primary, fallback)?
+            };
             value = serde_json::from_slice(&b).map_err(|_| Fault(503, "BLOB_CORRUPT"))?;
         }
         return Ok(json!({"value":value,"revision":rev}));
     }
+    t.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+        &[&format!("{user}-{app}")],
+    )
+    .await?;
+    let meta_stmt = t
+        .prepare_cached(
+            "SELECT j.change_id, octet_length(b.payload)
+             FROM journal j LEFT JOIN record_blob b USING(digest)
+             WHERE traveler_id=$1 AND dream_id=$2 AND k=$3
+             ORDER BY change_id DESC LIMIT 1",
+        )
+        .await?;
+    let latest = t.query_opt(&meta_stmt, &[&user, &app, &k]).await?;
+    let rev = latest.as_ref().map_or(0, |r| r.get::<_, i64>(0));
     let request = super::hotel::id(data, "request")?;
     let b = serde_json::to_vec(&data["value"]).unwrap();
     if b.len() > 65536 {
         return Err(Fault(413, "RECORD_TOO_LARGE"));
     }
     let hash = (cmd == "write").then(|| digest(&b));
-    if let Some(row)=t.query_opt("SELECT k,digest,change_id FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3 UNION ALL SELECT k,digest,change_id FROM recovery_receipt WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3",&[&user,&app,&request]).await?{
- if row.get::<_,String>(0)!=k || row.get::<_,Option<String>>(1)!=hash{return Err(Fault(409,"IDEMPOTENCY_CONFLICT"))}
- return Ok(json!({"revision":row.get::<_,i64>(2)}))
- }
+    let idem_stmt = t
+        .prepare_cached(
+            "SELECT k,digest,change_id FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3
+             UNION ALL
+             SELECT k,digest,change_id FROM recovery_receipt WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3",
+        )
+        .await?;
+    if let Some(row) = t.query_opt(&idem_stmt, &[&user, &app, &request]).await? {
+        if row.get::<_, String>(0) != k || row.get::<_, Option<String>>(1) != hash {
+            return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+        }
+        return Ok(json!({"revision":row.get::<_,i64>(2)}));
+    }
     if data["revision"].as_i64() != Some(rev) {
         return Err(Fault(409, "WRITE_CONFLICT"));
     }
@@ -176,21 +210,28 @@ pub(super) async fn apply(
         }
         let prior = latest
             .as_ref()
-            .and_then(|r| r.get::<_, Option<Vec<u8>>>(2))
-            .map_or(0, |p| p.len());
+            .and_then(|r| r.get::<_, Option<i32>>(1))
+            .map_or(0, |n| n.max(0) as usize);
         if limit
             .remaining
             .is_some_and(|free| b.len().saturating_sub(prior) as i64 > free)
         {
             return Err(Fault(409, "QUOTA_EXCEEDED"));
         }
-        t.execute(
-            "INSERT INTO record_blob VALUES($1,$2,$2) ON CONFLICT DO NOTHING",
-            &[&h, &b],
+        let blob_stmt = t
+            .prepare_cached("INSERT INTO record_blob VALUES($1,$2,$2) ON CONFLICT DO NOTHING")
+            .await?;
+        t.execute(&blob_stmt, &[&h, &b]).await?;
+    }
+    let ins_stmt = t
+        .prepare_cached(
+            "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,$5) RETURNING change_id",
         )
         .await?;
-    }
-    let n:i64=t.query_one("INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,$5) RETURNING change_id",&[&user,&app,&k,&hash,&request]).await?.get(0);
+    let n: i64 = t
+        .query_one(&ins_stmt, &[&user, &app, &k, &hash, &request])
+        .await?
+        .get(0);
     if hash.is_none() {
         t.execute("INSERT INTO erase_barrier VALUES($1,$2,$3,$4) ON CONFLICT(traveler_id,dream_id,k) DO UPDATE SET through_id=excluded.through_id",&[&user,&app,&k,&n]).await?;
     }

@@ -191,6 +191,88 @@ pub(super) async fn check(t: &Transaction<'_>, uid: Uuid, app: Option<Uuid>, op:
     Ok(())
 }
 
+/// Evaluates multiple capabilities for `(uid, app)` in a SINGLE SQL query
+/// (computing membership/roles/groups once per layer instead of once per cap).
+pub(super) async fn check_many(
+    t: &deadpool_postgres::Transaction<'_>,
+    uid: Uuid,
+    app: Option<Uuid>,
+    ops: &[&str],
+) -> Res<std::collections::HashMap<String, Option<&'static str>>> {
+    let mut out = std::collections::HashMap::with_capacity(ops.len());
+    if ops.is_empty() {
+        return Ok(out);
+    }
+    for &op in ops {
+        if !OPS.contains(&op) || app.is_some() != DREAM.contains(&op) {
+            return Err(DENY);
+        }
+        out.insert(op.to_owned(), None);
+    }
+    let who = app.unwrap_or(uid);
+    let cap_list: Vec<String> = ops.iter().map(|s| (*s).to_owned()).collect();
+    let stmt = t
+        .prepare_cached(
+            "WITH layers AS (SELECT NULL::uuid AS dream UNION ALL SELECT $4::uuid WHERE $4 IS NOT NULL),
+             member_ctx AS (
+               SELECT l.dream,
+                 ARRAY(SELECT DISTINCT role_id FROM sdk_group_role g
+                   WHERE g.dream IS NOT DISTINCT FROM l.dream AND g.group_id=ANY(m.groups)) || coalesce(m.roles,'{}'::uuid[]) AS roles,
+                 coalesce(m.groups,'{}'::uuid[]) AS groups,
+                 am.member
+               FROM layers l
+               LEFT JOIN app_member am ON am.dream=l.dream AND am.account=$1
+               LEFT JOIN sdk_membership m ON m.dream IS NOT DISTINCT FROM l.dream AND m.person=CASE WHEN l.dream IS NULL THEN $1 ELSE am.member END
+             ),
+             caps AS (SELECT unnest($3::text[]) AS cap)
+             SELECT c.cap, mc.dream, coalesce(p.mode,'open'), coalesce(p.rules,'[]'::jsonb),
+                mc.roles, mc.groups, a.status, mc.member, coalesce(h.rules,'[]'::jsonb)
+             FROM caps c
+             CROSS JOIN member_ctx mc
+             LEFT JOIN sdk_policy p ON p.dream IS NOT DISTINCT FROM mc.dream AND p.cap=c.cap
+             LEFT JOIN sdk_access a ON a.target=$2 AND a.cap=c.cap
+             LEFT JOIN sdk_dream_rule h ON h.dream=$4 AND h.cap=c.cap AND mc.dream IS NULL
+             ORDER BY c.cap, mc.dream NULLS FIRST",
+        )
+        .await?;
+    let rows = t.query(&stmt, &[&uid, &who, &cap_list, &app]).await?;
+    for r in rows {
+        let cap: String = r.get(0);
+        let scope: Option<Uuid> = r.get(1);
+        let mode: &str = r.get(2);
+        let mut rules: Vec<Rule> = serde_json::from_value(r.get(3)).map_err(|_| DENY)?;
+        let targeted: Vec<Rule> = serde_json::from_value(r.get(8)).map_err(|_| DENY)?;
+        let denied = out.entry(cap).or_insert(None);
+        if scope.is_none() {
+            let status: Option<&str> = r.get(6);
+            *denied = match (mode, status) {
+                ("open", _) | ("approval", Some("approved")) | ("specified", Some("specified")) => {
+                    None
+                }
+                ("approval", _) => Some("APPROVAL_REQUIRED"),
+                _ => Some("CAPABILITY_DISABLED"),
+            };
+        }
+        rules.extend(targeted);
+        let id = if scope.is_some() {
+            r.get::<_, Option<Uuid>>(7).unwrap_or(Uuid::nil())
+        } else {
+            uid
+        };
+        let roles: Vec<Uuid> = r.get(4);
+        let groups: Vec<Uuid> = r.get(5);
+        let user = Principal {
+            id,
+            roles: &roles,
+            groups: &groups,
+        };
+        if !user.allows(&rules, true) && denied.is_none() {
+            *denied = Some("POLICY_DENIED");
+        }
+    }
+    Ok(out)
+}
+
 pub(super) async fn preview(t: &Transaction<'_>, scope: Option<Uuid>, d: &Value) -> Res<Value> {
     let target_user = id(d, "person")?;
     let cap = text(d, "cap")?;

@@ -82,10 +82,20 @@ pub(super) async fn actor(
     policy: Option<&Policy>,
     subject: &str,
     request: &Value,
+    mutating: bool,
 ) -> Res<tokio_postgres::Row> {
-    const QUERY: &str = "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1 FOR UPDATE";
+    const READ_QUERY: &str =
+        "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1";
+    const WRITE_QUERY: &str =
+        "SELECT id,name,operator,creator,revision,favorites,enabled FROM traveler WHERE subject=$1 FOR UPDATE";
     const DENIED: Fault = Fault(403, "NOT_MEMBER");
-    let existing = t.query_opt(QUERY, &[&subject]).await?;
+    let query = if mutating || policy.is_some_and(|p| p.admits(request)) {
+        WRITE_QUERY
+    } else {
+        READ_QUERY
+    };
+    let stmt = t.prepare_cached(query).await?;
+    let existing = t.query_opt(&stmt, &[&subject]).await?;
     let row = match existing {
         Some(row) => row,
         None if policy.is_some_and(|p| p.admits(request)) => {
@@ -109,7 +119,8 @@ pub(super) async fn actor(
                 )
                 .await?;
             }
-            t.query_opt(QUERY, &[&subject]).await?.ok_or(DENIED)?
+            let wstmt = t.prepare_cached(WRITE_QUERY).await?;
+            t.query_opt(&wstmt, &[&subject]).await?.ok_or(DENIED)?
         }
         None => return Err(DENIED),
     };

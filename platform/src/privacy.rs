@@ -4,7 +4,7 @@ use crate::{Fault, Res, control, digest, files, hotel::id, records, volume::Volu
 use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use ring::hmac;
 use serde_json::{Value, json};
-use tokio_postgres::Transaction;
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
 
 const BAD: Fault = Fault(400, "INVALID_PRIVACY_REQUEST");

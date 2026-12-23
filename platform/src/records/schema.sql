@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS managed_item (
 );
 CREATE INDEX IF NOT EXISTS managed_lookup ON managed_item (dream,resource,collection,id);
 CREATE INDEX IF NOT EXISTS managed_owner ON managed_item (dream,resource,collection,owner,id);
+CREATE INDEX IF NOT EXISTS managed_readers_gin ON managed_item USING GIN (readers);
 CREATE UNIQUE INDEX IF NOT EXISTS managed_alias ON managed_item (dream,resource,owner,alias) WHERE collection='';
 CREATE TABLE IF NOT EXISTS managed_receipt (
     actor uuid NOT NULL REFERENCES traveler,

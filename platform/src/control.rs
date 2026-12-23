@@ -404,6 +404,20 @@ pub async fn manage(
 pub async fn allowed(t: &Transaction<'_>, uid: Uuid, app: Option<Uuid>, op: &str) -> Res<()> {
     access::check(t, uid, app, op).await
 }
+pub async fn allowed_many(
+    t: &deadpool_postgres::Transaction<'_>,
+    uid: Uuid,
+    app: Option<Uuid>,
+    ops: &[&str],
+) -> Res<()> {
+    let verdicts = access::check_many(t, uid, app, ops).await?;
+    for &op in ops {
+        if let Some(reason) = verdicts.get(op).copied().flatten() {
+            return Err(Fault(403, reason));
+        }
+    }
+    Ok(())
+}
 pub struct Limit {
     pub exceeded: bool,
     pub record: i32,
@@ -455,7 +469,7 @@ pub(crate) async fn effective_limits(t: &Transaction<'_>, uid: Uuid, app: Uuid) 
     Ok(report)
 }
 pub async fn capabilities(
-    t: &Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     uid: Uuid,
     app: Uuid,
     cloud: Option<(Uuid, Option<&[u8]>)>,
@@ -466,27 +480,27 @@ pub async fn capabilities(
             &[&uid, &app],
         )
         .await?;
+    let verdicts = access::check_many(t, uid, Some(app), &DREAM).await?;
     let mut available = Vec::new();
     let mut denied = json!({});
     let mut functions = Vec::new();
     for cap in DREAM {
-        match allowed(t, uid, Some(app), cap).await {
-            Err(Fault(403, reason)) => denied[cap] = json!(reason),
-            Err(e) => return Err(e),
-            Ok(()) if cap.starts_with("notify") => {
+        match verdicts.get(cap).copied().flatten() {
+            Some(reason) => denied[cap] = json!(reason),
+            None if cap.starts_with("notify") => {
                 if available.contains(&"open") && crate::push::configured(t,uid,app,cap).await? {
                     available.push(cap)
                 } else {
                     denied[cap]=json!("CONSENT_REQUIRED")
                 }
             }
-            Ok(()) if matches!(cap,"backgroundTask"|"backgroundLong") || cap.starts_with("clipboard") || cap.starts_with("location") || cap.starts_with("capture") => {
+            None if matches!(cap,"backgroundTask"|"backgroundLong") || cap.starts_with("clipboard") || cap.starts_with("location") || cap.starts_with("capture") => {
                 denied[cap]=json!("FOREGROUND_GESTURE_REQUIRED")
             }
-            Ok(()) if cap.starts_with("net") => {
+            None if cap.starts_with("net") => {
                 denied[cap] = json!("NETWORK_TARGET_CONSENT_REQUIRED")
             }
-            Ok(()) if cap == "cloudCompute" => {
+            None if cap == "cloudCompute" => {
                 if let Some((instance, trusted)) = cloud
                     && available.contains(&"open")
                 {
@@ -499,13 +513,13 @@ pub async fn capabilities(
                     available.push(cap);
                 }
             }
-            Ok(())
+            None
                 if (cap != "fileRead" && !grants.iter().any(|r| r.get::<_, String>(0) == cap))
                     || (cap != "open" && !available.contains(&"open")) =>
             {
                 denied[cap] = json!("CONSENT_REQUIRED")
             }
-            Ok(()) => available.push(cap),
+            None => available.push(cap),
         }
     }
     let l = limits(t, uid, app, false).await?;

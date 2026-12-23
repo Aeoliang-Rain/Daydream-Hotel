@@ -11,6 +11,56 @@ const STALE: Fault = Fault(409, "LEGAL_REVIEW_STALE");
 const INVALID: Fault = Fault(400, "LEGAL_INVALID");
 const ABSENT: Fault = Fault(409, "POLICY_NOT_PUBLISHED");
 
+static RECEIVER_CACHE: std::sync::OnceLock<
+    Mutex<HashMap<String, (Vec<String>, Instant)>>,
+> = std::sync::OnceLock::new();
+const RECEIVER_TTL: Duration = Duration::from_secs(5);
+
+pub(super) fn invalidate_receivers() {
+    if let Some(cache) = RECEIVER_CACHE.get()
+        && let Ok(mut map) = cache.lock()
+    {
+        map.clear();
+    }
+}
+
+async fn live_receivers(t: &Transaction<'_>, target: &str) -> Res<Vec<String>> {
+    if let Ok(map) = RECEIVER_CACHE.get_or_init(Mutex::default).lock()
+        && let Some((cached, at)) = map.get(target)
+        && at.elapsed() < RECEIVER_TTL
+    {
+        return Ok(cached.clone());
+    }
+    let stmt = t.prepare_cached("SELECT legal_receivers($1)").await?;
+    let val: Value = t.query_one(&stmt, &[&target]).await?.get(0);
+    let list: Vec<String> = val
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(mut map) = RECEIVER_CACHE.get_or_init(Mutex::default).lock() {
+        if map.len() >= 512 {
+            map.retain(|_, (_, at)| at.elapsed() < RECEIVER_TTL);
+            if map.len() >= 512 {
+                map.clear();
+            }
+        }
+        map.insert(target.to_owned(), (list.clone(), Instant::now()));
+    }
+    Ok(list)
+}
+
+fn receivers_covered(snapshot: &Value, live: &[String]) -> bool {
+    let Some(arr) = snapshot.as_array() else {
+        return false;
+    };
+    live.iter()
+        .all(|needed| arr.iter().any(|x| x.as_str() == Some(needed.as_str())))
+}
+
 fn scope(data: &Value) -> Res<String> {
     if data.get("dream").is_none() && data.get("digest").is_none() {
         return Ok("hotel".into());
@@ -378,12 +428,29 @@ pub(super) async fn public(
     Ok(Json(row.get(0)))
 }
 async fn accepted(t: &Transaction<'_>, uid: Uuid, issue: &str) -> Res<bool> {
-    Ok(t.query_opt("SELECT action='accepted' FROM legal_event WHERE account=$1 AND issue=$2 AND purpose='' AND action<>'informed' ORDER BY sequence DESC LIMIT 1",&[&uid,&issue]).await?.is_some_and(|r|r.get(0)))
+    let stmt = t
+        .prepare_cached(
+            "SELECT action='accepted' FROM legal_event WHERE account=$1 AND issue=$2 AND purpose='' AND action<>'informed' ORDER BY sequence DESC LIMIT 1",
+        )
+        .await?;
+    Ok(t
+        .query_opt(&stmt, &[&uid, &issue])
+        .await?
+        .is_some_and(|r| r.get(0)))
 }
 // A successful new confirmation must not revive a session from a withdrawn policy.
 pub(super) async fn sequence(t: &Transaction<'_>, uid: Uuid) -> Res<i64> {
-    Ok(t.query_opt("SELECT sequence FROM legal_event WHERE account=$1 AND issue=(SELECT digest FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1)
-      AND purpose='' AND action IN ('accepted','withdrawn') ORDER BY sequence DESC LIMIT 1",&[&uid]).await?.map(|row|row.get(0)).unwrap_or(0))
+    let stmt = t
+        .prepare_cached(
+            "SELECT sequence FROM legal_event WHERE account=$1 AND issue=(SELECT digest FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1)
+      AND purpose='' AND action IN ('accepted','withdrawn') ORDER BY sequence DESC LIMIT 1",
+        )
+        .await?;
+    Ok(t
+        .query_opt(&stmt, &[&uid])
+        .await?
+        .map(|row| row.get(0))
+        .unwrap_or(0))
 }
 pub(super) async fn gate(
     t: &Transaction<'_>,
@@ -392,19 +459,28 @@ pub(super) async fn gate(
     envelope: &Value,
     cmd: &str,
 ) -> Res<bool> {
-    let issue=t.query_opt("SELECT digest,coalesce(snapshot->'context'->'receivers' @> legal_receivers('hotel'),false)
-        FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1",&[]).await?;
-    let setup = !issue.as_ref().is_some_and(|row| row.get::<_, bool>(1));
+    let issue_stmt = t
+        .prepare_cached(
+            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb)
+             FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1",
+        )
+        .await?;
+    let issue = t.query_opt(&issue_stmt, &[]).await?;
+    let live = live_receivers(t, "hotel").await?;
+    let setup = !issue
+        .as_ref()
+        .is_some_and(|row| receivers_covered(&row.get::<_, Value>(1), &live));
     // A processing restriction leaves only privacy controls and rights tickets.
     if !matches!(
         cmd,
         "legalRead" | "legalWithdraw" | "endCloudLogin" | "legalRights"
-    ) && t
-        .query_opt("SELECT 1 FROM legal_restriction WHERE account=$1", &[&uid])
-        .await?
-        .is_some()
-    {
-        return Err(Fault(403, "PROCESSING_LIMITED"));
+    ) {
+        let rstmt = t
+            .prepare_cached("SELECT 1 FROM legal_restriction WHERE account=$1")
+            .await?;
+        if t.query_opt(&rstmt, &[&uid]).await?.is_some() {
+            return Err(Fault(403, "PROCESSING_LIMITED"));
+        }
     }
     if setup && operator && matches!(cmd, "me" | "legalEditor" | "legalDraft" | "legalPublish") {
         return Ok(true);
@@ -456,15 +532,15 @@ pub(super) async fn gate(
 }
 pub(super) async fn package(t: &Transaction<'_>, uid: Option<Uuid>, app: Uuid, h: &str) -> Res<()> {
     let target = format!("{app}@{h}");
-    let row = t
-        .query_opt(
-            "SELECT digest,coalesce(snapshot->'context'->'receivers' @> legal_receivers($1),false)
+    let stmt = t
+        .prepare_cached(
+            "SELECT digest, coalesce(snapshot->'context'->'receivers', '[]'::jsonb)
              FROM legal_issue WHERE scope=$1 ORDER BY revision DESC LIMIT 1",
-            &[&target],
         )
-        .await?
-        .ok_or(ABSENT)?;
-    if !row.get::<_, bool>(1) {
+        .await?;
+    let row = t.query_opt(&stmt, &[&target]).await?.ok_or(ABSENT)?;
+    let live = live_receivers(t, &target).await?;
+    if !receivers_covered(&row.get::<_, Value>(1), &live) {
         return Err(STALE);
     }
     if let Some(uid) = uid

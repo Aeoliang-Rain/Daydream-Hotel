@@ -7,7 +7,8 @@ use base64::engine::general_purpose::STANDARD;
 use daydream_device::{Consent, Device, Envelope, Message, PreKey, channel_identifier};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio_postgres::{Row, Transaction};
+use deadpool_postgres::Transaction;
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 const BAD: Fault = Fault(400, "INVALID_SEALED_REQUEST");

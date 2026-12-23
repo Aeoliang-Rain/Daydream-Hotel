@@ -9,7 +9,7 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 mod delivery;
 mod provider;
-pub(crate) use delivery::{inbox, secure};
+pub(crate) use delivery::{inbox, secure, subscribe, wake_all, wake_user};
 pub(crate) use provider::{Adapters, start};
 const BAD: Fault = Fault(400, "INVALID_NOTIFICATION");
 const DENY: Fault = Fault(403, "NOTIFICATION_DENIED");
@@ -158,6 +158,7 @@ pub(crate) async fn request(
     epoch: i64,
     m: &Value,
     d: &Value,
+    wake_targets: &mut Vec<Uuid>,
 ) -> Res<Value> {
     if d["epoch"] != epoch {
         return Err(STALE);
@@ -213,5 +214,5 @@ pub(crate) async fn request(
     if d["op"] != "send" || state["state"][kind] != "AUTHORIZED" {
         return Err(DENY);
     }
-    delivery::admit(t, uid, app, spec, d).await
+    delivery::admit(t, uid, app, spec, d, wake_targets).await
 }

@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS encrypted_edition(
 );
 ALTER TABLE encrypted_edition ADD COLUMN IF NOT EXISTS acl_revision bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS encrypted_history ON encrypted_edition(owner,object_id,item,change_id);
+CREATE INDEX IF NOT EXISTS encrypted_edition_file_id ON encrypted_edition(file_id) WHERE file_id IS NOT NULL;
 -- One additional signed key envelope per version and authorized device.
 -- Scope is always checked against the live admission or the owner.
 CREATE TABLE IF NOT EXISTS encrypted_release(

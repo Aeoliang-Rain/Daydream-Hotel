@@ -4,7 +4,7 @@ use crate::{Fault, Res, digest, history};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use tokio_postgres::Transaction;
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
 
 pub(crate) mod attachment_access;

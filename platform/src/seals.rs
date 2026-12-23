@@ -349,6 +349,16 @@ pub async fn status(t: &Transaction<'_>) -> Res<Value> {
     )",&[&hour]).await?;
     let mut value: Value = r.get(0);
     value["directoryHealthy"] = json!(healthy(t).await?);
+    let active_jobs: Vec<Value> = t
+        .query(
+            &format!("{JOB_SELECT} WHERE status IN ('queued','running') ORDER BY started ASC LIMIT 16"),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| job_json(&row))
+        .collect();
+    value["activeVerifyJobs"] = json!(active_jobs);
     Ok(value)
 }
 
