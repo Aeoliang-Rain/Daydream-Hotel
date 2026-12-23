@@ -4,8 +4,46 @@ use jni::{
     sys::jstring,
 };
 use std::sync::OnceLock;
-static ACTIVE: std::sync::Mutex<Option<tokio::task::AbortHandle>> = std::sync::Mutex::new(None);
+static ACTIVE: std::sync::Mutex<Option<(tokio::task::AbortHandle, super::Shared)>> =
+    std::sync::Mutex::new(None);
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn stop_active(
+    rt: &tokio::runtime::Runtime,
+    (handle, state): (tokio::task::AbortHandle, super::Shared),
+) {
+    let _ = rt.block_on(async {
+        let revoke_target = {
+            let mut guard = state.connection.lock().await;
+            if let Some(c) = guard.as_mut() {
+                c.sync_keys.discard_all();
+                if let Some(staged) = c.staged.take() {
+                    let _ = c
+                        .choices
+                        .cancel_local_confirmation(Some(staged.session.clone()));
+                    Some((
+                        c.http.clone(),
+                        c.entry.clone(),
+                        c.routing.clone(),
+                        staged.session,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((http, entry, routing, sid)) = revoke_target {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::revoke_cloud_session(&http, &entry, &routing, &sid),
+            )
+            .await;
+        }
+    });
+    handle.abort();
+}
 // The activity already displayed the packaged notice before creating a WebView.
 // This receipt is scoped to the active launch, never an account credential.
 static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -43,13 +81,17 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     ) {
         return std::ptr::null_mut();
     }
-    let Ok((url, server)) = rt.block_on(super::launch(root.into(), name)) else {
+    let Ok((url, state, server)) = rt.block_on(super::listener(root.into(), name)) else {
         return std::ptr::null_mut();
     };
     *NOTICE.lock().unwrap() = Some(receipt);
     let task = rt.spawn(server);
-    if let Some(old) = ACTIVE.lock().unwrap().replace(task.abort_handle()) {
-        old.abort()
+    if let Some(old) = ACTIVE
+        .lock()
+        .unwrap()
+        .replace((task.abort_handle(), state))
+    {
+        stop_active(rt, old);
     }
     env.new_string(url)
         .map(|s| s.into_raw())
@@ -62,7 +104,11 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
 ) {
     *NOTICE.lock().unwrap() = None;
     if let Some(old) = ACTIVE.lock().unwrap().take() {
-        old.abort()
+        if let Some(rt) = RUNTIME.get() {
+            stop_active(rt, old);
+        } else {
+            old.0.abort();
+        }
     }
 }
 
@@ -299,8 +345,10 @@ pub(super) fn prompt_password(
             return Ok(None);
         }
         let array = JByteArray::from(raw);
-        let bytes = env.convert_byte_array(array)?;
-        Ok(Some(Zeroizing::new(bytes)))
+        let bytes = Zeroizing::new(env.convert_byte_array(&array)?);
+        let zeros = vec![0i8; bytes.len()];
+        let _ = env.set_byte_array_region(&array, 0, &zeros);
+        Ok(Some(bytes))
     });
     if result.is_err() {
         let _ = env.exception_clear();

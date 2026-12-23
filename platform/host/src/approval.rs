@@ -84,18 +84,20 @@ impl Session {
         &self,
         c: &Connection,
         req: &axum::extract::Request,
-    ) -> Outcome<(reqwest::RequestBuilder, tls_channel::Lease)> {
+        local_port: u16,
+    ) -> Outcome<(
+        reqwest::RequestBuilder,
+        tls_channel::Lease,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    )> {
         let active = self.active.as_ref().ok_or_else(invalid)?;
         let duration = active
             .until
             .checked_duration_since(Instant::now())
             .ok_or_else(invalid)?;
-        let stream = active
-            .channel
-            .as_ref()
-            .filter(|s| s.accepts(req))
-            .ok_or_else(invalid)?;
-        let lease = stream.streams.acquire(duration).ok_or_else(invalid)?;
+        let stream = active.channel.as_ref().ok_or_else(invalid)?;
+        stream.accepts_peer(req, local_port).map_err(|_| invalid())?;
+        let (lease, extra) = stream.acquire_lease(duration).ok_or_else(invalid)?;
         let request = c
             .http
             .get(format!("{}/client/privacy-tunnel", c.entry))
@@ -107,7 +109,7 @@ impl Session {
                 header::COOKIE,
                 combine(&c.routing, c.session.as_ref().ok_or_else(invalid)?)?,
             );
-        Ok((request, lease))
+        Ok((request, lease, extra))
     }
 }
 
@@ -161,14 +163,17 @@ pub(super) async fn present(
         return Err(invalid());
     }
     let internal = account.login.internal;
-    let channel = if internal && account.login.tunnel {
-        Some(BrowserChannel::new(&url).ok_or_else(invalid)?)
+    let mut channel = if internal && account.login.tunnel {
+        Some(BrowserChannel::new_single_stream(&url).ok_or_else(invalid)?)
     } else {
         None
     };
     #[cfg(windows)]
     if internal {
-        open_isolated(&url, true, port)?;
+        let browser = open_isolated(&url, true, port)?;
+        if let Some(ch) = channel.as_mut() {
+            ch.attach_browser(browser);
+        }
     } else {
         use windows::{
             Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},

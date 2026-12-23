@@ -7,7 +7,10 @@ use super::{
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt, stream};
 use reqwest::{Client, Response};
-use std::{collections::VecDeque, net::SocketAddr};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+};
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
@@ -75,19 +78,58 @@ enum Pipe {
 }
 pub(super) struct Transport(Pipe);
 
-async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Result<SocketAddr> {
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+pub(super) async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Result<SocketAddr> {
     let name = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
     let dest = u.port_or_known_default().ok_or(INVALID)?;
     let origin = Url::parse(hotel).map_err(|_| DENY)?;
-    if origin.host_str() == u.host_str() || zone == "netLocal" && dest == port {
+    let origin_host = origin.host_str().ok_or(DENY)?.trim_matches(['[', ']']);
+    let origin_port = origin.port_or_known_default();
+    if origin_host.eq_ignore_ascii_case(name)
+        || (zone == "netLocal" && (dest == port || crate::is_active_local_port(dest)))
+    {
         return Err(DENY);
     }
-    let mut ips = tokio::net::lookup_host((name, dest))
+    let mut hotel_ips: Vec<IpAddr> = Vec::new();
+    if let Ok(literal) = origin_host.parse::<IpAddr>() {
+        hotel_ips.push(canonical_ip(literal));
+    } else if let Ok(addrs) =
+        tokio::net::lookup_host((origin_host, origin_port.unwrap_or(443))).await
+    {
+        for sa in addrs {
+            let ip = canonical_ip(sa.ip());
+            if !hotel_ips.contains(&ip) {
+                hotel_ips.push(ip);
+            }
+        }
+    }
+    let hotel_is_loopback = origin_host.eq_ignore_ascii_case("localhost")
+        || hotel_ips.iter().any(|ip| ip.is_loopback());
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((name, dest))
         .await
-        .map_err(|_| FAILED)?;
-    let next = ips.next().ok_or(FAILED)?;
-    if target::zone(next.ip()) != Some(zone) || ips.any(|sa| target::zone(sa.ip()) != Some(zone)) {
-        return Err(DENY);
+        .map_err(|_| FAILED)?
+        .collect();
+    let next = *resolved.first().ok_or(FAILED)?;
+    for sa in &resolved {
+        let ip = canonical_ip(sa.ip());
+        if target::zone(sa.ip()) != Some(zone) {
+            return Err(DENY);
+        }
+        if hotel_is_loopback && ip.is_loopback() && origin_port == Some(dest) {
+            return Err(DENY);
+        }
+        if !hotel_is_loopback && hotel_ips.contains(&ip) {
+            return Err(DENY);
+        }
     }
     Ok(next)
 }

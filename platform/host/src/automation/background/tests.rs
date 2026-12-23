@@ -110,6 +110,9 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
         session: Some("hotel=local".into()),
         modes: vec![],
         legal: Value::Null,
+        session_gen: 1,
+        verified_custody: None,
+        custody_cache: Default::default(),
     };
     let local = Arc::new(Local {
         access: std::sync::Mutex::new(access),
@@ -205,6 +208,9 @@ async fn background_run_permission_gate_denies_without_perm_and_stops_on_single_
         session: Some("hotel=local".into()),
         modes: vec![],
         legal: Value::Null,
+        session_gen: 1,
+        verified_custody: None,
+        custody_cache: Default::default(),
     };
     let local = Arc::new(Local {
         access: std::sync::Mutex::new(access),

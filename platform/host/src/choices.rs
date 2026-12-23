@@ -99,6 +99,55 @@ pub(super) fn parse_preset(raw: Option<&str>, fallback: AccountRetention) -> Log
     }
 }
 
+/// Computes the staged `(preset, retention)` for Stage 2 without letting a default/prior
+/// `Personal` binding policy silently overwrite `Incognito` or `Temporary` zero-retention
+/// choices selected in Stage 1 (`SEC-08`), while intersecting stricter local settings.
+pub(super) fn effective_staged_retention(
+    raw_preset: Option<&str>,
+    binding_retention: AccountRetention,
+) -> (LoginPreset, AccountRetention) {
+    let explicit = match raw_preset {
+        Some("personal") => Some(LoginPreset::Personal),
+        Some("temporary") => Some(LoginPreset::Temporary),
+        Some("incognito") => Some(LoginPreset::Incognito),
+        Some("script") => Some(LoginPreset::Script),
+        Some("custom") => Some(LoginPreset::Custom),
+        _ => None,
+    };
+    match explicit {
+        Some(
+            preset @ (LoginPreset::Personal
+            | LoginPreset::Temporary
+            | LoginPreset::Incognito
+            | LoginPreset::Script),
+        ) => {
+            let base = AccountRetention::for_preset(preset);
+            let mut ret = AccountRetention {
+                remember_account: base.remember_account && binding_retention.remember_account,
+                retain_local_data: base.retain_local_data && binding_retention.retain_local_data,
+                keep_logged_in: base.keep_logged_in && binding_retention.keep_logged_in,
+                auto_login: base.auto_login && binding_retention.auto_login,
+                background_online: base.background_online && binding_retention.background_online,
+                retain_device_keys: base.retain_device_keys && binding_retention.retain_device_keys,
+            };
+            if !ret.remember_account {
+                ret.retain_local_data = false;
+                ret.keep_logged_in = false;
+                ret.auto_login = false;
+                ret.background_online = false;
+                ret.retain_device_keys = false;
+            }
+            if !ret.keep_logged_in {
+                ret.auto_login = false;
+                ret.background_online = false;
+            }
+            (preset, ret)
+        }
+        Some(LoginPreset::Custom) => (LoginPreset::Custom, binding_retention),
+        None => (parse_preset(raw_preset, binding_retention), binding_retention),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HandshakeResolution {
     Confirmed {
@@ -986,12 +1035,16 @@ fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
     let raw = super::android::choose_login(&encoded).ok()??;
     serde_json::from_str::<LocalLoginDecision>(&raw).ok()
 }
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(all(not(any(windows, target_os = "android")), test))]
 fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
     Some(LocalLoginDecision {
         retention: request.retention,
         local_allowed: request.local_allowed.clone(),
     })
+}
+#[cfg(all(not(any(windows, target_os = "android")), not(test)))]
+fn ask_login(_request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
+    None
 }
 #[cfg(windows)]
 fn ask_login(request: &LocalLoginRequest) -> Option<LocalLoginDecision> {
@@ -1041,7 +1094,12 @@ mod isolated_modal {
             .replace('\'', "&#39;")
     }
 
-    pub(super) fn render_html(req: &LocalLoginRequest, action_path: &str, csrf: &str) -> String {
+    pub(super) fn render_html(
+        req: &LocalLoginRequest,
+        action_path: &str,
+        csrf: &str,
+        nonce: &str,
+    ) -> String {
         let cloud_text = if req.cloud_allowed.is_empty() {
             "无（仅普通登录）".to_owned()
         } else {
@@ -1114,7 +1172,9 @@ fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:1
 legend{{font-weight:600;padding:0 6px;}}\
 .grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;}}\
 .row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
-.actions{{display:flex;justify-content:flex-end;gap:10px;margin-top:14px;}}\
+.row:has(input:disabled){{opacity:0.55;cursor:not-allowed;}}\
+.actions{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
+.btns{{display:flex;gap:10px;}}\
 button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important;}}}}\
 </style></head><body><main>\
@@ -1126,25 +1186,32 @@ button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
 <fieldset><legend>账号保留方式（修改任一项将切换为自定义）</legend><div class=\"grid\">{retention_html}</div></fieldset>\
 <fieldset><legend>普通本机 SDK 能力（仅脚本预设默认开启）</legend><div class=\"grid\">{normal_html}</div></fieldset>\
 <fieldset><legend>高风险本机权限（所有预设默认关闭）</legend><div class=\"grid\">{high_html}</div></fieldset>\
-<p id=\"hint\" aria-live=\"polite\">登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。</p>\
+<p id=\"hint\" aria-live=\"polite\">登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。按 Esc 取消登录。</p>\
 <div class=\"actions\">\
-<button type=\"submit\" name=\"action\" value=\"cancel\">取消登录</button>\
-<button type=\"submit\" name=\"action\" value=\"confirm\" autofocus>确认继续</button>\
-</div></form>\
-<script>const INIT={init_json};const f=document.getElementById('f');const b=document.getElementById('presetBadge');\
+<span id=\"countdown\" class=\"badge\" aria-live=\"off\">剩余 118 秒</span>\
+<div class=\"btns\">\
+<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\">取消登录</button>\
+<button type=\"submit\" name=\"action\" value=\"confirm\" id=\"confirmBtn\">确认继续</button>\
+</div></div></form>\
+<script nonce=\"{nonce}\">const INIT={init_json};const f=document.getElementById('f');const b=document.getElementById('presetBadge');\
 const rem=document.getElementById('ret_rememberAccount');const data=document.getElementById('ret_retainLocalData');\
 const stay=document.getElementById('ret_keepLoggedIn');const auto=document.getElementById('ret_autoLogin');\
-const keys=document.getElementById('ret_retainDeviceKeys');\
-function sync(){{if(!rem.checked){{data.checked=false;stay.checked=false;auto.checked=false;keys.checked=false;}}\
-if(!stay.checked){{auto.checked=false;}}\
+const bg=document.getElementById('ret_backgroundOnline');const keys=document.getElementById('ret_retainDeviceKeys');\
+function sync(){{if(!rem.checked){{data.checked=false;stay.checked=false;auto.checked=false;bg.checked=false;keys.checked=false;}}\
+if(!stay.checked){{auto.checked=false;bg.checked=false;}}\
+data.disabled=!rem.checked;stay.disabled=!rem.checked;keys.disabled=!rem.checked;\
+auto.disabled=!rem.checked||!stay.checked;bg.disabled=!rem.checked||!stay.checked;\
 const perms=[...f.querySelectorAll('input[name=perm]:checked')].map(e=>e.value).sort();\
 const initPerms=(INIT.localAllowed||[]).slice().sort();\
 const sameRet=rem.checked===INIT.retention.rememberAccount&&data.checked===INIT.retention.retainLocalData&&\
 stay.checked===INIT.retention.keepLoggedIn&&auto.checked===INIT.retention.autoLogin&&\
-document.getElementById('ret_backgroundOnline').checked===INIT.retention.backgroundOnline&&keys.checked===INIT.retention.retainDeviceKeys;\
+bg.checked===INIT.retention.backgroundOnline&&keys.checked===INIT.retention.retainDeviceKeys;\
 const samePerm=perms.length===initPerms.length&&perms.every((v,i)=>v===initPerms[i]);\
 b.textContent=(sameRet&&samePerm)?'{preset_name}':'自定义';}}\
-f.addEventListener('change',sync);</script></main></body></html>",
+f.addEventListener('change',sync);sync();\
+let sec=118;const cd=document.getElementById('countdown');\
+const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'确认已超时，请重新登录';if(sec===0){{clearInterval(timer);document.getElementById('confirmBtn').disabled=true;}}}},1000);\
+document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault();document.getElementById('cancelBtn').click();}}}});</script></main></body></html>",
             html_escape(&cloud_text),
             html_escape(&req.summary)
         )
@@ -1195,10 +1262,12 @@ f.addEventListener('change',sync);</script></main></body></html>",
             retention.retain_local_data = false;
             retention.keep_logged_in = false;
             retention.auto_login = false;
+            retention.background_online = false;
             retention.retain_device_keys = false;
         }
         if !retention.keep_logged_in {
             retention.auto_login = false;
+            retention.background_online = false;
         }
         retention.validate()?;
         Ok(Some(LocalLoginDecision {
@@ -1210,7 +1279,106 @@ f.addEventListener('change',sync);</script></main></body></html>",
     const MAX_HTTP_BYTES: usize = 64 * 1024;
     const MAX_HTTP_BODY_BYTES: usize = 32 * 1024;
 
-    pub(super) fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct ParsedHttpRequest {
+        pub method: String,
+        pub path: String,
+        pub headers: Vec<(String, String)>,
+        pub body: String,
+    }
+
+    impl ParsedHttpRequest {
+        fn single_header(&self, name: &str) -> Result<Option<&str>, ()> {
+            let mut found = None;
+            for (k, v) in &self.headers {
+                if k.eq_ignore_ascii_case(name) {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(v.as_str());
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct ModalSessionState {
+        pub bootstrap_consumed: bool,
+        pub get_consumed: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum ModalAction<'a> {
+        RedirectToToken,
+        ServeForm,
+        Submit(&'a str),
+    }
+
+    pub(super) fn validate_modal_request<'a>(
+        req: &'a ParsedHttpRequest,
+        expected_host: &str,
+        expected_origin: &str,
+        expected_path: &str,
+        state: &mut ModalSessionState,
+    ) -> Result<ModalAction<'a>, (&'static str, &'static str)> {
+        let host = req
+            .single_header("host")
+            .map_err(|_| ("403 Forbidden", "Invalid Host"))?
+            .ok_or(("403 Forbidden", "Missing Host"))?;
+        if !host.eq_ignore_ascii_case(expected_host) {
+            return Err(("403 Forbidden", "Host mismatch"));
+        }
+        let origin = req
+            .single_header("origin")
+            .map_err(|_| ("403 Forbidden", "Duplicate Origin"))?;
+        let fetch_site = req
+            .single_header("sec-fetch-site")
+            .map_err(|_| ("403 Forbidden", "Duplicate Sec-Fetch-Site"))?;
+
+        if req.method == "GET" && req.path == "/" {
+            if state.bootstrap_consumed {
+                return Err(("404 Not Found", "Not found"));
+            }
+            if origin.is_some()
+                || fetch_site.is_some_and(|v| !v.eq_ignore_ascii_case("none"))
+            {
+                return Err(("403 Forbidden", "Invalid navigation origin"));
+            }
+            state.bootstrap_consumed = true;
+            return Ok(ModalAction::RedirectToToken);
+        }
+        if req.method == "GET" && req.path == expected_path {
+            if state.get_consumed {
+                return Err(("404 Not Found", "Not found"));
+            }
+            if origin.is_some()
+                || fetch_site.is_some_and(|v| {
+                    !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("same-origin")
+                })
+            {
+                return Err(("403 Forbidden", "Invalid navigation origin"));
+            }
+            state.get_consumed = true;
+            return Ok(ModalAction::ServeForm);
+        }
+        if req.method == "POST" && req.path == expected_path {
+            if !state.get_consumed {
+                return Err(("403 Forbidden", "Form not loaded"));
+            }
+            if origin != Some(expected_origin) {
+                return Err(("403 Forbidden", "Origin mismatch"));
+            }
+            if !fetch_site.is_some_and(|v| v.eq_ignore_ascii_case("same-origin")) {
+                return Err(("403 Forbidden", "Cross-site request blocked"));
+            }
+            return Ok(ModalAction::Submit(&req.body));
+        }
+        Err(("404 Not Found", "Not found"))
+    }
+
+    pub(super) fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+        type ParsedHead = (String, String, Vec<(String, String)>);
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1218,6 +1386,7 @@ f.addEventListener('change',sync);</script></main></body></html>",
         let mut chunk = [0u8; 4096];
         let mut header_end: Option<usize> = None;
         let mut content_length: usize = 0;
+        let mut parsed_meta: Option<ParsedHead> = None;
 
         while Instant::now() < deadline {
             match stream.read(&mut chunk) {
@@ -1230,29 +1399,64 @@ f.addEventListener('change',sync);</script></main></body></html>",
                     if header_end.is_none()
                         && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
                     {
-                        let headers = std::str::from_utf8(&buf[..pos]).ok()?;
-                        for line in headers.lines().skip(1) {
-                            if let Some((name, val)) = line.split_once(':') {
-                                let key = name.trim();
-                                if key.eq_ignore_ascii_case("transfer-encoding") {
+                        let head = std::str::from_utf8(&buf[..pos]).ok()?;
+                        let mut lines = head.split("\r\n");
+                        let req_line = lines.next()?;
+                        let mut parts = req_line.split(' ');
+                        let method = parts.next()?.to_owned();
+                        let path = parts.next()?.to_owned();
+                        let version = parts.next()?;
+                        if parts.next().is_some()
+                            || !(version == "HTTP/1.1" || version == "HTTP/1.0")
+                            || !matches!(method.as_str(), "GET" | "POST")
+                        {
+                            return None;
+                        }
+                        let mut seen_content_length = false;
+                        let mut headers = Vec::new();
+                        for line in lines {
+                            let (name, val) = line.split_once(':')?;
+                            let key = name.trim();
+                            let value = val.trim();
+                            if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+                                return None;
+                            }
+                            if key.eq_ignore_ascii_case("transfer-encoding") {
+                                return None;
+                            }
+                            if key.eq_ignore_ascii_case("content-length") {
+                                // Strictly reject duplicate Content-Length headers (SEC-01).
+                                if seen_content_length
+                                    || value.is_empty()
+                                    || !value.bytes().all(|b| b.is_ascii_digit())
+                                {
                                     return None;
                                 }
-                                if key.eq_ignore_ascii_case("content-length") {
-                                    let len = val.trim().parse::<usize>().ok()?;
-                                    if len > MAX_HTTP_BODY_BYTES {
-                                        return None;
-                                    }
-                                    content_length = len;
+                                seen_content_length = true;
+                                let len = value.parse::<usize>().ok()?;
+                                if len > MAX_HTTP_BODY_BYTES || (method == "GET" && len > 0) {
+                                    return None;
                                 }
+                                content_length = len;
                             }
+                            headers.push((key.to_ascii_lowercase(), value.to_owned()));
                         }
+                        parsed_meta = Some((method, path, headers));
                         header_end = Some(pos + 4);
                     }
                     if let Some(start) = header_end
                         && buf.len() >= start + content_length
                     {
-                        buf.truncate(start + content_length);
-                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                        let (method, path, headers) = parsed_meta?;
+                        let body = std::str::from_utf8(&buf[start..start + content_length])
+                            .ok()?
+                            .to_owned();
+                        return Some(ParsedHttpRequest {
+                            method,
+                            path,
+                            headers,
+                            body,
+                        });
                     }
                 }
                 Err(e)
@@ -1264,8 +1468,16 @@ f.addEventListener('change',sync);</script></main></body></html>",
                     if let Some(start) = header_end
                         && buf.len() >= start + content_length
                     {
-                        buf.truncate(start + content_length);
-                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                        let (method, path, headers) = parsed_meta?;
+                        let body = std::str::from_utf8(&buf[start..start + content_length])
+                            .ok()?
+                            .to_owned();
+                        return Some(ParsedHttpRequest {
+                            method,
+                            path,
+                            headers,
+                            body,
+                        });
                     }
                     break;
                 }
@@ -1276,14 +1488,23 @@ f.addEventListener('change',sync);</script></main></body></html>",
         if buf.len() < start + content_length {
             return None;
         }
-        buf.truncate(start + content_length);
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        let (method, path, headers) = parsed_meta?;
+        let body = std::str::from_utf8(&buf[start..start + content_length])
+            .ok()?
+            .to_owned();
+        Some(ParsedHttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
     }
 
     pub(super) fn render_manage_html(
         req: &LocalManageRequest,
         action_path: &str,
         csrf: &str,
+        nonce: &str,
     ) -> String {
         let mut perms_html = String::new();
         if req.active_local.is_empty() {
@@ -1318,6 +1539,11 @@ f.addEventListener('change',sync);</script></main></body></html>",
             }
         }
         let preset_name = preset_label(req.preset);
+        let empty_disabled = if req.active_local.is_empty() && req.local_preferences.is_empty() {
+            " disabled"
+        } else {
+            ""
+        };
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -1332,21 +1558,27 @@ pre.summary{{white-space:pre-wrap;font-family:inherit;background:Field;border:1p
 fieldset{{border:1px solid GrayText;border-radius:8px;padding:10px 12px;margin:10px 0;}}\
 legend{{font-weight:600;padding:0 6px;}}\
 .row{{display:flex;align-items:center;gap:8px;padding:4px 2px;cursor:pointer;}}\
-.actions{{display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
+.actions{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap;}}\
+.btns{{display:flex;gap:10px;flex-wrap:wrap;}}\
 button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
 </style></head><body><main>\
 <h1>独立本机权限与隐私管理（高一级受信界面）</h1>\
-<p>当前预设：<span class=\"badge\">{preset_name}</span>（仅限本次登录；普通业务前端无权直接修改）</p>\
+<p>当前预设：<span class=\"badge\">{preset_name}</span>（仅限本次登录；普通业务前端无权直接修改，按 Esc 关闭）</p>\
 <pre class=\"summary\">{}</pre>\
 <form method=\"post\" action=\"{action_path}\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <fieldset><legend>本次登录已开启的本机权限（勾选即立即撤销）</legend>{perms_html}</fieldset>\
 <fieldset><legend>本机永久免提醒偏好（勾选即清除并恢复读取提醒）</legend>{prefs_html}</fieldset>\
 <div class=\"actions\">\
-<button type=\"submit\" name=\"action\" value=\"cancel\">关闭</button>\
-<button type=\"submit\" name=\"action\" value=\"revoke_all_local\">一键关闭全部本机预选</button>\
-<button type=\"submit\" name=\"action\" value=\"apply\" autofocus>应用所选撤销</button>\
-</div></form></main></body></html>",
+<span id=\"countdown\" class=\"badge\" aria-live=\"off\">剩余 118 秒</span>\
+<div class=\"btns\">\
+<button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\">关闭</button>\
+<button type=\"submit\" name=\"action\" value=\"revoke_all_local\" id=\"revokeAllBtn\"{empty_disabled}>一键关闭全部本机预选</button>\
+<button type=\"submit\" name=\"action\" value=\"apply\" id=\"applyBtn\"{empty_disabled}>应用所选撤销</button>\
+</div></div></form>\
+<script nonce=\"{nonce}\">let sec=118;const cd=document.getElementById('countdown');\
+const timer=setInterval(()=>{{sec=Math.max(0,sec-1);cd.textContent=sec>0?'剩余 '+sec+' 秒':'管理会话已超时';if(sec===0){{clearInterval(timer);document.getElementById('applyBtn').disabled=true;document.getElementById('revokeAllBtn').disabled=true;}}}},1000);\
+document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault();document.getElementById('cancelBtn').click();}}}});</script></main></body></html>",
             html_escape(&req.summary)
         )
     }
@@ -1396,16 +1628,34 @@ button{{padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;}}\
     }
 
     #[cfg(windows)]
-    fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
+    fn write_response(stream: &mut TcpStream, status: &str, nonce: &str, body: &str) {
         let response = format!(
             "HTTP/1.1 {status}\r\n\
 Content-Type: text/html; charset=utf-8\r\n\
 Cache-Control: no-store\r\n\
+Referrer-Policy: no-referrer\r\n\
+X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
-Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{body}",
             body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[cfg(windows)]
+    fn write_redirect(stream: &mut TcpStream, location: &str) {
+        let response = format!(
+            "HTTP/1.1 303 See Other\r\n\
+Location: {location}\r\n\
+Cache-Control: no-store\r\n\
+Referrer-Policy: no-referrer\r\n\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n"
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
@@ -1421,13 +1671,18 @@ Connection: close\r\n\r\n{body}",
             .ok_or(())?;
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ())?;
         let port = listener.local_addr().map_err(|_| ())?.port();
+        let _port_guard = crate::register_local_port(port);
         listener.set_nonblocking(true).map_err(|_| ())?;
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let path = format!("/_ddh/local-confirm/{token}");
-        let url = format!("http://127.0.0.1:{port}{path}");
+        let expected_host = format!("127.0.0.1:{port}");
+        let expected_origin = format!("http://127.0.0.1:{port}");
+        // Avoid exposing the secret confirmation token in msedge.exe argv (`SEC-01`).
+        let bootstrap_url = format!("{expected_origin}/");
         let profile = std::env::temp_dir().join(format!("ddh-local-confirm-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&profile).map_err(|_| ())?;
+        crate::create_private_temp_dir(&profile).map_err(|_| ())?;
         let mut child = std::process::Command::new(edge)
             .args([
                 "--inprivate",
@@ -1439,42 +1694,67 @@ Connection: close\r\n\r\n{body}",
                 "--window-size=680,760",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--app={url}"))
+            .arg(format!("--app={bootstrap_url}"))
             .spawn()
             .map_err(|_| {
                 let _ = std::fs::remove_dir_all(&profile);
             })?;
-        let html = render_html(req, &path, &csrf);
+        let browser = match crate::SpawnedBrowser::from_child(&child) {
+            Some(b) => b,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(());
+            }
+        };
+        let html = render_html(req, &path, &csrf, &nonce);
+        let done_html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><p>已收到本机确认结果，可关闭窗口。</p><script nonce=\"{nonce}\">window.close();</script>"
+        );
         let deadline = Instant::now() + Duration::from_secs(118);
+        let mut state = ModalSessionState::default();
         let mut outcome: Option<LocalLoginDecision> = None;
         while Instant::now() < deadline {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let Some(raw) = read_http_request(&mut stream) else {
-                        write_response(&mut stream, "400 Bad Request", "Bad request");
+                Ok((mut stream, peer_addr)) => {
+                    if !browser.owns_tcp_peer(peer_addr, port) {
+                        write_response(&mut stream, "403 Forbidden", &nonce, "Untrusted peer");
+                        continue;
+                    }
+                    let Some(parsed) = read_http_request(&mut stream) else {
+                        write_response(&mut stream, "400 Bad Request", &nonce, "Bad request");
                         continue;
                     };
-                    let first_line = raw.lines().next().unwrap_or("");
-                    if first_line.starts_with(&format!("GET {path} HTTP/")) {
-                        write_response(&mut stream, "200 OK", &html);
-                    } else if first_line.starts_with(&format!("POST {path} HTTP/")) {
-                        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                        match parse_post(body, &csrf) {
+                    match validate_modal_request(
+                        &parsed,
+                        &expected_host,
+                        &expected_origin,
+                        &path,
+                        &mut state,
+                    ) {
+                        Ok(ModalAction::RedirectToToken) => write_redirect(&mut stream, &path),
+                        Ok(ModalAction::ServeForm) => {
+                            write_response(&mut stream, "200 OK", &nonce, &html);
+                        }
+                        Ok(ModalAction::Submit(body)) => match parse_post(body, &csrf) {
                             Ok(decision) => {
                                 outcome = decision;
-                                write_response(
-                                    &mut stream,
-                                    "200 OK",
-                                    "<!doctype html><meta charset=\"utf-8\"><p>已收到本机确认结果，可关闭窗口。</p><script>window.close();</script>",
-                                );
+                                write_response(&mut stream, "200 OK", &nonce, &done_html);
                                 break;
                             }
                             Err(_) => {
-                                write_response(&mut stream, "403 Forbidden", "Invalid request");
+                                write_response(
+                                    &mut stream,
+                                    "403 Forbidden",
+                                    &nonce,
+                                    "Invalid request",
+                                );
                             }
+                        },
+                        Err((status, msg)) => {
+                            write_response(&mut stream, status, &nonce, msg);
                         }
-                    } else {
-                        write_response(&mut stream, "404 Not Found", "Not found");
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1502,13 +1782,17 @@ Connection: close\r\n\r\n{body}",
             .ok_or(())?;
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ())?;
         let port = listener.local_addr().map_err(|_| ())?.port();
+        let _port_guard = crate::register_local_port(port);
         listener.set_nonblocking(true).map_err(|_| ())?;
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let path = format!("/_ddh/local-manage/{token}");
-        let url = format!("http://127.0.0.1:{port}{path}");
+        let expected_host = format!("127.0.0.1:{port}");
+        let expected_origin = format!("http://127.0.0.1:{port}");
+        let bootstrap_url = format!("{expected_origin}/");
         let profile = std::env::temp_dir().join(format!("ddh-local-manage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&profile).map_err(|_| ())?;
+        crate::create_private_temp_dir(&profile).map_err(|_| ())?;
         let mut child = std::process::Command::new(edge)
             .args([
                 "--inprivate",
@@ -1520,42 +1804,67 @@ Connection: close\r\n\r\n{body}",
                 "--window-size=680,720",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--app={url}"))
+            .arg(format!("--app={bootstrap_url}"))
             .spawn()
             .map_err(|_| {
                 let _ = std::fs::remove_dir_all(&profile);
             })?;
-        let html = render_manage_html(req, &path, &csrf);
+        let browser = match crate::SpawnedBrowser::from_child(&child) {
+            Some(b) => b,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(());
+            }
+        };
+        let html = render_manage_html(req, &path, &csrf, &nonce);
+        let done_html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><p>已更新本机权限与隐私偏好，可关闭窗口。</p><script nonce=\"{nonce}\">window.close();</script>"
+        );
         let deadline = Instant::now() + Duration::from_secs(118);
+        let mut state = ModalSessionState::default();
         let mut outcome: Option<LocalManageDecision> = None;
         while Instant::now() < deadline {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let Some(raw) = read_http_request(&mut stream) else {
-                        write_response(&mut stream, "400 Bad Request", "Bad request");
+                Ok((mut stream, peer_addr)) => {
+                    if !browser.owns_tcp_peer(peer_addr, port) {
+                        write_response(&mut stream, "403 Forbidden", &nonce, "Untrusted peer");
+                        continue;
+                    }
+                    let Some(parsed) = read_http_request(&mut stream) else {
+                        write_response(&mut stream, "400 Bad Request", &nonce, "Bad request");
                         continue;
                     };
-                    let first_line = raw.lines().next().unwrap_or("");
-                    if first_line.starts_with(&format!("GET {path} HTTP/")) {
-                        write_response(&mut stream, "200 OK", &html);
-                    } else if first_line.starts_with(&format!("POST {path} HTTP/")) {
-                        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                        match parse_manage_post(body, &csrf) {
+                    match validate_modal_request(
+                        &parsed,
+                        &expected_host,
+                        &expected_origin,
+                        &path,
+                        &mut state,
+                    ) {
+                        Ok(ModalAction::RedirectToToken) => write_redirect(&mut stream, &path),
+                        Ok(ModalAction::ServeForm) => {
+                            write_response(&mut stream, "200 OK", &nonce, &html);
+                        }
+                        Ok(ModalAction::Submit(body)) => match parse_manage_post(body, &csrf) {
                             Ok(decision) => {
                                 outcome = decision;
-                                write_response(
-                                    &mut stream,
-                                    "200 OK",
-                                    "<!doctype html><meta charset=\"utf-8\"><p>已更新本机权限与隐私偏好，可关闭窗口。</p><script>window.close();</script>",
-                                );
+                                write_response(&mut stream, "200 OK", &nonce, &done_html);
                                 break;
                             }
                             Err(_) => {
-                                write_response(&mut stream, "403 Forbidden", "Invalid request");
+                                write_response(
+                                    &mut stream,
+                                    "403 Forbidden",
+                                    &nonce,
+                                    "Invalid request",
+                                );
                             }
+                        },
+                        Err((status, msg)) => {
+                            write_response(&mut stream, status, &nonce, msg);
                         }
-                    } else {
-                        write_response(&mut stream, "404 Not Found", "Not found");
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1577,8 +1886,9 @@ Connection: close\r\n\r\n{body}",
 mod dialog {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::*,
+        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
     };
+    const EM_SETCUEBANNER: u32 = 0x1501;
     // Standard Win32 dialog resource in DWORD-aligned storage. Native
     // buttons stay outside the browser and cannot receive DOM events.
     struct Template(Vec<u32>, usize);
@@ -1601,7 +1911,7 @@ mod dialog {
             }
             self.word(0)
         }
-        fn control(&mut self, id: u16, box_: [u16; 4], style: u32, title: &str) {
+        fn control_class(&mut self, id: u16, class: u16, box_: [u16; 4], style: u32, title: &str) {
             if self.1 % 2 == 1 {
                 self.word(0);
             }
@@ -1612,13 +1922,17 @@ mod dialog {
             }
             self.word(id);
             self.word(0xffff);
-            self.word(match id {
-                100 | 304 | 440 | 451..=453 => 0x82,
-                105 | 301 | 302 => 0x81,
-                _ => 0x80,
-            });
+            self.word(class);
             self.text(title);
             self.word(0);
+        }
+        fn control(&mut self, id: u16, box_: [u16; 4], style: u32, title: &str) {
+            let class = match id {
+                100 | 304 | 311 | 312 | 440 | 451..=453 => 0x82,
+                105 | 301 | 302 => 0x81,
+                _ => 0x80,
+            };
+            self.control_class(id, class, box_, style, title);
         }
     }
     struct LoginDialogState<'a> {
@@ -1635,6 +1949,29 @@ mod dialog {
                 BM_SETCHECK,
                 WPARAM(usize::from(checked)),
                 LPARAM(0),
+            );
+        }
+    }
+
+    fn set_enabled(window: HWND, id: i32, enabled: bool) {
+        // SAFETY: valid dialog handle and control id.
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), id) {
+                let _ = EnableWindow(ctrl, enabled);
+            }
+        }
+    }
+
+    fn set_cue_banner(window: HWND, id: i32, hint: &str) {
+        let wide: Vec<u16> = hint.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 string sent synchronously to edit control.
+        unsafe {
+            SendDlgItemMessageW(
+                window,
+                id,
+                EM_SETCUEBANNER,
+                WPARAM(1),
+                LPARAM(wide.as_ptr() as isize),
             );
         }
     }
@@ -1657,10 +1994,12 @@ mod dialog {
             retention.retain_local_data = false;
             retention.keep_logged_in = false;
             retention.auto_login = false;
+            retention.background_online = false;
             retention.retain_device_keys = false;
         }
         if !retention.keep_logged_in {
             retention.auto_login = false;
+            retention.background_online = false;
         }
         let mut local_allowed = std::collections::BTreeSet::new();
         for (idx, &perm) in super::LoginPermission::NORMAL_SDK_PERMISSIONS
@@ -1686,13 +2025,23 @@ mod dialog {
     }
 
     fn sync_login_controls(window: HWND, req: &super::LocalLoginRequest) {
-        if !is_checked(window, 401) {
-            for id in [402, 403, 404, 406] {
+        let remember = is_checked(window, 401);
+        if !remember {
+            for id in [402, 403, 404, 405, 406] {
                 set_check(window, id, false);
             }
         }
-        if !is_checked(window, 403) {
-            set_check(window, 404, false);
+        let keep = remember && is_checked(window, 403);
+        if !keep {
+            for id in [404, 405] {
+                set_check(window, id, false);
+            }
+        }
+        for id in [402, 403, 406] {
+            set_enabled(window, id, remember);
+        }
+        for id in [404, 405] {
+            set_enabled(window, id, keep);
         }
         let current = read_login_decision(window);
         let unchanged =
@@ -1805,7 +2154,7 @@ mod dialog {
         run_login_dialog(request, Some(login_events))
     }
 
-    fn present_manage(summary: &str, handler: DLGPROC) -> i32 {
+    fn present_manage(summary: &str, handler: DLGPROC, allow_confirm: bool) -> i32 {
         let mut t = Template(Vec::new(), 0);
         t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
         t.long(0);
@@ -1825,11 +2174,19 @@ mod dialog {
         t.control(
             1,
             [238, 172, 88, 24],
-            WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+            WS_TABSTOP.0,
             "确认撤销",
         );
         // SAFETY: aligned template valid until DialogBoxIndirectParamW returns.
-        unsafe { DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(0)) as i32 }
+        unsafe {
+            DialogBoxIndirectParamW(
+                None,
+                t.0.as_ptr().cast(),
+                None,
+                handler,
+                LPARAM(isize::from(allow_confirm)),
+            ) as i32
+        }
     }
 
     pub(super) fn show_manage(
@@ -1843,8 +2200,9 @@ mod dialog {
                 "即将清除本机永久免提醒：{}（{}）",
                 item.label, item.purpose
             ));
+            lines.push("点击「确认撤销」将仅清除此本机永久免提醒偏好。".into());
             let text = lines.join("\n");
-            let choice = present_manage(&text, Some(manage_confirm_events));
+            let choice = present_manage(&text, Some(manage_confirm_events), true);
             return if choice == 1 {
                 Some(super::LocalManageDecision {
                     revoke_permissions: Vec::new(),
@@ -1864,15 +2222,29 @@ mod dialog {
             lines.push(format!("已开启的本机预选权限：{names}"));
         }
         if !request.local_preferences.is_empty() {
+            let prefs = request
+                .local_preferences
+                .iter()
+                .map(|p| format!("{}（{}）", p.label, p.purpose))
+                .collect::<Vec<_>>()
+                .join("、");
             lines.push(format!(
-                "已记住的本机永久免提醒对象数：{}",
+                "已记住的本机永久免提醒偏好（{} 项）：{prefs}",
                 request.local_preferences.len()
             ));
         }
-        lines.push("点击「确认撤销」将关闭所有本机预选并清除聚焦对象。".into());
+        let has_items = !request.active_local.is_empty() || !request.local_preferences.is_empty();
+        if has_items {
+            lines.push(
+                "点击「确认撤销」将关闭本次登录的全部本机预选权限，并清除以上全部本机永久免提醒偏好。"
+                    .into(),
+            );
+        } else {
+            lines.push("当前没有已开启的本机预选权限或本机永久免提醒偏好。".into());
+        }
         let text = lines.join("\n");
-        let choice = present_manage(&text, Some(manage_confirm_events));
-        if choice == 1 {
+        let choice = present_manage(&text, Some(manage_confirm_events), has_items);
+        if choice == 1 && has_items {
             Some(super::LocalManageDecision {
                 revoke_permissions: vec!["localPrivacy".into(), "device".into()],
                 forget_local_objects: request
@@ -1890,13 +2262,16 @@ mod dialog {
         window: HWND,
         msg: u32,
         param: WPARAM,
-        _: LPARAM,
+        lparam: LPARAM,
     ) -> isize {
         unsafe {
             match msg {
                 WM_INITDIALOG => {
                     if SetTimer(Some(window), 1, 118_000, None) == 0 {
                         let _ = EndDialog(window, 0);
+                    }
+                    if lparam.0 == 0 {
+                        set_enabled(window, 1, false);
                     }
                     return 1;
                 }
@@ -2134,7 +2509,7 @@ mod dialog {
         let mut t = Template(Vec::new(), 0);
         t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
         t.long(0);
-        for n in [4, 0, 0, 338, 226, 0, 0] {
+        for n in [5, 0, 0, 338, 256, 0, 0] {
             t.word(n)
         }
         t.text("白日梦酒店 · 即将读取本地隐私数据");
@@ -2142,21 +2517,16 @@ mod dialog {
         t.text("MS Shell Dlg 2");
         t.control(
             105,
-            [12, 10, 314, 165],
+            [12, 10, 314, 156],
             WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
             &summary.replace('\n', "\r\n"),
         );
-        for (i, title) in ["单次", "单运行", "永久（危险：不再问）"]
-            .into_iter()
-            .enumerate()
-        {
-            t.control(
-                201 + i as u16,
-                [12 + 107 * i as u16, 186, 100, 26],
-                WS_TABSTOP.0,
-                title,
-            );
-        }
+        // Safe actions + dedicated visible Cancel button on upper row; dangerous permanent option
+        // separated onto a full-width lower row so CJK text never clips (UI-05).
+        t.control(201, [12, 176, 98, 24], WS_TABSTOP.0, "单次");
+        t.control(202, [118, 176, 98, 24], WS_TABSTOP.0, "单运行");
+        t.control(2, [224, 176, 102, 24], WS_TABSTOP.0, "取消");
+        t.control(203, [12, 214, 314, 24], WS_TABSTOP.0, "永久（危险：不再问）");
         // SAFETY: aligned template, valid until the synchronous dialog exits.
         let choice = unsafe {
             DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, handler, LPARAM(init))
@@ -2227,6 +2597,13 @@ mod dialog {
                     SetWindowLongPtrW(window, GWLP_USERDATA, lparam.0);
                     if SetTimer(Some(window), 1, 110_000, None) == 0 {
                         let _ = EndDialog(window, 0);
+                    }
+                    let ptr = lparam.0 as *const PasswordDialogState;
+                    if let Some(state) = ptr.as_ref() {
+                        set_cue_banner(window, 301, "请输入本机加密密码");
+                        if state.create {
+                            set_cue_banner(window, 302, "请再次输入密码确认");
+                        }
                     }
                     return 1;
                 }
@@ -2302,27 +2679,35 @@ mod dialog {
         let mut t = Template(Vec::new(), 0);
         t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
         t.long(0);
-        for n in [7, 0, 0, 340, 212, 0, 0] {
+        for n in [9, 0, 0, 340, 244, 0, 0] {
             t.word(n);
         }
         t.text("白日梦酒店 · 设置本机加密密码");
         t.word(10);
         t.text("MS Shell Dlg 2");
-        t.control(100, [14, 10, 312, 54], 0x80, &prompt);
+        t.control_class(
+            100,
+            0x81,
+            [14, 10, 312, 62],
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            &prompt,
+        );
+        t.control(311, [14, 78, 312, 12], 0x80, "新密码：");
         let pw_style = WS_TABSTOP.0 | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32;
-        t.control(301, [14, 70, 312, 18], pw_style, "");
-        t.control(302, [14, 94, 312, 18], pw_style, "");
+        t.control(301, [14, 92, 312, 18], pw_style, "");
+        t.control(312, [14, 114, 312, 12], 0x80, "确认密码：");
+        t.control(302, [14, 128, 312, 18], pw_style, "");
         t.control(
             303,
-            [14, 118, 312, 24],
+            [14, 152, 312, 24],
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             "我已确认：密码丢失后数据永久丢失且备份不可恢复",
         );
-        t.control(304, [14, 146, 312, 16], 0x80, "");
-        t.control(2, [142, 174, 84, 24], WS_TABSTOP.0, "取消");
+        t.control(304, [14, 180, 312, 16], 0x80, "");
+        t.control(2, [142, 206, 84, 24], WS_TABSTOP.0, "取消");
         t.control(
             1,
-            [234, 174, 92, 24],
+            [234, 206, 92, 24],
             WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
             "确认设置密码",
         );
@@ -2354,20 +2739,27 @@ mod dialog {
         let mut t = Template(Vec::new(), 0);
         t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
         t.long(0);
-        for n in [5, 0, 0, 320, 146, 0, 0] {
+        for n in [6, 0, 0, 320, 164, 0, 0] {
             t.word(n);
         }
         t.text("白日梦酒店 · 输入本机加密密码解锁");
         t.word(10);
         t.text("MS Shell Dlg 2");
-        t.control(100, [14, 12, 292, 42], 0x80, &summary.replace('\n', "\r\n"));
+        t.control_class(
+            100,
+            0x81,
+            [14, 10, 292, 48],
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            &summary.replace('\n', "\r\n"),
+        );
+        t.control(311, [14, 64, 292, 12], 0x80, "本机密码：");
         let pw_style = WS_TABSTOP.0 | WS_BORDER.0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32;
-        t.control(301, [14, 60, 292, 18], pw_style, "");
-        t.control(304, [14, 84, 292, 16], 0x80, "");
-        t.control(2, [132, 110, 80, 24], WS_TABSTOP.0, "取消");
+        t.control(301, [14, 78, 292, 18], pw_style, "");
+        t.control(304, [14, 102, 292, 16], 0x80, "");
+        t.control(2, [132, 126, 80, 24], WS_TABSTOP.0, "取消");
         t.control(
             1,
-            [220, 110, 86, 24],
+            [220, 126, 86, 24],
             WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
             "解锁",
         );
@@ -2458,6 +2850,105 @@ mod dialog {
         let got = run_password_unlock("解锁日记", Some(ok_proc)).expect("unlock accepted");
         assert_eq!(&*got, b"unlock-secret");
         assert!(run_password_unlock("解锁日记", Some(cancel_proc)).is_none());
+    }
+
+    #[test]
+    fn ui05_and_ui06_win32_dialogs_have_labels_cancel_button_and_background_online_cascade() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        // 1. UI-05: Password create dialog exposes static labels 311/312 and scrollable edit 100.
+        unsafe extern "system" fn check_pw_controls(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    password_events(window, msg, param, lparam);
+                    assert!(GetDlgItem(Some(window), 311).is_ok());
+                    assert!(GetDlgItem(Some(window), 312).is_ok());
+                    let warn = GetDlgItem(Some(window), 100).unwrap();
+                    let style = GetWindowLongW(warn, GWL_STYLE) as u32;
+                    assert_ne!(style & WS_VSCROLL.0, 0);
+                    assert_ne!(style & (ES_READONLY as u32), 0);
+                    assert_ne!(style & (ES_MULTILINE as u32), 0);
+                    return password_events(window, WM_COMMAND, WPARAM(2), LPARAM(0));
+                }
+                password_events(window, msg, param, lparam)
+            }
+        }
+        assert!(run_password_create("标签检查", Some(check_pw_controls)).is_none());
+
+        // 2. UI-05: Local privacy dialog exposes a real visible Cancel button control id=2.
+        unsafe extern "system" fn check_privacy_cancel(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    private_event(window, msg, param, lparam);
+                    assert!(GetDlgItem(Some(window), 2).is_ok());
+                    return private_event(window, WM_COMMAND, WPARAM(2), LPARAM(0));
+                }
+                private_event(window, msg, param, lparam)
+            }
+        }
+        assert_eq!(present("隐私取消检查", Some(check_privacy_cancel), 0), 0);
+
+        // 3. UI-06: Unchecking keepLoggedIn (403) or rememberAccount (401) cascades backgroundOnline (405)
+        // to false and disables dependent checkboxes.
+        unsafe extern "system" fn check_cascade(
+            window: HWND,
+            msg: u32,
+            param: WPARAM,
+            lparam: LPARAM,
+        ) -> isize {
+            unsafe {
+                if msg == WM_INITDIALOG {
+                    login_events(window, msg, param, lparam);
+                    assert!(is_checked(window, 405));
+                    // Uncheck keepLoggedIn (403) -> 404 & 405 must uncheck and disable.
+                    set_check(window, 403, false);
+                    login_events(window, WM_COMMAND, WPARAM(403), LPARAM(0));
+                    assert!(!is_checked(window, 404));
+                    assert!(!is_checked(window, 405));
+                    assert!(!IsWindowEnabled(GetDlgItem(Some(window), 404).unwrap()).as_bool());
+                    assert!(!IsWindowEnabled(GetDlgItem(Some(window), 405).unwrap()).as_bool());
+                    // Re-check 403 and 405, then uncheck rememberAccount (401) -> all 402..=406 uncheck & disable.
+                    set_check(window, 403, true);
+                    login_events(window, WM_COMMAND, WPARAM(403), LPARAM(0));
+                    set_check(window, 405, true);
+                    set_check(window, 401, false);
+                    login_events(window, WM_COMMAND, WPARAM(401), LPARAM(0));
+                    for id in 402..=406 {
+                        assert!(!is_checked(window, id), "control {id} must uncheck");
+                        assert!(
+                            !IsWindowEnabled(GetDlgItem(Some(window), id).unwrap()).as_bool(),
+                            "control {id} must disable"
+                        );
+                    }
+                    return login_events(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+                }
+                login_events(window, msg, param, lparam)
+            }
+        }
+        let policy =
+            super::UnifiedLoginPolicy::from_preset(super::LoginPreset::Personal, "traveler")
+                .unwrap();
+        let req = super::LocalLoginRequest {
+            summary: "级联检查".into(),
+            product: "traveler".into(),
+            preset: policy.preset,
+            retention: policy.retention,
+            cloud_allowed: policy.cloud_allowed,
+            local_allowed: policy.local_allowed,
+        };
+        let decision = run_login_dialog(&req, Some(check_cascade)).expect("confirmed");
+        assert!(!decision.retention.remember_account);
+        assert!(!decision.retention.background_online);
     }
 }
 
@@ -2816,12 +3307,44 @@ mod tests {
             cloud_allowed: BTreeSet::new(),
             local_allowed: base.local_allowed,
         };
-        let html = isolated_modal::render_html(&req, "/_ddh/local-confirm/tok", "csrf123");
+        let html = isolated_modal::render_html(&req, "/_ddh/local-confirm/tok", "csrf123", "nonce1");
         assert!(html.contains("当前预设：<span id=\"presetBadge\""));
         assert!(html.contains("value=\"foregroundMicrophone\" checked"));
         assert!(html.contains("value=\"localPrivacyRead\">"));
         assert!(!html.contains("value=\"localPrivacyRead\" checked"));
         assert!(html.contains("aria-live=\"polite\""));
+        // UI-15: no autofocus on affirmative submit button, plus visible countdown & Escape cancel.
+        assert!(!html.contains("autofocus"));
+        assert!(html.contains("剩余 118 秒"));
+        assert!(html.contains("e.key==='Escape'"));
+        assert!(html.contains("<script nonce=\"nonce1\">"));
+        // UI-06: JS cascades backgroundOnline when rememberAccount or keepLoggedIn unchecked.
+        assert!(html.contains("bg.checked=false"));
+        assert!(html.contains("bg.disabled=!rem.checked||!stay.checked"));
+
+        // UI-06: parse_post cascades background_online=false when keepLoggedIn or rememberAccount unchecked.
+        let body_no_keep = "csrf=csrf123&action=confirm&ret_rememberAccount=1&ret_backgroundOnline=1&ret_retainDeviceKeys=1";
+        let dec_no_keep = isolated_modal::parse_post(body_no_keep, "csrf123")
+            .unwrap()
+            .expect("confirmed");
+        assert!(!dec_no_keep.retention.keep_logged_in);
+        assert!(!dec_no_keep.retention.background_online);
+
+        let manage_html = isolated_modal::render_manage_html(
+            &LocalManageRequest {
+                summary: "管理弹窗".into(),
+                preset: LoginPreset::Personal,
+                active_local: BTreeSet::new(),
+                local_preferences: Vec::new(),
+                focus_object: None,
+            },
+            "/_ddh/local-manage/tok",
+            "csrf123",
+            "nonce2",
+        );
+        assert!(!manage_html.contains("autofocus"));
+        assert!(manage_html.contains("剩余 118 秒"));
+        assert!(manage_html.contains("e.key==='Escape'"));
 
         // Confirm Script minus ForegroundMicrophone
         let body = "csrf=csrf123&action=confirm&ret_rememberAccount=1&ret_retainLocalData=1&ret_keepLoggedIn=1&ret_autoLogin=1&ret_backgroundOnline=1&ret_retainDeviceKeys=1&perm=notifications&perm=backgroundRun&perm=foregroundCamera&perm=singleLocation&perm=clipboardWrite";
@@ -2865,7 +3388,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let body = "csrf=tok999&action=apply&revokePerm=foregroundMicrophone&forgetObject=obj-123";
         let header = format!(
-            "POST /_ddh/local-manage/abc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+            "POST /_ddh/local-manage/abc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
             body.len()
         );
         let client = std::thread::spawn(move || {
@@ -2880,12 +3405,11 @@ mod tests {
             s.flush().unwrap();
         });
         let (mut server, _) = listener.accept().unwrap();
-        let raw = isolated_modal::read_http_request(&mut server).expect("full HTTP request");
+        let parsed = isolated_modal::read_http_request(&mut server).expect("full HTTP request");
         client.join().unwrap();
-        let (_, parsed_body) = raw.split_once("\r\n\r\n").unwrap();
-        assert_eq!(parsed_body, body);
+        assert_eq!(parsed.body, body);
 
-        let decision = isolated_modal::parse_manage_post(parsed_body, "tok999")
+        let decision = isolated_modal::parse_manage_post(&parsed.body, "tok999")
             .unwrap()
             .expect("applied");
         assert_eq!(decision.revoke_permissions, vec!["foregroundMicrophone"]);
@@ -2898,8 +3422,167 @@ mod tests {
             "CLOUD_PERMISSION_IMMUTABLE_LOCALLY"
         );
         assert_eq!(
-            isolated_modal::parse_manage_post(parsed_body, "wrong").unwrap_err(),
+            isolated_modal::parse_manage_post(&parsed.body, "wrong").unwrap_err(),
             "CSRF_MISMATCH"
         );
+    }
+
+    #[test]
+    fn sec01_isolated_modal_rejects_duplicate_content_length_bad_host_origin_and_second_get() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+
+        // 1. Duplicate Content-Length is rejected (returns None -> 400 Bad Request).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dup_req = format!(
+            "POST /_ddh/local-confirm/tok HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+            addr.port(),
+            addr.port()
+        );
+        let c = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(dup_req.as_bytes()).unwrap();
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        assert!(isolated_modal::read_http_request(&mut srv).is_none());
+        c.join().unwrap();
+
+        // 2. Host/Origin/Sec-Fetch-Site/one-time GET enforcement.
+        let host = "127.0.0.1:45555";
+        let origin = "http://127.0.0.1:45555";
+        let path = "/_ddh/local-confirm/tok";
+        let mut state = isolated_modal::ModalSessionState::default();
+
+        // POST before GET fails 403.
+        let post_valid = isolated_modal::ParsedHttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            headers: vec![
+                ("host".into(), host.into()),
+                ("origin".into(), origin.into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ],
+            body: "csrf=x&action=confirm".into(),
+        };
+        assert_eq!(
+            isolated_modal::validate_modal_request(&post_valid, host, origin, path, &mut state)
+                .unwrap_err()
+                .0,
+            "403 Forbidden"
+        );
+
+        // First GET succeeds; 2nd GET is rejected with 404 (one-time token consumption).
+        let get_valid = isolated_modal::ParsedHttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            headers: vec![
+                ("host".into(), host.into()),
+                ("sec-fetch-site".into(), "none".into()),
+            ],
+            body: String::new(),
+        };
+        assert_eq!(
+            isolated_modal::validate_modal_request(&get_valid, host, origin, path, &mut state),
+            Ok(isolated_modal::ModalAction::ServeForm)
+        );
+        assert_eq!(
+            isolated_modal::validate_modal_request(&get_valid, host, origin, path, &mut state)
+                .unwrap_err()
+                .0,
+            "404 Not Found"
+        );
+
+        // Mismatched Host, Origin, or Sec-Fetch-Site on POST all return 403 Forbidden.
+        for bad_headers in [
+            vec![
+                ("host".into(), "evil.example:45555".into()),
+                ("origin".into(), origin.into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ],
+            vec![
+                ("host".into(), host.into()),
+                ("origin".into(), "http://evil.example".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ],
+            vec![
+                ("host".into(), host.into()),
+                ("origin".into(), origin.into()),
+                ("sec-fetch-site".into(), "cross-site".into()),
+            ],
+            vec![
+                ("host".into(), host.into()),
+                ("origin".into(), origin.into()),
+            ],
+        ] {
+            let bad_post = isolated_modal::ParsedHttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                headers: bad_headers,
+                body: "csrf=x&action=confirm".into(),
+            };
+            assert_eq!(
+                isolated_modal::validate_modal_request(&bad_post, host, origin, path, &mut state)
+                    .unwrap_err()
+                    .0,
+                "403 Forbidden"
+            );
+        }
+
+        // Valid POST after GET succeeds.
+        assert_eq!(
+            isolated_modal::validate_modal_request(&post_valid, host, origin, path, &mut state),
+            Ok(isolated_modal::ModalAction::Submit("csrf=x&action=confirm"))
+        );
+    }
+
+    #[test]
+    fn sec08_staged_retention_preserves_incognito_and_temporary_over_personal_binding() {
+        let personal_binding = AccountRetention::for_preset(LoginPreset::Personal);
+
+        // Incognito MUST NOT be overwritten with Personal persistence.
+        let (preset_inc, ret_inc) =
+            effective_staged_retention(Some("incognito"), personal_binding);
+        assert_eq!(preset_inc, LoginPreset::Incognito);
+        assert_eq!(ret_inc, AccountRetention::for_preset(LoginPreset::Incognito));
+        assert!(!ret_inc.remember_account && !ret_inc.retain_local_data && !ret_inc.keep_logged_in);
+        assert!(!ret_inc.auto_login && !ret_inc.background_online && !ret_inc.retain_device_keys);
+
+        let op1 = uuid::Uuid::new_v4();
+        let staged_inc = Choices::stage_handshake(
+            op1,
+            "traveler",
+            "__Host-ddh-traveler-session=inc".into(),
+            preset_inc,
+            ret_inc,
+            BTreeSet::new(),
+            1000,
+            120,
+        )
+        .unwrap();
+        let req_inc = staged_inc.staged_request("incognito".into());
+        assert_eq!(req_inc.preset, LoginPreset::Incognito);
+        assert_eq!(req_inc.retention, AccountRetention::for_preset(LoginPreset::Incognito));
+
+        // Temporary MUST disable retain_local_data/keep_logged_in/auto_login/background_online.
+        let (preset_tmp, ret_tmp) =
+            effective_staged_retention(Some("temporary"), personal_binding);
+        assert_eq!(preset_tmp, LoginPreset::Temporary);
+        assert_eq!(ret_tmp, AccountRetention::for_preset(LoginPreset::Temporary));
+        assert!(ret_tmp.remember_account && ret_tmp.retain_device_keys);
+        assert!(
+            !ret_tmp.retain_local_data
+                && !ret_tmp.keep_logged_in
+                && !ret_tmp.auto_login
+                && !ret_tmp.background_online
+        );
+
+        // Stricter local binding policy is preserved (never loosened by Personal Stage-1 preset).
+        let mut strict_binding = personal_binding;
+        strict_binding.auto_login = false;
+        strict_binding.background_online = false;
+        let (preset_p, ret_p) = effective_staged_retention(Some("personal"), strict_binding);
+        assert_eq!(preset_p, LoginPreset::Personal);
+        assert!(!ret_p.auto_login && !ret_p.background_online);
     }
 }

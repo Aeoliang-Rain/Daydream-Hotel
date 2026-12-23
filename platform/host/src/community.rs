@@ -27,8 +27,13 @@ impl Window {
         &self,
         c: &Connection,
         req: &axum::extract::Request,
-    ) -> Outcome<(reqwest::RequestBuilder, tls_channel::Lease)> {
-        if !self.target.accepts(req)
+        local_port: u16,
+    ) -> Outcome<(
+        reqwest::RequestBuilder,
+        tls_channel::Lease,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    )> {
+        if self.target.accepts_peer(req, local_port).is_err()
             || req.headers().contains_key(header::PROXY_AUTHORIZATION)
             || req.headers().contains_key(header::AUTHORIZATION)
             || req.headers().contains_key(header::COOKIE)
@@ -39,8 +44,8 @@ impl Window {
             .end
             .checked_duration_since(tokio::time::Instant::now())
             .ok_or_else(blocked)?;
-        let lease = self.target.streams.acquire(remain).ok_or_else(blocked)?;
-        Ok((request(c)?, lease))
+        let (lease, extra) = self.target.acquire_lease(remain).ok_or_else(blocked)?;
+        Ok((request(c)?, lease, extra))
     }
 }
 pub(super) async fn launch(
@@ -84,13 +89,15 @@ pub(super) async fn launch(
         .min(1800);
     let end = tokio::time::Instant::now() + Duration::from_secs(ttl);
     let (keep, revoked) = tokio::sync::oneshot::channel();
+    let mut target = BrowserChannel::new(&url).ok_or_else(blocked)?;
+    let (done, exit) = tokio::sync::oneshot::channel();
+    let browser = open_profile(&url, true, s.port, Some(done))?;
+    target.attach_browser(browser);
     let window = Arc::new(Window {
         _live: keep,
-        target: BrowserChannel::new(&url).ok_or_else(blocked)?,
+        target,
         end,
     });
-    let (done, exit) = tokio::sync::oneshot::channel();
-    open_profile(&url, true, s.port, Some(done))?;
     c.binding.community = Some(window.clone());
     drop(lock);
     let current = Arc::downgrade(&window);

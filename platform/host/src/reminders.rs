@@ -269,6 +269,9 @@ mod permission_tests {
             session: Some("hotel=local".into()),
             modes: vec![],
             legal: Value::Null,
+            session_gen: 1,
+            verified_custody: None,
+            custody_cache: Default::default(),
         };
         (
             Arc::new(Local {

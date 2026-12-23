@@ -265,6 +265,9 @@ mod tests {
             session: Some("session=local".into()),
             modes: vec![],
             legal: serde_json::Value::Null,
+            session_gen: 1,
+            verified_custody: None,
+            custody_cache: Default::default(),
         };
         let s = Arc::new(Local {
             access: std::sync::Mutex::new(Access::new("new")),

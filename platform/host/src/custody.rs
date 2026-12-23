@@ -9,9 +9,105 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VerifiedCustody {
+    pub(super) instance: String,
+    pub(super) owner: String,
+    pub(super) generation: String,
+    pub(super) session_gen: u64,
+}
+
+struct CachedVaultEntry {
+    label: String,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    last_used: Instant,
+    vault: DeviceVault,
+}
+
+#[derive(Default)]
+pub(super) struct VaultSessionCache {
+    entry: Option<CachedVaultEntry>,
+}
+
+impl VaultSessionCache {
+    pub(super) fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    fn take_if_fresh(&mut self, label: &str, file_len: u64, modified: Option<SystemTime>) -> Option<DeviceVault> {
+        let entry = self.entry.take()?;
+        if entry.label == label
+            && entry.file_len == file_len
+            && entry.modified == modified
+            && entry.last_used.elapsed() < Duration::from_secs(60)
+        {
+            Some(entry.vault)
+        } else {
+            None
+        }
+    }
+
+    fn store(&mut self, label: String, file_len: u64, modified: Option<SystemTime>, vault: DeviceVault) {
+        self.entry = Some(CachedVaultEntry {
+            label,
+            file_len,
+            modified,
+            last_used: Instant::now(),
+            vault,
+        });
+    }
+}
+
+static PASSWORD_PROMPT_GATE: StdMutex<()> = StdMutex::new(());
+
+fn current_unix_secs() -> Safe<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| ())
+}
+
+fn display_dream_id(dream_id: &str) -> &str {
+    if Uuid::parse_str(dream_id).is_ok() && dream_id.len() >= 8 {
+        &dream_id[..8]
+    } else {
+        dream_id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostPasswordScope {
+    instance_id: String,
+    user_id: String,
+    dream_id: String,
+    resource_id: String,
+    key_version: u32,
+    #[serde(default)]
+    location: Option<String>,
+}
+
+fn device_supports_scope_location() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        serde_json::from_value::<PasswordWrapScope>(json!({
+            "instanceId": "inst",
+            "userId": "user",
+            "dreamId": "dream",
+            "resourceId": "res",
+            "keyVersion": 1,
+            "location": "local"
+        }))
+        .is_ok()
+    })
+}
 #[cfg(windows)]
 mod dpapi;
 #[cfg(target_os = "android")]
@@ -227,6 +323,7 @@ where
     result.map_err(|_| ())
 }
 
+#[cfg(test)]
 fn local(
     root: &Path,
     label: &str,
@@ -234,13 +331,11 @@ fn local(
     user: &str,
     v: &Value,
 ) -> Result<Value, CustodyError> {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| CustodyError::Unavailable)?
-        .as_secs();
+    let now_unix = current_unix_secs().map_err(|_| CustodyError::Unavailable)?;
     local_at(root, label, instance, user, v, now_unix, crypt)
 }
 
+#[cfg(test)]
 fn local_at<F>(
     root: &Path,
     label: &str,
@@ -249,6 +344,23 @@ fn local_at<F>(
     v: &Value,
     now_unix: u64,
     seal: F,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+{
+    local_at_cached(root, label, instance, user, v, now_unix, seal, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_at_cached<F>(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    v: &Value,
+    now_unix: u64,
+    seal: F,
+    mut cache: Option<&mut VaultSessionCache>,
 ) -> Result<Value, CustodyError>
 where
     F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
@@ -267,25 +379,42 @@ where
         .open(path.with_extension("lock"))
         .map_err(|_| CustodyError::Unavailable)?;
     guard.try_lock().map_err(|_| CustodyError::Unavailable)?;
-    let mut vault = match File::open(&path) {
-        Ok(file) => {
-            let mut data = Vec::new();
-            file.take(5 * 1024 * 1024 + 1)
-                .read_to_end(&mut data)
-                .map_err(|_| CustodyError::Unavailable)?;
-            if data.len() > 5 * 1024 * 1024 {
-                return Err(CustodyError::Unavailable);
+    let (mut vault, mut disk_meta) = match fs::metadata(&path) {
+        Ok(meta) => {
+            let file_len = meta.len();
+            let modified = meta.modified().ok();
+            if let Some(cached) = cache
+                .as_deref_mut()
+                .and_then(|c| c.take_if_fresh(label, file_len, modified))
+            {
+                (cached, Some((file_len, modified)))
+            } else {
+                let file = File::open(&path).map_err(|_| CustodyError::Unavailable)?;
+                let mut data = Vec::new();
+                file.take(5 * 1024 * 1024 + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|_| CustodyError::Unavailable)?;
+                if data.len() > 5 * 1024 * 1024 {
+                    return Err(CustodyError::Unavailable);
+                }
+                let decoded = decode(&seal(label, false, &data)?)?;
+                (decoded, Some((file_len, modified)))
             }
-            decode(&seal(label, false, &data)?)?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && op == "status" => {
+            if let Some(c) = cache {
+                c.clear();
+            }
             return Ok(Value::Null);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && op == "create" => {
             let identity = DeviceVault::new(instance, user, &Uuid::new_v4().to_string())
                 .map_err(|_| CustodyError::Unavailable)?;
             create_with(&path, label, &identity, &seal)?;
-            identity
+            let meta = fs::metadata(&path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()));
+            (identity, meta)
         }
         _ => return Err(CustodyError::Unavailable),
     };
@@ -298,10 +427,19 @@ where
     if identity["instanceId"] != instance || identity["userId"] != user {
         return Err(CustodyError::Unavailable);
     }
+    let cache_store = |cache: Option<&mut VaultSessionCache>,
+                       vault: DeviceVault,
+                       disk_meta: Option<(u64, Option<SystemTime>)>| {
+        if let (Some(c), Some((len, modified))) = (cache, disk_meta) {
+            c.store(label.to_owned(), len, modified, vault);
+        }
+    };
     if matches!(op, "status" | "create") {
+        cache_store(cache, vault, disk_meta);
         return Ok(json!({"generation":identity["deviceId"],"device":identity}));
     }
     if v["generation"] != identity["deviceId"] {
+        cache_store(cache, vault, disk_meta);
         return Err(CustodyError::Unavailable);
     }
     let args = &v["args"];
@@ -313,21 +451,53 @@ where
     }
     if is_mls_or_password_op(op) {
         if !args.is_object() || args["deviceId"] != identity["deviceId"] {
+            cache_store(cache, vault, disk_meta);
+            return Err(CustodyError::Unavailable);
+        }
+        #[cfg(not(test))]
+        if matches!(
+            op,
+            "passwordWrapKey" | "passwordUnwrapKey" | "passwordSealPayload" | "passwordOpenPayload"
+        ) {
+            cache_store(cache, vault, disk_meta);
             return Err(CustodyError::Unavailable);
         }
         if op == "passwordUnwrapKey" {
-            return perform_password_unwrap(
+            let res = perform_password_unwrap(
                 &vault, &path, label, instance, user, args, now_unix, &seal,
             );
+            cache_store(cache, vault, disk_meta);
+            return res;
+        }
+        if op == "passwordWrapKey" {
+            let (_, vault_scope_json, _) = parse_validated_password_scope(args, instance, user)?;
+            let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
+            let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
+            let wrapped = parse(vault.password_wrap_key(
+                std::mem::take(&mut *password),
+                std::mem::take(&mut *data_key),
+                &vault_scope_json,
+            ));
+            cache_store(cache, vault, disk_meta);
+            return Ok(wrapped?);
+        }
+        if is_read_only_mls_or_password_op(op) {
+            let pending = perform_mls_or_password(&mut vault, op, args);
+            cache_store(cache, vault, disk_meta);
+            return Ok(pending?.into_value()?);
         }
         let pending = perform_mls_or_password(&mut vault, op, args)?;
         // Persist the updated MLS/vault state atomically before releasing any output or secret.
         create_with(&path, label, &vault, &seal)?;
+        disk_meta = fs::metadata(&path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        cache_store(cache, vault, disk_meta);
         return Ok(pending.into_value()?);
     }
     let result = match op {
         "attest" => {
-            return Ok(vault
+            let out = vault
                 .attest(
                     &args["challenge"].to_string(),
                     text("action")?,
@@ -335,37 +505,47 @@ where
                     now,
                 )
                 .map(Value::String)
-                .map_err(|_| ())?);
+                .map_err(|_| ());
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
         }
         "permit" => {
-            return Ok(vault
+            let out = vault
                 .permit(
                     &args["challenge"].to_string(),
                     &args["approved"].to_string(),
                     now,
                 )
                 .map(Value::String)
-                .map_err(|_| ())?);
+                .map_err(|_| ());
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
         }
         "storageSeal" => {
-            return Ok(parse(vault.storage_seal(
+            let out = parse(vault.storage_seal(
                 &ctx(),
                 &args["targets"].to_string(),
                 text("text")?.to_owned(),
-            ))?);
+            ));
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
         }
         "storageOpen" => {
-            return Ok(vault
+            let out = vault
                 .storage_open(&ctx(), &args["delivery"].to_string())
                 .map(Value::String)
-                .map_err(|_| ())?);
+                .map_err(|_| ());
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
         }
         "storageShare" => {
-            return Ok(parse(vault.storage_share(
+            let out = parse(vault.storage_share(
                 &ctx(),
                 &args["delivery"].to_string(),
                 &args["targets"].to_string(),
-            ))?);
+            ));
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
         }
         "issue" => parse(vault.issue(now))?,
         "prepare" => parse(vault.prepare(
@@ -376,7 +556,11 @@ where
             now,
             args["file"].as_str().map(str::to_owned),
         ))?,
-        "delivery" => return Ok(parse(vault.delivery(&ctx(), text("messageId")?, false))?),
+        "delivery" => {
+            let out = parse(vault.delivery(&ctx(), text("messageId")?, false));
+            cache_store(cache, vault, disk_meta);
+            return Ok(out?);
+        }
         "settle" => {
             vault
                 .delivery(&ctx(), text("messageId")?, true)
@@ -394,6 +578,9 @@ where
                 .map_err(|_| ())?,
         ),
         "clear" => {
+            if let Some(c) = cache {
+                c.clear();
+            }
             fs::remove_file(&path).map_err(|_| ())?;
             match fs::remove_file(guard_path(&path)) {
                 Ok(()) => {}
@@ -408,6 +595,10 @@ where
     };
     // Advance the ratchet, consumed keys and durable outbox in a single replacement.
     create_with(&path, label, &vault, &seal)?;
+    disk_meta = fs::metadata(&path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    cache_store(cache, vault, disk_meta);
     Ok(result)
 }
 
@@ -434,11 +625,11 @@ fn parse_validated_password_scope(
     args: &Value,
     instance: &str,
     user: &str,
-) -> Result<(PasswordWrapScope, String), CustodyError> {
+) -> Result<(HostPasswordScope, String, String), CustodyError> {
     if !args["scope"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let parsed_scope: PasswordWrapScope =
+    let parsed_scope: HostPasswordScope =
         serde_json::from_value(args["scope"].clone()).map_err(|_| CustodyError::Unavailable)?;
     if parsed_scope.instance_id != instance
         || parsed_scope.user_id != user
@@ -448,40 +639,75 @@ fn parse_validated_password_scope(
     {
         return Err(CustodyError::Unavailable);
     }
-    let canonical_scope_json = serde_json::to_value(&parsed_scope)
-        .map_err(|_| CustodyError::Unavailable)?
-        .to_string();
-    Ok((parsed_scope, canonical_scope_json))
+    if let Some(ref loc) = parsed_scope.location
+        && !matches!(loc.as_str(), "local" | "cloud")
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    let resolved_location = parsed_scope.location.as_deref().unwrap_or("cloud");
+    if let Some(arg_loc) = args.get("location").filter(|v| !v.is_null())
+        && arg_loc.as_str() != Some(resolved_location)
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    let guard_scope_json = json!({
+        "instanceId": parsed_scope.instance_id,
+        "userId": parsed_scope.user_id,
+        "dreamId": parsed_scope.dream_id,
+        "resourceId": parsed_scope.resource_id,
+        "keyVersion": parsed_scope.key_version,
+        "location": resolved_location,
+    })
+    .to_string();
+    let vault_scope_json = if device_supports_scope_location() {
+        guard_scope_json.clone()
+    } else {
+        json!({
+            "instanceId": parsed_scope.instance_id,
+            "userId": parsed_scope.user_id,
+            "dreamId": parsed_scope.dream_id,
+            "resourceId": parsed_scope.resource_id,
+            "keyVersion": parsed_scope.key_version,
+        })
+        .to_string()
+    };
+    Ok((parsed_scope, vault_scope_json, guard_scope_json))
 }
 
-fn precheck_password_lockout<F>(
-    root: &Path,
+fn load_and_verify_vault<F>(
+    path: &Path,
     label: &str,
     instance: &str,
     user: &str,
-    args: &Value,
-    now_unix: u64,
+    v: &Value,
     seal: &F,
-) -> Result<String, CustodyError>
+) -> Result<DeviceVault, CustodyError>
 where
     F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
 {
-    let (scope, canonical_scope_json) = parse_validated_password_scope(args, instance, user)?;
-    let vault_path = root.join(label);
-    let guard_file = guard_path(&vault_path);
-    let key = guard_scope_key(instance, user, &canonical_scope_json);
-    let guards = load_guard_map(&guard_file, label, seal)?;
-    if let Some(existing) = guards.get(&key)
-        && existing.check_allowed(now_unix).is_err()
-    {
-        return Err(CustodyError::PasswordLocked {
-            retry_after_secs: existing.locked_until_unix.saturating_sub(now_unix),
-        });
+    let file = File::open(path).map_err(|_| CustodyError::Unavailable)?;
+    let mut data = Vec::new();
+    file.take(5 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| CustodyError::Unavailable)?;
+    if data.len() > 5 * 1024 * 1024 {
+        return Err(CustodyError::Unavailable);
     }
-    Ok(format!(
-        "请为梦境 {} 的加密对象 {}（版本 {}）输入本机密码：",
-        scope.dream_id, scope.resource_id, scope.key_version
-    ))
+    let vault = decode(&seal(label, false, &data)?)?;
+    let identity: Value = serde_json::from_str(
+        &vault
+            .public_identity()
+            .map_err(|_| CustodyError::Unavailable)?,
+    )
+    .map_err(|_| CustodyError::Unavailable)?;
+    if identity["instanceId"] != instance
+        || identity["userId"] != user
+        || v["generation"] != identity["deviceId"]
+        || v["args"]["deviceId"] != identity["deviceId"]
+    {
+        return Err(CustodyError::Unavailable);
+    }
+    Ok(vault)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,9 +728,9 @@ where
     if !args["wrapped"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let (_parsed_scope, canonical_scope_json) =
+    let (_parsed_scope, vault_scope_json, guard_scope_json) =
         parse_validated_password_scope(args, instance, user)?;
-    let key = guard_scope_key(instance, user, &canonical_scope_json);
+    let key = guard_scope_key(instance, user, &guard_scope_json);
     let guard_file = guard_path(vault_path);
     // Fail closed if the guard file exists but is unreadable or tampered.
     let mut guards = load_guard_map(&guard_file, label, seal)?;
@@ -527,7 +753,7 @@ where
     match vault.password_unwrap_key(
         std::mem::take(&mut *password),
         &args["wrapped"].to_string(),
-        &canonical_scope_json,
+        &vault_scope_json,
     ) {
         Ok(raw) => {
             let unwrapped = Zeroizing::new(raw);
@@ -554,6 +780,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn perform_prompted_password_op<F, P>(
     root: &Path,
@@ -569,6 +796,37 @@ where
     F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
     P: FnOnce(&str, bool) -> Option<Zeroizing<Vec<u8>>>,
 {
+    perform_prompted_password_op_with_clock(
+        root,
+        label,
+        instance,
+        user,
+        v,
+        || Ok(now_unix),
+        seal,
+        prompt_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_prompted_password_op_with_clock<F, P, C>(
+    root: &Path,
+    label: &str,
+    instance: &str,
+    user: &str,
+    v: &Value,
+    now_fn: C,
+    seal: &F,
+    prompt_fn: P,
+) -> Result<Value, CustodyError>
+where
+    F: Fn(&str, bool, &[u8]) -> Safe<Zeroizing<Vec<u8>>>,
+    P: FnOnce(&str, bool) -> Option<Zeroizing<Vec<u8>>>,
+    C: Fn() -> Safe<u64>,
+{
+    if label.len() != 64 || !label.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CustodyError::Unavailable);
+    }
     let op = v["op"].as_str().ok_or(CustodyError::Unavailable)?;
     let args = &v["args"];
     if !args.is_object()
@@ -579,20 +837,50 @@ where
     }
     let create_mode = matches!(op, "passwordWrapKeyPrompt" | "passwordSealPayloadPrompt");
     let payload_mode = matches!(op, "passwordSealPayloadPrompt" | "passwordOpenPayloadPrompt");
-    let summary = if create_mode {
-        let (scope, _) = parse_validated_password_scope(args, instance, user)?;
-        format!(
-            "为梦境 {} 的存储对象 {}（版本 {}）设置本机加密密码",
-            scope.dream_id, scope.resource_id, scope.key_version
-        )
-    } else {
-        precheck_password_lockout(root, label, instance, user, args, now_unix, seal)?
+    let (scope, _vault_scope_json, guard_scope_json) =
+        parse_validated_password_scope(args, instance, user)?;
+    let path = root.join(label);
+    let _prompt_serial = PASSWORD_PROMPT_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let summary = {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|_| CustodyError::Unavailable)?;
+        lock_file.try_lock().map_err(|_| CustodyError::Unavailable)?;
+        let _verified = load_and_verify_vault(&path, label, instance, user, v, seal)?;
+        if !create_mode {
+            let pre_now = now_fn()?;
+            let guard_file = guard_path(&path);
+            let key = guard_scope_key(instance, user, &guard_scope_json);
+            let guards = load_guard_map(&guard_file, label, seal)?;
+            if let Some(existing) = guards.get(&key)
+                && existing.check_allowed(pre_now).is_err()
+            {
+                return Err(CustodyError::PasswordLocked {
+                    retry_after_secs: existing.locked_until_unix.saturating_sub(pre_now),
+                });
+            }
+            format!(
+                "请为存储对象 {}（版本 {}，梦境 {}）输入本机密码：",
+                scope.resource_id,
+                scope.key_version,
+                display_dream_id(&scope.dream_id)
+            )
+        } else {
+            format!(
+                "为存储对象 {}（版本 {}，梦境 {}）设置本机加密密码",
+                scope.resource_id,
+                scope.key_version,
+                display_dream_id(&scope.dream_id)
+            )
+        }
     };
     let secret = prompt_fn(&summary, create_mode).ok_or(CustodyError::PasswordCancelled)?;
-    if label.len() != 64 || !label.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CustodyError::Unavailable);
-    }
-    let path = root.join(label);
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -601,36 +889,18 @@ where
         .open(path.with_extension("lock"))
         .map_err(|_| CustodyError::Unavailable)?;
     lock_file.try_lock().map_err(|_| CustodyError::Unavailable)?;
-    let vault = {
-        let file = File::open(&path).map_err(|_| CustodyError::Unavailable)?;
-        let mut data = Vec::new();
-        file.take(5 * 1024 * 1024 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| CustodyError::Unavailable)?;
-        if data.len() > 5 * 1024 * 1024 {
-            return Err(CustodyError::Unavailable);
-        }
-        decode(&seal(label, false, &data)?)?
-    };
-    let identity: Value =
-        serde_json::from_str(&vault.public_identity().map_err(|_| CustodyError::Unavailable)?)
-            .map_err(|_| CustodyError::Unavailable)?;
-    if identity["instanceId"] != instance
-        || identity["userId"] != user
-        || v["generation"] != identity["deviceId"]
-        || args["deviceId"] != identity["deviceId"]
-    {
-        return Err(CustodyError::Unavailable);
-    }
+    let vault = load_and_verify_vault(&path, label, instance, user, v, seal)?;
+    // Re-sample wall clock strictly AFTER prompt_fn returns and AFTER locking `.lock`.
+    let post_prompt_now = now_fn()?;
     if create_mode {
-        let (_, canonical_scope_json) = parse_validated_password_scope(args, instance, user)?;
+        let (_, vault_scope_json, _) = parse_validated_password_scope(args, instance, user)?;
         let mut pw = secret;
         if payload_mode {
             let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 0, 1_048_576, true)?;
             let sealed_json = vault
                 .password_seal_payload(
                     std::mem::take(&mut *pw),
-                    &canonical_scope_json,
+                    &vault_scope_json,
                     std::mem::take(&mut *plaintext),
                 )
                 .map_err(|_| CustodyError::Unavailable)?;
@@ -641,7 +911,7 @@ where
                 .password_wrap_key(
                     std::mem::take(&mut *pw),
                     std::mem::take(&mut *data_key),
-                    &canonical_scope_json,
+                    &vault_scope_json,
                 )
                 .map_err(|_| CustodyError::Unavailable)?;
             serde_json::from_str(&wrapped_json).map_err(|_| CustodyError::Unavailable)
@@ -655,7 +925,7 @@ where
             user,
             args,
             Some(secret),
-            now_unix,
+            post_prompt_now,
             seal,
         )
     } else {
@@ -667,7 +937,7 @@ where
             user,
             args,
             Some(secret),
-            now_unix,
+            post_prompt_now,
             seal,
         )
     }
@@ -691,9 +961,9 @@ where
     if !args["sealed"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let (_parsed_scope, canonical_scope_json) =
+    let (_parsed_scope, vault_scope_json, guard_scope_json) =
         parse_validated_password_scope(args, instance, user)?;
-    let key = guard_scope_key(instance, user, &canonical_scope_json);
+    let key = guard_scope_key(instance, user, &guard_scope_json);
     let guard_file = guard_path(vault_path);
     let mut guards = load_guard_map(&guard_file, label, seal)?;
     if let Some(existing) = guards.get(&key)
@@ -715,7 +985,7 @@ where
     match vault.password_open_payload(
         std::mem::take(&mut *password),
         &args["sealed"].to_string(),
-        &canonical_scope_json,
+        &vault_scope_json,
     ) {
         Ok(raw) => {
             let plain = Zeroizing::new(raw);
@@ -749,6 +1019,7 @@ fn is_mls_or_password_op(op: &str) -> bool {
     matches!(
         op,
         "mlsGenerateKeyPackage"
+            | "mlsGenerateKeyPackages"
             | "mlsCreateGroup"
             | "mlsPrepareAddMember"
             | "mlsPrepareRemoveMember"
@@ -770,6 +1041,18 @@ fn is_mls_or_password_op(op: &str) -> bool {
             | "passwordOpenPayload"
             | "passwordSealPayloadPrompt"
             | "passwordOpenPayloadPrompt"
+    )
+}
+
+fn is_read_only_mls_or_password_op(op: &str) -> bool {
+    matches!(
+        op,
+        "mlsGroupSummary"
+            | "mlsExportSecret"
+            | "passwordWrapKey"
+            | "passwordUnwrapKey"
+            | "passwordSealPayload"
+            | "passwordOpenPayload"
     )
 }
 
@@ -855,6 +1138,19 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
     };
     match op {
         "mlsGenerateKeyPackage" => parse_json(vault.mls_generate_key_package()),
+        "mlsGenerateKeyPackages" => {
+            let count = args["count"]
+                .as_u64()
+                .filter(|&n| (1..=64).contains(&n))
+                .ok_or(())? as usize;
+            let mut packages = Vec::with_capacity(count);
+            for _ in 0..count {
+                let wire = vault.mls_generate_key_package().map_err(|_| ())?;
+                let parsed: Value = serde_json::from_str(&wire).map_err(|_| ())?;
+                packages.push(parsed);
+            }
+            Ok(PendingOutput::Json(json!({ "packages": packages })))
+        }
         "mlsCreateGroup" => parse_json(vault.mls_create_group(gid()?)),
         "mlsPrepareAddMember" => {
             parse_json(vault.mls_prepare_add_member(gid()?, string_arg("packageB64", 87_384)?))
@@ -937,13 +1233,17 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
     }
 }
 
-async fn read_account(c: &Connection, cmd: &str) -> Outcome<Value> {
-    let cookie = c.session.as_ref().ok_or_else(signed_out)?;
-    let response = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
-        .header(header::COOKIE, combine(&c.routing, cookie)?)
-        .header("origin", &c.entry)
+async fn read_account_snapshot(
+    http: &reqwest::Client,
+    entry: &str,
+    routing: &str,
+    cookie: &str,
+    cmd: &str,
+) -> Outcome<Value> {
+    let response = http
+        .post(format!("{entry}/client/rpc"))
+        .header(header::COOKIE, combine(routing, cookie)?)
+        .header("origin", entry)
         .header("x-daydream", "4")
         .json(&json!({"command":cmd,"data":{}}))
         .send()
@@ -963,83 +1263,196 @@ pub(super) async fn handle(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
+    let op = v["op"].as_str().ok_or_else(bad)?;
     if s.product != "traveler"
-        || !v["op"].as_str().is_some_and(|op| {
-            matches!(
-                op,
-                "create"
-                    | "status"
-                    | "clear"
-                    | "attest"
-                    | "permit"
-                    | "issue"
-                    | "prepare"
-                    | "delivery"
-                    | "settle"
-                    | "reopen"
-                    | "storageSeal"
-                    | "storageOpen"
-                    | "storageShare"
-            ) || is_mls_or_password_op(op)
-        })
+        || !(matches!(
+            op,
+            "create"
+                | "status"
+                | "clear"
+                | "attest"
+                | "permit"
+                | "issue"
+                | "prepare"
+                | "delivery"
+                | "settle"
+                | "reopen"
+                | "storageSeal"
+                | "storageOpen"
+                | "storageShare"
+        ) || is_mls_or_password_op(op))
     {
         return Err(bad());
     }
-    let lock = s.connection.lock().await;
-    let c = lock.as_ref().ok_or_else(signed_out)?;
-    c.binding.verify(&h)?;
-    if !c.binding.policy.keys {
-        return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
-    }
+    // Raw non-prompted password ops MUST NEVER be invoked over the renderer HTTP bridge.
     if matches!(
-        v["op"].as_str(),
-        Some(
-            "mlsExportSecret"
-                | "passwordWrapKey"
-                | "passwordUnwrapKey"
-                | "passwordWrapKeyPrompt"
-                | "passwordUnwrapKeyPrompt"
-        )
-    ) && !c
-        .choices
-        .allows_local_permission(login_policy::LoginPermission::KeyExport)
-    {
-        return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+        op,
+        "passwordWrapKey" | "passwordUnwrapKey" | "passwordSealPayload" | "passwordOpenPayload"
+    ) {
+        return Err(fail(StatusCode::FORBIDDEN, "PASSWORD_PROMPT_REQUIRED"));
     }
-    let local_only = (v["op"] == "status" && v["args"]["location"] == "local")
-        || (matches!(
-            v["op"].as_str(),
-            Some(
-                "storageSeal"
-                    | "storageOpen"
-                    | "passwordSealPayloadPrompt"
-                    | "passwordOpenPayloadPrompt"
-            )
-        ) && (v["args"]["context"]["location"] == "local" || v["args"]["location"] == "local"));
-    let me = if local_only {
-        // The account was verified above against the active host binding.
-        // Offline use never unlocks cloud envelopes or permits enrollment.
-        if c.disconnected && !c.binding.can_disconnect() {
+    let prompted_password = matches!(
+        op,
+        "passwordWrapKeyPrompt"
+            | "passwordUnwrapKeyPrompt"
+            | "passwordSealPayloadPrompt"
+            | "passwordOpenPayloadPrompt"
+    );
+    if prompted_password
+        && (v["args"].get("password").is_some() || v["args"].get("passwordB64").is_some())
+    {
+        return Err(bad());
+    }
+    let local_only = match op {
+        "status" => v["args"]["location"] == "local",
+        "storageSeal" | "storageOpen" => {
+            let ctx_loc = v["args"]["context"]["location"].as_str();
+            if let Some(arg_loc) = v["args"].get("location").filter(|x| !x.is_null())
+                && arg_loc.as_str() != ctx_loc
+            {
+                return Err(bad());
+            }
+            ctx_loc == Some("local")
+        }
+        "passwordSealPayloadPrompt" | "passwordOpenPayloadPrompt" => {
+            let scope_loc = v["args"]["scope"]["location"].as_str();
+            if let Some(sl) = scope_loc
+                && !matches!(sl, "local" | "cloud")
+            {
+                return Err(bad());
+            }
+            let effective_scope_loc = scope_loc.unwrap_or("cloud");
+            if let Some(arg_loc) = v["args"].get("location").filter(|x| !x.is_null())
+                && arg_loc.as_str() != Some(effective_scope_loc)
+            {
+                return Err(bad());
+            }
+            scope_loc == Some("local")
+        }
+        _ => false,
+    };
+
+    // Snapshot routing/auth state under a brief lock and DROP `s.connection` before any
+    // upstream HTTP `.await` or `spawn_blocking` DPAPI/disk I/O.
+    let (
+        http,
+        entry,
+        routing,
+        cookie,
+        instance,
+        session_gen,
+        context_gen,
+        cached_owner,
+        custody_vault,
+    ) = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        if !c.binding.policy.keys {
+            return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
+        }
+        if matches!(
+            op,
+            "mlsExportSecret" | "passwordWrapKeyPrompt" | "passwordUnwrapKeyPrompt"
+        ) && !c
+            .choices
+            .allows_local_permission(login_policy::LoginPermission::KeyExport)
+        {
+            return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+        }
+        if local_only {
+            if c.disconnected && !c.binding.can_disconnect() {
+                return Err(signed_out());
+            }
+        } else if c.disconnected {
             return Err(signed_out());
         }
-        json!({"instance":c.instance,"id":c.binding.owner,"product":s.product})
-    } else {
-        read_account(c, "me").await?
+        let cookie = if local_only {
+            c.session.clone().unwrap_or_default()
+        } else {
+            c.session.clone().ok_or_else(signed_out)?
+        };
+        let cached_owner = if local_only {
+            c.binding.owner.clone()
+        } else {
+            c.verified_custody
+                .as_ref()
+                .filter(|vc| {
+                    vc.instance == c.instance
+                        && vc.generation == c.binding.generation
+                        && vc.session_gen == c.session_gen
+                        && c.binding.owner.as_deref() == Some(vc.owner.as_str())
+                })
+                .map(|vc| vc.owner.clone())
+        };
+        (
+            c.http.clone(),
+            c.entry.clone(),
+            c.routing.clone(),
+            cookie,
+            c.instance.clone(),
+            c.session_gen,
+            c.binding.generation.clone(),
+            cached_owner,
+            c.custody_cache.clone(),
+        )
     };
-    let user = me["id"]
-        .as_str()
-        .and_then(|x| Uuid::parse_str(x).ok())
-        .ok_or_else(upstream)?
-        .to_string();
-    if me["instance"] != c.instance
-        || me["product"] != s.product
-        || v["instance"] != c.instance
-        || v["user"] != user
-    {
-        return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
-    }
-    if v["op"] == "clear" {
-        let list = read_account(c, "devices").await?;
+
+    let user = if let Some(owner) = cached_owner {
+        let parsed = Uuid::parse_str(&owner).map_err(|_| upstream())?.to_string();
+        if v["instance"] != instance || v["user"] != parsed {
+            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+        }
+        parsed
+    } else {
+        let me = match read_account_snapshot(&http, &entry, &routing, &cookie, "me").await {
+            Ok(me) => me,
+            Err(err) => {
+                if err.0 == StatusCode::UNAUTHORIZED {
+                    let mut lock = s.connection.lock().await;
+                    if let Some(c) = lock.as_mut()
+                        && c.session_gen == session_gen
+                    {
+                        c.verified_custody = None;
+                        c.sync_keys.discard_all();
+                        let cache = c.custody_cache.clone();
+                        drop(lock);
+                        cache.lock().await.clear();
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let user = me["id"]
+            .as_str()
+            .and_then(|x| Uuid::parse_str(x).ok())
+            .ok_or_else(upstream)?
+            .to_string();
+        if me["instance"] != instance
+            || me["product"] != s.product
+            || v["instance"] != instance
+            || v["user"] != user
+        {
+            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+        }
+        // Commit verified custody identity only if session generation is still unchanged.
+        let mut lock = s.connection.lock().await;
+        let c = lock.as_mut().ok_or_else(signed_out)?;
+        if c.session_gen != session_gen || c.binding.generation != context_gen {
+            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+        }
+        c.binding.verify(&h)?;
+        c.verified_custody = Some(VerifiedCustody {
+            instance: instance.clone(),
+            owner: user.clone(),
+            generation: context_gen.clone(),
+            session_gen,
+        });
+        user
+    };
+
+    if op == "clear" {
+        let list = read_account_snapshot(&http, &entry, &routing, &cookie, "devices").await?;
         let active = list["devices"].as_array().ok_or_else(upstream)?;
         if !v["generation"].is_string()
             || active.iter().any(|e| {
@@ -1049,36 +1462,17 @@ pub(super) async fn handle(
             return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
         }
     }
-    let entry = c.entry.clone();
-    let instance = c.instance.clone();
-    let prompted_password = matches!(
-        v["op"].as_str(),
-        Some(
-            "passwordWrapKeyPrompt"
-                | "passwordUnwrapKeyPrompt"
-                | "passwordSealPayloadPrompt"
-                | "passwordOpenPayloadPrompt"
-        )
-    );
+
     if prompted_password {
-        if v["args"].get("password").is_some() || v["args"].get("passwordB64").is_some() {
-            return Err(bad());
-        }
-        // Release connection lock before displaying a blocking host password dialog.
-        drop(lock);
         let result = tokio::task::spawn_blocking(move || {
             let label = namespace(&entry, &instance, &user)?;
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| CustodyError::Unavailable)?
-                .as_secs();
-            perform_prompted_password_op(
+            perform_prompted_password_op_with_clock(
                 &directory()?,
                 &label,
                 &instance,
                 &user,
                 &v,
-                now_unix,
+                current_unix_secs,
                 &crypt,
                 |summary, create| {
                     if create {
@@ -1090,17 +1484,40 @@ pub(super) async fn handle(
             )
         })
         .await;
+        // Re-check session generation after blocking modal returns.
+        {
+            let lock = s.connection.lock().await;
+            let Some(c) = lock.as_ref() else {
+                return Err(signed_out());
+            };
+            if c.session_gen != session_gen || c.binding.generation != context_gen {
+                return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+            }
+        }
         return result
             .unwrap_or(Err(CustodyError::Unavailable))
             .map(Json)
             .map_err(map_custody_error);
     }
+
+    // Serialize per-connection vault access via the dedicated `custody_vault` mutex (never
+    // holding `s.connection` across `spawn_blocking` DPAPI/disk I/O).
+    let mut cache_guard = custody_vault.lock_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let label = namespace(&entry, &instance, &user)?;
-        local(&directory()?, &label, &instance, &user, &v)
+        let now_unix = current_unix_secs().map_err(|_| CustodyError::Unavailable)?;
+        local_at_cached(
+            &directory()?,
+            &label,
+            &instance,
+            &user,
+            &v,
+            now_unix,
+            crypt,
+            Some(&mut *cache_guard),
+        )
     })
     .await;
-    drop(lock);
     result
         .unwrap_or(Err(CustodyError::Unavailable))
         .map(Json)
@@ -1696,7 +2113,9 @@ mod tests {
 
         let gpath = guard_path(&root.join(&label));
         let persisted = load_guard_map(&gpath, &label, &crypt).unwrap();
-        let scope_key = guard_scope_key(&instance, &user, &scope.to_string());
+        let mut guard_scope = scope.clone();
+        guard_scope["location"] = json!("cloud");
+        let scope_key = guard_scope_key(&instance, &user, &guard_scope.to_string());
         assert_eq!(persisted.get(&scope_key), Some(&UnlockGuard::default()));
 
         // Swapping the vault file over the .guard file fails closed even for the correct password.
@@ -1721,7 +2140,7 @@ mod tests {
         let instance = Uuid::new_v4().to_string();
         let user = Uuid::new_v4().to_string();
         let label = tag("test", "https://hotel.test", &instance, &user);
-        let created = local_at(&root, &label, &instance, &user, &json!({"op":"create"}), 2000, &crypt).unwrap();
+        let created = local_at(&root, &label, &instance, &user, &json!({"op":"create"}), 2000, crypt).unwrap();
         let generation = created["generation"].as_str().unwrap().to_owned();
         let scope = json!({
             "instanceId": instance,
@@ -1871,6 +2290,7 @@ mod tests {
             "dreamId": "dream-v44-full",
             "resourceId": "secret-vault",
             "keyVersion": 1,
+            "location": "local",
         });
         let seal_req = json!({
             "op": "passwordSealPayloadPrompt",
@@ -2003,6 +2423,9 @@ mod tests {
             session: Some("hotel=local".into()),
             modes: vec![],
             legal: Value::Null,
+            session_gen: 1,
+            verified_custody: None,
+            custody_cache: Arc::new(Mutex::new(VaultSessionCache::default())),
         };
         let host = Arc::new(Local {
             access: std::sync::Mutex::new(access),
@@ -2053,5 +2476,416 @@ mod tests {
         let err = handle(State(host), h, Json(req)).await.unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+    }
+
+    #[test]
+    fn perf04_batch_mls_key_packages_and_readonly_ops_skip_reseal() {
+        use base64::engine::general_purpose::STANDARD;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("ddh-perf04-vault-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("stable", "https://example.invalid", &instance, &user);
+        let seal_writes = AtomicUsize::new(0);
+        let counting_seal = |lbl: &str, seal: bool, data: &[u8]| -> Safe<Zeroizing<Vec<u8>>> {
+            if seal {
+                seal_writes.fetch_add(1, Ordering::SeqCst);
+            }
+            crypt(lbl, seal, data)
+        };
+
+        let created = local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({"op": "create"}),
+            1000,
+            counting_seal,
+        )
+        .unwrap();
+        let generation = created["generation"].as_str().unwrap().to_owned();
+        assert_eq!(seal_writes.load(Ordering::SeqCst), 1);
+
+        // Batch mlsGenerateKeyPackages generates 16 packages with exactly ONE seal/fsync!
+        let batch = local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({
+                "op": "mlsGenerateKeyPackages",
+                "generation": generation,
+                "args": { "deviceId": generation, "count": 16 }
+            }),
+            1001,
+            counting_seal,
+        )
+        .unwrap();
+        assert_eq!(batch["packages"].as_array().unwrap().len(), 16);
+        assert_eq!(seal_writes.load(Ordering::SeqCst), 2);
+
+        // Reject invalid batch counts (0 or >64).
+        assert!(
+            local_at(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &json!({"op":"mlsGenerateKeyPackages","generation":generation,"args":{"deviceId":generation,"count":0}}),
+                1001,
+                counting_seal,
+            )
+            .is_err()
+        );
+        assert!(
+            local_at(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &json!({"op":"mlsGenerateKeyPackages","generation":generation,"args":{"deviceId":generation,"count":65}}),
+                1001,
+                counting_seal,
+            )
+            .is_err()
+        );
+
+        // Create a group (1 write), then read-only mlsGroupSummary & mlsExportSecret do ZERO seal/writes!
+        let gid = STANDARD.encode(b"perf04-room");
+        local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({"op":"mlsCreateGroup","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid}}),
+            1002,
+            counting_seal,
+        )
+        .unwrap();
+        let writes_before_reads = seal_writes.load(Ordering::SeqCst);
+        let summary = local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({"op":"mlsGroupSummary","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid}}),
+            1003,
+            counting_seal,
+        )
+        .unwrap();
+        assert_eq!(summary["epoch"], 0);
+        let secret = local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({"op":"mlsExportSecret","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid,"label":[1,2,3],"len":32}}),
+            1004,
+            counting_seal,
+        )
+        .unwrap();
+        assert_eq!(secret.as_array().unwrap().len(), 32);
+        assert_eq!(
+            seal_writes.load(Ordering::SeqCst),
+            writes_before_reads,
+            "read-only MLS ops must not re-seal/fsync the vault"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sec22_prompt_delay_resamples_clock_post_prompt_and_prechecks_device_id() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let root = std::env::temp_dir().join(format!("ddh-sec22-clock-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("test", "https://hotel.test", &instance, &user);
+        let created =
+            local_at(&root, &label, &instance, &user, &json!({"op":"create"}), 5000, crypt)
+                .unwrap();
+        let generation = created["generation"].as_str().unwrap().to_owned();
+        let scope = json!({
+            "instanceId": instance,
+            "userId": user,
+            "dreamId": "dream-sec22",
+            "resourceId": "secret-box",
+            "keyVersion": 1,
+            "location": "local"
+        });
+        let seal_req = json!({
+            "op": "passwordSealPayloadPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "location": "local",
+                "scope": scope,
+                "plaintextB64": base64::engine::general_purpose::STANDARD.encode(b"payload")
+            }
+        });
+        let sealed = perform_prompted_password_op(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &seal_req,
+            5000,
+            &crypt,
+            |_, _| Some(Zeroizing::new(b"real-secret".to_vec())),
+        )
+        .unwrap();
+
+        // Pre-prompt deviceId mismatch MUST fail BEFORE showing prompt_fn.
+        let wrong_dev = json!({
+            "op": "passwordOpenPayloadPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": "wrong-device",
+                "location": "local",
+                "scope": scope,
+                "sealed": sealed
+            }
+        });
+        assert_eq!(
+            perform_prompted_password_op(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &wrong_dev,
+                5001,
+                &crypt,
+                |_, _| panic!("must not prompt when deviceId mismatches")
+            )
+            .unwrap_err(),
+            CustodyError::Unavailable
+        );
+
+        // Simulate 3 wrong attempts where the 3rd prompt blocks for 10 seconds before submitting!
+        let open_req = json!({
+            "op": "passwordOpenPayloadPrompt",
+            "generation": generation,
+            "args": {
+                "deviceId": generation,
+                "location": "local",
+                "scope": scope,
+                "sealed": sealed
+            }
+        });
+        let clock = AtomicU64::new(6000);
+        for _ in 0..2 {
+            assert_eq!(
+                perform_prompted_password_op_with_clock(
+                    &root,
+                    &label,
+                    &instance,
+                    &user,
+                    &open_req,
+                    || Ok(clock.load(Ordering::SeqCst)),
+                    &crypt,
+                    |_, _| Some(Zeroizing::new(b"wrong".to_vec())),
+                )
+                .unwrap_err(),
+                CustodyError::Unavailable
+            );
+            clock.fetch_add(1, Ordering::SeqCst);
+        }
+        // 3rd attempt: pre-prompt clock is 6002, user waits 10s -> post-prompt clock is 6012.
+        // Lockout MUST be anchored to 6012 + 5 = 6017 (NOT 6002 + 5 = 6007!).
+        assert_eq!(
+            perform_prompted_password_op_with_clock(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &open_req,
+                || Ok(clock.load(Ordering::SeqCst)),
+                &crypt,
+                |_, _| {
+                    clock.fetch_add(10, Ordering::SeqCst);
+                    Some(Zeroizing::new(b"wrong".to_vec()))
+                },
+            )
+            .unwrap_err(),
+            CustodyError::Unavailable
+        );
+        // Immediate retry at t=6012 MUST be locked for 5 seconds!
+        assert_eq!(
+            perform_prompted_password_op_with_clock(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &open_req,
+                || Ok(clock.load(Ordering::SeqCst)),
+                &crypt,
+                |_, _| panic!("must be locked after post-prompt backoff"),
+            )
+            .unwrap_err(),
+            CustodyError::PasswordLocked {
+                retry_after_secs: 5
+            }
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn sec07_and_sec22_reject_offline_cloud_location_spoof_and_raw_password_ops() {
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let access = Access::new("restore");
+        let mut binding = profiles::Binding::new(
+            profiles::Route {
+                entry: "http://127.0.0.1:1".into(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        binding.owner = Some(user.clone());
+        binding.policy.keys = true;
+
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:43212"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&binding.generation).unwrap(),
+        );
+        let c = Connection {
+            disconnected: true,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry: "http://127.0.0.1:1".into(),
+            routing: String::new(),
+            instance: instance.clone(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: Some("hotel=local".into()),
+            modes: vec![],
+            legal: Value::Null,
+            session_gen: 1,
+            verified_custody: None,
+            custody_cache: Arc::new(Mutex::new(VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 43212,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(c)),
+        });
+
+        // 1. SEC-07: storageOpen with args.location="local" vs context.location="cloud" rejected 400!
+        let spoof_storage = json!({
+            "op": "storageOpen",
+            "instance": instance,
+            "user": user,
+            "generation": "dev-1",
+            "args": {
+                "location": "local",
+                "context": { "location": "cloud", "resource": "diary" },
+                "delivery": {}
+            }
+        });
+        assert_eq!(
+            handle(State(host.clone()), h.clone(), Json(spoof_storage))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 2. SEC-07: passwordOpenPayloadPrompt with args.location="local" vs scope.location="cloud" rejected 400!
+        let spoof_pw = json!({
+            "op": "passwordOpenPayloadPrompt",
+            "instance": instance,
+            "user": user,
+            "generation": "dev-1",
+            "args": {
+                "deviceId": "dev-1",
+                "location": "local",
+                "scope": {
+                    "instanceId": instance,
+                    "userId": user,
+                    "dreamId": "d1",
+                    "resourceId": "r1",
+                    "keyVersion": 1,
+                    "location": "cloud"
+                },
+                "sealed": {}
+            }
+        });
+        assert_eq!(
+            handle(State(host.clone()), h.clone(), Json(spoof_pw))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 3. SEC-07: cloud passwordOpenPayloadPrompt on disconnected session rejected 401 SIGNED_OUT!
+        let offline_cloud_pw = json!({
+            "op": "passwordOpenPayloadPrompt",
+            "instance": instance,
+            "user": user,
+            "generation": "dev-1",
+            "args": {
+                "deviceId": "dev-1",
+                "scope": {
+                    "instanceId": instance,
+                    "userId": user,
+                    "dreamId": "d1",
+                    "resourceId": "r1",
+                    "keyVersion": 1,
+                    "location": "cloud"
+                },
+                "sealed": {}
+            }
+        });
+        assert_eq!(
+            handle(State(host.clone()), h.clone(), Json(offline_cloud_pw))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 4. SEC-22: Raw non-prompted passwordWrapKey / passwordUnwrapKey rejected 403 over HTTP bridge!
+        for raw_op in ["passwordWrapKey", "passwordUnwrapKey", "passwordSealPayload", "passwordOpenPayload"] {
+            let err = handle(
+                State(host.clone()),
+                h.clone(),
+                Json(json!({
+                    "op": raw_op,
+                    "instance": instance,
+                    "user": user,
+                    "generation": "dev-1",
+                    "args": { "deviceId": "dev-1", "password": [1, 2, 3] }
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+            assert_eq!(err.1.0["error"], "PASSWORD_PROMPT_REQUIRED");
+        }
     }
 }

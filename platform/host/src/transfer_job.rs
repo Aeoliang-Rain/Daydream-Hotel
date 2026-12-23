@@ -940,9 +940,10 @@ mod retry_tests {
     }
 
     fn test_panel() -> (Arc<crate::Local>, Arc<Panel>) {
+        static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
         let local = Arc::new(crate::Local {
             access: Mutex::new(crate::Access::new("owner")),
-            port: 1,
+            port: NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             product: "admin".to_owned(),
             connection: tokio::sync::Mutex::new(None),
         });

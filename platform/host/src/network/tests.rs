@@ -386,3 +386,42 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
     assert!(*s_tls_lan.stop.borrow());
     assert!(sessions.state.active.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn endpoint_blocks_resolved_hotel_loopback_aliases_and_sibling_local_ports() {
+    // 1. Hotel on https://localhost:<p1> -> targeting http://127.0.0.1:<p1>, http://[::1]:<p1>,
+    // or http://127.0.0.2:<p1> MUST return Err(DENY).
+    let hotel_port = 19443u16;
+    let hotel_origin = format!("https://localhost:{hotel_port}");
+    for target_url in [
+        format!("http://127.0.0.1:{hotel_port}/api"),
+        format!("http://[::1]:{hotel_port}/api"),
+        format!("http://127.0.0.2:{hotel_port}/api"),
+    ] {
+        let u = Url::parse(&target_url).unwrap();
+        assert_eq!(
+            transport::endpoint(&u, "netLocal", 0, &hotel_origin)
+                .await
+                .unwrap_err(),
+            DENY,
+            "expected DENY for {target_url} against {hotel_origin}"
+        );
+    }
+
+    // 2. Sibling active local host / modal ports registered in the shared set MUST be blocked.
+    let sibling_port = 19444u16;
+    let guard = crate::register_local_port(sibling_port);
+    let sibling_url = Url::parse(&format!("http://127.0.0.1:{sibling_port}/client/rpc")).unwrap();
+    assert_eq!(
+        transport::endpoint(&sibling_url, "netLocal", 19445, "https://hotel.test")
+            .await
+            .unwrap_err(),
+        DENY
+    );
+    drop(guard);
+    assert!(
+        transport::endpoint(&sibling_url, "netLocal", 19445, "https://hotel.test")
+            .await
+            .is_ok()
+    );
+}

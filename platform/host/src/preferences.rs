@@ -74,7 +74,9 @@ fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
     };
     if let Some(name) = change.get("name") {
         let (_, file, allowed) = fields.iter().find(|(n, _, _)| name == *n).ok_or(())?;
-        if *file == "notice" && *change == json!({"name":notice,"action":"forgetNotice"}) {
+        if (*file == "notice" && *change == json!({"name":notice,"action":"forgetNotice"}))
+            || (*file == "tone" && *change == json!({"name":"ddh.tone","action":"forgetTone"}))
+        {
             match fs::remove_file(root.join(file)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -181,7 +183,9 @@ mod tests {
         let kept = read(json!({})).unwrap();
         assert!(kept.get(notice).is_none());
         assert_eq!(kept["ddh.tone"], "night");
-        fs::remove_file(dir.join("tone")).unwrap();
+        assert!(read(json!({"name":notice,"action":"forgetTone"})).is_err());
+        read(json!({"name":"ddh.tone","action":"forgetTone"})).unwrap();
+        assert!(read(json!({})).unwrap().get("ddh.tone").is_none());
         assert!(settings(&dir, "traveler", &json!({})).unwrap()["ddh.traveler.notice"].is_null());
         fs::write(dir.join("notice"), format!("{value}{}", " ".repeat(300))).unwrap();
         assert!(read(json!({})).unwrap()[notice].is_null());
