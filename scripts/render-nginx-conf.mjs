@@ -9,6 +9,11 @@ function port(value) {
   check(/^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65535, "port");
   return Number(value);
 }
+function optionalPublicPort(value, key) {
+  if (value === undefined || value === "") return "";
+  check(typeof value === "string" || typeof value === "number", key);
+  return String(port(String(value)));
+}
 function safePath(path) {
   check(
     typeof path === "string" &&
@@ -294,6 +299,18 @@ export function render(env, { testPort } = {}) {
       : `listen ${port(u.port || 443)} ssl;
     ssl_certificate "${safePath(env.TLS_CERT)}";
     ssl_certificate_key "${safePath(env.TLS_KEY)}";`;
+  const sharedPublicPort = optionalPublicPort(env.PUBLIC_PORT, "PUBLIC_PORT");
+  const appPublicPort = optionalPublicPort(env.APP_PUBLIC_PORT, "APP_PUBLIC_PORT");
+  const authPublicPort = optionalPublicPort(env.AUTH_PUBLIC_PORT, "AUTH_PUBLIC_PORT");
+  const gitPublicPort = optionalPublicPort(env.GIT_PUBLIC_PORT, "GIT_PUBLIC_PORT");
+  if (mode === "true") {
+    const distinctPublicPorts = new Set(
+      [sharedPublicPort, appPublicPort, authPublicPort, gitPublicPort].filter(Boolean),
+    );
+    check(distinctPublicPorts.size <= 1, "INVALID_INSTANCE_TOPOLOGY");
+  }
+  const singlePublicPort =
+    sharedPublicPort || appPublicPort || authPublicPort || gitPublicPort || "$server_port";
   const common = {
     INTERNAL: internal,
     HOST: origin.hostname,
@@ -306,6 +323,10 @@ export function render(env, { testPort } = {}) {
     GIT_HOST: git.hostname,
     AUTH_PORT: port(env.AUTH_LISTEN_PORT ?? 13001),
     GIT_PORT: port(env.GIT_LISTEN_PORT ?? 13002),
+    PUBLIC_PORT: singlePublicPort,
+    APP_PUBLIC_PORT: appPublicPort || sharedPublicPort || "$server_port",
+    AUTH_PUBLIC_PORT: authPublicPort || sharedPublicPort || "$server_port",
+    GIT_PUBLIC_PORT: gitPublicPort || sharedPublicPort || "$server_port",
   };
   const forge = forgeLocations({
     token: forgeToken,

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, verifySite } from "./render-nginx-conf.mjs";
@@ -34,6 +35,11 @@ async function upstream(log) {
     let body = "";
     for await (const chunk of req) body += chunk;
     log.push({ body, headers: req.headers, url: req.url });
+    if (req.url === "/api/v1/port-probe") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+      return;
+    }
     res.writeHead(403, {
       "content-type": "application/json",
       "x-content-type-options": "nosniff",
@@ -91,6 +97,72 @@ function sendTo(targetPort, path, headers, method, body) {
   });
 }
 const send = (path, headers, method, body) => sendTo(port, path, headers, method, body);
+function sendRawHost(targetPort, path, hostHeader, extraHeaders = {}) {
+  return new Promise((resolve, reject) => {
+    const lines = [`GET ${path} HTTP/1.1`, `Host: ${hostHeader}`];
+    for (const [k, v] of Object.entries(extraHeaders)) lines.push(`${k}: ${v}`);
+    lines.push("Connection: close", "", "");
+    const socket = connect({ host: local, port: targetPort }, () => {
+      socket.write(lines.join("\r\n"));
+    });
+    const chunks = [];
+    socket.on("data", (chunk) => chunks.push(chunk));
+    socket.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const match = /^HTTP\/\d\.\d (\d{3})\b/.exec(text);
+      resolve({ status: match ? Number(match[1]) : 0, raw: text });
+    });
+    socket.on("error", reject);
+  });
+}
+async function withLiveNginx(siteConfig, targetPort, fn, extraDirs = []) {
+  const dir = mkdtempSync(join(tmpdir(), "dh-gateway-port-")).replaceAll("\\", "/");
+  let proc;
+  try {
+    for (const sub of ["logs", "temp", ...extraDirs]) mkdirSync(join(dir, sub));
+    if (extraDirs.includes("platform")) writeFileSync(join(dir, "platform/index.html"), "platform");
+    writeFileSync(
+      join(dir, "nginx.conf"),
+      `worker_processes 1;
+pid logs/nginx.pid;
+error_log logs/error.log;
+events {worker_connections 128;}
+http {
+access_log off;
+client_body_temp_path temp/body;
+proxy_temp_path temp/proxy;
+fastcgi_temp_path temp/fastcgi;
+uwsgi_temp_path temp/uwsgi;
+scgi_temp_path temp/scgi;
+${siteConfig}
+}`,
+    );
+    const check = nginxAt(dir, "-t");
+    assert.equal(check.status, 0, check.stderr.replaceAll(internal, "***"));
+    proc = spawn("nginx", ["-p", `${dir}/`, "-c", "nginx.conf", "-g", "daemon off;"], {
+      cwd: dir,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    for (let i = 0; i < 80; i++) {
+      try {
+        await sendRawHost(targetPort, "/", "127.0.0.1:65534");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    return await fn(dir);
+  } finally {
+    if (proc) {
+      nginxAt(dir, "-s", "stop");
+      if (proc.exitCode === null)
+        await Promise.race([once(proc, "exit"), new Promise((r) => setTimeout(r, 2000))]);
+      if (proc.exitCode === null) proc.kill();
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 const rawHeaderCount = (rawHeaders, name) => {
   let count = 0;
   for (let i = 0; i < rawHeaders.length; i += 2)
@@ -115,6 +187,7 @@ try {
   assert.match(site, /auth_request \/_internal\/forgejo\/window-auth;/);
   assert.match(site, /proxy_set_header X-WEBAUTH-USER \$forge_user;/);
   assert.match(site, /limit_except GET \{ deny all; \}/);
+  assert.match(site, /set \$daydream_allowed_port \$server_port;/);
   const noForgeEnv = { ...env, FORGE_CATALOG_TOKEN: undefined };
   const noForgeSite = render(noForgeEnv, options);
   verifySite(noForgeSite, noForgeEnv, options);
@@ -128,6 +201,14 @@ try {
     { AUTH_CHANNEL_POLICY: "bearer_only" },
     { MAX_UPLOAD_SIZE_MB: 26 },
     { API_LISTEN_PORT: 65536 },
+    { PUBLIC_PORT: "0" },
+    { PUBLIC_PORT: "65536" },
+    { PUBLIC_PORT: "99999" },
+    { PUBLIC_PORT: "abc" },
+    { PUBLIC_PORT: "8443 " },
+    { APP_PUBLIC_PORT: "0" },
+    { AUTH_PUBLIC_PORT: "65536" },
+    { GIT_PUBLIC_PORT: "abc" },
   ])
     assert.throws(() => render({ ...env, ...patch }, options));
   const config = `worker_processes 1;
@@ -213,6 +294,31 @@ ${site}
       assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576))).status, 403);
       assert.equal((await send(path, valid, "POST", Buffer.alloc(size * 1048576 + 1))).status, 413);
     }
+    // Same-port allow, forged port 421, and malformed port 400 on default gateway template
+    assert.equal((await sendRawHost(port, "/account", `127.0.0.1:${port}`)).status, 200);
+    assert.equal((await sendRawHost(port, "/account", `unit.invalid:${port}`)).status, 200);
+    for (const forged of [
+      "unit.invalid:65534",
+      "127.0.0.1:65534",
+      "auth.unit.invalid:65534",
+      "git.unit.invalid:65534",
+    ]) {
+      assert.equal((await sendRawHost(port, "/account", forged)).status, 421, forged);
+    }
+    for (const malformed of [
+      "unit.invalid:0",
+      "unit.invalid:0443",
+      "unit.invalid:65536",
+      "unit.invalid:99999",
+      "unit.invalid:abc",
+      "unit.invalid:",
+      "127.0.0.1:0",
+      "127.0.0.1:99999",
+      "auth.unit.invalid:99999",
+      "git.unit.invalid:0",
+    ]) {
+      assert.equal((await sendRawHost(port, "/account", malformed)).status, 400, malformed);
+    }
     console.log("Nginx configuration, SPA, cookies, forwarding, API 403 and gateway 413 passed");
   } finally {
     nginx("-s", "stop");
@@ -223,6 +329,89 @@ ${site}
   for (const name of ["access", "error"]) {
     const logs = readFileSync(join(work, `logs/daydream-${name}.log`), "utf8");
     for (const secret of [marker, internal, "Bearer valid"]) assert(!logs.includes(secret));
+  }
+
+  // Mapped external ports on three-origin gateway template:
+  // App: container port mapping (:8443 -> nginx :mappedPort)
+  // Auth: upstream TLS termination (https://auth.unit.invalid / :443 -> nginx :mappedPort)
+  // Git: independent per-server mapped port (:9443 -> nginx :mappedPort)
+  const gwAuthLog = [];
+  const gwGitLog = [];
+  const gwAuthServer = await upstream(gwAuthLog);
+  const gwGitServer = await upstream(gwGitLog);
+  try {
+    const mappedPort = await freePort();
+    assert.notEqual(mappedPort, 8443);
+    assert.notEqual(mappedPort, 443);
+    assert.notEqual(mappedPort, 9443);
+    const mappedEnv = {
+      ...env,
+      AUTH_LISTEN_PORT: String(gwAuthServer.address().port),
+      GIT_LISTEN_PORT: String(gwGitServer.address().port),
+      PUBLIC_PORT: "8443",
+      AUTH_PUBLIC_PORT: "443",
+      GIT_PUBLIC_PORT: "9443",
+    };
+    const mappedOptions = { testPort: String(mappedPort) };
+    const mappedSite = render(mappedEnv, mappedOptions);
+    verifySite(mappedSite, mappedEnv, mappedOptions);
+    assert.match(mappedSite, /set \$daydream_allowed_port 8443;/);
+    assert.match(mappedSite, /set \$daydream_allowed_port 443;/);
+    assert.match(mappedSite, /set \$daydream_allowed_port 9443;/);
+    await withLiveNginx(mappedSite, mappedPort, async () => {
+      // App (:8443)
+      assert.equal((await sendRawHost(mappedPort, "/account", "unit.invalid:8443")).status, 200);
+      assert.equal(
+        (await sendRawHost(mappedPort, "/account", `unit.invalid:${mappedPort}`)).status,
+        421,
+      );
+      assert.equal((await sendRawHost(mappedPort, "/account", "unit.invalid:65534")).status, 421);
+      for (const bad of ["unit.invalid:0", "unit.invalid:99999", "unit.invalid:abc"])
+        assert.equal((await sendRawHost(mappedPort, "/account", bad)).status, 400, bad);
+      // Auth (:443 upstream TLS termination: both bare host and explicit :443 allowed)
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "auth.unit.invalid")).status,
+        200,
+      );
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "auth.unit.invalid:443")).status,
+        200,
+      );
+      assert.equal(gwAuthLog.at(-1).headers.host, "auth.unit.invalid:443");
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", `auth.unit.invalid:${mappedPort}`))
+          .status,
+        421,
+      );
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "auth.unit.invalid:65534")).status,
+        421,
+      );
+      for (const bad of ["auth.unit.invalid:0", "auth.unit.invalid:99999", "auth.unit.invalid:abc"])
+        assert.equal((await sendRawHost(mappedPort, "/api/v1/port-probe", bad)).status, 400, bad);
+      // Git (:9443 independent override)
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:9443")).status,
+        200,
+      );
+      assert.equal(gwGitLog.at(-1).headers.host, "git.unit.invalid:9443");
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:8443")).status,
+        421,
+      );
+      assert.equal(
+        (await sendRawHost(mappedPort, "/api/v1/port-probe", "git.unit.invalid:65534")).status,
+        421,
+      );
+      for (const bad of ["git.unit.invalid:0", "git.unit.invalid:99999", "git.unit.invalid:abc"])
+        assert.equal((await sendRawHost(mappedPort, "/api/v1/port-probe", bad)).status, 400, bad);
+    });
+    console.log(
+      "Gateway mapped external ports (8443/443/9443), forged 421 and malformed 400 passed",
+    );
+  } finally {
+    gwAuthServer.close();
+    gwGitServer.close();
   }
 
   const singleWork = mkdtempSync(join(tmpdir(), "dh-gateway-single-")).replaceAll("\\", "/");
@@ -262,6 +451,7 @@ ${site}
     assert.match(singleSite, /location = \/_internal\/forgejo\/window-auth \{/);
     assert.match(singleSite, /auth_request \/_internal\/forgejo\/window-auth;/);
     assert.match(singleSite, /proxy_set_header Cookie \$daydream_cookie;/);
+    assert.match(singleSite, /set \$daydream_allowed_port \$server_port;/);
     for (const patch of [
       { SINGLE_ORIGIN_NATIVE: "yes" },
       { SINGLE_ORIGIN_NATIVE: "false" },
@@ -273,6 +463,11 @@ ${site}
       { APP_ORIGIN: "http://hotel.example.test" },
       { INTERNAL_PROXY_SECRET: auth },
       { MAX_UPLOAD_SIZE_MB: "26" },
+      { PUBLIC_PORT: "0" },
+      { PUBLIC_PORT: "65536" },
+      { PUBLIC_PORT: "99999" },
+      { PUBLIC_PORT: "abc" },
+      { PUBLIC_PORT: "8443", AUTH_PUBLIC_PORT: "443" },
     ])
       assert.throws(() => render({ ...singleEnv, ...patch }, singleOptions), JSON.stringify(patch));
     writeFileSync(
@@ -685,8 +880,175 @@ ${singleSite}
           return !serialized.includes(marker);
         }),
       );
+    // Same-port allow, forged port 421, and malformed port 400 on default single-origin template
+    assert.equal(
+      (
+        await sendRawHost(singlePort, "/api/v1/port-probe", `127.0.0.1:${singlePort}`, {
+          "X-Gateway-Route": "platform",
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await sendRawHost(singlePort, "/api/v1/port-probe", `hotel.example.test:${singlePort}`, {
+          "X-Gateway-Route": "platform",
+        })
+      ).status,
+      200,
+    );
+    for (const forged of ["hotel.example.test:65534", "127.0.0.1:65534"]) {
+      assert.equal(
+        (
+          await sendRawHost(singlePort, "/api/v1/port-probe", forged, {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        421,
+        forged,
+      );
+    }
+    for (const malformed of [
+      "hotel.example.test:0",
+      "hotel.example.test:0443",
+      "hotel.example.test:65536",
+      "hotel.example.test:99999",
+      "hotel.example.test:abc",
+      "hotel.example.test:",
+      "127.0.0.1:0",
+      "127.0.0.1:99999",
+    ]) {
+      assert.equal(
+        (
+          await sendRawHost(singlePort, "/api/v1/port-probe", malformed, {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        400,
+        malformed,
+      );
+    }
+    // Mapped external port (container mapping :8443 -> nginx :mappedSinglePort) on single-origin template
+    const mappedSinglePort = await freePort();
+    assert.notEqual(mappedSinglePort, 8443);
+    const mappedSingleEnv = { ...singleEnv, PUBLIC_PORT: "8443" };
+    const mappedSingleOptions = { testPort: String(mappedSinglePort) };
+    const mappedSingleSite = render(mappedSingleEnv, mappedSingleOptions);
+    verifySite(mappedSingleSite, mappedSingleEnv, mappedSingleOptions);
+    assert.match(mappedSingleSite, /set \$daydream_allowed_port 8443;/);
+    await withLiveNginx(mappedSingleSite, mappedSinglePort, async () => {
+      assert.equal(
+        (
+          await sendRawHost(mappedSinglePort, "/api/v1/port-probe", "hotel.example.test:8443", {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendRawHost(mappedSinglePort, "/api/v1/port-probe", "hotel.example.test:8443", {
+            "X-Gateway-Route": "auth",
+          })
+        ).status,
+        200,
+      );
+      assert.equal(authLog.at(-1).headers.host, "hotel.example.test:8443");
+      assert.equal(
+        (
+          await sendRawHost(
+            mappedSinglePort,
+            "/api/v1/port-probe",
+            `hotel.example.test:${mappedSinglePort}`,
+            { "X-Gateway-Route": "platform" },
+          )
+        ).status,
+        421,
+      );
+      assert.equal(
+        (
+          await sendRawHost(mappedSinglePort, "/api/v1/port-probe", "hotel.example.test:65534", {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        421,
+      );
+      for (const bad of [
+        "hotel.example.test:0",
+        "hotel.example.test:99999",
+        "hotel.example.test:abc",
+      ])
+        assert.equal(
+          (
+            await sendRawHost(mappedSinglePort, "/api/v1/port-probe", bad, {
+              "X-Gateway-Route": "platform",
+            })
+          ).status,
+          400,
+          bad,
+        );
+    });
+    // Upstream TLS termination (external https://hotel.example.test / :443 -> nginx :mappedTlsPort)
+    const mappedTlsPort = await freePort();
+    assert.notEqual(mappedTlsPort, 443);
+    const mappedTlsEnv = { ...singleEnv, PUBLIC_PORT: "443" };
+    const mappedTlsOptions = { testPort: String(mappedTlsPort) };
+    const mappedTlsSite = render(mappedTlsEnv, mappedTlsOptions);
+    verifySite(mappedTlsSite, mappedTlsEnv, mappedTlsOptions);
+    assert.match(mappedTlsSite, /set \$daydream_allowed_port 443;/);
+    await withLiveNginx(mappedTlsSite, mappedTlsPort, async () => {
+      assert.equal(
+        (
+          await sendRawHost(mappedTlsPort, "/api/v1/port-probe", "hotel.example.test", {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendRawHost(mappedTlsPort, "/api/v1/port-probe", "hotel.example.test:443", {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendRawHost(
+            mappedTlsPort,
+            "/api/v1/port-probe",
+            `hotel.example.test:${mappedTlsPort}`,
+            { "X-Gateway-Route": "platform" },
+          )
+        ).status,
+        421,
+      );
+      assert.equal(
+        (
+          await sendRawHost(mappedTlsPort, "/api/v1/port-probe", "hotel.example.test:65534", {
+            "X-Gateway-Route": "platform",
+          })
+        ).status,
+        421,
+      );
+      for (const bad of [
+        "hotel.example.test:0",
+        "hotel.example.test:99999",
+        "hotel.example.test:abc",
+      ])
+        assert.equal(
+          (
+            await sendRawHost(mappedTlsPort, "/api/v1/port-probe", bad, {
+              "X-Gateway-Route": "platform",
+            })
+          ).status,
+          400,
+          bad,
+        );
+    });
     console.log(
-      "Single-origin routing, header-only auth, cookie isolation and upload limits passed",
+      "Single-origin routing, header-only auth, cookie isolation, upload limits and mapped external ports passed",
     );
   } finally {
     if (singleChild) {

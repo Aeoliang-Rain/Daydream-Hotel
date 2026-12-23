@@ -1,0 +1,22 @@
+# Nginx Gateway Templates
+
+Both templates are rendered and verified byte-for-byte by `scripts/render-nginx-conf.mjs`:
+
+- `daydream-gateway.conf.template`: default three-origin browser + native gateway (`SINGLE_ORIGIN_NATIVE=false`), serving separate `server` blocks for App (`@@HOST@@`), Auth (`@@AUTH_HOST@@`), and Git (`@@GIT_HOST@@`).
+- `daydream-single-origin.conf.template`: single-origin native gateway (`SINGLE_ORIGIN_NATIVE=true`), routing on the exact `X-Gateway-Route` header.
+
+## External Port Validation (`PUBLIC_PORT`)
+
+Each `server` block validates `Host` port syntax and enforces the expected public port:
+
+- **Malformed `Host` port** (e.g. `:0`, `:0443`, `:65536`, `:99999`, `:abc`, trailing `:`) returns **`400`**.
+- **Unauthorized / forged `Host` port** (any valid port `1..65535` other than `$daydream_allowed_port`) returns **`421`**.
+- **Default behavior (direct TLS)**: when `PUBLIC_PORT` (and per-server overrides) are unset, `@@PUBLIC_PORT@@` / `@@APP_PUBLIC_PORT@@` / `@@AUTH_PUBLIC_PORT@@` / `@@GIT_PUBLIC_PORT@@` default to `$server_port`, so requests matching the Nginx listening port pass without extra configuration.
+- **Container port mapping & upstream TLS termination**: when clients reach a different public port than Nginx's local `$server_port`, set the explicit allowed external port (`1..65535`) before running `scripts/render-nginx-conf.mjs` (and keep the same environment when running `--check`):
+  - Example — container port mapping (external `:8443` mapped to Nginx `:443`): set `PUBLIC_PORT=8443`.
+  - Example — upstream TLS termination / CDN / load balancer (external `https://host` on `:443` forwarded to Nginx `:8080`): set `PUBLIC_PORT=443`. Requests with `Host: host` or `Host: host:443` are allowed; forged ports (including `:8080` or `:65534`) return `421`.
+  - In three-origin mode (`daydream-gateway.conf.template`), you can set `APP_PUBLIC_PORT`, `AUTH_PUBLIC_PORT`, and `GIT_PUBLIC_PORT` independently (each falls back to `PUBLIC_PORT`, then `$server_port`). In single-origin mode, all origins share `PUBLIC_PORT`.
+
+## Verification
+
+Run `node scripts/test-gateway.mjs` to validate rendering, `verifySite`, and live Nginx handling across both templates (same-port allow, explicitly configured mapped external port allow for container mapping and upstream TLS termination, forged port `421`, and malformed port `400`).

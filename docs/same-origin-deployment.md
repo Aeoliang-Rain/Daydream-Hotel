@@ -23,7 +23,7 @@ TLS_CERT=/etc/nginx/tls/hotel.crt
 TLS_KEY=/etc/nginx/tls/hotel.key
 ```
 
-`INTERNAL_PROXY_SECRET` 与 `AUTH_SECRET` 必须是两个不同的高熵秘密，由受保护的进程环境或部署秘密机制提供，不提交到仓库。生成的 Nginx 配置含内部代理密钥，应限制文件读取权限。`MAX_UPLOAD_SIZE_MB` 取 1 至 25，并与构建配置一致。`API_LISTEN_PORT`、`AUTH_LISTEN_PORT`、`GIT_LISTEN_PORT` 分别是平台、身份服务与 Git 的内部监听端口，只绑定回环或受限内部网络。`TLS_CERT`、`TLS_KEY` 是生产 HTTPS 监听的证书与私钥文件路径；测试监听端口不读取它们。若公开源带显式端口，证书监听使用该端口。
+`INTERNAL_PROXY_SECRET` 与 `AUTH_SECRET` 必须是两个不同的高熵秘密，由受保护的进程环境或部署秘密机制提供，不提交到仓库。生成的 Nginx 配置含内部代理密钥，应限制文件读取权限。`MAX_UPLOAD_SIZE_MB` 取 1 至 25，并与构建配置一致。`API_LISTEN_PORT`、`AUTH_LISTEN_PORT`、`GIT_LISTEN_PORT` 分别是平台、身份服务与 Git 的内部监听端口，只绑定回环或受限内部网络。`TLS_CERT`、`TLS_KEY` 是生产 HTTPS 监听的证书与私钥文件路径；测试监听端口不读取它们。若公开源带显式端口，证书监听使用该端口。当 Nginx 位于容器端口映射（如外部 `:8443 -> Nginx :443`）或前置反代/CDN TLS 终结（如外部 `https://host:443 -> Nginx :8080`）之后时，可显式设置 `PUBLIC_PORT` 为客户端所见的对外端口（`1..65535`）；未设置时默认校验 `$server_port`，并始终对畸形 `Host` 端口返回 `400`、对未授权端口返回 `421`。
 
 `AUTH_INTERNAL_ORIGIN` 与 `GIT_INTERNAL_ORIGIN` 是服务端到身份源和 Git 服务使用的受信内部后端源，允许 `http` 或 `https`，不得包含路径、凭据、查询或片段。裸机部署指向回环监听端口；Compose 中 API 使用 `http://rauthy-password-guard:8080` 与 `http://forgejo:3000`，通过受限内部网络连接身份入口，并为 Forgejo 发布回环 Git 端口。旧三域模式仍可不设置这两个变量。
 

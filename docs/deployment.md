@@ -26,6 +26,8 @@
 
 在宿主机配置 Nginx 的 mime.types、日志目录、证书和密钥。PLATFORM_ROOT 指向 web-dist 的绝对路径（旧三域模式）。使用受保护的进程环境加载渲染变量，设置 umask 077。以 1000:1000 执行 `node scripts/preflight.mjs` 检查上传目录和网关参数。执行 `node scripts/render-nginx-conf.mjs` 将标准输出重定向至受限站点配置，作为 http 上下文下的完整 server 引入。配置内含代理密钥，禁止输出到日志。用 `node scripts/render-nginx-conf.mjs --check <配置文件>`、`nginx -t` 校验，确认没有其他转发入口后重载。同域单入口模式渲染单站点配置，不提供平台 Web 静态文件，按 `X-Gateway-Route` 请求头将原生请求分别转发到平台、身份和 Git 服务，详见[同域单入口原生部署](same-origin-deployment.md)。
 
+Nginx 模板默认要求请求 `Host` 端口与本地监听端口 `$server_port` 一致，畸形端口返回 `400`、未授权伪造端口返回 `421`。若经由容器端口映射（例如外部 `:8443 -> Nginx :443`）或前置反代/CDN 终结 TLS（例如外部 `https://host:443 -> Nginx :8080`），在渲染与 `--check` 环境中显式设置 `PUBLIC_PORT`（三域模式下也可分别设置 `APP_PUBLIC_PORT`、`AUTH_PUBLIC_PORT`、`GIT_PUBLIC_PORT`）为对外暴露的合法端口（`1..65535`），避免合法流量被误判 `421`，详见 [Nginx 模板说明](../deploy/nginx/README.md)。
+
 反代覆盖客户端 IP、协议、主机和内部代理密钥，删除 Forwarded 与 Via，保留真实 Cookie 和 Origin。API 独立校验代理、来源、请求体和限流。除本机健康探针外，禁止直接连接容器端口。普通页面与 PWA 一律使用同源 Cookie。会话 Cookie 使用 Strict，限时 300 秒的授权事务 Cookie 使用 Lax。两者均带 HttpOnly、Secure、Path=/，不设 Domain。Web 写入要求精确来源和当前会话的 CSRF 校验。Windows 和 Android 在应用内的独立登录窗口完成授权码与 PKCE 流程。客户端只在登录期间监听本机随机端口，凭据由原生宿主保管。
 
 运行 `docker compose up -d --pull never`。三域部署通过浏览器验证顶层 OIDC 跳转、上传下载与注销。同域部署请在原生客户端验证登录、上传下载与注销。检查 `/api/v1/meta/source` 与其中的相对归档路径，确认匿名访问可以获取当前构建的对应源码。
