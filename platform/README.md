@@ -24,7 +24,7 @@ Windows and Android native clients can use an account-specific proxy, routing he
 
 Windows x64 candidates ship as per-user NSIS setup (.exe) and Windows Installer (.msi). Choose one format. Close the application and run the newer installer of the same product, channel and format for updates. The traveler application retains the 1.x Daydream Hotel and Daydream Hotel Preview installer identities. Studio and Admin each have independent stable and preview identities. An extracted ZIP has no installation record. Install once and retire the old shortcut manually. Setup does not migrate credentials or supply an in-app updater.
 
-Preview builds display the public version in the application. NSIS uses a numeric prerelease counter and MSI uses the workflow run number as the third version field for upgrade ordering. Keep the Desktop workflow counter increasing within a preview major/minor series. The six installations are exercised together for each format on the disposable Windows CI runner. Private 0.2.0 installer fixtures built from the current payload verify upgrade ordering within the new numbering scheme. These fixtures never enter the artifacts. Back up local data and manually uninstall older 1.x or 2.x packages before crossing to the 0.x series. Downgrade protection stays enabled.
+Preview builds display the public version in the application. NSIS uses a numeric prerelease counter and MSI uses the workflow run number as the third version field for upgrade ordering. Keep the Desktop workflow counter increasing within a preview major/minor series. The six installations are exercised together for each format on the disposable Windows CI runner. Private 0.2.1 installer fixtures built from the current payload verify upgrade ordering within the new numbering scheme. These fixtures never enter the artifacts. Back up local data and manually uninstall older 1.x or 2.x packages before crossing to the 0.x series. Downgrade protection stays enabled.
 
 Edge is required. Launching the executable starts the matching local Rust process on a random loopback port. The Android ARM64 packages embed the same local service. The Windows and Android outputs are unsigned integration candidates.
 
@@ -147,7 +147,7 @@ Set `VITE_PRODUCT` to traveler, studio or admin. Set `DDH_UI_HOST` to a .test or
 
 ## 协议 4 书库的加密会话与附件验收范围
 
-以下旧接口仅用于协议 4 的兼容测试。协议 5 取消强制受保护展示和输入。隐私提醒与加密分别管理。本地隐私读取由 Rust 客户端后端判断并在本地独立显示。云端隐私读取由酒店服务端判断，默认经独立系统浏览器的可信授权页确认。仅当实例允许且本次采用内置认证时才可在隔离认证环境呈现，外置失败不得自动切换。登录预允许分为云端隐私读取、本地隐私读取和设备权限三项，分别选择。三项默认关闭，只对本次登录有效。酒店服务端管理云端选择，Rust 客户端后端管理本地与设备选择。界面只显示各项状态，三项均选中时也不显示总权限名称或徽标。保留逐项关闭和全部关闭，不提供一键全开。恢复登录、换账号或再次登录均不继承。预允许不能覆盖系统权限、实例规则、旅者的业务权限或 AI 的独立操作授权。
+以下旧接口仅用于协议 4 的兼容测试。协议 5 取消强制受保护展示和输入。隐私提醒与加密分别管理。本地隐私读取由 Rust 客户端后端判断并在本地独立显示。云端隐私读取由酒店服务端判断，默认经独立系统浏览器的可信授权页确认。仅当实例允许且本次采用内置认证时才可在隔离认证环境呈现，外置失败不得自动切换。登录预选采用两阶段分层确认：云端授权页由酒店服务端提供五种登录预设（个人、临时、无痕、脚本（含 AI）、自定义）及云端高风险权限（云端隐私读取、付费与扣费、不可逆删除、代为对外发送、跨梦境委托、造梦空间发布与上架），所有高风险权限默认关闭；原生客户端在完成认证后由 Rust 客户端后端在独立本机确认窗口展示账号保留方式、普通本机 SDK 能力（仅脚本预设默认开启）及高风险本机权限（所有预设默认关闭）。所有预选只对本次登录有效，界面不显示总权限名称或徽标，不提供一键全开高风险权限；云端与本机的逐项撤销、一键全部关闭及永久免提醒清除均须分别在对应的高一级独立管理界面完成。恢复登录、换账号或再次登录均不继承高风险预选。预选不能覆盖系统权限、实例规则、旅者的业务权限或 AI 的独立操作授权。
 
 普通客户端按酒店、旅者、已发布梦境、包摘要、设备和会话分别核验。标准 SDK 对外提供 `sdk.e2ee`。在受信宿主里使用，当前运行包是已签名的数据型书库。调试书库提供验收入口，发行包移除此入口。没有附带聊天梦境。平台尚未通过第三方可执行代码隔离和独立安全审计，测试请使用虚拟身份和合成内容。
 
