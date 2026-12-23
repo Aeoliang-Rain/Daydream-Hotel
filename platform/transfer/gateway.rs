@@ -9,12 +9,23 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use service::Gate;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use tower_http::timeout::TimeoutLayer;
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_CONNECTIONS: usize = 64;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
@@ -380,6 +391,35 @@ async fn route(
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    header_timeout: Duration,
+    request_timeout: Duration,
+    max_connections: usize,
+) -> std::io::Result<()> {
+    let app = app.layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        request_timeout,
+    ));
+    let limit = Arc::new(Semaphore::new(max_connections.max(1)));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let svc = TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
 pub async fn serve(path: PathBuf) -> Result<Value> {
     let cfg: Config = decode(&read_file(&path, 65536, true)?)?;
     let action = cfg.action.as_deref().unwrap_or("serve");
@@ -462,7 +502,13 @@ pub async fn serve(path: PathBuf) -> Result<Value> {
         .route("/v1/blocks/{id}", get(route).put(route))
         .route("/v1/cancel", post(route))
         .with_state(state.clone());
-    let server = axum::serve(listener, app).into_future();
+    let server = serve_http(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        REQUEST_TIMEOUT,
+        MAX_CONNECTIONS,
+    );
     tokio::pin!(server);
     let result = loop {
         tokio::select! {
@@ -478,4 +524,89 @@ pub async fn serve(path: PathBuf) -> Result<Value> {
     };
     state.gate.audit(&result)?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn slowloris_header_times_out_and_connection_cap_and_request_timeout_hold() {
+        let app = Router::new()
+            .route("/fast", get(|| async { "ok" }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    "late"
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_http(
+            listener,
+            app,
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+            2,
+        ));
+
+        // 1. Incomplete HTTP/1 headers (Slowloris) closed promptly by header_read_timeout.
+        let mut slowloris = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slowloris
+            .write_all(b"GET /fast HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), slowloris.read(&mut buf))
+            .await
+            .expect("slowloris socket should close within timeout");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+
+        // 2. TimeoutLayer returns 408 Request Timeout for slow handler.
+        let mut slow_req = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow_req
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), slow_req.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 408 "),
+            "expected 408, got: {}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        // 3. Connection cap semaphore drops 3rd simultaneous connection while 2 slots are occupied.
+        let mut h1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut h2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        h1.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        h2.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = excess
+            .write_all(b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut excess_resp = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), excess.read_to_end(&mut excess_resp))
+                .await
+                .unwrap();
+        assert!(
+            read_res.is_err() || excess_resp.is_empty(),
+            "excess connection beyond cap should be dropped without serving"
+        );
+
+        task.abort();
+    }
 }
