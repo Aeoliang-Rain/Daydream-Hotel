@@ -13,7 +13,7 @@ export const normal = {
 };
 const temporary = { ...normal, cache: false, stay: false, auto: false, keepOnline: false };
 const privateMode = { ...temporary, remember: false, keys: false };
-const presets = { normal, script: normal, temporary, privateMode };
+const presets = { normal, temporary, privateMode };
 type Settings = typeof normal;
 const captions: Record<keyof Settings, string> = {
   remember: "保留账号和酒店入口",
@@ -27,7 +27,6 @@ const names = {
   normal: "个人",
   temporary: "临时",
   privateMode: "无痕",
-  script: "脚本（含 AI）",
   custom: "自定义",
 };
 function preset(v: Settings) {
@@ -81,7 +80,7 @@ export function Policy({
               label={captions[key]}
               disabled={
                 disabled ||
-                (!value.stay && key === "auto") ||
+                (!value.stay && (key === "auto" || key === "keepOnline")) ||
                 (!value.remember && key !== "remember")
               }
               checked={value[key]}
@@ -91,7 +90,10 @@ export function Policy({
                   return;
                 }
                 const next = { ...value, [key]: Boolean(d.checked) };
-                if (!next.stay) next.auto = false;
+                if (!next.stay) {
+                  next.auto = false;
+                  next.keepOnline = false;
+                }
                 onChange(next);
               }}
             />

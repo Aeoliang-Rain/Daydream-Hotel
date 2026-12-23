@@ -1,12 +1,34 @@
-import { FluentProvider, webLightTheme } from "@fluentui/react-components";
-import { useEffect } from "react";
+import { FluentProvider, webDarkTheme, webLightTheme } from "@fluentui/react-components";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import theme from "./art/fluent-v9.json";
 import { attachCanvas } from "./lab";
+
+const lightTheme = { ...webLightTheme, ...theme.day };
+const darkTheme = { ...webDarkTheme, ...theme.night };
+
 function Lab() {
+  const [night, setNight] = useState(
+    () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches,
+  );
+  useEffect(() => {
+    document.body.dataset.tone = night ? "night" : "day";
+  }, [night]);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const query = matchMedia("(prefers-color-scheme: dark)");
+    const sync = (event?: MediaQueryListEvent) => setNight(event ? event.matches : query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
   useEffect(() => attachCanvas(), []);
   return (
-    <FluentProvider className="preview" theme={{ ...webLightTheme, ...theme.day }}>
+    <FluentProvider
+      className="preview"
+      data-tone={night ? "night" : "day"}
+      theme={night ? darkTheme : lightTheme}
+    >
       <header>
         <strong>白日梦酒店 · 多端调试</strong>
         <label>

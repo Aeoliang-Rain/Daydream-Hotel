@@ -33,7 +33,7 @@ export function MigrationPanel({
   };
   const data = ctx?.data;
   return (
-    <section className="stack transfer">
+    <section className="stack migration">
       <div className="creatorIdentity">
         <h2>数据与迁移</h2>
         <Button

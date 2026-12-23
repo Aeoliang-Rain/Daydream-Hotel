@@ -18,6 +18,7 @@ import {
   protocolPolicy,
 } from "../../../platform/sdk/src/client";
 import { rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 const states: Record<ProtocolStatus, string> = {
   default: "默认支持",
@@ -43,6 +44,7 @@ export function ProtocolPanel({ run, refresh }: Props) {
   const [review, inspect] = useState<ProtocolReview>();
   const [busy, wait] = useState(false);
   const [msg, report] = useState("");
+  useDialogFocusRestore(!!review);
   const row = policy?.items.find((x) => String(x.protocol) === value);
   function work(fn: () => Promise<void>) {
     if (busy) return;
@@ -143,14 +145,16 @@ export function ProtocolPanel({ run, refresh }: Props) {
         </div>
       )}
       {msg && <output>{msg}</output>}
-      {review && (
-        <Dialog
-          open
-          onOpenChange={(_, v) => {
-            if (!v.open && !busy) inspect(undefined);
-          }}
-        >
-          <DialogSurface>
+      <Dialog
+        modalType="alert"
+        inertTrapFocus
+        open={!!review}
+        onOpenChange={(_, v) => {
+          if (!v.open && !busy) inspect(undefined);
+        }}
+      >
+        <DialogSurface>
+          {review && (
             <DialogBody>
               <DialogTitle>
                 {titles[review.operation]} · 协议 {review.protocol}
@@ -197,9 +201,9 @@ export function ProtocolPanel({ run, refresh }: Props) {
                 )}
               </DialogActions>
             </DialogBody>
-          </DialogSurface>
-        </Dialog>
-      )}
+          )}
+        </DialogSurface>
+      </Dialog>
     </section>
   );
 }

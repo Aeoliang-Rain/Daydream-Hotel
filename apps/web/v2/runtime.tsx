@@ -483,7 +483,7 @@ export function Workspace({
   insets,
 }: {
   simulation: string;
-  children: (launcher: Launcher) => ReactNode;
+  children: (launcher: Launcher, paneWidth?: number) => ReactNode;
   me: Account;
   accounts: () => void;
   launch: number;
@@ -860,7 +860,8 @@ export function Workspace({
     await latest.current.open(entry, false);
   }
   const launcher = { open, close: (id: string) => show(id, null) };
-  const resize = (n: number) => ratio(Math.min(68, Math.max(35, n)));
+  const resize = (n: number) => ratio(Math.min(68, Math.max(35, Math.round(n))));
+  const paneWidth = active && !full ? Math.round((percent * width) / 100) : width;
   const content = (
     <div className="desk" ref={desk} data-full={full}>
       <PushSurface
@@ -882,7 +883,8 @@ export function Workspace({
       />
       <div
         className="hotelPane"
-        data-width={active ? Math.round((percent * width) / 100) : "auto"}
+        data-width={active ? paneWidth : "auto"}
+        data-pct={active ? Math.round(percent) : undefined}
         hidden={full}
       >
         {requestNotice && (
@@ -900,7 +902,7 @@ export function Workspace({
             </Button>
           </div>
         )}
-        {children(launcher)}
+        {children(launcher, paneWidth)}
         {outside.current.size > 0 && (
           <section aria-label="独立运行的梦境" className="satellites">
             {tabs
@@ -1159,7 +1161,9 @@ export function Workspace({
   return (
     <div className="deviceStage">
       {content}
-      <BackgroundIndicators key={JSON.stringify([me.instance, me.id, me.context])} account={me} />
+      {me.product === "traveler" && (
+        <BackgroundIndicators key={JSON.stringify([me.instance, me.id, me.context])} account={me} />
+      )}
       <LocationIndicators account={me} />
       <CaptureIndicators account={me} />
     </div>

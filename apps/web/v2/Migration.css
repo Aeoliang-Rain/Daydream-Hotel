@@ -17,26 +17,26 @@
   background-color: var(--colorBrandBackground2);
   color: var(--colorNeutralForeground1);
 }
-.transfer .transferFields {
+.migration .transferFields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
   align-items: start;
   gap: 12px;
 }
-.transfer p,
-.transfer h4,
-.transfer h3 {
+.migration p,
+.migration h4,
+.migration h3 {
   margin: 0;
 }
-.transfer [role="alert"] {
-  color: var(--colorPaletteRedForeground1);
+.migration [role="alert"] {
+  color: var(--colorStatusDangerForeground1);
 }
-.transfer input[type="file"] {
+.migration input[type="file"] {
   padding: 8px 0;
   font: inherit;
   color: inherit;
 }
-.transfer input[type="file"]::file-selector-button {
+.migration input[type="file"]::file-selector-button {
   padding: 8px 12px;
   border: 1px solid var(--colorNeutralStroke1);
   border-radius: var(--borderRadiusMedium);

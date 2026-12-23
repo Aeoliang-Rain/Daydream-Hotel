@@ -14,6 +14,7 @@ import type { Account } from "../../../platform/sdk/src/client";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { type CaptureDriver, type Intent, recordingOptions } from "./CaptureBridge";
 import { native, rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 const names = { microphone: "麦克风", camera: "摄像头", screen: "屏幕共享" };
 type Prompt = { intent: Intent; answer: (ok: boolean) => void };
 type Task = { key: string; title: string; account: Account; device: string; stop: () => void };
@@ -67,59 +68,64 @@ export function useCapturePrompt(title: string) {
       set({ intent, answer });
     });
   }, []);
-  const dialog = pending && (
+  useDialogFocusRestore(!!pending);
+  const dialog = (
     <Dialog
-      open
+      modalType="alert"
+      inertTrapFocus
+      open={!!pending}
       onOpenChange={(_, d) => {
-        if (!d.open) pending.answer(false);
+        if (!d.open) pending?.answer(false);
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>
-            允许<bdi>「{title}」</bdi>使用{names[pending.intent.device]}？
-          </DialogTitle>
-          <DialogContent>
-            <p>
-              用途 · <bdi>{pending.intent.purpose}</bdi>
-              {pending.intent.processor && (
-                <>
-                  <br />
-                  交给本机模块 <bdi>{pending.intent.processor.layer}</bdi>{" "}
-                  处理，梦境前端接收处理结果。
-                  <br />
-                  模块用途 · <bdi>{pending.intent.processor.purpose}</bdi>
-                </>
-              )}
-            </p>
-            <p>
-              {pending.intent.background
-                ? "切换到其他梦境后仍将继续采集。请留意酒店的使用提示，随时可以停止。"
-                : "离开当前梦境即停止。"}
-              隐藏酒店窗口或结束会话后停止采集。
-            </p>
-            <p>
-              {pending.intent.device === "screen"
-                ? "请在系统选择器中选择这次要共享的窗口、标签页或屏幕。请先隐藏无关的个人信息。"
-                : "仅在本次连续采集期间有效，系统可能另行询问。"}
-            </p>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={() => pending.answer(false)}>拒绝</Button>
-            <Button
-              appearance="primary"
-              onClick={(e) => {
-                if (e.nativeEvent.isTrusted) pending.answer(true);
-              }}
-            >
-              {pending.intent.device === "screen"
-                ? "选择共享目标"
-                : pending.intent.background
-                  ? "允许本次后台采集"
-                  : "允许本次采集"}
-            </Button>
-          </DialogActions>
-        </DialogBody>
+        {pending && (
+          <DialogBody>
+            <DialogTitle>
+              允许<bdi>「{title}」</bdi>使用{names[pending.intent.device]}？
+            </DialogTitle>
+            <DialogContent>
+              <p>
+                用途 · <bdi>{pending.intent.purpose}</bdi>
+                {pending.intent.processor && (
+                  <>
+                    <br />
+                    交给本机模块 <bdi>{pending.intent.processor.layer}</bdi>{" "}
+                    处理，梦境前端接收处理结果。
+                    <br />
+                    模块用途 · <bdi>{pending.intent.processor.purpose}</bdi>
+                  </>
+                )}
+              </p>
+              <p>
+                {pending.intent.background
+                  ? "切换到其他梦境后仍将继续采集。请留意酒店的使用提示，随时可以停止。"
+                  : "离开当前梦境即停止。"}
+                隐藏酒店窗口或结束会话后停止采集。
+              </p>
+              <p>
+                {pending.intent.device === "screen"
+                  ? "请在系统选择器中选择这次要共享的窗口、标签页或屏幕。请先隐藏无关的个人信息。"
+                  : "仅在本次连续采集期间有效，系统可能另行询问。"}
+              </p>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => pending.answer(false)}>拒绝</Button>
+              <Button
+                appearance="primary"
+                onClick={(e) => {
+                  if (e.nativeEvent.isTrusted) pending.answer(true);
+                }}
+              >
+                {pending.intent.device === "screen"
+                  ? "选择共享目标"
+                  : pending.intent.background
+                    ? "允许本次后台采集"
+                    : "允许本次采集"}
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        )}
       </DialogSurface>
     </Dialog>
   );

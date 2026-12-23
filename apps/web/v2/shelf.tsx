@@ -205,6 +205,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
     const x = all.get(id);
     return x && match(`${x.title} ${x.summary} ${x.category}`) ? [x] : [];
   });
+  const mineItems = offline ? [...pinned, ...visible.filter((x) => !favorites.has(x.id))] : pinned;
   const ranked = visible
     .filter((x) => score(x, view.rank) > 0)
     .sort((a, b) => score(b, view.rank) - score(a, view.rank) || recent(a, b));
@@ -499,7 +500,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
     );
   }
   function mine() {
-    if (!pinned.length) {
+    if (!mineItems.length) {
       if (query) return noResults();
       return (
         <section className="shelfEmpty shelfWelcome">
@@ -528,18 +529,18 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         <div className="shelfHeading">
           <h2>
             {offline ? "已下载的梦境" : query ? "搜索结果" : "收藏的梦境"}{" "}
-            <span className="shelfCount">{pinned.length}</span>
+            <span className="shelfCount">{mineItems.length}</span>
           </h2>
           {organize && <small>拖动手柄，或使用方向键移动</small>}
         </div>
         <div className="shelfSavedGrid shelfFront" data-reorder={organize}>
-          {pinned.slice(0, 3).map(home)}
+          {mineItems.slice(0, 3).map(home)}
         </div>
-        {pinned.length > 3 && (
+        {mineItems.length > 3 && (
           <>
             <h2 className="shelfMore">{offline || query ? "更多梦境" : "其他收藏"}</h2>
             <div className="shelfSavedGrid" data-reorder={organize}>
-              {pinned.slice(3).map(home)}
+              {mineItems.slice(3).map(home)}
             </div>
           </>
         )}

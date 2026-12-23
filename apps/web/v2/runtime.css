@@ -243,10 +243,111 @@
 
 .hotelPane {
   width: 49%;
-  width: clamp(35%, attr(data-width px, 49%), 68%);
 }
 .hotelPane[data-width="auto"] {
   width: 100%;
+}
+.hotelPane[data-pct="35"] {
+  width: 35%;
+}
+.hotelPane[data-pct="36"] {
+  width: 36%;
+}
+.hotelPane[data-pct="37"] {
+  width: 37%;
+}
+.hotelPane[data-pct="38"] {
+  width: 38%;
+}
+.hotelPane[data-pct="39"] {
+  width: 39%;
+}
+.hotelPane[data-pct="40"] {
+  width: 40%;
+}
+.hotelPane[data-pct="41"] {
+  width: 41%;
+}
+.hotelPane[data-pct="42"] {
+  width: 42%;
+}
+.hotelPane[data-pct="43"] {
+  width: 43%;
+}
+.hotelPane[data-pct="44"] {
+  width: 44%;
+}
+.hotelPane[data-pct="45"] {
+  width: 45%;
+}
+.hotelPane[data-pct="46"] {
+  width: 46%;
+}
+.hotelPane[data-pct="47"] {
+  width: 47%;
+}
+.hotelPane[data-pct="48"] {
+  width: 48%;
+}
+.hotelPane[data-pct="49"] {
+  width: 49%;
+}
+.hotelPane[data-pct="50"] {
+  width: 50%;
+}
+.hotelPane[data-pct="51"] {
+  width: 51%;
+}
+.hotelPane[data-pct="52"] {
+  width: 52%;
+}
+.hotelPane[data-pct="53"] {
+  width: 53%;
+}
+.hotelPane[data-pct="54"] {
+  width: 54%;
+}
+.hotelPane[data-pct="55"] {
+  width: 55%;
+}
+.hotelPane[data-pct="56"] {
+  width: 56%;
+}
+.hotelPane[data-pct="57"] {
+  width: 57%;
+}
+.hotelPane[data-pct="58"] {
+  width: 58%;
+}
+.hotelPane[data-pct="59"] {
+  width: 59%;
+}
+.hotelPane[data-pct="60"] {
+  width: 60%;
+}
+.hotelPane[data-pct="61"] {
+  width: 61%;
+}
+.hotelPane[data-pct="62"] {
+  width: 62%;
+}
+.hotelPane[data-pct="63"] {
+  width: 63%;
+}
+.hotelPane[data-pct="64"] {
+  width: 64%;
+}
+.hotelPane[data-pct="65"] {
+  width: 65%;
+}
+.hotelPane[data-pct="66"] {
+  width: 66%;
+}
+.hotelPane[data-pct="67"] {
+  width: 67%;
+}
+.hotelPane[data-pct="68"] {
+  width: 68%;
 }
 
 /* Private content stays in the host document's modal top layer, including

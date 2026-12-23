@@ -1,8 +1,8 @@
 .assistIndicator {
   position: fixed;
   z-index: 400;
-  bottom: 12px;
-  left: 12px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  left: max(12px, env(safe-area-inset-left));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -13,6 +13,9 @@
   border: 1px solid var(--colorBrandStroke1);
   background: var(--colorNeutralBackground1);
   color: var(--colorNeutralForeground1);
+}
+[data-layout="phone"] .assistIndicator {
+  bottom: calc(84px + env(safe-area-inset-bottom));
 }
 .assistIndicator output {
   overflow-wrap: anywhere;

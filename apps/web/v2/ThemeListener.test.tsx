@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./hotelStartup", () => ({
   product: "traveler",
   title: "白日梦酒店",
   key: "ddh.traveler.notice",
+  preferences: {},
   read: (k: string) => localStorage.getItem(k),
   save: (k: string, v: string) => localStorage.setItem(k, v),
+  clear: (k: string) => localStorage.removeItem(k),
 }));
 vi.mock("./connection", () => ({
   native: false,
@@ -41,7 +43,14 @@ vi.mock("./view", () =>
 );
 
 vi.mock("./Admin", () => ({ Admin: () => <div /> }));
-vi.mock("./Accounts", () => ({ Accounts: () => <div />, LoginMethods: () => <div /> }));
+vi.mock("./Accounts", () => ({
+  Accounts: () => <div />,
+  LoginMethods: () => <div />,
+  syncAccount: vi.fn(),
+}));
+vi.mock("./SettingsView", () => ({
+  SettingsView: ({ appearance }: { appearance: unknown }) => <div>{appearance as never}</div>,
+}));
 vi.mock("./Creator", () => ({ Creator: () => <div /> }));
 vi.mock("./DelegatedRecovery", () => ({ DelegatedRecovery: () => <div /> }));
 vi.mock("./History", () => ({ History: () => <div /> }));
@@ -61,6 +70,7 @@ import { Hotel } from "./main";
 
 describe("R11 C4 dynamic prefers-color-scheme listener", () => {
   let darkQuery: MediaQueryList & { matches: boolean };
+  let motionQuery: MediaQueryList & { matches: boolean };
 
   beforeEach(() => {
     localStorage.clear();
@@ -71,10 +81,19 @@ describe("R11 C4 dynamic prefers-color-scheme listener", () => {
       addListener: vi.fn(),
       removeListener: vi.fn(),
     }) as unknown as MediaQueryList & { matches: boolean };
+    motionQuery = Object.assign(new EventTarget(), {
+      matches: false,
+      media: "(prefers-reduced-motion: reduce)",
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+    }) as unknown as MediaQueryList & { matches: boolean };
     vi.stubGlobal("matchMedia", (q: string) =>
       q.includes("prefers-color-scheme")
         ? darkQuery
-        : Object.assign(new EventTarget(), { matches: false, media: q }),
+        : q.includes("prefers-reduced-motion")
+          ? motionQuery
+          : Object.assign(new EventTarget(), { matches: false, media: q }),
     );
     vi.stubGlobal(
       "fetch",
@@ -115,5 +134,51 @@ describe("R11 C4 dynamic prefers-color-scheme listener", () => {
       darkQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
     });
     expect(root.getAttribute("data-tone")).toBe("day");
+  });
+
+  it("supports 3-state theme selector resetting to follow-system and hints OS reduced-motion (UI-13)", async () => {
+    const prepared = {
+      app: "traveler",
+      version: "0.3.0",
+      text: "声明",
+      digest: "a".repeat(64),
+      summary: ["摘要"],
+    };
+    localStorage.setItem(
+      "ddh.traveler.notice",
+      JSON.stringify({
+        app: "traveler",
+        at: Date.now() - 1000,
+        digest: "a".repeat(64),
+        status: "acknowledged",
+        version: "0.3.0",
+      }),
+    );
+    motionQuery.matches = true;
+    const { container } = render(<Hotel prepared={prepared} />);
+    const root = container.querySelector("[data-ddh]") as HTMLElement;
+    const selector = screen.getByLabelText("外观主题") as HTMLSelectElement;
+    expect(selector.value).toBe("system");
+    expect(screen.getByText(/系统已开启「减少动态效果」/)).toBeTruthy();
+
+    // Manually select dark mode -> persists ddh.tone = "night".
+    await act(async () => {
+      fireEvent.change(selector, { target: { value: "night" } });
+    });
+    expect(localStorage.getItem("ddh.tone")).toBe("night");
+    expect(root.getAttribute("data-tone")).toBe("night");
+
+    // Switch back to "跟随系统" -> removes ddh.tone and tracks system changes again.
+    await act(async () => {
+      fireEvent.change(selector, { target: { value: "system" } });
+    });
+    expect(localStorage.getItem("ddh.tone")).toBeNull();
+    expect(root.getAttribute("data-tone")).toBe("day");
+
+    await act(async () => {
+      darkQuery.matches = true;
+      darkQuery.dispatchEvent(Object.assign(new Event("change"), { matches: true }));
+    });
+    expect(root.getAttribute("data-tone")).toBe("night");
   });
 });

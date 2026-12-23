@@ -43,11 +43,13 @@ export function attachCanvas() {
           0.05,
           Math.min(1, (space.clientWidth - 40) / width, (space.clientHeight - 40) / height),
         );
+    const scaleStep = Math.max(5, Math.min(100, Math.round((scale * 100) / 5) * 5));
     box.dataset.width = String(width * scale);
     box.dataset.height = String(height * scale);
     frame.width = String(width);
     frame.height = String(height);
     frame.dataset.scale = String(scale);
+    frame.dataset.scalePct = String(scaleStep);
     rotate.disabled = lock;
     rotate.title = lock ? "手机酒店保持竖屏。打开全屏梦境后可交换宽高。" : "交换当前画布的宽高";
     button.setAttribute("aria-pressed", String(actual));

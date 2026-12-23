@@ -15,6 +15,24 @@ body,
   font: var(--fontSizeBase300) / var(--lineHeightBase400) var(--fontFamilyBase);
   font-synthesis: none;
 }
+.sky[data-tone="day"] {
+  color-scheme: light;
+}
+.sky[data-tone="night"] {
+  color-scheme: dark;
+}
+.sky a {
+  color: var(--colorBrandForegroundLink);
+  text-underline-offset: 2px;
+}
+.sky a:hover {
+  text-decoration: underline;
+}
+.sky a:focus-visible {
+  outline: 3px solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+  border-radius: var(--borderRadiusSmall);
+}
 .sky button,
 .sky input,
 .sky select,
@@ -97,6 +115,15 @@ body,
 .backdrop:has(canvas[style*="visible"]):before,
 .backdrop.off {
   display: none;
+}
+@media (prefers-color-scheme: dark) {
+  #root > [data-ddh]:not([data-tone]) {
+    color-scheme: dark;
+    background: Canvas;
+  }
+  #root > [data-ddh]:not([data-tone]) > .backdrop {
+    display: none;
+  }
 }
 .entry {
   width: min(100%, 448px);
@@ -188,13 +215,16 @@ body,
 .rail button:hover,
 .preferences nav button:hover,
 .dream:hover {
-  background: var(--colorNeutralBackground2);
+  background: var(--colorNeutralBackground3);
 }
-.rail button:hover,
+.rail button:disabled {
+  cursor: default;
+  opacity: 1;
+}
 .rail button[aria-current="page"],
 .preferences nav button[aria-current="true"] {
   background: var(--colorBrandBackground2);
-  color: var(--colorBrandBackground);
+  color: var(--colorBrandForeground1);
   font-weight: var(--fontWeightSemibold);
 }
 .rail img,
@@ -328,6 +358,7 @@ body,
 [data-layout="phone"] .rail {
   flex-direction: row;
   padding: 5px 8px max(5px, env(safe-area-inset-bottom));
+  border-right: 0;
   border-top: 1px solid var(--colorNeutralStroke2);
 }
 [data-layout="phone"] .rail .mark {
@@ -341,6 +372,9 @@ body,
   font-size: var(--fontSizeBase200);
   gap: 4px;
   padding: 2px;
+}
+[data-layout="phone"] .rail button:last-child {
+  margin-top: 0;
 }
 [data-layout="phone"] .rail button span {
   visibility: visible;
@@ -392,7 +426,11 @@ body,
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .sky * {
+  .sky *,
+  .sky *::before,
+  .sky *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition: none !important;
   }
 }

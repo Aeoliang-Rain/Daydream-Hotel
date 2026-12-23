@@ -45,8 +45,12 @@ export function TextSnapshot({ value, title }: { value: string; title: string })
       <article className="legal">
         {value
           .split(/(\*\*[^*\n]+\*\*)/g)
-          .map((s) =>
-            s.startsWith("**") && s.endsWith("**") ? <strong key={s}>{s.slice(2, -2)}</strong> : s,
+          .map((s, i) =>
+            s.startsWith("**") && s.endsWith("**") ? (
+              <strong key={`${i}-${s}`}>{s.slice(2, -2)}</strong>
+            ) : (
+              s
+            ),
           )}
       </article>
       {hostPlatform === "android" ? (
@@ -114,6 +118,7 @@ export function PolicyView({
         <>
           <p>阅读隐私规则后，可单独接受协议。可选用途和设备权限由你另外选择。</p>
           <Button
+            appearance="primary"
             disabled={busy || opened !== policy.digest}
             onClick={() =>
               review({

@@ -24,7 +24,7 @@ vi.mock("./connection", () => ({
 }));
 
 import { PrivacyPanel, resourceAccess } from "./PrivacyPanel";
-import { VisitPanel } from "./VisitPanel";
+import { PendingManage, VisitPanel } from "./VisitPanel";
 
 const account: Account = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -106,6 +106,58 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
       expect(rpcMock).toHaveBeenCalledWith("manageLocalPermissions", {});
     });
     expect(rpcMock.mock.calls.some(([c]) => c === "closeLoginChoice")).toBe(false);
+  });
+
+  it("VisitPanel displays loading and unverified states without false personal defaults, and PendingManage shows countdown & popup-blocked warning (UI-07)", async () => {
+    let rejectMe!: (err: Error) => void;
+    rpcMock.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectMe = reject;
+        }),
+    );
+
+    render(<VisitPanel account={account} />);
+    // While loading, shows Spinner and "未核验" (never false "个人" / browser-session default).
+    expect(screen.getByText("正在核验本次登录状态")).toBeTruthy();
+    expect(screen.getByLabelText("当前预设：未核验")).toBeTruthy();
+    expect(screen.queryByText("个人")).toBeNull();
+    expect(screen.queryByText(/当前浏览器独立会话管理/)).toBeNull();
+
+    await act(async () => {
+      rejectMe(Error("NETWORK"));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.getByLabelText("当前预设：未核验")).toBeTruthy();
+
+    cleanup();
+    vi.useFakeTimers();
+    try {
+      const expires = Math.floor(Date.now() / 1000) + 60;
+      render(
+        <PendingManage
+          task={{
+            id: "11111111-1111-4111-8111-111111111111",
+            url: "https://id.example.test/_ddh/manage/11111111-1111-4111-8111-111111111111",
+            mode: "external",
+            expires,
+            popupBlocked: true,
+          }}
+          onDone={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("alert").textContent).toContain("拦截了弹出窗口");
+      expect(screen.getByText(/剩余 60 秒/)).toBeTruthy();
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(screen.getByText(/剩余 55 秒/)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("PrivacyPanel is read-only and never invokes forgetLocalPrivacy or forgetPrivacy directly", async () => {
@@ -313,6 +365,25 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
       operation: { kind: "syncCachedRead" },
     })) as { items: { value: { text: string } }[] };
     expect(folderRead.items[0]?.value.text).toBe("v28-secret");
+
+    // 4. SEC-03: untrusted guest operation.probe (e.g. fileShare) must be ignored in syncCachedRead.
+    authorized = false;
+    rpcMock.mockClear();
+    await access.read(
+      {
+        resource: "privatePlainFolder",
+        operation: {
+          kind: "syncCachedRead",
+          probe: { command: "fileShare", id: "file-1", independent: ["attacker"] },
+        },
+      },
+      false,
+    );
+    const privacyCalls = rpcMock.mock.calls.filter(([cmd]) => cmd === "privacyRead");
+    expect(privacyCalls.length).toBe(1);
+    expect((privacyCalls[0]?.[1] as { operation?: unknown })?.operation).toEqual({
+      command: "fileList",
+    });
     access.close();
   });
 });

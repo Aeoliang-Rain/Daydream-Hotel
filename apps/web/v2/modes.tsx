@@ -25,6 +25,7 @@ export function LoginMethods({
   const legal = policy && accepted?.issue === policy.digest ? accepted : undefined;
   const ready = !!legal || (!policy && import.meta.env.VITE_PRODUCT === "admin");
   const [progress, set] = useState<{ mode: Method; link?: string; startedAt?: number }>();
+  const [remainingSec, setRemainingSec] = useState<number>();
   const [waitNote, setWaitNote] = useState("");
   const [checking, setChecking] = useState(false);
   const [busy, wait] = useState(false);
@@ -85,6 +86,18 @@ export function LoginMethods({
       clearTimeout(timer);
     };
   }, [progress, onChange]);
+  useEffect(() => {
+    const startedAt = progress?.startedAt;
+    if (!startedAt) {
+      setRemainingSec(undefined);
+      return;
+    }
+    const update = () =>
+      setRemainingSec(Math.max(0, 300 - Math.floor((Date.now() - startedAt) / 1000)));
+    update();
+    const tick = window.setInterval(update, 1000);
+    return () => window.clearInterval(tick);
+  }, [progress?.startedAt]);
   async function begin(mode: Method) {
     if (busy || !ready) return;
     fail("");
@@ -127,9 +140,6 @@ export function LoginMethods({
     }
   }
   if (progress) {
-    const remainingSec = progress.startedAt
-      ? Math.max(0, 300 - Math.floor((Date.now() - progress.startedAt) / 1000))
-      : undefined;
     return (
       <div className="stack">
         <output>

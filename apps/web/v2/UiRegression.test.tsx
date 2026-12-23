@@ -1,0 +1,488 @@
+// @vitest-environment jsdom
+import { FluentProvider, webLightTheme } from "@fluentui/react-components";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NumberStepper } from "../../../packages/ui/src/primitives";
+import type { Account } from "../../../platform/sdk/src/client";
+import { sdkVersion } from "../../../platform/sdk/src/index";
+
+const rpcMock = vi.fn();
+const postMock = vi.fn();
+const nativeFlag = { value: false };
+const windowsFlag = { value: false };
+
+vi.mock("./connection", () => ({
+  get native() {
+    return nativeFlag.value;
+  },
+  get windowsClient() {
+    return windowsFlag.value;
+  },
+  desktopTarget: "",
+  hostPlatform: "web",
+  hotelReachable: () => true,
+  rpc: (...args: unknown[]) => rpcMock(...args),
+  post: (...args: unknown[]) => postMock(...args),
+  preferences: {},
+}));
+
+import { AdminView } from "./AdminView";
+import { BackgroundIndicators } from "./BackgroundActivity";
+import { LegalNotice } from "./LegalNotice";
+import { useLocationConsent } from "./LocationPrompt";
+import { Policy as NativeRetentionPolicy, normal as normalRetention } from "./NativeAccounts";
+import { History } from "./RecoveryPanel";
+import { StoragePanel } from "./StoragePanel";
+import { prepare as prepareTemplate } from "./StudioTemplates";
+import { LoginMethods } from "./modes";
+import { Dreams } from "./shelf";
+
+const baseAccount: Account = {
+  id: "11111111-1111-4111-8111-111111111111",
+  name: "Alice",
+  instance: "22222222-2222-4222-8222-222222222222",
+  product: "traveler",
+  revision: 1,
+  favorites: [],
+  version: "0.3.0",
+  channel: "stable",
+};
+
+describe("Web UI, Performance & Requirement regressions", () => {
+  beforeEach(() => {
+    rpcMock.mockReset();
+    postMock.mockReset();
+    nativeFlag.value = false;
+    windowsFlag.value = false;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("LoginMethods decrements live countdown every second while waiting (UI-08)", async () => {
+    vi.useFakeTimers();
+    postMock.mockResolvedValue({
+      mode: "internal",
+      authorize: `https://id.example.test/_ddh/start/${"a".repeat(43)}`,
+    });
+    rpcMock.mockRejectedValue(Error("SIGNED_OUT"));
+    const prevProduct = import.meta.env.VITE_PRODUCT;
+    import.meta.env.VITE_PRODUCT = "admin";
+    try {
+      render(<LoginMethods available={["internal"]} onChange={vi.fn()} reset={vi.fn()} />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
+      });
+      expect(screen.getByText(/剩余约 300 秒/)).toBeTruthy();
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(screen.getByText(/剩余约 295 秒/)).toBeTruthy();
+    } finally {
+      import.meta.env.VITE_PRODUCT = prevProduct;
+    }
+  });
+
+  it("offline Traveler mine() displays downloaded non-favorited dreams instead of dead-end empty state (UI-14)", async () => {
+    rpcMock.mockResolvedValue([
+      {
+        id: "dream-offline-1",
+        slug: "notes",
+        title: "窗边便笺",
+        summary: "离线便笺",
+        category: "效率",
+        version: "0.1.0",
+        digest: "a".repeat(64),
+        published: "2026-12-01T00:00:00Z",
+        uses: 10,
+        online: 0,
+        recommended: false,
+        manifest: { sdk: 5 },
+      },
+    ]);
+    render(
+      <Dreams
+        lobby={false}
+        account={{ ...baseAccount, disconnected: true, favorites: [] }}
+        onAccount={vi.fn()}
+        run={(fn) => void fn()}
+        launcher={{ open: vi.fn(), close: vi.fn() }}
+        visit={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("窗边便笺")).toBeTruthy();
+    });
+    expect(screen.getByText("已下载的梦境")).toBeTruthy();
+    expect(screen.queryByText("这里没有可离线使用的梦境")).toBeNull();
+  });
+
+  it("NumberStepper allows clearing and retyping without per-keystroke clamping, and clamps on blur (UI-15)", () => {
+    const spy = vi.fn();
+    function Harness() {
+      const [val, setVal] = useState(12);
+      return (
+        <NumberStepper
+          value={val}
+          min={10}
+          max={100}
+          onChange={(next) => {
+            spy(next);
+            setVal(next);
+          }}
+          ariaLabel="额度"
+        />
+      );
+    }
+    render(<Harness />);
+    const input = screen.getByLabelText("额度") as HTMLInputElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input.value).toBe("");
+    expect(spy).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "25" } });
+    expect(spy).toHaveBeenCalledWith(25);
+
+    fireEvent.change(input, { target: { value: "3" } });
+    expect(input.value).toBe("3");
+    fireEvent.blur(input);
+    expect(spy).toHaveBeenLastCalledWith(10);
+    expect(input.value).toBe("10");
+  });
+
+  it("LegalNotice primary CTA and NativeAccounts retention selector omit no-op script preset (UI-15)", () => {
+    render(
+      <LegalNotice
+        notice={{
+          app: "traveler",
+          version: "0.3.0",
+          text: "完整声明",
+          digest: "b".repeat(64),
+          summary: ["第一条", "第二条"],
+        }}
+        web
+        android={false}
+        continueToApp={vi.fn()}
+      />,
+    );
+    const proceed = screen.getByRole("button", { name: "我已知悉，继续" });
+    expect(proceed.className).toContain("fui-Button");
+    cleanup();
+
+    render(<NativeRetentionPolicy value={normalRetention} onChange={vi.fn()} disabled={false} />);
+    expect(screen.queryByRole("option", { name: /脚本/ })).toBeNull();
+    expect(screen.getByRole("option", { name: "个人" })).toBeTruthy();
+  });
+
+  it("StoragePanel renders Chinese labels for verifyPointQueued and cancelVerifyPoint (REQ-05)", async () => {
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "fileStorage") {
+        return {
+          thresholds: null,
+          reclamation: {
+            redundancy: 0,
+            quarantined: 0,
+            reserved: 0,
+            pending: 0,
+            problems: 0,
+            recent: [],
+          },
+          backend: "local",
+          available: true,
+          free: 10_000_000,
+          reserve: 0,
+          warning: 2_000_000,
+          total: 20_000_000,
+          sampled: 0,
+          files: 0,
+          logical: 0,
+          physical: 0,
+          thumbnails: 0,
+          groups: [],
+          places: 0,
+          references: 0,
+          reclaimable: 0,
+          target: null,
+          previewCache: { bytes: 0, entries: 0, maxBytes: 1024, hits: 0 },
+          metrics: {
+            database: 0,
+            bytes: 0,
+            metadata: 0,
+            historical: 0,
+            staged: 0,
+            audit: 0,
+            source: 0,
+            packages: 0,
+            current: 0,
+            pressure: null,
+            recent: [
+              { at: "2026-12-22T00:00:00Z", actor: null, action: "verifyPointQueued", detail: {} },
+              { at: "2026-12-22T00:01:00Z", actor: null, action: "cancelVerifyPoint", detail: {} },
+            ],
+            trend: [],
+          },
+          tables: null,
+        };
+      }
+      if (cmd === "sdkPolicy") {
+        return {
+          revision: 1,
+          self: baseAccount.id,
+          modes: [],
+          access: [],
+          people: [],
+          dreams: [],
+          policies: [],
+          memberships: [],
+          quotas: [],
+          audit: [],
+          management: { policy: true, quota: true, owner: true },
+        };
+      }
+      throw Error(`unexpected ${cmd}`);
+    });
+    render(<StoragePanel />);
+    await waitFor(() => {
+      expect(screen.getByText(/入队恢复点校验/)).toBeTruthy();
+      expect(screen.getByText(/取消恢复点校验/)).toBeTruthy();
+    });
+  });
+
+  it("RecoveryPanel hydrates activeVerifyJobs from checkpointStatus on mount (REQ-10)", async () => {
+    const pointId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const jobId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "points") {
+        return [
+          {
+            automatic: true,
+            id: pointId,
+            captured: "2026-12-22T00:00:00Z",
+            locked: false,
+            checked: null,
+            repaired: 0,
+            problem: null,
+          },
+        ];
+      }
+      if (cmd === "checkpointStatus") {
+        return {
+          directoryHealthy: true,
+          latest: null,
+          gaps: [],
+          locked: 0,
+          pending: 1,
+          failed: 0,
+          versionBytes: 0,
+          replicaBytes: 0,
+          metaBytes: 0,
+          activeVerifyJobs: [
+            {
+              jobId,
+              point: pointId,
+              status: "running",
+              pending: true,
+              checked: 42,
+              repairs: 1,
+              problem: null,
+              valid: false,
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    render(<History run={(fn) => void fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "取消校验" })).toBeTruthy();
+    });
+    expect(screen.getByLabelText("恢复点校验进度")).toBeTruthy();
+    expect(screen.getByText(/已核对 42 项，已修复 1 项/)).toBeTruthy();
+  });
+
+  it("StudioTemplates embeds dynamic sdkVersion rather than stale hardcoded version (REQ-11)", async () => {
+    const zip = prepareTemplate("manual");
+    const raw = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(zip, "utf-8");
+    });
+    expect(raw).toContain(`使用 SDK ${sdkVersion}`);
+  });
+
+  it("AdminView only fires active-tab RPC on mount and deduplicates sdkPolicy across tabs (PERF-02)", async () => {
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "catalog") return [];
+      if (cmd === "storage") return [];
+      if (cmd === "sdkPolicy") {
+        return {
+          revision: 1,
+          self: baseAccount.id,
+          modes: [],
+          access: [],
+          people: [],
+          dreams: [],
+          policies: [],
+          memberships: [],
+          quotas: [],
+          audit: [],
+          management: { policy: true, quota: true, owner: true },
+        };
+      }
+      if (cmd === "forgeState") return { enabled: false, rules: [], requests: [] };
+      if (cmd === "buildPolicy") return { revision: 1, rules: [] };
+      if (cmd === "functionPolicy") return { enabled: false, revision: 1, rules: [] };
+      if (cmd === "connectors") return { items: [] };
+      if (cmd === "fileStorage") {
+        return {
+          thresholds: null,
+          reclamation: {
+            redundancy: 0,
+            quarantined: 0,
+            reserved: 0,
+            pending: 0,
+            problems: 0,
+            recent: [],
+          },
+          backend: "local",
+          available: true,
+          free: 1000,
+          reserve: 0,
+          warning: 200,
+          total: 2000,
+          sampled: 0,
+          files: 0,
+          logical: 0,
+          physical: 0,
+          thumbnails: 0,
+          groups: [],
+          places: 0,
+          references: 0,
+          reclaimable: 0,
+          target: null,
+          previewCache: { bytes: 0, entries: 0, maxBytes: 1024, hits: 0 },
+          metrics: {
+            database: 0,
+            bytes: 0,
+            metadata: 0,
+            historical: 0,
+            staged: 0,
+            audit: 0,
+            source: 0,
+            packages: 0,
+            current: 0,
+            pressure: null,
+            recent: [],
+            trend: [],
+          },
+          tables: null,
+        };
+      }
+      return {};
+    });
+
+    render(<AdminView account={{ ...baseAccount, product: "admin" }} run={(fn) => void fn()} />);
+    await waitFor(() => {
+      expect(rpcMock).toHaveBeenCalledWith("catalog");
+    });
+    // Only default catalog tab mounts -> no loginPolicy/offlinePolicy/fileStorage/points/sdkPolicy storm!
+    const initialCommands = rpcMock.mock.calls.map(([c]) => c);
+    expect(initialCommands).toEqual(["catalog"]);
+
+    // Open "能力与构建" tab -> loads sdkPolicy once.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: "能力与构建" }));
+    });
+    await waitFor(() => {
+      expect(rpcMock.mock.calls.filter(([c]) => c === "sdkPolicy").length).toBe(1);
+    });
+
+    // Switch to "存储与记录" tab -> reuses cached sdkPolicy instead of calling sdkPolicy a 2nd time!
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: "存储与记录" }));
+    });
+    await waitFor(() => {
+      expect(rpcMock.mock.calls.some(([c]) => c === "fileStorage")).toBe(true);
+    });
+    expect(rpcMock.mock.calls.filter(([c]) => c === "sdkPolicy").length).toBe(1);
+  });
+
+  it("BackgroundIndicators skips polling on admin/studio and stops interval when idle (PERF-11)", async () => {
+    vi.useFakeTimers();
+    windowsFlag.value = true;
+    postMock.mockResolvedValue({ ids: [] });
+
+    render(<BackgroundIndicators account={{ ...baseAccount, product: "admin" }} />);
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(postMock).not.toHaveBeenCalled();
+    cleanup();
+
+    render(<BackgroundIndicators account={{ ...baseAccount, product: "traveler" }} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(postMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+    });
+    // Interval cleared immediately once idle -> no further wakeups.
+    expect(postMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("alert Dialog stays mounted across close, clears inert/aria-hidden, and restores focus (UI-10)", async () => {
+    function ConsentHarness() {
+      const { ask, dialog } = useLocationConsent("微风罗盘");
+      const controller = useRef(new AbortController());
+      return (
+        <FluentProvider theme={webLightTheme}>
+          <main data-testid="host-shell">
+            <button
+              type="button"
+              onClick={() => {
+                void ask(
+                  {
+                    mode: "once",
+                    precision: "coarse",
+                    purpose: "显示周边风向",
+                    intervalMs: 1000,
+                    distanceMeters: 10,
+                  },
+                  controller.current.signal,
+                ).catch(() => {});
+              }}
+            >
+              请求定位
+            </button>
+          </main>
+          {dialog}
+        </FluentProvider>
+      );
+    }
+
+    render(<ConsentHarness />);
+    const trigger = screen.getByRole("button", { name: "请求定位" });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const deny = await screen.findByRole("button", { name: "拒绝" });
+    fireEvent.click(deny);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
+    const host = screen.getByTestId("host-shell");
+    expect(host.getAttribute("aria-hidden")).not.toBe("true");
+    expect(host.hasAttribute("inert")).toBe(false);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(trigger);
+    });
+  });
+});

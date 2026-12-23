@@ -18,6 +18,7 @@ import {
 } from "../../../platform/sdk/src/network";
 import type { Entity } from "../../../platform/sdk/src/policy";
 import { rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 type Prompt = { route: NetworkRoute; answer: (ok: boolean) => void };
 const protocols = {
@@ -46,12 +47,13 @@ export function useNetworkPrompt() {
   }, []);
   const cancel = useCallback(() => answer(false), [answer]);
   const r = pending?.route;
+  useDialogFocusRestore(!!r);
   return {
     ask,
     cancel,
-    dialog: r && (
+    dialog: (
       <Dialog
-        open
+        open={!!r}
         modalType="alert"
         inertTrapFocus
         onOpenChange={(_, v) => {
@@ -59,31 +61,33 @@ export function useNetworkPrompt() {
         }}
       >
         <DialogSurface>
-          <DialogBody>
-            <DialogTitle>允许本次连接吗？</DialogTitle>
-            <DialogContent>
-              <p>
-                {source[r.provider]} · {zones[r.zone]} · {protocols[r.protocol]}
-              </p>
-              <p style={{ overflowWrap: "anywhere" }}>
-                <strong>{r.method}</strong> <bdi>{r.url}</bdi>
-              </p>
-              <p>
-                用途为「{r.purpose}」。造梦者声明的数据包括{r.data.join("、")}。
-              </p>
-              {r.cleartext && (
-                <p role="alert">此连接使用明文，传输内容可能被窃取或篡改。请勿发送私密内容。</p>
-              )}
-              {r.zone !== "netPublic" && <p>请确认当前网络与此服务的提供者可信。</p>}
-              <small>仅授权这一次连接。可在梦境的联网设置中随时断开。</small>
-            </DialogContent>
-            <DialogActions>
-              <Button onClick={cancel}>取消</Button>
-              <Button appearance="primary" onClick={() => answer(true)}>
-                允许本次连接
-              </Button>
-            </DialogActions>
-          </DialogBody>
+          {r && (
+            <DialogBody>
+              <DialogTitle>允许本次连接吗？</DialogTitle>
+              <DialogContent>
+                <p>
+                  {source[r.provider]} · {zones[r.zone]} · {protocols[r.protocol]}
+                </p>
+                <p style={{ overflowWrap: "anywhere" }}>
+                  <strong>{r.method}</strong> <bdi>{r.url}</bdi>
+                </p>
+                <p>
+                  用途为「{r.purpose}」。造梦者声明的数据包括{r.data.join("、")}。
+                </p>
+                {r.cleartext && (
+                  <p role="alert">此连接使用明文，传输内容可能被窃取或篡改。请勿发送私密内容。</p>
+                )}
+                {r.zone !== "netPublic" && <p>请确认当前网络与此服务的提供者可信。</p>}
+                <small>仅授权这一次连接。可在梦境的联网设置中随时断开。</small>
+              </DialogContent>
+              <DialogActions>
+                <Button onClick={cancel}>取消</Button>
+                <Button appearance="primary" onClick={() => answer(true)}>
+                  允许本次连接
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          )}
         </DialogSurface>
       </Dialog>
     ),

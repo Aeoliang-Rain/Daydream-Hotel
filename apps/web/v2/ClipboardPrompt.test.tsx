@@ -16,6 +16,7 @@ vi.mock("@fluentui/react-components", () => {
     DialogSurface: Wrap,
     DialogTitle: Wrap,
     Button: "button",
+    Textarea: "textarea",
   };
 });
 const container = document.createElement("div");

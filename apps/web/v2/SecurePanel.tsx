@@ -1,5 +1,13 @@
-import { Button, Field, Portal, Select, Textarea, Title3 } from "@fluentui/react-components";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Button,
+  Field,
+  Portal,
+  PortalMountNodeProvider,
+  Select,
+  Textarea,
+  Title3,
+} from "@fluentui/react-components";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { AttachmentAccess } from "./AttachmentAccess";
 import { Devices } from "./Devices";
@@ -121,7 +129,12 @@ function ProtectedPanel({
                 : p.kind === "retry"
                   ? "重试发送"
                   : "加密并发送";
-  const modal = useRef<HTMLDialogElement>(null);
+  const modal = useRef<HTMLDialogElement | null>(null);
+  const [mountNode, setMountNode] = useState<HTMLDialogElement | undefined>(undefined);
+  const attach = useCallback((el: HTMLDialogElement | null) => {
+    modal.current = el;
+    setMountNode(el ?? undefined);
+  }, []);
   useLayoutEffect(() => {
     const dialog = modal.current;
     if (!dialog || typeof dialog.showModal !== "function") {
@@ -134,7 +147,7 @@ function ProtectedPanel({
   return (
     <Portal>
       <dialog
-        ref={modal}
+        ref={attach}
         data-ddh-private="true"
         className="privateView"
         aria-label={titles[p.kind]}
@@ -143,208 +156,215 @@ function ProtectedPanel({
           close();
         }}
       >
-        <Title3 as="h2">{titles[p.kind]}</Title3>
-        <div className="privateBody">
-          <p>
-            白日梦酒店 · {account.name} · {entry.title} {entry.version}
-          </p>
-          {target && <p>会话 {target}</p>}
-          {p.kind === "attachment" && <AttachmentAccess request={p} />}
-          {p.kind === "storage" && (
-            <>
+        {mountNode && (
+          <PortalMountNodeProvider value={mountNode}>
+            <Title3 as="h2">{titles[p.kind]}</Title3>
+            <div className="privateBody">
               <p>
-                {p.resource.location === "local" ? "仅此设备" : "酒店同步"} ·{" "}
-                <bdi>{p.resource.label}</bdi>
+                白日梦酒店 · {account.name} · {entry.title} {entry.version}
               </p>
-              {p.action === "pick" && (
-                <Field label="选择要保存的文件" hint="最多 16 MiB，含基础缩略图。">
-                  <input type="file" onChange={(_) => pick(_.currentTarget.files?.[0])} />
-                </Field>
+              {target && <p>会话 {target}</p>}
+              {p.kind === "attachment" && <AttachmentAccess request={p} />}
+              {p.kind === "storage" && (
+                <>
+                  <p>
+                    {p.resource.location === "local" ? "仅此设备" : "酒店同步"} ·{" "}
+                    <bdi>{p.resource.label}</bdi>
+                  </p>
+                  {p.action === "pick" && (
+                    <Field label="选择要保存的文件" hint="最多 16 MiB，含基础缩略图。">
+                      <input type="file" onChange={(_) => pick(_.currentTarget.files?.[0])} />
+                    </Field>
+                  )}
+                  {p.action === "preview" && (
+                    <>
+                      <p>
+                        <bdi>{p.file.name}</bdi> · {p.file.bytes} 字节
+                      </p>
+                      <PrivatePreview file={p.file} />
+                    </>
+                  )}
+                  {p.action === "membership" && (
+                    <>
+                      <p>
+                        对象 {p.object}
+                        <br />
+                        当前版本 {p.revision}
+                        <br />
+                        梦境成员 {p.member}
+                      </p>
+                      <p>
+                        {p.history === "revoke" ? (
+                          "停止该成员继续读取这个对象和获取新版本。"
+                        ) : p.history === "future" ? (
+                          "仅允许读取授权后新增的版本。"
+                        ) : p.history === "current" ? (
+                          "允许读取当前版本和后续版本，不包含更早的修订。"
+                        ) : p.historyWindow ? (
+                          <>
+                            允许读取以下时段内的历史修订和授权后新增的版本。
+                            <br />从 {new Date(p.historyWindow[0]).toISOString()} 起，到{" "}
+                            {new Date(p.historyWindow[1]).toISOString()} 之前（UTC）。
+                          </>
+                        ) : (
+                          "允许读取本对象所有可恢复的历史修订和后续版本。"
+                        )}
+                      </p>
+                      {p.history !== "revoke" && (
+                        <p>
+                          新版本可能包含较早写入的内容。已有版本需要逐一确认分享，缺少密钥时无法读取。
+                        </p>
+                      )}
+                      <p>本次选择会替换此前的授权。已解密或保存的副本无法远程收回。</p>
+                    </>
+                  )}
+                  {(p.action === "share" || p.action === "remove") && (
+                    <>
+                      <p>
+                        对象 {p.object}
+                        <br />
+                        版本 {p.revision}
+                      </p>
+                      <p>
+                        {p.action === "share" ? (
+                          p.member ? (
+                            <>
+                              将此版本分享给梦境成员 {p.member}{" "}
+                              当前的可信设备。版本可能包含较早写入的内容。已保存的副本无法远程收回。
+                            </>
+                          ) : (
+                            "将这个版本的读取权限补发给此旅者当前的可信设备。已保存的副本无法远程收回。"
+                          )
+                        ) : (
+                          "删除此对象后可能无法通过回档找回。其他设备已保存的副本不会随之删除。"
+                        )}
+                      </p>
+                    </>
+                  )}
+                </>
               )}
-              {p.action === "preview" && (
+              {p.kind === "authorize" && (
+                <>
+                  <p>
+                    {p.direct && p.access === "send"
+                      ? "允许梦境在这次会话授权有效时发送消息。不会逐条询问。添加附件仍由你选择。"
+                      : scopes[p.access]}
+                  </p>
+                  <p>
+                    梦境声明用途 <bdi>{p.purpose}</bdi>
+                  </p>
+                  <p>酒店可见会话成员、设备、操作时间和密文大小。内容仅在已授权的设备解密。</p>
+                  <Field label="选择本次允许的会话">
+                    <Select value={room} onChange={(_, d) => choose(d.value)}>
+                      <option value="">请选择</option>
+                      {p.rooms.map((r) => (
+                        <option key={r.session} value={r.session}>
+                          {r.owner ? "我的会话" : r.joined ? "已加入" : "接受邀请并加入"} ·{" "}
+                          {r.session}
+                        </option>
+                      ))}
+                      <option value="create">新建加密会话</option>
+                    </Select>
+                  </Field>
+                </>
+              )}
+              {(p.kind === "invite" || p.kind === "remove") && (
+                <p>
+                  {p.kind === "invite"
+                    ? "邀请以下梦境成员，加入后可接收新消息。"
+                    : "移出以下梦境成员，已收到的副本可能仍然保留。"}
+                  <br />
+                  <bdi>{p.member}</bdi>
+                </p>
+              )}
+              {p.kind === "verify" && <Devices account={account} />}
+              {p.kind === "recovery" && (
+                <p>
+                  请先保留仍能读取历史的设备。恢复设备信任不能恢复已丢失的密钥。此版本尚不支持导入历史恢复材料。
+                </p>
+              )}
+              {p.kind === "show" &&
+                (p.lines.length ? (
+                  p.lines.map((line) => (
+                    <p key={line.id} style={{ whiteSpace: "pre-wrap" }}>
+                      {line.body}
+                    </p>
+                  ))
+                ) : (
+                  <p>还没有内容。</p>
+                ))}
+              {p.kind === "pick" && (
+                <>
+                  <p>
+                    酒店只收到加密文件和缩略图。原件会保留文件内的定位等信息。加密后总大小上限为 16
+                    MiB。
+                  </p>
+                  <Field label="选择要加密的附件">
+                    <input type="file" onChange={(e) => pick(e.currentTarget.files?.[0])} />
+                  </Field>
+                </>
+              )}
+              {(p.kind === "preview" || p.kind === "export") && (
                 <>
                   <p>
                     <bdi>{p.file.name}</bdi> · {p.file.bytes} 字节
                   </p>
-                  <PrivatePreview file={p.file} />
-                </>
-              )}
-              {p.action === "membership" && (
-                <>
-                  <p>
-                    对象 {p.object}
-                    <br />
-                    当前版本 {p.revision}
-                    <br />
-                    梦境成员 {p.member}
-                  </p>
-                  <p>
-                    {p.history === "revoke" ? (
-                      "停止该成员继续读取这个对象和获取新版本。"
-                    ) : p.history === "future" ? (
-                      "仅允许读取授权后新增的版本。"
-                    ) : p.history === "current" ? (
-                      "允许读取当前版本和后续版本，不包含更早的修订。"
-                    ) : p.historyWindow ? (
-                      <>
-                        允许读取以下时段内的历史修订和授权后新增的版本。
-                        <br />从 {new Date(p.historyWindow[0]).toISOString()} 起，到{" "}
-                        {new Date(p.historyWindow[1]).toISOString()} 之前（UTC）。
-                      </>
-                    ) : (
-                      "允许读取本对象所有可恢复的历史修订和后续版本。"
-                    )}
-                  </p>
-                  {p.history !== "revoke" && (
+                  {p.kind === "preview" ? (
+                    <PrivatePreview file={p.file} />
+                  ) : (
                     <p>
-                      新版本可能包含较早写入的内容。已有版本需要逐一确认分享，缺少密钥时无法读取。
+                      将文件解密至本机下载目录，添加 .bin
+                      后缀。其他有权访问该目录的程序也能读取，撤权不会删除副本。请核实来源后再打开。
                     </p>
                   )}
-                  <p>本次选择会替换此前的授权。已解密或保存的副本无法远程收回。</p>
                 </>
               )}
-              {(p.action === "share" || p.action === "remove") && (
-                <>
-                  <p>
-                    对象 {p.object}
-                    <br />
-                    版本 {p.revision}
-                  </p>
-                  <p>
-                    {p.action === "share" ? (
-                      p.member ? (
-                        <>
-                          将此版本分享给梦境成员 {p.member}{" "}
-                          当前的可信设备。版本可能包含较早写入的内容。已保存的副本无法远程收回。
-                        </>
-                      ) : (
-                        "将这个版本的读取权限补发给此旅者当前的可信设备。已保存的副本无法远程收回。"
-                      )
-                    ) : (
-                      "删除此对象后可能无法通过回档找回。其他设备已保存的副本不会随之删除。"
-                    )}
-                  </p>
-                </>
+              {p.kind === "compose" && (
+                <Field label="仅在本机输入">
+                  <Textarea
+                    rows={5}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={text}
+                    maxLength={8000}
+                    onChange={(_, d) => edit(d.value)}
+                  />
+                </Field>
               )}
-            </>
-          )}
-          {p.kind === "authorize" && (
-            <>
-              <p>
-                {p.direct && p.access === "send"
-                  ? "允许梦境在这次会话授权有效时发送消息。不会逐条询问。添加附件仍由你选择。"
-                  : scopes[p.access]}
-              </p>
-              <p>
-                梦境声明用途 <bdi>{p.purpose}</bdi>
-              </p>
-              <p>酒店可见会话成员、设备、操作时间和密文大小。内容仅在已授权的设备解密。</p>
-              <Field label="选择本次允许的会话">
-                <Select value={room} onChange={(_, d) => choose(d.value)}>
-                  <option value="">请选择</option>
-                  {p.rooms.map((r) => (
-                    <option key={r.session} value={r.session}>
-                      {r.owner ? "我的会话" : r.joined ? "已加入" : "接受邀请并加入"} · {r.session}
-                    </option>
-                  ))}
-                  <option value="create">新建加密会话</option>
-                </Select>
-              </Field>
-            </>
-          )}
-          {(p.kind === "invite" || p.kind === "remove") && (
-            <p>
-              {p.kind === "invite"
-                ? "邀请以下梦境成员，加入后可接收新消息。"
-                : "移出以下梦境成员，已收到的副本可能仍然保留。"}
-              <br />
-              <bdi>{p.member}</bdi>
-            </p>
-          )}
-          {p.kind === "verify" && <Devices account={account} />}
-          {p.kind === "recovery" && (
-            <p>
-              请先保留仍能读取历史的设备。恢复设备信任不能恢复已丢失的密钥。此版本尚不支持导入历史恢复材料。
-            </p>
-          )}
-          {p.kind === "show" &&
-            (p.lines.length ? (
-              p.lines.map((line) => (
-                <p key={line.id} style={{ whiteSpace: "pre-wrap" }}>
-                  {line.body}
-                </p>
-              ))
-            ) : (
-              <p>还没有内容。</p>
-            ))}
-          {p.kind === "pick" && (
-            <>
-              <p>
-                酒店只收到加密文件和缩略图。原件会保留文件内的定位等信息。加密后总大小上限为 16
-                MiB。
-              </p>
-              <Field label="选择要加密的附件">
-                <input type="file" onChange={(e) => pick(e.currentTarget.files?.[0])} />
-              </Field>
-            </>
-          )}
-          {(p.kind === "preview" || p.kind === "export") && (
-            <>
-              <p>
-                <bdi>{p.file.name}</bdi> · {p.file.bytes} 字节
-              </p>
-              {p.kind === "preview" ? (
-                <PrivatePreview file={p.file} />
-              ) : (
-                <p>
-                  将文件解密至本机下载目录，添加 .bin
-                  后缀。其他有权访问该目录的程序也能读取，撤权不会删除副本。请核实来源后再打开。
+              {p.kind === "send" && (
+                <p style={{ whiteSpace: "pre-wrap" }}>
+                  <bdi>{p.body}</bdi>
                 </p>
               )}
-            </>
-          )}
-          {p.kind === "compose" && (
-            <Field label="仅在本机输入">
-              <Textarea
-                rows={5}
-                autoComplete="off"
-                spellCheck={false}
-                value={text}
-                maxLength={8000}
-                onChange={(_, d) => edit(d.value)}
-              />
-            </Field>
-          )}
-          {p.kind === "send" && (
-            <p style={{ whiteSpace: "pre-wrap" }}>
-              <bdi>{p.body}</bdi>
-            </p>
-          )}
-          {"recipients" in p && (
-            <p>发送范围为当前已核验的 {p.recipients} 台设备。名单变化后须重新确认。</p>
-          )}
-          {p.kind === "retract" && <p>撤回后，已经看到内容的旅者可能仍有副本。消息编号 {p.id}</p>}
-          {p.kind === "retry" && <p>仅重试本机尚未确认的原始密文。消息编号 {p.id}</p>}
-        </div>
-        <div className="privateActions">
-          {!info && <Button onClick={close}>取消</Button>}
-          <Button
-            appearance="primary"
-            disabled={
-              (p.kind === "storage" && p.action === "pick" && !selected) ||
-              (p.kind === "pick" && !selected) ||
-              (p.kind === "authorize" && !room) ||
-              (p.kind === "compose" && !text.trim())
-            }
-            onClick={() => {
-              if (p.kind === "storage" && p.action === "pick" && selected) p.choose(selected);
-              if (p.kind === "pick" && selected) p.select(selected);
-              answer(p.kind === "authorize" ? room : p.kind === "compose" ? text : "confirmed");
-            }}
-          >
-            {label}
-          </Button>
-        </div>
+              {"recipients" in p && (
+                <p>发送范围为当前已核验的 {p.recipients} 台设备。名单变化后须重新确认。</p>
+              )}
+              {p.kind === "retract" && (
+                <p>撤回后，已经看到内容的旅者可能仍有副本。消息编号 {p.id}</p>
+              )}
+              {p.kind === "retry" && <p>仅重试本机尚未确认的原始密文。消息编号 {p.id}</p>}
+            </div>
+            <div className="privateActions">
+              {!info && <Button onClick={close}>取消</Button>}
+              <Button
+                appearance="primary"
+                disabled={
+                  (p.kind === "storage" && p.action === "pick" && !selected) ||
+                  (p.kind === "pick" && !selected) ||
+                  (p.kind === "authorize" && !room) ||
+                  (p.kind === "compose" && !text.trim())
+                }
+                onClick={() => {
+                  if (p.kind === "storage" && p.action === "pick" && selected) p.choose(selected);
+                  if (p.kind === "pick" && selected) p.select(selected);
+                  answer(p.kind === "authorize" ? room : p.kind === "compose" ? text : "confirmed");
+                }}
+              >
+                {label}
+              </Button>
+            </div>
+          </PortalMountNodeProvider>
+        )}
       </dialog>
     </Portal>
   );

@@ -6,6 +6,7 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
+  Textarea,
 } from "@fluentui/react-components";
 import { useCallback, useRef, useState } from "react";
 import type { ClipboardFormat as Format } from "../../../platform/sdk/src/clipboard";
@@ -14,6 +15,7 @@ import type { Invocation, Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { References, checked, limit, pasted, textPart } from "./ClipboardData";
 import { rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 const labels = { text: "纯文本", rich: "富文本", image: "图片", file: "文件" };
 type Op = "read" | "write" | "upload";
@@ -82,116 +84,125 @@ export function useClipboard(title: string) {
       }),
     [],
   );
-  const dialog = pending && (
+  useDialogFocusRestore(!!pending);
+  const dialog = (
     <Dialog
-      open
+      modalType="alert"
+      inertTrapFocus
+      open={!!pending}
       onOpenChange={(_, d) => {
         if (!d.open) cancel();
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>
-            {pending.kind === "read"
-              ? "粘贴一次"
-              : pending.kind === "write"
-                ? "复制一次"
-                : "确认上传"}
-          </DialogTitle>
-          <DialogContent>
-            <p>
-              <bdi>{title}</bdi> · {labels[pending.format]}
-            </p>
-            {pending.kind === "read" ? (
-              <>
-                <p>
-                  请在下方粘贴。仅向此梦境提供本次粘贴的{labels[pending.format]}
-                  ，其他格式不会提供。文件和图片需另行确认上传。
-                </p>
-                <textarea
-                  aria-label="在此粘贴一次"
-                  value=""
-                  onChange={() => {}}
-                  onPaste={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (!e.nativeEvent.isTrusted || !pending.active()) return;
-                    try {
-                      finish(pending, pasted(e.clipboardData, pending.format, pending.maximum));
-                    } catch (err) {
-                      finish(pending, err instanceof Error ? err : Error("CLIPBOARD_UNAVAILABLE"));
-                    }
-                  }}
-                />
-              </>
-            ) : pending.kind === "write" ? (
-              <>
-                <p>仅本次覆盖系统剪贴板。原内容将被替换。</p>
-                {typeof pending.content === "string" && (
-                  <pre
-                    style={{
-                      whiteSpace: "pre-wrap",
-                      overflowWrap: "anywhere",
-                      maxHeight: "10rem",
-                      overflow: "auto",
-                    }}
-                  >
-                    {pending.content}
-                  </pre>
-                )}
-              </>
-            ) : (
+        {pending && (
+          <DialogBody>
+            <DialogTitle>
+              {pending.kind === "read"
+                ? "粘贴一次"
+                : pending.kind === "write"
+                  ? "复制一次"
+                  : "确认上传"}
+            </DialogTitle>
+            <DialogContent>
               <p>
-                仅将本次粘贴的{labels[pending.format]}上传至此梦境的云端文件夹「
-                <bdi>{pending.folder}</bdi>」。不再读取剪贴板。
+                <bdi>{title}</bdi> · {labels[pending.format]}
               </p>
-            )}
-            <small>
-              {pending.content
-                ? `${checked(pending.content, pending.maximum)} 字节`
-                : `本次最多 ${pending.maximum} 字节`}
-            </small>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={cancel}>取消</Button>
-            {pending.kind !== "read" && (
-              <Button
-                appearance="primary"
-                onClick={(e) => {
-                  if (!e.nativeEvent.isTrusted || !pending.active() || ref.current !== pending)
-                    return;
-                  if (pending.kind === "upload") {
-                    finish(pending, true);
-                    return;
-                  }
-                  if (copying.current === pending) return;
-                  copying.current = pending;
-                  async function commit(item: Pending) {
-                    await item.recheck?.();
-                    if (ref.current !== item || !item.active()) throw Error("FOREGROUND_REQUIRED");
-                    await write(item);
-                  }
-                  void commit(pending)
-                    .then(
-                      () => finish(pending, true),
-                      (e) =>
+              {pending.kind === "read" ? (
+                <>
+                  <p>
+                    请在下方粘贴。仅向此梦境提供本次粘贴的{labels[pending.format]}
+                    ，其他格式不会提供。文件和图片需另行确认上传。
+                  </p>
+                  <Textarea
+                    aria-label="在此粘贴一次"
+                    value=""
+                    onChange={() => {}}
+                    onPaste={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!e.nativeEvent.isTrusted || !pending.active()) return;
+                      try {
+                        finish(pending, pasted(e.clipboardData, pending.format, pending.maximum));
+                      } catch (err) {
                         finish(
                           pending,
-                          e instanceof Error && /^[A-Z_]+$/.test(e.message)
-                            ? e
-                            : Error("CLIPBOARD_WRITE_DENIED"),
-                        ),
-                    )
-                    .finally(() => {
-                      if (copying.current === pending) copying.current = undefined;
-                    });
-                }}
-              >
-                {pending.kind === "upload" ? "仅上传这一份" : "允许这次复制"}
-              </Button>
-            )}
-          </DialogActions>
-        </DialogBody>
+                          err instanceof Error ? err : Error("CLIPBOARD_UNAVAILABLE"),
+                        );
+                      }
+                    }}
+                  />
+                </>
+              ) : pending.kind === "write" ? (
+                <>
+                  <p>仅本次覆盖系统剪贴板。原内容将被替换。</p>
+                  {typeof pending.content === "string" && (
+                    <pre
+                      style={{
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        maxHeight: "10rem",
+                        overflow: "auto",
+                      }}
+                    >
+                      {pending.content}
+                    </pre>
+                  )}
+                </>
+              ) : (
+                <p>
+                  仅将本次粘贴的{labels[pending.format]}上传至此梦境的云端文件夹「
+                  <bdi>{pending.folder}</bdi>」。不再读取剪贴板。
+                </p>
+              )}
+              <small>
+                {pending.content
+                  ? `${checked(pending.content, pending.maximum)} 字节`
+                  : `本次最多 ${pending.maximum} 字节`}
+              </small>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={cancel}>取消</Button>
+              {pending.kind !== "read" && (
+                <Button
+                  appearance="primary"
+                  onClick={(e) => {
+                    if (!e.nativeEvent.isTrusted || !pending.active() || ref.current !== pending)
+                      return;
+                    if (pending.kind === "upload") {
+                      finish(pending, true);
+                      return;
+                    }
+                    if (copying.current === pending) return;
+                    copying.current = pending;
+                    async function commit(item: Pending) {
+                      await item.recheck?.();
+                      if (ref.current !== item || !item.active())
+                        throw Error("FOREGROUND_REQUIRED");
+                      await write(item);
+                    }
+                    void commit(pending)
+                      .then(
+                        () => finish(pending, true),
+                        (e) =>
+                          finish(
+                            pending,
+                            e instanceof Error && /^[A-Z_]+$/.test(e.message)
+                              ? e
+                              : Error("CLIPBOARD_WRITE_DENIED"),
+                          ),
+                      )
+                      .finally(() => {
+                        if (copying.current === pending) copying.current = undefined;
+                      });
+                  }}
+                >
+                  {pending.kind === "upload" ? "仅上传这一份" : "允许这次复制"}
+                </Button>
+              )}
+            </DialogActions>
+          </DialogBody>
+        )}
       </DialogSurface>
     </Dialog>
   );

@@ -8,6 +8,7 @@ import {
   DialogSurface,
   DialogTitle,
   Field,
+  Input,
   Select,
 } from "@fluentui/react-components";
 import { useCallback, useRef, useState } from "react";
@@ -15,6 +16,7 @@ import type { Listing } from "../../../platform/sdk/src/client";
 import type { Peer, PeerSpec } from "../../../platform/sdk/src/peer";
 import type { Source } from "./PeerBridge";
 import { native, rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 export function usePeerFile() {
   const [offer, setOffer] = useState<{
@@ -55,56 +57,61 @@ export function usePeerFile() {
     },
     [],
   );
+  useDialogFocusRestore(!!offer);
   return {
     selectFile,
     cancelFile: finish,
-    dialog: offer && (
+    dialog: (
       <Dialog
-        open
+        modalType="alert"
+        inertTrapFocus
+        open={!!offer}
         onOpenChange={(_, d) => {
           if (!d.open) finish();
         }}
       >
         <DialogSurface>
-          <DialogBody>
-            <DialogTitle>仅交给这个梦境读取一次？</DialogTitle>
-            <DialogContent>
-              <p>
-                {offer.title} · {offer.entry.spec.name} v{offer.entry.spec.version}
-              </p>
-              {offer.local ? (
+          {offer && (
+            <DialogBody>
+              <DialogTitle>仅交给这个梦境读取一次？</DialogTitle>
+              <DialogContent>
                 <p>
-                  所选文件的内容将交给这个梦境的计算模块。梦境可以处理并返回其中的信息，请确认文件中没有敏感内容。
+                  {offer.title} · {offer.entry.spec.name} v{offer.entry.spec.version}
                 </p>
-              ) : (
-                <p>
-                  仅此操作可以读取文件内容，结果将交给当前梦境。授权 30
-                  秒后失效。请先确认文件中没有敏感信息。
-                </p>
-              )}
-              {!native && <p>网页版会上传文件到运行客户端后端的服务器。</p>}
-              <Field
-                label="选择文件（最多 8 KiB）"
-                validationMessage={
-                  file && (!file.size || file.size > 8192)
-                    ? "请选择 1 至 8192 字节的文件"
-                    : undefined
-                }
-              >
-                <input type="file" onChange={(e) => setFile(e.target.files?.[0])} />
-              </Field>
-            </DialogContent>
-            <DialogActions>
-              <Button onClick={() => finish()}>取消</Button>
-              <Button
-                appearance="primary"
-                disabled={!file?.size || file.size > 8192}
-                onClick={() => finish(file)}
-              >
-                允许读取一次
-              </Button>
-            </DialogActions>
-          </DialogBody>
+                {offer.local ? (
+                  <p>
+                    所选文件的内容将交给这个梦境的计算模块。梦境可以处理并返回其中的信息，请确认文件中没有敏感内容。
+                  </p>
+                ) : (
+                  <p>
+                    仅此操作可以读取文件内容，结果将交给当前梦境。授权 30
+                    秒后失效。请先确认文件中没有敏感信息。
+                  </p>
+                )}
+                {!native && <p>网页版会上传文件到运行客户端后端的服务器。</p>}
+                <Field
+                  label="选择文件（最多 8 KiB）"
+                  validationMessage={
+                    file && (!file.size || file.size > 8192)
+                      ? "请选择 1 至 8192 字节的文件"
+                      : undefined
+                  }
+                >
+                  <input type="file" onChange={(e) => setFile(e.target.files?.[0])} />
+                </Field>
+              </DialogContent>
+              <DialogActions>
+                <Button onClick={() => finish()}>取消</Button>
+                <Button
+                  appearance="primary"
+                  disabled={!file?.size || file.size > 8192}
+                  onClick={() => finish(file)}
+                >
+                  允许读取一次
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          )}
         </DialogSurface>
       </Dialog>
     ),
@@ -203,14 +210,15 @@ export function PeerPanel({
           </Select>
         </Field>
         <Field label="接口版本">
-          <input
+          <Input
             type="number"
             min={1}
             disabled={busy}
-            value={version}
-            onChange={(e) => {
+            value={String(version)}
+            onChange={(_, d) => {
               review(undefined);
-              setVersion(e.target.valueAsNumber || 1);
+              const parsed = Number.parseInt(d.value, 10);
+              setVersion(Number.isFinite(parsed) && parsed >= 1 ? parsed : 1);
             }}
           />
         </Field>

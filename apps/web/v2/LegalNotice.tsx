@@ -166,7 +166,7 @@ export function LegalNotice({
       ) : (
         <div>
           {summary.map((s, i) => (
-            <p key={s}>{i === 1 ? <strong>{s}</strong> : s}</p>
+            <p key={`${i}-${s}`}>{i === 1 ? <strong>{s}</strong> : s}</p>
           ))}
         </div>
       )}
@@ -208,6 +208,7 @@ export function LegalNotice({
       <div className="row right">
         <Button onClick={() => show("exit")}>退出</Button>
         <Button
+          appearance="primary"
           onClick={() =>
             continueToApp(
               once

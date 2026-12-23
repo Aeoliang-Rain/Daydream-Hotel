@@ -12,6 +12,7 @@ import type { Account } from "../../../platform/sdk/src/client";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import type { LocationDriver, LocationRequest } from "./LocationBridge";
 import { native, rpc } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 function scope(mode: LocationRequest["mode"]) {
   return mode === "once"
@@ -47,52 +48,57 @@ export function useLocationConsent(title: string) {
     [],
   );
   const task = current?.task;
-  const dialog = current && task && (
+  useDialogFocusRestore(!!(current && task));
+  const dialog = (
     <Dialog
-      open
+      modalType="alert"
+      inertTrapFocus
+      open={!!(current && task)}
       onOpenChange={(_, d) => {
-        if (!d.open) current.finish(false);
+        if (!d.open) current?.finish(false);
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>
-            允许<bdi>「{title}」</bdi>使用{accuracy[task.precision]}？
-          </DialogTitle>
-          <DialogContent>
-            <p>
-              {scope(task.mode)} · <bdi>{task.purpose}</bdi>
-            </p>
-            {task.precision === "coarse" && <p>只向梦境提供大致区域，不提供精确坐标。</p>}
-            {task.mode === "once" ? (
-              <p>本次只提供一次位置。再次定位须另行发起。</p>
-            ) : (
-              <>
-                <p>
-                  限这次定位会话。最快每 {task.intervalMs / 1000} 秒更新，最小移动距离{" "}
-                  {task.distanceMeters} 米。可随时在酒店停止。
-                </p>
-                <p>
-                  {task.mode === "background"
-                    ? "切换至其他梦境后仍可更新位置。酒店页面隐藏或窗口关闭时停止。"
-                    : "离开当前梦境或酒店页面隐藏时停止。"}
-                </p>
-              </>
-            )}
-            <p>系统可能另行询问。酒店不会保存位置轨迹。</p>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={() => current.finish(false)}>拒绝</Button>
-            <Button
-              appearance="primary"
-              onClick={(e) => {
-                if (e.nativeEvent.isTrusted) current.finish(true);
-              }}
-            >
-              {task.mode === "once" ? "允许这一次" : "允许本次会话"}
-            </Button>
-          </DialogActions>
-        </DialogBody>
+        {current && task && (
+          <DialogBody>
+            <DialogTitle>
+              允许<bdi>「{title}」</bdi>使用{accuracy[task.precision]}？
+            </DialogTitle>
+            <DialogContent>
+              <p>
+                {scope(task.mode)} · <bdi>{task.purpose}</bdi>
+              </p>
+              {task.precision === "coarse" && <p>只向梦境提供大致区域，不提供精确坐标。</p>}
+              {task.mode === "once" ? (
+                <p>本次只提供一次位置。再次定位须另行发起。</p>
+              ) : (
+                <>
+                  <p>
+                    限这次定位会话。最快每 {task.intervalMs / 1000} 秒更新，最小移动距离{" "}
+                    {task.distanceMeters} 米。可随时在酒店停止。
+                  </p>
+                  <p>
+                    {task.mode === "background"
+                      ? "切换至其他梦境后仍可更新位置。酒店页面隐藏或窗口关闭时停止。"
+                      : "离开当前梦境或酒店页面隐藏时停止。"}
+                  </p>
+                </>
+              )}
+              <p>系统可能另行询问。酒店不会保存位置轨迹。</p>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => current.finish(false)}>拒绝</Button>
+              <Button
+                appearance="primary"
+                onClick={(e) => {
+                  if (e.nativeEvent.isTrusted) current.finish(true);
+                }}
+              >
+                {task.mode === "once" ? "允许这一次" : "允许本次会话"}
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        )}
       </DialogSurface>
     </Dialog>
   );

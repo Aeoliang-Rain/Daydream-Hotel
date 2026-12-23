@@ -1,7 +1,7 @@
 .push-notice {
   position: fixed;
   inset-inline-end: max(12px, env(safe-area-inset-right));
-  inset-block-end: max(84px, env(safe-area-inset-bottom));
+  inset-block-end: calc(84px + env(safe-area-inset-bottom));
   z-index: 4;
   max-width: min(420px, calc(100% - 24px));
   border-radius: var(--borderRadiusXLarge);

@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>白日梦酒店 · 多端调试</title>
 <link rel="stylesheet" href="./art/daydream.css">
 <style>
@@ -13,8 +14,9 @@ header input{width:78px}button,a{cursor:pointer}button:hover,a:hover{background:
 :focus-visible{outline:2px solid var(--colorStrokeFocus2);outline-offset:2px}
 a{text-decoration:none}strong{font-size:var(--fontSizeBase400)}label{display:flex;align-items:center;gap:5px}
 main{overflow:auto;display:grid;align-items:center;justify-items:center;padding:20px;}
-main>div{width:attr(data-width px);height:attr(data-height px);overflow:clip}
-iframe{transform:scale(attr(data-scale type(<number>),1));border:0;background:var(--colorNeutralBackground1);box-shadow:var(--shadow16);transform-origin:top left}
+main>div{display:inline-grid;place-items:center}
+iframe{border:0;background:var(--colorNeutralBackground1);box-shadow:var(--shadow16);transform-origin:center center}
+iframe[data-scale-pct="5"]{transform:scale(0.05)}iframe[data-scale-pct="10"]{transform:scale(0.1)}iframe[data-scale-pct="15"]{transform:scale(0.15)}iframe[data-scale-pct="20"]{transform:scale(0.2)}iframe[data-scale-pct="25"]{transform:scale(0.25)}iframe[data-scale-pct="30"]{transform:scale(0.3)}iframe[data-scale-pct="35"]{transform:scale(0.35)}iframe[data-scale-pct="40"]{transform:scale(0.4)}iframe[data-scale-pct="45"]{transform:scale(0.45)}iframe[data-scale-pct="50"]{transform:scale(0.5)}iframe[data-scale-pct="55"]{transform:scale(0.55)}iframe[data-scale-pct="60"]{transform:scale(0.6)}iframe[data-scale-pct="65"]{transform:scale(0.65)}iframe[data-scale-pct="70"]{transform:scale(0.7)}iframe[data-scale-pct="75"]{transform:scale(0.75)}iframe[data-scale-pct="80"]{transform:scale(0.8)}iframe[data-scale-pct="85"]{transform:scale(0.85)}iframe[data-scale-pct="90"]{transform:scale(0.9)}iframe[data-scale-pct="95"]{transform:scale(0.95)}iframe[data-scale-pct="100"]{transform:scale(1)}
 output{color:var(--colorNeutralForeground2)}#reset{background:var(--colorBrandBackground);color:var(--colorNeutralForegroundOnBrand)}
 header:has(details[open]){max-height:64dvh}
 details:has(summary:focus-visible) summary{outline:2px solid var(--colorStrokeFocus2)}

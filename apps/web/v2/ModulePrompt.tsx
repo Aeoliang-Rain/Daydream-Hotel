@@ -9,6 +9,7 @@ import {
 } from "@fluentui/react-components";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Access } from "./ServiceBridge";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 function serviceLabel(name: string) {
   if (name === "records.request") return "访问记录或文件";
@@ -53,47 +54,52 @@ export function useModuleApproval(title: string) {
       cancel();
     };
   }, [cancel]);
-  const dialog = value && (
+  useDialogFocusRestore(!!value);
+  const dialog = (
     <Dialog
-      open
+      modalType="alert"
+      inertTrapFocus
+      open={!!value}
       onOpenChange={(_, d) => {
         if (!d.open) cancel();
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>{serviceLabel(value.declaration.operation)}</DialogTitle>
-          <DialogContent>
-            <p>
-              「{title}」的本机模块 <bdi>{value.module}</bdi> 请求执行一次操作。
-            </p>
-            <p>造梦者说明</p>
-            <blockquote>
-              <bdi>{value.declaration.purpose}</bdi>
-            </blockquote>
-            {value.declaration.scope && (
+        {value && (
+          <DialogBody>
+            <DialogTitle>{serviceLabel(value.declaration.operation)}</DialogTitle>
+            <DialogContent>
               <p>
-                范围　<bdi>{value.declaration.scope}</bdi>
+                「{title}」的本机模块 <bdi>{value.module}</bdi> 请求执行一次操作。
               </p>
-            )}
-            <p>结果将交给这个模块处理。设备授权及隐私确认仍需分别完成。</p>
-            <details>
-              <summary>核对请求来源</summary>
-              <p>界面　{value.declaration.source}</p>
-              <p>动作　{value.declaration.action}</p>
-              <p>操作　{value.declaration.operation}</p>
-              <p>
-                模块摘要　<code style={{ overflowWrap: "anywhere" }}>{value.digest}</code>
-              </p>
-            </details>
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={cancel}>拒绝</Button>
-            <Button appearance="primary" onClick={(e) => finish(e.nativeEvent.isTrusted)}>
-              仅允许这一次
-            </Button>
-          </DialogActions>
-        </DialogBody>
+              <p>造梦者说明</p>
+              <blockquote>
+                <bdi>{value.declaration.purpose}</bdi>
+              </blockquote>
+              {value.declaration.scope && (
+                <p>
+                  范围　<bdi>{value.declaration.scope}</bdi>
+                </p>
+              )}
+              <p>结果将交给这个模块处理。设备授权及隐私确认仍需分别完成。</p>
+              <details>
+                <summary>核对请求来源</summary>
+                <p>界面　{value.declaration.source}</p>
+                <p>动作　{value.declaration.action}</p>
+                <p>操作　{value.declaration.operation}</p>
+                <p>
+                  模块摘要　<code style={{ overflowWrap: "anywhere" }}>{value.digest}</code>
+                </p>
+              </details>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={cancel}>拒绝</Button>
+              <Button appearance="primary" onClick={(e) => finish(e.nativeEvent.isTrusted)}>
+                仅允许这一次
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        )}
       </DialogSurface>
     </Dialog>
   );

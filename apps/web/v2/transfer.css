@@ -1,11 +1,11 @@
-.transfer {
+details.transfer {
   min-width: 0;
   background: var(--colorNeutralBackground1);
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusLarge);
   overflow-wrap: anywhere;
 }
-.transfer > summary {
+details.transfer > summary {
   padding: 14px 16px;
   cursor: pointer;
   color: var(--colorBrandForeground1);
@@ -30,7 +30,7 @@
   font-size: var(--fontSizeBase300);
   margin: 0;
 }
-.transfer .fui-Input {
+details.transfer .fui-Input {
   min-width: 0;
   max-width: 100%;
 }

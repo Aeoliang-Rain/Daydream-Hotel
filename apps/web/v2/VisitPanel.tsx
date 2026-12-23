@@ -1,4 +1,4 @@
-import { Button } from "@fluentui/react-components";
+import { Button, Spinner } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
 import { native, rpc } from "./connection";
@@ -55,6 +55,7 @@ export type CloudManageTask = {
   url?: string;
   mode: "external" | "internal";
   expires?: number;
+  popupBlocked?: boolean;
 };
 
 export async function startCloudManage(params: { kind: "login" | "privacy"; object?: string }) {
@@ -67,6 +68,7 @@ export async function startCloudManage(params: { kind: "login" | "privacy"; obje
     expires?: number;
   }>("openCloudManage", params);
   if (reply.state !== "pending" || !reply.id || !reply.url) throw Error("PRIVACY_LOGIN_REQUIRED");
+  let popupBlocked = false;
   if (!native) {
     const r = await fetch("./client/info", {
       redirect: "error",
@@ -86,13 +88,15 @@ export async function startCloudManage(params: { kind: "login" | "privacy"; obje
       target.href !== `${target.origin}/_ddh/manage/${reply.id}`
     )
       throw Error("PRIVACY_LOGIN_REQUIRED");
-    window.open(target.href, "_blank", "noopener,noreferrer");
+    const opened = window.open(target.href, "_blank", "noopener,noreferrer");
+    popupBlocked = opened === null;
   }
   return {
     id: reply.id,
     url: reply.mode === "external" ? reply.url : undefined,
     mode: reply.mode,
     expires: reply.expires,
+    popupBlocked,
   } satisfies CloudManageTask;
 }
 
@@ -107,6 +111,21 @@ export function PendingManage({
 }) {
   const [note, setNote] = useState("");
   const [checking, setChecking] = useState(false);
+  const [remaining, setRemaining] = useState<number | undefined>(() =>
+    task.expires ? Math.max(0, Math.ceil(task.expires - Date.now() / 1000)) : undefined,
+  );
+
+  useEffect(() => {
+    if (!task.expires) {
+      setRemaining(undefined);
+      return;
+    }
+    const target = task.expires;
+    const update = () => setRemaining(Math.max(0, Math.ceil(target - Date.now() / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [task.expires]);
 
   async function verifyStatus() {
     if (checking) return;
@@ -147,7 +166,16 @@ export function PendingManage({
 
   return (
     <section aria-label="等待独立云端权限管理" className="stack">
-      <output>请在独立高一级酒店管理页完成撤销或清除（普通业务前端无权直接修改权限）。</output>
+      <output>
+        请在独立高一级酒店管理页完成撤销或清除（普通业务前端无权直接修改权限）。
+        {remaining !== undefined &&
+          (remaining > 0 ? ` 剩余 ${remaining} 秒。` : " 已超时，请关闭后重新发起。")}
+      </output>
+      {task.popupBlocked && (
+        <p role="alert">
+          浏览器拦截了弹出窗口，请点击下方「重新打开管理页」或复制链接在独立窗口打开。
+        </p>
+      )}
       <div className="row">
         {task.url && (
           <>
@@ -184,6 +212,7 @@ export function PendingManage({
 export function VisitPanel({ account }: { account: Account }) {
   const [choices, setChoices] = useState<LoginChoices>();
   const [tool, setTool] = useState<string>();
+  const [loading, setLoading] = useState(true);
   const [problem, setProblem] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
@@ -203,12 +232,14 @@ export function VisitPanel({ account }: { account: Account }) {
     version.current = seq;
     const guard = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    setLoading(true);
     async function load() {
       try {
         const me = await rpc<Account & { loginTool?: string }>("me", {}, guard.signal);
         if (guard.signal.aborted || seq !== version.current) return;
         if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
           throw Error("UNVERIFIED_SESSION");
+        setLoading(false);
         setProblem(false);
         setChoices(me.loginChoices);
         setTool(native && typeof me.loginTool === "string" ? me.loginTool : undefined);
@@ -216,6 +247,7 @@ export function VisitPanel({ account }: { account: Account }) {
         else if (native && me.loginTool) timer = setTimeout(load, 7500);
       } catch {
         if (guard.signal.aborted || seq !== version.current) return;
+        setLoading(false);
         setChoices(undefined);
         setProblem(true);
         setTool(undefined);
@@ -265,7 +297,9 @@ export function VisitPanel({ account }: { account: Account }) {
     }
   }
 
-  const activePreset = presetLabels[choices?.preset ?? "personal"] ?? choices?.preset ?? "个人";
+  const activePreset = !choices
+    ? "未核验"
+    : (presetLabels[choices.preset ?? "personal"] ?? choices.preset ?? "个人");
   const cloudSet = new Set(choices?.cloudAllowed ?? []);
   if (choices?.cloudPrivacy) cloudSet.add("cloudPrivacyRead");
   const localSet = new Set(choices?.localAllowed ?? []);
@@ -275,9 +309,20 @@ export function VisitPanel({ account }: { account: Account }) {
   );
   const hasActiveCloud = cloudSet.size > 0;
   const hasActiveLocal = localSet.size > 0 || Boolean(choices?.pending);
-  const expiryText = choices?.expires
-    ? `仅限本次交互登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString()}，退出或重启不继承）`
-    : "仅限本次交互登录（退出或重启后不继承）";
+  const expiryText = !choices
+    ? "未核验"
+    : choices.expires
+      ? `仅限本次交互登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString()}，退出或重启不继承）`
+      : "仅限本次交互登录（退出或重启后不继承）";
+  const retentionText = choices?.retention
+    ? retentionLabels
+        .map(([k, lbl]) => `${lbl}${choices.retention?.[k] ? "开启" : "关闭"}`)
+        .join(" · ")
+    : !choices
+      ? "未核验"
+      : native
+        ? "由本机账号策略管理"
+        : "由当前浏览器独立会话管理";
 
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许（只读状态）">
@@ -286,20 +331,12 @@ export function VisitPanel({ account }: { account: Account }) {
         与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 /
         自定义）。普通业务前端仅提供只读状态摘要，禁止直接修改或撤销权限；如需撤销或调整，请点击下方入口拉起独立更高层级管理界面。
       </p>
-      <p aria-live="polite" aria-label={`当前预设：${activePreset}`}>
+      {loading && !choices && <Spinner size="small" label="正在核验本次登录状态" />}
+      <output aria-live="polite" aria-label={`当前预设：${activePreset}`}>
         当前预设：<strong>{activePreset}</strong>
-      </p>
-      <p aria-label={`本次登录期限：${expiryText}`}>本次登录期限：{expiryText}</p>
-      {choices?.retention ? (
-        <p aria-label="本次登录的账号保留方式">
-          保留方式：
-          {retentionLabels
-            .map(([k, lbl]) => `${lbl}${choices.retention?.[k] ? "开启" : "关闭"}`)
-            .join(" · ")}
-        </p>
-      ) : (
-        <p aria-label="本次登录的账号保留方式">保留方式：由当前浏览器独立会话管理</p>
-      )}
+      </output>
+      <output aria-label={`本次登录期限：${expiryText}`}>本次登录期限：{expiryText}</output>
+      <output aria-label="本次登录的账号保留方式">保留方式：{retentionText}</output>
       {choices &&
         (tool ? (
           <p>
@@ -309,22 +346,27 @@ export function VisitPanel({ account }: { account: Account }) {
           <p>当前未包含 AI。</p>
         ))}
 
-      <div className="stack" aria-label="云端逐项权限状态">
-        <strong>云端权限（酒店服务端鉴权 · 已开启 {cloudSet.size} 项）</strong>
+      <section className="stack" aria-label="云端逐项权限状态">
+        <strong>
+          云端权限（酒店服务端鉴权 · {choices ? `已开启 ${cloudSet.size} 项` : "未核验"}）
+        </strong>
         {visibleCloud.map(([cap, label]) => {
           const enabled = cloudSet.has(cap);
           const state = !choices ? "未核验" : enabled ? "已开启" : "已关闭";
           return (
-            <div key={cap} className="visitOption" aria-label={`${label}：${state}`}>
+            <output key={cap} className="visitOption" aria-label={`${label}：${state}`}>
               <span>{label}</span>
               <span>{state}</span>
-            </div>
+            </output>
           );
         })}
-      </div>
+      </section>
 
-      <div className="stack" aria-label="本机逐项权限状态">
-        <strong>本机权限（酒店本地后端鉴权 · 已开启 {native ? localSet.size : 0} 项）</strong>
+      <section className="stack" aria-label="本机逐项权限状态">
+        <strong>
+          本机权限（酒店本地后端鉴权 ·{" "}
+          {!native ? "仅本机客户端" : choices ? `已开启 ${localSet.size} 项` : "未核验"}）
+        </strong>
         {localPermissions.map(([cap, label]) => {
           const state = !native
             ? "仅本机客户端"
@@ -336,13 +378,13 @@ export function VisitPanel({ account }: { account: Account }) {
                   ? "已开启"
                   : "已关闭";
           return (
-            <div key={cap} className="visitOption" aria-label={`${label}：${state}`}>
+            <output key={cap} className="visitOption" aria-label={`${label}：${state}`}>
               <span>{label}</span>
               <span>{state}</span>
-            </div>
+            </output>
           );
         })}
-      </div>
+      </section>
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
       {statusMsg && <output>{statusMsg}</output>}

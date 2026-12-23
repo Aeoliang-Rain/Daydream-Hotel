@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { Account } from "../../../platform/sdk/src/client";
 import type { Ask } from "./BackgroundBridge";
 import { post, rpc, windowsClient } from "./connection";
+import { useDialogFocusRestore } from "./dialogFocus";
 
 export function useBackgroundApproval(title: string, account: Account) {
   const [pending, show] = useState<Ask>();
@@ -35,55 +36,60 @@ export function useBackgroundApproval(title: string, account: Account) {
       show(item);
     });
   }, []);
+  useDialogFocusRestore(!!pending);
   return {
     ask,
     cancel,
-    dialog: pending ? (
+    dialog: (
       <Dialog
-        open
+        modalType="alert"
+        inertTrapFocus
+        open={!!pending}
         onOpenChange={(_, v) => {
           if (!v.open) cancel();
         }}
       >
         <DialogSurface data-private="">
-          <DialogBody>
-            <DialogTitle>
-              {pending.spec.mode === "long" ? "允许本次长期后台计算？" : "允许本次限时后台计算？"}
-            </DialogTitle>
-            <DialogContent>
-              <p>
-                <bdi>{title}</bdi> · <bdi>{account.name}</bdi>
-              </p>
-              <p>
-                模块 <bdi>{pending.spec.module}</bdi> · <bdi>{pending.spec.action}</bdi>
-              </p>
-              <p>
-                造梦者说明　<bdi>{pending.spec.purpose}</bdi>
-              </p>
-              <p>
-                {pending.limit.seconds === null
-                  ? "本次运行不设固定结束时间"
-                  : `本次最多运行 ${pending.limit.seconds} 秒`}
-                ，每步至少间隔 {pending.limit.intervalMs / 1000} 秒。切到其他梦境时仍可继续。
-              </p>
-              <p>
-                这项授权只允许在客户端后端计算。独立网页版会把输入交给部署该后端的服务方。酒店会核对执行次数及传输字节数。
-                {pending.keep
-                  ? "关闭窗口后，只要此账号仍在线且客户端留在托盘，任务仍可继续。"
-                  : "关闭梦境后停止。"}
-                断网、登出或退出客户端时停止，系统休眠也可能中断。
-              </p>
-            </DialogContent>
-            <DialogActions>
-              <Button onClick={cancel}>拒绝</Button>
-              <Button appearance="primary" onClick={(e) => finish(e.nativeEvent.isTrusted)}>
-                仅允许本次任务
-              </Button>
-            </DialogActions>
-          </DialogBody>
+          {pending && (
+            <DialogBody>
+              <DialogTitle>
+                {pending.spec.mode === "long" ? "允许本次长期后台计算？" : "允许本次限时后台计算？"}
+              </DialogTitle>
+              <DialogContent>
+                <p>
+                  <bdi>{title}</bdi> · <bdi>{account.name}</bdi>
+                </p>
+                <p>
+                  模块 <bdi>{pending.spec.module}</bdi> · <bdi>{pending.spec.action}</bdi>
+                </p>
+                <p>
+                  造梦者说明　<bdi>{pending.spec.purpose}</bdi>
+                </p>
+                <p>
+                  {pending.limit.seconds === null
+                    ? "本次运行不设固定结束时间"
+                    : `本次最多运行 ${pending.limit.seconds} 秒`}
+                  ，每步至少间隔 {pending.limit.intervalMs / 1000} 秒。切到其他梦境时仍可继续。
+                </p>
+                <p>
+                  这项授权只允许在客户端后端计算。独立网页版会把输入交给部署该后端的服务方。酒店会核对执行次数及传输字节数。
+                  {pending.keep
+                    ? "关闭窗口后，只要此账号仍在线且客户端留在托盘，任务仍可继续。"
+                    : "关闭梦境后停止。"}
+                  断网、登出或退出客户端时停止，系统休眠也可能中断。
+                </p>
+              </DialogContent>
+              <DialogActions>
+                <Button onClick={cancel}>拒绝</Button>
+                <Button appearance="primary" onClick={(e) => finish(e.nativeEvent.isTrusted)}>
+                  仅允许本次任务
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          )}
         </DialogSurface>
       </Dialog>
-    ) : null,
+    ),
   };
 }
 type Active = { owner: Account; dream: string; title: string; id: string; stop: () => void };
@@ -129,18 +135,25 @@ export function BackgroundIndicators({ account }: { account: Account }) {
   );
   const [stats, set] = useState<Info[]>([]);
   const [problem, issue] = useState(false);
+  const traveler = account.product !== "admin" && account.product !== "studio";
   useEffect(() => {
-    if (!mine.length && !windowsClient) return;
+    if (!traveler || (!mine.length && !windowsClient)) return;
     let live = true;
     let busy = false;
-    let idle = false;
+    let poll: number | undefined;
+    const stopTimer = () => {
+      if (poll !== undefined) {
+        window.clearInterval(poll);
+        poll = undefined;
+      }
+    };
     const update = async () => {
-      if (!live || busy || idle) return;
+      if (!live || busy) return;
       busy = true;
       try {
         const ids: string[] = windowsClient ? (await post("background", { op: "list" })).ids : [];
         if (!ids.length && !mine.length) {
-          idle = true;
+          stopTimer();
           if (live) set([]);
           return;
         }
@@ -159,13 +172,14 @@ export function BackgroundIndicators({ account }: { account: Account }) {
         busy = false;
       }
     };
+    poll = window.setInterval(update, 2500);
     void update();
-    const poll = window.setInterval(update, 2500);
     return () => {
       live = false;
-      window.clearInterval(poll);
+      stopTimer();
     };
-  }, [mine]);
+  }, [mine, traveler]);
+  if (!traveler) return null;
   const shown = [...mine];
   if (windowsClient)
     for (const row of stats) {
