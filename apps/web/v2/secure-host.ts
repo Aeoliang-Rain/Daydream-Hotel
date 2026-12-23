@@ -52,6 +52,14 @@ const bad = () => Error("INVALID_SEALED_REQUEST");
 const denied = () => Error("ROOM_ACCESS_DENIED");
 const cancelled = () => Error("CANCELLED");
 const now = () => Math.floor(Date.now() / 1000);
+function bytesToBase64(bytes: Uint8Array) {
+  const nativeBytes = bytes as Uint8Array & { toBase64?: () => string };
+  if (typeof nativeBytes.toBase64 === "function") return nativeBytes.toBase64();
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 8192)
+    out += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(out);
+}
 
 export function sealedHost(
   account: Account,
@@ -369,6 +377,7 @@ export function sealedHost(
       command === "mlsCreateGroup" ||
       command === "mlsSubmitCommit" ||
       command === "mlsFetchCommits" ||
+      command === "mlsGroupStatus" ||
       command === "mlsFetchWelcomes" ||
       command === "mlsAckWelcome"
     ) {
@@ -554,7 +563,11 @@ export function sealedHost(
         const { state } = await deviceState();
         if (state !== "trusted" || !current) throw Error("DEVICE_NOT_AUTHORIZED");
       }
-      return local<T>(op, args);
+      const payload =
+        args && typeof args === "object" && !Array.isArray(args)
+          ? { ...(args as Record<string, unknown>), deviceId: current.device.deviceId }
+          : { deviceId: current.device.deviceId };
+      return local<T>(op, payload);
     },
     trustedDevices: async () => {
       check();
@@ -586,21 +599,34 @@ export function programSessions(
   program: Program,
   source: string,
   ui: Dialogs,
+  moduleId?: string,
 ) {
   const layer = program.layers[source];
-  const localSecure =
-    layer?.role === "frontend"
-      ? Object.entries(layer.requires).find(([id, iface]) => {
-          const target = program.layers[id];
-          return target?.role === "local" && target.interface === iface && target.secure?.length;
-        })
-      : undefined;
-  const flags = new Set(localSecure ? program.layers[localSecure[0]]?.secure : []);
+  let secureSource: string | undefined;
+  if (moduleId !== undefined) {
+    const target = program.layers[moduleId];
+    if (
+      layer?.role === "frontend" &&
+      target?.role === "local" &&
+      layer.requires[moduleId] === target.interface
+    ) {
+      secureSource = moduleId;
+    }
+  } else if (layer?.role === "local") {
+    secureSource = source;
+  } else if (layer?.role === "frontend") {
+    const candidates = Object.entries(layer.requires).filter(([id, iface]) => {
+      const target = program.layers[id];
+      return target?.role === "local" && target.interface === iface && target.secure?.length;
+    });
+    if (candidates.length === 1 && candidates[0]) secureSource = candidates[0][0];
+  }
+  const flags = new Set(secureSource ? (program.layers[secureSource]?.secure ?? []) : []);
   const host = sealedHost(
     account,
     {
       sdk: 5,
-      source: localSecure ? localSecure[0] : source,
+      source: secureSource ?? source,
       dream: identity.dream,
       digest: identity.digest,
       version: identity.version,
@@ -679,7 +705,12 @@ export function programSessions(
               typeof input.aad === "string"
                 ? new TextEncoder().encode(input.aad)
                 : new Uint8Array();
-            return await host.mls.encryptMessage(input.groupId, plaintext, aad);
+            try {
+              return await host.mls.encryptMessage(input.groupId, plaintext, aad);
+            } finally {
+              plaintext.fill(0);
+              aad.fill(0);
+            }
           }
           case "decrypt": {
             if (
@@ -690,16 +721,36 @@ export function programSessions(
               throw denied();
             const decrypted = await host.mls.decryptMessage(input.groupId, input.ciphertextB64);
             const raw = Uint8Array.from(atob(decrypted.plaintextB64), (c) => c.charCodeAt(0));
-            return {
-              sender: decrypted.sender,
-              epoch: decrypted.epoch,
-              text: new TextDecoder("utf-8", { fatal: true }).decode(raw),
-            };
+            try {
+              return {
+                sender: decrypted.sender,
+                epoch: decrypted.epoch,
+                text: new TextDecoder("utf-8", { fatal: true }).decode(raw),
+              };
+            } finally {
+              raw.fill(0);
+            }
           }
           case "summary":
             if (!flags.has("read") && !flags.has("send")) throw denied();
             if (typeof input.groupId !== "string") throw denied();
             return await host.mls.groupSummary(input.groupId);
+          case "exportSnapshotKey": {
+            if (
+              (!flags.has("read") && !flags.has("send")) ||
+              typeof input.groupId !== "string" ||
+              typeof input.epoch !== "number" ||
+              !Number.isSafeInteger(input.epoch) ||
+              input.epoch < 0
+            )
+              throw denied();
+            const key = await host.mls.exportSnapshotKey(input.groupId, input.epoch);
+            try {
+              return { keyB64: bytesToBase64(key), epoch: input.epoch };
+            } finally {
+              key.fill(0);
+            }
+          }
           default:
             throw denied();
         }
@@ -707,9 +758,12 @@ export function programSessions(
       const command = rawCommand as SealedCommand;
       switch (command) {
         case "mlsPublishKeyPackages":
+        case "mlsGroupStatus":
           if (!flags.has("read") && !flags.has("send")) throw denied();
           break;
         case "mlsClaimKeyPackage":
+          if (!flags.has("send") || !flags.has("members")) throw denied();
+          break;
         case "mlsCreateGroup":
           if (!flags.has("send")) throw denied();
           break;
@@ -786,6 +840,7 @@ export function programSessions(
         "MLS_KEY_PACKAGE_EXHAUSTED",
         "MLS_MEMBER_REMOVED",
         "MLS_RETRY_EXHAUSTED",
+        "LOCAL_PERMISSION_DENIED",
       ];
       return { error: publicErrors.includes(message) ? message : "SECURE_UNAVAILABLE" };
     }

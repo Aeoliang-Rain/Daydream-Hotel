@@ -51,15 +51,24 @@ export function encodeU64Be(value: number): Uint8Array {
   return out;
 }
 
-function toByteArray(data: Uint8Array): number[] {
-  return Array.from(data);
-}
-
 export function createMlsHostSession(options: MlsHostOptions) {
   const mls = createMlsClient(options.controlCall);
   const minKeyPackages = options.minKeyPackages ?? 8;
   const replenishBatch = options.replenishBatch ?? 16;
   let knownAvailableKeyPackages: number | null = null;
+  const knownRevokedByGroup = new Map<string, Set<string>>();
+
+  function noteRevokedDevices(groupId: string, deviceIds?: readonly string[]) {
+    if (!deviceIds?.length) return;
+    let bucket = knownRevokedByGroup.get(groupId);
+    if (!bucket) {
+      bucket = new Set();
+      knownRevokedByGroup.set(groupId, bucket);
+    }
+    for (const id of deviceIds) {
+      if (typeof id === "string" && id.length > 0) bucket.add(id);
+    }
+  }
 
   async function ensureKeyPackages(
     force = false,
@@ -71,9 +80,15 @@ export function createMlsHostSession(options: MlsHostOptions) {
     ) {
       return { inserted: 0, available: knownAvailableKeyPackages };
     }
+    const batch = await options.localOp<{ packages: { packageB64: string }[] }>(
+      "mlsGenerateKeyPackages",
+      { count: replenishBatch },
+    );
+    if (!batch || !Array.isArray(batch.packages) || batch.packages.length !== replenishBatch) {
+      throw Error("MLS_KEY_PACKAGE_INVALID");
+    }
     const generated: string[] = [];
-    for (let i = 0; i < replenishBatch; i++) {
-      const kp = await options.localOp<{ packageB64: string }>("mlsGenerateKeyPackage", {});
+    for (const kp of batch.packages) {
       if (!kp || typeof kp.packageB64 !== "string" || !kp.packageB64) {
         throw Error("MLS_KEY_PACKAGE_INVALID");
       }
@@ -136,7 +151,9 @@ export function createMlsHostSession(options: MlsHostOptions) {
     let applied = 0;
     let latestSummary: MlsGroupSummary | null = null;
     while (true) {
-      const commits = await mls.fetchCommits(groupId, cursor);
+      const page = await mls.fetchCommitsPage(groupId, cursor);
+      noteRevokedDevices(groupId, page.revokedDeviceIds);
+      const { commits } = page;
       if (!commits.length) break;
       for (const commit of commits) {
         const next = await options.localOp<MlsGroupSummary | null>("mlsProcessCommit", {
@@ -145,6 +162,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
           treeHash: commit.treeHash,
         });
         if (next === null) {
+          knownRevokedByGroup.delete(groupId);
           await options.localOp<void>("mlsLeaveLocal", { groupIdB64 }).catch(() => {});
           throw Error("MLS_MEMBER_REMOVED");
         }
@@ -152,7 +170,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
         cursor = commit.epoch;
         applied += 1;
       }
-      if (commits.length < 128) break;
+      if (page.hasMore === false) break;
     }
     return { epoch: cursor, applied, summary: latestSummary };
   }
@@ -244,10 +262,18 @@ export function createMlsHostSession(options: MlsHostOptions) {
   ): Promise<string[]> {
     const groupIdB64 = groupIdUuidToB64(groupId);
     const summary = await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
-    const directory = await options.trustedDevices();
+    const [directory, serverStatus] = await Promise.all([
+      options.trustedDevices(),
+      mls.groupStatus(groupId),
+    ]);
+    noteRevokedDevices(groupId, serverStatus.revokedDeviceIds);
     const trustedOwnIds = new Set<string>();
     const ownUserIds = new Set<string>();
-    const revokedIds = new Set<string>(explicitRevokedDeviceIds);
+    const revokedIds = new Set<string>([
+      ...explicitRevokedDeviceIds,
+      ...(knownRevokedByGroup.get(groupId) ?? []),
+      ...serverStatus.revokedDeviceIds,
+    ]);
     for (const entry of directory) {
       ownUserIds.add(entry.device.userId);
       if (entry.state === "trusted" && !entry.device.revokedAt) {
@@ -265,6 +291,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
     for (const member of toRemove) {
       await removeMember(groupId, member);
       removed.push(member.deviceId);
+      knownRevokedByGroup.get(groupId)?.delete(member.deviceId);
     }
     return removed;
   }
@@ -277,12 +304,19 @@ export function createMlsHostSession(options: MlsHostOptions) {
   ): Promise<{ ciphertextB64: string; evictedDevices: string[] }> {
     const evictedDevices = await enforcePreSendPcs(groupId, revokedDeviceIds);
     const groupIdB64 = groupIdUuidToB64(groupId);
-    const ciphertextB64 = await options.localOp<string>("mlsEncryptApplication", {
-      groupIdB64,
-      plaintext: toByteArray(plaintext),
-      aad: toByteArray(aad),
-    });
-    return { ciphertextB64, evictedDevices };
+    const plainCopy = new Uint8Array(plaintext);
+    const aadCopy = new Uint8Array(aad);
+    try {
+      const ciphertextB64 = await options.localOp<string>("mlsEncryptApplication", {
+        groupIdB64,
+        plaintext: plainCopy,
+        aad: aadCopy,
+      });
+      return { ciphertextB64, evictedDevices };
+    } finally {
+      plainCopy.fill(0);
+      aadCopy.fill(0);
+    }
   }
 
   async function decryptMessage(
@@ -300,13 +334,18 @@ export function createMlsHostSession(options: MlsHostOptions) {
     const groupIdB64 = groupIdUuidToB64(groupId);
     const label = new TextEncoder().encode("ddh-snapshot");
     const context = encodeU64Be(epoch);
-    const raw = await options.localOp<number[] | Uint8Array>("mlsExportSecret", {
-      groupIdB64,
-      label: toByteArray(label),
-      context: toByteArray(context),
-      len: 32,
-    });
-    return raw instanceof Uint8Array ? raw : Uint8Array.from(raw);
+    try {
+      const raw = await options.localOp<number[] | Uint8Array>("mlsExportSecret", {
+        groupIdB64,
+        label,
+        context,
+        len: 32,
+      });
+      return raw instanceof Uint8Array ? raw : Uint8Array.from(raw);
+    } finally {
+      label.fill(0);
+      context.fill(0);
+    }
   }
 
   function groupSummary(groupId: string) {

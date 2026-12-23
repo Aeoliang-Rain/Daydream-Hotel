@@ -53,6 +53,7 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
           expect(a.password).toBeUndefined();
           expect(a.passwordB64).toBeUndefined();
           expect(a.location).toBe("local");
+          expect((a.scope as { location?: string }).location).toBe("local");
           if (cancelNext) throw Error("PASSWORD_CANCELLED");
           return sealedEnvelope as T;
         }
@@ -75,6 +76,7 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
         if (op === "passwordOpenPayloadPrompt") {
           const a = args as Record<string, unknown>;
           expect(a.password).toBeUndefined();
+          expect((a.scope as { location?: string }).location).toBe("local");
           expect((a.sealed as { format: string }).format).toBe("daydream.pwstorage/1");
           return { text: JSON.stringify({ title: "Day 1", note: "v44-diary-plaintext" }) } as T;
         }
@@ -104,11 +106,13 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
     expect(ops.slice(-2)).toEqual(["storageOpen", "passwordOpenPayloadPrompt"]);
   });
 
-  it("prompts trusted Web modal on standalone Web and zeroes password buffer after use", async () => {
+  it("prompts trusted Web modal on standalone Web, binds deviceId+location, and zeroes password+plaintext buffers", async () => {
     const pwBytes = new TextEncoder().encode("web-pass-44");
     const promptFn = vi.fn(async () => pwBytes);
     const ops: string[] = [];
     let outerText = "";
+    let capturedPlaintext: Uint8Array | undefined;
+    let returnedRaw: Uint8Array | undefined;
 
     const store = storageHost(account, identity, {
       check: () => {},
@@ -119,6 +123,19 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
       operation: async <T>(op: string, _gen: string, args: unknown): Promise<T> => {
         ops.push(op);
         if (op === "passwordSealPayload") {
+          const a = args as {
+            deviceId?: string;
+            scope?: { location?: string };
+            password?: unknown;
+            plaintext?: unknown;
+          };
+          expect(a.deviceId).toBe(device.deviceId);
+          expect(a.scope?.location).toBe("local");
+          expect(Array.isArray(a.password)).toBe(false);
+          expect(Object.prototype.toString.call(a.password)).toBe("[object Uint8Array]");
+          expect(Array.isArray(a.plaintext)).toBe(false);
+          expect(Object.prototype.toString.call(a.plaintext)).toBe("[object Uint8Array]");
+          capturedPlaintext = a.plaintext as Uint8Array;
           return {
             format: "daydream.pwstorage/1",
             wrappedKey: { format: "daydream.pwdwrap/1" },
@@ -138,7 +155,17 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
         }
         if (op === "storageOpen") return outerText as T;
         if (op === "passwordOpenPayload") {
-          return new TextEncoder().encode(JSON.stringify({ ok: true })) as T;
+          const a = args as {
+            deviceId?: string;
+            scope?: { location?: string };
+            password?: unknown;
+          };
+          expect(a.deviceId).toBe(device.deviceId);
+          expect(a.scope?.location).toBe("local");
+          expect(Array.isArray(a.password)).toBe(false);
+          expect(Object.prototype.toString.call(a.password)).toBe("[object Uint8Array]");
+          returnedRaw = new TextEncoder().encode(JSON.stringify({ ok: true }));
+          return returnedRaw as T;
         }
         throw Error(`unexpected op ${op}`);
       },
@@ -146,14 +173,18 @@ describe("V44 storageHost password-wrapped formal SDK path", () => {
 
     const packet = await store.seal(pwResource, "entry-w", { ok: true });
     expect(promptFn).toHaveBeenCalledWith("create", pwResource);
-    // Secret buffer must be zeroed immediately after seal!
+    // Both password and plaintext buffers must be zeroed immediately after seal!
     expect(Array.from(pwBytes).every((b) => b === 0)).toBe(true);
+    expect(capturedPlaintext && Array.from(capturedPlaintext).every((b) => b === 0)).toBe(true);
     expect(ops).toEqual(["passwordSealPayload", "storageSeal"]);
 
-    // Subsequent open prompts unlock
-    promptFn.mockResolvedValueOnce(new TextEncoder().encode("web-pass-44"));
+    // Subsequent open prompts unlock and zeroes both password and decoded plaintext buffer
+    const unlockPw = new TextEncoder().encode("web-pass-44");
+    promptFn.mockResolvedValueOnce(unlockPw);
     const value = await store.open(pwResource, "entry-w", packet);
     expect(value).toEqual({ ok: true });
+    expect(Array.from(unlockPw).every((b) => b === 0)).toBe(true);
+    expect(returnedRaw && Array.from(returnedRaw).every((b) => b === 0)).toBe(true);
     expect(ops.slice(-2)).toEqual(["storageOpen", "passwordOpenPayload"]);
   });
 });
