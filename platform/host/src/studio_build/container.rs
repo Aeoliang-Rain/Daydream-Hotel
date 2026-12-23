@@ -2,9 +2,14 @@
 //! receives access to one scratch directory. All compiler processes are in
 //! the job before their first instruction. The diagnostic file is the only inherited handle.
 use std::{
-    fs,
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
     io::{Read, Result},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -22,6 +27,95 @@ use windows::{
     },
     core::{PCWSTR, PWSTR},
 };
+const PINNED_SDK_SHA256: &str = "2c44a5cbd85eab7d1283d110e9dd80874dce7f13f65757b1d5262032f5f73e26";
+const MAX_WORK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WORK_DEPTH: usize = 32;
+const MAX_WORK_ENTRIES: usize = 4096;
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn open_regular_no_reparse(path: &Path) -> Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return Err(std::io::Error::other("reparse point rejected"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: valid file handle and initialized output struct.
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        return Err(std::io::Error::other("reparse point rejected"));
+    }
+    Ok(file)
+}
+
+fn work_dir_size(root: &Path) -> Result<u64> {
+    fn walk(dir: &Path, depth: usize, entries: &mut usize, total: &mut u64) -> Result<()> {
+        if depth > MAX_WORK_DEPTH {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "work depth limit",
+            ));
+        }
+        for item in fs::read_dir(dir)? {
+            let Ok(entry) = item else { continue };
+            *entries += 1;
+            if *entries > MAX_WORK_ENTRIES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "work entry limit",
+                ));
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, depth + 1, entries, total)?;
+            } else if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+                if *total > MAX_WORK_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut entries = 0usize;
+    let mut total = 0u64;
+    walk(root, 0, &mut entries, &mut total)?;
+    Ok(total)
+}
+
+fn read_wasm_output(work: &Path) -> std::result::Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let file = open_regular_no_reparse(&work.join("dream.wasm"))
+        .map_err(|_| "RUST_ISOLATION".to_owned())?;
+    file.take(384 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "RUST_ISOLATION".to_owned())?;
+    if !bytes.starts_with(b"\0asm\x01\0\0\0") || bytes.len() > 384 * 1024 {
+        return Err("RUST_OUTPUT".into());
+    }
+    Ok(bytes)
+}
+
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
@@ -202,11 +296,7 @@ fn execute(root: &Path, work: &Path, tools: &Path, sid: &Sid, stop: &AtomicBool)
             if !stop.load(Ordering::Acquire)
                 || Instant::now() > deadline
                 || stderr.metadata()?.len() > 4 * 1024 * 1024
-                || fs::read_dir(work)?
-                    .filter_map(|f| f.ok()?.metadata().ok())
-                    .map(|f| f.len())
-                    .sum::<u64>()
-                    > 64 * 1024 * 1024
+                || work_dir_size(work).unwrap_or(MAX_WORK_BYTES + 1) > MAX_WORK_BYTES
             {
                 TerminateJobObject(job.0, 1)?;
                 let _ = WaitForSingleObject(child.0, 2000);
@@ -250,15 +340,45 @@ impl Drop for Scratch {
         eprintln!("Studio scratch cleanup failed");
     }
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KitManifest {
+    sdk: String,
+    files: BTreeMap<String, String>,
+}
+
+fn allowed_kit_path(name: &str) -> bool {
+    if name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    if !(name.starts_with("bin/") || name.starts_with("deps/") || name.starts_with("lib/rustlib/")) {
+        return false;
+    }
+    name.split('/').all(|s| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })
+}
+
 fn directory_kit(source: &Path, dest: &Path, live: &AtomicBool) -> Result<()> {
     let corrupt = || std::io::Error::other("invalid toolchain");
     let mut json = Vec::new();
-    fs::File::open(source.join("kit.json"))?
+    open_regular_no_reparse(&source.join("kit.json"))?
         .take(65537)
         .read_to_end(&mut json)?;
-    let manifest: serde_json::Value = serde_json::from_slice(&json).map_err(|_| corrupt())?;
-    let files = manifest["files"].as_object().ok_or_else(corrupt)?;
-    if manifest["sdk"] != "2c44a5cbd85eab7d1283d110e9dd80874dce7f13f65757b1d5262032f5f73e26"
+    if json.len() > 65536 {
+        return Err(corrupt());
+    }
+    if let Some(pinned_kit_sha) = option_env!("DAYDREAM_STUDIO_KIT_SHA256")
+        && super::hash(&json) != pinned_kit_sha
+    {
+        return Err(corrupt());
+    }
+    let manifest: KitManifest = serde_json::from_slice(&json).map_err(|_| corrupt())?;
+    let files = &manifest.files;
+    if manifest.sdk != PINNED_SDK_SHA256
         || files.len() > 256
         || !files.contains_key("bin/rustc.exe")
         || !files.contains_key("deps/libdaydream_guest.rlib")
@@ -266,27 +386,27 @@ fn directory_kit(source: &Path, dest: &Path, live: &AtomicBool) -> Result<()> {
     {
         return Err(corrupt());
     }
+    if let Some(pinned_rlib_sha) = option_env!("DAYDREAM_STUDIO_GUEST_RLIB_SHA256")
+        && files
+            .get("deps/libdaydream_guest.rlib")
+            .is_none_or(|h| h != pinned_rlib_sha)
+    {
+        return Err(corrupt());
+    }
     let mut remaining = 700u64 * 1024 * 1024;
     for (name, hash) in files {
-        if !live.load(Ordering::Acquire)
-            || !name.split('/').all(|s| {
-                !s.is_empty()
-                    && !s.starts_with('.')
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-        {
+        if !live.load(Ordering::Acquire) || !allowed_kit_path(name) || !is_sha256_hex(hash) {
             return Err(corrupt());
         }
         let file = source.join(name);
-        let meta = fs::symlink_metadata(&file)?;
+        let mut input = open_regular_no_reparse(&file)?;
+        let meta = input.metadata()?;
         if !meta.is_file() || meta.len() > remaining {
             return Err(corrupt());
         }
         remaining -= meta.len();
         let output = dest.join(name);
         fs::create_dir_all(output.parent().ok_or_else(corrupt)?)?;
-        let mut input = fs::File::open(file)?;
         let mut target = fs::File::create_new(&output)?;
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         use std::io::Write;
@@ -304,7 +424,7 @@ fn directory_kit(source: &Path, dest: &Path, live: &AtomicBool) -> Result<()> {
             ctx.update(&buffer[..read]);
             target.write_all(&buffer[..read])?;
         }
-        if super::hex(ctx.finish().as_ref()) != *hash {
+        if n != meta.len() || super::hex(ctx.finish().as_ref()) != *hash {
             return Err(corrupt());
         }
     }
@@ -360,20 +480,137 @@ pub(super) fn compile(
         }
         return Err("RUST_FAILED".into());
     }
-    let mut bytes = Vec::new();
-    fs::File::open(work.join("dream.wasm"))
-        .map_err(setup)?
-        .take(384 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(setup)?;
-    if !bytes.starts_with(b"\0asm\x01\0\0\0") || bytes.len() > 384 * 1024 {
-        return Err("RUST_OUTPUT".into());
-    }
-    Ok(bytes)
+    read_wasm_output(&work)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_work_quota_counts_nested_subdirs_and_read_wasm_rejects_non_regular() {
+        let root = std::env::temp_dir().join(format!("ddh-sec42-work-{}", uuid::Uuid::new_v4()));
+        let sub = root.join("sub").join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("top.bin"), vec![0u8; 1024]).unwrap();
+        fs::write(sub.join("deep.bin"), vec![0u8; 4096]).unwrap();
+        assert_eq!(work_dir_size(&root).unwrap(), 5120);
+
+        // Regular dream.wasm passes; directory or invalid header fails.
+        fs::write(root.join("dream.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        assert_eq!(read_wasm_output(&root).unwrap(), b"\0asm\x01\0\0\0");
+        fs::remove_file(root.join("dream.wasm")).unwrap();
+        fs::create_dir(root.join("dream.wasm")).unwrap();
+        assert_eq!(read_wasm_output(&root).unwrap_err(), "RUST_ISOLATION");
+        fs::remove_dir(root.join("dream.wasm")).unwrap();
+
+        // Reparse point (directory junction on Windows requires no elevated privilege!)
+        // is skipped by work_dir_size and rejected if placed at dream.wasm.
+        let external =
+            std::env::temp_dir().join(format!("ddh-sec42-ext-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("big.bin"), vec![0u8; 16384]).unwrap();
+        let junction = root.join("junc");
+        let _ = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &external.to_string_lossy(),
+            ])
+            .output();
+        if junction.exists() {
+            assert_eq!(
+                work_dir_size(&root).unwrap(),
+                5120,
+                "reparse junction must be skipped by recursive quota scan"
+            );
+            let _ = fs::remove_dir(&junction);
+        }
+        let _ = fs::remove_dir_all(&external);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_kit_validates_schema_hashes_and_paths_strictly() {
+        let src = std::env::temp_dir().join(format!("ddh-sec42-kit-src-{}", uuid::Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("ddh-sec42-kit-dst-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("deps")).unwrap();
+        fs::create_dir_all(src.join("lib/rustlib/x86_64-pc-windows-msvc/bin")).unwrap();
+        let b1 = b"rustc-placeholder";
+        let b2 = b"guest-rlib-placeholder";
+        let b3 = b"lld-placeholder";
+        fs::write(src.join("bin/rustc.exe"), b1).unwrap();
+        fs::write(src.join("deps/libdaydream_guest.rlib"), b2).unwrap();
+        fs::write(
+            src.join("lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"),
+            b3,
+        )
+        .unwrap();
+        let live = AtomicBool::new(true);
+
+        // 1. Unknown top-level field rejected.
+        let bad_extra = serde_json::json!({
+            "sdk": PINNED_SDK_SHA256,
+            "extra": true,
+            "files": {
+                "bin/rustc.exe": super::super::hash(b1),
+                "deps/libdaydream_guest.rlib": super::super::hash(b2),
+                "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe": super::super::hash(b3),
+            }
+        });
+        fs::write(src.join("kit.json"), bad_extra.to_string()).unwrap();
+        assert!(directory_kit(&src, &dst, &live).is_err());
+
+        // 2. Non-hex hash rejected.
+        let bad_hash = serde_json::json!({
+            "sdk": PINNED_SDK_SHA256,
+            "files": {
+                "bin/rustc.exe": "not-a-sha256",
+                "deps/libdaydream_guest.rlib": super::super::hash(b2),
+                "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe": super::super::hash(b3),
+            }
+        });
+        fs::write(src.join("kit.json"), bad_hash.to_string()).unwrap();
+        assert!(directory_kit(&src, &dst, &live).is_err());
+
+        // 3. Disallowed prefix rejected.
+        fs::write(src.join("evil.txt"), b"x").unwrap();
+        let bad_prefix = serde_json::json!({
+            "sdk": PINNED_SDK_SHA256,
+            "files": {
+                "bin/rustc.exe": super::super::hash(b1),
+                "deps/libdaydream_guest.rlib": super::super::hash(b2),
+                "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe": super::super::hash(b3),
+                "evil.txt": super::super::hash(b"x"),
+            }
+        });
+        fs::write(src.join("kit.json"), bad_prefix.to_string()).unwrap();
+        assert!(directory_kit(&src, &dst, &live).is_err());
+
+        // 4. Valid manifest succeeds, then mutated file without matching hash fails.
+        let good = serde_json::json!({
+            "sdk": PINNED_SDK_SHA256,
+            "files": {
+                "bin/rustc.exe": super::super::hash(b1),
+                "deps/libdaydream_guest.rlib": super::super::hash(b2),
+                "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe": super::super::hash(b3),
+            }
+        });
+        fs::write(src.join("kit.json"), good.to_string()).unwrap();
+        let dst_good =
+            std::env::temp_dir().join(format!("ddh-sec42-kit-good-{}", uuid::Uuid::new_v4()));
+        directory_kit(&src, &dst_good, &live).unwrap();
+        fs::write(src.join("deps/libdaydream_guest.rlib"), b"tampered-rlib").unwrap();
+        let dst2 = std::env::temp_dir().join(format!("ddh-sec42-kit-dst2-{}", uuid::Uuid::new_v4()));
+        assert!(directory_kit(&src, &dst2, &live).is_err());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&dst_good);
+        let _ = fs::remove_dir_all(&dst2);
+    }
     #[test]
     fn cancel_live_compiler() {
         let Some(path) = std::env::var_os("TEST_STUDIO_KIT") else {

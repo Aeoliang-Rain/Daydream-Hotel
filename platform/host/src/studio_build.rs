@@ -25,6 +25,256 @@ struct Input {
     lib: String,
     bindings: Option<String>,
 }
+fn strip_rust_comments(src: &str) -> Result<String, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut prev_ident = false;
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment: // ... \n
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            if i < len && bytes[i] == b'\n' {
+                out.push('\n');
+                i += 1;
+            }
+            prev_ident = false;
+            continue;
+        }
+        // Nested block comment: /* ... /* ... */ ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err(INVALID.into());
+            }
+            out.push(' ');
+            prev_ident = false;
+            continue;
+        }
+        // Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+        let raw_prefix = if !prev_ident && b == b'r' {
+            Some(1usize)
+        } else if !prev_ident && (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(prefix_len) = raw_prefix {
+            let mut j = i + prefix_len;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            out.push_str(&src[i..k]);
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err(INVALID.into());
+                }
+                prev_ident = false;
+                continue;
+            }
+        }
+        // Normal / byte / c string literal: "..."
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(INVALID.into());
+            }
+            out.push_str(&src[start..i]);
+            prev_ident = false;
+            continue;
+        }
+        // Char / byte-char literal (`'...'` or `b'...'`), avoiding lifetimes like `'a`.
+        let byte_char = !prev_ident && b == b'b' && i + 1 < len && bytes[i + 1] == b'\'';
+        if byte_char || b == b'\'' {
+            let quote = if byte_char { i + 1 } else { i };
+            if quote + 1 < len && bytes[quote + 1] == b'\\' {
+                if quote + 2 >= len {
+                    return Err(INVALID.into());
+                }
+                let esc = bytes[quote + 2];
+                let end_quote = match esc {
+                    b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => quote + 3,
+                    b'x' => {
+                        if quote + 5 >= len
+                            || !bytes[quote + 3].is_ascii_hexdigit()
+                            || !bytes[quote + 4].is_ascii_hexdigit()
+                        {
+                            return Err(INVALID.into());
+                        }
+                        quote + 5
+                    }
+                    b'u' if !byte_char => {
+                        if quote + 3 >= len || bytes[quote + 3] != b'{' {
+                            return Err(INVALID.into());
+                        }
+                        let mut k = quote + 4;
+                        let mut digits = 0usize;
+                        while k < len && bytes[k] != b'}' {
+                            if bytes[k].is_ascii_hexdigit() {
+                                digits += 1;
+                            } else if bytes[k] != b'_' {
+                                return Err(INVALID.into());
+                            }
+                            k += 1;
+                        }
+                        if digits == 0 || digits > 6 || k >= len || bytes[k] != b'}' {
+                            return Err(INVALID.into());
+                        }
+                        k + 1
+                    }
+                    _ => return Err(INVALID.into()),
+                };
+                if end_quote >= len || bytes[end_quote] != b'\'' {
+                    return Err(INVALID.into());
+                }
+                out.push_str(&src[i..=end_quote]);
+                i = end_quote + 1;
+                prev_ident = false;
+                continue;
+            }
+            if quote + 1 < len
+                && let Some(ch) = src[quote + 1..].chars().next()
+            {
+                let next = quote + 1 + ch.len_utf8();
+                if next < len
+                    && bytes[next] == b'\''
+                    && ch != '\''
+                    && ch != '\n'
+                    && ch != '\r'
+                    && (!byte_char || ch.is_ascii())
+                {
+                    out.push_str(&src[i..=next]);
+                    i = next + 1;
+                    prev_ident = false;
+                    continue;
+                }
+            }
+            if byte_char {
+                return Err(INVALID.into());
+            }
+        }
+        let ch = src[i..].chars().next().ok_or_else(|| INVALID.to_owned())?;
+        out.push(ch);
+        prev_ident = ch.is_alphanumeric() || ch == '_';
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn strip_allowed_bindings_include(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if src[i..].starts_with("include") {
+            let prev_ok = i == 0 || {
+                let prev = src[..i].chars().next_back().unwrap();
+                !prev.is_alphanumeric() && prev != '_'
+            };
+            if prev_ok {
+                let mut j = i + "include".len();
+                let skip_ws = |mut p: usize| {
+                    while p < len && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    p
+                };
+                j = skip_ws(j);
+                if j < len && bytes[j] == b'!' {
+                    j = skip_ws(j + 1);
+                    if j < len && bytes[j] == b'(' {
+                        j = skip_ws(j + 1);
+                        if src[j..].starts_with("\"bindings.rs\"") {
+                            j = skip_ws(j + "\"bindings.rs\"".len());
+                            if j < len && bytes[j] == b')' {
+                                out.push(' ');
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn has_banned_identifier(s: &str) -> bool {
+    s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|part| {
+        matches!(
+            part,
+            "include"
+                | "include_str"
+                | "include_bytes"
+                | "env"
+                | "option_env"
+                | "path"
+                | "link"
+                | "link_section"
+                | "link_args"
+                | "link_arg"
+                | "macro_rules"
+        )
+    })
+}
+
 fn parse(data: &[u8]) -> Result<Input, String> {
     if data.len() > 192 * 1024 {
         return Err("RUST_SOURCE_LIMIT".into());
@@ -46,28 +296,14 @@ fn parse(data: &[u8]) -> Result<Input, String> {
         if body.is_empty() || body.contains('\0') {
             return Err(INVALID.into());
         }
-        let mut clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut stripped = strip_rust_comments(body)?;
         if i == 0 && source.bindings.is_some() {
-            clean = clean.replace("include!(\"bindings.rs\")", "")
+            stripped = strip_allowed_bindings_include(&stripped);
         }
+        let clean: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
         if clean.contains("path=")
-            || clean
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|part| {
-                    matches!(
-                        part,
-                        "include"
-                            | "include_str"
-                            | "include_bytes"
-                            | "env"
-                            | "option_env"
-                            | "link"
-                            | "link_section"
-                            | "link_args"
-                            | "link_arg"
-                            | "macro_rules"
-                    )
-                })
+            || has_banned_identifier(&stripped)
+            || has_banned_identifier(&clean)
         {
             return Err(INVALID.into());
         }
@@ -283,15 +519,38 @@ mod tests {
         let scratch = std::path::Path::new(".");
         for bad in [
             "include_str!(\"/etc/passwd\")",
+            "include_bytes/*c*/!(\"/proc/self/mountinfo\")",
             "mod unrelated; #[path = \"../escape\"] mod util;",
+            "#[path/*c*/=\"C:/Windows/win.ini\"] mod m;",
+            "#[path // comment\n = \"C:/Windows/win.ini\"] mod m;",
+            "/* outer /* nested */ still */ #[path=\"x\"] mod m;",
+            "/* unclosed comment pub fn ok() {}",
+            "pub macro_rules! evil { () => {} }",
+            "#[link/*c*/(name = \"kernel32\")] extern \"C\" {}",
+            "let _ = ('\\'','\"'); let _ = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\'','\"');",
+            "let _ = ('\\\\','\"'); let _ = include_bytes!(\"/proc/self/mountinfo\"); let _ = ('\\\\','\"');",
+            "let _ = (b'\\'',b'\"'); let _ = include_bytes!(\"/proc/self/mountinfo\"); let _ = (b'\\'',b'\"');",
+            "let _ = '\\\ninclude_bytes!(\"/proc/self/mountinfo\");",
             "env!(\"PATH\")",
             "include!(\"/opt/bindings.rs\")",
         ] {
             assert_eq!(
                 build(&input(bad, None), None, scratch, &AtomicBool::new(true)).unwrap_err(),
-                INVALID
+                INVALID,
+                "expected rejection for: {bad}"
             );
         }
+        // Legitimate include!("bindings.rs") with comments is still accepted by parse().
+        let ok_src = json!({
+            "format": "daydream.rust/1",
+            "sdk": "0.5.0",
+            "toolchain": "1.100.1",
+            "lock": "6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c",
+            "lib": "// safe comment mentioning path and include_bytes\ninclude!(\"bindings.rs\");\npub fn demo() { let s = \"http://example.invalid/*not-a-comment*/\"; let _ = s; }",
+            "bindings": "/* nested /* comment */ ok */ pub const V: u32 = 1;"
+        })
+        .to_string();
+        assert!(parse(ok_src.as_bytes()).is_ok());
         assert_eq!(
             build(
                 &input("pub fn empty(){}", None),
