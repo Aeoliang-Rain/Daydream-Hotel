@@ -36,23 +36,38 @@ const save = (name: string, value: string) => {
     /* ephemeral profile */
   }
 };
+const clear = (name: string) => {
+  if (native) {
+    delete preferences[name];
+    if (name === "ddh.tone") {
+      saved = saved
+        .then(() => post("preferences", { name, action: "forgetTone" }))
+        .catch(() => {
+          /* tolerate older native hosts without tone deletion */
+        });
+    }
+    return;
+  }
+  try {
+    localStorage.removeItem(name);
+  } catch {
+    /* ephemeral profile */
+  }
+};
 const notice = formatNotice(statement, product, version);
 type Prepared = Awaited<ReturnType<typeof prepareNotice>>;
 
 async function start() {
-  // Keep interactive controls off-screen while the bundled CJK font is still blank.
-  const typeface = document.fonts.load('400 16px "DDH Sans"', "白日梦酒店").catch(() => []);
-  const ready = Promise.race([
-    typeface,
-    new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
-  ]);
+  // Load the bundled CJK font asynchronously so React mount is never blocked on WAN.
+  if (typeof document.fonts?.load === "function") {
+    void document.fonts.load('400 16px "DDH Sans"', "白日梦酒店").catch(() => []);
+  }
   if (native) preferences = await post("preferences").catch(() => ({}));
-  const prepared = await prepareNotice(product, version, notice);
-  await ready;
-  return prepared;
+  return prepareNotice(product, version, notice);
 }
 
 export {
+  clear,
   key,
   notice,
   preferences,

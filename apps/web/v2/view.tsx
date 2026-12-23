@@ -75,9 +75,18 @@ export function Background({ night, motion }: { night: boolean; motion: string }
       }
       loading = true;
       void import("./scene")
-        .then(({ sky }) => {
+        .then(async ({ sky }) => {
           if (!live || !playing || staticOnly() || document.hidden) return;
-          player = sky(canvas, night, fallback, context);
+          const created = sky(canvas, night, fallback, context);
+          if (created.ready) {
+            await created.ready;
+            if (!live || !playing || staticOnly() || document.hidden || lost) {
+              created.dispose(!live && !lost);
+              return;
+            }
+            created.theme(night);
+          }
+          player = created;
           player.play(true);
           if (!lost) canvas.style.visibility = "visible";
         })

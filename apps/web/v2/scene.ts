@@ -7,6 +7,7 @@ export type SkyPlayer = {
   play: (enabled: boolean) => void;
   theme: (night: boolean) => void;
   dispose: (retireCanvas?: boolean) => void;
+  ready?: Promise<void>;
 };
 // Equally spaced time keys, every three seconds. The last segment rejoins the first
 // with the same derivative. A separate target spline keeps the horizon level.
@@ -106,23 +107,26 @@ export function sky(
   rim.position.set(8, 12, -11);
   const models = new T.Scene();
   scene.add(key, rim, fill, models);
+  const fog = new T.Fog(night ? 0x394590 : 0xffe7dc, 18, night ? 61 : 55);
+  scene.fog = fog;
   const move = dolly();
-  let swim: ReturnType<typeof whale>;
-  let animate: ReturnType<typeof world>;
-  function populate() {
-    key.color.setHex(night ? 0xadceff : 0xffe7c4);
-    key.intensity = night ? 2.25 : 2.91;
-    rim.color.setHex(night ? 0xa889f7 : 0xfbd4a0);
-    rim.intensity = night ? 2.9 : 2.42;
-    fill.color.setHex(night ? 0xa4c6ff : 0xfffaff);
-    fill.groundColor.setHex(night ? 0x714ab4 : 0xc0d0ee);
-    fill.intensity = night ? 1.61 : 1.74;
-    scene.fog = new T.Fog(night ? 0x394590 : 0xffe7dc, 18, night ? 61 : 55);
-    swim = whale(models, night, lite);
-    animate = world(models, night, lite);
+  function applyLights(isNight: boolean) {
+    key.color.setHex(isNight ? 0xadceff : 0xffe7c4);
+    key.intensity = isNight ? 2.25 : 2.91;
+    rim.color.setHex(isNight ? 0xa889f7 : 0xfbd4a0);
+    rim.intensity = isNight ? 2.9 : 2.42;
+    fill.color.setHex(isNight ? 0xa4c6ff : 0xfffaff);
+    fill.groundColor.setHex(isNight ? 0x714ab4 : 0xc0d0ee);
+    fill.intensity = isNight ? 1.61 : 1.74;
+    fog.color.setHex(isNight ? 0x394590 : 0xffe7dc);
+    fog.far = isNight ? 61 : 55;
   }
+  let whaleScene: ReturnType<typeof whale>;
+  let worldScene: ReturnType<typeof world>;
   try {
-    populate();
+    applyLights(night);
+    whaleScene = whale(models, night, lite);
+    worldScene = world(models, night, lite);
   } catch (error) {
     release(scene);
     key.shadow.dispose();
@@ -132,6 +136,7 @@ export function sky(
   const form = canvas.parentElement?.nextElementSibling;
   let phase = 0;
   let frame = 0;
+  let themeFrame = 0;
   let prev = 0;
   let due = 0;
   let slow = 0;
@@ -141,9 +146,17 @@ export function sky(
   const pose = () => {
     move(camera, phase / 30);
     const a = (phase * tau) / 30;
-    animate(a);
-    swim(a);
+    worldScene.animate(a);
+    whaleScene.swim(a);
   };
+  let ready: Promise<void> | undefined;
+  if (typeof gl.compileAsync === "function") {
+    pose();
+    ready = gl.compileAsync(scene, camera).then(
+      () => {},
+      () => {},
+    );
+  }
   function paint() {
     try {
       pose();
@@ -219,30 +232,37 @@ export function sky(
   resizer.observe(canvas);
   if (form) resizer.observe(form);
   return {
+    ready,
     play(enabled) {
       if (closed || enabled === playing) return;
       playing = enabled;
+      if (playing && themeFrame) {
+        cancelAnimationFrame(themeFrame);
+        themeFrame = 0;
+      }
       schedule();
     },
     theme(next) {
       if (closed || night === next) return;
-      // Keep the renderer and camera phase across theme changes.
-      // Drop references to the old scene even when the animation is paused.
+      // Update lights, fog, material uniforms, and sun/moon visibility in-place
+      // without tearing down or rebuilding any scene geometry.
       night = next;
-      release(models);
-      models.clear();
-      gl.renderLists.dispose();
-      try {
-        populate();
-        if (!document.hidden) paint();
-      } catch {
-        onLost();
+      applyLights(night);
+      whaleScene.theme(night);
+      worldScene.theme(night);
+      if (!document.hidden && !playing && !themeFrame) {
+        themeFrame = requestAnimationFrame(() => {
+          themeFrame = 0;
+          if (!closed && !document.hidden && !playing) paint();
+        });
       }
     },
     dispose(retireCanvas = false) {
       if (closed) return;
       closed = true;
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(themeFrame);
+      themeFrame = 0;
       resizer.disconnect();
       document.removeEventListener("visibilitychange", schedule);
       canvas.removeEventListener("webglcontextlost", lost);

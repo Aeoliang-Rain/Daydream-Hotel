@@ -53,9 +53,36 @@ export default defineConfig(({ command }) => ({
   plugins: [
     react(),
     {
+      name: "product-tree-shake",
+      enforce: "pre",
+      apply: "build",
+      resolveId(source) {
+        if (product !== "studio" && source === "./StudioView") return "\0stub:StudioView";
+        if (product !== "traveler" && source === "./TravelerView") return "\0stub:TravelerView";
+        if (product !== "admin" && source === "./AdminView") return "\0stub:AdminView";
+        if (product !== "admin" && source === "./LegalEditor") return "\0stub:LegalEditor";
+        if (product !== "admin" && source === "./TransferPanel") return "\0stub:TransferPanel";
+        if (product !== "traveler" && source === "./AutomationPanel")
+          return "\0stub:AutomationPanel";
+        if (product === "admin" && source === "./PrivacyPanel") return "\0stub:PrivacyPanel";
+        return null;
+      },
+      load(id) {
+        if (id === "\0stub:StudioView") return "export const StudioView = () => null;";
+        if (id === "\0stub:TravelerView")
+          return "export const TravelerWorkspace = () => null; export const TravelerDreams = () => null;";
+        if (id === "\0stub:AdminView") return "export const AdminView = () => null;";
+        if (id === "\0stub:LegalEditor") return "export const LegalEditor = () => null;";
+        if (id === "\0stub:TransferPanel") return "export const TransferPanel = () => null;";
+        if (id === "\0stub:AutomationPanel") return "export const AutomationPanel = () => null;";
+        if (id === "\0stub:PrivacyPanel") return "export const PrivacyPanel = () => null;";
+        return null;
+      },
+    },
+    {
       name: "bundled-entry-notice",
       apply: "build",
-      generateBundle() {
+      generateBundle(_options, bundle) {
         const version =
           process.env.VITE_BUILD_VERSION === "0.3.0-preview" ? "0.3.0-preview" : "0.3.0";
         const template = readFileSync(new URL("./legal/notice.md", import.meta.url), "utf8");
@@ -76,6 +103,14 @@ export default defineConfig(({ command }) => ({
             digest,
           }),
         });
+        // Keep CI/release worker path contract satisfied when admin omits the guest QuickJS worker.
+        if (product === "admin" && !("device/program.worker.js" in bundle)) {
+          this.emitFile({
+            type: "asset",
+            fileName: "device/program.worker.js",
+            source: "export {};\n",
+          });
+        }
       },
     },
   ],
@@ -88,6 +123,27 @@ export default defineConfig(({ command }) => ({
     emptyOutDir: true,
     assetsInlineLimit: 2048,
     chunkSizeWarningLimit: 850,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (
+            normalized.includes("/node_modules/react/") ||
+            normalized.includes("/node_modules/react-dom/") ||
+            normalized.includes("/node_modules/scheduler/")
+          ) {
+            return "react-vendor";
+          }
+          if (
+            normalized.includes("/node_modules/@fluentui/") ||
+            normalized.includes("/node_modules/@griffel/")
+          ) {
+            return "fluent-ui";
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     host: "127.0.0.1",

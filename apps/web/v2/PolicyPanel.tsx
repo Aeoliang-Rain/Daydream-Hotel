@@ -671,10 +671,18 @@ export function PolicyPanel({
   product,
   dream,
   run,
-}: { product: "admin" | "studio" | "traveler"; dream?: string; run: Run }) {
+  initial,
+  onLoaded,
+}: {
+  product: "admin" | "studio" | "traveler";
+  dream?: string;
+  run: Run;
+  initial?: Settings;
+  onLoaded?: (next: Settings) => void;
+}) {
   const admin = product === "admin";
   const api = useMemo(() => manage(rpc, dream), [dream]);
-  const [data, set] = useState<Settings>();
+  const [data, set] = useState<Settings | undefined>(initial);
   const [busy, wait] = useState(false);
   const [done, notify] = useState(false);
   const choices = groups.filter(
@@ -688,12 +696,14 @@ export function PolicyPanel({
   const [cap, pick] = useState<Action>(choices[0]?.actions[0] ?? "open");
   const refresh = useCallback(async () => {
     try {
-      set(await api.get());
+      const next = await api.get();
+      set(next);
+      onLoaded?.(next);
     } catch (e) {
       set(undefined);
       throw e;
     }
-  }, [api]);
+  }, [api, onLoaded]);
   useEffect(() => run(refresh), [refresh, run]);
   const execute: Execute = (fn) => {
     run(async () => {

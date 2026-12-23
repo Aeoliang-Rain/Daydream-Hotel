@@ -3,7 +3,6 @@ import {
   FluentProvider,
   Select,
   Spinner,
-  Switch,
   webDarkTheme,
   webLightTheme,
 } from "@fluentui/react-components";
@@ -14,66 +13,54 @@ import {
   HomeRegular,
   PersonRegular,
   SettingsRegular,
-  WeatherMoonRegular,
-  WeatherSunnyRegular,
 } from "@fluentui/react-icons";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
-import {
-  type Account,
-  type Listing,
-  type LoginMethod,
-  type LoginPolicy as Policy,
-  client,
-} from "../../../platform/sdk/src/client";
-import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
-import { AutomationPanel } from "./AutomationPanel";
-import { Creator } from "./Creator";
-import { LegalEditor } from "./LegalEditor";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { type Account, client } from "../../../platform/sdk/src/client";
+import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
 import { LegalNotice, acknowledged } from "./LegalNotice";
-import { LegalRights } from "./LegalRights";
-import { AgreementPanel, type Policy as PublishedPolicy } from "./LegalView";
-import { Reports } from "./ListingPanel";
-import { OfflinePolicy } from "./Offline";
-import { PushSettings } from "./PushSettings";
-import { DelegatedRecovery, History } from "./RecoveryPanel";
-import { StoragePanel } from "./StoragePanel";
-import { VisitPanel } from "./VisitPanel";
+import type { Policy as PublishedPolicy } from "./LegalView";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
-import { hostPlatform, hotelReachable, native, post, rpc, windowsClient } from "./connection";
+import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
 import { deviceShape } from "./environment";
-import {
-  type Prepared,
-  key,
-  notice,
-  preferences,
-  product,
-  read,
-  save,
-  saved,
-  title,
-  version,
-} from "./hotelStartup";
+import { type Prepared, clear, key, preferences, product, read, save, title } from "./hotelStartup";
+import { type Launcher, scopeOf, watch } from "./launch";
 import { LoginMethods, methods } from "./modes";
-import { NativeEntry } from "./native";
+import { Background } from "./view";
 import "./art/daydream.css";
 import "./hotel.css";
+import "./runtime.css";
 import "./art/stage.css";
-import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
-import { BuildPolicy } from "./BuildPolicy";
-import { ConnectorSettings, FunctionSettings } from "./CloudPanel";
-import { DeviceRecovery, Devices } from "./Devices";
-import { EditionPolicy } from "./EditionPolicy";
-import { ForgePanel } from "./ForgePanel";
-import { PolicyPanel } from "./PolicyPanel";
-import { PrivacyPanel } from "./PrivacyPanel";
-import { Prompt } from "./Prompt";
-import { ProtocolPanel } from "./ProtocolPanel";
-import { TransferPanel } from "./TransferPanel";
-import { scopeOf, watch } from "./launch";
-import { Workspace } from "./runtime";
-import { Dreams } from "./shelf";
-import { Background } from "./view";
+
+const lightTheme = { ...webLightTheme, ...theme.day };
+const darkTheme = { ...webDarkTheme, ...theme.night };
+
+const isAdmin = import.meta.env.VITE_PRODUCT === "admin";
+const isStudio = import.meta.env.VITE_PRODUCT === "studio";
+const isTraveler = !isAdmin && !isStudio;
+
+const SettingsView = lazy(() =>
+  import("./SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+const NativeEntry = lazy(() => import("./native").then((m) => ({ default: m.NativeEntry })));
+const AdminView = isAdmin
+  ? lazy(() => import("./AdminView").then((m) => ({ default: m.AdminView })))
+  : null;
+const LegalEditor = isAdmin
+  ? lazy(() => import("./LegalEditor").then((m) => ({ default: m.LegalEditor })))
+  : null;
+const TransferPanel = isAdmin
+  ? lazy(() => import("./TransferPanel").then((m) => ({ default: m.TransferPanel })))
+  : null;
+const StudioView = isStudio
+  ? lazy(() => import("./StudioView").then((m) => ({ default: m.StudioView })))
+  : null;
+const TravelerWorkspace = isTraveler
+  ? lazy(() => import("./TravelerView").then((m) => ({ default: m.TravelerWorkspace })))
+  : null;
+const TravelerDreams = isTraveler
+  ? lazy(() => import("./TravelerView").then((m) => ({ default: m.TravelerDreams })))
+  : null;
 
 const api = client(rpc);
 const button = {
@@ -82,254 +69,14 @@ const button = {
   admin: ["酒店管理", "旅者档案"],
 }[product];
 
-function NoticeDetails({ prepared }: { prepared: Prepared }) {
-  const [stored, remember] = useState(() => acknowledged(prepared, read(key)));
-  const [result, report] = useState("");
-  const [pending, wait] = useState(false);
-  async function resetNotice() {
-    wait(true);
-    try {
-      if (native) {
-        await saved;
-        const reply = await post("preferences", { name: key, action: "forgetNotice" });
-        if (!reply.removed) throw Error("PREFERENCES_UNAVAILABLE");
-        delete preferences[key];
-      } else {
-        localStorage.removeItem(key);
-      }
-      remember(false);
-      report("已清除这款应用的本机知悉记录。下次启动将重新提示，当前登录和协议选择保持不变。");
-    } catch {
-      report("无法清除本机知悉记录，请重试。");
-    } finally {
-      wait(false);
-    }
-  }
-  return (
-    <section className="stack">
-      <h3>首次使用声明</h3>
-      <article className="legal">{notice}</article>
-      {stored && (
-        <Button disabled={pending} onClick={resetNotice}>
-          下次启动重新提示
-        </Button>
-      )}
-      {result && <output>{result}</output>}
-    </section>
-  );
+type Run = (fn: () => Promise<unknown>) => void;
+type ToneChoice = "system" | "day" | "night";
+
+function readTone(): ToneChoice {
+  const stored = read("ddh.tone");
+  return stored === "day" || stored === "night" ? stored : "system";
 }
 
-function Settings({
-  prepared,
-  run,
-  account,
-  logout,
-  appearance,
-}: { prepared: Prepared; run: Run; account: Account; logout: () => void; appearance: ReactNode }) {
-  const cats = ["账号与连接", "外观与动态效果", "AI 提示词", "声明与隐私"];
-  if (account.product === "traveler") cats.push("设备与加密");
-  if (account.product !== "admin") cats.push("举报与申诉");
-  const automation = account.product === "traveler" && windowsClient && !!account.context;
-  if (automation) cats.push("自动化授权");
-  if (account.product !== "studio")
-    cats.push(account.product === "admin" ? "推送通道" : "通知与提醒");
-  const [selected, select] = useState(0);
-  return (
-    <div className="preferences">
-      <nav aria-label="设置">
-        <h2>设置</h2>
-        {cats.map((v, i) => (
-          <button key={v} type="button" aria-current={selected === i} onClick={() => select(i)}>
-            {v}
-          </button>
-        ))}
-      </nav>
-      {selected === 0 ? (
-        <section className="stack">
-          <h2>{account.name}</h2>
-          <Accounts me={account} />
-          <VisitPanel key={account.id} account={account} />
-          {account.product === "traveler" && (
-            <ConnectorSettings key={account.id} payer="traveler" />
-          )}
-          {account.product === "traveler" && <PolicyPanel product="traveler" run={run} />}
-          <p>
-            当前软件　{title} {version}
-          </p>
-          <p>
-            梦境 SDK　{sdkVersion} · 通信协议 {protocolVersion} · 清单格式 {manifestVersion}
-          </p>
-          <p>酒店标识　{account.instance}</p>
-          <p>
-            酒店服务　{account.version} · {account.channel}
-          </p>
-          <div>
-            <Button onClick={logout}>退出登录</Button>
-          </div>
-        </section>
-      ) : selected === 1 ? (
-        <section className="stack">
-          <h2>外观与动态效果</h2>
-          {appearance}
-        </section>
-      ) : selected === 2 ? (
-        <Prompt
-          automation={automation}
-          studioBuild={windowsClient && account.product === "studio" && !!account.context}
-          key={JSON.stringify([account.instance, account.id, account.context])}
-          product={account.product}
-          version={version}
-        />
-      ) : selected === 4 && account.product === "traveler" ? (
-        <Devices key={account.id} account={account} />
-      ) : cats[selected] === "自动化授权" && automation ? (
-        <AutomationPanel
-          key={JSON.stringify([account.instance, account.id, account.context])}
-          account={account}
-        />
-      ) : ["通知与提醒", "推送通道"].includes(cats[selected] ?? "") ? (
-        <PushSettings key={account.id} account={account} />
-      ) : cats[selected] === "举报与申诉" ? (
-        account.disconnected ? (
-          <p>请连接酒店后再查看处理结果。</p>
-        ) : (
-          <Reports run={run} />
-        )
-      ) : (
-        <div className="stack">
-          {account.product === "traveler" && <PrivacyPanel key={account.id} />}
-          {!account.disconnected && <LegalRights key={`rights${account.id}`} />}
-          {!account.disconnected && <AgreementPanel key={account.id} onWithdraw={logout} />}
-          <NoticeDetails prepared={prepared} />
-        </div>
-      )}
-    </div>
-  );
-}
-type Run = (fn: () => Promise<unknown>) => void;
-function LoginPolicy({ run }: { run: Run }) {
-  const [current, update] = useState<Policy>();
-  const [selected, setSelected] = useState<LoginMethod[]>([]);
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const receive = useCallback((v: Policy) => {
-    update(v);
-    setSelected(v.modes);
-  }, []);
-  const load = useCallback(async () => {
-    receive(await api.loginPolicy());
-    setSaved(false);
-  }, [receive]);
-  useEffect(() => run(load), [run, load]);
-  return (
-    <section className="panel stack" aria-labelledby="policy-title">
-      <h2 id="policy-title">酒店认证方式</h2>
-      <p>每款软件只会提供已部署且在此允许的方式。保存会使尚未完成的登录请求失效。</p>
-      {current &&
-        (["external", "internal"] as const).map((m) => (
-          <Switch
-            key={m}
-            disabled={saving}
-            checked={selected.includes(m)}
-            label={m === "internal" ? "内置认证" : "外部认证"}
-            onChange={(_, data) => {
-              setSaved(false);
-              setSelected((v) => (data.checked ? [...v, m] : v.filter((k) => k !== m)));
-            }}
-          />
-        ))}
-      {current && !selected.length && <p role="alert">请至少保留一种认证方式。</p>}
-      <div className="row">
-        <Button
-          disabled={
-            !current ||
-            !selected.length ||
-            saving ||
-            (selected.length === current.modes.length &&
-              selected.every((m) => current.modes.includes(m)))
-          }
-          onClick={() =>
-            run(async () => {
-              setSaving(true);
-              try {
-                receive(
-                  await api.setLoginPolicy({
-                    revision: current?.revision ?? -1,
-                    modes: selected,
-                  }),
-                );
-                setSaved(true);
-              } finally {
-                setSaving(false);
-              }
-            })
-          }
-        >
-          保存认证设置
-        </Button>
-        <Button disabled={saving} onClick={() => run(load)}>
-          重新读取
-        </Button>
-      </div>
-      {saved && <output>认证设置已保存。</output>}
-    </section>
-  );
-}
-function Admin({ run, account }: { run: Run; account: Account }) {
-  const [apps, list] = useState<Listing[]>([]);
-  const [usage, report] = useState<{ traveler: string; dream: string; bytes: number }[]>([]);
-  const refresh = useCallback(async () => {
-    list(await api.catalog());
-    report(await rpc("storage"));
-  }, []);
-  useEffect(() => run(refresh), [refresh, run]);
-  return (
-    <div className="stack">
-      <LegalEditor />
-      <LegalRights admin />
-      <LoginPolicy run={run} />
-      <OfflinePolicy run={run} />
-      <FunctionSettings run={run} />
-      <ConnectorSettings payer="instance" />
-      <TransferPanel />
-      <Reports admin run={run} />
-      <DeviceRecovery key={account.id} account={account} />
-      <ForgePanel run={run} />
-      <BuildPolicy run={run} />
-      <PolicyPanel product="admin" run={run} />
-      <ProtocolPanel run={run} refresh={refresh} />
-      <EditionPolicy apps={apps} run={run} refresh={refresh} />
-      <h2>精选梦境</h2>
-      {!apps.length && <p>暂无已上架的梦境。</p>}
-      {apps.map((x) => (
-        <Switch
-          key={x.id}
-          checked={x.recommended}
-          label={x.title}
-          onChange={(_, v) =>
-            run(async () => {
-              await rpc("recommend", { dream: x.id, enabled: v.checked });
-              await refresh();
-            })
-          }
-        />
-      ))}
-      <StoragePanel />
-      <h3>记录历史</h3>
-      <p>梦境记录逻辑字节数，含历史版本，未扣除重复数据。</p>
-      {usage.map((u) => (
-        <div key={u.traveler + u.dream} className="panel">
-          旅者 {u.traveler}
-          <br />
-          梦境 {u.dream}
-          <br />
-          {Number(u.bytes).toLocaleString()} B
-        </div>
-      ))}
-      <History run={run} />
-    </div>
-  );
-}
 function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
   const [policy, readPolicy] = useState<PublishedPolicy>();
   const [available, setMethods] = useState<ReturnType<typeof methods>>([]);
@@ -339,16 +86,28 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     wait(true);
     fail("");
     try {
-      const res = await fetch("./client/info", {
-        redirect: "error",
-        credentials: "omit",
-        cache: "no-store",
-      });
+      const [res, accountResult] = await Promise.all([
+        fetch("./client/info", {
+          redirect: "error",
+          credentials: "omit",
+          cache: "no-store",
+        }),
+        api.account().then(
+          (account) => ({ ok: true as const, account }),
+          (err) => ({ ok: false as const, err }),
+        ),
+      ]);
       const info = await res.json();
       if (!res.ok || info.product !== product) throw Error("CONNECTION");
       readPolicy(info.legal);
       setMethods(methods(info.modes));
-      onChange(await api.account());
+      if (accountResult.ok) {
+        onChange(accountResult.account);
+      } else if (
+        !(accountResult.err instanceof Error && accountResult.err.message === "SIGNED_OUT")
+      ) {
+        throw accountResult.err;
+      }
     } catch (e) {
       if (!(e instanceof Error && e.message === "SIGNED_OUT"))
         fail("暂时无法连接这家酒店，请核对服务状态后重试。");
@@ -377,17 +136,25 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
   );
 }
 export function Hotel({ prepared }: { prepared: Prepared }) {
-  const [night, dark] = useState(() =>
-    read("ddh.tone")
-      ? read("ddh.tone") === "night"
-      : matchMedia("(prefers-color-scheme: dark)").matches,
+  const [toneChoice, setToneChoice] = useState<ToneChoice>(readTone);
+  const [systemNight, setSystemNight] = useState(() =>
+    typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)").matches : false,
+  );
+  const [osReducedMotion, setOsReducedMotion] = useState(() =>
+    typeof matchMedia === "function"
+      ? matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
   );
   useEffect(() => {
     if (typeof matchMedia !== "function") return;
     const query = matchMedia("(prefers-color-scheme: dark)");
     const sync = (event?: MediaQueryListEvent) => {
-      if (!read("ddh.tone")) {
-        dark(event ? event.matches : query.matches);
+      const stored = read("ddh.tone");
+      if (stored === "day" || stored === "night") {
+        setToneChoice(stored);
+      } else {
+        setToneChoice("system");
+        setSystemNight(event ? event.matches : query.matches);
       }
     };
     sync();
@@ -398,6 +165,20 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     query.addListener(sync);
     return () => query.removeListener(sync);
   }, []);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const query = matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = (event?: MediaQueryListEvent) =>
+      setOsReducedMotion(event ? event.matches : query.matches);
+    sync();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", sync);
+      return () => query.removeEventListener("change", sync);
+    }
+    query.addListener(sync);
+    return () => query.removeListener(sync);
+  }, []);
+  const night = toneChoice === "system" ? systemNight : toneChoice === "night";
   const [motion, animate] = useState(() => read("ddh.motion") ?? "play");
   const [unsaved, warn] = useState(false);
   useEffect(() => {
@@ -424,9 +205,19 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const [msg, set] = useState("");
   const [{ width, height }, resize] = useState({ width: innerWidth, height: innerHeight });
   useEffect(() => {
-    const update = () => resize({ width: innerWidth, height: innerHeight });
+    let raf = 0;
+    const update = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        resize({ width: innerWidth, height: innerHeight });
+      });
+    };
     window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      if (raf) cancelAnimationFrame(raf);
+    };
   }, []);
   const [query, setQuery] = useState(location.search);
   useEffect(() => {
@@ -440,7 +231,6 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     ? sim.get("input") !== "pointer"
     : matchMedia("(pointer:coarse)").matches;
   const layout = sim?.get("layout") || deviceShape();
-  const small = mini || width < 760;
   const run: Run = useCallback((fn) => {
     set("");
     void fn().catch((e) => {
@@ -563,36 +353,47 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     return () => window.removeEventListener("hotel-connection", disconnect);
   }, [me, offline, reconnect, run]);
   const appearance = (
-    <div className="row">
-      {unsaved && <output>未能保存本机偏好，下次打开时可能需要重新选择。</output>}
-      <Button
-        appearance="subtle"
-        icon={
-          night ? (
-            <WeatherSunnyRegular key="WeatherSunnyRegular" />
-          ) : (
-            <WeatherMoonRegular key="WeatherMoonRegular" />
-          )
-        }
-        onClick={() => {
-          save("ddh.tone", night ? "day" : "night");
-          dark(!night);
-        }}
-      >
-        {night ? "云海酒店" : "星轨夜车"}
-      </Button>
-      <Select
-        aria-label="背景动效"
-        value={motion}
-        onChange={(e) => {
-          animate(e.target.value);
-          save("ddh.motion", e.target.value);
-        }}
-      >
-        <option value="play">动态场景</option>
-        <option value="pause">暂停动画</option>
-        <option value="off">关闭背景</option>
-      </Select>
+    <div className="stack">
+      <div className="row">
+        {unsaved && <output>未能保存本机偏好，下次打开时可能需要重新选择。</output>}
+        <Select
+          aria-label="外观主题"
+          value={toneChoice}
+          onChange={(e) => {
+            const next = e.target.value as ToneChoice;
+            setToneChoice(next);
+            if (next === "system") {
+              clear?.("ddh.tone");
+              setSystemNight(
+                typeof matchMedia === "function"
+                  ? matchMedia("(prefers-color-scheme: dark)").matches
+                  : false,
+              );
+            } else {
+              save("ddh.tone", next);
+            }
+          }}
+        >
+          <option value="system">跟随系统</option>
+          <option value="day">云海酒店（浅色）</option>
+          <option value="night">星轨夜车（深色）</option>
+        </Select>
+        <Select
+          aria-label="背景动效"
+          value={motion}
+          onChange={(e) => {
+            animate(e.target.value);
+            save("ddh.motion", e.target.value);
+          }}
+        >
+          <option value="play">动态场景</option>
+          <option value="pause">暂停动画</option>
+          <option value="off">关闭背景</option>
+        </Select>
+      </div>
+      {osReducedMotion && motion === "play" && (
+        <small>系统已开启「减少动态效果」，动态场景当前已自动停用。</small>
+      )}
     </div>
   );
   const icons =
@@ -611,9 +412,112 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
           ),
           <PersonRegular key="PersonRegular" />,
         ];
+  const renderShell = (launcher?: Launcher, paneWidth?: number) => {
+    const effectiveWidth = paneWidth ?? width;
+    const forcedCompact = layout !== "phone" && (effectiveWidth <= 720 || width < 760);
+    const small = forcedCompact || mini;
+    return (
+      <div className={`shell ${small ? "mini" : ""}`}>
+        <nav aria-label="主导航" className="rail">
+          <button
+            className="mark"
+            type="button"
+            disabled={forcedCompact}
+            aria-label={forcedCompact ? "星轨云鲸（当前宽度已自动收起侧栏）" : "星轨云鲸，收放侧栏"}
+            aria-expanded={!small}
+            onClick={() => {
+              if (!forcedCompact) shrink(!mini);
+            }}
+          >
+            <img src={logo} alt="" />
+            <span>{title}</span>
+          </button>
+          {button.map((v, i) => (
+            <button
+              type="button"
+              key={v}
+              aria-label={v}
+              title={v}
+              aria-current={page === i ? "page" : undefined}
+              onClick={() => {
+                set("");
+                go(i);
+              }}
+            >
+              {icons[i]}
+              <span>{v}</span>
+            </button>
+          ))}
+        </nav>
+        <main key={page} className="content">
+          <header>
+            <h1>{button[page]}</h1>
+          </header>
+          {offline && (
+            <div className="row">
+              <output>酒店暂时离线，仅显示已下载的梦境。</output>
+              <Button onClick={reconnect} disabled={reconnecting}>
+                {reconnecting ? "正在连接" : "重新连接"}
+              </Button>
+            </div>
+          )}
+          {msg && <p role="alert">{msg}</p>}
+          <Suspense fallback={<Spinner label="正在加载页面" />}>
+            {product === "admin" && me && "setupOnly" in me && me.setupOnly === true ? (
+              <section className="stack">
+                <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
+                {LegalEditor && <LegalEditor />}
+                <Button
+                  onClick={() =>
+                    run(async () => {
+                      await post("logout");
+                      accountSignedOut();
+                      go(0);
+                      identify(null);
+                    })
+                  }
+                >
+                  退出登录
+                </Button>
+              </section>
+            ) : page === button.length - 1 && me ? (
+              <SettingsView
+                prepared={prepared}
+                run={run}
+                account={me}
+                appearance={appearance}
+                logout={() =>
+                  run(async () => {
+                    await post("logout");
+                    accountSignedOut();
+                    go(0);
+                    identify(null);
+                  })
+                }
+              />
+            ) : product === "studio" && me && StudioView ? (
+              <StudioView me={me} page={page} run={run} />
+            ) : product === "admin" && me && AdminView ? (
+              <AdminView key={me.id} run={run} account={me} />
+            ) : me && launcher && TravelerDreams ? (
+              <TravelerDreams
+                key={offline ? "offline" : "connected"}
+                launcher={launcher}
+                account={me}
+                onAccount={identify}
+                run={run}
+                lobby={page === 1}
+                visit={() => go(1)}
+              />
+            ) : null}
+          </Suspense>
+        </main>
+      </div>
+    );
+  };
   return (
     <FluentProvider
-      theme={night ? { ...webDarkTheme, ...theme.night } : { ...webLightTheme, ...theme.day }}
+      theme={night ? darkTheme : lightTheme}
       data-ddh=""
       data-tone={night ? "night" : "day"}
       data-type={sim?.get("density") || (touch ? "touch" : "compact")}
@@ -639,132 +543,45 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
                 }}
               />
             ) : native ? (
-              <NativeEntry onChange={identify} />
+              <Suspense fallback={<Spinner label="正在加载连接面板" />}>
+                <NativeEntry onChange={identify} />
+              </Suspense>
             ) : (
               <>
                 <Auth onChange={identify} />
                 <Accounts />
               </>
             )}
-            {seen && product === "admin" && native && <TransferPanel offline />}
+            {seen && product === "admin" && native && TransferPanel && (
+              <Suspense fallback={null}>
+                <TransferPanel offline />
+              </Suspense>
+            )}
             {seen && appearance}
           </div>
         </main>
+      ) : product === "traveler" && TravelerWorkspace ? (
+        <Suspense fallback={<Spinner label="正在准备旅者空间" />}>
+          <TravelerWorkspace
+            key={scopeOf(me)}
+            me={me}
+            launch={launch}
+            accounts={() => go(button.length - 1)}
+            layout={layout}
+            width={width}
+            height={height}
+            insets={sim?.get("insets") === "notch"}
+            simulation={sim?.get("mode") ?? ""}
+          >
+            {(launcher, paneWidth) => renderShell(launcher, paneWidth)}
+          </TravelerWorkspace>
+        </Suspense>
       ) : (
-        <Workspace
-          key={scopeOf(me)}
-          me={me}
-          launch={launch}
-          accounts={() => go(button.length - 1)}
-          layout={layout}
-          width={width}
-          height={height}
-          insets={sim?.get("insets") === "notch"}
-          simulation={sim?.get("mode") ?? ""}
-        >
-          {(launcher) => (
-            <div className={`shell ${small ? "mini" : ""}`}>
-              <nav aria-label="主导航" className="rail">
-                <button
-                  className="mark"
-                  type="button"
-                  aria-label="星轨云鲸，收放侧栏"
-                  aria-expanded={!small}
-                  onClick={() => shrink(!mini)}
-                >
-                  <img src={logo} alt="" />
-                  <span>{title}</span>
-                </button>
-                {button.map((v, i) => (
-                  <button
-                    type="button"
-                    key={v}
-                    aria-label={v}
-                    title={v}
-                    aria-current={page === i ? "page" : undefined}
-                    onClick={() => {
-                      set("");
-                      go(i);
-                    }}
-                  >
-                    {icons[i]}
-                    <span>{v}</span>
-                  </button>
-                ))}
-              </nav>
-              <main key={page} className="content">
-                <header>
-                  <h1>{button[page]}</h1>
-                </header>
-                {offline && (
-                  <div className="row">
-                    <output>酒店暂时离线，仅显示已下载的梦境。</output>
-                    <Button onClick={reconnect} disabled={reconnecting}>
-                      {reconnecting ? "正在连接" : "重新连接"}
-                    </Button>
-                  </div>
-                )}
-                {msg && <p role="alert">{msg}</p>}
-                {product === "admin" && "setupOnly" in me && me.setupOnly === true ? (
-                  <section className="stack">
-                    <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
-                    <LegalEditor />
-                    <Button
-                      onClick={() =>
-                        run(async () => {
-                          await post("logout");
-                          accountSignedOut();
-                          go(0);
-                          identify(null);
-                        })
-                      }
-                    >
-                      退出登录
-                    </Button>
-                  </section>
-                ) : page === button.length - 1 ? (
-                  <Settings
-                    prepared={prepared}
-                    run={run}
-                    account={me}
-                    appearance={appearance}
-                    logout={() =>
-                      run(async () => {
-                        await post("logout");
-                        accountSignedOut();
-                        go(0);
-                        identify(null);
-                      })
-                    }
-                  />
-                ) : product === "studio" ? (
-                  <>
-                    {page === 0 && <DelegatedRecovery run={run} />}
-                    <Creator
-                      key={JSON.stringify([me.instance, me.id, me.context])}
-                      hotel={me.instance}
-                      debug={page === 1}
-                      run={run}
-                      history={(dream) => <History key={dream} dream={dream} run={run} />}
-                    />
-                  </>
-                ) : product === "admin" ? (
-                  <Admin key={me.id} run={run} account={me} />
-                ) : (
-                  <Dreams
-                    key={offline ? "offline" : "connected"}
-                    launcher={launcher}
-                    account={me}
-                    onAccount={identify}
-                    run={run}
-                    lobby={page === 1}
-                    visit={() => go(1)}
-                  />
-                )}
-              </main>
-            </div>
-          )}
-        </Workspace>
+        <div className="desk">
+          <div className="hotelPane" data-width="auto">
+            {renderShell()}
+          </div>
+        </div>
       )}
     </FluentProvider>
   );

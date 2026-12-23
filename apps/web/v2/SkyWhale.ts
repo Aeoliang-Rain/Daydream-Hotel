@@ -1,5 +1,5 @@
 import * as T from "three";
-import { batch, ell, jewel, line, material, part, point, tau } from "./SkyKit";
+import { batch, ell, jewel, line, material, part, point, setMaterial, tau } from "./SkyKit";
 
 const { sin, cos } = Math;
 // The head section stays rigid. Four successive joints blend from the midsection
@@ -155,7 +155,7 @@ export function whale(scene: T.Scene, night: boolean, lite: boolean) {
   }
   const crest = ell(details, skin, -0.65, 0.69, 0, 0.46, 0.26, 0.1);
   crest.rotation.z = -0.55;
-  batch(details);
+  batch(details, false);
   const band = new T.Group();
   root.add(band);
   band.position.x = -0.61;
@@ -204,5 +204,10 @@ export function whale(scene: T.Scene, night: boolean, lite: boolean) {
     }
     track.instanceMatrix.needsUpdate = true;
   }
-  return swim;
+  function theme(next: boolean) {
+    setMaterial(skin, next ? 0x7399fa : 0x3b5fc8, next ? 0.23 : 0.04);
+    setMaterial(belly, next ? 0xd7eaff : 0xfff1d3, 0.24);
+    setMaterial(gold, 0xffbd53, next ? 1.15 : 0.46);
+  }
+  return { swim, theme };
 }

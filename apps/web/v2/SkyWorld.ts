@@ -1,6 +1,6 @@
 import * as T from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
-import { batch, box, ell, jewel, line, material, part, point, tau } from "./SkyKit";
+import { batch, box, ell, jewel, line, material, part, point, setMaterial, tau } from "./SkyKit";
 const { sin, cos } = Math;
 const paint = (night: boolean) => ({
   cream: material(night ? 0x54558d : 0xffe8bb, night ? 0.08 : 0),
@@ -8,10 +8,21 @@ const paint = (night: boolean) => ({
   edge: material(night ? 0x9773a3 : 0xce8441, 0.09, 0.35),
   glass: material(night ? 0x243c85 : 0x6894c6, 0.18),
   light: material(night ? 0xffad4d : 0xffcb62, night ? 1.48 : 0.22),
+  carWindow: material(night ? 0xffad4d : 0x6894c6, night ? 1.48 : 0.18),
   dark: material(night ? 0x172145 : 0x304168, 0.035),
   lacquer: material(night ? 0x902644 : 0xb43e39, 0.09),
 });
 type Paint = ReturnType<typeof paint>;
+function applyPaint(p: Paint, night: boolean) {
+  setMaterial(p.cream, night ? 0x54558d : 0xffe8bb, night ? 0.08 : 0);
+  setMaterial(p.blue, night ? 0x202f6b : 0x355984, 0.05);
+  setMaterial(p.edge, night ? 0x9773a3 : 0xce8441, 0.09);
+  setMaterial(p.glass, night ? 0x243c85 : 0x6894c6, 0.18);
+  setMaterial(p.light, night ? 0xffad4d : 0xffcb62, night ? 1.48 : 0.22);
+  setMaterial(p.carWindow, night ? 0xffad4d : 0x6894c6, night ? 1.48 : 0.18);
+  setMaterial(p.dark, night ? 0x172145 : 0x304168, 0.035);
+  setMaterial(p.lacquer, night ? 0x902644 : 0xb43e39, 0.09);
+}
 function hotel(scene: T.Scene, p: Paint, lite: boolean) {
   const g = new T.Group();
   g.position.set(0, -3, -4.2);
@@ -204,7 +215,7 @@ function viaduct(scene: T.Scene, p: Paint, lite: boolean) {
   batch(g);
   return rail;
 }
-function train(scene: T.Scene, p: Paint, rail: T.CatmullRomCurve3, night: boolean, lite: boolean) {
+function train(scene: T.Scene, p: Paint, rail: T.CatmullRomCurve3, lite: boolean) {
   const wheels: T.Group[] = [];
   const body = new RoundedBoxGeometry(2.88, 1.052, 1.04, lite ? 1 : 2, 0.14);
   const wheel = new T.CylinderGeometry(0.234, 0.234, 0.1, 12);
@@ -235,7 +246,7 @@ function train(scene: T.Scene, p: Paint, rail: T.CatmullRomCurve3, night: boolea
       for (const sign of [-1, 1]) {
         box(g, p.cream, 2.79, 0.53, 0.04, 0, 1.02, 0.516 * sign);
         for (let j = -2; j <= 2; j++)
-          box(g, night ? p.light : p.glass, 0.384, 0.406, 0.025, j * 0.524, 1.012, 0.54 * sign);
+          box(g, p.carWindow, 0.384, 0.406, 0.025, j * 0.524, 1.012, 0.54 * sign);
         box(g, p.edge, 2.76, 0.08, 0.02, 0, 0.6, 0.523 * sign);
       }
     }
@@ -267,6 +278,8 @@ function train(scene: T.Scene, p: Paint, rail: T.CatmullRomCurve3, night: boolea
   steam.frustumCulled = false;
   scene.add(steam);
   const marker = new T.Object3D();
+  const front = new T.Vector3();
+  const back = new T.Vector3();
   const length = rail.getLength();
   const phase = (a: number) =>
     0.24 + (2 * a) / tau + 0.044 * sin(2 * a) - 0.084 * sin(a) - 0.135 * (1 - cos(a));
@@ -276,11 +289,11 @@ function train(scene: T.Scene, p: Paint, rail: T.CatmullRomCurve3, night: boolea
     for (const wheel of wheels) wheel.rotation.z = (-tau * 146 * lead) / 2;
     cars.forEach((c, i) => {
       const u = knot(lead - (i * 3.08) / length);
-      const front = rail.getPointAt(knot(u + 0.99 / length));
-      const back = rail.getPointAt(knot(u - 0.99 / length));
+      rail.getPointAt(knot(u + 0.99 / length), front);
+      rail.getPointAt(knot(u - 0.99 / length), back);
       c.position.lerpVectors(front, back, 0.5);
-      const v = front.sub(back).normalize();
-      c.rotation.set(0, -Math.atan2(v.z, v.x), Math.asin(v.y), "YXZ");
+      front.sub(back).normalize();
+      c.rotation.set(0, -Math.atan2(front.z, front.x), Math.asin(front.y), "YXZ");
     });
     for (let i = 0; i < steam.count; i++) {
       const age = ((a * 20) / tau + i / steam.count) % 1;
@@ -344,19 +357,20 @@ function atmosphere(scene: T.Scene, night: boolean, lite: boolean) {
   scene.add(sun);
   const halo = new T.MeshBasicMaterial({ fog: false });
   halo.color.setHex(night ? 0xffebbe : 0xfffbd5);
-  if (night) {
-    const moon = new T.Shape();
-    moon.moveTo(0.43, 2.53);
-    moon.bezierCurveTo(-3.45, 2.36, -3.78, -2.96, 0.2, -2.48);
-    moon.quadraticCurveTo(1.64, -2.31, 2.25, -1.16);
-    moon.bezierCurveTo(-0.54, -2.05, -1.28, 1.81, 0.43, 2.53);
-    moon.closePath();
-    part(
-      sun,
-      new T.ExtrudeGeometry(moon, { depth: 0.11, curveSegments: 24, bevelEnabled: false }),
-      halo,
-    );
-  } else ell(sun, halo, 0, 0, 0, 2.94, 2.94, 2, 30);
+  const moon = new T.Shape();
+  moon.moveTo(0.43, 2.53);
+  moon.bezierCurveTo(-3.45, 2.36, -3.78, -2.96, 0.2, -2.48);
+  moon.quadraticCurveTo(1.64, -2.31, 2.25, -1.16);
+  moon.bezierCurveTo(-0.54, -2.05, -1.28, 1.81, 0.43, 2.53);
+  moon.closePath();
+  const moonMesh = part(
+    sun,
+    new T.ExtrudeGeometry(moon, { depth: 0.11, curveSegments: 24, bevelEnabled: false }),
+    halo,
+  );
+  const sunMesh = ell(sun, halo, 0, 0, 0, 2.94, 2.94, 2, 30);
+  moonMesh.visible = night;
+  sunMesh.visible = !night;
   const shine = halo.clone();
   shine.transparent = true;
   shine.opacity = night ? 0.087 : 0.18;
@@ -370,7 +384,7 @@ function atmosphere(scene: T.Scene, night: boolean, lite: boolean) {
       rand() * 0.2 + 0.07,
     );
   }
-  batch(flashes);
+  batch(flashes, false);
   const arcs = new T.Group();
   scene.add(arcs);
   for (let i = 0; i < 3; i++) {
@@ -383,23 +397,45 @@ function atmosphere(scene: T.Scene, night: boolean, lite: boolean) {
     ];
     line(arcs, shine, curved, i === 0 ? 0.057 : 0.026, 40);
   }
-  return (a: number) => {
-    layers.forEach((g, i) => {
-      g.position.set(1.74 * sin(a + i), 0.14 * sin(2 * a + 3 * i), 0.37 * cos(a + i));
-    });
-    points.rotation.y = 0.26 * sin(a);
-    arcs.rotation.z = 0.079 * cos(a);
+  return {
+    animate(a: number) {
+      layers.forEach((g, i) => {
+        g.position.set(1.74 * sin(a + i), 0.14 * sin(2 * a + 3 * i), 0.37 * cos(a + i));
+      });
+      points.rotation.y = 0.26 * sin(a);
+      arcs.rotation.z = 0.079 * cos(a);
+    },
+    theme(next: boolean) {
+      setMaterial(cloud, next ? 0x6365a2 : 0xc8d5ed, next ? 0.048 : 0.15);
+      points.material.size = next ? 0.076 : 0.068;
+      points.material.color.setHex(next ? 0xffe4af : 0xffffff);
+      halo.color.setHex(next ? 0xffebbe : 0xfffbd5);
+      shine.color.setHex(next ? 0xffebbe : 0xfffbd5);
+      shine.opacity = next ? 0.087 : 0.18;
+      moonMesh.visible = next;
+      sunMesh.visible = !next;
+    },
   };
 }
 export function world(scene: T.Scene, night: boolean, lite: boolean) {
+  let isNight = night;
   const p = paint(night);
   const clouds = atmosphere(scene, night, lite);
   hotel(scene, p, lite);
   const rail = viaduct(scene, p, lite);
-  const ride = train(scene, p, rail, night, lite);
-  return (a: number) => {
-    p.light.emissiveIntensity = (night ? 1.34 : 0.22) + 0.12 * sin(3 * a);
-    clouds(a);
-    ride(a);
+  const ride = train(scene, p, rail, lite);
+  return {
+    animate(a: number) {
+      const glow = (isNight ? 1.34 : 0.22) + 0.12 * sin(3 * a);
+      p.light.emissiveIntensity = glow;
+      if (isNight) p.carWindow.emissiveIntensity = glow;
+      clouds.animate(a);
+      ride(a);
+    },
+    theme(next: boolean) {
+      isNight = next;
+      applyPaint(p, next);
+      clouds.theme(next);
+    },
   };
 }

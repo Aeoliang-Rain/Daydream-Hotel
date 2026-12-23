@@ -14,6 +14,11 @@ export function material(tint: number, glow = 0, metal = 0.12) {
   paint.color.setHex(tint);
   return paint;
 }
+export function setMaterial(paint: T.MeshStandardMaterial, tint: number, glow = 0) {
+  paint.color.setHex(tint);
+  paint.emissive.setHex(tint);
+  paint.emissiveIntensity = glow;
+}
 export function part(g: T.Object3D, geo: T.BufferGeometry, paint: T.Material, x = 0, y = 0, z = 0) {
   const mesh = new T.Mesh(geo, paint);
   mesh.position.set(x, y, z);
@@ -58,7 +63,7 @@ export function line(g: T.Object3D, m: T.Material, knots: T.Vector3[], r: number
   return part(g, new T.TubeGeometry(new T.CatmullRomCurve3(knots), steps, r, 5), m);
 }
 // Bake only rigid, direct children. Independent moving joints, wheels and cars stay intact.
-export function batch(g: T.Group) {
+export function batch(g: T.Group, shadows = true) {
   const batches = new Map<T.Material, T.BufferGeometry[]>();
   for (const child of [...g.children]) {
     if (
@@ -79,8 +84,8 @@ export function batch(g: T.Group) {
   for (const [paint, geos] of batches) {
     const combined = mergeGeometries(geos);
     const mesh = part(g, combined, paint);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    mesh.castShadow = shadows;
+    mesh.receiveShadow = shadows;
     for (const geo of geos) geo.dispose();
   }
   return g;
