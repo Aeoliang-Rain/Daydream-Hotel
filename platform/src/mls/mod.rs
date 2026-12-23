@@ -8,11 +8,15 @@
 //!    device discards its staged commit, replays the winning commits, and retries.
 //! 3. Welcome delivery to newly added devices and device revocation hygiene.
 //! 4. Server-side envelope wrapping & rotation of per-privacy-object auto-sync keys.
-use crate::{Fault, Res, digest};
+use crate::{Fault, Res, digest, now};
 use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
-use daydream_device::sync_cipher::{
-    SyncObjectKey, WrappedSyncKey, unwrap_sync_key_at_rest, wrap_sync_key_at_rest,
+use daydream_device::{
+    mls::MlsMemberIdentity,
+    sync_cipher::{
+        SyncObjectKey, WrappedSyncKey, unwrap_sync_key_at_rest, wrap_sync_key_at_rest,
+    },
 };
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
@@ -22,6 +26,11 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 use std::collections::HashSet;
 
 const MAX_SAFE_EPOCH: i64 = 9_007_199_254_740_991;
+const MAX_ACTIVE_KP_PER_DREAM: i64 = 128;
+const MAX_ACTIVE_KP_PER_DEVICE: i64 = 512;
+const MAX_GROUPS_PER_OWNER_DREAM: i64 = 128;
+const MAX_ACTIVE_MEMBERS_PER_GROUP: i64 = 256;
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) struct MlsAccess<'a> {
     pub uid: Uuid,
@@ -31,6 +40,286 @@ pub(crate) struct MlsAccess<'a> {
     pub read: bool,
     pub send: bool,
     pub authorized_members: &'a HashSet<Uuid>,
+}
+
+struct Wire<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+impl<'a> Wire<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn is_empty(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+    fn exact(&mut self, n: usize) -> Res<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or(BAD_MLS)?;
+        if end > self.buf.len() {
+            return Err(BAD_MLS);
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Res<u8> {
+        Ok(self.exact(1)?[0])
+    }
+    fn u16(&mut self) -> Res<u16> {
+        let b = self.exact(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u64(&mut self) -> Res<u64> {
+        let b = self.exact(8)?;
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn varint(&mut self) -> Res<usize> {
+        let b0 = self.u8()?;
+        match b0 >> 6 {
+            0 => Ok((b0 & 0x3f) as usize),
+            1 => {
+                let b1 = self.u8()?;
+                let v = (((b0 & 0x3f) as u16) << 8) | (b1 as u16);
+                if v < 64 {
+                    return Err(BAD_MLS);
+                }
+                Ok(v as usize)
+            }
+            2 => {
+                let rest = self.exact(3)?;
+                let v = (((b0 & 0x3f) as u32) << 24)
+                    | ((rest[0] as u32) << 16)
+                    | ((rest[1] as u32) << 8)
+                    | (rest[2] as u32);
+                if v < 16384 {
+                    return Err(BAD_MLS);
+                }
+                Ok(v as usize)
+            }
+            // RFC 9420 §2.1.2 forbids two-bit prefix 11 in MLS variable-length vectors.
+            _ => Err(BAD_MLS),
+        }
+    }
+    fn vec(&mut self) -> Res<&'a [u8]> {
+        let len = self.varint()?;
+        self.exact(len)
+    }
+}
+
+fn push_varint(n: usize, out: &mut Vec<u8>) -> Res<()> {
+    if n < 64 {
+        out.push(n as u8);
+    } else if n < 16384 {
+        out.push(0x40 | ((n >> 8) as u8));
+        out.push((n & 0xff) as u8);
+    } else if n <= 0x3fff_ffff {
+        out.push(0x80 | ((n >> 24) as u8));
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    } else {
+        return Err(BAD_MLS);
+    }
+    Ok(())
+}
+
+fn verify_mls_sig(pub_key: &[u8], label: &[u8], content: &[u8], sig: &[u8]) -> Res<()> {
+    if pub_key.len() != 32 || sig.len() != 64 {
+        return Err(BAD_MLS);
+    }
+    let mut msg = Vec::with_capacity(label.len() + content.len() + 8);
+    push_varint(label.len(), &mut msg)?;
+    msg.extend_from_slice(label);
+    push_varint(content.len(), &mut msg)?;
+    msg.extend_from_slice(content);
+    UnparsedPublicKey::new(&ED25519, pub_key)
+        .verify(&msg, sig)
+        .map_err(|_| BAD_MLS)
+}
+
+fn check_u16_list(bytes: &[u8], required: Option<u16>) -> Res<()> {
+    if bytes.len() % 2 != 0 {
+        return Err(BAD_MLS);
+    }
+    let mut found = required.is_none();
+    for chunk in bytes.chunks_exact(2) {
+        let val = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if required == Some(val) {
+            found = true;
+        }
+    }
+    if !found {
+        return Err(BAD_MLS);
+    }
+    Ok(())
+}
+
+fn check_extensions(bytes: &[u8]) -> Res<()> {
+    let mut w = Wire::new(bytes);
+    while !w.is_empty() {
+        let _ext_type = w.u16()?;
+        let _ext_data = w.vec()?;
+    }
+    Ok(())
+}
+
+/// Validates RFC 9420 MLSMessage(KeyPackage) wire structure, BasicCredential binding,
+/// Lifetime validity, and both Ed25519 signatures (LeafNodeTBS and KeyPackageTBS).
+pub(crate) fn validate_key_package(
+    bytes: &[u8],
+    instance_id: Uuid,
+    traveler_id: Uuid,
+    device_id: Uuid,
+    now_sec: u64,
+) -> Res<()> {
+    let mut w = Wire::new(bytes);
+    if w.u16()? != 1 || w.u16()? != 5 {
+        return Err(BAD_MLS);
+    }
+    let kp_tbs_start = w.pos;
+    if w.u16()? != 1 || w.u16()? != 1 {
+        return Err(BAD_MLS);
+    }
+    let init_key = w.vec()?;
+    if init_key.len() != 32 {
+        return Err(BAD_MLS);
+    }
+    let leaf_tbs_start = w.pos;
+    let enc_key = w.vec()?;
+    if enc_key.len() != 32 || enc_key == init_key {
+        return Err(BAD_MLS);
+    }
+    let sig_key = w.vec()?;
+    if sig_key.len() != 32 {
+        return Err(BAD_MLS);
+    }
+    if w.u16()? != 1 {
+        return Err(BAD_MLS);
+    }
+    let cred_bytes = w.vec()?;
+    let identity = MlsMemberIdentity::from_credential_bytes(cred_bytes).map_err(|_| BAD_MLS)?;
+    let canonical = identity.to_credential_bytes().map_err(|_| BAD_MLS)?;
+    if canonical != cred_bytes
+        || identity.instance_id != instance_id.to_string()
+        || identity.user_id != traveler_id.to_string()
+        || identity.device_id != device_id.to_string()
+    {
+        return Err(BAD_MLS);
+    }
+    check_u16_list(w.vec()?, Some(1))?; // versions
+    check_u16_list(w.vec()?, Some(1))?; // ciphersuites
+    check_u16_list(w.vec()?, None)?; // extensions
+    check_u16_list(w.vec()?, None)?; // proposals
+    check_u16_list(w.vec()?, Some(1))?; // credentials
+    // LeafNodeSource::key_package == 1
+    if w.u8()? != 1 {
+        return Err(BAD_MLS);
+    }
+    let not_before = w.u64()?;
+    let not_after = w.u64()?;
+    if not_before >= not_after
+        || not_before > now_sec.saturating_add(300)
+        || not_after <= now_sec
+    {
+        return Err(BAD_MLS);
+    }
+    check_extensions(w.vec()?)?;
+    let leaf_tbs_end = w.pos;
+    let leaf_sig = w.vec()?;
+    verify_mls_sig(
+        sig_key,
+        b"MLS 1.0 LeafNodeTBS",
+        &bytes[leaf_tbs_start..leaf_tbs_end],
+        leaf_sig,
+    )?;
+    check_extensions(w.vec()?)?;
+    let kp_tbs_end = w.pos;
+    let kp_sig = w.vec()?;
+    verify_mls_sig(
+        sig_key,
+        b"MLS 1.0 KeyPackageTBS",
+        &bytes[kp_tbs_start..kp_tbs_end],
+        kp_sig,
+    )?;
+    if !w.is_empty() {
+        return Err(BAD_MLS);
+    }
+    Ok(())
+}
+
+/// Validates RFC 9420 MLSMessage(PrivateMessage) for a Commit at `expected_epoch`.
+/// Accepts both 16-byte raw UUID and 36-byte canonical UTF-8 UUID group_id encodings.
+pub(crate) fn validate_commit_message(
+    bytes: &[u8],
+    group_id: Uuid,
+    expected_epoch: i64,
+) -> Res<()> {
+    let expected_u64 = u64::try_from(expected_epoch).map_err(|_| BAD_MLS)?;
+    let mut w = Wire::new(bytes);
+    if w.u16()? != 1 || w.u16()? != 2 {
+        return Err(BAD_MLS);
+    }
+    let gid = w.vec()?;
+    let gid_text = group_id.to_string();
+    if gid != group_id.as_bytes() && gid != gid_text.as_bytes() {
+        return Err(BAD_MLS);
+    }
+    if w.u64()? != expected_u64 {
+        return Err(BAD_MLS);
+    }
+    // ContentType::commit == 3
+    if w.u8()? != 3 {
+        return Err(BAD_MLS);
+    }
+    let aad = w.vec()?;
+    if aad.len() > 65536 {
+        return Err(BAD_MLS);
+    }
+    let sender_data = w.vec()?;
+    if sender_data.len() < 16 {
+        return Err(BAD_MLS);
+    }
+    let ciphertext = w.vec()?;
+    if ciphertext.len() < 16 {
+        return Err(BAD_MLS);
+    }
+    if !w.is_empty() {
+        return Err(BAD_MLS);
+    }
+    Ok(())
+}
+
+/// Validates RFC 9420 MLSMessage(Welcome) wire structure and recipient count.
+pub(crate) fn validate_welcome_message(bytes: &[u8], expected_recipients: usize) -> Res<()> {
+    let mut w = Wire::new(bytes);
+    if w.u16()? != 1 || w.u16()? != 3 {
+        return Err(BAD_MLS);
+    }
+    if w.u16()? != 1 {
+        return Err(BAD_MLS);
+    }
+    let secrets = w.vec()?;
+    let mut sw = Wire::new(secrets);
+    let mut count = 0usize;
+    while !sw.is_empty() {
+        let kp_ref = sw.vec()?;
+        let kem_out = sw.vec()?;
+        let ct = sw.vec()?;
+        if kp_ref.len() != 32 || kem_out.len() != 32 || ct.len() < 16 {
+            return Err(BAD_MLS);
+        }
+        count += 1;
+    }
+    if count != expected_recipients {
+        return Err(BAD_MLS);
+    }
+    let group_info = w.vec()?;
+    if group_info.len() < 16 || !w.is_empty() {
+        return Err(BAD_MLS);
+    }
+    Ok(())
 }
 
 fn checked_b64(value: &str, min: usize, max: usize) -> Res<Vec<u8>> {
@@ -84,28 +373,39 @@ async fn active_member(
     t: &Transaction<'_>,
     group: Uuid,
     access: &MlsAccess<'_>,
-) -> Res<i64> {
+    exclusive: bool,
+) -> Res<(i64, String)> {
     if !access.authorized_members.contains(&access.uid) {
         return Err(DENIED_MLS);
     }
 
+    let sql = if exclusive {
+        "SELECT m.joined_epoch, m.role
+         FROM mls_group_member m
+         JOIN device_identity d
+           ON d.id=m.device_id AND d.traveler_id=m.traveler_id
+         WHERE m.group_id=$1 AND m.device_id=$2
+           AND m.traveler_id=$3
+           AND m.removed_epoch IS NULL
+           AND d.state='trusted'
+         FOR SHARE OF m,d"
+    } else {
+        "SELECT m.joined_epoch, m.role
+         FROM mls_group_member m
+         JOIN device_identity d
+           ON d.id=m.device_id AND d.traveler_id=m.traveler_id
+         WHERE m.group_id=$1 AND m.device_id=$2
+           AND m.traveler_id=$3
+           AND m.removed_epoch IS NULL
+           AND d.state='trusted'"
+    };
+
     let row = t
-        .query_opt(
-            "SELECT m.joined_epoch
-             FROM mls_group_member m
-             JOIN device_identity d
-               ON d.id=m.device_id AND d.traveler_id=m.traveler_id
-             WHERE m.group_id=$1 AND m.device_id=$2
-               AND m.traveler_id=$3
-               AND m.removed_epoch IS NULL
-               AND d.state='trusted'
-             FOR SHARE OF m,d",
-            &[&group, &access.device, &access.uid],
-        )
+        .query_opt(sql, &[&group, &access.device, &access.uid])
         .await?
         .ok_or(DENIED_MLS)?;
 
-    Ok(row.get(0))
+    Ok((row.get(0), row.get(1)))
 }
 
 async fn lock_group(
@@ -113,19 +413,18 @@ async fn lock_group(
     group: Uuid,
     access: &MlsAccess<'_>,
     exclusive: bool,
-) -> Res<(i64, i64)> {
+) -> Res<(i64, i64, String, String)> {
     let (_, hotel_epoch) = current_instance(t).await?;
 
     let sql = if exclusive {
-        "SELECT epoch, data_epoch
+        "SELECT epoch, data_epoch, tree_hash
          FROM mls_group
          WHERE id=$1 AND dream_id=$2 AND ciphersuite=1
          FOR UPDATE"
     } else {
-        "SELECT epoch, data_epoch
+        "SELECT epoch, data_epoch, tree_hash
          FROM mls_group
-         WHERE id=$1 AND dream_id=$2 AND ciphersuite=1
-         FOR SHARE"
+         WHERE id=$1 AND dream_id=$2 AND ciphersuite=1"
     };
 
     let row = t
@@ -135,6 +434,7 @@ async fn lock_group(
 
     let current: i64 = row.get(0);
     let data_epoch: i64 = row.get(1);
+    let tree_hash: String = row.get(2);
 
     if data_epoch != hotel_epoch {
         return Err(Fault(409, "MLS_DATA_EPOCH_MISMATCH"));
@@ -142,9 +442,9 @@ async fn lock_group(
 
     valid_epoch(current)?;
 
-    let joined = active_member(t, group, access).await?;
+    let (joined, role) = active_member(t, group, access, exclusive).await?;
 
-    Ok((current, joined))
+    Ok((current, joined, role, tree_hash))
 }
 
 async fn lock_sync_object(
@@ -169,29 +469,76 @@ const BAD_MLS: Fault = Fault(400, "INVALID_MLS_REQUEST");
 const DENIED_MLS: Fault = Fault(403, "MLS_ACCESS_DENIED");
 const NO_KP: Fault = Fault(409, "MLS_KEY_PACKAGE_EXHAUSTED");
 
-pub fn sync_master_key() -> Res<[u8; 32]> {
-    let raw = std::env::var("HOTEL_SYNC_KEY")
-        .or_else(|_| std::env::var("HOTEL_VISIT_KEY"))
-        .map_err(|_| Fault(503, "SYNC_KEY_UNCONFIGURED"))?;
+fn decode_sync_key(raw: &str, visit_raw: Option<&str>) -> Res<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Fault(503, "SYNC_KEY_UNCONFIGURED"));
+    }
     let bytes = URL_SAFE_NO_PAD
-        .decode(raw.trim())
+        .decode(trimmed)
         .map_err(|_| Fault(503, "SYNC_KEY_INVALID"))?;
     if bytes.len() != 32 {
         return Err(Fault(503, "SYNC_KEY_INVALID"));
+    }
+    if let Some(visit) = visit_raw {
+        let vt = visit.trim();
+        if vt == trimmed
+            || URL_SAFE_NO_PAD
+                .decode(vt)
+                .is_ok_and(|vb| vb.as_slice() == bytes.as_slice())
+        {
+            return Err(Fault(503, "SYNC_KEY_INVALID"));
+        }
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
 }
 
+pub fn configured_sync_key() -> Res<Option<[u8; 32]>> {
+    let Ok(raw) = std::env::var("HOTEL_SYNC_KEY") else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let visit = std::env::var("HOTEL_VISIT_KEY").ok();
+    decode_sync_key(&raw, visit.as_deref()).map(Some)
+}
+
+pub fn sync_master_key() -> Res<[u8; 32]> {
+    let raw = std::env::var("HOTEL_SYNC_KEY").map_err(|_| Fault(503, "SYNC_KEY_UNCONFIGURED"))?;
+    let visit = std::env::var("HOTEL_VISIT_KEY").ok();
+    decode_sync_key(&raw, visit.as_deref())
+}
+
+pub async fn prune(t: &Transaction<'_>) -> Res<()> {
+    t.execute(
+        "DELETE FROM mls_key_package
+         WHERE expires_at <= clock_timestamp()
+            OR (consumed_at IS NOT NULL AND consumed_at <= clock_timestamp() - interval '1 day')",
+        &[],
+    )
+    .await?;
+    t.execute(
+        "DELETE FROM mls_welcome
+         WHERE (consumed_at IS NOT NULL AND consumed_at <= clock_timestamp() - interval '1 day')
+            OR (consumed_at IS NULL AND created_at <= clock_timestamp() - interval '30 days')",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
 fn valid_tree_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Uploads a batch (1..=32) of fresh RFC 9420 KeyPackages for a trusted device.
+/// Uploads a batch (1..=32) of fresh RFC 9420 KeyPackages for a trusted device scoped to one dream.
 pub async fn publish_key_packages(
     t: &Transaction<'_>,
     instance_id: Uuid,
+    dream_id: Uuid,
     traveler_id: Uuid,
     device_id: Uuid,
     packages_b64: &[String],
@@ -199,28 +546,55 @@ pub async fn publish_key_packages(
     if packages_b64.is_empty() || packages_b64.len() > 32 {
         return Err(BAD_MLS);
     }
+    let now_sec = now();
+    let mut parsed = Vec::with_capacity(packages_b64.len());
+    for b64 in packages_b64 {
+        let bytes = checked_b64(b64, 64, 65536)?;
+        validate_key_package(&bytes, instance_id, traveler_id, device_id, now_sec)?;
+        let d = digest(&bytes);
+        parsed.push((bytes, d));
+    }
     let trusted = t
         .query_opt(
-            "SELECT 1 FROM device_identity WHERE id=$1 AND traveler_id=$2 AND state='trusted' FOR SHARE",
+            "SELECT 1 FROM device_identity WHERE id=$1 AND traveler_id=$2 AND state='trusted' FOR UPDATE",
             &[&device_id, &traveler_id],
         )
         .await?;
     if trusted.is_none() {
         return Err(DENIED_MLS);
     }
+    let existing_dream: i64 = t
+        .query_one(
+            "SELECT count(*) FROM mls_key_package
+             WHERE device_id=$1 AND traveler_id=$2 AND instance_id=$3
+               AND dream_id=$4
+               AND consumed_at IS NULL AND expires_at>clock_timestamp()",
+            &[&device_id, &traveler_id, &instance_id, &dream_id],
+        )
+        .await?
+        .get(0);
+    let existing_total: i64 = t
+        .query_one(
+            "SELECT count(*) FROM mls_key_package
+             WHERE device_id=$1 AND traveler_id=$2 AND instance_id=$3
+               AND consumed_at IS NULL AND expires_at>clock_timestamp()",
+            &[&device_id, &traveler_id, &instance_id],
+        )
+        .await?
+        .get(0);
+    let batch = parsed.len() as i64;
+    if existing_dream + batch > MAX_ACTIVE_KP_PER_DREAM
+        || existing_total + batch > MAX_ACTIVE_KP_PER_DEVICE
+    {
+        return Err(Fault(429, "MLS_KEY_PACKAGE_LIMIT"));
+    }
     let mut inserted = 0usize;
-    for b64 in packages_b64 {
-        let bytes = checked_b64(b64, 64, 65536)?;
-        // MLS 1.0, WireFormat::KeyPackage, MLS 1.0, Suite 1.
-        if !bytes.starts_with(&[0, 1, 0, 5, 0, 1, 0, 1]) {
-            return Err(BAD_MLS);
-        }
-        let d = digest(&bytes);
+    for (bytes, d) in parsed {
         let n = t
             .execute(
-                "INSERT INTO mls_key_package(instance_id,traveler_id,device_id,ciphersuite,package_bytes,digest)
-                 VALUES($1,$2,$3,1,$4,$5) ON CONFLICT(digest) DO NOTHING",
-                &[&instance_id, &traveler_id, &device_id, &bytes, &d],
+                "INSERT INTO mls_key_package(instance_id,traveler_id,device_id,dream_id,ciphersuite,package_bytes,digest)
+                 VALUES($1,$2,$3,$4,1,$5,$6) ON CONFLICT(digest) DO NOTHING",
+                &[&instance_id, &traveler_id, &device_id, &dream_id, &bytes, &d],
             )
             .await?;
         inserted += n as usize;
@@ -229,8 +603,9 @@ pub async fn publish_key_packages(
         .query_one(
             "SELECT count(*) FROM mls_key_package
              WHERE device_id=$1 AND traveler_id=$2 AND instance_id=$3
+               AND dream_id=$4
                AND consumed_at IS NULL AND expires_at>clock_timestamp()",
-            &[&device_id, &traveler_id, &instance_id],
+            &[&device_id, &traveler_id, &instance_id, &dream_id],
         )
         .await?
         .get(0);
@@ -256,10 +631,19 @@ pub(crate) async fn claim_key_package(
         .ok_or(DENIED_MLS)?
         .get::<_, Uuid>(0);
 
-    if !access.authorized_members.contains(&access.uid)
-        || !access.authorized_members.contains(&owner)
-    {
+    if !access.authorized_members.contains(&access.uid) {
         return Err(DENIED_MLS);
+    }
+    if owner != access.uid {
+        let owner_member = t
+            .query_opt(
+                "SELECT 1 FROM app_member WHERE dream=$1 AND account=$2",
+                &[&access.app, &owner],
+            )
+            .await?;
+        if owner_member.is_none() {
+            return Err(DENIED_MLS);
+        }
     }
 
     let row = t
@@ -270,10 +654,11 @@ pub(crate) async fn claim_key_package(
                 WHERE kp.device_id=$1
                   AND kp.traveler_id=$2
                   AND kp.instance_id=$3
+                  AND (kp.dream_id=$4 OR kp.dream_id IS NULL)
                   AND kp.ciphersuite=1
                   AND kp.consumed_at IS NULL
                   AND kp.expires_at > clock_timestamp()
-                ORDER BY kp.created_at, kp.id
+                ORDER BY (kp.dream_id IS NULL), kp.created_at, kp.id
                 LIMIT 1
                 FOR UPDATE OF kp SKIP LOCKED
              )
@@ -283,7 +668,7 @@ pub(crate) async fn claim_key_package(
              WHERE kp.id=picked.id AND kp.consumed_at IS NULL
              RETURNING kp.id,kp.device_id,kp.traveler_id,
                        kp.ciphersuite,kp.package_bytes,kp.digest",
-            &[&target_device, &owner, &instance],
+            &[&target_device, &owner, &instance, &access.app],
         )
         .await?
         .ok_or(NO_KP)?;
@@ -292,7 +677,7 @@ pub(crate) async fn claim_key_package(
     let recorded_digest: String = row.get(5);
 
     if digest(&bytes) != recorded_digest
-        || !bytes.starts_with(&[0, 1, 0, 5, 0, 1, 0, 1])
+        || validate_key_package(&bytes, instance, owner, target_device, now()).is_err()
     {
         return Err(Fault(500, "MLS_KEY_PACKAGE_CORRUPT"));
     }
@@ -328,16 +713,38 @@ pub async fn create_group(
     if trusted.is_none() {
         return Err(DENIED_MLS);
     }
+    t.query_one(
+        "SELECT pg_advisory_xact_lock(
+            hashtextextended('daydream.mls-group-cap.v1:' || $1::uuid::text || ':' || $2::uuid::text, 0)
+         )",
+        &[&dream_id, &owner_id],
+    )
+    .await?;
+    let owned: i64 = t
+        .query_one(
+            "SELECT count(*) FROM mls_group WHERE dream_id=$1 AND owner_id=$2",
+            &[&dream_id, &owner_id],
+        )
+        .await?
+        .get(0);
+    if owned >= MAX_GROUPS_PER_OWNER_DREAM {
+        return Err(Fault(429, "MLS_GROUP_LIMIT"));
+    }
     let data_epoch: i64 = t
         .query_one("SELECT epoch FROM hotel_instance FOR SHARE", &[])
         .await?
         .get(0);
-    t.execute(
-        "INSERT INTO mls_group(id,dream_id,owner_id,ciphersuite,epoch,tree_hash,data_epoch)
-         VALUES($1,$2,$3,1,0,$4,$5)",
-        &[&group_id, &dream_id, &owner_id, &tree_hash, &data_epoch],
-    )
-    .await?;
+    let inserted = t
+        .execute(
+            "INSERT INTO mls_group(id,dream_id,owner_id,ciphersuite,epoch,tree_hash,data_epoch)
+             VALUES($1,$2,$3,1,0,$4,$5)
+             ON CONFLICT(id) DO NOTHING",
+            &[&group_id, &dream_id, &owner_id, &tree_hash, &data_epoch],
+        )
+        .await?;
+    if inserted != 1 {
+        return Err(Fault(409, "MLS_GROUP_EXISTS"));
+    }
     t.execute(
         "INSERT INTO mls_group_member(group_id,traveler_id,device_id,role,history_mode,joined_epoch)
          VALUES($1,$2,$3,'owner','approved_history',0)",
@@ -361,6 +768,7 @@ pub enum CommitArbitration {
     EpochConflict {
         current_epoch: i64,
         missing_commits: Vec<Value>,
+        has_more: bool,
     },
 }
 
@@ -390,19 +798,14 @@ pub(crate) async fn submit_commit(
     }
 
     let commit_bytes = checked_b64(commit_b64, 32, 262144)?;
-
-    if !commit_bytes.starts_with(&[0, 1, 0, 2]) {
-        return Err(BAD_MLS);
-    }
+    validate_commit_message(&commit_bytes, group_id, expected_epoch)?;
 
     let welcome = welcome_b64
         .map(|value| checked_b64(value, 64, 262144))
         .transpose()?;
 
-    if welcome.as_ref().is_some_and(|bytes| {
-        !bytes.starts_with(&[0, 1, 0, 3, 0, 1])
-    }) {
-        return Err(BAD_MLS);
+    if let Some(bytes) = welcome.as_ref() {
+        validate_welcome_message(bytes, added_devices.len())?;
     }
 
     let mut removed = HashSet::new();
@@ -430,7 +833,7 @@ pub(crate) async fn submit_commit(
 
     // Lock ordering is identical for every submission.
     // First lock the hotel epoch and group, then inspect membership.
-    let (current_epoch, joined_epoch) =
+    let (current_epoch, joined_epoch, actor_role, _) =
         lock_group(t, group_id, access, true).await?;
 
     if current_epoch != expected_epoch {
@@ -438,7 +841,7 @@ pub(crate) async fn submit_commit(
             return Err(DENIED_MLS);
         }
 
-        let missing_commits = commit_page(
+        let (missing_commits, has_more) = commit_page(
             t,
             group_id,
             expected_epoch.max(joined_epoch),
@@ -448,13 +851,34 @@ pub(crate) async fn submit_commit(
         return Ok(CommitArbitration::EpochConflict {
             current_epoch,
             missing_commits,
+            has_more,
         });
+    }
+
+    let is_privileged = matches!(actor_role.as_str(), "owner" | "admin");
+    for &(uid, _, _) in added_devices {
+        if uid != access.uid && !is_privileged {
+            return Err(DENIED_MLS);
+        }
     }
 
     let next_epoch = current_epoch
         .checked_add(1)
         .filter(|n| *n <= MAX_SAFE_EPOCH)
         .ok_or(Fault(409, "MLS_EPOCH_OVERFLOW"))?;
+
+    if !added_devices.is_empty() {
+        let active_count: i64 = t
+            .query_one(
+                "SELECT count(*) FROM mls_group_member WHERE group_id=$1 AND removed_epoch IS NULL",
+                &[&group_id],
+            )
+            .await?
+            .get(0);
+        if active_count + added_devices.len() as i64 > MAX_ACTIVE_MEMBERS_PER_GROUP {
+            return Err(Fault(429, "MLS_MEMBER_LIMIT"));
+        }
+    }
 
     for &(uid, device, _) in added_devices {
         trusted_device(t, uid, device).await?;
@@ -479,14 +903,31 @@ pub(crate) async fn submit_commit(
     }
 
     for device in removed_devices {
-        t.query_opt(
-            "SELECT 1 FROM mls_group_member
-             WHERE group_id=$1 AND device_id=$2 AND removed_epoch IS NULL
-             FOR UPDATE",
-            &[&group_id, device],
-        )
-        .await?
-        .ok_or(BAD_MLS)?;
+        let target = t
+            .query_opt(
+                "SELECT m.role, m.traveler_id, d.state
+                 FROM mls_group_member m
+                 JOIN device_identity d
+                   ON d.id = m.device_id AND d.traveler_id = m.traveler_id
+                 WHERE m.group_id=$1 AND m.device_id=$2 AND m.removed_epoch IS NULL
+                 FOR UPDATE OF m",
+                &[&group_id, device],
+            )
+            .await?
+            .ok_or(BAD_MLS)?;
+        let target_role: String = target.get(0);
+        let target_traveler: Uuid = target.get(1);
+        let target_state: String = target.get(2);
+        // Any active member may evict a revoked device to restore PCS; removing
+        // a trusted device enforces role hierarchy (never let non-owner evict owner).
+        if target_state != "revoked" {
+            if target_role == "owner"
+                || (target_role == "admin" && actor_role != "owner")
+                || (target_traveler != access.uid && !is_privileged)
+            {
+                return Err(DENIED_MLS);
+            }
+        }
     }
 
     t.execute(
@@ -579,35 +1020,62 @@ pub(crate) async fn submit_commit(
     })
 }
 
+async fn group_revoked_devices(t: &Transaction<'_>, group_id: Uuid) -> Res<Vec<Uuid>> {
+    let rows = t
+        .query(
+            "SELECT m.device_id
+             FROM mls_group_member m
+             JOIN device_identity d
+               ON d.id = m.device_id AND d.traveler_id = m.traveler_id
+             WHERE m.group_id=$1
+               AND m.removed_epoch IS NULL
+               AND d.state='revoked'
+             ORDER BY m.device_id",
+            &[&group_id],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
 async fn commit_page(
     t: &Transaction<'_>,
     group_id: Uuid,
     after_epoch: i64,
-) -> Res<Vec<Value>> {
+) -> Res<(Vec<Value>, bool)> {
     let rows = t
         .query(
             "SELECT epoch,actor_device,commit_bytes,tree_hash
              FROM mls_commit_log
              WHERE group_id=$1 AND epoch>$2
              ORDER BY epoch ASC
-             LIMIT 128",
+             LIMIT 129",
             &[&group_id, &after_epoch],
         )
         .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let bytes: Vec<u8> = row.get(2);
-
-            json!({
-                "epoch": row.get::<_, i64>(0),
-                "actorDevice": row.get::<_, Uuid>(1),
-                "commitB64": STANDARD.encode(&bytes),
-                "treeHash": row.get::<_, String>(3),
-            })
-        })
-        .collect())
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut has_more = false;
+    for row in rows {
+        if out.len() >= 128 {
+            has_more = true;
+            break;
+        }
+        let bytes: Vec<u8> = row.get(2);
+        let item_bytes = bytes.len().div_ceil(3) * 4 + 256;
+        if !out.is_empty() && used_bytes + item_bytes > MAX_PAGE_BYTES {
+            has_more = true;
+            break;
+        }
+        used_bytes += item_bytes;
+        out.push(json!({
+            "epoch": row.get::<_, i64>(0),
+            "actorDevice": row.get::<_, Uuid>(1),
+            "commitB64": STANDARD.encode(&bytes),
+            "treeHash": row.get::<_, String>(3),
+        }));
+    }
+    Ok((out, has_more))
 }
 
 pub(crate) async fn fetch_commits(
@@ -615,18 +1083,35 @@ pub(crate) async fn fetch_commits(
     access: &MlsAccess<'_>,
     group_id: Uuid,
     after_epoch: i64,
-) -> Res<Vec<Value>> {
+) -> Res<(Vec<Value>, bool, Vec<Uuid>)> {
     valid_epoch(after_epoch)?;
 
-    let (_, joined_epoch) = lock_group(t, group_id, access, false).await?;
+    let (_, joined_epoch, _, _) = lock_group(t, group_id, access, false).await?;
 
-    commit_page(t, group_id, after_epoch.max(joined_epoch)).await
+    let (commits, has_more) = commit_page(t, group_id, after_epoch.max(joined_epoch)).await?;
+    let revoked = group_revoked_devices(t, group_id).await?;
+    Ok((commits, has_more, revoked))
+}
+
+pub(crate) async fn group_status(
+    t: &Transaction<'_>,
+    access: &MlsAccess<'_>,
+    group_id: Uuid,
+) -> Res<Value> {
+    let (epoch, _, _, tree_hash) = lock_group(t, group_id, access, false).await?;
+    let revoked = group_revoked_devices(t, group_id).await?;
+    Ok(json!({
+        "groupId": group_id,
+        "epoch": epoch,
+        "treeHash": tree_hash,
+        "revokedDeviceIds": revoked,
+    }))
 }
 
 pub(crate) async fn fetch_welcomes(
     t: &Transaction<'_>,
     access: &MlsAccess<'_>,
-) -> Res<Vec<Value>> {
+) -> Res<(Vec<Value>, bool)> {
     let (_, data_epoch) = current_instance(t).await?;
 
     let rows = t
@@ -649,25 +1134,34 @@ pub(crate) async fn fetch_welcomes(
                AND w.consumed_at IS NULL
                AND d.state='trusted'
              ORDER BY w.created_at,w.id
-             LIMIT 64
-             FOR SHARE OF g,m,d,w",
+             LIMIT 65",
             &[&access.device, &access.uid, &access.app, &data_epoch],
         )
         .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let bytes: Vec<u8> = row.get(3);
-
-            json!({
-                "id": row.get::<_, Uuid>(0),
-                "groupId": row.get::<_, Uuid>(1),
-                "epoch": row.get::<_, i64>(2),
-                "welcomeB64": STANDARD.encode(&bytes),
-            })
-        })
-        .collect())
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut has_more = false;
+    for row in rows {
+        if out.len() >= 64 {
+            has_more = true;
+            break;
+        }
+        let bytes: Vec<u8> = row.get(3);
+        let item_bytes = bytes.len().div_ceil(3) * 4 + 256;
+        if !out.is_empty() && used_bytes + item_bytes > MAX_PAGE_BYTES {
+            has_more = true;
+            break;
+        }
+        used_bytes += item_bytes;
+        out.push(json!({
+            "id": row.get::<_, Uuid>(0),
+            "groupId": row.get::<_, Uuid>(1),
+            "epoch": row.get::<_, i64>(2),
+            "welcomeB64": STANDARD.encode(&bytes),
+        }));
+    }
+    Ok((out, has_more))
 }
 
 pub(crate) async fn ack_welcome(
@@ -685,7 +1179,7 @@ pub(crate) async fn ack_welcome(
         .ok_or(DENIED_MLS)?
         .get(0);
 
-    let (_, joined_epoch) = lock_group(t, group_id, access, false).await?;
+    let (_, joined_epoch, _, _) = lock_group(t, group_id, access, false).await?;
 
     let count = t
         .execute(
@@ -842,6 +1336,7 @@ pub(crate) fn is_mls_command(cmd: &str) -> bool {
             | "mlsFetchCommits"
             | "mlsFetchWelcomes"
             | "mlsAckWelcome"
+            | "mlsGroupStatus"
     )
 }
 
@@ -852,11 +1347,12 @@ pub(crate) enum MlsRpcOutcome {
 }
 
 fn rpc_uuid(body: &Value, name: &str) -> Res<Uuid> {
-    body.get(name)
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .filter(|id| !id.is_nil())
-        .ok_or(BAD_MLS)
+    let raw = body.get(name).and_then(Value::as_str).ok_or(BAD_MLS)?;
+    let parsed = Uuid::parse_str(raw).map_err(|_| BAD_MLS)?;
+    if parsed.is_nil() || parsed.to_string() != raw {
+        return Err(BAD_MLS);
+    }
+    Ok(parsed)
 }
 
 fn rpc_text<'a>(body: &'a Value, name: &str) -> Res<&'a str> {
@@ -918,6 +1414,9 @@ fn authorize_rpc(
         "mlsFetchCommits" | "mlsFetchWelcomes" | "mlsAckWelcome" => {
             access.read && permits("read")
         }
+        "mlsGroupStatus" => {
+            (access.read && permits("read")) || (access.send && permits("send"))
+        }
         _ => return Err(BAD_MLS),
     };
     if !allowed {
@@ -939,21 +1438,15 @@ pub(crate) async fn handle_rpc(
 
     authorize_rpc(layer, cmd, body, access)?;
 
-    if let Some(device) = body.get("deviceId") {
-        let supplied = device.as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or(BAD_MLS)?;
-
+    if body.get("deviceId").is_some() {
+        let supplied = rpc_uuid(body, "deviceId")?;
         if supplied != access.device {
             return Err(DENIED_MLS);
         }
     }
 
-    if let Some(app) = body.get("dreamId") {
-        let supplied = app.as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or(BAD_MLS)?;
-
+    if body.get("dreamId").is_some() {
+        let supplied = rpc_uuid(body, "dreamId")?;
         if supplied != access.app {
             return Err(DENIED_MLS);
         }
@@ -984,6 +1477,7 @@ pub(crate) async fn handle_rpc(
             publish_key_packages(
                 t,
                 instance,
+                access.app,
                 access.uid,
                 access.device,
                 &packages,
@@ -1022,10 +1516,12 @@ pub(crate) async fn handle_rpc(
             let removed = rpc_list(body, "removedDevices", 256)?
                 .iter()
                 .map(|item| {
-                    item.as_str()
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .filter(|id| !id.is_nil())
-                        .ok_or(BAD_MLS)
+                    let raw = item.as_str().ok_or(BAD_MLS)?;
+                    let parsed = Uuid::parse_str(raw).map_err(|_| BAD_MLS)?;
+                    if parsed.is_nil() || parsed.to_string() != raw {
+                        return Err(BAD_MLS);
+                    }
+                    Ok(parsed)
                 })
                 .collect::<Res<Vec<_>>>()?;
 
@@ -1059,18 +1555,20 @@ pub(crate) async fn handle_rpc(
                 CommitArbitration::EpochConflict {
                     current_epoch,
                     missing_commits,
+                    has_more,
                 } => {
                     return Ok(MlsRpcOutcome::EpochConflict(json!({
                         "error": "MLS_EPOCH_CONFLICT",
                         "currentEpoch": current_epoch,
                         "missingCommits": missing_commits,
+                        "hasMore": has_more,
                     })));
                 }
             }
         }
 
         "mlsFetchCommits" => {
-            let commits = fetch_commits(
+            let (commits, has_more, revoked) = fetch_commits(
                 t,
                 access,
                 rpc_uuid(body, "groupId")?,
@@ -1078,11 +1576,20 @@ pub(crate) async fn handle_rpc(
             )
             .await?;
 
-            json!({ "commits": commits })
+            json!({
+                "commits": commits,
+                "hasMore": has_more,
+                "revokedDeviceIds": revoked,
+            })
+        }
+
+        "mlsGroupStatus" => {
+            group_status(t, access, rpc_uuid(body, "groupId")?).await?
         }
 
         "mlsFetchWelcomes" => {
-            json!({ "welcomes": fetch_welcomes(t, access).await? })
+            let (welcomes, has_more) = fetch_welcomes(t, access).await?;
+            json!({ "welcomes": welcomes, "hasMore": has_more })
         }
 
         "mlsAckWelcome" => {
@@ -1163,5 +1670,97 @@ mod tests {
         // Frontend role is always rejected.
         assert!(authorize_rpc(&frontend_layer, "mlsPublishKeyPackages", &empty_body, &read_only_access).is_err());
         assert!(authorize_rpc(&frontend_layer, "mlsCreateGroup", &empty_body, &send_only_access).is_err());
+
+        // mlsGroupStatus allows read or send layers, rejects frontend.
+        assert!(authorize_rpc(&read_layer, "mlsGroupStatus", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsGroupStatus", &empty_body, &send_only_access).is_ok());
+        assert!(authorize_rpc(&frontend_layer, "mlsGroupStatus", &empty_body, &read_only_access).is_err());
+    }
+
+    #[test]
+    fn rfc9420_wire_validators_accept_real_mls_and_reject_forgeries() {
+        use daydream_device::mls::MlsDevice;
+
+        let instance = Uuid::new_v4();
+        let alice_u = Uuid::new_v4();
+        let alice_d = Uuid::new_v4();
+        let bob_u = Uuid::new_v4();
+        let bob_d = Uuid::new_v4();
+        let mut alice = MlsDevice::generate(
+            &instance.to_string(),
+            &alice_u.to_string(),
+            &alice_d.to_string(),
+        )
+        .unwrap();
+        let mut bob = MlsDevice::generate(
+            &instance.to_string(),
+            &bob_u.to_string(),
+            &bob_d.to_string(),
+        )
+        .unwrap();
+
+        let kp_bundle = bob.generate_key_package().unwrap();
+        let kp_bytes = STANDARD.decode(&kp_bundle.package_b64).unwrap();
+        assert!(validate_key_package(&kp_bytes, instance, bob_u, bob_d, now()).is_ok());
+        // Mismatched device or traveler credential rejected
+        assert!(validate_key_package(&kp_bytes, instance, alice_u, bob_d, now()).is_err());
+        assert!(validate_key_package(&kp_bytes, instance, bob_u, alice_d, now()).is_err());
+        // Prefix-only zeros rejected
+        let mut fake_kp = vec![0u8; 96];
+        fake_kp[..8].copy_from_slice(&[0, 1, 0, 5, 0, 1, 0, 1]);
+        assert!(validate_key_package(&fake_kp, instance, bob_u, bob_d, now()).is_err());
+        // Tampered signature byte rejected
+        let mut bad_sig = kp_bytes.clone();
+        let last = bad_sig.len() - 1;
+        bad_sig[last] ^= 0x01;
+        assert!(validate_key_package(&bad_sig, instance, bob_u, bob_d, now()).is_err());
+
+        // Test both 16-byte raw UUID and 36-byte string UUID group_ids
+        for (raw_gid, use_bytes) in [(Uuid::new_v4(), true), (Uuid::new_v4(), false)] {
+            let gid_vec = if use_bytes {
+                raw_gid.as_bytes().to_vec()
+            } else {
+                raw_gid.to_string().into_bytes()
+            };
+            alice.create_group(&gid_vec).unwrap();
+            let kp2 = bob.generate_key_package().unwrap();
+            let commit_bundle = alice.prepare_add_member(&gid_vec, &kp2.package_b64).unwrap();
+            let commit_bytes = STANDARD.decode(&commit_bundle.commit_b64).unwrap();
+            let welcome_bytes = STANDARD
+                .decode(commit_bundle.welcome_b64.as_ref().unwrap())
+                .unwrap();
+            assert!(validate_commit_message(&commit_bytes, raw_gid, 0).is_ok());
+            assert!(validate_commit_message(&commit_bytes, raw_gid, 1).is_err());
+            assert!(validate_commit_message(&commit_bytes, Uuid::new_v4(), 0).is_err());
+            assert!(validate_welcome_message(&welcome_bytes, 1).is_ok());
+            assert!(validate_welcome_message(&welcome_bytes, 0).is_err());
+            assert!(validate_welcome_message(&welcome_bytes, 2).is_err());
+
+            // Prefix-only commit/welcome rejected
+            let mut fake_commit = vec![0u8; 64];
+            fake_commit[..4].copy_from_slice(&[0, 1, 0, 2]);
+            assert!(validate_commit_message(&fake_commit, raw_gid, 0).is_err());
+            let mut fake_welcome = vec![0u8; 96];
+            fake_welcome[..6].copy_from_slice(&[0, 1, 0, 3, 0, 1]);
+            assert!(validate_welcome_message(&fake_welcome, 1).is_err());
+
+            // Application ciphertext (content_type=1) must be rejected as Commit (content_type=3)
+            alice.confirm_pending_commit(&gid_vec).unwrap();
+            let app_ct_b64 = alice
+                .encrypt_application(&gid_vec, b"hello", b"")
+                .unwrap();
+            let app_ct = STANDARD.decode(&app_ct_b64).unwrap();
+            assert!(validate_commit_message(&app_ct, raw_gid, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_key_rejects_visit_key_reuse_and_missing_key() {
+        let k1 = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let k2 = URL_SAFE_NO_PAD.encode([9u8; 32]);
+        assert!(decode_sync_key(&k1, Some(&k2)).is_ok());
+        assert!(decode_sync_key(&k1, Some(&k1)).is_err());
+        assert!(decode_sync_key("", Some(&k2)).is_err());
+        assert!(decode_sync_key("short", None).is_err());
     }
 }

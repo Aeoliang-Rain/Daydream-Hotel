@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS mls_key_package (
     instance_id uuid NOT NULL REFERENCES hotel_instance(id),
     traveler_id uuid NOT NULL REFERENCES traveler,
     device_id uuid NOT NULL REFERENCES device_identity,
+    dream_id uuid REFERENCES dream,
     ciphersuite int NOT NULL CHECK (ciphersuite = 1),
     package_bytes bytea NOT NULL CHECK (octet_length(package_bytes) BETWEEN 64 AND 65536),
     digest text NOT NULL UNIQUE,
@@ -17,9 +18,15 @@ CREATE TABLE IF NOT EXISTS mls_key_package (
     expires_at timestamptz NOT NULL DEFAULT clock_timestamp() + interval '30 days',
     consumed_at timestamptz
 );
+ALTER TABLE mls_key_package ADD COLUMN IF NOT EXISTS dream_id uuid REFERENCES dream;
 CREATE INDEX IF NOT EXISTS mls_kp_available
     ON mls_key_package(device_id, created_at)
     WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS mls_kp_available_dream
+    ON mls_key_package(dream_id, device_id, created_at)
+    WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS mls_kp_cleanup
+    ON mls_key_package(expires_at, consumed_at);
 
 CREATE TABLE IF NOT EXISTS mls_group (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -73,6 +80,8 @@ CREATE TABLE IF NOT EXISTS mls_welcome (
 CREATE INDEX IF NOT EXISTS mls_welcome_pending
     ON mls_welcome(recipient_device, created_at)
     WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS mls_welcome_cleanup
+    ON mls_welcome(consumed_at, created_at);
 
 -- Per-privacy-object ephemeral sync keys wrapped under HOTEL_SYNC_KEY (DEC-004 #7/#14).
 -- Each privacy object (one DB or one folder) has independent key versions rotated on revoke.

@@ -147,7 +147,7 @@ pub async fn start() {
         "instance mismatch"
     );
     let data_key = studio_data::initialize(&db).await.expect("check HOTEL_DATA_KEY");
-    let sync_key = mls::sync_master_key().ok();
+    let sync_key = mls::configured_sync_key().expect("invalid HOTEL_SYNC_KEY");
     let forge = forge::Forge::configure(&db, instance, false)
         .await
         .expect("invalid private Forgejo configuration");
@@ -239,6 +239,7 @@ async fn tick(s: &Hotel) -> Res<()> {
     t.execute("DELETE FROM push_meter WHERE greatest(stamp,delivery)<=now()-interval '1 hour'",&[]).await?;
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
+    mls::prune(&t).await?;
     history::capture(&t, true).await?;
     t.commit().await?;
     if s.volume.kind() != "offline" {
@@ -268,9 +269,12 @@ async fn ready(State(s): State<Arc<Hotel>>) -> Res<Json<Value>> {
     ))
 }
 pub fn id(v: &Value, k: &str) -> Res<Uuid> {
-    v[k].as_str()
-        .and_then(|s| s.parse().ok())
-        .ok_or(Fault(400, "INVALID_ID"))
+    let raw = v[k].as_str().ok_or(Fault(400, "INVALID_ID"))?;
+    let parsed: Uuid = raw.parse().map_err(|_| Fault(400, "INVALID_ID"))?;
+    if parsed.to_string() != raw {
+        return Err(Fault(400, "INVALID_ID"));
+    }
+    Ok(parsed)
 }
 fn field<'a>(v: &'a Value, k: &str, max: usize) -> Res<&'a str> {
     v[k].as_str()
@@ -947,13 +951,25 @@ async fn run_mls(
     }
     let open = t
         .query_opt(
-            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
+            "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open'",
             &[&uid, &app],
         )
         .await?
         .is_some();
     if !open {
         return Err(Fault(403, "DENIED"));
+    }
+    for cap in program::features(&manifest) {
+        control::allowed(t, uid, Some(app), cap).await?;
+        if t.query_opt(
+            "SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4",
+            &[&uid, &app, &h, &cap],
+        )
+        .await?
+        .is_none()
+        {
+            return Err(Fault(403, "CONSENT_REQUIRED"));
+        }
     }
     let source = field(data, "source", 64)?;
     let layer = &manifest["layers"][source];
@@ -963,8 +979,25 @@ async fn run_mls(
         data
     };
     let device = id(body, "deviceId")?;
+    let mut member_ids = vec![uid];
+    if cmd == "mlsSubmitCommit"
+        && let Some(added) = body.get("addedDevices").and_then(Value::as_array)
+    {
+        for item in added.iter().take(4) {
+            if let Some(raw) = item.get("travelerId").and_then(Value::as_str)
+                && let Ok(member) = Uuid::parse_str(raw)
+                && member.to_string() == raw
+                && !member_ids.contains(&member)
+            {
+                member_ids.push(member);
+            }
+        }
+    }
     let authorized_members: std::collections::HashSet<Uuid> = t
-        .query("SELECT account FROM app_member WHERE dream=$1 FOR SHARE", &[&app])
+        .query(
+            "SELECT account FROM app_member WHERE dream=$1 AND account = ANY($2)",
+            &[&app, &member_ids],
+        )
         .await?
         .into_iter()
         .map(|r| r.get(0))
