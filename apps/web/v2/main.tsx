@@ -458,8 +458,10 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
             }}
           >
             <img src={logo} alt="" />
-            <span>{title}</span>
-            {isPreview && <span className="previewBadge">Preview</span>}
+            <span className="markLabel">
+              <span>{title}</span>
+              {isPreview && <span className="previewBadge">Preview</span>}
+            </span>
           </button>
           {button.map((v, i) => (
             <button

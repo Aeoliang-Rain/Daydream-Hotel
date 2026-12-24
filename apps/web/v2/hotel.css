@@ -281,8 +281,18 @@ body,
 }
 .rail button.mark {
   margin-bottom: 22px;
-  font: var(--fontWeightSemibold) var(--fontSizeBase400) / var(--lineHeightBase400)
+  font: var(--fontWeightSemibold) var(--fontSizeBase400) / var(--lineHeightBase300)
     var(--fontFamilyBase);
+}
+.rail button.mark .markLabel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+.rail button.mark .previewBadge {
+  padding: 1px 6px;
 }
 .rail button:hover,
 .preferences nav button:hover,

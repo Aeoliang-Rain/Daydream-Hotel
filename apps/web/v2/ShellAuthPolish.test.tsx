@@ -38,6 +38,13 @@ vi.mock("./connection", () => ({
 }));
 
 vi.mock("./view", () => Object.fromEntries([["Background", () => <div data-testid="bg" />]]));
+vi.mock("./TravelerView", () => ({
+  TravelerWorkspace: ({
+    children,
+  }: { children: (launcher: unknown, paneWidth?: number) => unknown }) =>
+    children({ open: vi.fn(), close: vi.fn() }, 1024),
+  TravelerDreams: () => <div data-testid="dreams" />,
+}));
 
 vi.mock("./device-host", () => ({
   assertAccount: vi.fn(),
@@ -348,5 +355,34 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     expect(screen.getByRole("heading", { name: "登录酒店" })).toBeTruthy();
     expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
     expect(postMock.mock.calls.filter(([p]) => p === "connect").length).toBe(2);
+  });
+
+  it("stacks title and Preview badge vertically inside sidebar rail markLabel to prevent clipping", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          product: "traveler",
+          modes: ["external"],
+          legal: null,
+          channel: "preview",
+          authenticated: true,
+          hasAccounts: true,
+        }),
+      }),
+    );
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "me") return sampleAccount;
+      if (cmd === "catalog") return [];
+      return {};
+    });
+    postMock.mockResolvedValue({ current: sampleAccount.id, context: "ctx", others: [] });
+    const { container } = render(<Hotel prepared={preparedNotice} />);
+    await waitFor(() => {
+      const markLabel = container.querySelector(".rail button.mark .markLabel");
+      expect(markLabel).toBeTruthy();
+      expect(markLabel?.querySelector(".previewBadge")?.textContent).toBe("Preview");
+    });
   });
 });
