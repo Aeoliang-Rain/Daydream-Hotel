@@ -1,18 +1,47 @@
 import { Button, Field, Input, Textarea } from "@fluentui/react-components";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import type { Policy as PublishedPolicy } from "./LegalView";
-import { NativeAccounts, Policy, normal, profileError } from "./NativeAccounts";
+import { NativeAccounts, normal, profileError } from "./NativeAccounts";
 import { initialAccount, post, rpc } from "./connection";
 import { LoginMethods, methods } from "./modes";
-export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
+
+type SavedConnection =
+  | { kind: "connect"; entry: string; proxy: FormDataEntryValue | null; headers: unknown }
+  | { kind: "account"; action: "restore" | "select"; target: string };
+
+export function NativeEntry({
+  onChange,
+  onChannel,
+}: { onChange: (a: Account) => void; onChannel?: (channel?: string) => void }) {
   const [entry, edit] = useState("");
   const [agreement, receive] = useState<PublishedPolicy>();
   const [available, set] = useState<ReturnType<typeof methods>>();
   const [error, fail] = useState("");
   const [busy, wait] = useState(true);
-  const [policy, choose] = useState(normal);
   const [manager, show] = useState(false);
+  const savedTarget = useRef<SavedConnection | null>(null);
+  const reopenConnection = useCallback(async () => {
+    const saved = savedTarget.current;
+    if (!saved) return;
+    if (saved.kind === "connect") {
+      const info = await post("connect", {
+        entry: saved.entry,
+        proxy: saved.proxy,
+        headers: saved.headers,
+        policy: normal,
+      });
+      receive(info.legal);
+      set(methods(info.modes));
+      onChannel?.(typeof info.channel === "string" ? info.channel : undefined);
+      return;
+    }
+    const r = await post("accounts", { action: saved.action, target: saved.target });
+    if (r.entry) edit(r.entry);
+    receive(r.legal);
+    set(methods(r.modes));
+    onChannel?.(typeof r.channel === "string" ? r.channel : undefined);
+  }, [onChannel]);
   useEffect(() => {
     let live = true;
     const resume = async () => {
@@ -27,11 +56,10 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
         show(true);
         return;
       }
-      const r = await post("accounts", {
-        action: target === "restore" ? "restore" : "select",
-        target,
-      });
+      const action = target === "restore" ? "restore" : "select";
+      const r = await post("accounts", { action, target });
       if (!live || !r.entry) return;
+      savedTarget.current = { kind: "account", action, target };
       edit(r.entry);
       if (r.signed) {
         try {
@@ -40,19 +68,18 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           return;
         } catch (e) {
           if (!(e instanceof Error) || e.message !== "SIGNED_OUT") throw e;
-          const again = await post("accounts", {
-            action: target === "restore" ? "restore" : "select",
-            target,
-          });
+          const again = await post("accounts", { action, target });
           if (!live || !again.entry) return;
           fail("上次登录已过期，请重新验证。");
           receive(again.legal);
           set(methods(again.modes));
+          onChannel?.(typeof again.channel === "string" ? again.channel : undefined);
           return;
         }
       }
       receive(r.legal);
       set(methods(r.modes));
+      onChannel?.(typeof r.channel === "string" ? r.channel : undefined);
     };
     void resume()
       .catch((e) => {
@@ -64,7 +91,7 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
     return () => {
       live = false;
     };
-  }, [onChange]);
+  }, [onChange, onChannel]);
   if (manager) return <NativeAccounts manager signed={false} />;
   if (available)
     return (
@@ -76,7 +103,10 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           policy={agreement}
           available={available}
           onChange={onChange}
+          onCancelLogin={reopenConnection}
           reset={() => {
+            savedTarget.current = null;
+            onChannel?.(undefined);
             set(undefined);
             fail("");
           }}
@@ -96,14 +126,17 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
             const headers = JSON.parse(String(values.get("headers") || "{}"));
             if (typeof headers !== "object" || headers === null || Array.isArray(headers))
               throw Error("HEADERS");
+            const proxy = values.get("proxy");
             const info = await post("connect", {
               entry,
-              proxy: values.get("proxy"),
+              proxy,
               headers,
-              policy,
+              policy: normal,
             });
+            savedTarget.current = { kind: "connect", entry, proxy, headers };
             receive(info.legal);
             set(methods(info.modes));
+            onChannel?.(typeof info.channel === "string" ? info.channel : undefined);
           } catch (e) {
             if (e instanceof Error && e.message === "IDENTITY_TRANSPORT_UNAVAILABLE") {
               fail("这家酒店要求通过专用通道登录。请更新客户端和系统 WebView 后重新连接。");
@@ -144,7 +177,6 @@ export function NativeEntry({ onChange }: { onChange: (a: Account) => void }) {
           </Field>
           <p>仅向上方酒店发送。更换酒店时请重新检查。</p>
         </details>
-        <Policy value={policy} onChange={choose} disabled={busy} />
         {error && <p role="alert">{error}</p>}
         <Button type="submit" disabled={busy} appearance="primary">
           {busy ? "正在连接…" : "连接酒店"}

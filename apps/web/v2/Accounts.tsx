@@ -18,6 +18,22 @@ export function syncAccount(me: Account | null) {
   async function check() {
     if (!live || document.hidden) return;
     try {
+      if (!active) {
+        const res = await fetch("./client/info", {
+          redirect: "error",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const info = await res.json();
+          if (!live) return;
+          if (info.authenticated === true) {
+            location.reload();
+            return;
+          }
+          if (info.authenticated === false && info.hasAccounts === false) return;
+        }
+      }
       const state: List = await post("accounts", { action: "list" });
       if (live && (active ? active !== state.context : state.current !== null)) location.reload();
     } catch (e) {
@@ -42,24 +58,33 @@ export function syncAccount(me: Account | null) {
     document.removeEventListener("visibilitychange", check);
   };
 }
-export function Accounts({ me }: { me?: Account }) {
+export function Accounts({
+  me,
+  hasAccounts,
+  infoLoaded,
+}: { me?: Account; hasAccounts?: boolean; infoLoaded?: boolean }) {
   const { ask, dialog } = useDecision();
   const [list, set] = useState<List>();
   const [err, fail] = useState("");
   const [busy, wait] = useState(false);
   useEffect(() => {
     let live = true;
-    if (!native)
-      post("accounts", { action: "list" })
-        .then((v: List) => {
-          if (live && v.current === (me?.id ?? null)) set(v);
-        })
-        .catch(() => {});
+    if (native) return () => {};
+    if (!me && infoLoaded === false) return () => {};
+    if (!me && hasAccounts === false) {
+      set(undefined);
+      return () => {};
+    }
+    post("accounts", { action: "list" })
+      .then((v: List) => {
+        if (live && v.current === (me?.id ?? null)) set(v);
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
-  }, [me]);
-  if (native) return <NativeAccounts signed={Boolean(me)} />;
+  }, [me, hasAccounts, infoLoaded]);
+  if (native) return <NativeAccounts signed={Boolean(me)} me={me} />;
   if (!list || (!me && !list.others.length)) return null;
   async function act(action: string, target?: string) {
     if (!list || busy) return;

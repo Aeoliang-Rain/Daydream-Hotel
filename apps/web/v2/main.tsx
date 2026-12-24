@@ -23,7 +23,17 @@ import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
 import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
 import { deviceShape } from "./environment";
-import { type Prepared, clear, key, preferences, product, read, save, title } from "./hotelStartup";
+import {
+  type Prepared,
+  clear,
+  key,
+  preferences,
+  product,
+  read,
+  save,
+  title,
+  version,
+} from "./hotelStartup";
 import { type Launcher, scopeOf, watch } from "./launch";
 import { LoginMethods, methods } from "./modes";
 import { Background } from "./view";
@@ -69,6 +79,89 @@ const button = {
   admin: ["酒店管理", "旅者档案"],
 }[product];
 
+const ERROR_MESSAGES: Record<string, string> = {
+  DATA_MIGRATION_REQUIRED:
+    "目标版本与数据结构不兼容。请在造梦空间用声明了逆向迁移的签名版本预演，确认迁移后再试。",
+  DATA_WRITES_BUSY: "梦境数据正在写入。请等写入完成后再试。",
+  INVALID_LISTING: "请核对展示资料、图片大小及格式。",
+  STALE_LISTING: "资料或审核状态已改变，请刷新后重新核对。",
+  STALE_REVIEW: "这条评价已经改变，请重新读取。",
+  ALREADY_REPORTED: "同一内容已有待处理的提交。",
+  REPORT_LIMIT: "本小时提交次数已达上限，请稍后再试。",
+  OFFLINE: "当前只有本机功能可用，请先重新连接酒店。",
+  OFFLINE_EXPIRED: "离线授权已过期，请联网复验。",
+  OFFLINE_INTEGRITY: "离线包未通过校验，请联网重新下载。",
+  OFFLINE_LIMIT: "本机最多保留 32 个离线包，请先移除不再使用的包。",
+  OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
+  STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
+  LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
+  PROTOCOL_REVIEW_STALE: "影响范围或设置已变化，请重新读取协议并预览。",
+  PROTOCOL_HELD: "酒店已安全停用此协议，请联系酒店管理员。",
+  PROTOCOL_DISABLED: "酒店未开启此协议，请联系酒店管理员。",
+  PROTOCOL_INCOMPATIBLE: "当前宿主不支持此通信协议，请检查客户端更新。",
+  MANIFEST_INCOMPATIBLE: "请更新客户端以支持此清单格式。",
+  VERSION_REVOKED: "此版本已撤销，请在大厅查看可用版本。",
+  POLICY_NOT_PUBLISHED: "尚未发布有效条款。请先在条款管理中核对并发布适用版本。",
+  LEGAL_REVIEW_STALE: "条款或资料已更新，请重新核对。",
+  DREAM_TERMS_REQUIRED: "请在梦境详情中核对当前协议，再决定是否打开。",
+  LEGAL_LOGIN_REQUIRED: "酒店条款已更新或撤回，请退出后重新登录。",
+  UNKNOWN_PACKAGE: "此版本已下架或不可用。请返回梦境大厅刷新，查看是否有可用版本。",
+  UPDATE_REQUIRED: "梦境需要更新，请先保存草稿。",
+  SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
+  WINDOW_REQUIRED: "此梦境需要独立窗口，请允许弹出窗口并重试。",
+  ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",
+  LOCKS_UNAVAILABLE: "当前浏览器无法协调多个窗口，请使用支持安全连接的浏览器。",
+  CLOSE_TO_CHANGE: "此梦境正在运行。请先保存并关闭，再修改授权。",
+  SHORTCUT_UNAVAILABLE: "无法请求桌面快捷方式，请检查启动器是否支持。",
+  SHORTCUT_FAILED: "无法写入快捷方式。请检查桌面是否已有同名文件和文件夹权限。",
+  APPROVAL_REQUIRED: "这项能力需要在酒店申请。",
+  STALE_POLICY: "策略已变化，请重新读取后再提交。",
+  CAPABILITY_DISABLED: "酒店未向当前对象开放这项能力。",
+  INVALID_POLICY: "请核对范围、编号和额度。",
+  POLICY_DENIED: "酒店或梦境的访问规则不允许这项操作。",
+  QUOTA_EXCEEDED: "记录存储额度不足。",
+  DEADLINE: "更新期限无效，请选择未来且早于原期限的时间。",
+  OLD_EDITION_REQUIRED: "请选择已发布的旧版梦境。",
+  WRITE_CONFLICT: "数据已变化，请刷新后重试。",
+  REAUTH_REQUIRED: "请重新登录后再执行此操作。",
+  STALE_LOGIN_POLICY: "其他管理员已修改认证方式，请重新读取。",
+  ADMIN_LOCKOUT: "请保留至少一种后台已部署的认证方式。",
+  REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
+  DENIED: "无权执行这项操作。",
+  HIGHER_PRIVILEGE_REQUIRED: "权限与永久免提醒仅可在独立更高层级管理界面修改。",
+  LOCAL_PERMISSION_DENIED: "当前登录未开启该本机权限，请在独立更高层级界面核对。",
+  LOGIN_PERMISSION_DENIED: "当前登录未开启该云端权限，请在独立更高层级界面核对。",
+  SYNC_KEY_UNAVAILABLE: "当前无法读取端到端同步密钥，请检查本机安全存储后重试。",
+  SYNC_KEY_UNCONFIGURED: "当前酒店尚未配置同步密钥服务，请联系酒店管理员。",
+  SYNC_KEY_CORRUPT: "同步密钥数据校验失败或已损坏，请核对设备信任并重新同步。",
+  MLS_EPOCH_CONFLICT: "加密会话版本已更新，正在同步最新状态，请稍后重试。",
+  PASSWORD_WRAPPED_UNREADABLE: "无法解密已保存的加密凭据，请核对口令或重新设置。",
+  INVALID_SOURCE: "请核对仓库来源和项目资料。",
+  ORIGIN_DENIED: "无法核验导入资格或来源。请核对酒店信任设置、梦境创建者和公开状态。",
+  ORIGIN_CONFLICT: "请刷新项目，核对来源凭据、固定提交、包摘要和路由是否一致。",
+  INVALID_ORIGIN: "请提供完整的来源凭据，不要添加其他信息。",
+  SLUG_TAKEN: "该路由短名已被使用，请换一个。",
+  INVALID_SLUG: "路由短名仅支持小写英文字母、数字和短横线。",
+  UNVERIFIED_BUILD: "构建签名校验失败，请核对来源与签名公钥。",
+  INVALID_COMMIT: "请提供完整的小写提交摘要。",
+  FORGE_DISABLED: "酒店尚未启用 Forgejo。",
+  FORGE_UNAVAILABLE: "暂时无法读取 Forgejo，请稍后再试。",
+  SOURCE_NOT_AVAILABLE: "无法匿名读取此提交，请核对仓库的公开状态后再试。",
+  SOURCE_CHANGED: "此提交的内容与构建时不同，请核对来源并重新构建。",
+  SOURCE_RECHECK_REQUIRED: "缺少构建时的源码记录，请用新提交重新构建。",
+  SOURCE_BUSY: "酒店正在核对其他来源，请稍后再试。",
+  SOURCE_DENIED: "无法核实仓库身份或读取权限，请联系酒店管理员。",
+  PRIVATE_APPROVAL_REQUIRED: "请先获得此梦境的私库发布许可。",
+  PRIVATE_PUBLICATION_DENIED: "当前策略不允许此私库操作，请刷新许可。",
+  STALE_FORGE_POLICY: "策略或源码快照有变，请刷新许可并重新核对构建。",
+  REQUEST_PENDING: "此提交已有待审申请。",
+  FORGE_DECISION_CONFLICT: "审批记录已有变动，请刷新许可。",
+};
+
+export function errorMessage(code: string): string {
+  return ERROR_MESSAGES[code] ?? "操作未完成，请检查连接、输入和权限。";
+}
+
 type Run = (fn: () => Promise<unknown>) => void;
 type ToneChoice = "system" | "day" | "night";
 
@@ -77,8 +170,13 @@ function readTone(): ToneChoice {
   return stored === "day" || stored === "night" ? stored : "system";
 }
 
-function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
-  const [policy, readPolicy] = useState<PublishedPolicy>();
+type WebInfo = { channel?: string; hasAccounts?: boolean; loaded: boolean };
+
+function Auth({
+  onChange,
+  onInfo,
+}: { onChange: (a: Account | null) => void; onInfo?: (info: WebInfo) => void }) {
+  const [policy, readPolicy] = useState<PublishedPolicy | null>();
   const [available, setMethods] = useState<ReturnType<typeof methods>>([]);
   const [busy, wait] = useState(true);
   const [error, fail] = useState("");
@@ -86,35 +184,36 @@ function Auth({ onChange }: { onChange: (a: Account | null) => void }) {
     wait(true);
     fail("");
     try {
-      const [res, accountResult] = await Promise.all([
-        fetch("./client/info", {
-          redirect: "error",
-          credentials: "omit",
-          cache: "no-store",
-        }),
-        api.account().then(
-          (account) => ({ ok: true as const, account }),
-          (err) => ({ ok: false as const, err }),
-        ),
-      ]);
+      const res = await fetch("./client/info", {
+        redirect: "error",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
       const info = await res.json();
       if (!res.ok || info.product !== product) throw Error("CONNECTION");
-      readPolicy(info.legal);
+      readPolicy(info.legal ?? null);
       setMethods(methods(info.modes));
-      if (accountResult.ok) {
-        onChange(accountResult.account);
-      } else if (
-        !(accountResult.err instanceof Error && accountResult.err.message === "SIGNED_OUT")
-      ) {
-        throw accountResult.err;
+      onInfo?.({
+        channel: typeof info.channel === "string" ? info.channel : undefined,
+        hasAccounts: typeof info.hasAccounts === "boolean" ? info.hasAccounts : undefined,
+        loaded: true,
+      });
+      if (info.authenticated !== false) {
+        try {
+          const account = await api.account();
+          onChange(account);
+        } catch (err) {
+          if (!(err instanceof Error && err.message === "SIGNED_OUT")) throw err;
+        }
       }
     } catch (e) {
+      onInfo?.({ loaded: true });
       if (!(e instanceof Error && e.message === "SIGNED_OUT"))
         fail("暂时无法连接这家酒店，请核对服务状态后重试。");
     } finally {
       wait(false);
     }
-  }, [onChange]);
+  }, [onChange, onInfo]);
   useEffect(() => {
     void attempt();
   }, [attempt]);
@@ -194,6 +293,8 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
         acknowledged(prepared, preferences.launchNotice ?? null)),
   );
   const [me, identify] = useState<Account | null>(null);
+  const [webInfo, setWebInfo] = useState<WebInfo>({ loaded: false });
+  const [nativeChannel, setNativeChannel] = useState<string>();
   const [launch, request] = useState(0);
   useEffect(
     () => (seen && product === "traveler" ? watch(() => request((v) => v + 1)) : undefined),
@@ -230,7 +331,9 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const touch = sim?.get("input")
     ? sim.get("input") !== "pointer"
     : matchMedia("(pointer:coarse)").matches;
-  const layout = sim?.get("layout") || deviceShape();
+  const layout = sim?.get("layout") || (width <= 640 ? "phone" : deviceShape());
+  const channel = me?.channel ?? (native ? nativeChannel : webInfo.channel);
+  const isPreview = channel === "preview" || Boolean(version?.endsWith("preview"));
   const run: Run = useCallback((fn) => {
     set("");
     void fn().catch((e) => {
@@ -242,82 +345,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
         identify(null);
         go(0);
       }
-      set(
-        (
-          {
-            DATA_MIGRATION_REQUIRED:
-              "目标版本与数据结构不兼容。请在造梦空间用声明了逆向迁移的签名版本预演，确认迁移后再试。",
-            DATA_WRITES_BUSY: "梦境数据正在写入。请等写入完成后再试。",
-            INVALID_LISTING: "请核对展示资料、图片大小及格式。",
-            STALE_LISTING: "资料或审核状态已改变，请刷新后重新核对。",
-            STALE_REVIEW: "这条评价已经改变，请重新读取。",
-            ALREADY_REPORTED: "同一内容已有待处理的提交。",
-            REPORT_LIMIT: "本小时提交次数已达上限，请稍后再试。",
-            OFFLINE: "当前只有本机功能可用，请先重新连接酒店。",
-            OFFLINE_EXPIRED: "离线授权已过期，请联网复验。",
-            OFFLINE_INTEGRITY: "离线包未通过校验，请联网重新下载。",
-            OFFLINE_LIMIT: "本机最多保留 32 个离线包，请先移除不再使用的包。",
-            OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
-            STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
-            LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
-            PROTOCOL_REVIEW_STALE: "影响范围或设置已变化，请重新读取协议并预览。",
-            PROTOCOL_HELD: "酒店已安全停用此协议，请联系酒店管理员。",
-            PROTOCOL_DISABLED: "酒店未开启此协议，请联系酒店管理员。",
-            PROTOCOL_INCOMPATIBLE: "当前宿主不支持此通信协议，请检查客户端更新。",
-            MANIFEST_INCOMPATIBLE: "请更新客户端以支持此清单格式。",
-            VERSION_REVOKED: "此版本已撤销，请在大厅查看可用版本。",
-            POLICY_NOT_PUBLISHED: "尚未发布有效条款。请先在条款管理中核对并发布适用版本。",
-            LEGAL_REVIEW_STALE: "条款或资料已更新，请重新核对。",
-            DREAM_TERMS_REQUIRED: "请在梦境详情中核对当前协议，再决定是否打开。",
-            LEGAL_LOGIN_REQUIRED: "酒店条款已更新或撤回，请退出后重新登录。",
-            UNKNOWN_PACKAGE: "此版本已下架或不可用。请返回梦境大厅刷新，查看是否有可用版本。",
-            UPDATE_REQUIRED: "梦境需要更新，请先保存草稿。",
-            SDK_INCOMPATIBLE: "当前设备或窗口不满足梦境的运行要求，请查看详情。",
-            WINDOW_REQUIRED: "此梦境需要独立窗口，请允许弹出窗口并重试。",
-            ALREADY_RUNNING: "梦境已在其他窗口打开，请查看原窗口。",
-            LOCKS_UNAVAILABLE: "当前浏览器无法协调多个窗口，请使用支持安全连接的浏览器。",
-            CLOSE_TO_CHANGE: "此梦境正在运行。请先保存并关闭，再修改授权。",
-            SHORTCUT_UNAVAILABLE: "无法请求桌面快捷方式，请检查启动器是否支持。",
-            SHORTCUT_FAILED: "无法写入快捷方式。请检查桌面是否已有同名文件和文件夹权限。",
-            APPROVAL_REQUIRED: "这项能力需要在酒店申请。",
-            STALE_POLICY: "策略已变化，请重新读取后再提交。",
-            CAPABILITY_DISABLED: "酒店未向当前对象开放这项能力。",
-            INVALID_POLICY: "请核对范围、编号和额度。",
-            POLICY_DENIED: "酒店或梦境的访问规则不允许这项操作。",
-            QUOTA_EXCEEDED: "记录存储额度不足。",
-            DEADLINE: "更新期限无效，请选择未来且早于原期限的时间。",
-            OLD_EDITION_REQUIRED: "请选择已发布的旧版梦境。",
-            WRITE_CONFLICT: "数据已变化，请刷新后重试。",
-            REAUTH_REQUIRED: "请重新登录后再执行此操作。",
-            STALE_LOGIN_POLICY: "其他管理员已修改认证方式，请重新读取。",
-            ADMIN_LOCKOUT: "请保留至少一种后台已部署的认证方式。",
-            REVIEW_REQUIRED: "数据、范围或授权已变化，请重新预演回档。",
-            DENIED: "无权执行这项操作。",
-            HIGHER_PRIVILEGE_REQUIRED: "权限与永久免提醒仅可在独立更高层级管理界面修改。",
-            LOCAL_PERMISSION_DENIED: "当前登录未开启该本机权限，请在独立更高层级界面核对。",
-            INVALID_SOURCE: "请核对仓库来源和项目资料。",
-            ORIGIN_DENIED: "无法核验导入资格或来源。请核对酒店信任设置、梦境创建者和公开状态。",
-            ORIGIN_CONFLICT: "请刷新项目，核对来源凭据、固定提交、包摘要和路由是否一致。",
-            INVALID_ORIGIN: "请提供完整的来源凭据，不要添加其他信息。",
-            SLUG_TAKEN: "该路由短名已被使用，请换一个。",
-            INVALID_SLUG: "路由短名仅支持小写英文字母、数字和短横线。",
-            UNVERIFIED_BUILD: "构建签名校验失败，请核对来源与签名公钥。",
-            INVALID_COMMIT: "请提供完整的小写提交摘要。",
-            FORGE_DISABLED: "酒店尚未启用 Forgejo。",
-            FORGE_UNAVAILABLE: "暂时无法读取 Forgejo，请稍后再试。",
-            SOURCE_NOT_AVAILABLE: "无法匿名读取此提交，请核对仓库的公开状态后再试。",
-            SOURCE_CHANGED: "此提交的内容与构建时不同，请核对来源并重新构建。",
-            SOURCE_RECHECK_REQUIRED: "缺少构建时的源码记录，请用新提交重新构建。",
-            SOURCE_BUSY: "酒店正在核对其他来源，请稍后再试。",
-            SOURCE_DENIED: "无法核实仓库身份或读取权限，请联系酒店管理员。",
-            PRIVATE_APPROVAL_REQUIRED: "请先获得此梦境的私库发布许可。",
-            PRIVATE_PUBLICATION_DENIED: "当前策略不允许此私库操作，请刷新许可。",
-            STALE_FORGE_POLICY: "策略或源码快照有变，请刷新许可并重新核对构建。",
-            REQUEST_PENDING: "此提交已有待审申请。",
-            FORGE_DECISION_CONFLICT: "审批记录已有变动，请刷新许可。",
-          } as Record<string, string>
-        )[e.message] ?? "操作未完成，请检查连接、输入和权限。",
-      );
+      set(errorMessage(e.message));
     });
   }, []);
   const [reconnecting, connect] = useState(false);
@@ -431,6 +459,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
           >
             <img src={logo} alt="" />
             <span>{title}</span>
+            {isPreview && <span className="previewBadge">Preview</span>}
           </button>
           {button.map((v, i) => (
             <button
@@ -463,24 +492,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
           )}
           {msg && <p role="alert">{msg}</p>}
           <Suspense fallback={<Spinner label="正在加载页面" />}>
-            {product === "admin" && me && "setupOnly" in me && me.setupOnly === true ? (
-              <section className="stack">
-                <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
-                {LegalEditor && <LegalEditor />}
-                <Button
-                  onClick={() =>
-                    run(async () => {
-                      await post("logout");
-                      accountSignedOut();
-                      go(0);
-                      identify(null);
-                    })
-                  }
-                >
-                  退出登录
-                </Button>
-              </section>
-            ) : page === button.length - 1 && me ? (
+            {page === button.length - 1 && me ? (
               <SettingsView
                 prepared={prepared}
                 run={run}
@@ -490,11 +502,30 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
                   run(async () => {
                     await post("logout");
                     accountSignedOut();
+                    setWebInfo({ loaded: false });
                     go(0);
                     identify(null);
                   })
                 }
               />
+            ) : product === "admin" && me && "setupOnly" in me && me.setupOnly === true ? (
+              <section className="stack">
+                <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
+                {LegalEditor && <LegalEditor />}
+                <Button
+                  onClick={() =>
+                    run(async () => {
+                      await post("logout");
+                      accountSignedOut();
+                      setWebInfo({ loaded: false });
+                      go(0);
+                      identify(null);
+                    })
+                  }
+                >
+                  退出登录
+                </Button>
+              </section>
             ) : product === "studio" && me && StudioView ? (
               <StudioView me={me} page={page} run={run} />
             ) : product === "admin" && me && AdminView ? (
@@ -530,7 +561,8 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
           <div className="entry">
             <div className="brand">
               <img src={logo} alt="星轨云鲸" />
-              {title}
+              <span>{title}</span>
+              {isPreview && <span className="previewBadge">Preview</span>}
             </div>
             {!seen ? (
               <LegalNotice
@@ -544,12 +576,12 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
               />
             ) : native ? (
               <Suspense fallback={<Spinner label="正在加载连接面板" />}>
-                <NativeEntry onChange={identify} />
+                <NativeEntry onChange={identify} onChannel={setNativeChannel} />
               </Suspense>
             ) : (
               <>
-                <Auth onChange={identify} />
-                <Accounts />
+                <Auth onChange={identify} onInfo={setWebInfo} />
+                <Accounts hasAccounts={webInfo.hasAccounts} infoLoaded={webInfo.loaded} />
               </>
             )}
             {seen && product === "admin" && native && TransferPanel && (

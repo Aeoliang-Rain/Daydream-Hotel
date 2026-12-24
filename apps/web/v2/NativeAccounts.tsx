@@ -1,5 +1,6 @@
 import { Button, Checkbox, Field, Select } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
+import type { Account } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
 import { post, windowsClient } from "./connection";
 
@@ -27,6 +28,15 @@ const names = {
   normal: "个人",
   temporary: "临时",
   privateMode: "无痕",
+  custom: "自定义",
+};
+const sessionPresetNames: Record<string, string> = {
+  personal: "个人",
+  normal: "个人",
+  temporary: "临时",
+  incognito: "无痕",
+  privateMode: "无痕",
+  script: "脚本（含 AI）",
   custom: "自定义",
 };
 function preset(v: Settings) {
@@ -144,7 +154,8 @@ export function profileError(e: unknown) {
 export function NativeAccounts({
   signed,
   manager = false,
-}: { signed: boolean; manager?: boolean }) {
+  me,
+}: { signed: boolean; manager?: boolean; me?: Account }) {
   const [summary, set] = useState<Summary>();
   const [busy, wait] = useState(false);
   const [message, report] = useState("");
@@ -193,12 +204,24 @@ export function NativeAccounts({
     }
   }
   if (!manager && !signed && !summary?.profiles.length && !message) return null;
+  const activePreset = me?.loginChoices?.preset
+    ? (sessionPresetNames[me.loginChoices.preset] ?? me.loginChoices.preset)
+    : undefined;
+  const savePolicy = summary?.policy ? names[preset(summary.policy)] : undefined;
   return (
     <section className={signed ? "stack panel" : "stack"}>
       {dialog}
       {manager ? <h1>账号管理器</h1> : <h2>本机账号</h2>}
       {message && <output>{message}</output>}
-      {summary?.policy && <p>本次登录 · {names[preset(summary.policy)]}</p>}
+      {(activePreset || savePolicy) && (
+        <p>
+          {activePreset && savePolicy
+            ? `当前会话：${activePreset} · 账号保存：${savePolicy}`
+            : activePreset
+              ? `当前会话：${activePreset}`
+              : `账号保存：${savePolicy}`}
+        </p>
+      )}
       {summary?.desktop && (
         <Field label="关闭最后一个窗口时">
           <Select
@@ -230,7 +253,7 @@ export function NativeAccounts({
               {p.entry} · {p.user.slice(0, 8)}
             </small>
             <small>
-              {names[preset(p.policy)]} · {p.saved ? "已保存登录" : "需重新登录"}
+              账号保存：{names[preset(p.policy)]} · {p.saved ? "已保存登录" : "需重新登录"}
             </small>
             <div className="row">
               {!current && (

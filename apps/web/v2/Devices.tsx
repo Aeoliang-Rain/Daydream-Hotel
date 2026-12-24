@@ -1,8 +1,14 @@
 import { Button, Field, Input, Textarea } from "@fluentui/react-components";
-import { ArrowSyncRegular, ShieldCheckmarkRegular } from "@fluentui/react-icons";
+import {
+  ArrowSyncRegular,
+  CheckmarkRegular,
+  CopyRegular,
+  ShieldCheckmarkRegular,
+} from "@fluentui/react-icons";
 import { useCallback, useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
+import { copyText } from "./LegalNotice";
 import { native, rpc } from "./connection";
 import {
   type Action,
@@ -52,10 +58,39 @@ function useTask() {
   return { busy, notice, run };
 }
 function Print({ value }: { value: string }) {
+  const formatted = value.match(/.{1,8}/g)?.join(" ") ?? value;
+  const [copied, setCopied] = useState<"idle" | "done" | "error">("idle");
+  useEffect(() => {
+    if (copied === "idle") return;
+    const timer = window.setTimeout(() => setCopied("idle"), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
   return (
-    <code className="fingerprint" dir="ltr">
-      {value.match(/.{1,8}/g)?.join(" ")}
-    </code>
+    <div className="fingerprintRow">
+      <code className="fingerprint fingerprintPill" dir="ltr">
+        {formatted}
+      </code>
+      <Button
+        size="small"
+        appearance="outline"
+        icon={copied === "done" ? <CheckmarkRegular /> : <CopyRegular />}
+        onClick={async (event) => {
+          try {
+            if (typeof navigator.clipboard?.writeText === "function") {
+              await navigator.clipboard.writeText(formatted);
+            } else {
+              await copyText(formatted, event);
+            }
+            setCopied("done");
+          } catch {
+            setCopied("error");
+          }
+        }}
+      >
+        {copied === "done" ? "已复制" : "复制指纹"}
+      </Button>
+      {copied === "error" && <output>无法自动复制，请手动选择上方指纹。</output>}
+    </div>
   );
 }
 export function Devices({ account }: { account: Account }) {
@@ -303,7 +338,7 @@ export function DeviceRecovery({ account }: { account: Account }) {
           </strong>
           <span>设备指纹</span>
           <Print value={item.fingerprint} />
-          <span>有效期至 {new Date(item.expires).toLocaleString("zh-CN")}</span>
+          <span>有效期至 {new Date(item.expires).toLocaleString("zh-CN", { hour12: false })}</span>
           {item.user === account.id ? (
             <p>请由其他管理员或服务器所有者处理本人申请。</p>
           ) : selected !== item.request ? (
