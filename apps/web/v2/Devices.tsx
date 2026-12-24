@@ -71,7 +71,7 @@ function Print({ value }: { value: string }) {
         {formatted}
       </code>
       <Button
-        size="small"
+        className="fingerprintCopyBtn"
         appearance="outline"
         icon={copied === "done" ? <CheckmarkRegular /> : <CopyRegular />}
         onClick={async (event) => {

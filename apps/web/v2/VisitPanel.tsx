@@ -293,20 +293,36 @@ export function PendingManage({
     [task.id],
   );
 
+  const expired = remaining === 0;
+
   useEffect(() => {
+    if (expired) return;
+    let debounceTimer: number | undefined;
+    const scheduleVerify = () => {
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = undefined;
+        void verifyStatus(true);
+      }, 400);
+    };
     const onFocus = () => {
-      void verifyStatus(true);
+      scheduleVerify();
     };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void verifyStatus(true);
+      if (document.visibilityState === "visible") scheduleVerify();
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
+    const poll = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") void verifyStatus(true);
+    }, 3000);
     return () => {
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
+      window.clearInterval(poll);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [verifyStatus]);
+  }, [verifyStatus, expired]);
 
   async function copyLink() {
     if (!task.url) return;
@@ -655,7 +671,7 @@ export function VisitPanel({ account }: { account: Account }) {
         ))}
 
       <PermissionGroup
-        title={`云端权限（酒店服务端鉴权 · ${choices ? `已开启 ${cloudSet.size} 项` : "未核验"}）`}
+        title={choices ? "云端权限（酒店服务端鉴权）" : "云端权限（酒店服务端鉴权 · 未核验）"}
         ariaLabel="云端逐项权限状态"
         items={visibleCloud}
         enabledSet={cloudSet}
@@ -670,7 +686,7 @@ export function VisitPanel({ account }: { account: Account }) {
         </div>
       ) : (
         <PermissionGroup
-          title={`本机权限（酒店本地后端鉴权 · ${choices ? `已开启 ${localSet.size} 项` : "未核验"}）`}
+          title={choices ? "本机权限（酒店本地后端鉴权）" : "本机权限（酒店本地后端鉴权 · 未核验）"}
           ariaLabel="本机逐项权限状态"
           items={localPermissions}
           enabledSet={localSet}

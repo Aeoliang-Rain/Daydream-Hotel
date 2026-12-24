@@ -32,6 +32,24 @@
   gap: 6px;
   min-height: 36px;
   cursor: pointer;
+  list-style: none;
+}
+.studioLab summary::-webkit-details-marker {
+  display: none;
+}
+.studioLab summary:not([data-has-chevron])::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  margin-inline-end: 2px;
+  border-inline-end: 1.75px solid currentColor;
+  border-block-end: 1.75px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+.studioLab details[open] > summary:not([data-has-chevron])::before {
+  transform: rotate(45deg);
 }
 .studioScroll {
   overflow: auto;

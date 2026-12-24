@@ -56,7 +56,7 @@ vi.mock("./device-host", () => ({
 }));
 
 import { DeviceRecovery, Devices } from "./Devices";
-import { Hotel, errorMessage } from "./main";
+import { Hotel, errorMessage, syncThemeColor } from "./main";
 import { NativeEntry } from "./native";
 
 const preparedNotice = {
@@ -223,6 +223,8 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
 
     const { container } = render(<Devices account={sampleAccount} />);
     const copyBtn = await screen.findByRole("button", { name: "复制指纹" });
+    expect(copyBtn.className).toContain("fingerprintCopyBtn");
+    expect(copyBtn.className).not.toContain("fui-Button--small");
     expect(container.querySelector(".fingerprintPill")).toBeTruthy();
     await act(async () => {
       fireEvent.click(copyBtn);
@@ -446,5 +448,39 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
       expect(markLabel).toBeTruthy();
       expect(markLabel?.querySelector(".previewBadge")?.textContent).toBe("Preview");
     });
+  });
+
+  it("synchronizes dynamic meta[name=theme-color] across Day and Night modes (R2-UI-7)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          product: "traveler",
+          modes: ["external"],
+          legal: null,
+          channel: "preview",
+          authenticated: false,
+          hasAccounts: false,
+        }),
+      }),
+    );
+    localStorage.setItem("ddh.tone", "night");
+    render(<Hotel prepared={preparedNotice} />);
+    await waitFor(() => {
+      const meta = document.head.querySelector('meta[name="theme-color"]') as HTMLMetaElement;
+      expect(meta?.content).toBe(fluentTokens.night.colorNeutralBackground2);
+    });
+
+    syncThemeColor(false);
+    expect(
+      (document.head.querySelector('meta[name="theme-color"]') as HTMLMetaElement)?.content,
+    ).toBe(fluentTokens.day.colorNeutralBackground2);
+
+    syncThemeColor(true);
+    expect(
+      (document.head.querySelector('meta[name="theme-color"]') as HTMLMetaElement)?.content,
+    ).toBe(fluentTokens.night.colorNeutralBackground2);
+    document.head.querySelector('meta[name="theme-color"]')?.remove();
   });
 });

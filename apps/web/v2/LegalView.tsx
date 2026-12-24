@@ -1,4 +1,5 @@
 import { Button, Checkbox, makeStyles, tokens } from "@fluentui/react-components";
+import { ChevronRightRegular } from "@fluentui/react-icons";
 import { Fragment, type ReactNode, useEffect, useState } from "react";
 import { ManualCopy, copyText, snapshot } from "./LegalNotice";
 import { hostPlatform, rpc } from "./connection";
@@ -18,6 +19,7 @@ const useStyles = makeStyles({
     fontVariantNumeric: "tabular-nums",
   },
   disclosure: {
+    containerType: "inline-size",
     borderRadius: tokens.borderRadiusLarge,
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     paddingTop: "10px",
@@ -25,6 +27,9 @@ const useStyles = makeStyles({
     paddingLeft: "14px",
     paddingRight: "14px",
     backgroundColor: tokens.colorNeutralBackground1,
+    "&[open] > summary [data-disclosure-chevron]": {
+      transform: "rotate(90deg)",
+    },
   },
   summary: {
     display: "inline-flex",
@@ -34,8 +39,19 @@ const useStyles = makeStyles({
     cursor: "pointer",
     fontWeight: tokens.fontWeightSemibold,
     color: tokens.colorNeutralForeground1,
+    listStyleType: "none",
+    "&::-webkit-details-marker": {
+      display: "none",
+    },
+  },
+  chevron: {
+    flexShrink: 0,
+    transitionProperty: "transform",
+    transitionDuration: "140ms",
+    transitionTimingFunction: "ease",
   },
   doc: {
+    containerType: "inline-size",
     display: "flex",
     flexDirection: "column",
     gap: "12px",
@@ -47,7 +63,7 @@ const useStyles = makeStyles({
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     lineHeight: tokens.lineHeightBase400,
     color: tokens.colorNeutralForeground1,
-    overflowWrap: "anywhere",
+    overflowWrap: "break-word",
     whiteSpace: "normal",
   },
   h1: {
@@ -79,7 +95,7 @@ const useStyles = makeStyles({
   },
   dl: {
     display: "grid",
-    gridTemplateColumns: "minmax(112px, 176px) minmax(0, 1fr)",
+    gridTemplateColumns: "minmax(88px, 128px) minmax(0, 1fr)",
     rowGap: "8px",
     columnGap: "14px",
     margin: 0,
@@ -87,6 +103,10 @@ const useStyles = makeStyles({
     borderRadius: tokens.borderRadiusLarge,
     backgroundColor: tokens.colorNeutralBackground1,
     border: `1px solid ${tokens.colorNeutralStroke2}`,
+    "@container (max-width: 380px)": {
+      gridTemplateColumns: "1fr",
+      rowGap: "4px",
+    },
     "@media (max-width: 480px)": {
       gridTemplateColumns: "1fr",
       rowGap: "4px",
@@ -104,7 +124,7 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground1,
     fontSize: tokens.fontSizeBase300,
     lineHeight: tokens.lineHeightBase400,
-    overflowWrap: "anywhere",
+    overflowWrap: "break-word",
     whiteSpace: "pre-line",
   },
   list: {
@@ -409,15 +429,36 @@ export function PolicyView({
           if (e.currentTarget.open) read(policy.digest);
         }}
       >
-        <summary className={styles.summary}>阅读隐私规则</summary>
+        <summary className={styles.summary} data-has-chevron="true">
+          <ChevronRightRegular
+            className={styles.chevron}
+            data-disclosure-chevron="true"
+            aria-hidden
+          />
+          <span>阅读隐私规则</span>
+        </summary>
         <TextSnapshot value={policy.privacy} title={`${label}隐私规则.txt`} />
       </details>
       <details className={styles.disclosure}>
-        <summary className={styles.summary}>阅读{label}使用协议</summary>
+        <summary className={styles.summary} data-has-chevron="true">
+          <ChevronRightRegular
+            className={styles.chevron}
+            data-disclosure-chevron="true"
+            aria-hidden
+          />
+          <span>阅读{label}使用协议</span>
+        </summary>
         <TextSnapshot value={policy.terms} title={`${label}使用协议.txt`} />
       </details>
       <details className={styles.disclosure}>
-        <summary className={styles.summary}>权利请求及版本信息</summary>
+        <summary className={styles.summary} data-has-chevron="true">
+          <ChevronRightRegular
+            className={styles.chevron}
+            data-disclosure-chevron="true"
+            aria-hidden
+          />
+          <span>权利请求及版本信息</span>
+        </summary>
         <div className={styles.snapshotWrap}>
           <p className={styles.para}>{policy.rights}</p>
           <p className={styles.para}>
@@ -492,7 +533,14 @@ function SavedEditions({
   if (!older.length) return null;
   return (
     <details className={styles.disclosure}>
-      <summary className={styles.summary}>查阅历史版本</summary>
+      <summary className={styles.summary} data-has-chevron="true">
+        <ChevronRightRegular
+          className={styles.chevron}
+          data-disclosure-chevron="true"
+          aria-hidden
+        />
+        <span>查阅历史版本</span>
+      </summary>
       <div className={styles.snapshotWrap}>
         <p>仅供查阅与保存。服务许可始终以现行版本为准。</p>
         <div className="row">

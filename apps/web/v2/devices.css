@@ -11,6 +11,10 @@
 .deviceEntry > .fui-Button {
   justify-self: start;
 }
+.deviceEntry .fingerprintCopyBtn {
+  min-height: 32px;
+  min-width: 32px;
+}
 .deviceEntry .fingerprint {
   max-width: 40ch;
   color: var(--colorBrandForeground1);

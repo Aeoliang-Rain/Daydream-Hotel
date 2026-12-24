@@ -29,6 +29,7 @@ import { AdminView } from "./AdminView";
 import { Creator } from "./Creator";
 import { LegalEditor } from "./LegalEditor";
 import { PolicyView, TextSnapshot, parseLegalDocument } from "./LegalView";
+import { LoginTool } from "./LoginTool";
 import { StoragePanel } from "./StoragePanel";
 import { PendingManage, VisitPanel } from "./VisitPanel";
 
@@ -126,6 +127,7 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
   });
@@ -210,8 +212,13 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     expect(chipList.textContent).toContain("记住账号 · 开启");
     expect(chipList.textContent).toContain("保持登录 · 关闭");
 
-    // Local permission group pins enabled items above the collapsed disclosure.
+    // Local permission group omits duplicate count in title (badge owns count) and pins enabled items above collapsed disclosure.
     const localGroup = screen.getByLabelText("本机逐项权限状态");
+    const localTitle = localGroup.querySelector("strong")?.textContent;
+    expect(localTitle).toBe("本机权限（酒店本地后端鉴权）");
+    expect(localTitle).not.toContain("已开启");
+    const cloudGroup = screen.getByLabelText("云端逐项权限状态");
+    expect(cloudGroup.querySelector("strong")?.textContent).toBe("云端权限（酒店服务端鉴权）");
     const localDetails = localGroup.querySelector("details") as HTMLDetailsElement;
     expect(localDetails).toBeTruthy();
     expect(localDetails.open).toBe(false);
@@ -240,9 +247,15 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     });
   });
 
-  it("PendingManage auto-verifies on window focus and document visibilitychange", async () => {
+  it("PendingManage debounces focus/visibilitychange (400ms) and polls silently every 3000ms while visible", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
     const onDone = vi.fn();
     rpcMock
+      .mockResolvedValueOnce({ state: "pending" })
       .mockResolvedValueOnce({ state: "pending" })
       .mockResolvedValueOnce({ state: "completed", discardSyncKey: true });
 
@@ -260,28 +273,48 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       </FluentProvider>,
     );
 
-    await act(async () => {
+    // Burst of focus + visibilitychange within 400ms coalesces into a single check.
+    act(() => {
       window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
     });
-    await waitFor(() => {
-      expect(rpcMock).toHaveBeenCalledTimes(1);
-      expect(rpcMock).toHaveBeenCalledWith("checkManagePrompt", {
-        prompt: "11111111-1111-4111-8111-111111111111",
-      });
+    expect(rpcMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(rpcMock).toHaveBeenCalledTimes(1);
+    expect(rpcMock).toHaveBeenCalledWith("checkManagePrompt", {
+      prompt: "11111111-1111-4111-8111-111111111111",
     });
     expect(onDone).not.toHaveBeenCalled();
 
+    // Hidden tab skips background interval polling.
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(rpcMock).toHaveBeenCalledTimes(1);
+
+    // Visible tab resumes 3000ms silent polling and completes automatically.
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "visible",
     });
     await act(async () => {
-      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(3000);
     });
-    await waitFor(() => {
-      expect(rpcMock).toHaveBeenCalledTimes(2);
-      expect(onDone).toHaveBeenCalledWith("已在独立管理页完成撤销并轮换同步密钥，状态已刷新。");
+    expect(rpcMock).toHaveBeenCalledTimes(2);
+    expect(onDone).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
     });
+    expect(rpcMock).toHaveBeenCalledTimes(3);
+    expect(onDone).toHaveBeenCalledWith("已在独立管理页完成撤销并轮换同步密钥，状态已刷新。");
   });
 
   it("Studio Creator.css aligns 3-col form top and switches toggle icon when expanded", async () => {
@@ -463,6 +496,14 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       expect(t.className.length).toBeGreaterThan(0);
     }
 
+    // Every LegalView disclosure <summary> renders an explicit rotating chevron indicator (R2-UI-1).
+    const summaries = Array.from(container.querySelectorAll("details > summary"));
+    expect(summaries.length).toBe(3);
+    for (const s of summaries) {
+      expect(s.getAttribute("data-has-chevron")).toBe("true");
+      expect(s.querySelector('svg[data-disclosure-chevron="true"]')).toBeTruthy();
+    }
+
     cleanup();
     const { container: snapContainer } = render(
       <FluentProvider theme={webLightTheme}>
@@ -470,6 +511,45 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       </FluentProvider>,
     );
     expect(snapContainer.querySelectorAll("ul li strong").length).toBe(1);
+  });
+
+  it("all inline-flex disclosure summaries, LoginTool toggle, LegalView container query, and mobile shelf scrim meet R2 UI polish", () => {
+    const legalSrc = readFileSync(resolve(process.cwd(), "v2/LegalView.tsx"), "utf8");
+    expect(legalSrc).toContain('containerType: "inline-size"');
+    expect(legalSrc).toContain('"@container (max-width: 380px)"');
+    expect(legalSrc).toContain('gridTemplateColumns: "minmax(88px, 128px) minmax(0, 1fr)"');
+    expect(legalSrc).toContain('overflowWrap: "break-word"');
+    expect(legalSrc).not.toContain('overflowWrap: "anywhere"');
+
+    for (const rel of ["v2/AdminView.tsx", "v2/StoragePanel.tsx"]) {
+      const src = readFileSync(resolve(process.cwd(), rel), "utf8");
+      expect(src).toContain('"& summary:not([data-has-chevron])::before"');
+      expect(src).toContain('"& details[open] > summary:not([data-has-chevron])::before"');
+      expect(src).toContain('"&::-webkit-details-marker"');
+    }
+    for (const rel of ["v2/Creator.css", "v2/Studio.css"]) {
+      const src = readFileSync(resolve(process.cwd(), rel), "utf8");
+      expect(src).toContain("summary:not([data-has-chevron])::before");
+      expect(src).toContain("details[open] > summary:not([data-has-chevron])::before");
+      expect(src).toContain("summary::-webkit-details-marker");
+    }
+
+    const hotelCss = readFileSync(resolve(process.cwd(), "v2/hotel.css"), "utf8");
+    expect(
+      hotelCss.match(/var\(--colorNeutralBackground2\)\s+72%,\s*transparent\s+96%/g)?.length,
+    ).toBe(4);
+    expect(
+      hotelCss.match(/\.sky\s+\.shelfWelcome\s+p\s*\{\s*max-width:\s*min\(22ch,\s*68%\);/g)?.length,
+    ).toBe(2);
+
+    const { container } = render(
+      <FluentProvider theme={webLightTheme}>
+        <LoginTool select={vi.fn()} busy={false} />
+      </FluentProvider>,
+    );
+    const aiBtn = screen.getByRole("button", { name: "登录时配对 AI（可选）" });
+    expect(aiBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector("button svg")).toBeTruthy();
   });
 
   it("AdminView unifies overview cards, StoragePanel renders segmented capacity bar, hides spurious 使用中 when unfiltered, and formats zh-CN 24h timestamps", async () => {

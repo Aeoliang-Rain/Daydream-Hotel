@@ -170,6 +170,20 @@ function readTone(): ToneChoice {
   return stored === "day" || stored === "night" ? stored : "system";
 }
 
+export function syncThemeColor(night: boolean) {
+  if (typeof document === "undefined" || !document.head) return;
+  for (const el of Array.from(document.head.querySelectorAll('meta[name="theme-color"][media]'))) {
+    el.remove();
+  }
+  let meta = document.head.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.appendChild(meta);
+  }
+  meta.content = night ? theme.night.colorNeutralBackground2 : theme.day.colorNeutralBackground2;
+}
+
 type WebInfo = { channel?: string; hasAccounts?: boolean; loaded: boolean };
 
 function Auth({
@@ -278,6 +292,9 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     return () => query.removeListener(sync);
   }, []);
   const night = toneChoice === "system" ? systemNight : toneChoice === "night";
+  useEffect(() => {
+    syncThemeColor(night);
+  }, [night]);
   const [motion, animate] = useState(() => read("ddh.motion") ?? "play");
   const [unsaved, warn] = useState(false);
   useEffect(() => {

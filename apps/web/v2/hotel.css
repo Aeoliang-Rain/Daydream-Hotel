@@ -548,21 +548,23 @@ body,
     background: linear-gradient(
       90deg,
       var(--colorNeutralBackground2) 0%,
-      var(--colorNeutralBackground2) 58%,
-      transparent 100%
+      var(--colorNeutralBackground2) 72%,
+      transparent 96%
     );
   }
   .sky .shelfWelcome .shelfLandscape::after {
     background: linear-gradient(
       90deg,
       var(--colorNeutralBackground2) 0%,
-      var(--colorNeutralBackground2) 64%,
-      transparent 100%
+      var(--colorNeutralBackground2) 72%,
+      transparent 96%
     );
   }
-  .sky .shelfWelcome p,
   .sky .shelfWelcome h2 {
     max-width: 100%;
+  }
+  .sky .shelfWelcome p {
+    max-width: min(22ch, 68%);
   }
 }
 @media (max-width: 720px) {
@@ -575,21 +577,23 @@ body,
     background: linear-gradient(
       90deg,
       var(--colorNeutralBackground2) 0%,
-      var(--colorNeutralBackground2) 58%,
-      transparent 100%
+      var(--colorNeutralBackground2) 72%,
+      transparent 96%
     );
   }
   .sky .shelfWelcome .shelfLandscape::after {
     background: linear-gradient(
       90deg,
       var(--colorNeutralBackground2) 0%,
-      var(--colorNeutralBackground2) 64%,
-      transparent 100%
+      var(--colorNeutralBackground2) 72%,
+      transparent 96%
     );
   }
-  .sky .shelfWelcome p,
   .sky .shelfWelcome h2 {
     max-width: 100%;
+  }
+  .sky .shelfWelcome p {
+    max-width: min(22ch, 68%);
   }
 }
 @media (max-width: 650px) {

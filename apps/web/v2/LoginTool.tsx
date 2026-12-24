@@ -1,4 +1,5 @@
 import { Button, Radio, RadioGroup } from "@fluentui/react-components";
+import { ChevronDownRegular, ChevronRightRegular } from "@fluentui/react-icons";
 import { useEffect, useState } from "react";
 import { post } from "./connection";
 
@@ -59,7 +60,13 @@ export function LoginTool({
   }, [waiting, busy, pairing, select]);
   return (
     <section>
-      <Button appearance="subtle" disabled={opening || busy} onClick={() => void toggle()}>
+      <Button
+        appearance="subtle"
+        aria-expanded={waiting}
+        icon={waiting ? <ChevronDownRegular /> : <ChevronRightRegular />}
+        disabled={opening || busy}
+        onClick={() => void toggle()}
+      >
         {waiting ? "取消本次 AI 配对" : "登录时配对 AI（可选）"}
       </Button>
       {error && <output>{error}</output>}
