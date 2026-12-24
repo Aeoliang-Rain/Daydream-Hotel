@@ -13,12 +13,35 @@
 }
 .creator button {
   white-space: normal;
+  min-height: 36px;
+  min-width: 32px;
+}
+.creator .fui-Input {
+  min-height: 36px;
+}
+.creator .fui-Input__input {
+  min-height: 32px;
+}
+.creator .fui-Select select {
+  min-height: 36px;
+}
+.creator .fui-Tab {
+  min-height: 36px;
+}
+.creator .fui-Checkbox,
+.creator .fui-Switch {
+  min-height: 36px;
+  align-items: center;
 }
 .creator [hidden] {
   display: none;
 }
 .creator summary {
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
   padding-block: 6px;
 }
 .creator code {
@@ -97,6 +120,7 @@
 .creatorFields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  align-items: flex-start;
   gap: 16px;
 }
 .creatorSpan {

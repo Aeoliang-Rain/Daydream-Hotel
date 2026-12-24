@@ -11,6 +11,28 @@
 .studioLab pre {
   font: var(--fontSizeBase200) / var(--lineHeightBase300) var(--fontFamilyMonospace);
 }
+.studioLab .fui-Input {
+  min-height: 36px;
+}
+.studioLab .fui-Input__input {
+  min-height: 32px;
+}
+.studioLab .fui-Select select,
+.studioLab .fui-Button,
+.studioLab .fui-Switch,
+.studioLab .fui-Checkbox {
+  min-height: 36px;
+}
+.studioLab .fui-Button {
+  min-width: 32px;
+}
+.studioLab summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  cursor: pointer;
+}
 .studioScroll {
   overflow: auto;
   max-height: min(70vh, 780px);

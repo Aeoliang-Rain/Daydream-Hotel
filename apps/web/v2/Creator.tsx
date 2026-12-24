@@ -4,6 +4,7 @@ import {
   ArrowSyncRegular,
   BoxRegular,
   BranchForkRegular,
+  ChevronUpRegular,
   DataUsageRegular,
   DatabaseRegular,
   LockClosedRegular,
@@ -134,7 +135,11 @@ export function Creator({
           刷新
         </Button>
         {!debug && projects && (
-          <Button icon={<AddRegular />} aria-expanded={!!opening} onClick={() => create(!opening)}>
+          <Button
+            icon={opening ? <ChevronUpRegular /> : <AddRegular />}
+            aria-expanded={!!opening}
+            onClick={() => create(!opening)}
+          >
             {opening ? "收起创建表单" : "创建梦境"}
           </Button>
         )}

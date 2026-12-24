@@ -41,7 +41,7 @@ export function StudioLab({ project }: { project?: Current }) {
       load(result);
     }
     say(
-      `加载于 ${new Date().toLocaleTimeString()} · ${locked ? "锁文件与摘要一致" : "模块摘要一致，未提供锁文件"}`,
+      `加载于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })} · ${locked ? "锁文件与摘要一致" : "模块摘要一致，未提供锁文件"}`,
     );
     tell("");
   }, []);
