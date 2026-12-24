@@ -66,14 +66,26 @@ async fn main() -> std::io::Result<()> {
             .find(|f| f.is_file())
             .ok_or_else(|| std::io::Error::other("Microsoft Edge required"))?;
         let profile = std::env::temp_dir().join(format!("daydream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&profile)?;
         let mut child = Command::new(edge)
             .arg(format!("--app={url}"))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg("--inprivate")
+            .arg("--disable-features=Translate,msEdgeSidebarV2,EdgeCollections")
+            .arg("--disable-translate")
+            .arg("--lang=zh-CN")
+            .arg("--disable-extensions")
+            .arg("--disable-background-networking")
+            .arg("--disable-sync")
+            .arg("--window-size=1280,840")
             .arg(format!("--user-data-dir={}", profile.display()))
             .spawn()?;
-        tokio::select! {result=server=>result,_=tokio::task::spawn_blocking(move||child.wait())=>Ok(())}
+        let outcome = tokio::select! {
+            result = server => result,
+            _ = tokio::task::spawn_blocking(move || child.wait()) => Ok(()),
+        };
+        let _ = std::fs::remove_dir_all(&profile);
+        outcome
     }
 }
 

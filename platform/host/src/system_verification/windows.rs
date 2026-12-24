@@ -6,8 +6,10 @@ use ::windows::{
     },
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_TIMEOUT, WPARAM},
+        Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         System::{
             LibraryLoader::GetModuleHandleW,
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             RemoteDesktop::*,
             Threading::WaitForSingleObject,
             WinRT::{
@@ -16,7 +18,7 @@ use ::windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{HSTRING, PWSTR, factory, w},
+    core::{BOOL, HSTRING, PWSTR, factory, w},
 };
 use std::{
     collections::HashMap,
@@ -83,6 +85,116 @@ fn owns(renderer: &Renderer, window: HWND) -> bool {
 pub(crate) fn foreground(port: u16) -> bool {
     registered(port)
         .is_some_and(|owner| owns(&owner, unsafe { GetForegroundWindow() }) && epoch() != 0)
+}
+
+pub(crate) fn system_prefers_dark() -> bool {
+    let mut value: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: stack-allocated u32 with RRF_RT_REG_DWORD writes at most 4 bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value == 0
+}
+
+pub(crate) fn apply_titlebar_theme(port: u16, dark: bool) -> bool {
+    let Some(owner) = registered(port) else {
+        return false;
+    };
+    // SAFETY: retained OwnedHandle guarantees the child is alive and PID unrecycled.
+    let alive = unsafe {
+        WaitForSingleObject(HANDLE(owner.process.as_raw_handle()), 0) == WAIT_TIMEOUT
+    };
+    if !alive {
+        return false;
+    }
+    struct Ctx {
+        pid: u32,
+        dark: BOOL,
+        applied: bool,
+    }
+    unsafe extern "system" fn visit(h: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points to stack-pinned `Ctx` for synchronous `EnumWindows`.
+        unsafe {
+            let ctx = &mut *(param.0 as *mut Ctx);
+            let mut owner_pid = 0u32;
+            if GetWindowThreadProcessId(h, Some(&mut owner_pid)) != 0
+                && owner_pid == ctx.pid
+                && IsWindowVisible(h).as_bool()
+            {
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&ctx.dark as *const BOOL).cast(),
+                    size_of::<BOOL>() as u32,
+                );
+                ctx.applied = true;
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        pid: owner.pid,
+        dark: BOOL::from(dark),
+        applied: false,
+    };
+    // SAFETY: `ctx` outlives synchronous `EnumWindows`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut ctx as *mut Ctx) as isize)) };
+    ctx.applied
+}
+
+pub(crate) fn focus_window(port: u16) -> bool {
+    let Some(owner) = registered(port) else {
+        return false;
+    };
+    // SAFETY: retained OwnedHandle guarantees the child is alive and PID unrecycled.
+    let alive = unsafe {
+        WaitForSingleObject(HANDLE(owner.process.as_raw_handle()), 0) == WAIT_TIMEOUT
+    };
+    if !alive {
+        return false;
+    }
+    // SAFETY: best-effort foreground allowance for our verified renderer PID.
+    let _ = unsafe { AllowSetForegroundWindow(owner.pid) };
+    struct Ctx {
+        pid: u32,
+        focused: bool,
+    }
+    unsafe extern "system" fn visit(h: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points to stack-pinned `Ctx` for synchronous `EnumWindows`.
+        unsafe {
+            let ctx = &mut *(param.0 as *mut Ctx);
+            let mut owner_pid = 0u32;
+            if GetWindowThreadProcessId(h, Some(&mut owner_pid)) != 0
+                && owner_pid == ctx.pid
+                && IsWindowVisible(h).as_bool()
+            {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = BringWindowToTop(h);
+                let _ = SetForegroundWindow(h);
+                ctx.focused = true;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        pid: owner.pid,
+        focused: false,
+    };
+    // SAFETY: `ctx` outlives synchronous `EnumWindows`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut ctx as *mut Ctx) as isize)) };
+    ctx.focused
 }
 
 // A message-only window would miss WM_POWERBROADCAST. Keep an ordinary,

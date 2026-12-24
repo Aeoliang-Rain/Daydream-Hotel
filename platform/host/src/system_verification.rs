@@ -3,7 +3,10 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{Registration, available, epoch, foreground, register};
+pub(crate) use windows::{
+    Registration, apply_titlebar_theme, available, epoch, focus_window, foreground, register,
+    system_prefers_dark,
+};
 
 #[cfg(target_os = "android")]
 mod android;

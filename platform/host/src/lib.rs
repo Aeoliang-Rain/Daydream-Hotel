@@ -171,10 +171,46 @@ pub(crate) fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result
 }
 
 #[cfg(windows)]
+pub(crate) const EDGE_UI_ARGS: &[&str] = &[
+    "--disable-features=Translate,msEdgeSidebarV2,EdgeCollections",
+    "--disable-translate",
+    "--lang=zh-CN",
+];
+
+#[cfg(windows)]
+fn post_wm_close_for_pid(pid: u32) {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+            },
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn visit(h: HWND, param: LPARAM) -> BOOL {
+        let mut owner = 0u32;
+        // SAFETY: synchronous EnumWindows callback checking top-level window owner PID.
+        unsafe {
+            if GetWindowThreadProcessId(h, Some(&mut owner)) != 0
+                && owner == param.0 as u32
+                && IsWindowVisible(h).as_bool()
+            {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+    // SAFETY: callback is synchronous and treats param as an integer PID.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(pid as isize)) };
+}
+
+#[cfg(windows)]
 pub(crate) struct SpawnedBrowser {
     pid: u32,
     process: std::os::windows::io::OwnedHandle,
     created_at: u64,
+    close_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 #[cfg(windows)]
@@ -196,6 +232,20 @@ impl SpawnedBrowser {
     }
 
     pub(crate) fn from_child(child: &std::process::Child) -> Option<Self> {
+        Self::from_child_inner(child, None)
+    }
+
+    fn from_child_with_close(
+        child: &std::process::Child,
+        close_tx: std::sync::mpsc::SyncSender<()>,
+    ) -> Option<Self> {
+        Self::from_child_inner(child, Some(close_tx))
+    }
+
+    fn from_child_inner(
+        child: &std::process::Child,
+        close_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Option<Self> {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         use windows::Win32::Foundation::HANDLE;
         let process = child.as_handle().try_clone_to_owned().ok()?;
@@ -204,7 +254,20 @@ impl SpawnedBrowser {
             pid: child.id(),
             process,
             created_at,
+            close_tx: std::sync::Mutex::new(close_tx),
         })
+    }
+
+    pub(crate) fn close(&self) {
+        if let Ok(mut guard) = self.close_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.try_send(());
+            return;
+        }
+        if self.is_alive() {
+            post_wm_close_for_pid(self.pid);
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -377,6 +440,8 @@ struct StagedLogin {
     privacy: Option<approval::Session>,
     #[cfg(any(windows, target_os = "android"))]
     tool: Option<automation::login::Candidate>,
+    #[cfg(windows)]
+    auth_browser: Option<Arc<SpawnedBrowser>>,
 }
 struct Connection {
     disconnected: bool,
@@ -665,6 +730,163 @@ fn loopback_test_ca(entry: &str) -> Option<reqwest::Certificate> {
     reqwest::Certificate::from_pem(&pem).ok()
 }
 
+#[cfg(any(
+    test,
+    all(windows, any(debug_assertions, feature = "loopback-test-ca"))
+))]
+struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(debug_assertions, feature = "loopback-test-ca"))
+))]
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = input.first()?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let &len_byte = input.get(1)?;
+    let (header_len, value_len) = if len_byte < 0x80 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+            return None;
+        }
+        // DER mandates minimal-length encoding (no leading zero byte, length >= 128).
+        if input[2] == 0 {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (2 + num_octets, len)
+    };
+    let end = header_len.checked_add(value_len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some(DerTlv {
+        tag,
+        full: &input[..end],
+        value: &input[header_len..end],
+        rest: &input[end..],
+    })
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(debug_assertions, feature = "loopback-test-ca"))
+))]
+fn extract_cert_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return None;
+    }
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let mut cur = tbs.value;
+    // Optional explicit [0] version tag (0xA0)
+    if cur.first() == Some(&0xA0) {
+        cur = read_der_tlv(cur)?.rest;
+    }
+    // serialNumber (INTEGER 0x02)
+    let serial = read_der_tlv(cur)?;
+    if serial.tag != 0x02 {
+        return None;
+    }
+    cur = serial.rest;
+    // signature, issuer, validity, subject (4 SEQUENCEs)
+    for _ in 0..4 {
+        let field = read_der_tlv(cur)?;
+        if field.tag != 0x30 {
+            return None;
+        }
+        cur = field.rest;
+    }
+    // subjectPublicKeyInfo (SEQUENCE 0x30)
+    let spki = read_der_tlv(cur)?;
+    if spki.tag != 0x30 {
+        return None;
+    }
+    let alg = read_der_tlv(spki.value)?;
+    let key = read_der_tlv(alg.rest)?;
+    if alg.tag != 0x30 || key.tag != 0x03 || !key.rest.is_empty() {
+        return None;
+    }
+    Some(spki.full)
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(debug_assertions, feature = "loopback-test-ca"))
+))]
+fn extract_pem_spki_pins(pem: &[u8]) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let text = std::str::from_utf8(pem).ok()?;
+    let mut pins = Vec::new();
+    let mut rest = text;
+    while let Some(start_idx) = rest.find(BEGIN) {
+        let after_begin = &rest[start_idx + BEGIN.len()..];
+        let end_idx = after_begin.find(END)?;
+        let body: String = after_begin[..end_idx]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = STANDARD.decode(body.as_bytes()).ok()?;
+        let spki = extract_cert_spki_der(&der)?;
+        let hash = ring::digest::digest(&ring::digest::SHA256, spki);
+        let pin = STANDARD.encode(hash.as_ref());
+        if !pins.contains(&pin) {
+            pins.push(pin);
+        }
+        if pins.len() >= 8 {
+            break;
+        }
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    (!pins.is_empty()).then(|| pins.join(","))
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(debug_assertions, feature = "loopback-test-ca"))
+))]
+fn loopback_test_ca_spki_for_path(url: &Url, path: &std::path::Path) -> Option<String> {
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("localhost" | "127.0.0.1")) {
+        return None;
+    }
+    let pem = std::fs::read(path).ok()?;
+    extract_pem_spki_pins(&pem)
+}
+
+#[cfg(all(windows, any(test, debug_assertions, feature = "loopback-test-ca")))]
+fn loopback_test_ca_spki(url: &Url) -> Option<String> {
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("localhost" | "127.0.0.1")) {
+        return None;
+    }
+    let path = std::env::var_os("DAYDREAM_LOOPBACK_CA_PEM").map(PathBuf::from)?;
+    loopback_test_ca_spki_for_path(url, &path)
+}
+
+#[cfg(all(windows, not(any(test, debug_assertions, feature = "loopback-test-ca"))))]
+fn loopback_test_ca_spki(_url: &Url) -> Option<String> {
+    None
+}
+
 async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcome<Connection> {
     let entry = address(v["entry"].as_str().ok_or_else(bad)?)?;
     let mut headers = HeaderMap::new();
@@ -809,6 +1031,8 @@ struct Pending {
     credential: String,
     expires: tokio::time::Instant,
     channel: Option<BrowserChannel>,
+    #[cfg(windows)]
+    auth_browser: Option<Arc<SpawnedBrowser>>,
 }
 
 struct BrowserChannel {
@@ -1025,7 +1249,11 @@ fn open_profile(
         "--disable-background-networking",
         "--disable-sync",
     ])
+    .args(EDGE_UI_ARGS)
     .arg(format!("--user-data-dir={}", profile.display()));
+    if let Some(spki) = loopback_test_ca_spki(url) {
+        cmd.arg(format!("--ignore-certificate-errors-spki-list={spki}"));
+    }
     if done.is_some() {
         cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
             .arg("--proxy-bypass-list=<-loopback>")
@@ -1044,40 +1272,61 @@ fn open_profile(
         let _ = std::fs::remove_dir_all(&profile);
         fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED")
     })?;
-    let Some(browser) = SpawnedBrowser::from_child(&agent).map(Arc::new) else {
+    let (close_tx, close_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let Some(browser) = SpawnedBrowser::from_child_with_close(&agent, close_tx).map(Arc::new)
+    else {
         let _ = agent.kill();
         let _ = agent.wait();
         let _ = std::fs::remove_dir_all(&profile);
         return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
     };
     std::thread::spawn(move || {
-        // Only the dedicated temporary community profile belongs to this
-        // window. End it on logout, replacement or explicit disconnect.
-        if let Some(signal) = done.as_ref() {
-            loop {
-                match agent.try_wait() {
-                    Ok(None) if signal.is_closed() => {
-                        let _ = agent.kill();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(150)),
-                    _ => break,
+        // End the dedicated temporary profile on close signal, community disconnect, or user exit.
+        loop {
+            match agent.try_wait() {
+                Ok(None) if done.as_ref().is_some_and(|s| s.is_closed()) => {
+                    let _ = agent.kill();
+                    break;
                 }
+                Ok(None) if close_rx.try_recv().is_ok() => {
+                    post_wm_close_for_pid(agent.id());
+                    let mut exited = false;
+                    for _ in 0..24 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if !matches!(agent.try_wait(), Ok(None)) {
+                            exited = true;
+                            break;
+                        }
+                    }
+                    if !exited {
+                        let _ = agent.kill();
+                    }
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                _ => break,
             }
         }
         let _ = agent.wait();
         if let Some(callback) = done {
             let _ = callback.send(());
         }
-        if profile.parent() == Some(std::env::temp_dir().as_path())
-            && profile
-                .file_name()
-                .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
-            && profile
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
-        {
-            let _ = std::fs::remove_dir_all(profile);
+        for _ in 0..8 {
+            if profile.parent() == Some(std::env::temp_dir().as_path())
+                && profile
+                    .file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("ddh-auth-"))
+                && profile
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+            {
+                if std::fs::remove_dir_all(&profile).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            } else {
+                break;
+            }
         }
     });
     Ok(browser)
@@ -1157,6 +1406,17 @@ async fn login(
     {
         return Err(upstream());
     }
+    let ticket_expires_at = value["ticketExpiresAt"].as_u64();
+    let login_expires_at = value["loginExpiresAt"].as_u64();
+    let with_expiry = |mut body: Value| {
+        if let Some(ts) = ticket_expires_at {
+            body["ticketExpiresAt"] = json!(ts);
+        }
+        if let Some(ts) = login_expires_at {
+            body["loginExpiresAt"] = json!(ts);
+        }
+        body
+    };
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut channel = if tunnel {
         Some(BrowserChannel::new(&url).ok_or_else(upstream)?)
@@ -1167,7 +1427,7 @@ async fn login(
     if mode == "internal" {
         let browser = open_isolated(&url, tunnel, s.port)?;
         if let Some(ch) = channel.as_mut() {
-            ch.attach_browser(browser);
+            ch.attach_browser(browser.clone());
         }
         c.pending = Some(Pending {
             tool,
@@ -1179,9 +1439,10 @@ async fn login(
             state,
             credential: pending,
             channel,
+            auth_browser: Some(browser),
             expires: tokio::time::Instant::now() + Duration::from_secs(300),
         });
-        return Ok(Json(json!({"opened":true,"mode":mode})));
+        return Ok(Json(with_expiry(json!({"opened":true,"mode":mode}))));
     }
     c.pending = Some(Pending {
         #[cfg(any(windows,target_os="android"))]
@@ -1194,6 +1455,8 @@ async fn login(
         state,
         credential: pending,
         channel,
+        #[cfg(windows)]
+        auth_browser: None,
         expires: tokio::time::Instant::now() + Duration::from_secs(300),
     });
     #[cfg(target_os = "android")]
@@ -1205,11 +1468,21 @@ async fn login(
                 "ISOLATED_LOGIN_REQUIRED",
             ));
         }
-        return Ok(Json(json!({"opened":true,"mode":mode})));
+        return Ok(Json(with_expiry(json!({"opened":true,"mode":mode}))));
     }
-    Ok(Json(json!({"authorize":url.as_str(),"mode":mode})))
+    Ok(Json(with_expiry(
+        json!({"authorize":url.as_str(),"mode":mode}),
+    )))
 }
-async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&'static str> {
+async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<Response> {
+    callback_with_confirm(s, raw, choices::begin_staged_confirmation).await
+}
+
+async fn callback_with_confirm(
+    s: Shared,
+    raw: Option<String>,
+    start_confirm: fn(&Shared, &mut Connection, &Value),
+) -> Outcome<Response> {
     let query = raw.filter(|v| v.len() < 8192).ok_or_else(bad)?;
     let params = url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
     let states = params
@@ -1229,6 +1502,18 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         return Err(signed_out());
     }
     let pending = c.pending.take().unwrap();
+    #[cfg(windows)]
+    let auth_browser = pending.auth_browser;
+    #[cfg(windows)]
+    let close_auth_later = |browser: Option<Arc<SpawnedBrowser>>, port: u16| {
+        if let Some(browser) = browser {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                browser.close();
+                let _ = system_verification::focus_window(port);
+            });
+        }
+    };
     // Retire a cancelled operation at the hotel as well, without forwarding
     // an ambiguous code or allowing any consent from this failed sign-in.
     let mut codes = params.iter().filter(|(k, _)| k == "code");
@@ -1250,15 +1535,33 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
     } else {
         res
     };
-    let res = res.send().await.map_err(|_| upstream())?;
+    let res = match res.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            #[cfg(windows)]
+            close_auth_later(auth_browser, s.port);
+            return Err(upstream());
+        }
+    };
     if res.status() != StatusCode::SEE_OTHER {
+        #[cfg(windows)]
+        close_auth_later(auth_browser, s.port);
         return Err(signed_out());
     }
     if cancelled || res.headers().get(header::LOCATION).is_some_and(|v| v == "/?cancelled") {
+        #[cfg(windows)]
+        close_auth_later(auth_browser, s.port);
         return Err(fail(StatusCode::UNAUTHORIZED, "LOGIN_CANCELLED"));
     }
     // Nothing in the active connection changes until the new cookie is valid.
-    let session = credential(&res, &format!("__Host-ddh-{}-session", s.product))?;
+    let session = match credential(&res, &format!("__Host-ddh-{}-session", s.product)) {
+        Ok(cookie) => cookie,
+        Err(e) => {
+            #[cfg(windows)]
+            close_auth_later(auth_browser, s.port);
+            return Err(e);
+        }
+    };
     let visit = res
         .headers()
         .get("x-hotel-visit")
@@ -1317,6 +1620,8 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
             let routing = c.routing.clone();
             drop(lock);
             let _ = revoke_cloud_session(&http, &entry, &routing, &session).await;
+            #[cfg(windows)]
+            close_auth_later(auth_browser, s.port);
             return Err(signed_out());
         }
     };
@@ -1328,10 +1633,81 @@ async fn callback(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Outcome<&
         privacy,
         #[cfg(any(windows, target_os = "android"))]
         tool: pending.tool,
+        #[cfg(windows)]
+        auth_browser,
     });
     c.choices = staged_choices;
-    choices::begin_staged_confirmation(&s, c, &me_preview);
-    Ok("认证已完成。请关闭此页并返回白日梦酒店客户端。")
+    start_confirm(&s, c, &me_preview);
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, HeaderValue::from_static("/client/callback/done")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        ],
+    )
+        .into_response())
+}
+
+async fn callback_done() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+                ),
+            ),
+        ],
+        choices::render_callback_done_html(),
+    )
+        .into_response()
+}
+
+async fn info(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+    if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !site.eq_ignore_ascii_case("same-origin")
+        && !site.eq_ignore_ascii_case("none")
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "UNTRUSTED_CALLER"));
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    let channel = preferences::channel().unwrap_or("stable");
+    #[cfg(not(any(windows, target_os = "android")))]
+    let channel = "stable";
+    let lock = s.connection.lock().await;
+    let (authenticated, instance, modes, legal, transport) = match lock.as_ref() {
+        Some(c) => (
+            c.session.is_some(),
+            json!(c.instance),
+            json!(c.modes),
+            c.legal.clone(),
+            if c.tunnel { "tunnel" } else { "direct" },
+        ),
+        None => (false, Value::Null, json!([]), Value::Null, "direct"),
+    };
+    Ok(Json(json!({
+        "product": s.product,
+        "native": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "channel": channel,
+        "authenticated": authenticated,
+        "instance": instance,
+        "modes": modes,
+        "legal": legal,
+        "nativeIdentityTransport": transport,
+    })))
 }
 #[cfg(windows)]
 async fn focus(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
@@ -1715,8 +2091,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             };
         let req = choices::LocalManageRequest {
             summary: format!(
-                "白日梦酒店（{}）· 独立本机权限与隐私管理\n仅限本次登录；撤销后立即生效并中止无其他授权的在途采集、联网或后台任务。",
-                s.product
+                "{} · 独立本机权限与隐私管理\n仅限本次登录；撤销后立即生效并中止无其他授权的在途采集、联网或后台任务。",
+                choices::product_label(&s.product)
             ),
             preset,
             active_local,
@@ -2619,6 +2995,15 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
             if c.binding.owner.is_some() {
                 c.binding.verify(&h)?
             }
+            #[cfg(windows)]
+            {
+                if let Some(browser) = c.pending.as_mut().and_then(|p| p.auth_browser.take()) {
+                    browser.close();
+                }
+                if let Some(browser) = c.staged.as_mut().and_then(|st| st.auth_browser.take()) {
+                    browser.close();
+                }
+            }
             if s.product=="traveler" && c.binding.owner.is_some() {
                 // Logout must still revoke the authenticated session even if
                 // the OS has already removed access to its notification store.
@@ -2707,11 +3092,13 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
         .route("/client/playback",post(automation::media::manage))
         .route("/client/background",post(automation::background::manage));
     let router = router
+        .route("/client/info", get(info))
         .route("/client/activate", post(activate))
         .route("/client/connect", post(connect))
         .route("/client/login", post(login))
         .route("/client/logout", post(logout))
         .route("/client/callback", get(callback))
+        .route("/client/callback/done", get(callback_done))
         .route("/client/rpc", post(call));
     let router=device_worker::assets(router,root)
  .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
@@ -2983,6 +3370,8 @@ mod tests {
                     privacy: None,
                     #[cfg(any(windows, target_os = "android"))]
                     tool: None,
+                    #[cfg(windows)]
+                    auth_browser: None,
                 }),
                 tunnel: false,
                 session: None,
@@ -3496,6 +3885,7 @@ mod tests {
                     credential: format!("__Host-ddh-traveler-pending={}", "p".repeat(43)),
                     expires: tokio::time::Instant::now() + Duration::from_secs(60),
                     channel: Some(pending_ch),
+                    auth_browser: None,
                 }),
                 staged: None,
                 tunnel: true,
@@ -3869,6 +4259,509 @@ mod tests {
             .unwrap();
         assert_eq!(slow_res.unwrap_err().0, StatusCode::UNAUTHORIZED);
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a2_callback_redirects_to_clean_done_page_without_code_or_state_and_serves_branded_card() {
+        let session_cookie = format!("__Host-ddh-traveler-session={}", "b".repeat(43));
+        let cookie_for_srv = session_cookie.clone();
+        let mock = Router::new()
+            .route(
+                "/client/callback",
+                get(move || {
+                    let cookie = cookie_for_srv.clone();
+                    async move {
+                        (
+                            StatusCode::SEE_OTHER,
+                            [
+                                (header::LOCATION, HeaderValue::from_static("/")),
+                                (
+                                    header::SET_COOKIE,
+                                    HeaderValue::from_str(&format!(
+                                        "{cookie}; Path=/; HttpOnly; SameSite=Lax"
+                                    ))
+                                    .unwrap(),
+                                ),
+                            ],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/client/rpc",
+                post(|| async {
+                    Json(json!({
+                        "id": uuid::Uuid::new_v4().to_string(),
+                        "name": "小梦",
+                        "loginChoices": {"preset": "personal", "cloudAllowed": [], "cloudPrivacy": false}
+                    }))
+                }),
+            );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, mock).await;
+        });
+        let entry = format!("http://{addr}");
+        let state_val = "s".repeat(43);
+
+        let conn = Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding: profiles::Binding::new(
+                profiles::Route {
+                    entry: entry.clone(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap(),
+            #[cfg(windows)]
+            surfaces: None,
+            entry,
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .unwrap(),
+            pending: Some(Pending {
+                #[cfg(any(windows, target_os = "android"))]
+                tool: None,
+                login: approval::Login {
+                    internal: true,
+                    tunnel: false,
+                    origin: "https://id.example.test".into(),
+                },
+                state: state_val.clone(),
+                credential: format!("__Host-ddh-traveler-pending={}", "p".repeat(43)),
+                expires: tokio::time::Instant::now() + Duration::from_secs(60),
+                channel: None,
+                #[cfg(windows)]
+                auth_browser: None,
+            }),
+            staged: None,
+            tunnel: false,
+            session: None,
+            modes: vec!["internal".into()],
+            legal: Value::Null,
+            session_gen: next_session_gen(),
+            #[cfg(any(windows, target_os = "android"))]
+            verified_custody: None,
+            #[cfg(any(windows, target_os = "android"))]
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(Access::new("restore")),
+            port: 54330,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        let noop_confirm: fn(&Shared, &mut Connection, &Value) = |_, _, _| {};
+        let resp = callback_with_confirm(
+            host.clone(),
+            Some(format!("code=secret-auth-code&state={state_val}&iss=https%3A%2F%2Fid.example.test")),
+            noop_confirm,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let loc = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(loc, "/client/callback/done");
+        assert!(!loc.contains('?'));
+        assert!(!loc.contains("code"));
+        assert!(!loc.contains("state"));
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+
+        // Verify /client/callback/done serves crisp branded Fluent 2 HTML with strict CSP.
+        let done_resp = callback_done().await;
+        assert_eq!(done_resp.status(), StatusCode::OK);
+        assert_eq!(done_resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(done_resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(done_resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(done_resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let csp = done_resp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("base-uri 'none'"));
+        let done_body = axum::body::to_bytes(done_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let done_html = String::from_utf8(done_body.to_vec()).unwrap();
+        assert!(done_html.contains("<title>认证已完成 · 白日梦酒店</title>"));
+        assert!(done_html.contains("认证已完成，您可以安全关闭此标签页"));
+        assert!(done_html.contains("<svg class=\"emblem\""));
+
+        srv.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a2_stage2_resolution_closes_spawned_internal_auth_browser() {
+        let mut dummy = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 10 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let (close_tx, close_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let browser = Arc::new(SpawnedBrowser::from_child_with_close(&dummy, close_tx).unwrap());
+
+        let op_id = uuid::Uuid::new_v4();
+        let session_cookie = format!("__Host-ddh-traveler-session={}", "c".repeat(43));
+        let mut staged_choices = choices::Choices::stage_handshake(
+            op_id,
+            "traveler",
+            session_cookie.clone(),
+            login_policy::LoginPreset::Personal,
+            login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal),
+            std::collections::BTreeSet::new(),
+            1000,
+            60,
+        )
+        .unwrap();
+        assert_eq!(staged_choices.begin(), Some(op_id));
+        let conn = Connection {
+            disconnected: false,
+            choices: staged_choices,
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding: profiles::Binding::new(
+                profiles::Route {
+                    entry: "https://hotel.invalid".into(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap(),
+            surfaces: None,
+            entry: "https://hotel.invalid".into(),
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: Some(StagedLogin {
+                operation_id: op_id,
+                session: session_cookie,
+                visit: None,
+                privacy: None,
+                tool: None,
+                auth_browser: Some(browser),
+            }),
+            tunnel: false,
+            session: None,
+            modes: vec!["internal".into()],
+            legal: Value::Null,
+            session_gen: next_session_gen(),
+            verified_custody: None,
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(Access::new("restore")),
+            port: 54331,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        let res = choices::resolve_staged_confirmation(&host, op_id, 0, 1010).await;
+        assert!(matches!(res, choices::HandshakeResolution::Confirmed { .. }));
+        assert!(
+            close_rx.try_recv().is_ok(),
+            "internal auth browser must receive close signal after Stage 2 completes"
+        );
+        let _ = dummy.kill();
+        let _ = dummy.wait();
+    }
+
+    #[tokio::test]
+    async fn b8_client_info_reports_authenticated_state_accurately() {
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(Access::new("restore")),
+            port: 54332,
+            product: "traveler".into(),
+            connection: Mutex::new(None),
+        });
+
+        // 1. Disconnected -> authenticated: false
+        let Json(v0) = info(State(host.clone()), HeaderMap::new()).await.unwrap();
+        assert_eq!(v0["product"], "traveler");
+        assert_eq!(v0["native"], true);
+        assert_eq!(v0["authenticated"], false);
+
+        // 2. Cross-site Sec-Fetch-Site rejected 403
+        let mut bad_h = HeaderMap::new();
+        bad_h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            info(State(host.clone()), bad_h).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Connected without live session (staged only) -> authenticated: false
+        let conn = Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding: profiles::Binding::new(
+                profiles::Route {
+                    entry: "https://hotel.invalid".into(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap(),
+            #[cfg(windows)]
+            surfaces: None,
+            entry: "https://hotel.invalid".into(),
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: true,
+            session: None,
+            modes: vec!["internal".into(), "external".into()],
+            legal: json!({"version": 1}),
+            session_gen: next_session_gen(),
+            #[cfg(any(windows, target_os = "android"))]
+            verified_custody: None,
+            #[cfg(any(windows, target_os = "android"))]
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        };
+        *host.connection.lock().await = Some(conn);
+        let Json(v1) = info(State(host.clone()), HeaderMap::new()).await.unwrap();
+        assert_eq!(v1["authenticated"], false);
+        assert_eq!(v1["nativeIdentityTransport"], "tunnel");
+
+        // 4. Live signed-in session -> authenticated: true
+        host.connection.lock().await.as_mut().unwrap().session =
+            Some(format!("__Host-ddh-traveler-session={}", "z".repeat(43)));
+        let Json(v2) = info(State(host.clone()), HeaderMap::new()).await.unwrap();
+        assert_eq!(v2["authenticated"], true);
+    }
+
+    #[test]
+    fn b2_spki_pin_extraction_matches_openssl_and_rejects_non_loopback_hosts() {
+        let dir = std::env::temp_dir().join(format!("ddh-spki-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("openssl");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd.current_dir(&dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "openssl failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        std::fs::write(
+            dir.join("openssl.cnf"),
+            "[req]\ndistinguished_name=subject\n[subject]\n",
+        )
+        .unwrap();
+        run(&[
+            "req",
+            "-config",
+            "openssl.cnf",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Loopback Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+        ]);
+        // Extract expected SPKI DER via openssl and hash with SHA-256 + standard Base64.
+        let pub_pem = run(&["x509", "-in", "ca.pem", "-pubkey", "-noout"]);
+        std::fs::write(dir.join("pub.pem"), &pub_pem).unwrap();
+        let spki_der = run(&["pkey", "-pubin", "-in", "pub.pem", "-outform", "DER"]);
+        let expected_hash = ring::digest::digest(&ring::digest::SHA256, &spki_der);
+        let expected_pin =
+            base64::engine::general_purpose::STANDARD.encode(expected_hash.as_ref());
+
+        let ca_path = dir.join("ca.pem");
+        // Loopback HTTPS hosts return the exact SPKI pin.
+        for allowed in [
+            "https://localhost:8444/_ddh/start/abc",
+            "https://127.0.0.1:8444/_ddh/start/abc",
+            "https://localhost/",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert_eq!(
+                loopback_test_ca_spki_for_path(&url, &ca_path).as_deref(),
+                Some(expected_pin.as_str()),
+                "expected SPKI pin for {allowed}"
+            );
+        }
+        // Non-loopback hosts and plaintext HTTP MUST be rejected!
+        for rejected in [
+            "https://example.com/_ddh/start/abc",
+            "https://localhost.evil.test/_ddh/start/abc",
+            "https://127.0.0.2:8444/_ddh/start/abc",
+            "http://localhost:8444/_ddh/start/abc",
+            "http://127.0.0.1:8444/_ddh/start/abc",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(
+                loopback_test_ca_spki_for_path(&url, &ca_path).is_none(),
+                "must reject non-loopback or non-https URL: {rejected}"
+            );
+        }
+        // Corrupted or non-cert PEM fails closed without panicking.
+        assert!(extract_pem_spki_pins(b"not a pem").is_none());
+        assert!(
+            extract_pem_spki_pins(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+            )
+            .is_none()
+        );
+        assert!(extract_cert_spki_der(&[0x30, 0x80, 0x00, 0x00]).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b3_login_forwards_ticket_and_login_expiry_timestamps() {
+        let state_val = "s".repeat(43);
+        let pending_cookie = format!("__Host-ddh-traveler-pending={}", "p".repeat(43));
+        let auth_url = format!(
+            "https://id.example.test/authorize?state={state_val}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A54333%2Fclient%2Fcallback"
+        );
+        let cookie_srv = pending_cookie.clone();
+        let auth_srv = auth_url.clone();
+        let mock = Router::new().route(
+            "/client/login",
+            post(move || {
+                let cookie = cookie_srv.clone();
+                let authorize = auth_srv.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::SET_COOKIE,
+                            HeaderValue::from_str(&format!("{cookie}; Path=/; HttpOnly")).unwrap(),
+                        )],
+                        Json(json!({
+                            "authorize": authorize,
+                            "mode": "external",
+                            "ticketExpiresAt": 1766540180000_u64,
+                            "loginExpiresAt": 1766540300000_u64,
+                        })),
+                    )
+                }
+            }),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, mock).await;
+        });
+        let entry = format!("http://{addr}");
+        let access = Access::new("restore");
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54333"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&access.ticket).unwrap(),
+        );
+        let conn = Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding: profiles::Binding::new(
+                profiles::Route {
+                    entry: entry.clone(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap(),
+            #[cfg(windows)]
+            surfaces: None,
+            entry,
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: false,
+            session: None,
+            modes: vec!["external".into()],
+            legal: Value::Null,
+            session_gen: next_session_gen(),
+            #[cfg(any(windows, target_os = "android"))]
+            verified_custody: None,
+            #[cfg(any(windows, target_os = "android"))]
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 54333,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        let Json(resp) = login(
+            State(host),
+            h,
+            Json(json!({"mode": "external", "legal": null})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["mode"], "external");
+        assert_eq!(resp["authorize"], auth_url);
+        assert_eq!(resp["ticketExpiresAt"], 1766540180000_u64);
+        assert_eq!(resp["loginExpiresAt"], 1766540300000_u64);
         srv.abort();
     }
 }

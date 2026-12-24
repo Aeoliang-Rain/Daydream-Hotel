@@ -120,23 +120,45 @@ fn settings(root: &Path, product: &str, change: &Value) -> Result<Value, ()> {
     }
     Ok(out)
 }
+#[cfg(windows)]
+pub(super) fn effective_dark_mode(product: &str) -> bool {
+    if let (Ok(base), Ok(ch)) = (root(), channel())
+        && let Ok(raw) = fs::read_to_string(base.join("preferences").join(ch).join(product).join("tone"))
+    {
+        match raw.trim() {
+            "night" => return true,
+            "day" => return false,
+            _ => {}
+        }
+    }
+    crate::system_verification::system_prefers_dark()
+}
 pub(super) async fn handle(
     State(s): State<Shared>,
     h: HeaderMap,
     Json(change): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
-    tokio::task::spawn_blocking(move || {
+    #[cfg(windows)]
+    let tone_changed = change.get("name").and_then(Value::as_str) == Some("ddh.tone");
+    let state = s.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let path = root()?
             .join("preferences")
             .join(channel()?)
-            .join(&s.product);
-        settings(&path, &s.product, &change)
+            .join(&state.product);
+        settings(&path, &state.product, &change)
     })
     .await
     .unwrap_or(Err(()))
     .map(Json)
-    .map_err(|_| fail(StatusCode::BAD_REQUEST, "PREFERENCES_UNAVAILABLE"))
+    .map_err(|_| fail(StatusCode::BAD_REQUEST, "PREFERENCES_UNAVAILABLE"))?;
+    #[cfg(windows)]
+    if tone_changed {
+        let dark = effective_dark_mode(&s.product);
+        let _ = crate::system_verification::apply_titlebar_theme(s.port, dark);
+    }
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {

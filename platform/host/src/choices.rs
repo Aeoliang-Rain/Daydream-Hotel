@@ -65,6 +65,14 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
+pub(super) fn product_label(product: &str) -> &'static str {
+    match product {
+        "studio" => "造梦空间",
+        "admin" => "酒店后台",
+        _ => "白日梦酒店",
+    }
+}
+
 pub(super) fn preset_label(preset: LoginPreset) -> &'static str {
     match preset {
         LoginPreset::Personal => "个人",
@@ -753,11 +761,7 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
             .take(40)
             .collect::<String>()
     };
-    let product = match s.product.as_str() {
-        "admin" => "白日梦酒店后台",
-        "studio" => "造梦空间",
-        _ => "白日梦酒店",
-    };
+    let product = product_label(&s.product);
     let origin = url::Url::parse(&c.entry)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
@@ -820,7 +824,9 @@ pub(super) async fn resolve_staged_decision(
     decision: Option<LocalLoginDecision>,
     now_secs: u64,
 ) -> HandshakeResolution {
-    let (resolution, revoke_target) = {
+    #[cfg(windows)]
+    let mut auth_browser_to_close: Option<std::sync::Arc<crate::SpawnedBrowser>> = None;
+    let (resolution, revoke_target, should_focus) = {
         let mut guard = s.connection.lock().await;
         let Some(current) = guard.as_mut() else {
             return HandshakeResolution::Ignored;
@@ -835,6 +841,10 @@ pub(super) async fn resolve_staged_decision(
         match &resolution {
             HandshakeResolution::Confirmed { policy } => {
                 let staged = current.staged.take().unwrap();
+                #[cfg(windows)]
+                {
+                    auth_browser_to_close = staged.auth_browser;
+                }
                 #[cfg(any(windows, target_os = "android"))]
                 {
                     current.automation.complete_login(staged.tool);
@@ -845,13 +855,20 @@ pub(super) async fn resolve_staged_decision(
                 current.session = Some(staged.session);
                 current.visit = staged.visit;
                 current.privacy = staged.privacy;
-                (resolution, None)
+                (resolution, None, true)
             }
             HandshakeResolution::RolledBack {
                 cloud_session_to_revoke,
                 ..
             } => {
-                current.staged = None;
+                #[cfg(windows)]
+                {
+                    auth_browser_to_close = current.staged.take().and_then(|st| st.auth_browser);
+                }
+                #[cfg(not(windows))]
+                {
+                    current.staged = None;
+                }
                 current.session = None;
                 current.visit = None;
                 current.privacy = None;
@@ -868,14 +885,25 @@ pub(super) async fn resolve_staged_decision(
                         sid,
                     ))
                 };
-                (resolution, revoke)
+                (resolution, revoke, true)
             }
-            HandshakeResolution::Ignored => (resolution, None),
+            HandshakeResolution::Ignored => (resolution, None, false),
         }
     };
     if let Some((http, entry, routing, sid)) = revoke_target {
         let _ = super::revoke_cloud_session(&http, &entry, &routing, &sid).await;
     }
+    #[cfg(windows)]
+    {
+        if let Some(browser) = auth_browser_to_close {
+            browser.close();
+        }
+        if should_focus {
+            let _ = crate::system_verification::focus_window(s.port);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = should_focus;
     resolution
 }
 
@@ -1079,42 +1107,88 @@ pub(super) fn ask_manage(request: &LocalManageRequest) -> Option<LocalManageDeci
     }
 }
 
+const BRAND_EMBLEM_SVG: &str = concat!(
+    "<svg class=\"emblem\" width=\"32\" height=\"32\" viewBox=\"0 0 256 256\" aria-hidden=\"true\">",
+    "<defs>",
+    "<linearGradient id=\"ddhSq\" x1=\".15\" y1=\".01\" x2=\".75\" y2=\".95\">",
+    "<stop offset=\"0\" stop-color=\"#4A599D\"/><stop offset=\".5\" stop-color=\"#222E61\"/><stop offset=\"1\" stop-color=\"#141C40\"/>",
+    "</linearGradient>",
+    "<linearGradient id=\"ddhOc\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
+    "<stop offset=\"0\" stop-color=\"#99E5FE\"/><stop offset=\".5\" stop-color=\"#A1C3FF\"/><stop offset=\"1\" stop-color=\"#BDACFF\"/>",
+    "</linearGradient>",
+    "<linearGradient id=\"ddhFn\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
+    "<stop offset=\"0\" stop-color=\"#C9F2FF\"/><stop offset=\"1\" stop-color=\"#7BA3EC\"/>",
+    "</linearGradient>",
+    "</defs>",
+    "<rect width=\"256\" height=\"256\" rx=\"60\" fill=\"url(#ddhSq)\"/>",
+    "<g transform=\"translate(9 14) scale(.88)\">",
+    "<path fill=\"url(#ddhOc)\" fill-rule=\"evenodd\" d=\"M24 156C22 114 69 90 120 102C155 111 181 114 191 82C170 82 149 72 145 46C165 48 185 48 197 66C204 42 226 35 242 32C242 62 224 76 209 82C209 146 174 188 116 198C75 204 26 191 24 156ZM36 162C58 182 113 183 161 152C133 181 68 201 36 162ZM66 139a6 6 0 1 0 12 0a6 6 0 1 0-12 0Z\"/>",
+    "<path fill=\"url(#ddhFn)\" fill-rule=\"evenodd\" d=\"M98 161C116 162 135 197 138 221C111 217 88 196 88 177Q88 160 98 161Z\"/>",
+    "<path fill=\"#FFE4A7\" fill-rule=\"evenodd\" d=\"M27 111C32 84 51 61 75 54Q82 52 77 60C56 68 40 86 27 111Z\"/>",
+    "<g transform=\"translate(108 49) scale(1.167)\"><path fill=\"#FFDA89\" fill-rule=\"evenodd\" d=\"M0-24C3-7 7-3 23 0C7 3 3 7 0 24C-3 7-7 3-23 0C-7-3-3-7 0-24Z\"/></g>",
+    "<circle cx=\"48\" cy=\"48\" r=\"4.4\" fill=\"#FFDA89\"/>",
+    "</g></svg>"
+);
+
+const ICON_SHIELD: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"m7.2 10.2 1.9 1.9 3.7-4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+
+pub(super) fn render_callback_done_html() -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"referrer\" content=\"no-referrer\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+<meta name=\"color-scheme\" content=\"light dark\">\
+<title>认证已完成 · 白日梦酒店</title>\
+<style>\
+:root{{color-scheme:light dark;\
+--ddh-canvas:#f5f8ff;--ddh-surface:#ffffff;--ddh-tint:#e4edff;\
+--ddh-text:#1d3358;--ddh-muted:#425976;--ddh-line:#d7e2f3;\
+--ddh-primary:#37598d;--ddh-success:#176747;--ddh-success-bg:#eaf7f1;--ddh-success-line:#b6e0cc;\
+--ddh-shadow:0 0 2px rgb(29 51 88 / 0.12),0 16px 32px rgb(29 51 88 / 0.14);}}\
+@media (prefers-color-scheme:dark){{:root{{\
+--ddh-canvas:#151935;--ddh-surface:#202747;--ddh-tint:#2a3356;\
+--ddh-text:#faf6ff;--ddh-muted:#c7cfe9;--ddh-line:#394365;\
+--ddh-primary:#ffdca2;--ddh-success:#8ae4bc;--ddh-success-bg:#1c3638;--ddh-success-line:#2e5b59;\
+--ddh-shadow:0 0 2px rgb(0 0 0 / 0.34),0 16px 32px rgb(0 0 0 / 0.44);}}}}\
+*{{box-sizing:border-box;}}\
+body{{margin:0;min-height:100dvh;padding:24px 16px;display:grid;place-items:center;\
+background:linear-gradient(150deg,var(--ddh-canvas) 0%,var(--ddh-tint) 100%);\
+color:var(--ddh-text);font:400 14px/1.55 \"Segoe UI Variable Text\",\"Segoe UI\",\"Microsoft YaHei UI\",\"Noto Sans SC\",sans-serif;}}\
+main.card{{width:min(440px,100%);background:var(--ddh-surface);border:1px solid var(--ddh-line);\
+border-radius:16px;box-shadow:var(--ddh-shadow);padding:28px 26px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;}}\
+.emblem{{width:48px;height:48px;border-radius:12px;}}\
+.status-pill{{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;\
+background:var(--ddh-success-bg);border:1px solid var(--ddh-success-line);color:var(--ddh-success);font-size:12.5px;font-weight:600;}}\
+h1{{margin:0;font-size:20px;line-height:1.3;font-weight:600;color:var(--ddh-text);}}\
+p.lead{{margin:0;font-size:14.5px;font-weight:500;color:var(--ddh-text);}}\
+p.sub{{margin:0;font-size:12.5px;color:var(--ddh-muted);line-height:1.55;}}\
+@media (prefers-reduced-motion:reduce){{*,*::before,*::after{{transition:none!important;animation:none!important;}}}}\
+@media (forced-colors:active){{:root{{--ddh-canvas:Canvas;--ddh-surface:Canvas;--ddh-tint:Canvas;\
+--ddh-text:CanvasText;--ddh-muted:CanvasText;--ddh-line:CanvasText;--ddh-success:CanvasText;\
+--ddh-success-bg:Canvas;--ddh-success-line:CanvasText;--ddh-shadow:none;}}}}\
+</style></head><body><main class=\"card\">\
+{BRAND_EMBLEM_SVG}\
+<div class=\"status-pill\">{ICON_SHIELD}<span>白日梦酒店 · 认证已完成</span></div>\
+<h1>认证已完成</h1>\
+<p class=\"lead\">认证已完成，您可以安全关闭此标签页</p>\
+<p class=\"sub\">请返回白日梦酒店客户端继续本机确认。若使用内置认证窗口，完成确认后将自动关闭。</p>\
+</main></body></html>"
+    )
+}
+
 #[cfg(any(windows, test))]
 mod isolated_modal {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    const BRAND_EMBLEM_SVG: &str = concat!(
-        "<svg class=\"emblem\" width=\"32\" height=\"32\" viewBox=\"0 0 256 256\" aria-hidden=\"true\">",
-        "<defs>",
-        "<linearGradient id=\"ddhSq\" x1=\".15\" y1=\".01\" x2=\".75\" y2=\".95\">",
-        "<stop offset=\"0\" stop-color=\"#4A599D\"/><stop offset=\".5\" stop-color=\"#222E61\"/><stop offset=\"1\" stop-color=\"#141C40\"/>",
-        "</linearGradient>",
-        "<linearGradient id=\"ddhOc\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
-        "<stop offset=\"0\" stop-color=\"#99E5FE\"/><stop offset=\".5\" stop-color=\"#A1C3FF\"/><stop offset=\"1\" stop-color=\"#BDACFF\"/>",
-        "</linearGradient>",
-        "<linearGradient id=\"ddhFn\" x1=\".1\" y1=\".7\" x2=\".85\" y2=\".22\">",
-        "<stop offset=\"0\" stop-color=\"#C9F2FF\"/><stop offset=\"1\" stop-color=\"#7BA3EC\"/>",
-        "</linearGradient>",
-        "</defs>",
-        "<rect width=\"256\" height=\"256\" rx=\"60\" fill=\"url(#ddhSq)\"/>",
-        "<g transform=\"translate(9 14) scale(.88)\">",
-        "<path fill=\"url(#ddhOc)\" fill-rule=\"evenodd\" d=\"M24 156C22 114 69 90 120 102C155 111 181 114 191 82C170 82 149 72 145 46C165 48 185 48 197 66C204 42 226 35 242 32C242 62 224 76 209 82C209 146 174 188 116 198C75 204 26 191 24 156ZM36 162C58 182 113 183 161 152C133 181 68 201 36 162ZM66 139a6 6 0 1 0 12 0a6 6 0 1 0-12 0Z\"/>",
-        "<path fill=\"url(#ddhFn)\" fill-rule=\"evenodd\" d=\"M98 161C116 162 135 197 138 221C111 217 88 196 88 177Q88 160 98 161Z\"/>",
-        "<path fill=\"#FFE4A7\" fill-rule=\"evenodd\" d=\"M27 111C32 84 51 61 75 54Q82 52 77 60C56 68 40 86 27 111Z\"/>",
-        "<g transform=\"translate(108 49) scale(1.167)\"><path fill=\"#FFDA89\" fill-rule=\"evenodd\" d=\"M0-24C3-7 7-3 23 0C7 3 3 7 0 24C-3 7-7 3-23 0C-7-3-3-7 0-24Z\"/></g>",
-        "<circle cx=\"48\" cy=\"48\" r=\"4.4\" fill=\"#FFDA89\"/>",
-        "</g></svg>"
-    );
-
-    const ICON_SHIELD: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"m7.2 10.2 1.9 1.9 3.7-4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
     const ICON_RETENTION: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"14\" height=\"12\" rx=\"2.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M7 8.5h6M7 11.5h4\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>";
     const ICON_SDK: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"3\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/></svg>";
     const ICON_WARN: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 3.2 17.2 16a1 1 0 0 1-.87 1.5H3.67A1 1 0 0 1 2.8 16L10 3.2Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"M10 7.8v4.2M10 14.4h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
     const ICON_CLOCK: &str = "<svg width=\"15\" height=\"15\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 6v4.2l2.8 1.6\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
     const ICON_INFO: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 9v4.2M10 6.5h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
     const ICON_KEY: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"M10 7.2v3.6M10 13.3h.01\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>";
+    const ICON_CHEVRON: &str = "<svg class=\"chevron\" width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"m5.5 7.75 4.5 4.5 4.5-4.5\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
 
     const MODAL_CSS: &str = concat!(
         ":root{color-scheme:light dark;",
@@ -1123,51 +1197,66 @@ mod isolated_modal {
         "--ddh-primary:#37598d;--ddh-hover:#294875;--ddh-pressed:#193760;--ddh-on-primary:#ffffff;",
         "--ddh-focus:#234b93;--ddh-link:#234f9a;--ddh-success:#176747;--ddh-warning:#875009;",
         "--ddh-danger:#aa283d;--ddh-on-danger:#ffffff;--ddh-danger-bg:#fdf2f4;--ddh-danger-bg-hover:#f9e3e7;--ddh-danger-line:#e4b5be;",
-        "--ddh-preset-line:#b4c8e8;--ddh-shadow-card:0 0 2px rgb(29 51 88 / 0.12),0 14px 28px rgb(29 51 88 / 0.14);}",
+        "--ddh-preset-line:#b4c8e8;--ddh-footer-bg:rgb(255 255 255 / 0.88);",
+        "--ddh-shadow-card:0 0 2px rgb(29 51 88 / 0.12),0 14px 28px rgb(29 51 88 / 0.14);}",
         "@media (prefers-color-scheme:dark){:root{",
         "--ddh-canvas:#151935;--ddh-surface:#202747;--ddh-tint:#2a3356;",
         "--ddh-text:#faf6ff;--ddh-muted:#c7cfe9;--ddh-line:#394365;--ddh-stroke:#97a6c9;",
         "--ddh-primary:#ffdca2;--ddh-hover:#ffe9c7;--ddh-pressed:#ffc571;--ddh-on-primary:#1b203c;",
         "--ddh-focus:#a8daff;--ddh-link:#a8d9ff;--ddh-success:#8ae4bc;--ddh-warning:#ffda87;",
         "--ddh-danger:#ffa7b7;--ddh-on-danger:#1b203c;--ddh-danger-bg:#32233b;--ddh-danger-bg-hover:#3e2a47;--ddh-danger-line:#6b435a;",
-        "--ddh-preset-line:#566389;--ddh-shadow-card:0 0 2px rgb(0 0 0 / 0.34),0 14px 28px rgb(0 0 0 / 0.44);}}",
+        "--ddh-preset-line:#566389;--ddh-footer-bg:rgb(32 39 71 / 0.88);",
+        "--ddh-shadow-card:0 0 2px rgb(0 0 0 / 0.34),0 14px 28px rgb(0 0 0 / 0.44);}}",
         "*{box-sizing:border-box;}",
-        "body{margin:0;min-height:100dvh;padding:20px 16px;display:grid;place-items:center;",
+        "body{margin:0;min-height:100dvh;padding:12px 14px;display:flex;flex-direction:column;align-items:center;",
         "background:linear-gradient(150deg,var(--ddh-canvas) 0%,var(--ddh-tint) 100%);",
-        "color:var(--ddh-text);font:400 14px/1.5 \"Segoe UI Variable Text\",\"Segoe UI\",\"Microsoft YaHei UI\",\"Noto Sans SC\",sans-serif;}",
-        "main.card{width:min(660px,100%);background:var(--ddh-surface);border:1px solid var(--ddh-line);",
-        "border-radius:16px;box-shadow:var(--ddh-shadow-card);padding:20px 22px;display:flex;flex-direction:column;gap:14px;min-width:0;}",
-        ".head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--ddh-line);}",
+        "color:var(--ddh-text);font:400 14px/1.45 \"Segoe UI Variable Text\",\"Segoe UI\",\"Microsoft YaHei UI\",\"Noto Sans SC\",sans-serif;}",
+        "main.card{width:min(700px,100%);margin:auto 0;background:var(--ddh-surface);border:1px solid var(--ddh-line);",
+        "border-radius:16px;box-shadow:var(--ddh-shadow-card);padding:18px 20px 0;display:flex;flex-direction:column;gap:12px;min-width:0;}",
+        ".head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--ddh-line);}",
         ".brand{display:flex;align-items:center;gap:12px;min-width:0;}",
         ".emblem{width:32px;height:32px;flex:none;border-radius:8px;}",
         ".eyebrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;font-size:12px;font-weight:600;color:var(--ddh-muted);}",
         ".trust-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--ddh-tint);color:var(--ddh-primary);border:1px solid var(--ddh-line);font-size:11.5px;line-height:16px;font-weight:600;}",
-        "h1{font-size:20px;line-height:1.3;font-weight:600;margin:0;color:var(--ddh-text);}",
+        "h1{font-size:19px;line-height:1.3;font-weight:600;margin:0;color:var(--ddh-text);}",
         ".preset-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ddh-muted);font-weight:500;padding-top:2px;}",
         ".badge{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;font-size:12.5px;line-height:18px;font-weight:600;}",
         ".badge-preset{background:var(--ddh-tint);color:var(--ddh-primary);border:1px solid var(--ddh-preset-line);}",
-        ".context-card{border-radius:12px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);padding:12px 16px;display:flex;flex-direction:column;gap:10px;}",
-        ".cloud-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--ddh-muted);padding-bottom:10px;border-bottom:1px solid var(--ddh-line);}",
+        ".context-card{border-radius:12px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);padding:10px 14px;display:flex;flex-direction:column;gap:8px;}",
+        ".cloud-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--ddh-muted);padding-bottom:8px;border-bottom:1px solid var(--ddh-line);}",
         ".cloud-strip svg{color:var(--ddh-primary);flex:none;}",
-        ".cloud-val{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;background:var(--ddh-surface);border:1px solid var(--ddh-line);color:var(--ddh-text);font-size:12.5px;font-weight:600;}",
+        ".cloud-val{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;background:var(--ddh-surface);border:1px solid var(--ddh-line);color:var(--ddh-text);font-size:12px;font-weight:600;}",
         ".cloud-val.has-risk{background:var(--ddh-danger-bg);border-color:var(--ddh-danger-line);color:var(--ddh-danger);}",
-        ".summary{display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere;}",
-        ".sum-lead{margin:0;font-size:13.5px;font-weight:600;color:var(--ddh-text);line-height:1.45;}",
-        ".sum-line{margin:0;font-size:12.5px;color:var(--ddh-muted);line-height:1.5;}",
+        ".summary{display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere;}",
+        ".sum-lead{margin:0;font-size:13px;font-weight:600;color:var(--ddh-text);line-height:1.4;}",
+        ".sum-line{margin:0;font-size:12px;color:var(--ddh-muted);line-height:1.45;}",
         "form{display:flex;flex-direction:column;gap:10px;margin:0;}",
-        ".group{border-radius:12px;border:1px solid var(--ddh-line);background:var(--ddh-surface);overflow:hidden;}",
-        ".group-head{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;background:var(--ddh-canvas);border-bottom:1px solid var(--ddh-line);}",
+        ".group{border-radius:12px;border:1px solid var(--ddh-line);background:var(--ddh-surface);overflow:hidden;transition:border-color 140ms ease,box-shadow 140ms ease;}",
+        ".group-head{display:flex;align-items:flex-start;gap:10px;padding:9px 14px;background:var(--ddh-canvas);border-bottom:1px solid var(--ddh-line);}",
         ".group-head svg{color:var(--ddh-primary);flex:none;margin-top:1px;}",
-        ".group-head h2{margin:0;font-size:14px;line-height:20px;font-weight:600;color:var(--ddh-text);}",
-        ".group-sub{margin:2px 0 0;font-size:12px;line-height:1.4;color:var(--ddh-muted);}",
-        ".group-body{padding:10px 14px 12px;}",
+        ".group-head h2{margin:0;font-size:13.5px;line-height:20px;font-weight:600;color:var(--ddh-text);}",
+        ".group-sub{margin:2px 0 0;font-size:12px;line-height:1.38;color:var(--ddh-muted);}",
+        ".group-body{padding:10px 14px 11px;}",
         ".group-danger{border-color:var(--ddh-danger-line);}",
         ".group-danger .group-head{background:var(--ddh-danger-bg);border-bottom-color:var(--ddh-danger-line);}",
         ".group-danger .group-head svg,.group-danger .group-head h2{color:var(--ddh-danger);}",
         ".group-danger .group-sub{color:var(--ddh-muted);}",
-        ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}",
-        ".stack{display:flex;flex-direction:column;gap:8px;}",
-        ".row{display:flex;align-items:center;gap:10px;min-height:38px;padding:7px 10px;border-radius:8px;border:1px solid var(--ddh-line);background:var(--ddh-canvas);color:var(--ddh-text);font-size:13.5px;font-weight:500;line-height:1.35;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease;}",
+        "details.group-danger:not([open]) .group-head{border-bottom:none;}",
+        "details.group-danger.has-active{border:1.5px solid var(--ddh-danger);box-shadow:0 0 0 2px rgb(170 40 61 / 0.14);}",
+        "summary.high-risk-toggle{list-style:none;cursor:pointer;user-select:none;align-items:center;}",
+        "summary.high-risk-toggle::-webkit-details-marker{display:none;}",
+        "summary.high-risk-toggle:hover{background:var(--ddh-danger-bg-hover);}",
+        "summary.high-risk-toggle:focus-visible{outline:2px solid var(--ddh-focus);outline-offset:-2px;border-radius:10px;}",
+        ".toggle-title{flex:1;min-width:0;}",
+        ".toggle-meta{display:inline-flex;align-items:center;gap:8px;flex:none;margin-left:auto;}",
+        ".risk-count-badge{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;line-height:16px;font-weight:600;background:var(--ddh-surface);border:1px solid var(--ddh-danger-line);color:var(--ddh-danger);}",
+        ".risk-count-badge.active{background:var(--ddh-danger);border-color:var(--ddh-danger);color:var(--ddh-on-danger);}",
+        ".chevron{transition:transform 150ms ease;color:var(--ddh-danger);}",
+        "details[open] .chevron{transform:rotate(180deg);}",
+        ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}",
+        ".grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;}",
+        ".stack{display:flex;flex-direction:column;gap:7px;}",
+        ".row{display:flex;align-items:center;gap:10px;min-height:36px;padding:6px 10px;border-radius:8px;border:1px solid var(--ddh-line);background:var(--ddh-canvas);color:var(--ddh-text);font-size:13px;font-weight:500;line-height:1.35;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease;}",
         ".row:hover{background:var(--ddh-surface);border-color:var(--ddh-stroke);}",
         ".row:has(input:checked){background:var(--ddh-tint);border-color:var(--ddh-primary);font-weight:600;}",
         ".row.warn:has(input:checked){background:var(--ddh-danger-bg);border-color:var(--ddh-danger);font-weight:600;}",
@@ -1184,14 +1273,18 @@ mod isolated_modal {
         ".row-meta{font-size:12px;font-weight:400;color:var(--ddh-muted);line-height:1.4;}",
         ".empty-note{margin:0;display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:var(--ddh-canvas);color:var(--ddh-muted);font-size:13px;}",
         ".empty-note svg{color:var(--ddh-success);flex:none;}",
-        ".hint-strip{margin:0;display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border-radius:8px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);font-size:12.5px;line-height:1.5;color:var(--ddh-muted);}",
-        ".hint-strip svg{color:var(--ddh-primary);flex:none;margin-top:2px;}",
-        ".actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:16px;margin-top:4px;border-top:1px solid var(--ddh-line);}",
+        ".hint-strip{margin:0;display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:8px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);font-size:12px;line-height:1.45;color:var(--ddh-muted);}",
+        ".hint-strip svg{color:var(--ddh-primary);flex:none;margin-top:1px;}",
+        ".footer,.actions{position:sticky;bottom:0;z-index:10;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;",
+        "margin:2px -20px 0;padding:12px 20px 14px;background:var(--ddh-footer-bg);",
+        "backdrop-filter:blur(16px) saturate(1.2);-webkit-backdrop-filter:blur(16px) saturate(1.2);",
+        "border-top:1px solid var(--ddh-line);border-radius:0 0 16px 16px;}",
+        "@supports not (backdrop-filter:blur(1px)){.footer,.actions{background:var(--ddh-surface);}}",
         ".countdown-pill{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:var(--ddh-canvas);border:1px solid var(--ddh-line);color:var(--ddh-muted);font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;}",
         ".countdown-pill svg{flex:none;}",
         ".countdown-pill.urgent{background:var(--ddh-danger-bg);border-color:var(--ddh-danger-line);color:var(--ddh-danger);}",
         ".btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto;}",
-        "button{font:600 14px/1.25 inherit;min-height:40px;padding:8px 18px;border-radius:8px;cursor:pointer;border:1px solid transparent;transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;}",
+        "button{font:600 14px/1.25 inherit;min-height:38px;padding:7px 18px;border-radius:8px;cursor:pointer;border:1px solid transparent;transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;}",
         "button:focus-visible{outline:3px solid var(--ddh-focus);outline-offset:2px;}",
         "button:disabled{opacity:0.48;cursor:not-allowed;}",
         ".btn-secondary{background:var(--ddh-surface);border-color:var(--ddh-stroke);color:var(--ddh-text);}",
@@ -1202,14 +1295,16 @@ mod isolated_modal {
         ".btn-primary:hover:not(:disabled){background:var(--ddh-hover);}",
         ".btn-primary:active:not(:disabled){background:var(--ddh-pressed);}",
         "@media (pointer:coarse){.row,button{min-height:44px;}}",
-        "@media (max-width:540px){body{padding:12px;}main.card{padding:18px 16px;}.grid{grid-template-columns:1fr;}.actions{flex-direction:column;align-items:stretch;}.btns{margin-left:0;flex-direction:column;}.btns button{width:100%;}.countdown-pill{justify-content:center;}}",
+        "@media (max-width:600px){.grid-3{grid-template-columns:repeat(2,minmax(0,1fr));}}",
+        "@media (max-width:540px){body{padding:10px;}main.card{padding:16px 14px 0;}.grid,.grid-3{grid-template-columns:1fr;}.footer,.actions{margin:2px -14px 0;padding:12px 14px 14px;flex-direction:column;align-items:stretch;}.btns{margin-left:0;flex-direction:column;}.btns button{width:100%;}.countdown-pill{justify-content:center;}}",
         "@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;}}",
         "@media (forced-colors:active){:root{",
         "--ddh-canvas:Canvas;--ddh-surface:Canvas;--ddh-tint:Canvas;--ddh-text:CanvasText;--ddh-muted:CanvasText;",
         "--ddh-line:CanvasText;--ddh-stroke:CanvasText;--ddh-primary:Highlight;--ddh-hover:Highlight;--ddh-pressed:Highlight;",
         "--ddh-on-primary:HighlightText;--ddh-focus:Highlight;--ddh-link:LinkText;--ddh-success:CanvasText;--ddh-warning:CanvasText;",
         "--ddh-danger:CanvasText;--ddh-on-danger:HighlightText;--ddh-danger-bg:Canvas;--ddh-danger-bg-hover:Canvas;--ddh-danger-line:CanvasText;",
-        "--ddh-preset-line:CanvasText;--ddh-shadow-card:none;}",
+        "--ddh-preset-line:CanvasText;--ddh-footer-bg:Canvas;--ddh-shadow-card:none;}",
+        ".footer,.actions{backdrop-filter:none;-webkit-backdrop-filter:none;}",
         ".row input[type=\"checkbox\"]{appearance:auto;-webkit-appearance:auto;}",
         "button{border:1px solid ButtonText;}.btn-primary{background:Highlight;color:HighlightText;border-color:Highlight;}}"
     );
@@ -1223,9 +1318,20 @@ mod isolated_modal {
             .replace('\'', "&#39;")
     }
 
+    fn sanitize_product_slugs(summary: &str) -> String {
+        summary
+            .replace("白日梦酒店（traveler）", "白日梦酒店")
+            .replace("白日梦酒店（studio）", "造梦空间")
+            .replace("白日梦酒店（admin）", "酒店后台")
+            .replace("（traveler）", "")
+            .replace("（studio）", "")
+            .replace("（admin）", "")
+    }
+
     fn format_summary_html(summary: &str) -> String {
+        let cleaned = sanitize_product_slugs(summary);
         let mut out = String::new();
-        for (idx, line) in summary
+        for (idx, line) in cleaned
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -1305,18 +1411,36 @@ mod isolated_modal {
             ));
         }
         let mut high_html = String::new();
+        let mut high_checked_count = 0usize;
         for &perm in LoginPermission::HIGH_RISK_LOCAL_PERMISSIONS {
             let wire = perm.wire_name();
-            let ck = if req.local_allowed.contains(&perm) {
-                " checked"
-            } else {
-                ""
-            };
+            let is_checked = req.local_allowed.contains(&perm);
+            if is_checked {
+                high_checked_count += 1;
+            }
+            let ck = if is_checked { " checked" } else { "" };
             high_html.push_str(&format!(
                 "<label class=\"row warn\"><input type=\"checkbox\" name=\"perm\" value=\"{wire}\"{ck}><span>{}</span></label>\n",
                 perm.label_zh()
             ));
         }
+        let product_name = product_label(&req.product);
+        let high_open_attr = if high_checked_count > 0 { " open" } else { "" };
+        let high_active_cls = if high_checked_count > 0 {
+            " has-active"
+        } else {
+            ""
+        };
+        let high_badge_cls = if high_checked_count > 0 {
+            "risk-count-badge active"
+        } else {
+            "risk-count-badge"
+        };
+        let high_badge_text = if high_checked_count > 0 {
+            format!("已开启 {high_checked_count} 项")
+        } else {
+            "默认全部关闭".to_owned()
+        };
         let preset_name = preset_label(req.preset);
         let init_json = serde_json::to_string(&json!({
             "preset": req.preset,
@@ -1330,11 +1454,11 @@ mod isolated_modal {
 <meta name=\"referrer\" content=\"strict-origin\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
-<title>白日梦酒店 · 本次登录的本机权限确认</title>\
+<title>{product_name} · 本次登录的本机权限确认</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
 <div class=\"brand\">{BRAND_EMBLEM_SVG}<div>\
-<div class=\"eyebrow\"><span>白日梦酒店</span><span class=\"trust-pill\">第二段本机确认</span></div>\
+<div class=\"eyebrow\"><span>{product_name}</span><span class=\"trust-pill\">第二段本机确认</span></div>\
 <h1>本次登录的本机权限确认</h1>\
 </div></div>\
 <div class=\"preset-wrap\">当前预设：<span id=\"presetBadge\" class=\"badge badge-preset\" aria-live=\"polite\">{preset_name}</span></div>\
@@ -1347,18 +1471,18 @@ mod isolated_modal {
 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <section class=\"group\" role=\"group\" aria-labelledby=\"g-ret\">\
 <div class=\"group-head\">{ICON_RETENTION}<div><h2 id=\"g-ret\">账号保留方式</h2><p class=\"group-sub\">修改任一项将自动切换为自定义</p></div></div>\
-<div class=\"group-body\"><div class=\"grid\">{retention_html}</div></div>\
+<div class=\"group-body\"><div class=\"grid-3\">{retention_html}</div></div>\
 </section>\
 <section class=\"group\" role=\"group\" aria-labelledby=\"g-sdk\">\
 <div class=\"group-head\">{ICON_SDK}<div><h2 id=\"g-sdk\">普通本机 SDK 能力</h2><p class=\"group-sub\">仅脚本预设默认开启，其余预设默认关闭</p></div></div>\
-<div class=\"group-body\"><div class=\"grid\">{normal_html}</div></div>\
+<div class=\"group-body\"><div class=\"grid-3\">{normal_html}</div></div>\
 </section>\
-<section class=\"group group-danger\" role=\"group\" aria-labelledby=\"g-high\">\
-<div class=\"group-head\">{ICON_WARN}<div><h2 id=\"g-high\">高风险本机权限</h2><p class=\"group-sub\">所有预设默认关闭；开启后将免除对应本机高风险操作的应用内询问，请仅在确有必要时勾选</p></div></div>\
+<details class=\"group group-danger{high_active_cls}\" id=\"highRiskGroup\" role=\"group\" aria-labelledby=\"g-high\"{high_open_attr}>\
+<summary class=\"group-head high-risk-toggle\">{ICON_WARN}<div class=\"toggle-title\"><h2 id=\"g-high\">高风险本机权限</h2><p class=\"group-sub\">所有预设默认关闭；开启后将免除对应高风险操作的应用内询问</p></div><span class=\"toggle-meta\"><span id=\"highRiskCount\" class=\"{high_badge_cls}\" aria-live=\"polite\">{high_badge_text}</span>{ICON_CHEVRON}</span></summary>\
 <div class=\"group-body\"><div class=\"grid\">{high_html}</div></div>\
-</section>\
+</details>\
 <p id=\"hint\" class=\"hint-strip\" aria-live=\"polite\">{ICON_INFO}<span>登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。按 Esc 取消登录。</span></p>\
-<div class=\"actions\">\
+<div class=\"actions footer\">\
 <span class=\"countdown-pill\" id=\"countdownWrap\">{ICON_CLOCK}<span id=\"countdown\" aria-live=\"off\">剩余 118 秒</span></span>\
 <div class=\"btns\">\
 <button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\" class=\"btn-secondary\">取消登录</button>\
@@ -1368,10 +1492,14 @@ mod isolated_modal {
 const rem=document.getElementById('ret_rememberAccount');const data=document.getElementById('ret_retainLocalData');\
 const stay=document.getElementById('ret_keepLoggedIn');const auto=document.getElementById('ret_autoLogin');\
 const bg=document.getElementById('ret_backgroundOnline');const keys=document.getElementById('ret_retainDeviceKeys');\
+const hg=document.getElementById('highRiskGroup');const hc=document.getElementById('highRiskCount');\
 function sync(){{if(!rem.checked){{data.checked=false;stay.checked=false;auto.checked=false;bg.checked=false;keys.checked=false;}}\
 if(!stay.checked){{auto.checked=false;bg.checked=false;}}\
 data.disabled=!rem.checked;stay.disabled=!rem.checked;keys.disabled=!rem.checked;\
 auto.disabled=!rem.checked||!stay.checked;bg.disabled=!rem.checked||!stay.checked;\
+const highOn=hg?hg.querySelectorAll('input[name=perm]:checked').length:0;\
+if(hg){{hg.classList.toggle('has-active',highOn>0);if(highOn>0)hg.open=true;}}\
+if(hc){{hc.textContent=highOn>0?'已开启 '+highOn+' 项':'默认全部关闭';hc.classList.toggle('active',highOn>0);}}\
 const perms=[...f.querySelectorAll('input[name=perm]:checked')].map(e=>e.value).sort();\
 const initPerms=(INIT.localAllowed||[]).slice().sort();\
 const sameRet=rem.checked===INIT.retention.rememberAccount&&data.checked===INIT.retention.retainLocalData&&\
@@ -1722,17 +1850,25 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
         } else {
             ""
         };
-        let summary_html = format_summary_html(&req.summary);
+        let cleaned_summary = sanitize_product_slugs(&req.summary);
+        let product_name = if cleaned_summary.contains("造梦空间") {
+            "造梦空间"
+        } else if cleaned_summary.contains("酒店后台") {
+            "酒店后台"
+        } else {
+            "白日梦酒店"
+        };
+        let summary_html = format_summary_html(&cleaned_summary);
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
 <meta name=\"referrer\" content=\"strict-origin\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
-<title>白日梦酒店 · 独立本机权限与隐私管理</title>\
+<title>{product_name} · 独立本机权限与隐私管理</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
 <div class=\"brand\">{BRAND_EMBLEM_SVG}<div>\
-<div class=\"eyebrow\"><span>白日梦酒店</span><span class=\"trust-pill\">高一级受信界面</span></div>\
+<div class=\"eyebrow\"><span>{product_name}</span><span class=\"trust-pill\">高一级受信界面</span></div>\
 <h1>独立本机权限与隐私管理</h1>\
 </div></div>\
 <div class=\"preset-wrap\">当前预设：<span id=\"presetBadge\" class=\"badge badge-preset\">{preset_name}</span></div>\
@@ -1751,7 +1887,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
 <div class=\"group-head\">{ICON_WARN}<div><h2 id=\"g-prefs\">本机永久免提醒偏好</h2><p class=\"group-sub\">勾选后提交即清除永久免提醒并恢复后续读取提醒</p></div></div>\
 <div class=\"group-body\">{prefs_html}</div>\
 </section>\
-<div class=\"actions\">\
+<div class=\"actions footer\">\
 <span class=\"countdown-pill\" id=\"countdownWrap\">{ICON_CLOCK}<span id=\"countdown\" aria-live=\"off\">剩余 118 秒</span></span>\
 <div class=\"btns\">\
 <button type=\"submit\" name=\"action\" value=\"cancel\" id=\"cancelBtn\" class=\"btn-secondary\">关闭</button>\
@@ -1880,8 +2016,9 @@ Connection: close\r\n\r\n"
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
-                "--window-size=720,820",
+                "--window-size=760,780",
             ])
+            .args(crate::EDGE_UI_ARGS)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={bootstrap_url}"))
             .spawn()
@@ -1988,8 +2125,9 @@ Connection: close\r\n\r\n"
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
-                "--window-size=720,760",
+                "--window-size=760,740",
             ])
+            .args(crate::EDGE_UI_ARGS)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={bootstrap_url}"))
             .spawn()
@@ -3825,5 +3963,95 @@ mod tests {
         assert!(redir.contains("HTTP/1.1 303 See Other\r\n"));
         assert!(redir.contains("Location: /_ddh/local-confirm/tok\r\n"));
         assert!(redir.contains("Referrer-Policy: no-referrer\r\n"));
+    }
+
+    #[test]
+    fn c1_isolated_modal_sticky_footer_pure_chinese_products_and_collapsible_high_risk() {
+        assert_eq!(product_label("traveler"), "白日梦酒店");
+        assert_eq!(product_label("studio"), "造梦空间");
+        assert_eq!(product_label("admin"), "酒店后台");
+
+        // 1. Default Personal preset: high-risk group collapsed (no `open` / `has-active`), sticky footer present.
+        let base = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "studio").unwrap();
+        let html_collapsed = isolated_modal::render_html(
+            &LocalLoginRequest {
+                summary: "造梦空间 · https://hotel.example\n旅者 造梦者 · u-2".into(),
+                product: "studio".into(),
+                preset: base.preset,
+                retention: base.retention,
+                cloud_allowed: BTreeSet::new(),
+                local_allowed: base.local_allowed,
+            },
+            "/_ddh/local-confirm/tok",
+            "csrf-1",
+            "nonce-1",
+        );
+        assert!(html_collapsed.contains("position:sticky;bottom:0"));
+        assert!(html_collapsed.contains("backdrop-filter:blur(16px)"));
+        assert!(html_collapsed.contains("class=\"actions footer\""));
+        assert!(html_collapsed.contains("<title>造梦空间 · 本次登录的本机权限确认</title>"));
+        assert!(!html_collapsed.contains("（studio）"));
+        assert!(!html_collapsed.contains("（traveler）"));
+        assert!(!html_collapsed.contains("（admin）"));
+        assert!(html_collapsed.contains(
+            "<details class=\"group group-danger\" id=\"highRiskGroup\" role=\"group\" aria-labelledby=\"g-high\">"
+        ));
+        assert!(html_collapsed.contains("id=\"highRiskCount\" class=\"risk-count-badge\""));
+        assert!(html_collapsed.contains("默认全部关闭"));
+
+        // 2. High-risk permission checked: auto-expanded (`open`), highlighted (`has-active`), active count badge.
+        let mut with_high = BTreeSet::new();
+        with_high.insert(LoginPermission::LocalPrivacyRead);
+        with_high.insert(LoginPermission::ScreenCapture);
+        let html_expanded = isolated_modal::render_html(
+            &LocalLoginRequest {
+                summary: "酒店后台 · https://hotel.example".into(),
+                product: "admin".into(),
+                preset: LoginPreset::Custom,
+                retention: AccountRetention::for_preset(LoginPreset::Personal),
+                cloud_allowed: BTreeSet::new(),
+                local_allowed: with_high,
+            },
+            "/_ddh/local-confirm/tok",
+            "csrf-2",
+            "nonce-2",
+        );
+        assert!(html_expanded.contains("<title>酒店后台 · 本次登录的本机权限确认</title>"));
+        assert!(html_expanded.contains(
+            "<details class=\"group group-danger has-active\" id=\"highRiskGroup\" role=\"group\" aria-labelledby=\"g-high\" open>"
+        ));
+        assert!(html_expanded.contains("class=\"risk-count-badge active\""));
+        assert!(html_expanded.contains("已开启 2 项"));
+
+        // 3. Manage modal strips any leaked English product slugs and renders sticky footer.
+        for (raw_summary, expected_prod, leaked) in [
+            ("白日梦酒店（traveler）· 独立本机权限与隐私管理", "白日梦酒店", "（traveler）"),
+            ("白日梦酒店（studio）· 独立本机权限与隐私管理", "造梦空间", "（studio）"),
+            ("白日梦酒店（admin）· 独立本机权限与隐私管理", "酒店后台", "（admin）"),
+        ] {
+            let manage_html = isolated_modal::render_manage_html(
+                &LocalManageRequest {
+                    summary: raw_summary.into(),
+                    preset: LoginPreset::Personal,
+                    active_local: BTreeSet::new(),
+                    local_preferences: Vec::new(),
+                    focus_object: None,
+                },
+                "/_ddh/local-manage/tok",
+                "csrf-m",
+                "nonce-m",
+            );
+            assert!(!manage_html.contains(leaked), "leaked {leaked} in manage html");
+            assert!(manage_html.contains(&format!("<title>{expected_prod} · 独立本机权限与隐私管理</title>")));
+            assert!(manage_html.contains("class=\"actions footer\""));
+        }
+
+        // 4. Callback done page has exact branded title, SVG emblem, and Day/Night Fluent 2 tokens.
+        let done_html = render_callback_done_html();
+        assert!(done_html.contains("<title>认证已完成 · 白日梦酒店</title>"));
+        assert!(done_html.contains("认证已完成，您可以安全关闭此标签页"));
+        assert!(done_html.contains("<svg class=\"emblem\""));
+        assert!(done_html.contains("prefers-color-scheme:dark"));
+        assert!(done_html.contains("forced-colors:active"));
     }
 }

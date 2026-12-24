@@ -88,6 +88,27 @@ impl Drop for Window {
         clear_shortcuts(self.local.port);
     }
 }
+fn is_ephemeral_profile(dir: &Path) -> bool {
+    // Only a freshly created ephemeral Edge profile is eligible. Never
+    // follow a replacement link, walk a parent or remove shared profiles.
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    if parent != std::env::temp_dir()
+        || !dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("daydream-"))
+            .is_some_and(|s| Uuid::parse_str(s).is_ok())
+    {
+        return false;
+    }
+    let Ok(meta) = dir.symlink_metadata() else {
+        return false;
+    };
+    use std::os::windows::fs::MetadataExt;
+    meta.is_dir() && meta.file_attributes() & 0x400 == 0
+}
 fn ticket_headers(s: &Local) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(
@@ -167,26 +188,21 @@ impl Window {
         let Some(dir) = self.scratch.take() else {
             return;
         };
-        // Only a freshly created ephemeral Edge profile is eligible. Never
-        // follow a replacement link, walk a parent or remove shared profiles.
-        let Some(parent) = dir.parent() else { return };
-        if parent != std::env::temp_dir()
-            || !dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_prefix("daydream-"))
-                .is_some_and(|s| Uuid::parse_str(s).is_ok())
-        {
+        if !is_ephemeral_profile(&dir) {
             return;
         }
-        let Ok(meta) = dir.symlink_metadata() else {
-            return;
-        };
-        use std::os::windows::fs::MetadataExt;
-        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-            return;
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Child processes (Crashpad/GPU/NetworkService) may release profile locks
+            // briefly after the main Edge process exits; retry cleanly off-thread.
+            std::thread::spawn(move || {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if !is_ephemeral_profile(&dir) || std::fs::remove_dir_all(&dir).is_ok() {
+                        break;
+                    }
+                }
+            });
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
     fn update_profile(&mut self) {
         if let Ok(lock) = self.local.connection.try_lock() {
@@ -230,19 +246,33 @@ impl Window {
         }
         let profile = std::env::temp_dir().join(format!("daydream-{}", Uuid::new_v4()));
         self.cleanup();
-        std::fs::create_dir(&profile)?;
+        crate::create_private_temp_dir(&profile)?;
         self.scratch = Some(profile.clone());
         let child = Command::new(edge)
             .arg(format!("--app={url}"))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg("--inprivate")
+            .args(crate::EDGE_UI_ARGS)
+            .arg("--disable-extensions")
+            .arg("--disable-background-networking")
+            .arg("--disable-sync")
             .arg("--disable-background-mode")
+            .arg("--window-size=1280,840")
             .arg(format!("--user-data-dir={}", profile.display()))
             .spawn()?;
         self.background.take();
         self.verifier = crate::system_verification::register(self.local.port, &child);
         self.visible = Some(child);
+        let theme_port = self.local.port;
+        let dark = preferences::effective_dark_mode(&self.local.product);
+        tokio::spawn(async move {
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if crate::system_verification::apply_titlebar_theme(theme_port, dark) {
+                    break;
+                }
+            }
+        });
         Ok(())
     }
     async fn hide(&mut self) -> bool {
