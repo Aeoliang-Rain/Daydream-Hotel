@@ -23,14 +23,33 @@ let view = "login";
 let visit;
 let selectedPreset = "personal";
 let scriptEnforced = false;
+let submittedEmail = "";
+function syncCloudPermsUi() {
+  const card = byId("cloudPermsDisclosure");
+  const label = byId("cloudPermsLabel");
+  const badge = byId("cloudPermsCount");
+  const activeCount = selectedCloudAllowed().length;
+  if (card) card.classList.toggle("has-active", activeCount > 0);
+  if (label) {
+    label.textContent = activeCount > 0 ? "高风险云端权限" : "高风险云端权限（默认全部关闭）";
+  }
+  if (badge) {
+    badge.hidden = activeCount === 0;
+    badge.textContent = activeCount > 0 ? `已开启 ${activeCount} 项` : "";
+  }
+}
 function resetCloudChoices() {
   selectedPreset = "personal";
   scriptEnforced = false;
+  submittedEmail = "";
   for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
     r.checked = r.value === "personal";
   }
   byId("cloudPrivacy").checked = false;
   for (const cb of document.querySelectorAll(".cloud-perm")) cb.checked = false;
+  const card = byId("cloudPermsDisclosure");
+  if (card) card.open = false;
+  syncCloudPermsUi();
 }
 function selectedCloudAllowed() {
   const out = [];
@@ -49,11 +68,16 @@ for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
     } else if (selectedPreset !== "custom") {
       scriptEnforced = false;
     }
-    if (selectedPreset !== "custom") {
+    const card = byId("cloudPermsDisclosure");
+    if (selectedPreset === "custom") {
+      if (card) card.open = true;
+    } else {
       // High-risk cloud permissions are never pre-checked by any preset.
       byId("cloudPrivacy").checked = false;
       for (const cb of document.querySelectorAll(".cloud-perm")) cb.checked = false;
+      if (card) card.open = false;
     }
+    syncCloudPermsUi();
   });
 }
 for (const cb of [byId("cloudPrivacy"), ...document.querySelectorAll(".cloud-perm")]) {
@@ -61,6 +85,9 @@ for (const cb of [byId("cloudPrivacy"), ...document.querySelectorAll(".cloud-per
     selectedPreset = "custom";
     const customRadio = document.querySelector('input[name="loginPreset"][value="custom"]');
     if (customRadio) customRadio.checked = true;
+    const card = byId("cloudPermsDisclosure");
+    if (card) card.open = true;
+    syncCloudPermsUi();
   });
 }
 function visitChoice() {
@@ -69,6 +96,7 @@ function visitChoice() {
   byId("cloudChoice").hidden = !show;
   byId("studioPublishRow").hidden = !(show && visit.client === "studio");
   if (!show) resetCloudChoices();
+  else syncCloudPermsUi();
   if (show) {
     const client = { traveler: "白日梦酒店", admin: "酒店后台", studio: "造梦空间" }[visit.client];
     const scope = visit.tool
@@ -78,8 +106,8 @@ function visitChoice() {
       `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限均默认不勾选，修改后自动转为自定义；本地保留方式与本地权限将在下一步由客户端独立确认，取消或超时将撤销本次云端登录。${scope}`;
   }
 }
-window.addEventListener("pageshow", () => {
-  resetCloudChoices();
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) resetCloudChoices();
 });
 let registrationOpen = false;
 let signupFields = {};
@@ -350,8 +378,12 @@ function promptConsent(out) {
   byId("accept").focus();
 }
 email.addEventListener("input", () => {
-  resetCloudChoices();
-  if (consent) change("login");
+  const current = email.value.trim().toLowerCase();
+  if (consent || (submittedEmail && current !== submittedEmail)) {
+    submittedEmail = "";
+    resetCloudChoices();
+    if (consent) change("login");
+  }
 });
 function choose(list) {
   change("choice");
@@ -488,12 +520,15 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       const data = { email: email.value.trim(), pow };
       if (view === "login") {
         if (accountMode) data.manage = true;
-        else if (visit) {
-          const allowed = selectedCloudAllowed();
-          data.preset = selectedPreset;
-          data.cloudAllowed = allowed;
-          if (scriptEnforced || selectedPreset === "script") data.scriptEnforced = true;
-          if (allowed.includes("cloudPrivacyRead")) data.cloudPrivacy = true;
+        else {
+          submittedEmail = data.email.toLowerCase();
+          if (visit) {
+            const allowed = selectedCloudAllowed();
+            data.preset = selectedPreset;
+            data.cloudAllowed = allowed;
+            if (scriptEnforced || selectedPreset === "script") data.scriptEnforced = true;
+            if (allowed.includes("cloudPrivacyRead")) data.cloudPrivacy = true;
+          }
         }
         if (passwordless) data.passwordless = true;
         else data.password = password.value;

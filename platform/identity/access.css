@@ -91,7 +91,7 @@ header {
   display: flex;
   gap: 12px;
   align-items: center;
-  padding: clamp(16px, 2.8vw, 32px) clamp(16px, 3vw, 40px);
+  padding: clamp(14px, 2vw, 24px) clamp(16px, 3vw, 40px);
   font-size: 18px;
   line-height: 26px;
   letter-spacing: 0.04em;
@@ -99,8 +99,8 @@ header {
   color: var(--ddh-text);
 }
 header img {
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   border-radius: 10px;
   flex: none;
 }
@@ -109,11 +109,11 @@ main {
   align-items: center;
   justify-items: center;
   flex: 1;
-  padding: 8px 16px 32px;
+  padding: 4px 16px 24px;
 }
 section {
   width: min(424px, 100%);
-  padding: 32px 32px 24px;
+  padding: 26px 28px 20px;
   background: var(--ddh-pane);
   border-radius: var(--ddh-radius-feature);
   border: 1px solid var(--ddh-line);
@@ -144,7 +144,7 @@ h1 {
   gap: 6px;
   max-width: 100%;
   padding: 4px 10px;
-  margin: 0 0 20px;
+  margin: 0 0 14px;
   border-radius: var(--ddh-radius-pill);
   background: var(--ddh-tint);
   border: 1px solid var(--ddh-line);
@@ -244,8 +244,8 @@ button:focus-visible {
   outline-offset: 2px;
 }
 .primary {
-  margin-top: 16px;
-  min-height: 42px;
+  margin-top: 14px;
+  min-height: 44px;
   background: var(--ddh-primary);
   color: var(--ddh-on-primary);
   border-color: transparent;
@@ -264,8 +264,8 @@ button:disabled {
   border: 0;
   background: transparent;
   color: var(--ddh-link);
-  padding: 4px 6px;
-  min-height: 32px;
+  padding: 6px 8px;
+  min-height: 36px;
   border-radius: var(--ddh-radius-small);
   font-size: 13.5px;
   font-weight: 600;
@@ -341,13 +341,13 @@ footer {
 
 /* Stage-1 Login Preset & Cloud High-Risk Permissions */
 #cloudChoice {
-  margin: 16px 0 4px;
+  margin: 12px 0 4px;
   text-align: start;
 }
 #presetGroup {
   border: 0;
   padding: 0;
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   min-width: 0;
 }
 #presetGroup legend {
@@ -369,9 +369,8 @@ footer {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 34px;
-  padding: 5px 9px;
+  min-height: 36px;
+  padding: 6px 12px;
   border-radius: var(--ddh-radius-pill);
   border: 1px solid var(--ddh-line);
   background: var(--ddh-canvas);
@@ -401,68 +400,135 @@ footer {
   outline-offset: 2px;
 }
 #presetGroup input[type="radio"] {
-  appearance: none;
-  -webkit-appearance: none;
-  flex: none;
-  width: 14px;
-  height: 14px;
-  min-height: 14px;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 36px;
   margin: 0;
   padding: 0;
-  border-radius: 50%;
-  border: 1.5px solid var(--ddh-stroke);
-  background: var(--ddh-surface);
-  display: inline-grid;
-  place-items: center;
+  opacity: 0;
   cursor: pointer;
 }
 #presetGroup input[type="radio"]:focus-visible {
   outline: none;
 }
-#presetGroup input[type="radio"]::after {
+#presetGroup label > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#presetGroup label > span::before {
   content: "";
-  width: 6px;
-  height: 6px;
+  width: 14px;
+  height: 14px;
+  flex: none;
   border-radius: 50%;
-  background: transparent;
+  border: 1.5px solid var(--ddh-stroke);
+  background: var(--ddh-surface);
+  box-sizing: border-box;
+  transition:
+    border-color var(--ddh-motion-fast) ease,
+    background-color var(--ddh-motion-fast) ease;
 }
-#presetGroup input[type="radio"]:checked {
+#presetGroup label:has(input:checked) > span::before {
   border-color: var(--ddh-on-primary);
-  background: transparent;
+  background: radial-gradient(circle, var(--ddh-on-primary) 0 3px, transparent 3.5px);
 }
-#presetGroup input[type="radio"]:checked::after {
-  background: var(--ddh-on-primary);
+.cloud-perms-card {
+  border-radius: var(--ddh-radius-layer);
+  background: var(--ddh-canvas);
+  border: 1px solid var(--ddh-line);
+  overflow: hidden;
+  transition:
+    border-color var(--ddh-motion-fast) ease,
+    background-color var(--ddh-motion-fast) ease;
+}
+.cloud-perms-card.has-active {
+  border-color: var(--ddh-danger-line);
+  background: var(--ddh-danger-bg);
+}
+.cloud-perms-head {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ddh-danger);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--ddh-motion-fast) ease;
+}
+.cloud-perms-head::-webkit-details-marker {
+  display: none;
+}
+.cloud-perms-head:hover {
+  background: var(--ddh-tint);
+}
+.cloud-perms-card.has-active .cloud-perms-head:hover {
+  background: var(--ddh-danger-bg);
+}
+.cloud-perms-head:focus-visible {
+  outline: 2px solid var(--ddh-focus);
+  outline-offset: -2px;
+}
+.cloud-perms-card[open] .cloud-perms-head {
+  border-bottom: 1px solid var(--ddh-line);
+}
+.cloud-perms-card.has-active[open] .cloud-perms-head {
+  border-bottom-color: var(--ddh-danger-line);
+}
+.cloud-perms-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cloud-perms-title svg {
+  flex: none;
+}
+.cloud-perms-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.cloud-perms-badge {
+  padding: 2px 8px;
+  border-radius: var(--ddh-radius-pill);
+  background: var(--ddh-danger);
+  color: var(--ddh-on-danger);
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cloud-perms-chevron {
+  flex: none;
+  color: var(--ddh-muted);
+  transition: transform var(--ddh-motion-fast) ease;
+}
+.cloud-perms-card[open] .cloud-perms-chevron {
+  transform: rotate(90deg);
 }
 #cloudPerms {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 10px 12px;
-  border-radius: var(--ddh-radius-layer);
+  gap: 4px;
+  padding: 8px 10px 10px;
   background: var(--ddh-canvas);
-  border: 1px solid var(--ddh-line);
-}
-.cloud-perms-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 4px 8px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--ddh-line);
-  font-size: 12.5px;
-  line-height: 18px;
-  font-weight: 600;
-  color: var(--ddh-danger);
-}
-.cloud-perms-head svg {
-  flex: none;
 }
 #cloudPerms label {
+  position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-height: 32px;
-  padding: 5px 8px;
+  align-items: center;
+  min-height: 38px;
+  padding: 7px 10px;
   border-radius: var(--ddh-radius-control);
   border: 1px solid transparent;
   font-size: 13px;
@@ -470,6 +536,7 @@ footer {
   font-weight: 500;
   color: var(--ddh-text);
   cursor: pointer;
+  user-select: none;
   transition:
     background-color var(--ddh-motion-fast) ease,
     border-color var(--ddh-motion-fast) ease;
@@ -487,7 +554,61 @@ footer {
   outline: 2px solid var(--ddh-focus);
   outline-offset: 2px;
 }
-#cloudPerms input[type="checkbox"],
+#cloudPerms input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 38px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+#cloudPerms input[type="checkbox"]:focus-visible {
+  outline: none;
+}
+#cloudPerms label > span {
+  position: relative;
+  display: block;
+  padding-left: 28px;
+}
+#cloudPerms label > span::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border-radius: var(--ddh-radius-small);
+  border: 1.5px solid var(--ddh-stroke);
+  background: var(--ddh-surface);
+  box-sizing: border-box;
+  transition:
+    background-color var(--ddh-motion-fast) ease,
+    border-color var(--ddh-motion-fast) ease;
+}
+#cloudPerms label > span::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid transparent;
+  border-bottom: 2px solid transparent;
+  transform: translateY(-60%) rotate(42deg);
+  box-sizing: border-box;
+}
+#cloudPerms label:has(input:checked) > span::before {
+  background: var(--ddh-danger);
+  border-color: var(--ddh-danger);
+}
+#cloudPerms label:has(input:checked) > span::after {
+  border-right-color: var(--ddh-on-danger);
+  border-bottom-color: var(--ddh-on-danger);
+}
 #accept {
   appearance: none;
   -webkit-appearance: none;
@@ -507,14 +628,10 @@ footer {
     background-color var(--ddh-motion-fast) ease,
     border-color var(--ddh-motion-fast) ease;
 }
-#cloudPerms input[type="checkbox"]:focus-visible {
-  outline: none;
-}
 #accept:focus-visible {
   outline: 2px solid var(--ddh-focus);
   outline-offset: 2px;
 }
-#cloudPerms input[type="checkbox"]::after,
 #accept::after {
   content: "";
   width: 5px;
@@ -522,14 +639,6 @@ footer {
   border-right: 2px solid transparent;
   border-bottom: 2px solid transparent;
   transform: translateY(-1px) rotate(42deg);
-}
-#cloudPerms input[type="checkbox"]:checked {
-  background: var(--ddh-danger);
-  border-color: var(--ddh-danger);
-}
-#cloudPerms input[type="checkbox"]:checked::after {
-  border-right-color: var(--ddh-on-danger);
-  border-bottom-color: var(--ddh-on-danger);
 }
 #accept:checked {
   background: var(--ddh-primary);
@@ -540,14 +649,14 @@ footer {
   border-bottom-color: var(--ddh-on-primary);
 }
 #visitScope {
-  margin: 10px 0 0;
-  padding: 10px 12px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
   border-radius: var(--ddh-radius-control);
   background: var(--ddh-canvas);
   border: 1px solid var(--ddh-line);
   color: var(--ddh-muted);
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 #visitScope:empty {
@@ -741,31 +850,54 @@ footer {
 }
 @media (max-width: 480px) {
   header {
-    font-size: 17px;
+    font-size: 16px;
     gap: 8px;
-    padding: 16px;
+    padding: 12px 16px;
   }
   header img {
-    width: 36px;
-    height: 36px;
+    width: 32px;
+    height: 32px;
   }
   main {
-    padding: 4px 12px 24px;
+    padding: 4px 12px 20px;
   }
   section {
-    padding: 24px 20px 18px;
+    padding: 20px 18px 16px;
   }
   h1 {
-    font-size: 21px;
-    line-height: 28px;
+    font-size: 20px;
+    line-height: 26px;
+    margin-bottom: 8px;
+  }
+  .origin {
+    margin-bottom: 12px;
+  }
+  #address,
+  #pass {
+    margin-bottom: 10px;
+  }
+  #visitScope {
+    font-size: 11.5px;
+    line-height: 1.4;
+    padding: 7px 9px;
   }
 }
 @media (pointer: coarse) {
   input:not([type="checkbox"]):not([type="radio"]),
   button,
+  .link,
+  .cloud-perms-head,
   #presetGroup label,
-  #cloudPerms label {
+  #presetGroup input[type="radio"],
+  #cloudPerms label,
+  #cloudPerms input[type="checkbox"] {
     min-height: 44px;
+  }
+  #presetGroup label {
+    padding: 8px 14px;
+  }
+  #cloudPerms label {
+    padding: 10px 12px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -809,6 +941,7 @@ footer {
   .primary,
   .more,
   .link,
+  .cloud-perms-card,
   #presetGroup label,
   #cloudPerms label {
     border: 1px solid ButtonText;
@@ -818,10 +951,29 @@ footer {
     color: HighlightText;
     border-color: Highlight;
   }
+  #presetGroup label {
+    gap: 6px;
+  }
+  #cloudPerms label {
+    gap: 10px;
+  }
   #presetGroup input[type="radio"],
   #cloudPerms input[type="checkbox"],
   #accept {
+    position: static;
+    width: 16px;
+    height: 16px;
+    min-height: 16px;
+    opacity: 1;
     appearance: auto;
     -webkit-appearance: auto;
+  }
+  #presetGroup label > span::before,
+  #cloudPerms label > span::before,
+  #cloudPerms label > span::after {
+    display: none;
+  }
+  #cloudPerms label > span {
+    padding-left: 0;
   }
 }

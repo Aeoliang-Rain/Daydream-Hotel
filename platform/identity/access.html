@@ -56,8 +56,12 @@
 <label><input type="radio" name="loginPreset" value="custom"><span>自定义</span></label>
 </div>
 </fieldset>
+<details id="cloudPermsDisclosure" class="cloud-perms-card">
+<summary id="cloudPermsToggle" class="cloud-perms-head">
+<span class="cloud-perms-title"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6.8v3.7M10 13.3h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span id="cloudPermsLabel">高风险云端权限（默认全部关闭）</span></span>
+<span class="cloud-perms-meta"><span id="cloudPermsCount" class="cloud-perms-badge" hidden></span><svg class="cloud-perms-chevron" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+</summary>
 <div id="cloudPerms" class="stack">
-<div class="cloud-perms-head"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6.8v3.7M10 13.3h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>高风险云端预允许 · 默认全部关闭</span></div>
 <label for="cloudPrivacy"><input id="cloudPrivacy" type="checkbox" autocomplete="off" aria-describedby="visitScope"><span>允许本次登录跨数据组读取云端隐私数据（高风险）</span></label>
 <label><input type="checkbox" class="cloud-perm" data-perm="payment" autocomplete="off"><span>允许付费或扣减积分（高风险）</span></label>
 <label><input type="checkbox" class="cloud-perm" data-perm="destructiveDelete" autocomplete="off"><span>允许不可逆删除（高风险）</span></label>
@@ -65,6 +69,7 @@
 <label><input type="checkbox" class="cloud-perm" data-perm="crossDreamDelegation" autocomplete="off"><span>允许跨梦境委托（高风险）</span></label>
 <label id="studioPublishRow" hidden><input type="checkbox" class="cloud-perm" data-perm="studioPublish" autocomplete="off"><span>允许构建与发布上架（仅造梦空间 · 高风险）</span></label>
 </div>
+</details>
 <p id="visitScope"></p>
 </div>
 <button id="submit" class="primary" disabled>登录</button>
