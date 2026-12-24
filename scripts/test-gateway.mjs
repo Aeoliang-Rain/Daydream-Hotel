@@ -40,6 +40,23 @@ async function upstream(log) {
       res.end('{"ok":true}');
       return;
     }
+    if (req.url === "/auth/v1/oidc/authorize?probe=csp") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy":
+          "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "SAMEORIGIN",
+        "x-content-type-options": "nosniff",
+      });
+      res.end("<html>rauthy</html>");
+      return;
+    }
+    if (req.url === "/auth/v1/static/spow-worker.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      res.end("// worker");
+      return;
+    }
     res.writeHead(403, {
       "content-type": "application/json",
       "x-content-type-options": "nosniff",
@@ -387,6 +404,29 @@ ${site}
         200,
       );
       assert.equal(gwAuthLog.at(-1).headers.host, "auth.unit.invalid:443");
+      // Rauthy auth vhost must preserve upstream CSP, never inject default-src 'self' fallback on
+      // JS/WASM/worker responses, and emit a single strict-origin-when-cross-origin Referrer-Policy.
+      const authHtml = await sendTo(mappedPort, "/auth/v1/oidc/authorize?probe=csp", {
+        host: "auth.unit.invalid",
+      });
+      assert.equal(authHtml.status, 200);
+      assert.equal(rawHeaderCount(authHtml.rawHeaders, "Content-Security-Policy"), 1);
+      assert.equal(
+        authHtml.headers["content-security-policy"],
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+      );
+      assert.equal(rawHeaderCount(authHtml.rawHeaders, "Referrer-Policy"), 1);
+      assert.equal(authHtml.headers["referrer-policy"], "strict-origin-when-cross-origin");
+      assert.equal(rawHeaderCount(authHtml.rawHeaders, "X-Frame-Options"), 1);
+      assert.equal(authHtml.headers["x-frame-options"], "DENY");
+      assert.equal(rawHeaderCount(authHtml.rawHeaders, "X-Content-Type-Options"), 1);
+      assert.equal(authHtml.headers["x-content-type-options"], "nosniff");
+      const authWorker = await sendTo(mappedPort, "/auth/v1/static/spow-worker.js", {
+        host: "auth.unit.invalid",
+      });
+      assert.equal(authWorker.status, 200);
+      assert.equal(authWorker.headers["content-security-policy"], undefined);
+      assert.equal(authWorker.headers["referrer-policy"], "strict-origin-when-cross-origin");
       for (const rejected of [
         "auth.unit.invalid:80",
         `auth.unit.invalid:${mappedPort}`,
@@ -405,6 +445,15 @@ ${site}
         200,
       );
       assert.equal(gwGitLog.at(-1).headers.host, "git.unit.invalid:9443");
+      const gitProbe = await sendTo(mappedPort, "/api/v1/port-probe", {
+        host: "git.unit.invalid:9443",
+      });
+      assert.equal(gitProbe.status, 200);
+      assert.equal(
+        gitProbe.headers["content-security-policy"],
+        "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+      );
+      assert.equal(gitProbe.headers["referrer-policy"], "no-referrer");
       for (const rejected of [
         "git.unit.invalid",
         "git.unit.invalid:80",
@@ -544,6 +593,8 @@ ${singleSite}
     assert.match(platformResponse.headers["cache-control"], /no-store/);
     assert.equal(rawHeaderCount(platformResponse.rawHeaders, "X-Content-Type-Options"), 1);
     assert.equal(platformResponse.headers["x-content-type-options"], "nosniff");
+    assert.equal(platformResponse.headers["referrer-policy"], "no-referrer");
+    assert.match(platformResponse.headers["content-security-policy"], /connect-src 'self' blob:/);
     assert.equal(platformLog.length, 1);
     let h = platformLog[0].headers;
     assert.equal(platformLog[0].url, "/api/v1/health");
@@ -591,6 +642,26 @@ ${singleSite}
     assert.equal(authStatic.status, 403);
     assert.equal(authLog.length, before + 1);
     assert.equal(authLog.at(-1).url, "/auth/v1/static/app.css");
+    assert.equal(authStatic.headers["content-security-policy"], undefined);
+    assert.equal(authStatic.headers["referrer-policy"], "strict-origin-when-cross-origin");
+
+    const singleAuthHtml = await singleSend("/auth/v1/oidc/authorize?probe=csp", {
+      "x-gateway-route": "auth",
+    });
+    assert.equal(singleAuthHtml.status, 200);
+    assert.equal(rawHeaderCount(singleAuthHtml.rawHeaders, "Content-Security-Policy"), 1);
+    assert.equal(
+      singleAuthHtml.headers["content-security-policy"],
+      "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+    );
+    assert.equal(rawHeaderCount(singleAuthHtml.rawHeaders, "Referrer-Policy"), 1);
+    assert.equal(singleAuthHtml.headers["referrer-policy"], "strict-origin-when-cross-origin");
+    const singleAuthWorker = await singleSend("/auth/v1/static/spow-worker.js", {
+      "x-gateway-route": "auth",
+    });
+    assert.equal(singleAuthWorker.status, 200);
+    assert.equal(singleAuthWorker.headers["content-security-policy"], undefined);
+    assert.equal(singleAuthWorker.headers["referrer-policy"], "strict-origin-when-cross-origin");
 
     before = authLog.length;
     const authAsset = await singleSend("/assets/auth-login.js", {

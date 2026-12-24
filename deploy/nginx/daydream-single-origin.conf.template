@@ -111,11 +111,14 @@ map $daydream_allowed_target $daydream_cookie {
     "auth" $http_cookie;
     "git" $daydream_git_cookie_forward;
 }
+map $daydream_allowed_target $daydream_referrer_policy {
+    default "no-referrer";
+    "auth" "strict-origin-when-cross-origin";
+}
 map "$daydream_allowed_target:$upstream_http_content_security_policy" $daydream_csp_fallback {
     default "";
     ":" "default-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
-    "platform:" "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'";
-    "auth:" "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+    "platform:" "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' blob:; worker-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'";
     "git:" "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 }
 server {
@@ -148,7 +151,7 @@ server {
     add_header Cache-Control "private, no-store" always;
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options "DENY" always;
-    add_header Referrer-Policy "no-referrer" always;
+    add_header Referrer-Policy $daydream_referrer_policy always;
     add_header Content-Security-Policy $daydream_csp_fallback always;
     proxy_set_header Host $daydream_host;
     proxy_set_header X-Real-IP $remote_addr;

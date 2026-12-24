@@ -232,10 +232,12 @@ server {
     set $daydream_effective_port $daydream_host_port;
     if ($daydream_effective_port = "") { set $daydream_effective_port "443"; }
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
-    add_header Content-Security-Policy $daydream_upstream_csp_fallback always;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header Referrer-Policy;
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options "DENY" always;
-    add_header Referrer-Policy "no-referrer" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     location ^~ /internal/ { return 404; }
     location / {
         limit_req zone=daydream_auth burst=30 nodelay;
