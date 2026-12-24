@@ -2,8 +2,12 @@ package org.daydream.nativeapp;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
 import java.util.UUID;
 import java.nio.charset.StandardCharsets;
@@ -11,7 +15,12 @@ import android.content.ActivityNotFoundException;
 import android.content.pm.ActivityInfo;
 import android.os.Bundle;
 import android.net.Uri;
+import android.view.Gravity;
+import android.view.View;
 import android.webkit.*;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.*;
@@ -39,10 +48,28 @@ public final class HotelActivity extends Activity {
         if (code == CaptureConsent.REQUEST) CaptureConsent.finish(this, permissions, results);
         if (location != null && code == LocationPermission.REQUEST) location.finishRequest();
     }
+    static final long STOP_TIMEOUT_MS = 500L;
+
     // Keep asset replacement, Keystore access and native runtime startup off
     // the UI thread. Serialize teardown with startup across Activity recreation.
     private static final java.util.concurrent.Executor kernel =
         java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    static boolean awaitBoundedShutdown(Runnable stopAction, long timeoutMs) {
+        Thread stopper = new Thread(stopAction, "daydream-native-stop");
+        stopper.setDaemon(true);
+        stopper.start();
+        try {
+            stopper.join(Math.max(1L, timeoutMs));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (stopper.isAlive()) {
+            stopper.interrupt();
+            return false;
+        }
+        return true;
+    }
 
     // Only called by the Rust host via JNI. Never exposed to JavaScript.
     private static byte[] deviceSeal(String label, int action, byte[] data) {
@@ -544,59 +571,168 @@ public final class HotelActivity extends Activity {
         super.onPause();
     }
     private NoticeGate.Launch launch;
+    private NoticeGate activeNotice;
+    private LinearLayout splashRoot;
+    private TextView splashTitle;
+    private ProgressBar splashSpinner;
+    private TextView splashStatus;
+    private boolean splashError;
+
     @Override public Object onRetainNonConfigurationInstance() {
         // Never serialize a temporary acknowledgment into Android's saved instance state.
         return launch;
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        DaydreamUi.applySystemBars(this, DaydreamUi.isNight(this));
         if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }
         Object previous = getLastNonConfigurationInstance();
         launch = previous instanceof NoticeGate.Launch ? (NoticeGate.Launch)previous : new NoticeGate.Launch();
-        NoticeGate.enter(this, launch, this::openHotel);
+        activeNotice = NoticeGate.enter(this, launch, this::openHotel);
+    }
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean night = DaydreamUi.isNight(newConfig);
+        DaydreamUi.applySystemBars(this, night);
+        if (activeNotice != null && !activeNotice.isComplete()) {
+            activeNotice.refreshTheme(night);
+        } else if (browser != null) {
+            browser.setBackgroundColor(DaydreamUi.canvas(night));
+        } else {
+            applySplashTheme(night);
+        }
+    }
+    private void showSplash() {
+        boolean night = DaydreamUi.isNight(this);
+        DaydreamUi.applySystemBars(this, night);
+        splashError = false;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        DaydreamUi.applySafeInsetsPadding(root, false);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(getApplicationInfo().icon);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int iconSize = DaydreamUi.dp(this, 84);
+        root.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
+
+        TextView title = new TextView(this);
+        title.setText(DaydreamUi.productDisplayName(BuildConfig.PRODUCT));
+        title.setTextSize(22f);
+        title.setTypeface(DaydreamUi.serifSemibold());
+        title.setIncludeFontPadding(false);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(-2, -2);
+        titleLp.topMargin = DaydreamUi.dp(this, 18);
+        root.addView(title, titleLp);
+
+        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyle);
+        spinner.setIndeterminate(true);
+        int spinnerSize = DaydreamUi.dp(this, 36);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(spinnerSize, spinnerSize);
+        spinLp.topMargin = DaydreamUi.dp(this, 22);
+        root.addView(spinner, spinLp);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText(DaydreamUi.splashSubtitle(BuildConfig.PRODUCT));
+        subtitle.setTextSize(14f);
+        subtitle.setTypeface(DaydreamUi.sansRegular());
+        subtitle.setIncludeFontPadding(false);
+        subtitle.setGravity(Gravity.CENTER);
+        subtitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        int hPad = DaydreamUi.dp(this, 28);
+        subtitle.setPadding(hPad, 0, hPad, 0);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-2, -2);
+        subLp.topMargin = DaydreamUi.dp(this, 14);
+        root.addView(subtitle, subLp);
+
+        splashRoot = root;
+        splashTitle = title;
+        splashSpinner = spinner;
+        splashStatus = subtitle;
+        applySplashTheme(night);
+        setContentView(root);
+        DaydreamUi.applySystemBars(this, night);
+    }
+    private void applySplashTheme(boolean night) {
+        if (splashRoot == null) return;
+        splashRoot.setBackgroundColor(DaydreamUi.canvas(night));
+        if (splashTitle != null) splashTitle.setTextColor(DaydreamUi.text(night));
+        if (splashSpinner != null) {
+            splashSpinner.setIndeterminateTintList(ColorStateList.valueOf(DaydreamUi.primary(night)));
+        }
+        if (splashStatus != null) {
+            splashStatus.setTextColor(splashError ? DaydreamUi.danger(night) : DaydreamUi.muted(night));
+        }
+    }
+    private void showSplashError(String message) {
+        if (isDestroyed() || isFinishing()) return;
+        splashError = true;
+        if (splashSpinner != null) splashSpinner.setVisibility(View.GONE);
+        if (splashStatus != null) {
+            splashStatus.setText(message);
+            splashStatus.setTextColor(DaydreamUi.danger(DaydreamUi.isNight(this)));
+        }
     }
     private void openHotel(String receipt) {
+        activeNotice = null;
         System.loadLibrary("daydream_native");
         owner = this;
         SystemVerification.install(this, foreground);
-        TextView status=new TextView(this);
-        status.setText("正在打开白日梦酒店…");
-        setContentView(status);
+        showSplash();
         acceptShortcut(getIntent());
+        long versionCode = BuildConfig.VERSION_CODE;
+        long lastUpdateTime = 0L;
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            versionCode = info.getLongVersionCode();
+            lastUpdateTime = info.lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+        }
+        final long resolvedVersionCode = versionCode;
+        final long resolvedLastUpdateTime = lastUpdateTime;
         kernel.execute(()->{
             try {
-                File root=new File(getNoBackupFilesDir(),"ui-"+BuildConfig.VERSION_CODE);
-                if (!root.isDirectory() && !root.mkdirs()) throw new IOException();
-                extract("index.html",root);
-                extract("assets",root);
-                extract("device",root);
+                File root = AssetCache.prepare(
+                    getNoBackupFilesDir(),
+                    resolvedVersionCode,
+                    resolvedLastUpdateTime,
+                    staging -> {
+                        extract("index.html", staging);
+                        extract("assets", staging);
+                        extract("device", staging);
+                    });
                 if (owner!=this) return;
                 String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT,receipt);
                 runOnUiThread(()->{
                     if (owner!=this||isDestroyed()||isFinishing()) return;
-                    if (url == null) { status.setText("客户端内核无法启动，请重新打开。"); return; }
+                    if (url == null) { showSplashError("客户端内核无法启动，请重新打开。"); return; }
                     show(url);
                 });
-            } catch(IOException e){runOnUiThread(()->status.setText("无法加载界面，请检查存储空间。"));}
+            } catch(IOException e){runOnUiThread(()->showSplashError("无法加载界面，请检查存储空间。"));}
         });
-    }
-    @SuppressWarnings("deprecation")
-    private static void applyLegacyInsets(android.view.View v, android.view.WindowInsets insets) {
-        v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
-            insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
     }
     private boolean isDebugBuild() {
         return (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
     }
     private void show(String url){
+        splashRoot = null;
+        splashTitle = null;
+        splashSpinner = null;
+        splashStatus = null;
+        boolean night = DaydreamUi.isNight(this);
         Uri entry=Uri.parse(url);
         SystemVerification.bind(this, entry.getPort());
         if (isDebugBuild()) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
         browser=new WebView(this);
+        browser.setBackgroundColor(DaydreamUi.canvas(night));
         WebSettings s=browser.getSettings();
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
@@ -623,17 +759,9 @@ public final class HotelActivity extends Activity {
                 return true;
             }
         });
-        browser.setOnApplyWindowInsetsListener((v,insets)->{
-            if (android.os.Build.VERSION.SDK_INT>=30) {
-                android.graphics.Insets safe=insets.getInsets(
-                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
-                v.setPadding(safe.left,safe.top,safe.right,safe.bottom);
-            } else {
-                applyLegacyInsets(v,insets);
-            }
-            return insets;
-        });
+        DaydreamUi.applySafeInsetsPadding(browser, true);
         setContentView(browser);
+        DaydreamUi.applySystemBars(this, night);
         browser.loadUrl(url);
     }
     @Override protected void onStop(){
@@ -649,7 +777,7 @@ public final class HotelActivity extends Activity {
         CaptureConsent.release(this);
         if(owner==this) {
             owner=null;
-            kernel.execute(HotelActivity::stop);
+            kernel.execute(() -> awaitBoundedShutdown(HotelActivity::stop, STOP_TIMEOUT_MS));
         }
         if(location!=null) location.cancel();
         if(browser!=null){browser.stopLoading();browser.destroy();}

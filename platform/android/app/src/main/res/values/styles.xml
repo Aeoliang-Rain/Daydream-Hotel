@@ -1,4 +1,16 @@
 <resources>
-    <style name="Theme.Daydream.App" parent="@android:style/Theme.Material.Light.NoActionBar" />
-    <style name="Theme.Daydream.Dialog" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
+    <style name="Theme.Daydream.App" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF7F9FC</item>
+        <item name="android:statusBarColor">#FFF7F9FC</item>
+        <item name="android:navigationBarColor">#FFF7F9FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+    <style name="Theme.Daydream.Dialog" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
 </resources>
