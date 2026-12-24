@@ -31,7 +31,11 @@ import { AdminView } from "./AdminView";
 import { BackgroundIndicators } from "./BackgroundActivity";
 import { LegalNotice } from "./LegalNotice";
 import { useLocationConsent } from "./LocationPrompt";
-import { Policy as NativeRetentionPolicy, normal as normalRetention } from "./NativeAccounts";
+import {
+  NativeAccounts,
+  Policy as NativeRetentionPolicy,
+  normal as normalRetention,
+} from "./NativeAccounts";
 import { History } from "./RecoveryPanel";
 import { StoragePanel } from "./StoragePanel";
 import { prepare as prepareTemplate } from "./StudioTemplates";
@@ -62,11 +66,15 @@ describe("Web UI, Performance & Requirement regressions", () => {
     vi.useRealTimers();
   });
 
-  it("LoginMethods decrements live countdown every second while waiting (UI-08)", async () => {
+  it("LoginMethods decrements live countdown every second from ticketExpiresAt while waiting (UI-08, B3)", async () => {
     vi.useFakeTimers();
+    nativeFlag.value = true;
+    const now = Date.now();
     postMock.mockResolvedValue({
       mode: "internal",
-      authorize: `https://id.example.test/_ddh/start/${"a".repeat(43)}`,
+      opened: true,
+      ticketExpiresAt: now + 180_000,
+      loginExpiresAt: now + 300_000,
     });
     rpcMock.mockRejectedValue(Error("SIGNED_OUT"));
     const prevProduct = import.meta.env.VITE_PRODUCT;
@@ -76,14 +84,137 @@ describe("Web UI, Performance & Requirement regressions", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
       });
-      expect(screen.getByText(/剩余约 300 秒/)).toBeTruthy();
+      expect(screen.getByText(/请在独立认证窗口完成登录/)).toBeTruthy();
+      expect(screen.getByText(/剩余约 180 秒/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新核验登录状态" })).toBeTruthy();
       await act(async () => {
         vi.advanceTimersByTime(5000);
       });
-      expect(screen.getByText(/剩余约 295 秒/)).toBeTruthy();
+      expect(screen.getByText(/剩余约 175 秒/)).toBeTruthy();
+      await act(async () => {
+        vi.advanceTimersByTime(175_000);
+      });
+      expect(screen.getByText(/初始认证票据已过期/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新发起登录" })).toBeTruthy();
     } finally {
       import.meta.env.VITE_PRODUCT = prevProduct;
     }
+  });
+
+  it("LoginMethods filters internal mode on Web (B1) and preserves legal receipt on cancel (B4, C5.5)", async () => {
+    nativeFlag.value = false;
+    const policy = {
+      digest: "d".repeat(64),
+      instance: baseAccount.instance,
+      scope: "hotel",
+      date: "2026-12-24",
+      revision: 1,
+      terms: "使用协议正文",
+      privacy: "隐私规则正文",
+      contact: "privacy@example.test",
+      operator: "Daydream",
+      name: "示例酒店",
+      rights: "权利说明",
+      optional: [],
+      agreementDigest: "e".repeat(64),
+      privacyDigest: "f".repeat(64),
+    };
+    const { rerender } = render(
+      <LoginMethods
+        policy={policy}
+        available={["internal", "external"]}
+        onChange={vi.fn()}
+        reset={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "内置认证" })).toBeNull();
+    expect(screen.getByRole("button", { name: "外部认证" })).toBeTruthy();
+
+    rerender(
+      <LoginMethods policy={policy} available={["internal"]} onChange={vi.fn()} reset={vi.fn()} />,
+    );
+    expect(screen.getByText(/此酒店当前仅支持原生客户端登录/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "内置认证" })).toBeNull();
+    cleanup();
+
+    // Uninitialized legal on Traveler shows friendly hint card instead of dead-gray buttons (C3)
+    const prevProduct = import.meta.env.VITE_PRODUCT;
+    import.meta.env.VITE_PRODUCT = "traveler";
+    try {
+      render(
+        <LoginMethods policy={null} available={["external"]} onChange={vi.fn()} reset={vi.fn()} />,
+      );
+      expect(screen.getByText(/此酒店尚未完成条款初始化，请联系管理员/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "外部认证" })).toBeNull();
+    } finally {
+      import.meta.env.VITE_PRODUCT = prevProduct;
+    }
+    cleanup();
+
+    // Native cancel login returns to connected login card without reset() and keeps accepted legal digest (B4)
+    nativeFlag.value = true;
+    const resetSpy = vi.fn();
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    postMock.mockImplementation(async (path: string) => {
+      if (path === "login") return { mode: "internal", opened: true };
+      return { ok: true };
+    });
+    rpcMock.mockRejectedValue(Error("SIGNED_OUT"));
+    const { container } = render(
+      <LoginMethods
+        policy={policy}
+        available={["internal", "external"]}
+        onChange={vi.fn()}
+        reset={resetSpy}
+        onCancelLogin={cancelSpy}
+      />,
+    );
+    const privacyDetails = container.querySelector("details") as HTMLDetailsElement;
+    privacyDetails.open = true;
+    fireEvent(privacyDetails, new Event("toggle"));
+    fireEvent.click(screen.getByRole("button", { name: "我同意酒店用户协议" }));
+    expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
+    const revokeBtn = screen.getByRole("button", { name: "取消接受，暂不登录" });
+    expect(revokeBtn.className).toContain("legalRevokeLink");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
+    });
+    expect(screen.getByText(/请在独立认证窗口完成登录/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "取消登录" }));
+    });
+    expect(resetSpy).not.toHaveBeenCalled();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "内置认证" })).toBeTruthy();
+  });
+
+  it("NativeAccounts displays active session preset (including script) separately from save policy (B6)", async () => {
+    postMock.mockResolvedValue({
+      desktop: false,
+      profiles: [],
+      policy: normalRetention,
+      exit: "ask",
+    });
+    render(
+      <NativeAccounts
+        signed
+        me={{
+          ...baseAccount,
+          loginChoices: {
+            cloudPrivacy: true,
+            localPrivacy: false,
+            device: true,
+            preset: "script",
+          },
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("当前会话：脚本（含 AI） · 账号保存：个人")).toBeTruthy();
+    });
   });
 
   it("offline Traveler mine() displays downloaded non-favorited dreams instead of dead-end empty state (UI-14)", async () => {
@@ -154,24 +285,33 @@ describe("Web UI, Performance & Requirement regressions", () => {
     expect(input.value).toBe("10");
   });
 
-  it("LegalNotice primary CTA and NativeAccounts retention selector omit no-op script preset (UI-15)", () => {
-    render(
-      <LegalNotice
-        notice={{
-          app: "traveler",
-          version: "0.3.1",
-          text: "完整声明",
-          digest: "b".repeat(64),
-          summary: ["第一条", "第二条"],
-        }}
-        web
-        android={false}
-        continueToApp={vi.fn()}
-      />,
-    );
-    const proceed = screen.getByRole("button", { name: "我已知悉，继续" });
-    expect(proceed.className).toContain("fui-Button");
-    cleanup();
+  it("LegalNotice differentiates product greetings, uses outlined buttons, and NativeAccounts omits no-op script preset (UI-15, C3)", () => {
+    for (const [app, greeting] of [
+      ["traveler", "初次见面，旅者"],
+      ["studio", "初次见面，造梦者"],
+      ["admin", "初次见面，管理员"],
+    ] as const) {
+      render(
+        <LegalNotice
+          notice={{
+            app,
+            version: "0.3.1",
+            text: "完整声明",
+            digest: "b".repeat(64),
+            summary: ["第一条", "第二条"],
+          }}
+          web
+          android={false}
+          continueToApp={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(greeting);
+      const proceed = screen.getByRole("button", { name: "我已知悉，继续" });
+      expect(proceed.className).toContain("fui-Button");
+      expect(screen.getByRole("button", { name: "阅读完整声明及隐私说明" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "保存全文" })).toBeTruthy();
+      cleanup();
+    }
 
     render(<NativeRetentionPolicy value={normalRetention} onChange={vi.fn()} disabled={false} />);
     expect(screen.queryByRole("option", { name: /脚本/ })).toBeNull();

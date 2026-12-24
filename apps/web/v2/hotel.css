@@ -44,6 +44,10 @@ body,
   outline: 3px solid var(--colorStrokeFocus2);
   outline-offset: 2px;
 }
+.sky h1[tabindex="-1"]:focus,
+.sky h1[tabindex="-1"]:focus-visible {
+  outline: none;
+}
 .sky h1,
 .sky h2,
 .sky p,
@@ -146,6 +150,57 @@ body,
   width: 48px;
   height: 48px;
 }
+.previewBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--borderRadiusCircular);
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  font-family: var(--fontFamilyBase);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+  line-height: var(--lineHeightBase200);
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+.legalAcceptedRow {
+  justify-content: space-between;
+  margin-top: -6px;
+}
+.legalRevokeLink.fui-Button {
+  align-self: auto;
+  min-height: 32px;
+  padding: 2px 6px;
+  font-weight: var(--fontWeightRegular);
+  color: var(--colorNeutralForeground2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.legalPendingCard {
+  background: var(--colorNeutralBackground2);
+  gap: 8px;
+}
+.sky .deviceEntry .fingerprintRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sky .deviceEntry .fingerprintPill {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  font-family: var(--fontFamilyMonospace);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase400);
+  letter-spacing: 0.03em;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .entry p + p {
   margin-top: 14px;
 }
@@ -195,6 +250,7 @@ body,
   font-size: var(--fontSizeBase300);
 }
 .rail button {
+  position: relative;
   display: flex;
   align-items: center;
   flex-shrink: 0;
@@ -203,6 +259,22 @@ body,
   height: 56px;
   white-space: nowrap;
   overflow: hidden;
+  transition: background-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+.rail button:not(:disabled):active {
+  transform: scale(0.985);
+}
+.rail button[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 4px;
+  top: 50%;
+  width: 3px;
+  height: 20px;
+  transform: translateY(-50%);
+  border-radius: var(--borderRadiusCircular);
+  background: var(--colorBrandBackground);
+  transition: transform 140ms ease, opacity 140ms ease;
 }
 .rail button:last-child {
   margin-top: auto;
@@ -288,9 +360,7 @@ body,
 .preferences nav button {
   padding: 12px;
   min-height: 44px;
-}
-.preferences nav button:last-child {
-  margin-top: 12px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 .preferences textarea {
   line-height: var(--lineHeightBase400);
@@ -312,7 +382,14 @@ body,
   display: grid;
   align-items: start;
   grid-template-columns: 1fr auto;
-  transition: .18s;
+  transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+.dream:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow4);
+}
+.dream:active {
+  transform: translateY(0);
 }
 .dream > button:first-child {
   display: flex;
@@ -342,12 +419,19 @@ body,
   font-size: var(--fontSizeHero700);
 }
 .empty {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 14px;
   align-items: flex-start;
   padding: 46px 32px;
   border: 0;
+}
+.empty > * {
+  position: relative;
+  z-index: 1;
 }
 
 .sky[data-type="touch"] button {
@@ -357,7 +441,7 @@ body,
   width: 100%;
   display: flex;
   flex-direction: column-reverse;
-  max-width: 620px;
+  max-width: 100%;
   margin: auto;
 }
 [data-layout="phone"] .content {
@@ -367,7 +451,8 @@ body,
 }
 [data-layout="phone"] .rail {
   flex-direction: row;
-  padding: 5px 8px max(5px, env(safe-area-inset-bottom));
+  padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+  gap: 6px;
   border-right: 0;
   border-top: 1px solid var(--colorNeutralStroke2);
 }
@@ -378,10 +463,18 @@ body,
   flex: 1;
   justify-content: center;
   flex-direction: column;
-  height: 64px;
+  height: 60px;
+  border-radius: var(--borderRadiusLarge);
   font-size: var(--fontSizeBase200);
   gap: 4px;
-  padding: 2px;
+  padding: 4px 6px;
+}
+[data-layout="phone"] .rail button[aria-current="page"]::before {
+  inset-inline-start: 50%;
+  top: 4px;
+  width: 24px;
+  height: 3px;
+  transform: translateX(-50%);
 }
 [data-layout="phone"] .rail button:last-child {
   margin-top: 0;
@@ -397,24 +490,91 @@ body,
 @container (width <= 720px) {
   .preferences {
     grid-template-columns: 1fr;
-    gap: 18px;
+    gap: 16px;
   }
   .preferences nav {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    gap: 6px;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .preferences nav::-webkit-scrollbar {
+    display: none;
   }
   .preferences nav h2 {
-    grid-column: 1 / -1;
+    display: none;
   }
-  .preferences nav button:last-child {
-    margin: 0;
+  .preferences nav button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 8px 14px;
+    min-height: 36px;
+    border-radius: var(--borderRadiusCircular);
+    border: 1px solid var(--colorNeutralStroke2);
+    background: var(--colorNeutralBackground2);
+  }
+  .preferences nav button[aria-current="true"] {
+    border-color: var(--colorBrandStroke1);
+    background: var(--colorBrandBackground2);
   }
   .empty {
     padding: 24px 16px;
   }
-  .empty p,
-  .empty h2 {
-    max-width: 60%;
+  .empty::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      var(--colorNeutralBackground2) 0%,
+      var(--colorNeutralBackground2) 58%,
+      transparent 100%
+    );
+  }
+  .sky .shelfWelcome .shelfLandscape::after {
+    background: linear-gradient(
+      90deg,
+      var(--colorNeutralBackground2) 0%,
+      var(--colorNeutralBackground2) 64%,
+      transparent 100%
+    );
+  }
+  .sky .shelfWelcome p,
+  .sky .shelfWelcome h2 {
+    max-width: 100%;
+  }
+}
+@media (max-width: 720px) {
+  .empty::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      var(--colorNeutralBackground2) 0%,
+      var(--colorNeutralBackground2) 58%,
+      transparent 100%
+    );
+  }
+  .sky .shelfWelcome .shelfLandscape::after {
+    background: linear-gradient(
+      90deg,
+      var(--colorNeutralBackground2) 0%,
+      var(--colorNeutralBackground2) 64%,
+      transparent 100%
+    );
+  }
+  .sky .shelfWelcome p,
+  .sky .shelfWelcome h2 {
+    max-width: 100%;
   }
 }
 @media (max-width: 650px) {

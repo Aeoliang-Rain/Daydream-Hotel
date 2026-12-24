@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./hotelStartup", () => ({
   product: "traveler",
   title: "白日梦酒店",
+  version: "0.3.1",
   key: "ddh.traveler.notice",
   preferences: {},
   read: (k: string) => localStorage.getItem(k),

@@ -5,13 +5,41 @@
     max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
 }
 .sky .arrival .entry {
+  position: relative;
+  isolation: isolate;
   width: min(100%, 424px);
   padding: clamp(24px, 3.4vw, 40px);
   gap: 16px;
-  backdrop-filter: none;
+  background: transparent;
+  backdrop-filter: blur(20px) saturate(1.25);
+  -webkit-backdrop-filter: blur(20px) saturate(1.25);
   border-color: var(--colorNeutralStroke2);
   box-shadow: var(--shadow28);
   overflow-wrap: anywhere;
+}
+.sky .arrival .entry::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--colorNeutralBackground1);
+  opacity: 0.86;
+  pointer-events: none;
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .sky .arrival .entry::before {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-reduced-motion: reduce) {
+  .sky .arrival .entry {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .sky .arrival .entry::before {
+    opacity: 1;
+  }
 }
 .sky .entry .brand {
   font-weight: var(--fontWeightSemibold);
@@ -129,6 +157,12 @@
 @media (forced-colors: active) {
   .sky .arrival .entry {
     border-color: CanvasText;
+    background: Canvas;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .sky .arrival .entry::before {
+    display: none;
   }
   .sky .entry :is(button, summary):focus-visible {
     outline-color: Highlight;

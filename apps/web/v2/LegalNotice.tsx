@@ -98,6 +98,12 @@ export function ManualCopy({ text }: { text: string }) {
   );
 }
 
+const greetings: Record<string, string> = {
+  traveler: "初次见面，旅者",
+  studio: "初次见面，造梦者",
+  admin: "初次见面，管理员",
+};
+
 export function LegalNotice({
   notice,
   web,
@@ -150,7 +156,7 @@ export function LegalNotice({
   return (
     <>
       <h1 ref={title} tabIndex={-1}>
-        {view === "full" ? "首次使用声明与客户端隐私说明" : "初次见面，旅者"}
+        {view === "full" ? "首次使用声明与客户端隐私说明" : (greetings[app] ?? "初次见面，旅者")}
       </h1>
       {web && (
         <p>
@@ -171,12 +177,12 @@ export function LegalNotice({
         </div>
       )}
       <div className="row">
-        <Button appearance="transparent" onClick={() => show(view === "full" ? "summary" : "full")}>
+        <Button appearance="outline" onClick={() => show(view === "full" ? "summary" : "full")}>
           {view === "full" ? "返回摘要" : "阅读完整声明及隐私说明"}
         </Button>
         {android ? (
           <Button
-            appearance="transparent"
+            appearance="outline"
             onClick={async (event) => {
               try {
                 await copyText(text, event);
@@ -190,7 +196,7 @@ export function LegalNotice({
           </Button>
         ) : (
           <Button
-            appearance="transparent"
+            appearance="outline"
             onClick={() => snapshot(text, `首次使用声明-${version}.txt`)}
           >
             保存全文
