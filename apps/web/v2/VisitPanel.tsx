@@ -1,7 +1,125 @@
-import { Button, Spinner } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import {
+  Button,
+  Badge as FluentBadge,
+  Spinner,
+  makeStyles,
+  tokens,
+} from "@fluentui/react-components";
+import { ChevronDownRegular, ChevronRightRegular, InfoRegular } from "@fluentui/react-icons";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
 import { native, rpc } from "./connection";
+
+const useStyles = makeStyles({
+  sectionCard: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+    padding: "12px",
+    borderRadius: tokens.borderRadiusLarge,
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    margin: 0,
+    minInlineSize: 0,
+  },
+  sectionTitle: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "8px",
+    flexWrap: "wrap",
+  },
+  infoBar: {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    padding: "10px 12px",
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorNeutralBackground1,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    color: tokens.colorNeutralForeground2,
+    fontSize: tokens.fontSizeBase200,
+    lineHeight: tokens.lineHeightBase200,
+  },
+  chipGrid: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "6px",
+    marginTop: "2px",
+    marginBottom: 0,
+    padding: 0,
+    listStyleType: "none",
+  },
+  permRow: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "8px",
+    minHeight: "36px",
+    paddingTop: "6px",
+    paddingBottom: "6px",
+    paddingLeft: "8px",
+    paddingRight: "8px",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: tokens.colorNeutralStroke2,
+    borderTopWidth: 0,
+    borderLeftWidth: 0,
+    borderRightWidth: 0,
+    margin: 0,
+    minInlineSize: 0,
+  },
+  permRowHighEnabled: {
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorStatusDangerBackground1,
+    borderBottomColor: tokens.colorStatusDangerBorder1,
+  },
+  permRowNormalEnabled: {
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorBrandBackground2,
+    borderBottomColor: tokens.colorBrandStroke2,
+  },
+  disclosure: {
+    marginTop: "4px",
+  },
+  disclosureSummary: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+    minHeight: "36px",
+    cursor: "pointer",
+    color: tokens.colorNeutralForeground2,
+    fontSize: tokens.fontSizeBase200,
+    fontWeight: tokens.fontWeightSemibold,
+    listStyleType: "none",
+    "&::-webkit-details-marker": {
+      display: "none",
+    },
+  },
+  disclosureBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "4px",
+    marginTop: "6px",
+  },
+  emptyHint: {
+    fontSize: tokens.fontSizeBase200,
+    color: tokens.colorNeutralForeground3,
+  },
+  inlineSpinner: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+    minHeight: "32px",
+    fontSize: tokens.fontSizeBase200,
+    color: tokens.colorNeutralForeground2,
+  },
+  actionButton: {
+    minHeight: "36px",
+    minWidth: "32px",
+  },
+});
 
 const presetLabels: Record<string, string> = {
   personal: "个人",
@@ -11,32 +129,35 @@ const presetLabels: Record<string, string> = {
   custom: "自定义",
 };
 
-const cloudPermissions: ReadonlyArray<readonly [string, string, boolean?]> = [
-  ["cloudPrivacyRead", "云端隐私读取（高风险）"],
-  ["payment", "付费与扣费（高风险）"],
-  ["destructiveDelete", "不可逆删除（高风险）"],
-  ["outboundSend", "代为对外发送（高风险）"],
-  ["crossDreamDelegation", "跨梦境委托（高风险）"],
-  ["studioPublish", "造梦空间发布与上架（高风险）", true],
+type Risk = "normal" | "high";
+type PermissionSpec = readonly [cap: string, label: string, risk: Risk, studioOnly?: boolean];
+
+const cloudPermissions: ReadonlyArray<PermissionSpec> = [
+  ["cloudPrivacyRead", "云端隐私读取（高风险）", "high"],
+  ["payment", "付费与扣费（高风险）", "high"],
+  ["destructiveDelete", "不可逆删除（高风险）", "high"],
+  ["outboundSend", "代为对外发送（高风险）", "high"],
+  ["crossDreamDelegation", "跨梦境委托（高风险）", "high"],
+  ["studioPublish", "造梦空间发布与上架（高风险）", "high", true],
 ];
 
-const localPermissions: ReadonlyArray<readonly [string, string]> = [
-  ["notifications", "通知（普通）"],
-  ["backgroundRun", "后台运行（普通）"],
-  ["foregroundCamera", "前台摄像（普通）"],
-  ["foregroundMicrophone", "前台麦克风（普通）"],
-  ["singleLocation", "单次定位（普通）"],
-  ["clipboardWrite", "写入剪贴板（普通）"],
-  ["localPrivacyRead", "本地隐私读取（高风险）"],
-  ["backgroundCamera", "后台摄像（高风险）"],
-  ["backgroundMicrophone", "后台麦克风（高风险）"],
-  ["screenCapture", "屏幕采集（高风险）"],
-  ["continuousLocation", "连续定位（高风险）"],
-  ["clipboardRead", "读取剪贴板（高风险）"],
-  ["lanAndLocalhost", "局域网与本机服务（高风险）"],
-  ["plaintextNetwork", "明文 HTTP/WS 网络（高风险）"],
-  ["outboundNetwork", "对外联网（高风险）"],
-  ["keyExport", "密钥导出（高风险）"],
+const localPermissions: ReadonlyArray<PermissionSpec> = [
+  ["notifications", "通知（普通）", "normal"],
+  ["backgroundRun", "后台运行（普通）", "normal"],
+  ["foregroundCamera", "前台摄像（普通）", "normal"],
+  ["foregroundMicrophone", "前台麦克风（普通）", "normal"],
+  ["singleLocation", "单次定位（普通）", "normal"],
+  ["clipboardWrite", "写入剪贴板（普通）", "normal"],
+  ["localPrivacyRead", "本地隐私读取（高风险）", "high"],
+  ["backgroundCamera", "后台摄像（高风险）", "high"],
+  ["backgroundMicrophone", "后台麦克风（高风险）", "high"],
+  ["screenCapture", "屏幕采集（高风险）", "high"],
+  ["continuousLocation", "连续定位（高风险）", "high"],
+  ["clipboardRead", "读取剪贴板（高风险）", "high"],
+  ["lanAndLocalhost", "局域网与本机服务（高风险）", "high"],
+  ["plaintextNetwork", "明文 HTTP/WS 网络（高风险）", "high"],
+  ["outboundNetwork", "对外联网（高风险）", "high"],
+  ["keyExport", "密钥导出（高风险）", "high"],
 ];
 
 const retentionLabels: ReadonlyArray<
@@ -109,8 +230,20 @@ export function PendingManage({
   onDone: (note: string) => void;
   onClose: () => void;
 }) {
+  const styles = useStyles();
   const [note, setNote] = useState("");
   const [checking, setChecking] = useState(false);
+  const checkingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [remaining, setRemaining] = useState<number | undefined>(() =>
     task.expires ? Math.max(0, Math.ceil(task.expires - Date.now() / 1000)) : undefined,
   );
@@ -127,32 +260,53 @@ export function PendingManage({
     return () => window.clearInterval(timer);
   }, [task.expires]);
 
-  async function verifyStatus() {
-    if (checking) return;
-    setChecking(true);
-    try {
-      const r = await rpc<{ state: string; discardSyncKey?: boolean }>("checkManagePrompt", {
-        prompt: task.id,
-      });
-      if (r.state === "completed") {
-        onDone(
-          r.discardSyncKey
-            ? "已在独立管理页完成撤销并轮换同步密钥，状态已刷新。"
-            : "已在独立管理页完成权限更新，状态已刷新。",
-        );
-      } else if (r.state === "cancelled") {
-        onDone("已在独立管理页取消本次修改。");
-      } else if (r.state === "expired") {
-        onDone("本次管理页已超时失效，请重新发起。");
-      } else {
-        setNote("尚未收到独立管理页的提交结果，请先完成确认后再核验。");
+  const verifyStatus = useCallback(
+    async (auto = false) => {
+      if (checkingRef.current) return;
+      checkingRef.current = true;
+      setChecking(true);
+      try {
+        const r = await rpc<{ state: string; discardSyncKey?: boolean }>("checkManagePrompt", {
+          prompt: task.id,
+        });
+        if (!mountedRef.current) return;
+        if (r.state === "completed") {
+          onDoneRef.current(
+            r.discardSyncKey
+              ? "已在独立管理页完成撤销并轮换同步密钥，状态已刷新。"
+              : "已在独立管理页完成权限更新，状态已刷新。",
+          );
+        } else if (r.state === "cancelled") {
+          onDoneRef.current("已在独立管理页取消本次修改。");
+        } else if (r.state === "expired") {
+          onDoneRef.current("本次管理页已超时失效，请重新发起。");
+        } else if (!auto) {
+          setNote("尚未收到独立管理页的提交结果，请先完成确认后再核验。");
+        }
+      } catch {
+        if (mountedRef.current && !auto) setNote("暂无法核验管理状态，请稍后重试。");
+      } finally {
+        checkingRef.current = false;
+        if (mountedRef.current) setChecking(false);
       }
-    } catch {
-      setNote("暂无法核验管理状态，请稍后重试。");
-    } finally {
-      setChecking(false);
-    }
-  }
+    },
+    [task.id],
+  );
+
+  useEffect(() => {
+    const onFocus = () => {
+      void verifyStatus(true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void verifyStatus(true);
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [verifyStatus]);
 
   async function copyLink() {
     if (!task.url) return;
@@ -187,20 +341,20 @@ export function PendingManage({
             >
               重新打开管理页
             </a>
-            <Button size="small" onClick={() => void copyLink()}>
+            <Button className={styles.actionButton} onClick={() => void copyLink()}>
               复制管理链接
             </Button>
           </>
         )}
         <Button
-          size="small"
+          className={styles.actionButton}
           appearance="primary"
           disabled={checking}
-          onClick={() => void verifyStatus()}
+          onClick={() => void verifyStatus(false)}
         >
           已在独立页完成？点此核验状态
         </Button>
-        <Button size="small" appearance="subtle" onClick={onClose}>
+        <Button className={styles.actionButton} appearance="subtle" onClick={onClose}>
           关闭等待
         </Button>
       </div>
@@ -209,16 +363,153 @@ export function PendingManage({
   );
 }
 
+function PermissionGroup({
+  title,
+  ariaLabel,
+  items,
+  enabledSet,
+  verified,
+  pending,
+  emptyLabel,
+}: {
+  title: string;
+  ariaLabel: string;
+  items: ReadonlyArray<PermissionSpec>;
+  enabledSet: Set<string>;
+  verified: boolean;
+  pending?: boolean;
+  emptyLabel: string;
+}) {
+  const styles = useStyles();
+  const [expanded, setExpanded] = useState(false);
+
+  const enabledItems =
+    verified && !pending
+      ? items
+          .filter(([cap]) => enabledSet.has(cap))
+          .sort((a, b) => (a[2] === b[2] ? 0 : a[2] === "high" ? -1 : 1))
+      : [];
+  const disabledItems = verified && !pending ? items.filter(([cap]) => !enabledSet.has(cap)) : [];
+
+  return (
+    <fieldset className={styles.sectionCard} aria-label={ariaLabel}>
+      <div className={styles.sectionTitle}>
+        <strong>{title}</strong>
+        {verified && !pending && (
+          <FluentBadge
+            appearance="tint"
+            color={
+              enabledItems.some(([, , risk]) => risk === "high")
+                ? "danger"
+                : enabledItems.length > 0
+                  ? "brand"
+                  : "subtle"
+            }
+          >
+            已开启 {enabledItems.length} / {items.length}
+          </FluentBadge>
+        )}
+      </div>
+
+      {!verified ? (
+        <span className={styles.emptyHint}>等待核验当前会话权限状态…</span>
+      ) : pending ? (
+        <>
+          <output className={styles.infoBar}>
+            <FluentBadge appearance="tint" color="warning">
+              等待本机确认
+            </FluentBadge>
+            <span>请在独立本机确认窗口中完成本次权限选择。</span>
+          </output>
+          <details
+            className={styles.disclosure}
+            open={expanded}
+            onToggle={(e) => setExpanded(e.currentTarget.open)}
+          >
+            <summary className={styles.disclosureSummary}>
+              {expanded ? <ChevronDownRegular aria-hidden /> : <ChevronRightRegular aria-hidden />}
+              <span>查看其余 {items.length} 项待确认权限</span>
+            </summary>
+            <div className={styles.disclosureBody}>
+              {items.map(([cap, label]) => (
+                <fieldset
+                  key={cap}
+                  className={styles.permRow}
+                  aria-label={`${label}：等待本机确认`}
+                >
+                  <span>{label}</span>
+                  <FluentBadge appearance="tint" color="warning">
+                    等待本机确认
+                  </FluentBadge>
+                </fieldset>
+              ))}
+            </div>
+          </details>
+        </>
+      ) : (
+        <>
+          {enabledItems.length > 0 ? (
+            enabledItems.map(([cap, label, risk]) => (
+              <fieldset
+                key={cap}
+                className={`${styles.permRow} ${risk === "high" ? styles.permRowHighEnabled : styles.permRowNormalEnabled}`}
+                aria-label={`${label}：已开启`}
+              >
+                <span>{label}</span>
+                <FluentBadge appearance="tint" color={risk === "high" ? "danger" : "brand"}>
+                  已开启
+                </FluentBadge>
+              </fieldset>
+            ))
+          ) : (
+            <span className={styles.emptyHint}>{emptyLabel}</span>
+          )}
+
+          {disabledItems.length > 0 && (
+            <details
+              className={styles.disclosure}
+              open={expanded}
+              onToggle={(e) => setExpanded(e.currentTarget.open)}
+            >
+              <summary className={styles.disclosureSummary}>
+                {expanded ? (
+                  <ChevronDownRegular aria-hidden />
+                ) : (
+                  <ChevronRightRegular aria-hidden />
+                )}
+                <span>查看其余 {disabledItems.length} 项未开启权限</span>
+              </summary>
+              <div className={styles.disclosureBody}>
+                {disabledItems.map(([cap, label]) => (
+                  <fieldset key={cap} className={styles.permRow} aria-label={`${label}：已关闭`}>
+                    <span>{label}</span>
+                    <FluentBadge appearance="outline" color="subtle">
+                      已关闭
+                    </FluentBadge>
+                  </fieldset>
+                ))}
+              </div>
+            </details>
+          )}
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 export function VisitPanel({ account }: { account: Account }) {
+  const styles = useStyles();
   const [choices, setChoices] = useState<LoginChoices>();
   const [tool, setTool] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [problem, setProblem] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [localManaging, setLocalManaging] = useState(false);
+  const [cloudOpening, setCloudOpening] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [manageTask, setManageTask] = useState<CloudManageTask>();
   const [revision, change] = useState(0);
   const version = useRef(0);
+  const busy = localManaging || cloudOpening;
 
   useEffect(() => {
     const refresh = () => change((n) => n + 1);
@@ -262,7 +553,7 @@ export function VisitPanel({ account }: { account: Account }) {
 
   async function openLocalManager() {
     if (!native || busy) return;
-    setBusy(true);
+    setLocalManaging(true);
     setStatusMsg("");
     try {
       const res = await rpc<{ changed?: boolean; revoked?: string[]; clearedLocal?: string[] }>(
@@ -279,13 +570,13 @@ export function VisitPanel({ account }: { account: Account }) {
     } catch {
       setStatusMsg("无法打开独立本机权限管理界面，请重试。");
     } finally {
-      setBusy(false);
+      setLocalManaging(false);
     }
   }
 
   async function openCloudManager() {
     if (busy) return;
-    setBusy(true);
+    setCloudOpening(true);
     setStatusMsg("");
     try {
       const task = await startCloudManage({ kind: "login" });
@@ -293,7 +584,7 @@ export function VisitPanel({ account }: { account: Account }) {
     } catch {
       setStatusMsg("无法启动独立云端权限管理页，请确认当前为有效交互登录。");
     } finally {
-      setBusy(false);
+      setCloudOpening(false);
     }
   }
 
@@ -305,24 +596,15 @@ export function VisitPanel({ account }: { account: Account }) {
   const localSet = new Set(choices?.localAllowed ?? []);
   if (choices?.localPrivacy) localSet.add("localPrivacyRead");
   const visibleCloud = cloudPermissions.filter(
-    ([, , studioOnly]) => !studioOnly || account.product === "studio",
+    ([, , , studioOnly]) => !studioOnly || account.product === "studio",
   );
   const hasActiveCloud = cloudSet.size > 0;
   const hasActiveLocal = localSet.size > 0 || Boolean(choices?.pending);
   const expiryText = !choices
     ? "未核验"
     : choices.expires
-      ? `仅限本次交互登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString()}，退出或重启不继承）`
+      ? `仅限本次交互登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString("zh-CN", { hour12: false })}，退出或重启不继承）`
       : "仅限本次交互登录（退出或重启后不继承）";
-  const retentionText = choices?.retention
-    ? retentionLabels
-        .map(([k, lbl]) => `${lbl}${choices.retention?.[k] ? "开启" : "关闭"}`)
-        .join(" · ")
-    : !choices
-      ? "未核验"
-      : native
-        ? "由本机账号策略管理"
-        : "由当前浏览器独立会话管理";
 
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许（只读状态）">
@@ -339,7 +621,29 @@ export function VisitPanel({ account }: { account: Account }) {
         本次登录期限：{expiryText}
       </fieldset>
       <fieldset className="visitGroup" aria-label="本次登录的账号保留方式">
-        保留方式：{retentionText}
+        <span>保留方式：</span>
+        {choices?.retention ? (
+          <ul className={styles.chipGrid} aria-label="账号保留状态芯片">
+            {retentionLabels.map(([k, lbl]) => {
+              const on = Boolean(choices.retention?.[k]);
+              return (
+                <li key={k}>
+                  <FluentBadge
+                    appearance={on ? "tint" : "outline"}
+                    color={on ? "brand" : "subtle"}
+                    aria-label={`${lbl}：${on ? "开启" : "关闭"}`}
+                  >
+                    {lbl} · {on ? "开启" : "关闭"}
+                  </FluentBadge>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <span>
+            {!choices ? "未核验" : native ? "由本机账号策略管理" : "由当前浏览器独立会话管理"}
+          </span>
+        )}
       </fieldset>
       {choices &&
         (tool ? (
@@ -350,45 +654,31 @@ export function VisitPanel({ account }: { account: Account }) {
           <p>当前未包含 AI。</p>
         ))}
 
-      <fieldset className="stack visitGroup" aria-label="云端逐项权限状态">
-        <strong>
-          云端权限（酒店服务端鉴权 · {choices ? `已开启 ${cloudSet.size} 项` : "未核验"}）
-        </strong>
-        {visibleCloud.map(([cap, label]) => {
-          const enabled = cloudSet.has(cap);
-          const state = !choices ? "未核验" : enabled ? "已开启" : "已关闭";
-          return (
-            <fieldset key={cap} className="visitOption" aria-label={`${label}：${state}`}>
-              <span>{label}</span>
-              <span>{state}</span>
-            </fieldset>
-          );
-        })}
-      </fieldset>
+      <PermissionGroup
+        title={`云端权限（酒店服务端鉴权 · ${choices ? `已开启 ${cloudSet.size} 项` : "未核验"}）`}
+        ariaLabel="云端逐项权限状态"
+        items={visibleCloud}
+        enabledSet={cloudSet}
+        verified={Boolean(choices)}
+        emptyLabel="当前未开启任何云端高风险权限。"
+      />
 
-      <fieldset className="stack visitGroup" aria-label="本机逐项权限状态">
-        <strong>
-          本机权限（酒店本地后端鉴权 ·{" "}
-          {!native ? "仅本机客户端" : choices ? `已开启 ${localSet.size} 项` : "未核验"}）
-        </strong>
-        {localPermissions.map(([cap, label]) => {
-          const state = !native
-            ? "仅本机客户端"
-            : !choices
-              ? "未核验"
-              : choices.pending
-                ? "等待本机确认"
-                : localSet.has(cap)
-                  ? "已开启"
-                  : "已关闭";
-          return (
-            <fieldset key={cap} className="visitOption" aria-label={`${label}：${state}`}>
-              <span>{label}</span>
-              <span>{state}</span>
-            </fieldset>
-          );
-        })}
-      </fieldset>
+      {!native ? (
+        <div className={styles.infoBar} role="note" aria-label="本机逐项权限状态">
+          <InfoRegular aria-hidden />
+          <span>本机权限（16 项）仅适用于 Windows / Android 原生客户端</span>
+        </div>
+      ) : (
+        <PermissionGroup
+          title={`本机权限（酒店本地后端鉴权 · ${choices ? `已开启 ${localSet.size} 项` : "未核验"}）`}
+          ariaLabel="本机逐项权限状态"
+          items={localPermissions}
+          enabledSet={localSet}
+          verified={Boolean(choices)}
+          pending={Boolean(choices?.pending)}
+          emptyLabel="当前未开启任何本机权限。"
+        />
+      )}
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
       {statusMsg && <output>{statusMsg}</output>}
@@ -406,6 +696,7 @@ export function VisitPanel({ account }: { account: Account }) {
       <div className="row">
         {native && (
           <Button
+            className={styles.actionButton}
             appearance={hasActiveLocal ? "primary" : "secondary"}
             disabled={busy || !choices}
             onClick={() => void openLocalManager()}
@@ -413,14 +704,26 @@ export function VisitPanel({ account }: { account: Account }) {
             管理本机权限
           </Button>
         )}
+        {localManaging && (
+          <output className={styles.inlineSpinner} aria-live="polite">
+            <Spinner size="tiny" />
+            <span>等待独立窗口确认…</span>
+          </output>
+        )}
         <Button
+          className={styles.actionButton}
           appearance={hasActiveCloud ? "primary" : "secondary"}
           disabled={busy || !choices}
           onClick={() => void openCloudManager()}
         >
           {native ? "管理云端权限" : "在酒店独立页管理云端权限"}
         </Button>
-        <Button appearance="subtle" disabled={busy} onClick={() => change(revision + 1)}>
+        <Button
+          className={styles.actionButton}
+          appearance="subtle"
+          disabled={busy}
+          onClick={() => change(revision + 1)}
+        >
           重新核验
         </Button>
       </div>
