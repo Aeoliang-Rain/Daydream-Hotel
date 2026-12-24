@@ -4,8 +4,9 @@ import android.app.Activity;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
-import android.webkit.*;
+import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.*;
 import android.widget.Toast;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
@@ -17,7 +18,9 @@ import java.util.Collections;
 // a JS bridge, a route credential, an OAuth token or the client session here.
 public final class LoginActivity extends Activity {
     private WebView browser;
+    private DaydreamUi.TrustedWebModal modal;
     private static boolean prepared;
+
     static boolean valid(Uri uri) {
         return "https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null &&
             uri.getQuery()==null && uri.getFragment()==null && uri.getEncodedPath()!=null &&
@@ -26,9 +29,25 @@ public final class LoginActivity extends Activity {
     private static boolean same(Uri target,Uri uri) {
         return "https".equals(uri.getScheme()) && target.getEncodedAuthority().equals(uri.getEncodedAuthority());
     }
-    private static boolean callback(Uri uri,int port) {
-        return "http".equals(uri.getScheme()) && ("127.0.0.1:"+port).equals(uri.getEncodedAuthority()) &&
-            "/client/callback".equals(uri.getEncodedPath()) && uri.getFragment()==null && uri.getQuery()!=null;
+    static boolean callback(Uri uri, int port) {
+        return uri != null && isCallbackParts(
+            uri.getScheme(), uri.getEncodedAuthority(), uri.getEncodedPath(),
+            uri.getQuery(), uri.getFragment(), port);
+    }
+    static boolean isCallbackParts(
+            String scheme, String authority, String path, String query, String fragment, int port) {
+        return "http".equals(scheme) && ("127.0.0.1:" + port).equals(authority) &&
+            "/client/callback".equals(path) && fragment == null && query != null;
+    }
+    static boolean callbackDone(Uri uri, int port) {
+        return uri != null && isCallbackDoneParts(
+            uri.getScheme(), uri.getEncodedAuthority(), uri.getEncodedPath(),
+            uri.getQuery(), uri.getFragment(), port);
+    }
+    static boolean isCallbackDoneParts(
+            String scheme, String authority, String path, String query, String fragment, int port) {
+        return "http".equals(scheme) && ("127.0.0.1:" + port).equals(authority) &&
+            "/client/callback/done".equals(path) && fragment == null && query == null;
     }
     static void route(Activity owner,int tunnel,int callback,Runnable ready) {
         Runnable failed=()->{
@@ -53,12 +72,8 @@ public final class LoginActivity extends Activity {
         }catch(RuntimeException|LinkageError unsupported){failed.run();}
     }
     @Override protected void onCreate(Bundle state) {
-        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-            == Configuration.UI_MODE_NIGHT_YES;
-        setTheme(night
-            ? android.R.style.Theme_Material_Dialog_NoActionBar
-            : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(state);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");
         int port=getIntent().getIntExtra("callback",0);
@@ -71,6 +86,7 @@ public final class LoginActivity extends Activity {
             WebView.setDataDirectorySuffix("hotel-login");
             prepared=true;
         }
+        boolean night = DaydreamUi.isNight(this);
         WebView view=new WebView(this);
         browser=view;
         WebSettings config=view.getSettings();
@@ -90,15 +106,18 @@ public final class LoginActivity extends Activity {
             }
             @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){
                 Uri uri=r.getUrl();
-                return !same(target,uri) && !(r.isForMainFrame() && callback(uri,port));
+                return !same(target,uri)
+                    && !(r.isForMainFrame() && (callback(uri,port) || callbackDone(uri,port)));
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){
                 Uri uri=r.getUrl();
-                if(same(target,uri)||(r.isForMainFrame()&&"GET".equals(r.getMethod())&&callback(uri,port)))return null;
+                if(same(target,uri)||(r.isForMainFrame()&&"GET".equals(r.getMethod())
+                    &&(callback(uri,port)||callbackDone(uri,port))))return null;
                 return new WebResourceResponse("text/plain","utf-8",403,"Forbidden",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
             }
             @Override public void onPageFinished(WebView v,String url) {
-                if(callback(Uri.parse(url),port))finish();
+                Uri finished = Uri.parse(url);
+                if(callback(finished,port) || callbackDone(finished,port))finish();
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest r,WebResourceError error) {
                 if(r.isForMainFrame()){
@@ -107,7 +126,7 @@ public final class LoginActivity extends Activity {
                 }
             }
         });
-        setContentView(view);
+        modal = DaydreamUi.attachTrustedWebModal(this, view, target, night);
         CookieManager jar=CookieManager.getInstance();
         jar.setAcceptThirdPartyCookies(view,false);
         jar.removeAllCookies(ignored->{
@@ -116,7 +135,15 @@ public final class LoginActivity extends Activity {
             });
         });
     }
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (modal != null) {
+            modal.applyTheme(this, DaydreamUi.isNight(newConfig));
+            modal.applyWindowSize(this);
+        }
+    }
     @Override protected void onDestroy(){
+        modal = null;
         if(browser!=null){
             browser.stopLoading();
             browser.clearHistory();

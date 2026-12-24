@@ -1,32 +1,48 @@
 package org.daydream.nativeapp;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -49,6 +65,21 @@ public final class LocalConsentActivity extends Activity {
     public static final String EXTRA_PASSWORD = "password";
     public static final String EXTRA_REQUEST_JSON = "requestJson";
     public static final String EXTRA_DECISION_JSON = "decisionJson";
+
+    static final int MIN_OPTION_ROW_HEIGHT_DP = 48;
+    static final int CARD_CORNER_RADIUS_DP = 16;
+    static final int FOOTER_BUTTON_GAP_DP = 12;
+    static final float DIALOG_WIDTH_RATIO = 0.94f;
+    static final float DIALOG_MAX_HEIGHT_RATIO = 0.88f;
+
+    private static final Pattern UUID_WITH_SEP =
+            Pattern.compile(
+                    "\\s*[·•]\\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b");
+    private static final Pattern BARE_UUID =
+            Pattern.compile(
+                    "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b");
+    private static final Pattern URL_HOST_PATTERN =
+            Pattern.compile("https?://([^/\\s]+)");
 
     private static final String[][] CLOUD_PERMS = new String[][] {
         {"cloudPrivacyRead", "云端隐私读取（高风险）"},
@@ -101,27 +132,64 @@ public final class LocalConsentActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable timeoutTask;
+    private Runnable countdownTask;
+    private long deadlineElapsedMs;
     private String requestId;
     private boolean loginMode;
     private boolean manageMode;
     private boolean passwordCreateMode;
     private boolean passwordUnlockMode;
+    private boolean fixedHeightDialog;
     private EditText primaryPasswordField;
     private EditText confirmPasswordField;
+    private TextView countdownBadge;
+    private Button primarySubmitButton;
+    private Button secondaryDangerButton;
+    private boolean night;
     private boolean finished;
+
+    static final class ContextSummary {
+        final String productName;
+        final String hotelHost;
+        final String travelerName;
+        final List<String> notes;
+
+        ContextSummary(
+                String productName, String hotelHost, String travelerName, List<String> notes) {
+            this.productName = productName;
+            this.hotelHost = hotelHost;
+            this.travelerName = travelerName;
+            this.notes = notes;
+        }
+    }
+
+    private static final class BoundedScrollView extends ScrollView {
+        private final int maxHeightPx;
+
+        BoundedScrollView(Context context, int maxHeightPx) {
+            super(context);
+            this.maxHeightPx = maxHeightPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int mode = MeasureSpec.getMode(heightMeasureSpec);
+            int size = MeasureSpec.getSize(heightMeasureSpec);
+            int bounded =
+                    (mode == MeasureSpec.UNSPECIFIED || size > maxHeightPx)
+                            ? MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+                            : heightMeasureSpec;
+            super.onMeasure(widthMeasureSpec, bounded);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        setTheme(night
-                ? android.R.style.Theme_Material_Dialog_NoActionBar
-                : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
+        night = DaydreamUi.isNight(this);
         super.onCreate(savedInstanceState);
-        int errorColor = night ? 0xFFFFA7B7 : 0xFFB00020;
-        int mutedColor = night ? 0xFFC4D0E5 : 0xFF52607A;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         getWindow().setDimAmount(0.45f);
         setFinishOnTouchOutside(false);
 
@@ -141,529 +209,1303 @@ public final class LocalConsentActivity extends Activity {
             return;
         }
 
-        String titleText = incoming != null ? incoming.getStringExtra(EXTRA_TITLE) : null;
-        if (titleText == null || titleText.isEmpty()) {
-            if (passwordCreateMode) {
-                titleText = "白日梦酒店 · 设置本机加密密码";
-            } else if (passwordUnlockMode) {
-                titleText = "白日梦酒店 · 输入本机加密密码解锁";
-            } else if (manageMode) {
-                titleText = "白日梦酒店 · 独立本机权限与隐私管理";
-            } else {
-                titleText = loginMode ? "本次登录的本机权限" : "白日梦酒店 · 即将读取本地隐私数据";
-            }
-        }
+        long timeoutMs = incoming != null
+                ? incoming.getLongExtra(EXTRA_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
+                : DEFAULT_TIMEOUT_MS;
+        timeoutMs = Math.max(1_000L, Math.min(timeoutMs, MAX_TIMEOUT_MS));
+        deadlineElapsedMs = SystemClock.elapsedRealtime() + timeoutMs;
+
+        String rawTitle = incoming != null ? incoming.getStringExtra(EXTRA_TITLE) : null;
         String summaryText = incoming != null ? incoming.getStringExtra(EXTRA_SUMMARY) : null;
         if (summaryText == null) {
             summaryText = "";
         }
 
-        long timeoutMs = incoming != null
-                ? incoming.getLongExtra(EXTRA_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
-                : DEFAULT_TIMEOUT_MS;
-        timeoutMs = Math.max(1_000L, Math.min(timeoutMs, MAX_TIMEOUT_MS));
-
-        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText(titleText);
-        title.setTextSize(18f);
-        title.setPadding(0, 0, 0, pad / 2);
-        root.addView(title);
-
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout bodyBox = new LinearLayout(this);
-        bodyBox.setOrientation(LinearLayout.VERTICAL);
-
-        TextView body = new TextView(this);
-        body.setText(summaryText);
-        body.setTextSize(14f);
-        bodyBox.addView(body);
-
-        if (passwordCreateMode || passwordUnlockMode) {
-            if (passwordCreateMode) {
-                TextView warning = new TextView(this);
-                warning.setText(PASSWORD_LOSS_WARNING);
-                warning.setTextSize(13f);
-                warning.setTextColor(errorColor);
-                warning.setPadding(0, pad / 2, 0, pad / 2);
-                bodyBox.addView(warning);
-            }
-
-            primaryPasswordField = new EditText(this);
-            primaryPasswordField.setHint(passwordCreateMode ? "输入新加密密码" : "输入解锁密码");
-            primaryPasswordField.setInputType(
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            primaryPasswordField.setSingleLine(true);
-            primaryPasswordField.setImeOptions(
-                    passwordCreateMode ? EditorInfo.IME_ACTION_NEXT : EditorInfo.IME_ACTION_DONE);
-            primaryPasswordField.setFilterTouchesWhenObscured(true);
-            bodyBox.addView(primaryPasswordField);
-
-            CheckBox ackBox = null;
-            if (passwordCreateMode) {
-                confirmPasswordField = new EditText(this);
-                confirmPasswordField.setHint("再次输入密码确认");
-                confirmPasswordField.setInputType(
-                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                confirmPasswordField.setSingleLine(true);
-                confirmPasswordField.setImeOptions(EditorInfo.IME_ACTION_DONE);
-                confirmPasswordField.setFilterTouchesWhenObscured(true);
-                bodyBox.addView(confirmPasswordField);
-
-                ackBox = new CheckBox(this);
-                ackBox.setText("我已确认：密码丢失后数据永久丢失且备份不可恢复");
-                ackBox.setFilterTouchesWhenObscured(true);
-                bodyBox.addView(ackBox);
-            }
-
-            TextView validation = new TextView(this);
-            validation.setTextSize(13f);
-            validation.setTextColor(errorColor);
-            validation.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-            validation.setPadding(0, pad / 4, 0, 0);
-            bodyBox.addView(validation);
-
-            scroll.addView(bodyBox);
-            LinearLayout.LayoutParams bodyParams =
-                    new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-            root.addView(scroll, bodyParams);
-
-            LinearLayout actions = new LinearLayout(this);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setGravity(Gravity.END);
-            actions.setPadding(0, pad, 0, 0);
-
-            Button cancel = new Button(this);
-            cancel.setText("取消");
-            cancel.setFilterTouchesWhenObscured(true);
-            cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, 0));
-            actions.addView(cancel);
-
-            final CheckBox mandatoryAck = ackBox;
-            Button submit = new Button(this);
-            submit.setText(passwordCreateMode ? "确认设置密码" : "解锁");
-            submit.setFilterTouchesWhenObscured(true);
-            submit.setOnClickListener(v -> {
-                if (passwordCreateMode && (mandatoryAck == null || !mandatoryAck.isChecked())) {
-                    validation.setText("请先勾选不可恢复风险确认");
-                    return;
-                }
-                byte[] first = extractUtf8(primaryPasswordField.getText());
-                if (first.length == 0 || first.length > 1024) {
-                    Arrays.fill(first, (byte) 0);
-                    validation.setText("密码长度需为 1–1024 字节");
-                    return;
-                }
-                if (passwordCreateMode && confirmPasswordField != null) {
-                    byte[] second = extractUtf8(confirmPasswordField.getText());
-                    boolean same = Arrays.equals(first, second);
-                    Arrays.fill(second, (byte) 0);
-                    if (!same) {
-                        Arrays.fill(first, (byte) 0);
-                        validation.setText("两次输入的密码不一致");
-                        return;
-                    }
-                }
-                clearPasswordFields();
-                finishWithPassword(first);
-            });
-            EditText doneField = passwordCreateMode ? confirmPasswordField : primaryPasswordField;
-            if (doneField != null) {
-                doneField.setOnEditorActionListener((v, actionId, event) -> {
-                    if (actionId == EditorInfo.IME_ACTION_DONE) {
-                        submit.performClick();
-                        return true;
-                    }
-                    return false;
-                });
-            }
-            primaryPasswordField.requestFocus();
-            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
-            actions.addView(submit);
-            root.addView(actions);
-        } else if (loginMode) {
+        JSONObject reqObj = null;
+        String productSlug = BuildConfig.PRODUCT;
+        if (loginMode || manageMode) {
             String requestJson = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_JSON) : null;
-            JSONObject reqObj = parseJsonObject(requestJson);
+            reqObj = parseJsonObject(requestJson);
             if (reqObj == null) {
                 finishWithResult(RESULT_CANCELED, -1);
                 return;
             }
-            String reqSummary = reqObj.optString("summary", summaryText);
-            body.setText(reqSummary);
-            String initialPreset = presetLabel(reqObj.optString("preset", "personal"));
-            JSONObject initRetention = reqObj.optJSONObject("retention");
-            if (initRetention == null) {
-                initRetention = new JSONObject();
+            String reqProduct = reqObj.optString("product", "");
+            if (!reqProduct.isEmpty()) {
+                productSlug = reqProduct;
             }
-            Set<String> initLocalAllowed = new LinkedHashSet<>();
-            JSONArray localArr = reqObj.optJSONArray("localAllowed");
-            if (localArr != null) {
-                for (int i = 0; i < localArr.length(); i++) {
-                    String item = localArr.optString(i, "");
-                    if (!item.isEmpty()) {
-                        initLocalAllowed.add(item);
-                    }
+        }
+        String productName = productDisplayName(productSlug);
+
+        String titleText = formatDialogTitle(rawTitle, productName);
+        String trustPill = resolveTrustPill();
+
+        int[] screen = DaydreamUi.screenSizePx(this);
+        int maxCardHeight = Math.max(dp(360), Math.round(screen[1] * DIALOG_MAX_HEIGHT_RATIO));
+        int maxScrollHeight = Math.max(dp(180), maxCardHeight - dp(210));
+        fixedHeightDialog = loginMode;
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClipToOutline(true);
+        card.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        card.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.canvas(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(CARD_CORNER_RADIUS_DP)));
+
+        // Brand Header Bar (icon + product eyebrow + title + live countdown pill)
+        card.addView(buildHeaderBar(productName, trustPill, titleText));
+        card.addView(buildDivider());
+
+        ScrollView scroll =
+                fixedHeightDialog
+                        ? new ScrollView(this)
+                        : new BoundedScrollView(this, maxScrollHeight);
+        scroll.setFillViewport(false);
+        LinearLayout bodyBox = new LinearLayout(this);
+        bodyBox.setOrientation(LinearLayout.VERTICAL);
+        int bodyPad = dp(14);
+        bodyBox.setPadding(bodyPad, dp(12), bodyPad, dp(14));
+        scroll.addView(bodyBox, new ScrollView.LayoutParams(-1, -2));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        footer.setBackgroundColor(DaydreamUi.surface(night));
+        footer.setPadding(dp(14), dp(12), dp(14), dp(14));
+
+        if (passwordCreateMode || passwordUnlockMode) {
+            buildPasswordContent(bodyBox, footer, sanitizeSummary(summaryText, productSlug));
+        } else if (loginMode) {
+            buildLoginContent(bodyBox, footer, reqObj, summaryText, productSlug);
+        } else if (manageMode) {
+            buildManageContent(bodyBox, footer, reqObj, productSlug);
+        } else {
+            buildReadContent(bodyBox, footer, sanitizeSummary(summaryText, productSlug));
+        }
+
+        LinearLayout.LayoutParams scrollLp =
+                fixedHeightDialog
+                        ? new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                        : new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT);
+        card.addView(scroll, scrollLp);
+        card.addView(buildDivider());
+        card.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+
+        setContentView(card);
+        applyDialogWindowMetrics();
+
+        startCountdownTimer();
+        timeoutTask = () -> finishWithResult(RESULT_CANCELED, cancelChoice);
+        handler.postDelayed(timeoutTask, timeoutMs);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyDialogWindowMetrics();
+    }
+
+    private void applyDialogWindowMetrics() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        int[] screen = DaydreamUi.screenSizePx(this);
+        int width = computeDialogWidthPx(screen[0], getResources().getDisplayMetrics().density);
+        int height =
+                fixedHeightDialog
+                        ? Math.max(dp(420), Math.round(screen[1] * DIALOG_MAX_HEIGHT_RATIO))
+                        : WindowManager.LayoutParams.WRAP_CONTENT;
+        window.setGravity(Gravity.CENTER);
+        window.setLayout(width, height);
+    }
+
+    private String formatDialogTitle(String rawTitle, String productName) {
+        if (rawTitle != null && !rawTitle.trim().isEmpty()) {
+            String cleaned = sanitizeSummary(rawTitle.trim(), BuildConfig.PRODUCT);
+            if (cleaned.startsWith(productName + " · ")) {
+                return cleaned.substring((productName + " · ").length());
+            }
+            if (cleaned.startsWith("白日梦酒店 · ")) {
+                return cleaned.substring("白日梦酒店 · ".length());
+            }
+            return cleaned;
+        }
+        if (passwordCreateMode) {
+            return "设置本机加密密码";
+        }
+        if (passwordUnlockMode) {
+            return "输入本机加密密码解锁";
+        }
+        if (manageMode) {
+            return "独立本机权限与隐私管理";
+        }
+        return loginMode ? "本次登录的本机权限确认" : "即将读取本地隐私数据";
+    }
+
+    private String resolveTrustPill() {
+        if (loginMode) {
+            return "第二段本机确认";
+        }
+        if (manageMode) {
+            return "高一级受信界面";
+        }
+        if (passwordCreateMode || passwordUnlockMode) {
+            return "本机密钥隔离保护";
+        }
+        return "本机隐私确认";
+    }
+
+    private View buildHeaderBar(String productName, String trustPill, String titleText) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(DaydreamUi.surface(night));
+        header.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(getApplicationInfo().icon);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        header.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(34)));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams titleColLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        titleColLp.setMarginStart(dp(10));
+        titleColLp.setMarginEnd(dp(8));
+
+        LinearLayout eyebrow = new LinearLayout(this);
+        eyebrow.setOrientation(LinearLayout.HORIZONTAL);
+        eyebrow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView productView = new TextView(this);
+        productView.setText(productName);
+        productView.setTextSize(12f);
+        productView.setTypeface(DaydreamUi.sansSemibold());
+        productView.setTextColor(DaydreamUi.muted(night));
+        productView.setIncludeFontPadding(false);
+        eyebrow.addView(productView);
+
+        TextView trustBadge =
+                createPill(trustPill, DaydreamUi.tint(night), DaydreamUi.line(night), DaydreamUi.primary(night));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(-2, -2);
+        badgeLp.setMarginStart(dp(6));
+        eyebrow.addView(trustBadge, badgeLp);
+        titleCol.addView(eyebrow);
+
+        TextView titleView = new TextView(this);
+        titleView.setText(titleText);
+        titleView.setTextSize(16.5f);
+        titleView.setTypeface(DaydreamUi.sansSemibold());
+        titleView.setTextColor(DaydreamUi.text(night));
+        titleView.setIncludeFontPadding(false);
+        titleView.setAccessibilityHeading(true);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(-1, -2);
+        tLp.topMargin = dp(3);
+        titleCol.addView(titleView, tLp);
+
+        header.addView(titleCol, titleColLp);
+
+        countdownBadge =
+                createPill(
+                        formatCountdown(remainingSeconds()),
+                        DaydreamUi.canvas(night),
+                        DaydreamUi.line(night),
+                        DaydreamUi.muted(night));
+        countdownBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        header.addView(countdownBadge, new LinearLayout.LayoutParams(-2, -2));
+
+        return header;
+    }
+
+    private void buildLoginContent(
+            LinearLayout bodyBox,
+            LinearLayout footer,
+            JSONObject reqObj,
+            String fallbackSummary,
+            String productSlug) {
+        String rawSummary = reqObj.optString("summary", fallbackSummary);
+        ContextSummary ctx = parseContextSummary(rawSummary, productSlug);
+        String initialPreset = presetLabel(reqObj.optString("preset", "personal"));
+
+        JSONObject initRetention = reqObj.optJSONObject("retention");
+        if (initRetention == null) {
+            initRetention = new JSONObject();
+        }
+        Set<String> initLocalAllowed = new LinkedHashSet<>();
+        JSONArray localArr = reqObj.optJSONArray("localAllowed");
+        if (localArr != null) {
+            for (int i = 0; i < localArr.length(); i++) {
+                String item = localArr.optString(i, "");
+                if (!item.isEmpty()) {
+                    initLocalAllowed.add(item);
                 }
             }
-            JSONArray cloudArr = reqObj.optJSONArray("cloudAllowed");
-            StringBuilder cloudSummary = new StringBuilder();
-            if (cloudArr != null && cloudArr.length() > 0) {
-                for (int i = 0; i < cloudArr.length(); i++) {
-                    if (i > 0) cloudSummary.append("、");
-                    cloudSummary.append(cloudPermLabel(cloudArr.optString(i, "")));
+        }
+        List<String> cloudLabels = new ArrayList<>();
+        JSONArray cloudArr = reqObj.optJSONArray("cloudAllowed");
+        if (cloudArr != null) {
+            for (int i = 0; i < cloudArr.length(); i++) {
+                String wire = cloudArr.optString(i, "");
+                if (!wire.isEmpty()) {
+                    cloudLabels.add(cloudPermLabel(wire));
                 }
-            } else {
-                cloudSummary.append("无（仅普通登录）");
             }
+        }
 
-            TextView statusBadge = new TextView(this);
-            statusBadge.setTextSize(14f);
-            statusBadge.setPadding(0, pad / 2, 0, pad / 4);
-            statusBadge.setText("当前预设：" + initialPreset + "　·　云端已确认（只读）：" + cloudSummary);
-            bodyBox.addView(statusBadge);
+        // Context summary card + read-only cloud permissions red-tinted pill section
+        LinearLayout contextCard = new LinearLayout(this);
+        contextCard.setOrientation(LinearLayout.VERTICAL);
+        contextCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+        contextCard.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(12)));
 
-            TextView retHeading = new TextView(this);
-            retHeading.setText("账号保留方式（修改任一项即切换为自定义）");
-            retHeading.setTextSize(14f);
-            retHeading.setPadding(0, pad / 2, 0, pad / 4);
-            bodyBox.addView(retHeading);
+        LinearLayout metaTop = new LinearLayout(this);
+        metaTop.setOrientation(LinearLayout.HORIZONTAL);
+        metaTop.setGravity(Gravity.CENTER_VERTICAL);
 
-            Map<String, CheckBox> retBoxes = new LinkedHashMap<>();
-            for (String[] entry : RETENTION_FIELDS) {
-                CheckBox cb = new CheckBox(this);
-                cb.setText(entry[1]);
-                cb.setChecked(initRetention.optBoolean(entry[0], false));
-                cb.setFilterTouchesWhenObscured(true);
-                retBoxes.put(entry[0], cb);
-                bodyBox.addView(cb);
+        LinearLayout identityCol = new LinearLayout(this);
+        identityCol.setOrientation(LinearLayout.VERTICAL);
+        if (!ctx.travelerName.isEmpty()) {
+            TextView nickView = new TextView(this);
+            nickView.setText("旅者：" + ctx.travelerName);
+            nickView.setTextSize(14f);
+            nickView.setTypeface(DaydreamUi.sansSemibold());
+            nickView.setTextColor(DaydreamUi.text(night));
+            nickView.setIncludeFontPadding(false);
+            identityCol.addView(nickView);
+        }
+        if (!ctx.hotelHost.isEmpty()) {
+            TextView hostView = new TextView(this);
+            hostView.setText(ctx.hotelHost);
+            hostView.setTextSize(12.5f);
+            hostView.setTextColor(DaydreamUi.muted(night));
+            hostView.setSingleLine(true);
+            hostView.setEllipsize(TextUtils.TruncateAt.END);
+            hostView.setIncludeFontPadding(false);
+            LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(-1, -2);
+            if (!ctx.travelerName.isEmpty()) {
+                hLp.topMargin = dp(2);
             }
+            identityCol.addView(hostView, hLp);
+        }
+        if (ctx.travelerName.isEmpty() && ctx.hotelHost.isEmpty()) {
+            TextView fallbackLine = new TextView(this);
+            fallbackLine.setText(ctx.productName);
+            fallbackLine.setTextSize(14f);
+            fallbackLine.setTypeface(DaydreamUi.sansSemibold());
+            fallbackLine.setTextColor(DaydreamUi.text(night));
+            identityCol.addView(fallbackLine);
+        }
+        metaTop.addView(identityCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
-            TextView normalHeading = new TextView(this);
-            normalHeading.setText("普通本机 SDK 能力（仅脚本预设默认开启）");
-            normalHeading.setTextSize(14f);
-            normalHeading.setPadding(0, pad / 2, 0, pad / 4);
-            bodyBox.addView(normalHeading);
+        TextView presetBadge =
+                createPill(
+                        "预设：" + initialPreset,
+                        DaydreamUi.tint(night),
+                        DaydreamUi.primary(night),
+                        DaydreamUi.primary(night));
+        presetBadge.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams presetLp = new LinearLayout.LayoutParams(-2, -2);
+        presetLp.setMarginStart(dp(8));
+        metaTop.addView(presetBadge, presetLp);
+        contextCard.addView(metaTop);
 
-            Map<String, CheckBox> permBoxes = new LinkedHashMap<>();
-            for (String[] entry : NORMAL_LOCAL_PERMS) {
-                CheckBox cb = new CheckBox(this);
-                cb.setText(entry[1]);
-                cb.setChecked(initLocalAllowed.contains(entry[0]));
-                cb.setFilterTouchesWhenObscured(true);
-                permBoxes.put(entry[0], cb);
-                bodyBox.addView(cb);
+        // Read-only cloud permissions red-tinted pill section
+        LinearLayout cloudSection = new LinearLayout(this);
+        cloudSection.setOrientation(LinearLayout.VERTICAL);
+        cloudSection.setPadding(dp(10), dp(8), dp(10), dp(8));
+        cloudSection.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.dangerBg(night),
+                        DaydreamUi.dangerLine(night),
+                        Math.max(1, dp(1)),
+                        dp(10)));
+        LinearLayout.LayoutParams cloudSecLp = new LinearLayout.LayoutParams(-1, -2);
+        cloudSecLp.topMargin = dp(10);
+
+        TextView cloudTitle = new TextView(this);
+        cloudTitle.setText("第一段云端已确认权限（只读，不可在此修改）");
+        cloudTitle.setTextSize(12f);
+        cloudTitle.setTypeface(DaydreamUi.sansSemibold());
+        cloudTitle.setTextColor(DaydreamUi.danger(night));
+        cloudTitle.setIncludeFontPadding(false);
+        cloudSection.addView(cloudTitle);
+
+        boolean hasCloudRisk = !cloudLabels.isEmpty();
+        String cloudText = hasCloudRisk ? TextUtils.join("、", cloudLabels) : "无高风险云端权限（仅普通登录）";
+        TextView cloudPill =
+                createPill(
+                        cloudText,
+                        hasCloudRisk ? DaydreamUi.surface(night) : DaydreamUi.canvas(night),
+                        hasCloudRisk ? DaydreamUi.danger(night) : DaydreamUi.dangerLine(night),
+                        hasCloudRisk ? DaydreamUi.danger(night) : DaydreamUi.muted(night));
+        cloudPill.setSingleLine(false);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-2, -2);
+        cpLp.topMargin = dp(6);
+        cloudSection.addView(cloudPill, cpLp);
+        contextCard.addView(cloudSection, cloudSecLp);
+
+        if (!ctx.notes.isEmpty()) {
+            TextView noteView = new TextView(this);
+            noteView.setText(TextUtils.join("\n", ctx.notes));
+            noteView.setTextSize(12f);
+            noteView.setTextColor(DaydreamUi.muted(night));
+            noteView.setLineSpacing(dp(2), 1f);
+            LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(-1, -2);
+            nLp.topMargin = dp(8);
+            contextCard.addView(noteView, nLp);
+        }
+        bodyBox.addView(contextCard, new LinearLayout.LayoutParams(-1, -2));
+
+        // Card 1: 账号保留方式
+        GroupCard retentionCard =
+                createGroupCard("账号保留方式", "修改任一项将自动切换为自定义", false, null);
+        Map<String, CheckBox> retBoxes = new LinkedHashMap<>();
+        for (String[] entry : RETENTION_FIELDS) {
+            boolean checked = initRetention.optBoolean(entry[0], false);
+            CheckBox cb = createOptionCheckBox(entry[1], null, checked, false);
+            retBoxes.put(entry[0], cb);
+            retentionCard.body.addView(cb);
+        }
+        bodyBox.addView(retentionCard.root, cardMarginParams());
+
+        // Card 2: 普通本机 SDK 能力
+        GroupCard normalCard =
+                createGroupCard("普通本机 SDK 能力", "仅脚本预设默认开启，其余预设默认关闭", false, null);
+        Map<String, CheckBox> permBoxes = new LinkedHashMap<>();
+        for (String[] entry : NORMAL_LOCAL_PERMS) {
+            boolean checked = initLocalAllowed.contains(entry[0]);
+            CheckBox cb = createOptionCheckBox(entry[1], null, checked, false);
+            permBoxes.put(entry[0], cb);
+            normalCard.body.addView(cb);
+        }
+        bodyBox.addView(normalCard.root, cardMarginParams());
+
+        // Card 3: 高风险本机权限 (red-bordered tinted danger header)
+        TextView highCountBadge =
+                createPill(
+                        "已选 0 项",
+                        DaydreamUi.surface(night),
+                        DaydreamUi.dangerLine(night),
+                        DaydreamUi.danger(night));
+        GroupCard highCard =
+                createGroupCard(
+                        "高风险本机权限",
+                        "所有预设默认关闭；开启后将免除对应高风险操作的应用内询问",
+                        true,
+                        highCountBadge);
+        List<CheckBox> highBoxes = new ArrayList<>();
+        for (String[] entry : HIGH_RISK_LOCAL_PERMS) {
+            boolean checked = initLocalAllowed.contains(entry[0]);
+            CheckBox cb = createOptionCheckBox(entry[1], null, checked, true);
+            permBoxes.put(entry[0], cb);
+            highBoxes.add(cb);
+            highCard.body.addView(cb);
+        }
+        bodyBox.addView(highCard.root, cardMarginParams());
+
+        // Security reminder strip
+        TextView hint = new TextView(this);
+        hint.setText("登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。");
+        hint.setTextSize(12f);
+        hint.setTextColor(DaydreamUi.muted(night));
+        hint.setLineSpacing(dp(2), 1f);
+        hint.setPadding(dp(10), dp(8), dp(10), dp(8));
+        hint.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(8)));
+        bodyBox.addView(hint, cardMarginParams());
+
+        final JSONObject baselineRet = initRetention;
+        final boolean[] syncing = new boolean[] {false};
+        Runnable syncState = () -> {
+            if (syncing[0]) {
+                return;
             }
+            syncing[0] = true;
+            try {
+                CheckBox rem = retBoxes.get("rememberAccount");
+                CheckBox data = retBoxes.get("retainLocalData");
+                CheckBox stay = retBoxes.get("keepLoggedIn");
+                CheckBox auto = retBoxes.get("autoLogin");
+                CheckBox bg = retBoxes.get("backgroundOnline");
+                CheckBox keys = retBoxes.get("retainDeviceKeys");
+                RetentionState st =
+                        computeRetentionState(
+                                rem != null && rem.isChecked(),
+                                data != null && data.isChecked(),
+                                stay != null && stay.isChecked(),
+                                auto != null && auto.isChecked(),
+                                bg != null && bg.isChecked(),
+                                keys != null && keys.isChecked());
+                applyCheckedAndEnabled(data, st.retainLocalData, st.retainLocalDataEnabled, false);
+                applyCheckedAndEnabled(stay, st.keepLoggedIn, st.keepLoggedInEnabled, false);
+                applyCheckedAndEnabled(auto, st.autoLogin, st.autoLoginEnabled, false);
+                applyCheckedAndEnabled(bg, st.backgroundOnline, st.backgroundOnlineEnabled, false);
+                applyCheckedAndEnabled(keys, st.retainDeviceKeys, st.retainDeviceKeysEnabled, false);
+                if (rem != null) {
+                    refreshOptionRowStyle(rem, false);
+                }
 
-            TextView highHeading = new TextView(this);
-            highHeading.setText("高风险本机权限（所有预设默认关闭）");
-            highHeading.setTextSize(14f);
-            highHeading.setPadding(0, pad / 2, 0, pad / 4);
-            bodyBox.addView(highHeading);
+                int highChecked = 0;
+                for (CheckBox hcb : highBoxes) {
+                    refreshOptionRowStyle(hcb, true);
+                    if (hcb.isChecked()) {
+                        highChecked++;
+                    }
+                }
+                for (String[] entry : NORMAL_LOCAL_PERMS) {
+                    CheckBox ncb = permBoxes.get(entry[0]);
+                    if (ncb != null) {
+                        refreshOptionRowStyle(ncb, false);
+                    }
+                }
+                highCountBadge.setText("已选 " + highChecked + " 项");
+                highCountBadge.setVisibility(highChecked > 0 ? View.VISIBLE : View.GONE);
 
-            for (String[] entry : HIGH_RISK_LOCAL_PERMS) {
-                CheckBox cb = new CheckBox(this);
-                cb.setText(entry[1]);
-                cb.setChecked(initLocalAllowed.contains(entry[0]));
-                cb.setFilterTouchesWhenObscured(true);
-                permBoxes.put(entry[0], cb);
-                bodyBox.addView(cb);
-            }
-
-            final JSONObject baselineRet = initRetention;
-            final String cloudDisplay = cloudSummary.toString();
-            final boolean[] syncing = new boolean[] {false};
-            Runnable syncState = () -> {
-                if (syncing[0]) return;
-                syncing[0] = true;
-                try {
-                    CheckBox rem = retBoxes.get("rememberAccount");
-                    CheckBox data = retBoxes.get("retainLocalData");
-                    CheckBox stay = retBoxes.get("keepLoggedIn");
-                    CheckBox auto = retBoxes.get("autoLogin");
-                    CheckBox bg = retBoxes.get("backgroundOnline");
-                    CheckBox keys = retBoxes.get("retainDeviceKeys");
-                    RetentionState st = computeRetentionState(
-                            rem != null && rem.isChecked(),
-                            data != null && data.isChecked(),
-                            stay != null && stay.isChecked(),
-                            auto != null && auto.isChecked(),
-                            bg != null && bg.isChecked(),
-                            keys != null && keys.isChecked());
-                    if (data != null) {
-                        if (data.isChecked() != st.retainLocalData) data.setChecked(st.retainLocalData);
-                        data.setEnabled(st.retainLocalDataEnabled);
+                boolean unchanged = true;
+                for (String[] entry : RETENTION_FIELDS) {
+                    CheckBox cb = retBoxes.get(entry[0]);
+                    if (cb != null && cb.isChecked() != baselineRet.optBoolean(entry[0], false)) {
+                        unchanged = false;
+                        break;
                     }
-                    if (stay != null) {
-                        if (stay.isChecked() != st.keepLoggedIn) stay.setChecked(st.keepLoggedIn);
-                        stay.setEnabled(st.keepLoggedInEnabled);
-                    }
-                    if (auto != null) {
-                        if (auto.isChecked() != st.autoLogin) auto.setChecked(st.autoLogin);
-                        auto.setEnabled(st.autoLoginEnabled);
-                    }
-                    if (bg != null) {
-                        if (bg.isChecked() != st.backgroundOnline) bg.setChecked(st.backgroundOnline);
-                        bg.setEnabled(st.backgroundOnlineEnabled);
-                    }
-                    if (keys != null) {
-                        if (keys.isChecked() != st.retainDeviceKeys) keys.setChecked(st.retainDeviceKeys);
-                        keys.setEnabled(st.retainDeviceKeysEnabled);
-                    }
-                    boolean unchanged = true;
-                    for (String[] entry : RETENTION_FIELDS) {
-                        CheckBox cb = retBoxes.get(entry[0]);
-                        if (cb != null && cb.isChecked() != baselineRet.optBoolean(entry[0], false)) {
+                }
+                if (unchanged) {
+                    for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
+                        if (item.getValue().isChecked()
+                                != initLocalAllowed.contains(item.getKey())) {
                             unchanged = false;
                             break;
                         }
                     }
-                    if (unchanged) {
-                        for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
-                            if (item.getValue().isChecked() != initLocalAllowed.contains(item.getKey())) {
-                                unchanged = false;
-                                break;
-                            }
-                        }
-                    }
-                    statusBadge.setText(
-                            "当前预设：" + (unchanged ? initialPreset : "自定义")
-                                    + "　·　云端已确认（只读）：" + cloudDisplay);
-                } finally {
-                    syncing[0] = false;
                 }
-            };
-            for (CheckBox cb : retBoxes.values()) {
-                cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
+                presetBadge.setText("预设：" + (unchanged ? initialPreset : "自定义"));
+            } finally {
+                syncing[0] = false;
             }
-            for (CheckBox cb : permBoxes.values()) {
-                cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
-            }
+        };
+        for (CheckBox cb : retBoxes.values()) {
+            cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
+        }
+        for (CheckBox cb : permBoxes.values()) {
+            cb.setOnCheckedChangeListener((buttonView, isChecked) -> syncState.run());
+        }
+        syncState.run();
+
+        // Sticky footer bar (12dp gap: outlined secondary 取消登录 + solid primary 确认继续)
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button cancel = createFooterButton("取消登录", ButtonStyle.SECONDARY);
+        cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        cancelLp.setMarginEnd(dp(FOOTER_BUTTON_GAP_DP));
+        btnRow.addView(cancel, cancelLp);
+
+        Button confirm = createFooterButton("确认继续", ButtonStyle.PRIMARY);
+        primarySubmitButton = confirm;
+        confirm.setOnClickListener(v -> {
             syncState.run();
-
-            scroll.addView(bodyBox);
-            LinearLayout.LayoutParams bodyParams =
-                    new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-            root.addView(scroll, bodyParams);
-
-            LinearLayout actions = new LinearLayout(this);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setGravity(Gravity.END);
-            actions.setPadding(0, pad, 0, 0);
-
-            Button cancel = new Button(this);
-            cancel.setText("取消登录");
-            cancel.setFilterTouchesWhenObscured(true);
-            cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
-            actions.addView(cancel);
-
-            Button confirm = new Button(this);
-            confirm.setText("确认继续");
-            confirm.setFilterTouchesWhenObscured(true);
-            confirm.setOnClickListener(v -> {
-                syncState.run();
-                try {
-                    JSONObject retentionOut = new JSONObject();
-                    for (String[] entry : RETENTION_FIELDS) {
-                        CheckBox cb = retBoxes.get(entry[0]);
-                        retentionOut.put(entry[0], cb != null && cb.isChecked());
-                    }
-                    JSONArray permsOut = new JSONArray();
-                    for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
-                        if (item.getValue().isChecked()) {
-                            permsOut.put(item.getKey());
-                        }
-                    }
-                    JSONObject decision = new JSONObject();
-                    decision.put("retention", retentionOut);
-                    decision.put("localAllowed", permsOut);
-                    finishWithLoginDecision(decision.toString());
-                } catch (JSONException err) {
-                    finishWithResult(RESULT_CANCELED, -1);
+            try {
+                JSONObject retentionOut = new JSONObject();
+                for (String[] entry : RETENTION_FIELDS) {
+                    CheckBox cb = retBoxes.get(entry[0]);
+                    retentionOut.put(entry[0], cb != null && cb.isChecked());
                 }
-            });
-            actions.addView(confirm);
-            root.addView(actions);
-        } else if (manageMode) {
-            String requestJson = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_JSON) : null;
-            JSONObject reqObj = parseJsonObject(requestJson);
-            if (reqObj == null) {
+                JSONArray permsOut = new JSONArray();
+                for (Map.Entry<String, CheckBox> item : permBoxes.entrySet()) {
+                    if (item.getValue().isChecked()) {
+                        permsOut.put(item.getKey());
+                    }
+                }
+                JSONObject decision = new JSONObject();
+                decision.put("retention", retentionOut);
+                decision.put("localAllowed", permsOut);
+                finishWithLoginDecision(decision.toString());
+            } catch (JSONException err) {
                 finishWithResult(RESULT_CANCELED, -1);
-                return;
             }
-            body.setText(reqObj.optString("summary", "当前会话本机权限与永久免提醒管理（高一级受信界面）"));
-            String preset = presetLabel(reqObj.optString("preset", "personal"));
-            TextView presetView = new TextView(this);
-            presetView.setText("当前预设：" + preset + "（仅限本次登录）");
-            presetView.setTextSize(14f);
-            presetView.setPadding(0, pad / 2, 0, pad / 4);
-            bodyBox.addView(presetView);
+        });
+        btnRow.addView(confirm, new LinearLayout.LayoutParams(0, -2, 1f));
+        footer.addView(btnRow, new LinearLayout.LayoutParams(-1, -2));
+    }
 
-            Map<String, CheckBox> revokeBoxes = new LinkedHashMap<>();
-            JSONArray activeArr = reqObj.optJSONArray("activeLocal");
-            if (activeArr != null && activeArr.length() > 0) {
-                TextView h1 = new TextView(this);
-                h1.setText("勾选需要立即撤销的本机预选权限：");
-                h1.setPadding(0, pad / 2, 0, pad / 4);
-                bodyBox.addView(h1);
-                for (int i = 0; i < activeArr.length(); i++) {
-                    String wire = activeArr.optString(i, "");
-                    if (wire.isEmpty()) continue;
-                    CheckBox cb = new CheckBox(this);
-                    cb.setText("撤销：" + localPermLabel(wire));
-                    cb.setFilterTouchesWhenObscured(true);
-                    revokeBoxes.put(wire, cb);
-                    bodyBox.addView(cb);
+    private void buildManageContent(
+            LinearLayout bodyBox, LinearLayout footer, JSONObject reqObj, String productSlug) {
+        String rawSummary =
+                reqObj.optString("summary", "当前会话本机权限与永久免提醒管理（高一级受信界面）");
+        String cleanedSummary = sanitizeSummary(rawSummary, productSlug);
+        String preset = presetLabel(reqObj.optString("preset", "personal"));
+
+        LinearLayout summaryCard = new LinearLayout(this);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        summaryCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+        summaryCard.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(12)));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView scopeLabel = new TextView(this);
+        scopeLabel.setText("仅限本次登录 · 撤销后立即生效");
+        scopeLabel.setTextSize(13f);
+        scopeLabel.setTypeface(DaydreamUi.sansSemibold());
+        scopeLabel.setTextColor(DaydreamUi.text(night));
+        topRow.addView(scopeLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView presetPill =
+                createPill(
+                        "预设：" + preset,
+                        DaydreamUi.tint(night),
+                        DaydreamUi.primary(night),
+                        DaydreamUi.primary(night));
+        topRow.addView(presetPill);
+        summaryCard.addView(topRow);
+
+        TextView sumView = new TextView(this);
+        sumView.setText(cleanedSummary);
+        sumView.setTextSize(12.5f);
+        sumView.setTextColor(DaydreamUi.muted(night));
+        sumView.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, -2);
+        sLp.topMargin = dp(6);
+        summaryCard.addView(sumView, sLp);
+        bodyBox.addView(summaryCard, new LinearLayout.LayoutParams(-1, -2));
+
+        Map<String, CheckBox> revokeBoxes = new LinkedHashMap<>();
+        GroupCard activeCard =
+                createGroupCard("本次登录已开启的本机权限", "勾选后提交即立即撤销对应本机预选权限", false, null);
+        JSONArray activeArr = reqObj.optJSONArray("activeLocal");
+        if (activeArr != null && activeArr.length() > 0) {
+            for (int i = 0; i < activeArr.length(); i++) {
+                String wire = activeArr.optString(i, "");
+                if (wire.isEmpty()) {
+                    continue;
                 }
+                boolean isHigh = isHighRiskLocalPerm(wire);
+                CheckBox cb = createOptionCheckBox("撤销：" + localPermLabel(wire), null, false, isHigh);
+                cb.setOnCheckedChangeListener((btn, checked) -> refreshOptionRowStyle(cb, isHigh));
+                revokeBoxes.put(wire, cb);
+                activeCard.body.addView(cb);
             }
+        }
+        if (revokeBoxes.isEmpty()) {
+            activeCard.body.addView(createEmptyNote("当前没有已开启的本次登录本机预选权限。"));
+        }
+        bodyBox.addView(activeCard.root, cardMarginParams());
 
-            Map<String, CheckBox> forgetBoxes = new LinkedHashMap<>();
-            String focusObj = reqObj.optString("focusObject", "");
-            JSONArray prefArr = reqObj.optJSONArray("localPreferences");
-            if (prefArr != null && prefArr.length() > 0) {
-                TextView h2 = new TextView(this);
-                h2.setText("勾选需要清除的本机永久免提醒偏好：");
-                h2.setPadding(0, pad / 2, 0, pad / 4);
-                bodyBox.addView(h2);
-                for (int i = 0; i < prefArr.length(); i++) {
-                    JSONObject item = prefArr.optJSONObject(i);
-                    if (item == null) continue;
-                    String obj = item.optString("object", "");
-                    if (obj.isEmpty()) continue;
-                    CheckBox cb = new CheckBox(this);
-                    cb.setText("清除永久：" + item.optString("label", obj) + "（" + item.optString("purpose", "") + "）");
-                    cb.setChecked(obj.equals(focusObj));
-                    cb.setFilterTouchesWhenObscured(true);
-                    forgetBoxes.put(obj, cb);
-                    bodyBox.addView(cb);
+        Map<String, CheckBox> forgetBoxes = new LinkedHashMap<>();
+        GroupCard prefCard =
+                createGroupCard("本机永久免提醒偏好", "勾选后提交即清除永久免提醒并恢复读取提醒", true, null);
+        String focusObj = reqObj.optString("focusObject", "");
+        JSONArray prefArr = reqObj.optJSONArray("localPreferences");
+        if (prefArr != null && prefArr.length() > 0) {
+            for (int i = 0; i < prefArr.length(); i++) {
+                JSONObject item = prefArr.optJSONObject(i);
+                if (item == null) {
+                    continue;
                 }
+                String obj = item.optString("object", "");
+                if (obj.isEmpty()) {
+                    continue;
+                }
+                String label = "清除永久：" + item.optString("label", obj);
+                String purpose = item.optString("purpose", "");
+                boolean checked = obj.equals(focusObj);
+                CheckBox cb = createOptionCheckBox(label, purpose, checked, true);
+                cb.setOnCheckedChangeListener((btn, isChecked) -> refreshOptionRowStyle(cb, true));
+                forgetBoxes.put(obj, cb);
+                prefCard.body.addView(cb);
             }
+        }
+        if (forgetBoxes.isEmpty()) {
+            prefCard.body.addView(createEmptyNote("当前没有记住的本机永久免提醒偏好。"));
+        }
+        bodyBox.addView(prefCard.root, cardMarginParams());
 
-            boolean hasItems = !revokeBoxes.isEmpty() || !forgetBoxes.isEmpty();
-            if (!hasItems) {
-                TextView emptyView = new TextView(this);
-                emptyView.setText("当前会话没有已开启的本机预选权限或永久免提醒偏好。");
-                emptyView.setTextSize(14f);
-                emptyView.setTextColor(mutedColor);
-                emptyView.setPadding(0, pad / 2, 0, pad / 2);
-                bodyBox.addView(emptyView);
-            }
+        boolean hasItems = !revokeBoxes.isEmpty() || !forgetBoxes.isEmpty();
 
-            scroll.addView(bodyBox);
-            LinearLayout.LayoutParams bodyParams =
-                    new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-            root.addView(scroll, bodyParams);
-
-            LinearLayout actions = new LinearLayout(this);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setGravity(Gravity.END);
-            actions.setPadding(0, pad, 0, pad / 2);
-
-            Button cancel = new Button(this);
-            cancel.setText("关闭");
-            cancel.setFilterTouchesWhenObscured(true);
-            cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
-            actions.addView(cancel);
-
-            Button apply = new Button(this);
-            apply.setText("应用所选撤销");
-            apply.setEnabled(hasItems);
-            apply.setFilterTouchesWhenObscured(true);
-            apply.setOnClickListener(v -> {
-                try {
-                    JSONObject decision = new JSONObject();
-                    JSONArray permsOut = new JSONArray();
-                    for (Map.Entry<String, CheckBox> item : revokeBoxes.entrySet()) {
-                        if (item.getValue().isChecked()) permsOut.put(item.getKey());
+        // Danger red-outlined one-click revoke button
+        Button revokeAll = createFooterButton("一键关闭全部本机", ButtonStyle.DANGER_OUTLINE);
+        secondaryDangerButton = revokeAll;
+        revokeAll.setEnabled(!revokeBoxes.isEmpty());
+        revokeAll.setAlpha(revokeAll.isEnabled() ? 1f : 0.45f);
+        revokeAll.setOnClickListener(v -> {
+            try {
+                JSONObject decision = new JSONObject();
+                JSONArray permsOut = new JSONArray();
+                permsOut.put("localPrivacy");
+                permsOut.put("device");
+                JSONArray forgetOut = new JSONArray();
+                for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
+                    if (item.getValue().isChecked()) {
+                        forgetOut.put(item.getKey());
                     }
-                    JSONArray forgetOut = new JSONArray();
-                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
-                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
-                    }
-                    decision.put("revokePermissions", permsOut);
-                    decision.put("forgetLocalObjects", forgetOut);
-                    finishWithLoginDecision(decision.toString());
-                } catch (JSONException err) {
-                    finishWithResult(RESULT_CANCELED, -1);
                 }
-            });
-            actions.addView(apply);
-            root.addView(actions);
+                decision.put("revokePermissions", permsOut);
+                decision.put("forgetLocalObjects", forgetOut);
+                finishWithLoginDecision(decision.toString());
+            } catch (JSONException err) {
+                finishWithResult(RESULT_CANCELED, -1);
+            }
+        });
+        LinearLayout.LayoutParams revokeLp = new LinearLayout.LayoutParams(-1, -2);
+        revokeLp.bottomMargin = dp(10);
+        footer.addView(revokeAll, revokeLp);
 
-            Button revokeAll = new Button(this);
-            revokeAll.setText("一键关闭全部本机");
-            revokeAll.setEnabled(!revokeBoxes.isEmpty());
-            revokeAll.setFilterTouchesWhenObscured(true);
-            revokeAll.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT));
-            revokeAll.setOnClickListener(v -> {
-                try {
-                    JSONObject decision = new JSONObject();
-                    JSONArray permsOut = new JSONArray();
-                    permsOut.put("localPrivacy");
-                    permsOut.put("device");
-                    JSONArray forgetOut = new JSONArray();
-                    for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
-                        if (item.getValue().isChecked()) forgetOut.put(item.getKey());
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button cancel = createFooterButton("关闭", ButtonStyle.SECONDARY);
+        cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        cancelLp.setMarginEnd(dp(FOOTER_BUTTON_GAP_DP));
+        btnRow.addView(cancel, cancelLp);
+
+        Button apply = createFooterButton("应用所选撤销", ButtonStyle.PRIMARY);
+        primarySubmitButton = apply;
+        apply.setEnabled(hasItems);
+        apply.setAlpha(hasItems ? 1f : 0.45f);
+        apply.setOnClickListener(v -> {
+            try {
+                JSONObject decision = new JSONObject();
+                JSONArray permsOut = new JSONArray();
+                for (Map.Entry<String, CheckBox> item : revokeBoxes.entrySet()) {
+                    if (item.getValue().isChecked()) {
+                        permsOut.put(item.getKey());
                     }
-                    decision.put("revokePermissions", permsOut);
-                    decision.put("forgetLocalObjects", forgetOut);
-                    finishWithLoginDecision(decision.toString());
-                } catch (JSONException err) {
-                    finishWithResult(RESULT_CANCELED, -1);
                 }
-            });
-            root.addView(revokeAll);
-        } else {
-            scroll.addView(bodyBox);
-            LinearLayout.LayoutParams bodyParams =
-                    new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-            root.addView(scroll, bodyParams);
+                JSONArray forgetOut = new JSONArray();
+                for (Map.Entry<String, CheckBox> item : forgetBoxes.entrySet()) {
+                    if (item.getValue().isChecked()) {
+                        forgetOut.put(item.getKey());
+                    }
+                }
+                decision.put("revokePermissions", permsOut);
+                decision.put("forgetLocalObjects", forgetOut);
+                finishWithLoginDecision(decision.toString());
+            } catch (JSONException err) {
+                finishWithResult(RESULT_CANCELED, -1);
+            }
+        });
+        btnRow.addView(apply, new LinearLayout.LayoutParams(0, -2, 1f));
+        footer.addView(btnRow, new LinearLayout.LayoutParams(-1, -2));
+    }
 
-            LinearLayout primaryRow = new LinearLayout(this);
-            primaryRow.setOrientation(LinearLayout.HORIZONTAL);
-            primaryRow.setGravity(Gravity.END);
-            primaryRow.setPadding(0, pad, 0, pad / 2);
+    private void buildReadContent(LinearLayout bodyBox, LinearLayout footer, String summaryText) {
+        LinearLayout infoCard = new LinearLayout(this);
+        infoCard.setOrientation(LinearLayout.VERTICAL);
+        infoCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        infoCard.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(12)));
 
-            Button cancel = new Button(this);
-            cancel.setText("取消");
-            cancel.setFilterTouchesWhenObscured(true);
-            cancel.setOnClickListener(v -> finishWithChoice(0));
-            primaryRow.addView(cancel);
+        TextView body = new TextView(this);
+        body.setText(summaryText);
+        body.setTextSize(14f);
+        body.setTextColor(DaydreamUi.text(night));
+        body.setLineSpacing(dp(3), 1f);
+        infoCard.addView(body);
+        bodyBox.addView(infoCard, new LinearLayout.LayoutParams(-1, -2));
 
-            Button once = new Button(this);
-            once.setText("单次");
-            once.setFilterTouchesWhenObscured(true);
-            once.setOnClickListener(v -> finishWithChoice(1));
-            primaryRow.addView(once);
+        LinearLayout primaryRow = new LinearLayout(this);
+        primaryRow.setOrientation(LinearLayout.HORIZONTAL);
 
-            Button running = new Button(this);
-            running.setText("单运行");
-            running.setFilterTouchesWhenObscured(true);
-            running.setOnClickListener(v -> finishWithChoice(2));
-            primaryRow.addView(running);
-            root.addView(primaryRow);
+        Button cancel = createFooterButton("取消", ButtonStyle.SECONDARY);
+        cancel.setOnClickListener(v -> finishWithChoice(0));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        cLp.setMarginEnd(dp(8));
+        primaryRow.addView(cancel, cLp);
 
-            Button permanent = new Button(this);
-            permanent.setText("永久（危险：不再问）");
-            permanent.setAlpha(0.85f);
-            permanent.setFilterTouchesWhenObscured(true);
-            permanent.setOnClickListener(v -> finishWithChoice(3));
-            root.addView(permanent);
+        Button once = createFooterButton("单次", ButtonStyle.SECONDARY);
+        once.setOnClickListener(v -> finishWithChoice(1));
+        LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        oLp.setMarginEnd(dp(8));
+        primaryRow.addView(once, oLp);
+
+        Button running = createFooterButton("单运行", ButtonStyle.PRIMARY);
+        primarySubmitButton = running;
+        running.setOnClickListener(v -> finishWithChoice(2));
+        primaryRow.addView(running, new LinearLayout.LayoutParams(0, -2, 1f));
+        footer.addView(primaryRow, new LinearLayout.LayoutParams(-1, -2));
+
+        Button permanent = createFooterButton("永久（危险：不再问）", ButtonStyle.DANGER_OUTLINE);
+        secondaryDangerButton = permanent;
+        permanent.setOnClickListener(v -> finishWithChoice(3));
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
+        pLp.topMargin = dp(10);
+        footer.addView(permanent, pLp);
+    }
+
+    private void buildPasswordContent(
+            LinearLayout bodyBox, LinearLayout footer, String summaryText) {
+        if (!summaryText.isEmpty()) {
+            TextView body = new TextView(this);
+            body.setText(summaryText);
+            body.setTextSize(13.5f);
+            body.setTextColor(DaydreamUi.text(night));
+            body.setLineSpacing(dp(2), 1f);
+            body.setPadding(0, 0, 0, dp(8));
+            bodyBox.addView(body);
         }
 
-        setContentView(root);
+        if (passwordCreateMode) {
+            TextView warning = new TextView(this);
+            warning.setText(PASSWORD_LOSS_WARNING);
+            warning.setTextSize(12.5f);
+            warning.setTextColor(DaydreamUi.danger(night));
+            warning.setLineSpacing(dp(2), 1f);
+            warning.setPadding(dp(10), dp(8), dp(10), dp(8));
+            warning.setBackground(
+                    DaydreamUi.roundedBox(
+                            DaydreamUi.dangerBg(night),
+                            DaydreamUi.dangerLine(night),
+                            Math.max(1, dp(1)),
+                            dp(8)));
+            LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(-1, -2);
+            wLp.bottomMargin = dp(10);
+            bodyBox.addView(warning, wLp);
+        }
 
-        timeoutTask = () -> finishWithResult(RESULT_CANCELED, cancelChoice);
-        handler.postDelayed(timeoutTask, timeoutMs);
+        primaryPasswordField =
+                createPasswordField(
+                        passwordCreateMode ? "输入新加密密码" : "输入解锁密码",
+                        passwordCreateMode ? EditorInfo.IME_ACTION_NEXT : EditorInfo.IME_ACTION_DONE);
+        bodyBox.addView(primaryPasswordField, new LinearLayout.LayoutParams(-1, -2));
+
+        CheckBox ackBox = null;
+        if (passwordCreateMode) {
+            confirmPasswordField = createPasswordField("再次输入密码确认", EditorInfo.IME_ACTION_DONE);
+            LinearLayout.LayoutParams cfLp = new LinearLayout.LayoutParams(-1, -2);
+            cfLp.topMargin = dp(10);
+            bodyBox.addView(confirmPasswordField, cfLp);
+
+            ackBox =
+                    createOptionCheckBox(
+                            "我已确认：密码丢失后数据永久丢失且备份不可恢复", null, false, true);
+            final CheckBox ackRef = ackBox;
+            ackBox.setOnCheckedChangeListener((btn, checked) -> refreshOptionRowStyle(ackRef, true));
+            LinearLayout.LayoutParams ackLp = new LinearLayout.LayoutParams(-1, -2);
+            ackLp.topMargin = dp(10);
+            bodyBox.addView(ackBox, ackLp);
+        }
+
+        TextView validation = new TextView(this);
+        validation.setTextSize(13f);
+        validation.setTextColor(DaydreamUi.danger(night));
+        validation.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        validation.setPadding(0, dp(6), 0, 0);
+        bodyBox.addView(validation);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button cancel = createFooterButton("取消", ButtonStyle.SECONDARY);
+        cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, 0));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        cLp.setMarginEnd(dp(FOOTER_BUTTON_GAP_DP));
+        btnRow.addView(cancel, cLp);
+
+        final CheckBox mandatoryAck = ackBox;
+        Button submit =
+                createFooterButton(
+                        passwordCreateMode ? "确认设置密码" : "解锁", ButtonStyle.PRIMARY);
+        primarySubmitButton = submit;
+        submit.setOnClickListener(v -> {
+            if (passwordCreateMode && (mandatoryAck == null || !mandatoryAck.isChecked())) {
+                validation.setText("请先勾选不可恢复风险确认");
+                return;
+            }
+            byte[] first = extractUtf8(primaryPasswordField.getText());
+            if (first.length == 0 || first.length > 1024) {
+                Arrays.fill(first, (byte) 0);
+                validation.setText("密码长度需为 1–1024 字节");
+                return;
+            }
+            if (passwordCreateMode && confirmPasswordField != null) {
+                byte[] second = extractUtf8(confirmPasswordField.getText());
+                boolean same = Arrays.equals(first, second);
+                Arrays.fill(second, (byte) 0);
+                if (!same) {
+                    Arrays.fill(first, (byte) 0);
+                    validation.setText("两次输入的密码不一致");
+                    return;
+                }
+            }
+            clearPasswordFields();
+            finishWithPassword(first);
+        });
+        EditText doneField = passwordCreateMode ? confirmPasswordField : primaryPasswordField;
+        if (doneField != null) {
+            doneField.setOnEditorActionListener((v, actionId, event) -> {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    submit.performClick();
+                    return true;
+                }
+                return false;
+            });
+        }
+        primaryPasswordField.requestFocus();
+        showPasswordKeyboard();
+        btnRow.addView(submit, new LinearLayout.LayoutParams(0, -2, 1f));
+        footer.addView(btnRow, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void showPasswordKeyboard() {
+        getWindow()
+                .setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+
+    private EditText createPasswordField(String hint, int imeOptions) {
+        EditText field = new EditText(this);
+        field.setHint(hint);
+        field.setHintTextColor(DaydreamUi.muted(night));
+        field.setTextColor(DaydreamUi.text(night));
+        field.setTextSize(15f);
+        field.setMinHeight(dp(MIN_OPTION_ROW_HEIGHT_DP));
+        field.setMinimumHeight(dp(MIN_OPTION_ROW_HEIGHT_DP));
+        field.setPadding(dp(12), dp(10), dp(12), dp(10));
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setSingleLine(true);
+        field.setImeOptions(imeOptions);
+        field.setFilterTouchesWhenObscured(true);
+        field.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night),
+                        DaydreamUi.stroke(night),
+                        Math.max(1, dp(1)),
+                        dp(8)));
+        return field;
+    }
+
+    private static final class GroupCard {
+        final LinearLayout root;
+        final LinearLayout body;
+
+        GroupCard(LinearLayout root, LinearLayout body) {
+            this.root = root;
+            this.body = body;
+        }
+    }
+
+    private GroupCard createGroupCard(
+            String title, String subtitle, boolean danger, View trailingBadge) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClipToOutline(true);
+        card.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        int borderColor = danger ? DaydreamUi.dangerLine(night) : DaydreamUi.line(night);
+        card.setBackground(
+                DaydreamUi.roundedBox(
+                        DaydreamUi.surface(night), borderColor, Math.max(1, dp(1)), dp(12)));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setBackgroundColor(danger ? DaydreamUi.dangerBg(night) : DaydreamUi.canvas(night));
+        head.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        if (danger) {
+            ImageView warnIcon = new ImageView(this);
+            warnIcon.setImageDrawable(new DaydreamUi.WarningIconDrawable(DaydreamUi.danger(night)));
+            warnIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            iconLp.setMarginEnd(dp(8));
+            head.addView(warnIcon, iconLp);
+        }
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView hTitle = new TextView(this);
+        hTitle.setText(title);
+        hTitle.setTextSize(14f);
+        hTitle.setTypeface(DaydreamUi.sansSemibold());
+        hTitle.setTextColor(danger ? DaydreamUi.danger(night) : DaydreamUi.text(night));
+        hTitle.setIncludeFontPadding(false);
+        hTitle.setAccessibilityHeading(true);
+        textCol.addView(hTitle);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView hSub = new TextView(this);
+            hSub.setText(subtitle);
+            hSub.setTextSize(12f);
+            hSub.setTextColor(DaydreamUi.muted(night));
+            hSub.setIncludeFontPadding(false);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+            subLp.topMargin = dp(2);
+            textCol.addView(hSub, subLp);
+        }
+        head.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        if (trailingBadge != null) {
+            LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(-2, -2);
+            tbLp.setMarginStart(dp(8));
+            head.addView(trailingBadge, tbLp);
+        }
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        View sep = new View(this);
+        sep.setBackgroundColor(borderColor);
+        card.addView(sep, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(10), dp(8), dp(10), dp(4));
+        card.addView(body, new LinearLayout.LayoutParams(-1, -2));
+
+        return new GroupCard(card, body);
+    }
+
+    private CheckBox createOptionCheckBox(
+            String label, String sublabel, boolean checked, boolean danger) {
+        CheckBox cb = new CheckBox(this);
+        if (sublabel != null && !sublabel.isEmpty()) {
+            SpannableStringBuilder sb = new SpannableStringBuilder();
+            sb.append(label).append("\n");
+            int start = sb.length();
+            sb.append(sublabel);
+            sb.setSpan(
+                    new RelativeSizeSpan(0.85f),
+                    start,
+                    sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(
+                    new ForegroundColorSpan(DaydreamUi.muted(night)),
+                    start,
+                    sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            cb.setText(sb);
+        } else {
+            cb.setText(label);
+        }
+        int minHeightPx = dp(MIN_OPTION_ROW_HEIGHT_DP);
+        cb.setMinHeight(minHeightPx);
+        cb.setMinimumHeight(minHeightPx);
+        cb.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        cb.setPaddingRelative(dp(8), dp(10), dp(12), dp(10));
+        cb.setTextSize(14f);
+        cb.setTextColor(DaydreamUi.text(night));
+        cb.setTypeface(DaydreamUi.sansRegular());
+        cb.setIncludeFontPadding(false);
+        cb.setChecked(checked);
+        cb.setFilterTouchesWhenObscured(true);
+        cb.setButtonTintList(buildCheckTint(danger));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        cb.setLayoutParams(lp);
+        refreshOptionRowStyle(cb, danger);
+        return cb;
+    }
+
+    private ColorStateList buildCheckTint(boolean danger) {
+        int checkedColor = danger ? DaydreamUi.danger(night) : DaydreamUi.primary(night);
+        int uncheckedColor = DaydreamUi.stroke(night);
+        return new ColorStateList(
+                new int[][] {
+                    new int[] {android.R.attr.state_checked},
+                    new int[] {},
+                },
+                new int[] {checkedColor, uncheckedColor});
+    }
+
+    private void applyCheckedAndEnabled(
+            CheckBox cb, boolean checked, boolean enabled, boolean danger) {
+        if (cb == null) {
+            return;
+        }
+        if (cb.isChecked() != checked) {
+            cb.setChecked(checked);
+        }
+        cb.setEnabled(enabled);
+        refreshOptionRowStyle(cb, danger);
+    }
+
+    private void refreshOptionRowStyle(CheckBox cb, boolean danger) {
+        boolean checked = cb.isChecked();
+        boolean enabled = cb.isEnabled();
+        int fill;
+        int stroke;
+        if (!enabled) {
+            fill = DaydreamUi.canvas(night);
+            stroke = DaydreamUi.line(night);
+        } else if (checked) {
+            fill = danger ? DaydreamUi.dangerBg(night) : DaydreamUi.tint(night);
+            stroke = danger ? DaydreamUi.danger(night) : DaydreamUi.primary(night);
+        } else {
+            fill = DaydreamUi.canvas(night);
+            stroke = DaydreamUi.line(night);
+        }
+        cb.setBackground(
+                DaydreamUi.rippleRounded(
+                        fill,
+                        stroke,
+                        Math.max(1, dp(1)),
+                        dp(8),
+                        danger ? DaydreamUi.dangerRipple(night) : DaydreamUi.ripple(night)));
+        cb.setTypeface(checked ? DaydreamUi.sansSemibold() : DaydreamUi.sansRegular());
+        cb.setAlpha(enabled ? 1f : 0.48f);
+    }
+
+    private TextView createEmptyNote(String message) {
+        TextView view = new TextView(this);
+        view.setText(message);
+        view.setTextSize(13f);
+        view.setTextColor(DaydreamUi.muted(night));
+        view.setPadding(dp(10), dp(10), dp(10), dp(10));
+        view.setBackground(
+                DaydreamUi.roundedBox(DaydreamUi.canvas(night), 0, 0, dp(8)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        view.setLayoutParams(lp);
+        return view;
+    }
+
+    private enum ButtonStyle {
+        PRIMARY,
+        SECONDARY,
+        DANGER_OUTLINE
+    }
+
+    private Button createFooterButton(String label, ButtonStyle style) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(14f);
+        button.setTypeface(DaydreamUi.sansSemibold());
+        button.setIncludeFontPadding(false);
+        int minH = dp(MIN_OPTION_ROW_HEIGHT_DP);
+        button.setMinHeight(minH);
+        button.setMinimumHeight(minH);
+        button.setPadding(dp(12), dp(8), dp(12), dp(8));
+        button.setStateListAnimator(null);
+        button.setFilterTouchesWhenObscured(true);
+        int strokeW = Math.max(1, dp(1));
+        float radius = dp(10);
+        if (style == ButtonStyle.PRIMARY) {
+            button.setTextColor(DaydreamUi.onPrimary(night));
+            button.setBackground(
+                    DaydreamUi.rippleRounded(
+                            DaydreamUi.primary(night), 0, 0, radius, DaydreamUi.ripple(night)));
+        } else if (style == ButtonStyle.DANGER_OUTLINE) {
+            button.setTextColor(DaydreamUi.danger(night));
+            button.setBackground(
+                    DaydreamUi.rippleRounded(
+                            DaydreamUi.dangerBg(night),
+                            DaydreamUi.danger(night),
+                            strokeW,
+                            radius,
+                            DaydreamUi.dangerRipple(night)));
+        } else {
+            button.setTextColor(DaydreamUi.text(night));
+            button.setBackground(
+                    DaydreamUi.rippleRounded(
+                            DaydreamUi.surface(night),
+                            DaydreamUi.stroke(night),
+                            strokeW,
+                            radius,
+                            DaydreamUi.ripple(night)));
+        }
+        return button;
+    }
+
+    private TextView createPill(String text, int bg, int border, int fg) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(11.5f);
+        view.setTypeface(DaydreamUi.sansSemibold());
+        view.setTextColor(fg);
+        view.setIncludeFontPadding(false);
+        view.setPadding(dp(8), dp(4), dp(8), dp(4));
+        view.setBackground(DaydreamUi.roundedBox(bg, border, Math.max(1, dp(1)), dp(999)));
+        return view;
+    }
+
+    private View buildDivider() {
+        View divider = new View(this);
+        divider.setBackgroundColor(DaydreamUi.line(night));
+        divider.setLayoutParams(new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+        return divider;
+    }
+
+    private LinearLayout.LayoutParams cardMarginParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(10);
+        return lp;
+    }
+
+    private int dp(int value) {
+        return DaydreamUi.dp(this, value);
+    }
+
+    private long remainingSeconds() {
+        long remainMs = Math.max(0L, deadlineElapsedMs - SystemClock.elapsedRealtime());
+        return (remainMs + 999L) / 1000L;
+    }
+
+    private void startCountdownTimer() {
+        countdownTask = new Runnable() {
+            @Override
+            public void run() {
+                if (finished) {
+                    return;
+                }
+                long sec = remainingSeconds();
+                if (countdownBadge != null) {
+                    countdownBadge.setText(formatCountdown(sec));
+                    boolean urgent = sec <= 20;
+                    countdownBadge.setTextColor(
+                            urgent ? DaydreamUi.danger(night) : DaydreamUi.muted(night));
+                    countdownBadge.setBackground(
+                            DaydreamUi.roundedBox(
+                                    urgent ? DaydreamUi.dangerBg(night) : DaydreamUi.canvas(night),
+                                    urgent ? DaydreamUi.dangerLine(night) : DaydreamUi.line(night),
+                                    Math.max(1, dp(1)),
+                                    dp(999)));
+                }
+                if (sec <= 0) {
+                    if (primarySubmitButton != null) {
+                        primarySubmitButton.setEnabled(false);
+                        primarySubmitButton.setAlpha(0.45f);
+                    }
+                    if (secondaryDangerButton != null) {
+                        secondaryDangerButton.setEnabled(false);
+                        secondaryDangerButton.setAlpha(0.45f);
+                    }
+                    return;
+                }
+                handler.postDelayed(this, 1000L);
+            }
+        };
+        handler.post(countdownTask);
+    }
+
+    static int computeDialogWidthPx(int screenWidthPx, float density) {
+        int ratioWidth = Math.round(screenWidthPx * DIALOG_WIDTH_RATIO);
+        int maxTabletWidth = Math.round(640f * Math.max(1f, density));
+        return Math.max(1, Math.min(ratioWidth, maxTabletWidth));
+    }
+
+    static String formatCountdown(long remainingSeconds) {
+        if (remainingSeconds <= 0) {
+            return "已超时";
+        }
+        return "剩余 " + remainingSeconds + "s";
+    }
+
+    static String productDisplayName(String product) {
+        return DaydreamUi.productDisplayName(product);
+    }
+
+    static String sanitizeSummary(String raw, String product) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        String text = raw;
+        text = text.replace("白日梦酒店（traveler）", "白日梦酒店");
+        text = text.replace("白日梦酒店(traveler)", "白日梦酒店");
+        text = text.replace("白日梦酒店（studio）", "造梦空间");
+        text = text.replace("白日梦酒店(studio)", "造梦空间");
+        text = text.replace("白日梦酒店（admin）", "酒店后台");
+        text = text.replace("白日梦酒店(admin)", "酒店后台");
+        text = text.replace("（traveler）", "（白日梦酒店）");
+        text = text.replace("(traveler)", "（白日梦酒店）");
+        text = text.replace("（studio）", "（造梦空间）");
+        text = text.replace("(studio)", "（造梦空间）");
+        text = text.replace("（admin）", "（酒店后台）");
+        text = text.replace("(admin)", "（酒店后台）");
+        text = UUID_WITH_SEP.matcher(text).replaceAll("");
+        text = BARE_UUID.matcher(text).replaceAll("");
+        String[] rawLines = text.split("\\r?\\n");
+        StringBuilder out = new StringBuilder();
+        for (String line : rawLines) {
+            String trimmed =
+                    line.trim()
+                            .replaceAll("\\s*[·•]\\s*", " · ")
+                            .replaceAll("\\s*·\\s*$", "")
+                            .replaceAll("^\\s*·\\s*", "")
+                            .trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            out.append(trimmed);
+        }
+        return out.toString();
+    }
+
+    static ContextSummary parseContextSummary(String raw, String product) {
+        String productName = productDisplayName(product);
+        String sanitized = sanitizeSummary(raw, product);
+        String hotelHost = "";
+        String travelerName = "";
+        List<String> notes = new ArrayList<>();
+        if (!sanitized.isEmpty()) {
+            for (String line : sanitized.split("\\r?\\n")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                if (trimmed.startsWith("登录预设：")) {
+                    continue;
+                }
+                if (hotelHost.isEmpty()) {
+                    Matcher m = URL_HOST_PATTERN.matcher(trimmed);
+                    if (m.find()) {
+                        hotelHost = m.group(1);
+                        continue;
+                    }
+                }
+                if (travelerName.isEmpty() && trimmed.startsWith("旅者")) {
+                    String nick = trimmed.substring(2).trim();
+                    if (nick.startsWith("：") || nick.startsWith(":")) {
+                        nick = nick.substring(1).trim();
+                    }
+                    travelerName = nick.isEmpty() ? "已验证账号" : nick;
+                    continue;
+                }
+                notes.add(trimmed);
+            }
+        }
+        return new ContextSummary(productName, hotelHost, travelerName, notes);
+    }
+
+    private static boolean isHighRiskLocalPerm(String wire) {
+        for (String[] e : HIGH_RISK_LOCAL_PERMS) {
+            if (e[0].equals(wire)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static JSONObject parseJsonObject(String raw) {
@@ -746,7 +1588,9 @@ public final class LocalConsentActivity extends Activity {
 
     static String cloudPermLabel(String wire) {
         for (String[] e : CLOUD_PERMS) {
-            if (e[0].equals(wire)) return e[1];
+            if (e[0].equals(wire)) {
+                return e[1];
+            }
         }
         return wire;
     }
@@ -799,20 +1643,43 @@ public final class LocalConsentActivity extends Activity {
 
     private static String localPermLabel(String wire) {
         for (String[] e : NORMAL_LOCAL_PERMS) {
-            if (e[0].equals(wire)) return e[1] + "（普通）";
+            if (e[0].equals(wire)) {
+                return e[1] + "（普通）";
+            }
         }
         for (String[] e : HIGH_RISK_LOCAL_PERMS) {
-            if (e[0].equals(wire)) return e[1] + "（高风险）";
+            if (e[0].equals(wire)) {
+                return e[1] + "（高风险）";
+            }
         }
         return wire;
     }
 
     private static String presetLabel(String preset) {
-        if ("temporary".equals(preset)) return "临时";
-        if ("incognito".equals(preset)) return "无痕";
-        if ("script".equals(preset)) return "脚本";
-        if ("custom".equals(preset)) return "自定义";
+        if ("temporary".equals(preset)) {
+            return "临时";
+        }
+        if ("incognito".equals(preset)) {
+            return "无痕";
+        }
+        if ("script".equals(preset)) {
+            return "脚本";
+        }
+        if ("custom".equals(preset)) {
+            return "自定义";
+        }
         return "个人";
+    }
+
+    private void cancelTimers() {
+        if (timeoutTask != null) {
+            handler.removeCallbacks(timeoutTask);
+            timeoutTask = null;
+        }
+        if (countdownTask != null) {
+            handler.removeCallbacks(countdownTask);
+            countdownTask = null;
+        }
     }
 
     private void finishWithLoginDecision(String decisionJson) {
@@ -820,9 +1687,7 @@ public final class LocalConsentActivity extends Activity {
             return;
         }
         finished = true;
-        if (timeoutTask != null) {
-            handler.removeCallbacks(timeoutTask);
-        }
+        cancelTimers();
         Intent data = new Intent();
         data.putExtra(EXTRA_DECISION_JSON, decisionJson);
         if (requestId != null) {
@@ -853,10 +1718,7 @@ public final class LocalConsentActivity extends Activity {
             return;
         }
         finished = true;
-        if (timeoutTask != null) {
-            handler.removeCallbacks(timeoutTask);
-            timeoutTask = null;
-        }
+        cancelTimers();
         Intent data = new Intent();
         data.putExtra(EXTRA_PASSWORD, password);
         if (requestId != null) {
@@ -873,12 +1735,11 @@ public final class LocalConsentActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     private void finishWithResult(int resultCode, int choice) {
-        if (finished) return;
-        finished = true;
-        if (timeoutTask != null) {
-            handler.removeCallbacks(timeoutTask);
-            timeoutTask = null;
+        if (finished) {
+            return;
         }
+        finished = true;
+        cancelTimers();
         setResult(resultCode, buildResultIntent(choice));
         finish();
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
@@ -893,10 +1754,7 @@ public final class LocalConsentActivity extends Activity {
     @Override
     protected void onDestroy() {
         clearPasswordFields();
-        if (timeoutTask != null) {
-            handler.removeCallbacks(timeoutTask);
-            timeoutTask = null;
-        }
+        cancelTimers();
         super.onDestroy();
     }
 }

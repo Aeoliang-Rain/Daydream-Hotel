@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
+import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
@@ -19,6 +20,8 @@ import java.util.Collections;
 public final class ApprovalActivity extends Activity {
     private static boolean isolated;
     private WebView approval;
+    private DaydreamUi.TrustedWebModal modal;
+
     static boolean valid(Uri url) {
         return url != null && validParts(
             url.getScheme(), url.getHost(), url.getUserInfo(),
@@ -33,12 +36,8 @@ public final class ApprovalActivity extends Activity {
             && encodedPath.matches("/_ddh/(?:privacy|manage)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     }
     @Override protected void onCreate(Bundle state) {
-        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-            == Configuration.UI_MODE_NIGHT_YES;
-        setTheme(night
-            ? android.R.style.Theme_Material_Dialog_NoActionBar
-            : android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(state);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");
         String token=getIntent().getStringExtra("activation");
@@ -55,6 +54,7 @@ public final class ApprovalActivity extends Activity {
             WebView.setDataDirectorySuffix("hotel-approval");
             isolated=true;
         }
+        boolean night = DaydreamUi.isNight(this);
         WebView view=new WebView(this);
         approval=view;
         WebSettings config=view.getSettings();
@@ -88,7 +88,7 @@ public final class ApprovalActivity extends Activity {
                 return new WebResourceResponse("text/plain","utf-8",403,"Forbidden",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
             }
         });
-        setContentView(view);
+        modal = DaydreamUi.attachTrustedWebModal(this, view, target, night);
         CookieManager jar=CookieManager.getInstance();
         jar.setAcceptThirdPartyCookies(view,false);
         jar.removeAllCookies(ignored->{
@@ -100,7 +100,15 @@ public final class ApprovalActivity extends Activity {
             });
         });
     }
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (modal != null) {
+            modal.applyTheme(this, DaydreamUi.isNight(newConfig));
+            modal.applyWindowSize(this);
+        }
+    }
     @Override protected void onDestroy(){
+        modal = null;
         if(approval!=null){
             approval.stopLoading();
             approval.clearHistory();

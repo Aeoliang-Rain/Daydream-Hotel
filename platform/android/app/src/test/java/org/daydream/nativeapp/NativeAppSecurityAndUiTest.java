@@ -1,10 +1,17 @@
 package org.daydream.nativeapp;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Pure-JVM unit tests for ApprovalActivity, LocalConsentActivity, and HotelActivity latches.
+ * Pure-JVM unit tests for AssetCache, DaydreamUi, NoticeGate, LoginActivity, ApprovalActivity,
+ * LocalConsentActivity, and HotelActivity latches/shutdown.
  * Runnable directly via javac + java against android.jar without needing Robolectric.
  */
 public final class NativeAppSecurityAndUiTest {
@@ -24,6 +31,22 @@ public final class NativeAppSecurityAndUiTest {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError(msg + ": expected=<" + expected + "> actual=<" + actual + ">");
         }
+    }
+
+    private static void writeFile(File file, String text) throws IOException {
+        File parent = file.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("mkdirs failed: " + parent);
+        }
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void populateBundle(File staging, String tag) throws IOException {
+        writeFile(new File(staging, "index.html"), "<!doctype html><html>" + tag + "</html>");
+        writeFile(new File(staging, "assets/app.js"), "console.log('" + tag + "');");
+        writeFile(new File(staging, "device/worker.js"), "// " + tag);
     }
 
     private static void testApprovalValid() {
@@ -154,12 +177,245 @@ public final class NativeAppSecurityAndUiTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void testAssetCacheSkipUpgradeAndRecovery() throws IOException {
+        File base = Files.createTempDirectory("ddh-asset-cache-test").toFile();
+        try {
+            AtomicInteger extractCalls = new AtomicInteger(0);
+
+            // 1. First install extracts into staging and atomically swaps into ui-101.
+            File first = AssetCache.prepare(base, 101L, 1700000001000L, staging -> {
+                extractCalls.incrementAndGet();
+                populateBundle(staging, "v101-a");
+            });
+            assertEquals(1, extractCalls.get(), "first install extracts once");
+            assertEquals("ui-101", first.getName(), "target dir name");
+            assertTrue(
+                    new File(first, ".ready-101-1700000001000").isFile(),
+                    "atomic ready marker created");
+            assertTrue(AssetCache.isReady(first, 101L, 1700000001000L), "cache is ready");
+
+            // 2. Subsequent launch with identical versionCode + lastUpdateTime skips extraction.
+            File second = AssetCache.prepare(base, 101L, 1700000001000L, staging -> {
+                extractCalls.incrementAndGet();
+                populateBundle(staging, "should-not-run");
+            });
+            assertEquals(1, extractCalls.get(), "cache hit skips re-extraction completely");
+            assertEquals(first.getCanonicalPath(), second.getCanonicalPath(), "same target path");
+
+            // 3. Reinstall with same versionCode but newer lastUpdateTime replaces atomically.
+            File reinstalled = AssetCache.prepare(base, 101L, 1700000099000L, staging -> {
+                extractCalls.incrementAndGet();
+                populateBundle(staging, "v101-b");
+            });
+            assertEquals(2, extractCalls.get(), "reinstall triggers fresh extraction");
+            assertFalse(
+                    new File(reinstalled, ".ready-101-1700000001000").exists(),
+                    "old ready marker removed on reinstall");
+            assertTrue(
+                    new File(reinstalled, ".ready-101-1700000099000").isFile(),
+                    "new ready marker present");
+
+            // 4. Version upgrade extracts into ui-102 and cleans up stale ui-101.
+            File upgraded = AssetCache.prepare(base, 102L, 1700000200000L, staging -> {
+                extractCalls.incrementAndGet();
+                populateBundle(staging, "v102");
+            });
+            assertEquals(3, extractCalls.get(), "upgrade triggers extraction");
+            assertEquals("ui-102", upgraded.getName(), "upgraded dir name");
+            assertFalse(new File(base, "ui-101").exists(), "stale ui-101 cleaned up");
+
+            // 5. Missing critical entry invalidates cache and triggers clean recovery.
+            assertTrue(new File(upgraded, "index.html").delete(), "delete index.html");
+            assertFalse(AssetCache.isReady(upgraded, 102L, 1700000200000L), "corrupted cache invalid");
+            File repaired = AssetCache.prepare(base, 102L, 1700000200000L, staging -> {
+                extractCalls.incrementAndGet();
+                populateBundle(staging, "v102-repaired");
+            });
+            assertEquals(4, extractCalls.get(), "corrupted bundle re-extracted");
+            assertTrue(AssetCache.isReady(repaired, 102L, 1700000200000L), "repaired cache valid");
+
+            // 6. Failed extraction cleans staging dir and leaves valid existing bundle intact.
+            boolean threw = false;
+            try {
+                AssetCache.prepare(base, 102L, 1700000300000L, staging -> {
+                    writeFile(new File(staging, "index.html"), "partial");
+                    throw new IOException("simulated disk full");
+                });
+            } catch (IOException expected) {
+                threw = true;
+            }
+            assertTrue(threw, "failed extraction throws IOException");
+            assertTrue(AssetCache.isReady(repaired, 102L, 1700000200000L), "existing bundle preserved");
+            String[] dirs = base.list();
+            assertEquals(1, dirs != null ? dirs.length : 0, "no leaked staging or old dirs remain");
+        } finally {
+            AssetCache.deleteRecursively(base);
+        }
+    }
+
+    private static void testBoundedShutdownDoesNotStall() {
+        AtomicBoolean ranFast = new AtomicBoolean(false);
+        assertTrue(
+                HotelActivity.awaitBoundedShutdown(() -> ranFast.set(true), 200L),
+                "fast shutdown returns true");
+        assertTrue(ranFast.get(), "fast shutdown ran");
+
+        AtomicBoolean interrupted = new AtomicBoolean(false);
+        long startNs = System.nanoTime();
+        boolean finished = HotelActivity.awaitBoundedShutdown(() -> {
+            try {
+                Thread.sleep(5_000L);
+            } catch (InterruptedException e) {
+                interrupted.set(true);
+            }
+        }, 80L);
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        assertFalse(finished, "stalled shutdown times out cleanly");
+        assertTrue(elapsedMs < 1_000L, "bounded shutdown returns promptly (" + elapsedMs + "ms)");
+    }
+
+    private static void testNoticeGateFontsAndGreetings() {
+        assertEquals(
+                null,
+                NoticeGate.resolveFontAsset(
+                        new String[] {"NotoSerifSC-subset.woff2", "app.js"},
+                        "NotoSerifSC-subset",
+                        "NotoSerifSC-VF-"),
+                "skip woff2 files for Android Typeface.Builder");
+        assertEquals(
+                "NotoSerifSC-subset.ttf",
+                NoticeGate.resolveFontAsset(
+                        new String[] {"NotoSerifSC-VF-old.ttf", "NotoSerifSC-subset.ttf"},
+                        "NotoSerifSC-subset",
+                        "NotoSerifSC-VF-"),
+                "prefer subset serif ttf when bundled");
+        assertEquals(
+                "NotoSansSC-VF-abc.otf",
+                NoticeGate.resolveFontAsset(
+                        new String[] {"NotoSansSC-VF-abc.otf"},
+                        "NotoSansSC-VF-"),
+                "accept otf font asset");
+        assertEquals(
+                null,
+                NoticeGate.resolveFontAsset(null, "NotoSansSC-VF-"),
+                "null asset listing returns null cleanly");
+
+        assertEquals("初次见面，旅者", NoticeGate.greetingForProduct("traveler"), "traveler greeting");
+        assertEquals("初次见面，造梦者", NoticeGate.greetingForProduct("studio"), "studio greeting");
+        assertEquals("初次见面，管理员", NoticeGate.greetingForProduct("admin"), "admin greeting");
+
+        assertEquals("正在打开白日梦酒店…", DaydreamUi.splashSubtitle("traveler"), "traveler splash");
+        assertEquals("正在启动造梦空间…", DaydreamUi.splashSubtitle("studio"), "studio splash");
+        assertEquals("正在启动酒店后台…", DaydreamUi.splashSubtitle("admin"), "admin splash");
+    }
+
+    private static void testLocalConsentUiAndSanitization() {
+        assertTrue(LocalConsentActivity.MIN_OPTION_ROW_HEIGHT_DP >= 48, "option row minHeight >= 48dp");
+        assertEquals(16, LocalConsentActivity.CARD_CORNER_RADIUS_DP, "16dp rounded card corners");
+        assertEquals(12, LocalConsentActivity.FOOTER_BUTTON_GAP_DP, "12dp footer button gap");
+        assertEquals(
+                Math.round(1080 * 0.94f),
+                LocalConsentActivity.computeDialogWidthPx(1080, 2.75f),
+                "94% screen width on 1080px phone");
+        assertEquals(
+                Math.round(2340 * 0.92f),
+                DaydreamUi.computeModalHeightPx(2340),
+                "92% screen height for Login/Approval modal");
+        assertEquals(48, DaydreamUi.TRUSTED_TOP_BAR_HEIGHT_DP, "48dp trusted top bar");
+        assertEquals(2, DaydreamUi.PROGRESS_BAR_HEIGHT_DP, "2dp progress bar");
+
+        assertEquals(0xFFF7F9FC, DaydreamUi.canvas(false), "Day canvas #f7f9fc");
+        assertEquals(0xFFFCFDFF, DaydreamUi.surface(false), "Day surface #fcfdff");
+        assertEquals(0xFF135CB9, DaydreamUi.primary(false), "Day primary #135cb9");
+        assertEquals(0xFFFFFFFF, DaydreamUi.onPrimary(false), "Day onPrimary white");
+        assertEquals(0xFF181E38, DaydreamUi.canvas(true), "Night canvas #181e38");
+        assertEquals(0xFF202747, DaydreamUi.surface(true), "Night surface #202747");
+        assertEquals(0xFFF5D285, DaydreamUi.primary(true), "Night primary #f5d285");
+        assertEquals(0xFF181E38, DaydreamUi.onPrimary(true), "Night onPrimary #181e38");
+
+        assertEquals("白日梦酒店", LocalConsentActivity.productDisplayName("traveler"), "traveler name");
+        assertEquals("造梦空间", LocalConsentActivity.productDisplayName("studio"), "studio name");
+        assertEquals("酒店后台", LocalConsentActivity.productDisplayName("admin"), "admin name");
+
+        assertEquals(
+                "白日梦酒店 · 独立本机权限与隐私管理",
+                LocalConsentActivity.sanitizeSummary(
+                        "白日梦酒店（traveler）· 独立本机权限与隐私管理", "traveler"),
+                "replace traveler slug");
+        assertEquals(
+                "造梦空间 · 独立本机权限与隐私管理",
+                LocalConsentActivity.sanitizeSummary(
+                        "白日梦酒店（studio）· 独立本机权限与隐私管理", "studio"),
+                "replace studio slug");
+        assertEquals(
+                "酒店后台 · 独立本机权限与隐私管理",
+                LocalConsentActivity.sanitizeSummary(
+                        "白日梦酒店（admin）· 独立本机权限与隐私管理", "admin"),
+                "replace admin slug");
+
+        String rawLoginSummary =
+                "白日梦酒店 · https://hotel.example:8443\n"
+                        + "旅者 小梦 · 550e8400-e29b-41d4-a716-446655440000\n"
+                        + "登录预设：个人（个人/临时/无痕/脚本/自定义）\n"
+                        + "仅限本次登录。不包含 AI。\n"
+                        + "取消或关闭窗口将中止本次登录并撤销云端会话。";
+        LocalConsentActivity.ContextSummary parsed =
+                LocalConsentActivity.parseContextSummary(rawLoginSummary, "traveler");
+        assertEquals("白日梦酒店", parsed.productName, "parsed product");
+        assertEquals("hotel.example:8443", parsed.hotelHost, "parsed readable hotel host");
+        assertEquals("小梦", parsed.travelerName, "parsed nickname without UUID");
+        assertEquals(2, parsed.notes.size(), "redundant preset line omitted, 2 notes kept");
+        for (String note : parsed.notes) {
+            assertFalse(note.contains("550e8400-e29b-41d4-a716-446655440000"), "no raw UUID in notes");
+        }
+
+        assertEquals("剩余 105s", LocalConsentActivity.formatCountdown(105), "countdown pill format");
+        assertEquals("已超时", LocalConsentActivity.formatCountdown(0), "countdown zero format");
+    }
+
+    private static void testLoginCallbackAndTrustedOrigin() {
+        assertTrue(
+                LoginActivity.isCallbackParts(
+                        "http", "127.0.0.1:5459", "/client/callback", "code=abc&state=xyz", null, 5459),
+                "allow /client/callback with query");
+        assertTrue(
+                LoginActivity.isCallbackDoneParts(
+                        "http", "127.0.0.1:5459", "/client/callback/done", null, null, 5459),
+                "allow /client/callback/done with null query and null fragment");
+        assertFalse(
+                LoginActivity.isCallbackDoneParts(
+                        "http", "127.0.0.1:5459", "/client/callback/done", "code=abc", null, 5459),
+                "reject /client/callback/done with query");
+        assertFalse(
+                LoginActivity.isCallbackDoneParts(
+                        "http", "127.0.0.1:5459", "/client/callback/done", null, "frag", 5459),
+                "reject /client/callback/done with fragment");
+        assertFalse(
+                LoginActivity.isCallbackDoneParts(
+                        "https", "127.0.0.1:5459", "/client/callback/done", null, null, 5459),
+                "reject https scheme for loopback callback/done");
+        assertFalse(
+                LoginActivity.isCallbackDoneParts(
+                        "http", "127.0.0.1:9999", "/client/callback/done", null, null, 5459),
+                "reject mismatched port for callback/done");
+
+        assertEquals(
+                "https://id.example.test:8443",
+                DaydreamUi.formatTrustedOriginParts("https", "id.example.test:8443", "id.example.test"),
+                "trusted bar displays scheme and host:port only");
+    }
+
+    public static void main(String[] args) throws Exception {
         testApprovalValid();
         testCloudPermLabels();
         testRetentionCascade();
         testCharArrayUtf8AndZeroing();
         testPendingLatchesCancelAndZero();
+        testAssetCacheSkipUpgradeAndRecovery();
+        testBoundedShutdownDoesNotStall();
+        testNoticeGateFontsAndGreetings();
+        testLocalConsentUiAndSanitization();
+        testLoginCallbackAndTrustedOrigin();
         System.out.println("NativeAppSecurityAndUiTest: all assertions passed");
     }
 }
