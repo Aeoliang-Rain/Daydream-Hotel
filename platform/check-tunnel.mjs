@@ -80,6 +80,7 @@ let gate;
 async function begin(mode = "internal") {
   const h = { ...headers, "x-loopback-port": "34978" };
   if (mode === "internal") h["x-identity-transport"] = "tunnel";
+  const before = Date.now();
   const r = await fetch(`${endpoint}/client/login?mode=${mode}`, {
     method: "POST",
     headers: h,
@@ -89,6 +90,18 @@ async function begin(mode = "internal") {
   const cookie = r.headers.get("set-cookie").split(";")[0];
   const data = await r.json();
   assert.equal(data.nativeIdentityTransport, mode === "internal" ? "tunnel" : undefined);
+  assert(
+    typeof data.ticketExpiresAt === "number" &&
+      data.ticketExpiresAt - before >= 150_000 &&
+      data.ticketExpiresAt - before <= 185_000,
+    `expected ~180s ticketExpiresAt, got ${data.ticketExpiresAt}`,
+  );
+  assert(
+    typeof data.loginExpiresAt === "number" &&
+      data.loginExpiresAt - before >= 270_000 &&
+      data.loginExpiresAt - before <= 305_000,
+    `expected ~300s loginExpiresAt, got ${data.loginExpiresAt}`,
+  );
   return { cookie, path: new URL(data.authorize).pathname, state: data.nativeState };
 }
 function upgrade(account) {
@@ -192,10 +205,11 @@ async function main() {
     AUTH_METHODS: "internal,external",
     NATIVE_IDENTITY_TRANSPORT: "tunnel",
   });
-  assert.equal(
-    (await (await fetch(`${endpoint}/client/info`)).json()).nativeIdentityTransport,
-    "tunnel",
-  );
+  const infoJson = await (await fetch(`${endpoint}/client/info`)).json();
+  assert.equal(infoJson.nativeIdentityTransport, "tunnel");
+  assert.equal(infoJson.authenticated, false);
+  assert.equal(infoJson.hasAccounts, false);
+  assert.equal((await inside(await begin(), "/private/status")).status, 404);
   assert.equal(
     (
       await fetch(`${endpoint}/client/login?mode=internal`, {

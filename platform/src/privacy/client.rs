@@ -147,13 +147,45 @@ async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) ->
             .window
             .acquire(Duration::from_secs(180))
             .ok_or(Fault(429, "PRIVACY_LIMIT"))?;
-        let out = tls_channel::open(outgoing)
+        let reply = outgoing
+            .version(axum::http::Version::HTTP_11)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, tls_channel::PROTOCOL)
+            .send()
             .await
-            .ok_or(Fault(502, "GATEWAY_UNAVAILABLE"))?;
-        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
-        Ok(channel_server::switching())
+            .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
+        if reply.status() == StatusCode::SWITCHING_PROTOCOLS
+            && tls_channel::accepts(reply.headers())
+        {
+            let out = reply
+                .upgrade()
+                .await
+                .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
+            tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
+            return Ok(channel_server::switching());
+        }
+        if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let body = reply.json::<Value>().await.unwrap_or_default();
+            return match body["error"].as_str() {
+                Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") => {
+                    Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))
+                }
+                Some("IDENTITY_TLS_NOT_CONFIGURED") => {
+                    Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))
+                }
+                _ => Err(Fault(503, "GATEWAY_UNAVAILABLE")),
+            };
+        }
+        Err(Fault(502, "GATEWAY_UNAVAILABLE"))
     } else {
         let reply = outgoing.send().await?;
+        if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let body = reply.json::<Value>().await.unwrap_or_default();
+            if body["error"].as_str() == Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") {
+                return Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"));
+            }
+            return Err(denied());
+        }
         if reply.status() != StatusCode::NO_CONTENT {
             return Err(denied());
         }

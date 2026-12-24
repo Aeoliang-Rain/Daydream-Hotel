@@ -21,7 +21,7 @@ use std::{
 const COOKIE: &str = "__Host-ddh-identity";
 const BASE: &str = "/auth/v1/";
 const AUTH: &str = "/auth/v1/oidc/authorize";
-const TICKET_TTL_SECS: u64 = 60;
+const TICKET_TTL_SECS: u64 = 180;
 const ACTIVE_TTL_SECS: u64 = 300;
 
 fn product_slot_cap(product: &str) -> usize {
@@ -182,6 +182,8 @@ async fn grant(
         return Err(Fault(429, "LOGIN_LIMIT"));
     }
     let token = secret();
+    let ticket_expires = ts + TICKET_TTL_SECS;
+    let expires = ts + ACTIVE_TTL_SECS;
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
@@ -203,14 +205,19 @@ async fn grant(
             screen: Default::default(),
             tunnel: p.tunnel.then(tls_channel::Window::new),
             account_key,
-            ticket_expires: ts + TICKET_TTL_SECS,
-            expires: ts + ACTIVE_TTL_SECS,
+            ticket_expires,
+            expires,
             authorize,
             callback,
             jar: Jar::default(),
         }),
     );
-    Ok(Json(json!({"ticket":token,"tunnel":p.tunnel})))
+    Ok(Json(json!({
+        "ticket": token,
+        "tunnel": p.tunnel,
+        "ticketExpiresAt": ticket_expires.saturating_mul(1000),
+        "loginExpiresAt": expires.saturating_mul(1000),
+    })))
 }
 async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) -> Res<Response> {
     let account = key(&g, &h, &p.handle)?;
@@ -539,11 +546,73 @@ fn tls_settings() -> Option<tokio_rustls::TlsAcceptor> {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivacyEntryStatus {
+    NotNeeded,
+    Configured,
+    Missing,
+    Invalid,
+}
+
+fn evaluate_privacy_entry(
+    origin: &str,
+    visit_key_configured: bool,
+    privacy_entry: Option<&str>,
+    hotel_entry: Option<&str>,
+) -> PrivacyEntryStatus {
+    if !visit_key_configured {
+        return PrivacyEntryStatus::NotNeeded;
+    }
+    let Some(target) = privacy_entry
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| hotel_entry.map(str::trim).filter(|s| !s.is_empty()))
+    else {
+        return PrivacyEntryStatus::Missing;
+    };
+    match web_url(target) {
+        Ok(url) if url.origin().ascii_serialization() != origin && url.path() == "/" => {
+            PrivacyEntryStatus::Configured
+        }
+        _ => PrivacyEntryStatus::Invalid,
+    }
+}
+
+fn current_privacy_entry_status(origin: &str, visit_key_configured: bool) -> PrivacyEntryStatus {
+    let privacy_entry = env::var("PRIVACY_HOTEL_ENTRY").ok();
+    let hotel_entry = env::var("HOTEL_ENTRY").ok();
+    evaluate_privacy_entry(
+        origin,
+        visit_key_configured,
+        privacy_entry.as_deref(),
+        hotel_entry.as_deref(),
+    )
+}
+
+async fn status(State(g): State<Shared>, h: HeaderMap) -> Res<Json<serde_json::Value>> {
+    if !g.keys.iter().any(|k| check(&h, "x-identity-key", k).is_ok()) {
+        return Err(deny());
+    }
+    let visit_key_configured = g.visit_key.is_some();
+    let privacy_entry_configured = matches!(
+        current_privacy_entry_status(&g.origin, visit_key_configured),
+        PrivacyEntryStatus::Configured
+    );
+    Ok(Json(json!({
+        "tls": g.tls.is_some(),
+        "visitKeyConfigured": visit_key_configured,
+        "privacyEntryConfigured": privacy_entry_configured,
+    })))
+}
+
 async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) -> Res<Response> {
     if !channel_server::requested(&request) {
         return Err(deny());
     }
-    let tls = g.tls.clone().ok_or_else(deny)?;
+    let tls = g
+        .tls
+        .clone()
+        .ok_or(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))?;
     let h = request.headers();
     let handle = h
         .get("x-identity-handle")
@@ -695,9 +764,33 @@ pub async fn start() {
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap();
+    let visit_key = visit::configured();
+    match current_privacy_entry_status(&origin, visit_key.is_some()) {
+        PrivacyEntryStatus::Missing => {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "identity_config_warning",
+                    "code": "PRIVACY_HOTEL_ENTRY_MISSING",
+                    "message": "HOTEL_VISIT_KEY is configured without PRIVACY_HOTEL_ENTRY or HOTEL_ENTRY; cloud privacy approval and /_ddh/manage routes will return 503 PRIVACY_HOTEL_ENTRY_UNCONFIGURED until configured"
+                })
+            );
+        }
+        PrivacyEntryStatus::Invalid => {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "identity_config_warning",
+                    "code": "PRIVACY_HOTEL_ENTRY_INVALID",
+                    "message": "PRIVACY_HOTEL_ENTRY / HOTEL_ENTRY must be a root URL distinct from IDENTITY_ORIGIN; cloud privacy approval and /_ddh/manage routes will return 503 PRIVACY_HOTEL_ENTRY_UNCONFIGURED until fixed"
+                })
+            );
+        }
+        PrivacyEntryStatus::NotNeeded | PrivacyEntryStatus::Configured => {}
+    }
     let g = Arc::new(Gateway {
         web_callbacks,
-        visit_key: visit::configured(),
+        visit_key,
         activations: Default::default(),
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
         hotel_ui: match env::var("IDENTITY_UI").as_deref() {
@@ -737,6 +830,7 @@ pub async fn start() {
     });
     let app = public_routes()
         .merge(approval::routes())
+        .route("/private/status", get(status))
         .route("/private/privacy-tunnel", get(approval::tunnel))
         .route("/private/privacy-activate", post(approval::activate))
         .route("/private/grant", post(grant))
@@ -774,5 +868,41 @@ mod tests {
         assert!(target(AUTH));
         assert!(target("/auth/v1/users/otp_start"));
         assert!(target("/auth/v1/clients/traveler/logo"));
+        assert!(!target("/private/status"));
+    }
+
+    #[test]
+    fn ticket_ttl_and_privacy_entry_validation() {
+        assert_eq!(TICKET_TTL_SECS, 180);
+        assert_eq!(ACTIVE_TTL_SECS, 300);
+        let origin = "https://auth.example.test:8443";
+        assert_eq!(
+            evaluate_privacy_entry(origin, false, None, None),
+            PrivacyEntryStatus::NotNeeded
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, None, None),
+            PrivacyEntryStatus::Missing
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, Some("  "), Some("")),
+            PrivacyEntryStatus::Missing
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, Some("http://127.0.0.1:4920"), None),
+            PrivacyEntryStatus::Configured
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, None, Some("http://127.0.0.1:4920")),
+            PrivacyEntryStatus::Configured
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, Some(origin), None),
+            PrivacyEntryStatus::Invalid
+        );
+        assert_eq!(
+            evaluate_privacy_entry(origin, true, Some("http://127.0.0.1:4920/sub"), None),
+            PrivacyEntryStatus::Invalid
+        );
     }
 }

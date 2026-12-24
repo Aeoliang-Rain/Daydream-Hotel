@@ -563,6 +563,12 @@ pub async fn start(product: &'static str) {
             reaper.login_rate.prune();
         }
     });
+    let probe_state = state.clone();
+    if probe_state.identity.is_some() {
+        tokio::spawn(async move {
+            probe_identity_readiness(&probe_state).await;
+        });
+    }
     let _community=portal::start(&state).await;
     let app = Router::new()
         .route("/client/info", get(info))
@@ -674,16 +680,133 @@ async fn identity_tunnel(
         .identity
         .as_deref()
         .ok_or(Fault(503, "GATEWAY_REQUIRED"))?;
-    let out = tls_channel::open(
-        s.http
-            .get(format!("{base}/private/tunnel"))
+    let reply = s
+        .http
+        .get(format!("{base}/private/tunnel"))
+        .header("x-identity-key", &s.identity_key)
+        .header("x-identity-handle", handle)
+        .version(axum::http::Version::HTTP_11)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, tls_channel::PROTOCOL)
+        .send()
+        .await
+        .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
+    if reply.status() == StatusCode::SWITCHING_PROTOCOLS && tls_channel::accepts(reply.headers()) {
+        let out = reply
+            .upgrade()
+            .await
+            .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
+        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
+        return Ok(channel_server::switching());
+    }
+    if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
+        let body = reply.json::<Value>().await.unwrap_or_default();
+        if body["error"].as_str() == Some("IDENTITY_TLS_NOT_CONFIGURED") {
+            return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
+        }
+    }
+    Err(Fault(502, "GATEWAY_UNAVAILABLE"))
+}
+
+fn identity_config_warnings(product: &str, tunnel: bool, status: &Value) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    if tunnel && status["tls"] != true {
+        warnings.push(json!({
+            "event": "client_config_warning",
+            "code": "IDENTITY_TLS_MISMATCH",
+            "product": product,
+            "nativeIdentityTransport": "tunnel",
+            "identityTlsConfigured": false,
+            "message": "NATIVE_IDENTITY_TRANSPORT=tunnel is enabled, but identity gateway does not have IDENTITY_TLS_CHAIN/IDENTITY_TLS_KEY configured; internal native login and privacy tunnel will return 503 IDENTITY_TLS_NOT_CONFIGURED"
+        }));
+    }
+    if status["visitKeyConfigured"] == true && status["privacyEntryConfigured"] != true {
+        warnings.push(json!({
+            "event": "client_config_warning",
+            "code": "IDENTITY_PRIVACY_ENTRY_MISSING",
+            "product": product,
+            "message": "identity gateway has HOTEL_VISIT_KEY configured without PRIVACY_HOTEL_ENTRY or HOTEL_ENTRY; cloud privacy approval and /_ddh/manage routes will return 503 PRIVACY_HOTEL_ENTRY_UNCONFIGURED"
+        }));
+    }
+    warnings
+}
+
+async fn probe_identity_readiness(s: &Site) {
+    let Some(base) = s.identity.as_deref() else {
+        return;
+    };
+    let url = format!("{base}/private/status");
+    for attempt in 0..3 {
+        match s
+            .http
+            .get(&url)
             .header("x-identity-key", &s.identity_key)
-            .header("x-identity-handle", handle),
-    )
-    .await
-    .ok_or(Fault(502, "GATEWAY_UNAVAILABLE"))?;
-    tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
-    Ok(channel_server::switching())
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(status) = resp.json::<Value>().await {
+                    for warning in identity_config_warnings(s.product, s.tunnel, &status) {
+                        eprintln!("{warning}");
+                    }
+                }
+                return;
+            }
+            Ok(resp) => {
+                if s.tunnel && resp.status() == StatusCode::NOT_FOUND {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "client_config_warning",
+                            "code": "IDENTITY_STATUS_UNAVAILABLE",
+                            "product": s.product,
+                            "nativeIdentityTransport": "tunnel",
+                            "message": "identity gateway did not respond to /private/status; verify identity TLS readiness (IDENTITY_TLS_CHAIN/IDENTITY_TLS_KEY)"
+                        })
+                    );
+                }
+                return;
+            }
+            Err(_) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(_) => {
+                if s.tunnel {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "client_config_warning",
+                            "code": "IDENTITY_GATEWAY_UNREACHABLE",
+                            "product": s.product,
+                            "nativeIdentityTransport": "tunnel",
+                            "message": "could not reach identity gateway /private/status during startup readiness check"
+                        })
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn browser_auth_flags(b: &mut Browser) -> (bool, bool) {
+    if !b.expire() {
+        return (false, false);
+    }
+    (b.active.is_some(), b.active.is_some() || !b.others.is_empty())
+}
+
+fn session_auth_flags(s: &Site, h: &HeaderMap) -> (bool, bool) {
+    let Ok(sid) = cookie(h, &s.name("session")) else {
+        return (false, false);
+    };
+    let id = digest(sid.as_bytes());
+    let mut lock = s.sessions.lock().unwrap();
+    let Some(b) = lock.get_mut(&id) else {
+        return (false, false);
+    };
+    browser_auth_flags(b)
 }
 
 async fn snapshot(State(s):State<Shared>,axum::extract::Path(key):axum::extract::Path<String>)->Res<Json<Value>>{
@@ -694,16 +817,23 @@ async fn snapshot(State(s):State<Shared>,axum::extract::Path(key):axum::extract:
  if v["instance"]!=s.instance.to_string()||v["digest"]!=key{return Err(Fault(409,"INSTANCE_CHANGED"))}
  Ok(Json(v))
 }
-async fn info(State(s): State<Shared>) -> Res<Json<Value>> {
-    let mut cache = s.info_cache.lock().await;
-    if let Some((cached, at)) = cache.as_ref()
-        && at.elapsed() < INFO_CACHE_TTL
-    {
-        return Ok(Json(cached.clone()));
-    }
-    let (modes, rev, _, legal) = login_policy(&s).await?;
-    let payload = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
-    *cache = Some((payload.clone(), Instant::now()));
+async fn info(State(s): State<Shared>, h: HeaderMap) -> Res<Json<Value>> {
+    let mut payload = {
+        let mut cache = s.info_cache.lock().await;
+        if let Some((cached, at)) = cache.as_ref()
+            && at.elapsed() < INFO_CACHE_TTL
+        {
+            cached.clone()
+        } else {
+            let (modes, rev, _, legal) = login_policy(&s).await?;
+            let fresh = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
+            *cache = Some((fresh.clone(), Instant::now()));
+            fresh
+        }
+    };
+    let (authenticated, has_accounts) = session_auth_flags(&s, &h);
+    payload["authenticated"] = json!(authenticated);
+    payload["hasAccounts"] = json!(has_accounts);
     Ok(Json(payload))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -837,17 +967,24 @@ async fn login(
             "code_challenge",
             &URL_SAFE_NO_PAD.encode(Sha256::digest(p.verifier.as_bytes())),
         );
+    let mut login_expires_at = p.expires.saturating_mul(1000);
+    let mut ticket_expires_at: Option<u64> = None;
     let gate = if let Some(base) = &s.identity {
-        let v: Value = s
+        let resp = s
             .http
             .post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
             .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web,"tool":tool}))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let err_body = resp.json::<Value>().await.unwrap_or_default();
+            if err_body["error"].as_str() == Some("IDENTITY_TLS_NOT_CONFIGURED") {
+                return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
+            }
+            return Err(Fault(503, "GATEWAY_UNAVAILABLE"));
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
         if tunnel && v["tunnel"] != true {
             return Err(Fault(502, "GATEWAY_TRANSPORT"));
         }
@@ -859,6 +996,12 @@ async fn login(
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
             })
             .ok_or(Fault(502, "GATEWAY_RESPONSE"))?;
+        if let Some(exp) = v["loginExpiresAt"].as_u64() {
+            login_expires_at = login_expires_at.min(exp);
+        }
+        ticket_expires_at = v["ticketExpiresAt"]
+            .as_u64()
+            .map(|t| t.min(login_expires_at));
         Some(format!(
             "{}/_ddh/start/{id}",
             u.origin().ascii_serialization()
@@ -866,7 +1009,14 @@ async fn login(
     } else {
         None
     };
-    let mut value = json!({"authorize":gate.as_deref().unwrap_or(u.as_str()),"mode":mode});
+    let mut value = json!({
+        "authorize": gate.as_deref().unwrap_or(u.as_str()),
+        "mode": mode,
+        "loginExpiresAt": login_expires_at,
+    });
+    if let Some(ticket_exp) = ticket_expires_at {
+        value["ticketExpiresAt"] = json!(ticket_exp);
+    }
     if gate.is_some() && h.contains_key("x-loopback-port") {
         value["nativeState"] = json!(p.state);
         if tunnel {
@@ -1395,5 +1545,71 @@ mod visit_tests {
             &json!({"interactive": true}),
             true
         ));
+    }
+
+    #[test]
+    fn startup_identity_diagnostics_detect_tls_and_privacy_entry_mismatches() {
+        let ok = json!({"tls": true, "visitKeyConfigured": true, "privacyEntryConfigured": true});
+        assert!(identity_config_warnings("traveler", true, &ok).is_empty());
+        assert!(identity_config_warnings("traveler", false, &ok).is_empty());
+
+        let no_tls =
+            json!({"tls": false, "visitKeyConfigured": true, "privacyEntryConfigured": true});
+        let tls_warns = identity_config_warnings("traveler", true, &no_tls);
+        assert_eq!(tls_warns.len(), 1);
+        assert_eq!(tls_warns[0]["code"], "IDENTITY_TLS_MISMATCH");
+        assert!(identity_config_warnings("traveler", false, &no_tls).is_empty());
+
+        let no_privacy_entry =
+            json!({"tls": true, "visitKeyConfigured": true, "privacyEntryConfigured": false});
+        let entry_warns = identity_config_warnings("studio", true, &no_privacy_entry);
+        assert_eq!(entry_warns.len(), 1);
+        assert_eq!(entry_warns[0]["code"], "IDENTITY_PRIVACY_ENTRY_MISSING");
+
+        let both_missing =
+            json!({"tls": false, "visitKeyConfigured": true, "privacyEntryConfigured": false});
+        let both_warns = identity_config_warnings("admin", true, &both_missing);
+        assert_eq!(both_warns.len(), 2);
+    }
+
+    #[test]
+    fn browser_auth_flags_distinguishes_active_stashed_and_expired_sessions() {
+        let make_account = |expires: u64| Account {
+            id: Uuid::new_v4(),
+            name: "Alice".to_owned(),
+            auth: Session {
+                legal_sequence: 1,
+                community: Arc::new(tls_channel::Window::new()),
+                push: Uuid::new_v4(),
+                push_wake: Arc::new(tokio::sync::watch::channel(0u64).0),
+                listeners: Arc::new(tokio::sync::Semaphore::new(1)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+                interaction: None,
+                ordinary_restore: false,
+                visit_required: false,
+                tool_bound: false,
+                visit_enforced: false,
+                operation: None,
+                native_guard: None,
+                subject: "alice".to_owned(),
+                expires,
+                auth_time: now(),
+            },
+        };
+        let budget = Arc::new(device_runtime::Budget::new(8, 2, 4));
+        let mut empty = Browser::new(true, budget.clone());
+        assert_eq!(browser_auth_flags(&mut empty), (false, false));
+
+        let mut active = Browser::new(true, budget.clone());
+        active.active = Some(make_account(now() + 300));
+        assert_eq!(browser_auth_flags(&mut active), (true, true));
+
+        let mut stashed = Browser::new(true, budget.clone());
+        stashed.others.push(make_account(now() + 300));
+        assert_eq!(browser_auth_flags(&mut stashed), (false, true));
+
+        let mut expired = Browser::new(true, budget);
+        expired.active = Some(make_account(now().saturating_sub(1)));
+        assert_eq!(browser_auth_flags(&mut expired), (false, false));
     }
 }

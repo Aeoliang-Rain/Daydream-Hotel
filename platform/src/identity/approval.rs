@@ -93,11 +93,13 @@ fn proof_cookie<'a>(h: &'a HeaderMap, operation: &str) -> Res<&'a str> {
 async fn forward(g: &Gateway, body: Value) -> Res<Value> {
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
     let target = env::var("PRIVACY_HOTEL_ENTRY")
-        .or_else(|_| env::var("HOTEL_ENTRY"))
-        .map_err(|_| deny())?;
-    let url = web_url(&target)?;
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("HOTEL_ENTRY").ok().filter(|v| !v.trim().is_empty()))
+        .ok_or(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))?;
+    let url = web_url(&target).map_err(|_| Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))?;
     if url.origin().ascii_serialization() == g.origin || url.path() != "/" {
-        return Err(deny());
+        return Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"));
     }
     // Reuse shared hotel_http client without identity provider routing credentials.
     let result = g
@@ -199,6 +201,7 @@ async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> 
     let op = attribute(h, "x-hotel-operation")?;
     let info = match show(g, id).await {
         Ok(v) => v,
+        Err(Fault(503, code)) => return Err(Fault(503, code)),
         Err(_) => show_manage(g, id).await?,
     };
     if info["mode"] != "internal" || info["transport"] != transport || info["operation"] != op {
@@ -235,7 +238,10 @@ pub(super) async fn tunnel(
     if !channel_server::requested(&req) {
         return Err(deny());
     }
-    let accept = g.tls.clone().ok_or_else(deny)?;
+    let accept = g
+        .tls
+        .clone()
+        .ok_or(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))?;
     let isolated = internal(&g, req.headers(), "tunnel").await?;
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let slot = SLOTS
