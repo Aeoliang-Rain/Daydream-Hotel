@@ -301,7 +301,68 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     });
   });
 
-  it("NativeEntry cancel login silently re-establishes connection and keeps accepted legal digest (B4, B7)", async () => {
+  it("NativeEntry cancel login passes cancelPending and skips reconnect when cancelled is returned (B4, B7)", async () => {
+    nativeFlag.value = true;
+    const policy = {
+      digest: "c".repeat(64),
+      instance: sampleAccount.instance,
+      scope: "hotel",
+      date: "2026-12-24",
+      revision: 1,
+      terms: "条款内容",
+      privacy: "隐私规则内容",
+      contact: "privacy@example.test",
+      operator: "Daydream",
+      name: "示例酒店",
+      rights: "权利",
+      optional: [],
+      agreementDigest: "a".repeat(64),
+      privacyDigest: "b".repeat(64),
+    };
+    initialAccountMock.mockResolvedValue("saved-profile-1");
+    postMock.mockImplementation(async (path: string) => {
+      if (path === "accounts")
+        return {
+          entry: "https://hotel.example.test",
+          legal: policy,
+          modes: ["internal", "external"],
+          channel: "preview",
+          signed: false,
+        };
+      if (path === "login") return { mode: "internal", opened: true };
+      if (path === "logout") return { ok: true, revoked: true, cancelled: true };
+      return {};
+    });
+    rpcMock.mockRejectedValue(Error("SIGNED_OUT"));
+    const channelSpy = vi.fn();
+    const { container } = render(<NativeEntry onChange={vi.fn()} onChannel={channelSpy} />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "登录酒店" })).toBeTruthy();
+    });
+    expect(channelSpy).toHaveBeenCalledWith("preview");
+
+    const privacyDetails = container.querySelector("details") as HTMLDetailsElement;
+    privacyDetails.open = true;
+    fireEvent(privacyDetails, new Event("toggle"));
+    fireEvent.click(screen.getByRole("button", { name: "我同意酒店用户协议" }));
+    expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
+    });
+    expect(screen.getByText(/请在独立认证窗口完成登录/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "取消登录" }));
+    });
+    expect(screen.getByRole("heading", { name: "登录酒店" })).toBeTruthy();
+    expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
+    expect(postMock).toHaveBeenCalledWith("logout", { cancelPending: true });
+    expect(postMock.mock.calls.filter(([p]) => p === "accounts").length).toBe(1);
+    expect(postMock.mock.calls.filter(([p]) => p === "connect").length).toBe(0);
+  });
+
+  it("NativeEntry cancel login falls back to re-establishing connection when cancelled is absent (B4, B7)", async () => {
     nativeFlag.value = true;
     const policy = {
       digest: "c".repeat(64),
@@ -354,6 +415,7 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     });
     expect(screen.getByRole("heading", { name: "登录酒店" })).toBeTruthy();
     expect(screen.getByText(/已接受第 1 版协议/)).toBeTruthy();
+    expect(postMock).toHaveBeenCalledWith("logout", { cancelPending: true });
     expect(postMock.mock.calls.filter(([p]) => p === "connect").length).toBe(2);
   });
 

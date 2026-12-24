@@ -84,8 +84,13 @@ export function LoginMethods({
       fail("");
       wait(true);
       try {
-        await post("logout");
-        if (onCancelLogin) await onCancelLogin();
+        if (native) {
+          const res = await post("logout", { cancelPending: true });
+          if (onCancelLogin && !res?.cancelled) await onCancelLogin();
+        } else {
+          await post("logout");
+          if (onCancelLogin) await onCancelLogin();
+        }
         if (nextError) fail(nextError);
         return true;
       } catch {
@@ -235,8 +240,13 @@ export function LoginMethods({
         loginExpiresAt,
       });
     } catch (e) {
-      await post("logout").catch(() => {});
-      await onCancelLogin?.().catch(() => {});
+      if (native) {
+        const res = await post("logout", { cancelPending: true }).catch(() => null);
+        if (onCancelLogin && !res?.cancelled) await onCancelLogin().catch(() => {});
+      } else {
+        await post("logout").catch(() => {});
+        if (onCancelLogin) await onCancelLogin().catch(() => {});
+      }
       fail(loginErrorText(e));
     } finally {
       wait(false);

@@ -66,7 +66,7 @@ async fn main() -> std::io::Result<()> {
             .find(|f| f.is_file())
             .ok_or_else(|| std::io::Error::other("Microsoft Edge required"))?;
         let profile = std::env::temp_dir().join(format!("daydream-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&profile)?;
+        daydream_native::create_private_temp_dir(&profile)?;
         let mut child = Command::new(edge)
             .arg(format!("--app={url}"))
             .arg("--no-first-run")
@@ -84,7 +84,18 @@ async fn main() -> std::io::Result<()> {
             result = server => result,
             _ = tokio::task::spawn_blocking(move || child.wait()) => Ok(()),
         };
-        let _ = std::fs::remove_dir_all(&profile);
+        for attempt in 0..10 {
+            if !profile
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                || std::fs::remove_dir_all(&profile).is_ok()
+            {
+                break;
+            }
+            if attempt + 1 < 10 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
         outcome
     }
 }

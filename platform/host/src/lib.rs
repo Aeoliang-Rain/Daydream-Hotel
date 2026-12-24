@@ -109,7 +109,7 @@ pub(crate) fn is_active_local_port(port: u16) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+pub fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         Win32::{
@@ -168,6 +168,17 @@ pub(crate) fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result
         res?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 #[cfg(windows)]
@@ -2984,12 +2995,79 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         (status, Json(value)).into_response(),
     ))
 }
-async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+async fn logout(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Outcome<Json<Value>> {
     check(&s, &h)?;
+    let cancel_pending = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("cancelPending").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mut lock = s.connection.lock().await;
+    check(&s, &h)?;
+    if cancel_pending
+        && let Some(c) = lock.as_mut()
+        && c.session.is_none()
+    {
+        #[cfg(any(windows, target_os = "android"))]
+        if c.binding.owner.is_some() {
+            c.binding.verify(&h)?;
+        }
+        #[cfg(windows)]
+        let mut browsers_to_close = Vec::new();
+        let mut revoke_targets = Vec::new();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        if let Some(mut pending) = c.pending.take() {
+            #[cfg(windows)]
+            if let Some(browser) = pending.auth_browser.take() {
+                browsers_to_close.push(browser);
+            }
+            if !pending.credential.is_empty() {
+                revoke_targets.push((
+                    c.http.clone(),
+                    c.entry.clone(),
+                    c.routing.clone(),
+                    pending.credential,
+                ));
+            }
+        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        if let Some(mut staged) = c.staged.take() {
+            #[cfg(windows)]
+            if let Some(browser) = staged.auth_browser.take() {
+                browsers_to_close.push(browser);
+            }
+            let sid = c
+                .choices
+                .cancel_local_confirmation(Some(staged.session.clone()))
+                .unwrap_or(staged.session);
+            if !sid.is_empty() {
+                revoke_targets.push((c.http.clone(), c.entry.clone(), c.routing.clone(), sid));
+            }
+        }
+        c.choices = Default::default();
+        drop(lock);
+        #[cfg(windows)]
+        for browser in browsers_to_close {
+            browser.close();
+        }
+        let mut revoked = true;
+        for (http, entry, routing, cookie) in revoke_targets {
+            if revoke_cloud_session(&http, &entry, &routing, &cookie)
+                .await
+                .is_err()
+            {
+                revoked = false;
+            }
+        }
+        return Ok(Json(
+            json!({"ok": true, "revoked": revoked, "cancelled": true}),
+        ));
+    }
     #[cfg(any(windows, target_os = "android"))]
     {
-        let mut lock = s.connection.lock().await;
-        check(&s, &h)?;
         let mut revoked = true;
         if let Some(c) = lock.as_mut() {
             if c.binding.owner.is_some() {
@@ -3004,10 +3082,12 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
                     browser.close();
                 }
             }
-            if s.product=="traveler" && c.binding.owner.is_some() {
+            if s.product == "traveler" && c.binding.owner.is_some() {
                 // Logout must still revoke the authenticated session even if
                 // the OS has already removed access to its notification store.
-                if reminders::clear(c,None).await.is_err(){eprintln!("system reminder cleanup unavailable")}
+                if reminders::clear(c, None).await.is_err() {
+                    eprintln!("system reminder cleanup unavailable")
+                }
             }
             revoked = profiles::release(c, &s.product, true).await?;
             c.verified_custody = None;
@@ -3023,7 +3103,9 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
     }
     #[cfg(not(any(windows, target_os = "android")))]
     {
-        if let Some(mut c) = s.connection.lock().await.take() {
+        let taken = lock.take();
+        drop(lock);
+        if let Some(mut c) = taken {
             c.sync_keys.discard_all();
             if let Some(cookie) = c
                 .session
@@ -4762,6 +4844,248 @@ mod tests {
         assert_eq!(resp["authorize"], auth_url);
         assert_eq!(resp["ticketExpiresAt"], 1766540180000_u64);
         assert_eq!(resp["loginExpiresAt"], 1766540300000_u64);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn b4_cancel_pending_login_preserves_saved_account_connection_without_rotating_boot() {
+        let revoked_cookies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let revoked_srv = revoked_cookies.clone();
+        let mock = Router::new().route(
+            "/client/logout",
+            post(move |h: HeaderMap| {
+                let revoked = revoked_srv.clone();
+                async move {
+                    if let Some(cookie) = h.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+                        revoked.lock().unwrap().push(cookie.to_owned());
+                    }
+                    Json(json!({"signedOut": true}))
+                }
+            }),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, mock).await;
+        });
+        let entry = format!("http://{addr}");
+        #[cfg(any(windows, target_os = "android"))]
+        let owner_id = uuid::Uuid::new_v4().to_string();
+        let legal_doc = json!({"digest": "d".repeat(64), "revision": 2});
+        let access = Access::new("restore");
+        let original_ticket = access.ticket.clone();
+
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54334"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&original_ticket).unwrap(),
+        );
+        #[cfg(any(windows, target_os = "android"))]
+        let binding = {
+            let mut b = profiles::Binding::new(
+                profiles::Route {
+                    entry: entry.clone(),
+                    proxy: String::new(),
+                    headers: Default::default(),
+                },
+                &json!({}),
+            )
+            .unwrap();
+            b.owner = Some(owner_id.clone());
+            h.insert(
+                "x-daydream-context",
+                HeaderValue::from_str(&b.generation).unwrap(),
+            );
+            b
+        };
+
+        #[cfg(windows)]
+        let (mut dummy, auth_browser, close_rx) = {
+            let child = std::process::Command::new("cmd")
+                .args(["/C", "ping -n 10 127.0.0.1 >NUL"])
+                .spawn()
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let browser = Arc::new(SpawnedBrowser::from_child_with_close(&child, tx).unwrap());
+            (child, browser, rx)
+        };
+
+        let pending_cookie = format!("__Host-ddh-traveler-pending={}", "p".repeat(43));
+        let conn = Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: None,
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry: entry.clone(),
+            routing: String::new(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: Some(Pending {
+                #[cfg(any(windows, target_os = "android"))]
+                tool: None,
+                login: approval::Login {
+                    internal: true,
+                    tunnel: false,
+                    origin: "https://id.example.test".into(),
+                },
+                state: "s".repeat(43),
+                credential: pending_cookie.clone(),
+                expires: tokio::time::Instant::now() + Duration::from_secs(60),
+                channel: None,
+                #[cfg(windows)]
+                auth_browser: Some(auth_browser),
+            }),
+            staged: None,
+            tunnel: false,
+            session: None,
+            modes: vec!["internal".into(), "external".into()],
+            legal: legal_doc.clone(),
+            session_gen: next_session_gen(),
+            #[cfg(any(windows, target_os = "android"))]
+            verified_custody: None,
+            #[cfg(any(windows, target_os = "android"))]
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        };
+        let host = Arc::new(Local {
+            access: std::sync::Mutex::new(access),
+            port: 54334,
+            product: "traveler".into(),
+            connection: Mutex::new(Some(conn)),
+        });
+
+        // 1. Saved account + pending login -> cancelPending preserves Connection, clears pending, no boot rotation.
+        let Json(r1) = logout(
+            State(host.clone()),
+            h.clone(),
+            Some(Json(json!({"cancelPending": true}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["revoked"], true);
+        assert_eq!(r1["cancelled"], true);
+        assert!(r1.get("boot").is_none(), "cancelPending must not return boot: {r1}");
+        assert_eq!(host.access.lock().unwrap().ticket, original_ticket);
+        assert!(check(&host, &h).is_ok());
+        #[cfg(windows)]
+        {
+            assert!(
+                close_rx.try_recv().is_ok(),
+                "cancelPending must close pending auth browser"
+            );
+            let _ = dummy.kill();
+            let _ = dummy.wait();
+        }
+        {
+            let guard = host.connection.lock().await;
+            let c = guard.as_ref().expect("connection must stay intact");
+            assert_eq!(c.entry, entry);
+            assert_eq!(c.modes, vec!["internal".to_string(), "external".to_string()]);
+            assert_eq!(c.legal, legal_doc);
+            assert!(c.pending.is_none());
+            assert!(c.staged.is_none());
+            assert!(c.session.is_none());
+            #[cfg(any(windows, target_os = "android"))]
+            assert_eq!(c.binding.owner.as_deref(), Some(owner_id.as_str()));
+        }
+        assert_eq!(
+            revoked_cookies.lock().unwrap().as_slice(),
+            &[pending_cookie]
+        );
+
+        // 2. Staged login with cloud session -> clears staged & choices, revokes cloud session, keeps Connection & no boot.
+        revoked_cookies.lock().unwrap().clear();
+        let staged_cookie = format!("__Host-ddh-traveler-session={}", "q".repeat(43));
+        let op_id = uuid::Uuid::new_v4();
+        {
+            let mut staged_choices = choices::Choices::stage_handshake(
+                op_id,
+                "traveler",
+                staged_cookie.clone(),
+                login_policy::LoginPreset::Personal,
+                login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal),
+                std::collections::BTreeSet::new(),
+                1000,
+                60,
+            )
+            .unwrap();
+            assert_eq!(staged_choices.begin(), Some(op_id));
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().unwrap();
+            c.choices = staged_choices;
+            c.staged = Some(StagedLogin {
+                operation_id: op_id,
+                session: staged_cookie.clone(),
+                visit: None,
+                privacy: None,
+                #[cfg(any(windows, target_os = "android"))]
+                tool: None,
+                #[cfg(windows)]
+                auth_browser: None,
+            });
+        }
+        let Json(r2) = logout(
+            State(host.clone()),
+            h.clone(),
+            Some(Json(json!({"cancelPending": true}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["revoked"], true);
+        assert_eq!(r2["cancelled"], true);
+        assert!(r2.get("boot").is_none(), "staged cancelPending must not return boot: {r2}");
+        assert_eq!(host.access.lock().unwrap().ticket, original_ticket);
+        assert_eq!(
+            revoked_cookies.lock().unwrap().as_slice(),
+            &[staged_cookie]
+        );
+        {
+            let mut guard = host.connection.lock().await;
+            let c = guard.as_mut().expect("connection must stay intact after staged cancel");
+            assert!(c.staged.is_none());
+            assert!(c.pending.is_none());
+            assert!(c.session.is_none());
+            assert!(c.choices.handshake_state().is_none());
+            assert_eq!(c.choices.status(false)["pending"], false);
+            assert!(c.choices.begin().is_none());
+        }
+
+        // 3. Active signed-in session with cancelPending: true -> fail-closed full logout!
+        revoked_cookies.lock().unwrap().clear();
+        let live_cookie = format!("__Host-ddh-traveler-session={}", "z".repeat(43));
+        host.connection.lock().await.as_mut().unwrap().session = Some(live_cookie.clone());
+        let Json(r3) = logout(
+            State(host.clone()),
+            h.clone(),
+            Some(Json(json!({"cancelPending": true}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3["ok"], true);
+        assert!(
+            r3.get("cancelled").is_none(),
+            "active session must fall through to full logout: {r3}"
+        );
+        assert!(host.connection.lock().await.is_none());
+        assert_eq!(revoked_cookies.lock().unwrap().as_slice(), &[live_cookie]);
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            assert!(r3["boot"].as_str().is_some());
+            assert_ne!(host.access.lock().unwrap().ticket, original_ticket);
+            assert!(check(&host, &h).is_err());
+        }
+
         srv.abort();
     }
 }
