@@ -256,9 +256,15 @@ public final class NativeAppSecurityAndUiTest {
     private static void testBoundedShutdownDoesNotStall() {
         AtomicBoolean ranFast = new AtomicBoolean(false);
         assertTrue(
-                HotelActivity.awaitBoundedShutdown(() -> ranFast.set(true), 200L),
+                HotelActivity.awaitBoundedShutdown(() -> ranFast.set(true), () -> true, 200L),
                 "fast shutdown returns true");
         assertTrue(ranFast.get(), "fast shutdown ran");
+
+        AtomicBoolean ranStale = new AtomicBoolean(false);
+        assertTrue(
+                HotelActivity.awaitBoundedShutdown(() -> ranStale.set(true), () -> false, 200L),
+                "stale shutdown skips stop cleanly");
+        assertFalse(ranStale.get(), "stale shutdown does not clobber active owner");
 
         AtomicBoolean interrupted = new AtomicBoolean(false);
         long startNs = System.nanoTime();
@@ -268,7 +274,7 @@ public final class NativeAppSecurityAndUiTest {
             } catch (InterruptedException e) {
                 interrupted.set(true);
             }
-        }, 80L);
+        }, () -> true, 80L);
         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
         assertFalse(finished, "stalled shutdown times out cleanly");
         assertTrue(elapsedMs < 1_000L, "bounded shutdown returns promptly (" + elapsedMs + "ms)");

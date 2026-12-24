@@ -18,6 +18,7 @@ import android.net.Uri;
 import android.view.Gravity;
 import android.view.View;
 import android.webkit.*;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -36,6 +37,7 @@ public final class HotelActivity extends Activity {
     private static native String start(String root, String product, String receipt);
     private static native void stop();
     private WebView browser;
+    private FrameLayout browserHost;
     private LocationPermission location;
     boolean activeHotel(WebView page) {
         return owner == this && foreground && page == browser && !isFinishing() && !isDestroyed();
@@ -49,18 +51,40 @@ public final class HotelActivity extends Activity {
         if (location != null && code == LocationPermission.REQUEST) location.finishRequest();
     }
     static final long STOP_TIMEOUT_MS = 500L;
+    private static final java.util.concurrent.atomic.AtomicLong runtimeGeneration =
+        new java.util.concurrent.atomic.AtomicLong(0L);
 
     // Keep asset replacement, Keystore access and native runtime startup off
     // the UI thread. Serialize teardown with startup across Activity recreation.
     private static final java.util.concurrent.Executor kernel =
         java.util.concurrent.Executors.newSingleThreadExecutor();
 
-    static boolean awaitBoundedShutdown(Runnable stopAction, long timeoutMs) {
-        Thread stopper = new Thread(stopAction, "daydream-native-stop");
+    static boolean awaitBoundedShutdown(
+            Runnable stopAction,
+            java.util.function.BooleanSupplier shouldStillStop,
+            long timeoutMs) {
+        long budgetMs = Math.max(1L, timeoutMs);
+        long deadlineNs =
+            System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(budgetMs);
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        Thread stopper = new Thread(() -> {
+            started.countDown();
+            if (shouldStillStop == null || shouldStillStop.getAsBoolean()) {
+                stopAction.run();
+            }
+        }, "daydream-native-stop");
         stopper.setDaemon(true);
         stopper.start();
         try {
-            stopper.join(Math.max(1L, timeoutMs));
+            long remainNs = deadlineNs - System.nanoTime();
+            if (remainNs > 0L) {
+                started.await(remainNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+            }
+            long joinMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                Math.max(0L, deadlineNs - System.nanoTime()));
+            if (joinMs > 0L) {
+                stopper.join(joinMs);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -599,7 +623,11 @@ public final class HotelActivity extends Activity {
         if (activeNotice != null && !activeNotice.isComplete()) {
             activeNotice.refreshTheme(night);
         } else if (browser != null) {
-            browser.setBackgroundColor(DaydreamUi.canvas(night));
+            int bg = DaydreamUi.canvas(night);
+            if (browserHost != null) {
+                browserHost.setBackgroundColor(bg);
+            }
+            browser.setBackgroundColor(bg);
         } else {
             applySplashTheme(night);
         }
@@ -682,6 +710,7 @@ public final class HotelActivity extends Activity {
     private void openHotel(String receipt) {
         activeNotice = null;
         System.loadLibrary("daydream_native");
+        runtimeGeneration.incrementAndGet();
         owner = this;
         SystemVerification.install(this, foreground);
         showSplash();
@@ -759,8 +788,15 @@ public final class HotelActivity extends Activity {
                 return true;
             }
         });
-        DaydreamUi.applySafeInsetsPadding(browser, true);
-        setContentView(browser);
+        browserHost = new FrameLayout(this);
+        browserHost.setBackgroundColor(DaydreamUi.canvas(night));
+        browserHost.addView(
+            browser,
+            new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        DaydreamUi.applySafeInsetsPadding(browserHost, true);
+        setContentView(browserHost);
         DaydreamUi.applySystemBars(this, night);
         browser.loadUrl(url);
     }
@@ -776,10 +812,15 @@ public final class HotelActivity extends Activity {
         cancelPendingPrompts();
         CaptureConsent.release(this);
         if(owner==this) {
+            final long stoppingGen = runtimeGeneration.get();
             owner=null;
-            kernel.execute(() -> awaitBoundedShutdown(HotelActivity::stop, STOP_TIMEOUT_MS));
+            kernel.execute(() -> awaitBoundedShutdown(
+                HotelActivity::stop,
+                () -> owner == null && runtimeGeneration.get() == stoppingGen,
+                STOP_TIMEOUT_MS));
         }
         if(location!=null) location.cancel();
+        if(browserHost!=null){browserHost.removeAllViews();browserHost=null;}
         if(browser!=null){browser.stopLoading();browser.destroy();}
         super.onDestroy();
     }

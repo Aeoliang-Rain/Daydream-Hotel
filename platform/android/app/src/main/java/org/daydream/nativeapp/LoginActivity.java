@@ -116,6 +116,7 @@ public final class LoginActivity extends Activity {
                 return new WebResourceResponse("text/plain","utf-8",403,"Forbidden",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
             }
             @Override public void onPageFinished(WebView v,String url) {
+                if(url==null)return;
                 Uri finished = Uri.parse(url);
                 if(callback(finished,port) || callbackDone(finished,port))finish();
             }

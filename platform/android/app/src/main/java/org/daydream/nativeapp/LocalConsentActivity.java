@@ -7,6 +7,8 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -1221,6 +1223,16 @@ public final class LocalConsentActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(6);
         cb.setLayoutParams(lp);
+        GradientDrawable contentBg =
+                DaydreamUi.roundedBox(
+                        DaydreamUi.canvas(night),
+                        DaydreamUi.line(night),
+                        Math.max(1, dp(1)),
+                        dp(8));
+        GradientDrawable rippleMask = DaydreamUi.roundedBox(Color.WHITE, 0, 0, dp(8));
+        int rippleColor = danger ? DaydreamUi.dangerRipple(night) : DaydreamUi.ripple(night);
+        cb.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleColor), contentBg, rippleMask));
+        cb.setTag(contentBg);
         refreshOptionRowStyle(cb, danger);
         return cb;
     }
@@ -1263,13 +1275,12 @@ public final class LocalConsentActivity extends Activity {
             fill = DaydreamUi.canvas(night);
             stroke = DaydreamUi.line(night);
         }
-        cb.setBackground(
-                DaydreamUi.rippleRounded(
-                        fill,
-                        stroke,
-                        Math.max(1, dp(1)),
-                        dp(8),
-                        danger ? DaydreamUi.dangerRipple(night) : DaydreamUi.ripple(night)));
+        Object tag = cb.getTag();
+        if (tag instanceof GradientDrawable) {
+            GradientDrawable contentBg = (GradientDrawable) tag;
+            contentBg.setColor(fill);
+            contentBg.setStroke(Math.max(1, dp(1)), stroke);
+        }
         cb.setTypeface(checked ? DaydreamUi.sansSemibold() : DaydreamUi.sansRegular());
         cb.setAlpha(enabled ? 1f : 0.48f);
     }
