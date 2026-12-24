@@ -1622,7 +1622,7 @@ function inspect(file, source, policy) {
     ],
     [
       "apps/web/v2/art/fonts/fonts.css",
-      "d1857c20405927f8a9f915c6250ecb3b5a59ddac9bb409b0388ed982ea72bfe3",
+      "22359a27f9c6fa0e7aae3fd88339249082c7f020be5ab76f139d1daba5b3b251",
     ],
     [
       "apps/web/v2/art/daydream.css",
@@ -1630,7 +1630,7 @@ function inspect(file, source, policy) {
     ],
     [
       "apps/web/v2/art/fluent-v9.json",
-      "29cf01b686b8081b63b902e8809001297f5380d970cf942738b5870403bfd027",
+      "409ab12666f936bce58a5b72c2bea0ff29aee397ba4375f16eb9648e0ff6756f",
     ],
     [
       "apps/web/v2/art/daydream.json",

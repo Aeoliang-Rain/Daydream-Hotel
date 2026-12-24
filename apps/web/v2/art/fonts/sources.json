@@ -55,5 +55,25 @@
     "notice": "Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)",
     "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL",
     "weight": [100.0, 800.0]
+  },
+  {
+    "file": "NotoSerifSC-subset.woff2",
+    "derivedFrom": "NotoSerifSC-VF.ttf",
+    "bytes": 337036,
+    "sha256": "19727e4394349e501a5dd54fd485f1807368046a1e5cef19ae1f9da22ccb7429",
+    "name": "Noto Serif SC (UI Subset WOFF2)",
+    "notice": "(c) 2017-2024 Adobe (http://www.adobe.com/). Subset generated with fontTools pyftsubset for Daydream Hotel web UI headings and labels.",
+    "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://openfontlicense.org",
+    "weight": [200.0, 900.0]
+  },
+  {
+    "file": "JetBrainsMono-VF.woff2",
+    "derivedFrom": "JetBrainsMono-VF.ttf",
+    "bytes": 67464,
+    "sha256": "fabc0eb1c89a10dea5b76e6a9000a98cdb3177b76b6ea7e0b724d43474f9ffac",
+    "name": "JetBrains Mono (WOFF2)",
+    "notice": "Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono). Recompressed to WOFF2 with fontTools pyftsubset.",
+    "license": "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL",
+    "weight": [100.0, 800.0]
   }
 ]

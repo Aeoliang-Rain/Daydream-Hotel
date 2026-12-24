@@ -18,6 +18,16 @@ This Font Software is licensed under the SIL Open Font License, Version 1.1. Thi
 https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf
 48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda
 
+NotoSerifSC-subset.woff2 (derived from NotoSerifSC-VF.ttf via fontTools pyftsubset)
+(c) 2017-2024 Adobe (http://www.adobe.com/).
+This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://openfontlicense.org
+19727e4394349e501a5dd54fd485f1807368046a1e5cef19ae1f9da22ccb7429
+
+JetBrainsMono-VF.woff2 (derived from JetBrainsMono-VF.ttf via fontTools pyftsubset)
+Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL
+fabc0eb1c89a10dea5b76e6a9000a98cdb3177b76b6ea7e0b724d43474f9ffac
+
 JetBrainsMono-OFL.txt
 Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 

@@ -58,9 +58,9 @@ const notice = formatNotice(statement, product, version);
 type Prepared = Awaited<ReturnType<typeof prepareNotice>>;
 
 async function start() {
-  // Load the bundled CJK font asynchronously so React mount is never blocked on WAN.
+  // Warm the subset brand display font asynchronously without blocking React mount.
   if (typeof document.fonts?.load === "function") {
-    void document.fonts.load('400 16px "DDH Sans"', "白日梦酒店").catch(() => []);
+    void document.fonts.load('600 16px "DDH Serif"', "白日梦酒店").catch(() => []);
   }
   if (native) preferences = await post("preferences").catch(() => ({}));
   return prepareNotice(product, version, notice);
