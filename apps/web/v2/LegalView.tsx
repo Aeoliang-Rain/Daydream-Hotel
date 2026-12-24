@@ -1,7 +1,135 @@
-import { Button, Checkbox } from "@fluentui/react-components";
-import { useEffect, useState } from "react";
+import { Button, Checkbox, makeStyles, tokens } from "@fluentui/react-components";
+import { Fragment, type ReactNode, useEffect, useState } from "react";
 import { ManualCopy, copyText, snapshot } from "./LegalNotice";
 import { hostPlatform, rpc } from "./connection";
+
+const useStyles = makeStyles({
+  metaRow: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "6px",
+    color: tokens.colorNeutralForeground2,
+    fontSize: tokens.fontSizeBase300,
+    lineHeight: tokens.lineHeightBase300,
+  },
+  isoDate: {
+    whiteSpace: "nowrap",
+    fontVariantNumeric: "tabular-nums",
+  },
+  disclosure: {
+    borderRadius: tokens.borderRadiusLarge,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    paddingTop: "10px",
+    paddingBottom: "10px",
+    paddingLeft: "14px",
+    paddingRight: "14px",
+    backgroundColor: tokens.colorNeutralBackground1,
+  },
+  summary: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+    minHeight: "36px",
+    cursor: "pointer",
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+  },
+  doc: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "12px",
+    maxHeight: "48dvh",
+    overflowY: "auto",
+    padding: "12px 14px",
+    borderRadius: tokens.borderRadiusLarge,
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    lineHeight: tokens.lineHeightBase400,
+    color: tokens.colorNeutralForeground1,
+    overflowWrap: "anywhere",
+    whiteSpace: "normal",
+  },
+  h1: {
+    margin: 0,
+    fontSize: tokens.fontSizeBase500,
+    lineHeight: tokens.lineHeightBase500,
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+    paddingBottom: "8px",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: tokens.colorNeutralStroke2,
+  },
+  h2: {
+    marginTop: "6px",
+    marginBottom: 0,
+    fontSize: tokens.fontSizeBase400,
+    lineHeight: tokens.lineHeightBase400,
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+  },
+  h3: {
+    marginTop: "4px",
+    marginBottom: 0,
+    fontSize: tokens.fontSizeBase300,
+    lineHeight: tokens.lineHeightBase300,
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+  },
+  dl: {
+    display: "grid",
+    gridTemplateColumns: "minmax(112px, 176px) minmax(0, 1fr)",
+    rowGap: "8px",
+    columnGap: "14px",
+    margin: 0,
+    padding: "12px 14px",
+    borderRadius: tokens.borderRadiusLarge,
+    backgroundColor: tokens.colorNeutralBackground1,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    "@media (max-width: 480px)": {
+      gridTemplateColumns: "1fr",
+      rowGap: "4px",
+    },
+  },
+  dt: {
+    margin: 0,
+    color: tokens.colorNeutralForeground2,
+    fontWeight: tokens.fontWeightSemibold,
+    fontSize: tokens.fontSizeBase200,
+    lineHeight: tokens.lineHeightBase300,
+  },
+  dd: {
+    margin: 0,
+    color: tokens.colorNeutralForeground1,
+    fontSize: tokens.fontSizeBase300,
+    lineHeight: tokens.lineHeightBase400,
+    overflowWrap: "anywhere",
+    whiteSpace: "pre-line",
+  },
+  list: {
+    margin: 0,
+    paddingLeft: "20px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  },
+  para: {
+    margin: 0,
+    color: tokens.colorNeutralForeground1,
+    whiteSpace: "pre-line",
+  },
+  actionBtn: {
+    minHeight: "36px",
+    minWidth: "32px",
+  },
+  snapshotWrap: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "12px",
+    marginTop: "8px",
+  },
+});
 
 type Purpose = {
   code: string;
@@ -38,40 +166,215 @@ type Published = {
   history: Pick<Policy, "revision" | "date" | "digest">[];
 };
 
+type LegalBlock =
+  | { kind: "heading"; level: 1 | 2 | 3; text: string }
+  | { kind: "dl"; entries: Array<{ term: string; detail: string }> }
+  | { kind: "list"; items: string[] }
+  | { kind: "paragraph"; lines: string[] };
+
+const HEADING_RE = /^(#{1,3})\s+(.+)$/;
+const BULLET_RE = /^-\s+(.+)$/;
+const KV_RE = /^([^\s\u3000:：][^\u3000]{0,28})\u3000(.+)$/;
+const ISO_DATE_RE = /(\b\d{4}-\d{2}-\d{2}\b)/g;
+
+export function parseLegalDocument(raw: string): LegalBlock[] {
+  const blocks: LegalBlock[] = [];
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let active: LegalBlock | null = null;
+
+  const flush = () => {
+    if (active) {
+      blocks.push(active);
+      active = null;
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flush();
+      continue;
+    }
+    const headingMatch = HEADING_RE.exec(trimmed);
+    if (headingMatch) {
+      flush();
+      const level = Math.min(3, headingMatch[1]!.length) as 1 | 2 | 3;
+      blocks.push({ kind: "heading", level, text: headingMatch[2]!.trim() });
+      continue;
+    }
+    const bulletMatch = BULLET_RE.exec(trimmed);
+    if (bulletMatch) {
+      if (active?.kind !== "list") {
+        flush();
+        active = { kind: "list", items: [] };
+      }
+      active.items.push(bulletMatch[1]!.trim());
+      continue;
+    }
+    const kvMatch = KV_RE.exec(line);
+    if (kvMatch) {
+      if (active?.kind !== "dl") {
+        flush();
+        active = { kind: "dl", entries: [] };
+      }
+      active.entries.push({ term: kvMatch[1]!.trim(), detail: kvMatch[2]!.trim() });
+      continue;
+    }
+    if (active?.kind === "dl" && active.entries.length > 0) {
+      const last = active.entries[active.entries.length - 1]!;
+      last.detail = `${last.detail}\n${trimmed}`;
+      continue;
+    }
+    if (active?.kind !== "paragraph") {
+      flush();
+      active = { kind: "paragraph", lines: [] };
+    }
+    active.lines.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+function renderDates(text: string, dateClass: string, keyPrefix: string): ReactNode {
+  const parts = text.split(ISO_DATE_RE);
+  if (parts.length === 1) return text;
+  const seen = new Map<string, number>();
+  return parts.map((part) => {
+    const count = (seen.get(part) ?? 0) + 1;
+    seen.set(part, count);
+    return /^\d{4}-\d{2}-\d{2}$/.test(part) ? (
+      <time key={`${keyPrefix}-d-${part}-${count}`} className={dateClass} dateTime={part}>
+        {part}
+      </time>
+    ) : (
+      <Fragment key={`${keyPrefix}-s-${part}-${count}`}>{part}</Fragment>
+    );
+  });
+}
+
+function renderInline(text: string, dateClass: string, keyPrefix: string): ReactNode {
+  const seen = new Map<string, number>();
+  return text.split(/(\*\*[^*\n]+\*\*)/g).map((seg) => {
+    const count = (seen.get(seg) ?? 0) + 1;
+    seen.set(seg, count);
+    const segKey = `${keyPrefix}-${seg}-${count}`;
+    if (seg.startsWith("**") && seg.endsWith("**")) {
+      return (
+        <strong key={`b-${segKey}`}>
+          {renderDates(seg.slice(2, -2), dateClass, `b-${segKey}`)}
+        </strong>
+      );
+    }
+    return <span key={`t-${segKey}`}>{renderDates(seg, dateClass, `t-${segKey}`)}</span>;
+  });
+}
+
 export function TextSnapshot({ value, title }: { value: string; title: string }) {
+  const styles = useStyles();
   const [copied, set] = useState<boolean>();
+  const blocks = parseLegalDocument(value);
+  const blockCounts = new Map<string, number>();
+
   return (
-    <>
-      <article className="legal">
-        {value
-          .split(/(\*\*[^*\n]+\*\*)/g)
-          .map((s, i) =>
-            s.startsWith("**") && s.endsWith("**") ? (
-              <strong key={`${i}-${s}`}>{s.slice(2, -2)}</strong>
-            ) : (
-              s
-            ),
-          )}
-      </article>
-      {hostPlatform === "android" ? (
-        <Button
-          onClick={async (event) => {
-            try {
-              await copyText(value, event);
-              set(true);
-            } catch {
-              set(false);
+    <div className={styles.snapshotWrap}>
+      <article className={styles.doc} data-legal-structured="true">
+        {blocks.map((block) => {
+          const sig =
+            block.kind === "heading"
+              ? `h${block.level}:${block.text}`
+              : block.kind === "dl"
+                ? `dl:${block.entries.map((e) => e.term).join("|")}`
+                : block.kind === "list"
+                  ? `ul:${block.items[0] ?? ""}`
+                  : `p:${block.lines[0] ?? ""}`;
+          const occ = (blockCounts.get(sig) ?? 0) + 1;
+          blockCounts.set(sig, occ);
+          const key = `${sig}#${occ}`;
+          if (block.kind === "heading") {
+            if (block.level === 1) {
+              return (
+                <h4 key={key} className={styles.h1}>
+                  {renderInline(block.text, styles.isoDate, key)}
+                </h4>
+              );
             }
-          }}
-        >
-          复制全文
-        </Button>
-      ) : (
-        <Button onClick={() => snapshot(value, title)}>保存全文</Button>
-      )}
+            if (block.level === 2) {
+              return (
+                <h5 key={key} className={styles.h2}>
+                  {renderInline(block.text, styles.isoDate, key)}
+                </h5>
+              );
+            }
+            return (
+              <h6 key={key} className={styles.h3}>
+                {renderInline(block.text, styles.isoDate, key)}
+              </h6>
+            );
+          }
+          if (block.kind === "dl") {
+            const entryCounts = new Map<string, number>();
+            return (
+              <dl key={key} className={styles.dl}>
+                {block.entries.map((entry) => {
+                  const eOcc = (entryCounts.get(entry.term) ?? 0) + 1;
+                  entryCounts.set(entry.term, eOcc);
+                  const eKey = `${key}-e-${entry.term}-${eOcc}`;
+                  return (
+                    <Fragment key={eKey}>
+                      <dt className={styles.dt}>{entry.term}</dt>
+                      <dd className={styles.dd}>
+                        {renderInline(entry.detail, styles.isoDate, eKey)}
+                      </dd>
+                    </Fragment>
+                  );
+                })}
+              </dl>
+            );
+          }
+          if (block.kind === "list") {
+            const itemCounts = new Map<string, number>();
+            return (
+              <ul key={key} className={styles.list}>
+                {block.items.map((item) => {
+                  const iOcc = (itemCounts.get(item) ?? 0) + 1;
+                  itemCounts.set(item, iOcc);
+                  const iKey = `${key}-li-${item.slice(0, 24)}-${iOcc}`;
+                  return <li key={iKey}>{renderInline(item, styles.isoDate, iKey)}</li>;
+                })}
+              </ul>
+            );
+          }
+          return (
+            <p key={key} className={styles.para}>
+              {renderInline(block.lines.join("\n"), styles.isoDate, key)}
+            </p>
+          );
+        })}
+      </article>
+      <div className="row">
+        {hostPlatform === "android" ? (
+          <Button
+            className={styles.actionBtn}
+            onClick={async (event) => {
+              try {
+                await copyText(value, event);
+                set(true);
+              } catch {
+                set(false);
+              }
+            }}
+          >
+            复制全文
+          </Button>
+        ) : (
+          <Button className={styles.actionBtn} onClick={() => snapshot(value, title)}>
+            保存全文
+          </Button>
+        )}
+      </div>
       {copied && <output>全文已复制，请粘贴到本机文档保存。</output>}
       {copied === false && <ManualCopy text={value} />}
-    </>
+    </div>
   );
 }
 
@@ -81,43 +384,62 @@ export function PolicyView({
   review,
   busy = false,
 }: { policy: Policy; confirmed?: boolean; review?: (v: Receipt) => void; busy?: boolean }) {
+  const styles = useStyles();
   const [opened, read] = useState("");
   const dream = policy.scope !== "hotel";
   const label = dream ? "梦境" : "酒店";
   return (
     <div className="stack">
       <h3>{policy.name}</h3>
-      <div>
-        <bdi>{policy.operator}</bdi> · 第 {policy.revision} 版 · {policy.date} UTC 生效
+      <div className={styles.metaRow}>
+        <bdi>{policy.operator}</bdi>
+        <span>·</span>
+        <span>第 {policy.revision} 版</span>
+        <span>·</span>
+        <span>
+          <time className={styles.isoDate} dateTime={policy.date}>
+            {policy.date}
+          </time>{" "}
+          UTC 生效
+        </span>
       </div>
       <details
+        className={styles.disclosure}
         onToggle={(e) => {
           if (e.currentTarget.open) read(policy.digest);
         }}
       >
-        <summary>阅读隐私规则</summary>
+        <summary className={styles.summary}>阅读隐私规则</summary>
         <TextSnapshot value={policy.privacy} title={`${label}隐私规则.txt`} />
       </details>
-      <details>
-        <summary>阅读{label}使用协议</summary>
+      <details className={styles.disclosure}>
+        <summary className={styles.summary}>阅读{label}使用协议</summary>
         <TextSnapshot value={policy.terms} title={`${label}使用协议.txt`} />
       </details>
-      <details>
-        <summary>权利请求及版本信息</summary>
-        <p>{policy.rights}</p>
-        <p>
-          隐私联络　<bdi>{policy.contact}</bdi>
-        </p>
-        <p>未同意协议时，仍可联系上述渠道申请查阅、导出或处理已有资料。</p>
-        <p className="legal">
-          酒店编号　{policy.instance}
-          {"\n"}版本摘要　{policy.digest}
-        </p>
+      <details className={styles.disclosure}>
+        <summary className={styles.summary}>权利请求及版本信息</summary>
+        <div className={styles.snapshotWrap}>
+          <p className={styles.para}>{policy.rights}</p>
+          <p className={styles.para}>
+            未同意协议时，仍可联系以下渠道申请查阅、导出或处理已有资料。
+          </p>
+          <dl className={styles.dl}>
+            <dt className={styles.dt}>隐私联络</dt>
+            <dd className={styles.dd}>
+              <bdi>{policy.contact}</bdi>
+            </dd>
+            <dt className={styles.dt}>酒店编号</dt>
+            <dd className={styles.dd}>{policy.instance}</dd>
+            <dt className={styles.dt}>版本摘要</dt>
+            <dd className={styles.dd}>{policy.digest}</dd>
+          </dl>
+        </div>
       </details>
       {review && !confirmed && (
         <>
           <p>阅读隐私规则后，可单独接受协议。可选用途和设备权限由你另外选择。</p>
           <Button
+            className={styles.actionBtn}
             appearance="primary"
             disabled={busy || opened !== policy.digest}
             onClick={() =>
@@ -142,6 +464,7 @@ function SavedEditions({
   dream,
   digest,
 }: { page: Published; dream?: string; digest?: string }) {
+  const styles = useStyles();
   const [saved, view] = useState<Policy>();
   const [waiting, wait] = useState(false);
   const [error, say] = useState("");
@@ -168,32 +491,48 @@ function SavedEditions({
   const older = page.history.filter((item) => item.digest !== page.snapshot.digest);
   if (!older.length) return null;
   return (
-    <details>
-      <summary>查阅历史版本</summary>
-      <p>仅供查阅与保存。服务许可始终以现行版本为准。</p>
-      <div className="row">
-        {older.map((item) => (
-          <Button key={item.digest} disabled={waiting} onClick={() => void show(item.digest)}>
-            第 {item.revision} 版 · {item.date}
-          </Button>
-        ))}
+    <details className={styles.disclosure}>
+      <summary className={styles.summary}>查阅历史版本</summary>
+      <div className={styles.snapshotWrap}>
+        <p>仅供查阅与保存。服务许可始终以现行版本为准。</p>
+        <div className="row">
+          {older.map((item) => (
+            <Button
+              key={item.digest}
+              className={styles.actionBtn}
+              disabled={waiting}
+              onClick={() => void show(item.digest)}
+            >
+              第 {item.revision} 版 ·{" "}
+              <time className={styles.isoDate} dateTime={item.date}>
+                {item.date}
+              </time>
+            </Button>
+          ))}
+        </div>
+        {error && <output>{error}</output>}
+        {saved && (
+          <section className="stack" key={saved.digest}>
+            <h3>
+              第 {saved.revision} 版 · {saved.name}
+            </h3>
+            <p className={styles.metaRow}>
+              <span>{saved.operator}</span>
+              <span>·</span>
+              <time className={styles.isoDate} dateTime={saved.date}>
+                {saved.date}
+              </time>
+            </p>
+            <h4>历史隐私规则</h4>
+            <TextSnapshot value={saved.privacy} title={`${saved.privacyDigest}.md`} />
+            <h4>历史用户协议</h4>
+            <TextSnapshot value={saved.terms} title={`${saved.agreementDigest}.md`} />
+            <Button className={styles.actionBtn} onClick={() => view(undefined)}>
+              收起这一版
+            </Button>
+          </section>
+        )}
       </div>
-      {error && <output>{error}</output>}
-      {saved && (
-        <section className="stack" key={saved.digest}>
-          <h3>
-            第 {saved.revision} 版 · {saved.name}
-          </h3>
-          <p>
-            {saved.operator} · {saved.date}
-          </p>
-          <h4>历史隐私规则</h4>
-          <TextSnapshot value={saved.privacy} title={`${saved.privacyDigest}.md`} />
-          <h4>历史用户协议</h4>
-          <TextSnapshot value={saved.terms} title={`${saved.agreementDigest}.md`} />
-          <Button onClick={() => view(undefined)}>收起这一版</Button>
-        </section>
-      )}
     </details>
   );
 }
@@ -208,6 +547,7 @@ export function AgreementPanel({
   onReady?: (ready: boolean) => void;
   onWithdraw: () => void;
 }) {
+  const styles = useStyles();
   const [page, show] = useState<Published>();
   const [err, warn] = useState("");
   const [busy, wait] = useState(false);
@@ -233,7 +573,9 @@ export function AgreementPanel({
     return err ? (
       <div className="row">
         <output>{err}</output>
-        <Button onClick={() => again(retry + 1)}>重新读取</Button>
+        <Button className={styles.actionBtn} onClick={() => again(retry + 1)}>
+          重新读取
+        </Button>
       </div>
     ) : (
       <output>正在核对协议…</output>
@@ -298,23 +640,29 @@ export function AgreementPanel({
               {dream ? "并关闭当前梦境。" : "并退出本次登录。"}已保存内容需另行申请删除。
             </p>
             <div className="row">
-              <Button disabled={busy} onClick={() => toggle(false)}>
+              <Button className={styles.actionBtn} disabled={busy} onClick={() => toggle(false)}>
                 取消
               </Button>
-              <Button disabled={busy} onClick={() => void reply("legalWithdraw", {})}>
+              <Button
+                className={styles.actionBtn}
+                disabled={busy}
+                onClick={() => void reply("legalWithdraw", {})}
+              >
                 确认撤回
               </Button>
             </div>
           </div>
         ) : (
-          <Button disabled={busy} onClick={() => toggle(true)}>
+          <Button className={styles.actionBtn} disabled={busy} onClick={() => toggle(true)}>
             撤回{dream ? "梦境" : "酒店"}协议授权
           </Button>
         ))}
       {err && (
         <div className="row">
           <output>{err}</output>
-          <Button onClick={() => again(retry + 1)}>重新读取</Button>
+          <Button className={styles.actionBtn} onClick={() => again(retry + 1)}>
+            重新读取
+          </Button>
         </div>
       )}
     </section>

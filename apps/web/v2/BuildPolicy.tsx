@@ -1,8 +1,21 @@
-import { Button, Checkbox } from "@fluentui/react-components";
+import { Button, Checkbox, makeStyles } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import { type Build, type BuildSettings, developer } from "../../../platform/sdk/src/developer";
 import { useDecision } from "./Decision";
 import { rpc } from "./connection";
+
+const useStyles = makeStyles({
+  controls: {
+    "& .fui-Checkbox": {
+      minHeight: "36px",
+      alignItems: "center",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+  },
+});
 const api = developer(rpc);
 export function describeBuildPolicy(p: BuildSettings) {
   if (!p.allowRust)
@@ -97,6 +110,7 @@ export function BuilderHint() {
   );
 }
 export function BuildPolicy({ run }: { run: (fn: () => Promise<unknown>) => void }) {
+  const styles = useStyles();
   const [current, show] = useState<BuildSettings>();
   const [draft, set] = useState<BuildSettings>();
   const [busy, wait] = useState(false);
@@ -142,7 +156,7 @@ export function BuildPolicy({ run }: { run: (fn: () => Promise<unknown>) => void
     });
   }
   return (
-    <section className="stack" aria-label="梦境编译方式">
+    <section className={`panel stack ${styles.controls}`} aria-label="梦境编译方式">
       {dialog}
       <h2>梦境编译方式</h2>
       <p>

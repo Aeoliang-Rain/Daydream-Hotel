@@ -1,10 +1,33 @@
-import { Button, Field, Input, Select } from "@fluentui/react-components";
+import { Button, Field, Input, Select, makeStyles } from "@fluentui/react-components";
 import { useState } from "react";
 import type { VerificationRule } from "../../../platform/sdk/src/program";
 import { rpc } from "./connection";
 
+const useStyles = makeStyles({
+  controls: {
+    "& .fui-Input": {
+      minHeight: "36px",
+      maxWidth: "360px",
+    },
+    "& .fui-Input__input": {
+      minHeight: "32px",
+    },
+    "& .fui-Select": {
+      maxWidth: "360px",
+    },
+    "& .fui-Select__select": {
+      minHeight: "36px",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+  },
+});
+
 type Snapshot = { rule: VerificationRule; revision?: number };
 export function VaultPolicyPanel({ product }: { product: "traveler" | "studio" | "admin" }) {
+  const styles = useStyles();
   const local = product === "traveler";
   const readonly = product === "studio";
   const [busy, wait] = useState(false);
@@ -59,7 +82,7 @@ export function VaultPolicyPanel({ product }: { product: "traveler" | "studio" |
     }
   }
   return (
-    <section className="stack" aria-label="本机加密仓的加强保护区">
+    <section className={`stack ${styles.controls}`} aria-label="本机加密仓的加强保护区">
       <h3>本机加密仓 · 加强保护区</h3>
       <p>
         {local

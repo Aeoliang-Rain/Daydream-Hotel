@@ -1,4 +1,4 @@
-import { Button, Field, Input, Select, Switch } from "@fluentui/react-components";
+import { Button, Field, Input, Select, Switch, makeStyles } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import {
   type FunctionAccess,
@@ -13,6 +13,32 @@ import { useDecision } from "./Decision";
 import { rpc } from "./connection";
 export { useConnectorConsent } from "./ConnectorConsent";
 export { ConnectorSettings } from "./ConnectorSettings";
+
+const useStyles = makeStyles({
+  controls: {
+    "& .fui-Input": {
+      minHeight: "36px",
+      maxWidth: "360px",
+    },
+    "& .fui-Input__input": {
+      minHeight: "32px",
+    },
+    "& .fui-Select": {
+      maxWidth: "360px",
+    },
+    "& .fui-Select__select": {
+      minHeight: "36px",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+    "& .fui-Switch": {
+      minHeight: "36px",
+      alignItems: "center",
+    },
+  },
+});
 
 export function cloudActions(program: Program, source?: string) {
   const ui = source && program.layers[source];
@@ -141,6 +167,7 @@ export function FunctionConsent({
 
 const admin = functionAdministration(rpc);
 export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) => void }) {
+  const styles = useStyles();
   const [value, show] = useState<FunctionPolicy>();
   const [count, set] = useState("");
   const [mode, choose] = useState<FunctionPolicy["network"]>("off");
@@ -183,7 +210,7 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
     });
   }
   return (
-    <section className="stack" aria-label="酒店云函数管理">
+    <section className={`panel stack ${styles.controls}`} aria-label="酒店云函数管理">
       <h2>酒店云函数</h2>
       <p>默认关闭。停用会撤销旅者的已有授权，再次启用后须重新确认。</p>
       <div className="row">

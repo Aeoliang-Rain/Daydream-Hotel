@@ -1,4 +1,4 @@
-import { Button, Switch, Tab, TabList } from "@fluentui/react-components";
+import { Button, Switch, Tab, TabList, makeStyles, tokens } from "@fluentui/react-components";
 import { useCallback, useEffect, useId, useState } from "react";
 import {
   type Account,
@@ -23,6 +23,132 @@ import { History } from "./RecoveryPanel";
 import { StoragePanel } from "./StoragePanel";
 import { TransferPanel } from "./TransferPanel";
 import { rpc } from "./connection";
+
+const useStyles = makeStyles({
+  root: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "18px",
+    minWidth: 0,
+    "& .fui-Input": {
+      minHeight: "36px",
+      maxWidth: "360px",
+    },
+    "& .fui-Input__input": {
+      minHeight: "32px",
+    },
+    "& .fui-Select": {
+      maxWidth: "360px",
+    },
+    "& .fui-Select__select": {
+      minHeight: "36px",
+    },
+    "& [data-legal-grid] .fui-Input": {
+      maxWidth: "100%",
+    },
+    "& .transfer .fui-Input": {
+      maxWidth: "100%",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+    "& .fui-Tab": {
+      minHeight: "36px",
+    },
+    "& .fui-Checkbox": {
+      minHeight: "36px",
+      alignItems: "center",
+    },
+    "& .fui-Switch": {
+      minHeight: "36px",
+      alignItems: "center",
+    },
+    "& summary": {
+      minHeight: "36px",
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      cursor: "pointer",
+    },
+    "& label:has(> input[type='checkbox'])": {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      minHeight: "36px",
+      paddingTop: "2px",
+      paddingBottom: "2px",
+      paddingLeft: "4px",
+      paddingRight: "8px",
+      borderRadius: tokens.borderRadiusMedium,
+      cursor: "pointer",
+    },
+    "& input[type='checkbox']:not(.fui-Checkbox__input)": {
+      appearance: "none",
+      position: "relative",
+      width: "32px",
+      height: "32px",
+      minWidth: "32px",
+      minHeight: "32px",
+      margin: 0,
+      flexShrink: 0,
+      cursor: "pointer",
+      backgroundColor: "transparent",
+      border: "none",
+      display: "inline-grid",
+      placeItems: "center",
+    },
+    "& input[type='checkbox']:not(.fui-Checkbox__input)::before": {
+      content: '""',
+      width: "18px",
+      height: "18px",
+      borderRadius: tokens.borderRadiusSmall,
+      border: `1.5px solid ${tokens.colorNeutralStrokeAccessible}`,
+      backgroundColor: tokens.colorNeutralBackground1,
+      boxSizing: "border-box",
+    },
+    "& input[type='checkbox']:not(.fui-Checkbox__input):checked::before": {
+      border: `1.5px solid ${tokens.colorCompoundBrandBackground}`,
+      backgroundColor: tokens.colorCompoundBrandBackground,
+    },
+    "& input[type='checkbox']:not(.fui-Checkbox__input):focus-visible::before": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineColor: tokens.colorStrokeFocus2,
+      outlineOffset: "2px",
+    },
+    "& input[type='checkbox']:not(.fui-Checkbox__input):checked::after": {
+      content: '""',
+      position: "absolute",
+      width: "5px",
+      height: "9px",
+      borderRightWidth: "2px",
+      borderRightStyle: "solid",
+      borderRightColor: tokens.colorNeutralForegroundOnBrand,
+      borderBottomWidth: "2px",
+      borderBottomStyle: "solid",
+      borderBottomColor: tokens.colorNeutralForegroundOnBrand,
+      transform: "translateY(-1px) rotate(45deg)",
+    },
+  },
+  card: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "14px",
+    padding: "16px",
+    borderRadius: tokens.borderRadiusXLarge,
+    backgroundColor: tokens.colorNeutralBackground1,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    minWidth: 0,
+  },
+  embeddedPanel: {
+    "& > .panel": {
+      border: "none",
+      padding: 0,
+      borderRadius: tokens.borderRadiusNone,
+    },
+  },
+});
 
 type Run = (fn: () => Promise<unknown>) => void;
 const api = client(rpc);
@@ -106,6 +232,7 @@ const sections: ReadonlyArray<{ id: AdminSection; label: string }> = [
 ];
 
 export function AdminView({ run, account }: { run: Run; account: Account }) {
+  const styles = useStyles();
   const [section, setSection] = useState<AdminSection>("catalog");
   const [apps, list] = useState<Listing[]>([]);
   const [usage, report] = useState<{ traveler: string; dream: string; bytes: number }[]>([]);
@@ -135,7 +262,7 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
   }, [section, storageLoaded, run, refreshCatalog, refreshStorage]);
 
   return (
-    <div className="stack">
+    <div className={styles.root} data-admin-root="true">
       <TabList
         aria-label="酒店管理分组"
         selectedValue={section}
@@ -160,24 +287,44 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
       >
         {section === "catalog" && (
           <>
-            <ProtocolPanel run={run} refresh={refreshCatalog} />
-            <EditionPolicy apps={apps} run={run} refresh={refreshCatalog} />
-            <h2>精选梦境</h2>
-            {!apps.length && <p>暂无已上架的梦境。</p>}
-            {apps.map((x) => (
-              <Switch
-                key={x.id}
-                checked={x.recommended}
-                label={x.title}
-                onChange={(_, v) =>
-                  run(async () => {
-                    await rpc("recommend", { dream: x.id, enabled: v.checked });
-                    await refreshCatalog();
-                  })
-                }
-              />
-            ))}
-            <Reports admin run={run} />
+            <div className={styles.card} data-overview-card="protocol">
+              <ProtocolPanel run={run} refresh={refreshCatalog} />
+            </div>
+            <div className={styles.card} data-overview-card="edition">
+              <EditionPolicy apps={apps} run={run} refresh={refreshCatalog} />
+            </div>
+            <section
+              className={styles.card}
+              data-overview-card="featured"
+              aria-labelledby="featured-dreams-title"
+            >
+              <h2 id="featured-dreams-title">精选梦境</h2>
+              {!apps.length && <p>暂无已上架的梦境。</p>}
+              {apps.map((x) => (
+                <Switch
+                  key={x.id}
+                  checked={x.recommended}
+                  label={x.title}
+                  onChange={(_, v) =>
+                    run(async () => {
+                      await rpc("recommend", { dream: x.id, enabled: v.checked });
+                      await refreshCatalog();
+                    })
+                  }
+                />
+              ))}
+            </section>
+            <section
+              className={styles.card}
+              data-overview-card="reports"
+              aria-labelledby="admin-reports-title"
+            >
+              <h2 id="admin-reports-title">大厅举报与申诉</h2>
+              <p>查看并处理旅者提交的梦境举报、评价举报与造梦者申诉。</p>
+              <div className={styles.embeddedPanel}>
+                <Reports admin run={run} />
+              </div>
+            </section>
           </>
         )}
         {section === "policy" && (
@@ -186,7 +333,9 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
             <OfflinePolicy run={run} />
             <LegalEditor />
             <LegalRights admin />
-            <DeviceRecovery key={account.id} account={account} />
+            <div className={styles.card}>
+              <DeviceRecovery key={account.id} account={account} />
+            </div>
           </>
         )}
         {section === "sdk" && (
@@ -198,7 +347,9 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
               onLoaded={setSharedPolicy}
             />
             <FunctionSettings run={run} />
-            <ConnectorSettings payer="instance" />
+            <div className={styles.card}>
+              <ConnectorSettings payer="instance" />
+            </div>
             <ForgePanel run={run} />
             <BuildPolicy run={run} />
           </>
@@ -206,20 +357,22 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
         {section === "storage" && (
           <>
             <StoragePanel policy={sharedPolicy} onPolicy={setSharedPolicy} />
-            <div className="row">
-              <h3>记录历史</h3>
-              <Button onClick={() => run(refreshStorage)}>刷新记录历史</Button>
-            </div>
-            <p>梦境记录逻辑字节数，含历史版本，未扣除重复数据。</p>
-            {usage.map((u) => (
-              <div key={u.traveler + u.dream} className="panel">
-                旅者 {u.traveler}
-                <br />
-                梦境 {u.dream}
-                <br />
-                {Number(u.bytes).toLocaleString()} B
+            <section className={styles.card} aria-labelledby="admin-record-history">
+              <div className="row">
+                <h3 id="admin-record-history">记录历史</h3>
+                <Button onClick={() => run(refreshStorage)}>刷新记录历史</Button>
               </div>
-            ))}
+              <p>梦境记录逻辑字节数，含历史版本，未扣除重复数据。</p>
+              {usage.map((u) => (
+                <div key={u.traveler + u.dream} className="panel">
+                  旅者 {u.traveler}
+                  <br />
+                  梦境 {u.dream}
+                  <br />
+                  {Number(u.bytes).toLocaleString("zh-CN")} B
+                </div>
+              ))}
+            </section>
           </>
         )}
         {section === "recovery" && (

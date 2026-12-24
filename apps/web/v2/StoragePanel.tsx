@@ -1,9 +1,135 @@
-import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
+import {
+  Button,
+  Field,
+  Input,
+  Select,
+  Spinner,
+  makeStyles,
+  tokens,
+} from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
 import type { Entity, Settings } from "../../../platform/sdk/src/policy";
 import { useDecision } from "./Decision";
 import { bytes } from "./byteSize";
 import { rpc } from "./connection";
+
+const useStyles = makeStyles({
+  root: {
+    "& .fui-Input": {
+      minHeight: "36px",
+      maxWidth: "360px",
+    },
+    "& .fui-Input__input": {
+      minHeight: "32px",
+    },
+    "& .fui-Select": {
+      maxWidth: "360px",
+    },
+    "& .fui-Select__select": {
+      minHeight: "36px",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+    "& summary": {
+      minHeight: "36px",
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      cursor: "pointer",
+    },
+  },
+  capacityCard: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+    padding: "14px 16px",
+    borderRadius: tokens.borderRadiusLarge,
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+  },
+  capacityHeader: {
+    display: "flex",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+    gap: "12px",
+    flexWrap: "wrap",
+  },
+  capacityBarSvg: {
+    width: "100%",
+    height: "12px",
+    display: "block",
+    borderRadius: tokens.borderRadiusCircular,
+    overflow: "hidden",
+    backgroundColor: tokens.colorNeutralBackground4,
+  },
+  segUsed: {
+    fill: tokens.colorBrandBackground,
+  },
+  segUsedWarn: {
+    fill: tokens.colorStatusWarningBackground3,
+  },
+  segUsedDanger: {
+    fill: tokens.colorStatusDangerBackground3,
+  },
+  segReserved: {
+    fill: tokens.colorPaletteMarigoldBackground3,
+  },
+  segReserve: {
+    fill: tokens.colorNeutralStroke1,
+  },
+  segWritable: {
+    fill: tokens.colorNeutralBackground4,
+  },
+  legend: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "10px 16px",
+    fontSize: tokens.fontSizeBase200,
+    color: tokens.colorNeutralForeground2,
+  },
+  legendItem: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+  },
+  swatch: {
+    width: "10px",
+    height: "10px",
+    borderRadius: tokens.borderRadiusCircular,
+    display: "inline-block",
+    flexShrink: 0,
+  },
+  swatchUsed: {
+    backgroundColor: tokens.colorBrandBackground,
+  },
+  swatchUsedWarn: {
+    backgroundColor: tokens.colorStatusWarningBackground3,
+  },
+  swatchUsedDanger: {
+    backgroundColor: tokens.colorStatusDangerBackground3,
+  },
+  swatchReserved: {
+    backgroundColor: tokens.colorPaletteMarigoldBackground3,
+  },
+  swatchReserve: {
+    backgroundColor: tokens.colorNeutralStroke1,
+  },
+  swatchWritable: {
+    backgroundColor: tokens.colorNeutralBackground4,
+    border: `1px solid ${tokens.colorNeutralStroke1}`,
+  },
+});
+
+const roleLabels: Record<string, string> = {
+  owner: "当前所有者",
+  uploader: "上传者",
+  recipient: "关联使用者",
+  any: "任一关系",
+};
+
+const formatDateTime = (d: Date) => d.toLocaleString("zh-CN", { hour12: false });
 
 type Group = {
   room: string | null;
@@ -140,6 +266,7 @@ export function StoragePanel({
   policy,
   onPolicy,
 }: { policy?: Settings; onPolicy?: (p: Settings) => void } = {}) {
+  const styles = useStyles();
   const [view, set] = useState<Usage | null>(null);
   const [data, settings] = useState<Settings | undefined>(policy);
   const policyRef = useRef<Settings | undefined>(policy);
@@ -210,8 +337,18 @@ export function StoragePanel({
   }, [filter, onPolicy]);
   const people = data?.people ?? [];
   const dreams = data?.dreams ?? [];
+  const activeAdvancedFilters: string[] = [];
+  if (filter.state !== noFilter.state)
+    activeAdvancedFilters.push(states[filter.state] ?? filter.state);
+  if (filter.role !== noFilter.role)
+    activeAdvancedFilters.push(roleLabels[filter.role] ?? filter.role);
+  if (filter.room) activeAdvancedFilters.push(`会话 ${filter.room}`);
+  if (filter.from || filter.to)
+    activeAdvancedFilters.push(`${filter.from || "不限"} 至 ${filter.to || "不限"}`);
+  if (filter.min || filter.max)
+    activeAdvancedFilters.push(`${filter.min || "0"}–${filter.max || "不限"} B`);
   return (
-    <section className="stack" aria-label="系统存储">
+    <section className={`stack ${styles.root}`} aria-label="系统存储">
       <div className="row">
         <h2>系统存储</h2>
         <Button onClick={() => change({ ...filter })}>刷新用量</Button>
@@ -280,7 +417,8 @@ export function StoragePanel({
       </div>
       <details>
         <summary>
-          按聊天、时间、大小和归属筛选 · {states[filter.state]} {filter.room && ` · ${filter.room}`}
+          按聊天、时间、大小和归属筛选
+          {activeAdvancedFilters.length > 0 ? ` · ${activeAdvancedFilters.join(" · ")}` : ""}
         </summary>
         <div className="row">
           <Field label="会话编号">
@@ -362,7 +500,7 @@ export function StoragePanel({
           <div className="cards">
             {(
               [
-                ["筛选文件", view.files.toLocaleString()],
+                ["筛选文件", view.files.toLocaleString("zh-CN")],
                 ["逻辑大小", bytes(view.logical)],
                 ["原件去重后", bytes(view.physical)],
                 ["基础缩略图", bytes(view.thumbnails)],
@@ -545,7 +683,7 @@ function Cleanup({
               {plan.protected.map((x) => (
                 <p key={x.file}>
                   附件 {x.file.slice(0, 8)} · {bytes(x.bytes)} · {x.locked ? "锁定" : "自动"} ·{" "}
-                  {new Date(x.captured).toLocaleString()} · 恢复点 {x.point}
+                  {formatDateTime(new Date(x.captured))} · 恢复点 {x.point}
                 </p>
               ))}
             </>
@@ -565,7 +703,7 @@ function Cleanup({
           <summary>最近清理记录</summary>
           {report.recent.map((e, i) => (
             <p key={e.at + e.batch + String(i)}>
-              {new Date(e.at).toLocaleString()} ·{" "}
+              {formatDateTime(new Date(e.at))} ·{" "}
               {e.action === "cleanStorage"
                 ? "提交清理"
                 : e.action === "removedChunk"
@@ -687,6 +825,7 @@ function Limits({
 }
 
 function Capacity({ view }: { view: Usage }) {
+  const styles = useStyles();
   const {
     free,
     total,
@@ -696,15 +835,112 @@ function Capacity({ view }: { view: Usage }) {
   } = view;
   const date = new Date(view.sampled * 1000);
   if (free === null || total === null || reserve === null || warning === null)
-    return <small>采样于 {date.toLocaleString()}。容量未知时不依据使用量推算可用空间。</small>;
+    return <small>采样于 {formatDateTime(date)}。容量未知时不依据使用量推算可用空间。</small>;
+  const used = Math.max(0, total - free);
+  const inFlight = Math.max(0, Math.min(reserved, free));
+  const protectedReserve = Math.max(0, Math.min(reserve, Math.max(0, free - inFlight)));
   const writable = free - reserve - reserved;
+  const writableShown = Math.max(0, writable);
+  const safeTotal = Math.max(1, total);
+  const scale = 1000;
+  const usedW = Math.min(scale, Math.round((used / safeTotal) * scale));
+  const inFlightW = Math.min(scale - usedW, Math.round((inFlight / safeTotal) * scale));
+  const reserveW = Math.min(
+    scale - usedW - inFlightW,
+    Math.round((protectedReserve / safeTotal) * scale),
+  );
+  const writableW = Math.max(0, scale - usedW - inFlightW - reserveW);
+  const usedPct = total > 0 ? ((used / safeTotal) * 100).toFixed(1) : "0.0";
+  const isDanger = writable <= 0;
+  const isWarning = !isDanger && free - reserved <= warning;
+  const usedSegClass = isDanger
+    ? styles.segUsedDanger
+    : isWarning
+      ? styles.segUsedWarn
+      : styles.segUsed;
+  const usedSwatchClass = isDanger
+    ? styles.swatchUsedDanger
+    : isWarning
+      ? styles.swatchUsedWarn
+      : styles.swatchUsed;
+
   return (
-    <div className="stack">
-      <small>
-        采样于 {date.toLocaleString()} · 卷容量 {bytes(total)} · 已用{" "}
-        {bytes(Math.max(0, total - free))} · 预警线 {bytes(warning)} · 扣除预留和在途后可写{" "}
-        {bytes(Math.max(0, writable))}
-      </small>
+    <div className={styles.capacityCard} data-storage-capacity="true">
+      <div className={styles.capacityHeader}>
+        <strong>
+          卷容量 {bytes(total)} · 已用 {usedPct}%
+        </strong>
+        <small>采样于 {formatDateTime(date)}</small>
+      </div>
+      <svg
+        className={styles.capacityBarSvg}
+        viewBox="0 0 1000 12"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`存储容量分布：已用 ${bytes(used)}（${usedPct}%），在途预留 ${bytes(inFlight)}，保护预留 ${bytes(protectedReserve)}，可写 ${bytes(writableShown)}`}
+      >
+        {usedW > 0 && (
+          <rect
+            data-segment="used"
+            x={0}
+            y={0}
+            width={usedW}
+            height={12}
+            className={usedSegClass}
+          />
+        )}
+        {inFlightW > 0 && (
+          <rect
+            data-segment="reserved"
+            x={usedW}
+            y={0}
+            width={inFlightW}
+            height={12}
+            className={styles.segReserved}
+          />
+        )}
+        {reserveW > 0 && (
+          <rect
+            data-segment="reserve"
+            x={usedW + inFlightW}
+            y={0}
+            width={reserveW}
+            height={12}
+            className={styles.segReserve}
+          />
+        )}
+        {writableW > 0 && (
+          <rect
+            data-segment="writable"
+            x={usedW + inFlightW + reserveW}
+            y={0}
+            width={writableW}
+            height={12}
+            className={styles.segWritable}
+          />
+        )}
+      </svg>
+      <div className={styles.legend}>
+        <span className={styles.legendItem}>
+          <span className={`${styles.swatch} ${usedSwatchClass}`} aria-hidden />
+          已用 {bytes(used)}
+        </span>
+        {inFlight > 0 && (
+          <span className={styles.legendItem}>
+            <span className={`${styles.swatch} ${styles.swatchReserved}`} aria-hidden />
+            在途预留 {bytes(inFlight)}
+          </span>
+        )}
+        <span className={styles.legendItem}>
+          <span className={`${styles.swatch} ${styles.swatchReserve}`} aria-hidden />
+          保护预留 {bytes(protectedReserve)}
+        </span>
+        <span className={styles.legendItem}>
+          <span className={`${styles.swatch} ${styles.swatchWritable}`} aria-hidden />
+          可写 {bytes(writableShown)}
+        </span>
+        <span className={styles.legendItem}>预警线 {bytes(warning)}</span>
+      </div>
       {writable <= 0 ? (
         <p role="alert">
           可写空间不足。请清理可回收内容或扩容。需增加至少 {bytes(1 - writable)} 才能超过保护线。
@@ -816,7 +1052,7 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
         {!m.trend.length && <p>暂无采样。</p>}
         {m.trend.map((p) => (
           <p key={p.at}>
-            {new Date(p.at).toLocaleString()} · {phases[p.pressure]} · 剩余{" "}
+            {formatDateTime(new Date(p.at))} · {phases[p.pressure]} · 剩余{" "}
             {p.free == null ? "未知" : bytes(p.free)} · 计费 {bytes(p.logical)} · 数据库{" "}
             {bytes(p.database)}
           </p>
@@ -826,7 +1062,7 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
         <summary>最近的存储操作 · 最多 30 条</summary>
         {m.recent.map((e, i) => (
           <div key={e.at + String(i)} className="panel">
-            <strong>{actions[e.action] || e.action}</strong> · {new Date(e.at).toLocaleString()} ·{" "}
+            <strong>{actions[e.action] || e.action}</strong> · {formatDateTime(new Date(e.at))} ·{" "}
             {e.actor || "系统"}
             <p>
               {e.detail.point && typeof e.detail.point === "string" ? e.detail.point : null}

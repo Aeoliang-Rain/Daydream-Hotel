@@ -1,8 +1,36 @@
-import { Button, Field, Input, ProgressBar, Select } from "@fluentui/react-components";
+import { Button, Field, Input, ProgressBar, Select, makeStyles } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import { bytes } from "./byteSize";
 import { post, windowsClient } from "./connection";
 import "./transfer.css";
+
+const useStyles = makeStyles({
+  controls: {
+    "& .fui-Input": {
+      minHeight: "36px",
+    },
+    "& .fui-Input__input": {
+      minHeight: "32px",
+    },
+    "& .fui-Select": {
+      maxWidth: "360px",
+    },
+    "& .fui-Select__select": {
+      minHeight: "36px",
+    },
+    "& .fui-Button": {
+      minHeight: "36px",
+      minWidth: "32px",
+    },
+    "& summary": {
+      minHeight: "36px",
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      cursor: "pointer",
+    },
+  },
+});
 
 type Snapshot = {
   package: string;
@@ -102,17 +130,18 @@ function Coverage({ item }: { item: Snapshot }) {
   );
 }
 export function TransferPanel({ offline = false }: { offline?: boolean }) {
+  const styles = useStyles();
   const [opened, setOpened] = useState(false);
   if (!windowsClient)
     return (
-      <section aria-label="异机备份与接管">
+      <section className={`panel stack ${styles.controls}`} aria-label="异机备份与接管">
         <h2>异机备份与接管</h2>
         <p>当前平台不支持此功能。请使用 Windows 版白日梦酒店后台。</p>
       </section>
     );
   return (
     <details
-      className="transfer"
+      className={`transfer ${styles.controls}`}
       onToggle={(e) => {
         if (e.currentTarget.open) setOpened(true);
       }}
