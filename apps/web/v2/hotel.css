@@ -1,3 +1,8 @@
+[data-ddh] {
+  --ddh-family-body: var(--fontFamilyBase);
+  --ddh-family-display: "DDH Serif", var(--fontFamilyBase), serif;
+  --ddh-family-mono: var(--fontFamilyMonospace);
+}
 * {
   box-sizing: border-box;
 }
