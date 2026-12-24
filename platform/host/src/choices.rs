@@ -749,6 +749,13 @@ pub(super) fn private(summary: &str) -> i32 {
         0
     }
 }
+fn short_user_id(raw_user: &str) -> String {
+    if uuid::Uuid::parse_str(raw_user).is_ok() {
+        raw_user.chars().take(8).collect()
+    } else {
+        raw_user.to_owned()
+    }
+}
 fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> String {
     // Never render untrusted multiline strings as part of a system prompt.
     let label = |v: &str| {
@@ -766,7 +773,14 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
     let name = label(reply["name"].as_str().unwrap_or_default());
-    let user = label(reply["id"].as_str().unwrap_or_default());
+    let raw_user = label(reply["id"].as_str().unwrap_or_default());
+    let user = short_user_id(&raw_user);
+    let traveler_line = match (name.is_empty(), user.is_empty()) {
+        (false, false) => format!("旅者 {name} · {user}"),
+        (false, true) => format!("旅者 {name}"),
+        (true, false) => format!("旅者 {user}"),
+        (true, true) => "旅者".into(),
+    };
     let preset = preset_label(c.choices.staged_preset());
     #[cfg(any(windows, target_os = "android"))]
     let tool = c
@@ -780,7 +794,7 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
         .map(|name| format!("含另行授权的{name}。请核对编号。"))
         .unwrap_or_else(|| "不包含 AI。".into());
     format!(
-        "{product} · {origin}\n旅者 {name} · {user}\n登录预设：{preset}（个人/临时/无痕/脚本/自定义）\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
+        "{product} · {origin}\n{traveler_line}\n登录预设：{preset}（个人/临时/无痕/脚本/自定义）\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
     )
 }
 
@@ -1138,6 +1152,8 @@ pub(super) fn render_callback_done_html() -> String {
 <meta name=\"referrer\" content=\"no-referrer\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
+<meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
+<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
 <title>认证已完成 · 白日梦酒店</title>\
 <style>\
 :root{{color-scheme:light dark;\
@@ -1353,6 +1369,8 @@ mod isolated_modal {
 <meta name=\"referrer\" content=\"strict-origin\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
+<meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
+<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
 <title>白日梦酒店</title>\
 <style>{MODAL_CSS}main.done-card{{width:min(420px,100%);text-align:center;align-items:center;padding:28px 24px;}}p.done-msg{{margin:0;font-size:15px;font-weight:600;color:var(--ddh-text);}}</style>\
 </head><body><main class=\"card done-card\">{BRAND_EMBLEM_SVG}<p class=\"done-msg\">{}</p>\
@@ -1454,6 +1472,8 @@ mod isolated_modal {
 <meta name=\"referrer\" content=\"strict-origin\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
+<meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
+<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
 <title>{product_name} · 本次登录的本机权限确认</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
@@ -1864,6 +1884,8 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
 <meta name=\"referrer\" content=\"strict-origin\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta name=\"color-scheme\" content=\"light dark\">\
+<meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
+<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
 <title>{product_name} · 独立本机权限与隐私管理</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
@@ -2010,12 +2032,12 @@ Connection: close\r\n\r\n"
         crate::create_private_temp_dir(&profile).map_err(|_| ())?;
         let mut child = std::process::Command::new(edge)
             .args([
-                "--inprivate",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
+                "--disable-background-mode",
                 "--window-size=760,780",
             ])
             .args(crate::EDGE_UI_ARGS)
@@ -2092,7 +2114,12 @@ Connection: close\r\n\r\n"
         }
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&profile);
+        for _ in 0..8 {
+            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
         Ok(outcome)
     }
 
@@ -2119,12 +2146,12 @@ Connection: close\r\n\r\n"
         crate::create_private_temp_dir(&profile).map_err(|_| ())?;
         let mut child = std::process::Command::new(edge)
             .args([
-                "--inprivate",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
+                "--disable-background-mode",
                 "--window-size=760,740",
             ])
             .args(crate::EDGE_UI_ARGS)
@@ -2201,7 +2228,12 @@ Connection: close\r\n\r\n"
         }
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&profile);
+        for _ in 0..8 {
+            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
         Ok(outcome)
     }
 }
@@ -4046,12 +4078,59 @@ mod tests {
             assert!(manage_html.contains("class=\"actions footer\""));
         }
 
-        // 4. Callback done page has exact branded title, SVG emblem, and Day/Night Fluent 2 tokens.
+        // 4. Callback done page has exact branded title, SVG emblem, theme-color, and Day/Night Fluent 2 tokens.
         let done_html = render_callback_done_html();
         assert!(done_html.contains("<title>认证已完成 · 白日梦酒店</title>"));
         assert!(done_html.contains("认证已完成，您可以安全关闭此标签页"));
         assert!(done_html.contains("<svg class=\"emblem\""));
         assert!(done_html.contains("prefers-color-scheme:dark"));
         assert!(done_html.contains("forced-colors:active"));
+        assert!(done_html.contains("name=\"theme-color\" content=\"#eaf0fb\""));
+        assert!(done_html.contains("name=\"theme-color\" content=\"#191e3c\""));
+    }
+
+    #[test]
+    fn r2_shortens_uuid_in_summary_and_emits_theme_color_meta_in_modals() {
+        assert_eq!(
+            short_user_id("bcd544a3-a312-4ef9-b421-202b34fb29b2"),
+            "bcd544a3"
+        );
+        assert_eq!(short_user_id("traveler-1"), "traveler-1");
+        assert_eq!(short_user_id(""), "");
+
+        let base = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+        let login_html = isolated_modal::render_html(
+            &LocalLoginRequest {
+                summary: "白日梦酒店 · https://hotel.example\n旅者 云海 · bcd544a3".into(),
+                product: "traveler".into(),
+                preset: base.preset,
+                retention: base.retention,
+                cloud_allowed: BTreeSet::new(),
+                local_allowed: base.local_allowed,
+            },
+            "/_ddh/local-confirm/tok",
+            "csrf-t",
+            "nonce-t",
+        );
+        let manage_html = isolated_modal::render_manage_html(
+            &LocalManageRequest {
+                summary: "白日梦酒店 · 独立本机权限与隐私管理".into(),
+                preset: LoginPreset::Personal,
+                active_local: BTreeSet::new(),
+                local_preferences: Vec::new(),
+                focus_object: None,
+            },
+            "/_ddh/local-manage/tok",
+            "csrf-m",
+            "nonce-m",
+        );
+        for html in [&login_html, &manage_html] {
+            assert!(html.contains(
+                "<meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">"
+            ));
+            assert!(html.contains(
+                "<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">"
+            ));
+        }
     }
 }

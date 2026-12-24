@@ -1259,6 +1259,7 @@ fn open_profile(
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
+        "--window-size=960,820",
     ])
     .args(EDGE_UI_ARGS)
     .arg(format!("--user-data-dir={}", profile.display()));
