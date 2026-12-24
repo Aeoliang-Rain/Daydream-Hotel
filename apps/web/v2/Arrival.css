@@ -32,6 +32,7 @@
     opacity: 1;
   }
 }
+/* biome-ignore lint/correctness/noUnknownMediaFeatureName: CSS Media Queries Level 5 reduced-transparency */
 @media (prefers-reduced-transparency: reduce), (prefers-reduced-motion: reduce) {
   .sky .arrival .entry {
     backdrop-filter: none;
