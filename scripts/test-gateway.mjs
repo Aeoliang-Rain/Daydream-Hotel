@@ -57,6 +57,16 @@ async function upstream(log) {
       res.end("// worker");
       return;
     }
+    if (
+      req.url?.startsWith("/auth/v1/_app/") ||
+      req.url?.startsWith("/auth/v1/assets/") ||
+      req.url?.startsWith("/auth/v1/theme/") ||
+      req.url?.startsWith("/auth/v1/oidc/authorize?probe=burst")
+    ) {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      res.end("// ok");
+      return;
+    }
     res.writeHead(403, {
       "content-type": "application/json",
       "x-content-type-options": "nosniff",
@@ -427,6 +437,55 @@ ${site}
       assert.equal(authWorker.status, 200);
       assert.equal(authWorker.headers["content-security-policy"], undefined);
       assert.equal(authWorker.headers["referrer-policy"], "strict-origin-when-cross-origin");
+      // Rauthy cold load bursts 39+ static assets across /_app/, /assets/, /theme/ (must not 429).
+      const staticBurst = await Promise.all(
+        Array.from({ length: 45 }, (_, i) => {
+          const p =
+            i % 3 === 0
+              ? `/auth/v1/_app/immutable/chunks/chunk-${i}.js`
+              : i % 3 === 1
+                ? `/auth/v1/assets/miantsuki/gate/identity-${i}.mjs`
+                : `/auth/v1/theme/rauthy-${i}.css`;
+          return sendTo(mappedPort, p, { host: "auth.unit.invalid" });
+        }),
+      );
+      assert.equal(
+        staticBurst.filter((r) => r.status === 200).length,
+        45,
+        `expected 45x 200 on auth static burst, got ${staticBurst.map((r) => r.status).join(",")}`,
+      );
+      for (const r of staticBurst) {
+        assert.equal(r.headers["content-security-policy"], undefined);
+        assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
+        assert.equal(r.headers["x-frame-options"], "DENY");
+        assert.equal(r.headers["x-content-type-options"], "nosniff");
+      }
+      // Non-GET/HEAD writes to static asset routes are denied.
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/auth/v1/_app/immutable/chunks/test.js",
+            { host: "auth.unit.invalid" },
+            "POST",
+            "",
+          )
+        ).status,
+        403,
+      );
+      // Dynamic auth endpoints retain strict brute-force burst=30 protection -> >31 triggers 429.
+      const dynBurst = [];
+      for (let i = 0; i < 36; i++) {
+        dynBurst.push(
+          await sendTo(mappedPort, `/auth/v1/oidc/authorize?probe=burst&i=${i}`, {
+            host: "auth.unit.invalid",
+          }),
+        );
+      }
+      assert(
+        dynBurst.some((r) => r.status === 429),
+        `expected 429 on dynamic auth burst, got ${dynBurst.map((r) => r.status).join(",")}`,
+      );
       for (const rejected of [
         "auth.unit.invalid:80",
         `auth.unit.invalid:${mappedPort}`,
@@ -1029,6 +1088,51 @@ ${singleSite}
     verifySite(mappedSingleSite, mappedSingleEnv, mappedSingleOptions);
     assert.match(mappedSingleSite, /set \$daydream_allowed_port 8443;/);
     await withLiveNginx(mappedSingleSite, mappedSinglePort, async () => {
+      // Single-origin auth static burst (45 concurrent) must succeed with 200 and no CSP fallback.
+      const singleStaticBurst = await Promise.all(
+        Array.from({ length: 45 }, (_, i) => {
+          const p =
+            i % 3 === 0
+              ? `/auth/v1/_app/immutable/chunks/s-${i}.js`
+              : i % 3 === 1
+                ? `/auth/v1/assets/miantsuki/gate/s-${i}.mjs`
+                : `/auth/v1/theme/s-${i}.css`;
+          return sendTo(mappedSinglePort, p, {
+            host: "hotel.example.test:8443",
+            "x-gateway-route": "auth",
+          });
+        }),
+      );
+      assert.equal(
+        singleStaticBurst.filter((r) => r.status === 200).length,
+        45,
+        `expected 45x 200 on single-origin auth static burst, got ${singleStaticBurst.map((r) => r.status).join(",")}`,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/auth/v1/assets/miantsuki/gate/test.mjs",
+            { host: "hotel.example.test:8443", "x-gateway-route": "auth" },
+            "POST",
+            "",
+          )
+        ).status,
+        403,
+      );
+      const singleDynBurst = [];
+      for (let i = 0; i < 36; i++) {
+        singleDynBurst.push(
+          await sendTo(mappedSinglePort, `/auth/v1/oidc/authorize?probe=burst&i=${i}`, {
+            host: "hotel.example.test:8443",
+            "x-gateway-route": "auth",
+          }),
+        );
+      }
+      assert(
+        singleDynBurst.some((r) => r.status === 429),
+        `expected 429 on single-origin dynamic auth burst, got ${singleDynBurst.map((r) => r.status).join(",")}`,
+      );
       assert.equal(
         (
           await sendRawHost(mappedSinglePort, "/api/v1/port-probe", "hotel.example.test:8443", {
