@@ -2,6 +2,7 @@ log_format daydream_min '$remote_addr $request_method $status $body_bytes_sent';
 limit_req_zone $binary_remote_addr zone=daydream_api:10m rate=60r/s;
 limit_req_zone $binary_remote_addr zone=daydream_auth:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=daydream_auth_static:10m rate=120r/s;
+limit_req_zone $binary_remote_addr zone=daydream_auth_admin:10m rate=60r/s;
 limit_conn_zone $binary_remote_addr zone=daydream_conn:10m;
 map "$https:$ssl_server_name" $daydream_app_sni_ok {
     default "";
@@ -269,6 +270,30 @@ server {
     location ^~ /auth/v1/theme/ {
         limit_except GET HEAD { deny all; }
         limit_req zone=daydream_auth_static burst=160 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Internal-Proxy-Secret "";
+        @@FORGE_HEADER_CLEARS@@
+        proxy_pass http://127.0.0.1:@@AUTH_PORT@@;
+    }
+    location = /auth/v1/sessions {
+        limit_req zone=daydream_auth_admin burst=120 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Internal-Proxy-Secret "";
+        @@FORGE_HEADER_CLEARS@@
+        proxy_pass http://127.0.0.1:@@AUTH_PORT@@;
+    }
+    location ^~ /auth/v1/sessions/ {
+        limit_req zone=daydream_auth_admin burst=120 nodelay;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
