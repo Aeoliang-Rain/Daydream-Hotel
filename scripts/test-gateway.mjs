@@ -487,53 +487,53 @@ ${site}
         ).status,
         403,
       );
-      // Admin session pagination and revocation (/auth/v1/sessions & /auth/v1/sessions/{sub})
-      // must sustain 45 concurrent requests without tripping brute-force auth 429 limits.
-      const sessionBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) =>
-          sendTo(
-            mappedPort,
-            i === 44
-              ? "/auth/v1/sessions/user-sub-1"
-              : `/auth/v1/sessions?session_state=Auth&page=${i}`,
-            { host: "auth.unit.invalid", authorization: "API-Key test-token" },
-            i === 44 ? "DELETE" : "GET",
-          ),
-        ),
-      );
-      assert.equal(
-        sessionBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on auth admin sessions burst, got ${sessionBurst.map((r) => r.status).join(",")}`,
-      );
-      for (const r of sessionBurst) {
-        assert.equal(r.headers["content-security-policy"], undefined);
-        assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
-        assert.equal(r.headers["x-frame-options"], "DENY");
-        assert.equal(r.headers["x-content-type-options"], "nosniff");
+      // Admin session pagination/revocation + single-segment user lookups (/auth/v1/sessions*,
+      // /auth/v1/users/{sub}) must sustain 300 mixed requests in rapid waves without tripping 429.
+      const adminBurst = [];
+      for (let wave = 0; wave < 10; wave++) {
+        const batch = await Promise.all(
+          Array.from({ length: 30 }, (_, j) => {
+            const idx = wave * 30 + j;
+            if (idx % 5 === 0) {
+              return sendTo(
+                mappedPort,
+                `/auth/v1/sessions/user-sub-${idx}`,
+                { host: "auth.unit.invalid", authorization: "API-Key test-token" },
+                "DELETE",
+              );
+            }
+            if (idx % 5 === 1 || idx % 5 === 2) {
+              return sendTo(
+                mappedPort,
+                "/auth/v1/users/user-123",
+                {
+                  host: "auth.unit.invalid",
+                  authorization: "API-Key test-token",
+                  "content-type": "application/json",
+                },
+                idx % 5 === 2 ? "PUT" : "GET",
+                idx % 5 === 2 ? '{"enabled":false}' : undefined,
+              );
+            }
+            return sendTo(
+              mappedPort,
+              `/auth/v1/sessions?session_state=Auth&page=${idx}`,
+              { host: "auth.unit.invalid", authorization: "API-Key test-token" },
+              "GET",
+            );
+          }),
+        );
+        adminBurst.push(...batch);
       }
-      // Single-segment admin user resource (/auth/v1/users/{sub}) sustains 45 concurrent GET/PUT requests.
-      const userAdminBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) =>
-          sendTo(
-            mappedPort,
-            "/auth/v1/users/user-123",
-            {
-              host: "auth.unit.invalid",
-              authorization: "API-Key test-token",
-              "content-type": "application/json",
-            },
-            i % 3 === 0 ? "PUT" : "GET",
-            i % 3 === 0 ? '{"enabled":false}' : undefined,
-          ),
-        ),
-      );
       assert.equal(
-        userAdminBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on auth admin user burst, got ${userAdminBurst.map((r) => r.status).join(",")}`,
+        adminBurst.filter((r) => r.status === 200).length,
+        300,
+        `expected 300x 200 on auth admin mixed burst, got ${adminBurst
+          .filter((r) => r.status !== 200)
+          .map((r) => r.status)
+          .join(",")}`,
       );
-      for (const r of userAdminBurst) {
+      for (const r of adminBurst) {
         assert.equal(r.headers["content-security-policy"], undefined);
         assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
         assert.equal(r.headers["x-frame-options"], "DENY");
@@ -1213,32 +1213,7 @@ ${singleSite}
         ).status,
         403,
       );
-      const singleSessionBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) =>
-          sendTo(
-            mappedSinglePort,
-            i === 44
-              ? "/auth/v1/sessions/user-sub-1"
-              : `/auth/v1/sessions?session_state=Auth&page=${i}`,
-            {
-              host: "hotel.example.test:8443",
-              "x-gateway-route": "auth",
-              authorization: "API-Key test-token",
-            },
-            i === 44 ? "DELETE" : "GET",
-          ),
-        ),
-      );
-      assert.equal(
-        singleSessionBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on single-origin auth admin sessions burst, got ${singleSessionBurst.map((r) => r.status).join(",")}`,
-      );
-      for (const r of singleSessionBurst) {
-        assert.equal(r.headers["content-security-policy"], undefined);
-        assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
-      }
-      // Single-origin nested /auth/v1/users/{sub} route enforces x-gateway-route=auth and uses admin zone.
+      // Single-origin nested /auth/v1/users/{sub} route enforces x-gateway-route=auth.
       assert.equal(
         (
           await sendTo(mappedSinglePort, "/auth/v1/users/user-123", {
@@ -1247,28 +1222,60 @@ ${singleSite}
         ).status,
         404,
       );
-      const singleUserAdminBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) =>
-          sendTo(
-            mappedSinglePort,
-            "/auth/v1/users/user-123",
-            {
-              host: "hotel.example.test:8443",
-              "x-gateway-route": "auth",
-              authorization: "API-Key test-token",
-              "content-type": "application/json",
-            },
-            i % 3 === 0 ? "PUT" : "GET",
-            i % 3 === 0 ? '{"enabled":false}' : undefined,
-          ),
-        ),
-      );
+      const singleAdminBurst = [];
+      for (let wave = 0; wave < 10; wave++) {
+        const batch = await Promise.all(
+          Array.from({ length: 30 }, (_, j) => {
+            const idx = wave * 30 + j;
+            if (idx % 5 === 0) {
+              return sendTo(
+                mappedSinglePort,
+                `/auth/v1/sessions/user-sub-${idx}`,
+                {
+                  host: "hotel.example.test:8443",
+                  "x-gateway-route": "auth",
+                  authorization: "API-Key test-token",
+                },
+                "DELETE",
+              );
+            }
+            if (idx % 5 === 1 || idx % 5 === 2) {
+              return sendTo(
+                mappedSinglePort,
+                "/auth/v1/users/user-123",
+                {
+                  host: "hotel.example.test:8443",
+                  "x-gateway-route": "auth",
+                  authorization: "API-Key test-token",
+                  "content-type": "application/json",
+                },
+                idx % 5 === 2 ? "PUT" : "GET",
+                idx % 5 === 2 ? '{"enabled":false}' : undefined,
+              );
+            }
+            return sendTo(
+              mappedSinglePort,
+              `/auth/v1/sessions?session_state=Auth&page=${idx}`,
+              {
+                host: "hotel.example.test:8443",
+                "x-gateway-route": "auth",
+                authorization: "API-Key test-token",
+              },
+              "GET",
+            );
+          }),
+        );
+        singleAdminBurst.push(...batch);
+      }
       assert.equal(
-        singleUserAdminBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on single-origin auth admin user burst, got ${singleUserAdminBurst.map((r) => r.status).join(",")}`,
+        singleAdminBurst.filter((r) => r.status === 200).length,
+        300,
+        `expected 300x 200 on single-origin auth admin mixed burst, got ${singleAdminBurst
+          .filter((r) => r.status !== 200)
+          .map((r) => r.status)
+          .join(",")}`,
       );
-      for (const r of singleUserAdminBurst) {
+      for (const r of singleAdminBurst) {
         assert.equal(r.headers["content-security-policy"], undefined);
         assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
       }
