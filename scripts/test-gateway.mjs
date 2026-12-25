@@ -66,6 +66,11 @@ async function upstream(log) {
       res.end("[]");
       return;
     }
+    if (req.url?.startsWith("/auth/v1/users/")) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end("{}");
+      return;
+    }
     if (
       req.url?.startsWith("/auth/v1/_app/") ||
       req.url?.startsWith("/auth/v1/assets/") ||
@@ -507,18 +512,72 @@ ${site}
         assert.equal(r.headers["x-frame-options"], "DENY");
         assert.equal(r.headers["x-content-type-options"], "nosniff");
       }
-      // Dynamic auth endpoints retain strict brute-force burst=30 protection -> >31 triggers 429.
-      const dynBurst = [];
-      for (let i = 0; i < 36; i++) {
-        dynBurst.push(
-          await sendTo(mappedPort, `/auth/v1/oidc/authorize?probe=burst&i=${i}`, {
-            host: "auth.unit.invalid",
-          }),
+      // Single-segment admin user resource (/auth/v1/users/{sub}) sustains 45 concurrent GET/PUT requests.
+      const userAdminBurst = await Promise.all(
+        Array.from({ length: 45 }, (_, i) =>
+          sendTo(
+            mappedPort,
+            "/auth/v1/users/user-123",
+            {
+              host: "auth.unit.invalid",
+              authorization: "API-Key test-token",
+              "content-type": "application/json",
+            },
+            i % 3 === 0 ? "PUT" : "GET",
+            i % 3 === 0 ? '{"enabled":false}' : undefined,
+          ),
+        ),
+      );
+      assert.equal(
+        userAdminBurst.filter((r) => r.status === 200).length,
+        45,
+        `expected 45x 200 on auth admin user burst, got ${userAdminBurst.map((r) => r.status).join(",")}`,
+      );
+      for (const r of userAdminBurst) {
+        assert.equal(r.headers["content-security-policy"], undefined);
+        assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
+        assert.equal(r.headers["x-frame-options"], "DENY");
+        assert.equal(r.headers["x-content-type-options"], "nosniff");
+      }
+      // Public self-registration, reset request, two-segment user sub-routes, and OIDC auth
+      // must all remain on strict brute-force burst=30 protection -> >31 triggers 429.
+      for (const sensitive of [
+        { path: "/auth/v1/users/register", method: "POST", body: "{}" },
+        { path: "/auth/v1/users/request_reset", method: "POST", body: "{}" },
+        { path: "/auth/v1/users/user-123/password_reset", method: "POST", body: "{}" },
+        { path: "/auth/v1/oidc/authorize?probe=burst", method: "GET", body: undefined },
+      ]) {
+        const sensitiveBurst = [];
+        for (let i = 0; i < 36; i++) {
+          const sep = sensitive.path.includes("?") ? "&" : "?";
+          sensitiveBurst.push(
+            await sendTo(
+              mappedPort,
+              `${sensitive.path}${sep}i=${i}`,
+              { host: "auth.unit.invalid", "content-type": "application/json" },
+              sensitive.method,
+              sensitive.body,
+            ),
+          );
+        }
+        assert(
+          sensitiveBurst.every((r) => r.status === 200 || r.status === 429),
+          `unexpected status on ${sensitive.path}: ${sensitiveBurst.map((r) => r.status).join(",")}`,
+        );
+        assert(
+          sensitiveBurst.some((r) => r.status === 429),
+          `expected 429 on ${sensitive.path}, got ${sensitiveBurst.map((r) => r.status).join(",")}`,
         );
       }
-      assert(
-        dynBurst.some((r) => r.status === 429),
-        `expected 429 on dynamic auth burst, got ${dynBurst.map((r) => r.status).join(",")}`,
+      // Even after daydream_auth is exhausted at 429, isolated daydream_auth_admin still serves 200.
+      assert.equal(
+        (
+          await sendTo(mappedPort, "/auth/v1/users/user-123", {
+            host: "auth.unit.invalid",
+            authorization: "API-Key test-token",
+          })
+        ).status,
+        200,
       );
       for (const rejected of [
         "auth.unit.invalid:80",
@@ -1179,18 +1238,81 @@ ${singleSite}
         assert.equal(r.headers["content-security-policy"], undefined);
         assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
       }
-      const singleDynBurst = [];
-      for (let i = 0; i < 36; i++) {
-        singleDynBurst.push(
-          await sendTo(mappedSinglePort, `/auth/v1/oidc/authorize?probe=burst&i=${i}`, {
+      // Single-origin nested /auth/v1/users/{sub} route enforces x-gateway-route=auth and uses admin zone.
+      assert.equal(
+        (
+          await sendTo(mappedSinglePort, "/auth/v1/users/user-123", {
             host: "hotel.example.test:8443",
-            "x-gateway-route": "auth",
-          }),
+          })
+        ).status,
+        404,
+      );
+      const singleUserAdminBurst = await Promise.all(
+        Array.from({ length: 45 }, (_, i) =>
+          sendTo(
+            mappedSinglePort,
+            "/auth/v1/users/user-123",
+            {
+              host: "hotel.example.test:8443",
+              "x-gateway-route": "auth",
+              authorization: "API-Key test-token",
+              "content-type": "application/json",
+            },
+            i % 3 === 0 ? "PUT" : "GET",
+            i % 3 === 0 ? '{"enabled":false}' : undefined,
+          ),
+        ),
+      );
+      assert.equal(
+        singleUserAdminBurst.filter((r) => r.status === 200).length,
+        45,
+        `expected 45x 200 on single-origin auth admin user burst, got ${singleUserAdminBurst.map((r) => r.status).join(",")}`,
+      );
+      for (const r of singleUserAdminBurst) {
+        assert.equal(r.headers["content-security-policy"], undefined);
+        assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
+      }
+      for (const sensitive of [
+        { path: "/auth/v1/users/register", method: "POST", body: "{}" },
+        { path: "/auth/v1/users/request_reset", method: "POST", body: "{}" },
+        { path: "/auth/v1/users/user-123/password_reset", method: "POST", body: "{}" },
+        { path: "/auth/v1/oidc/authorize?probe=burst", method: "GET", body: undefined },
+      ]) {
+        const sensitiveBurst = [];
+        for (let i = 0; i < 36; i++) {
+          const sep = sensitive.path.includes("?") ? "&" : "?";
+          sensitiveBurst.push(
+            await sendTo(
+              mappedSinglePort,
+              `${sensitive.path}${sep}i=${i}`,
+              {
+                host: "hotel.example.test:8443",
+                "x-gateway-route": "auth",
+                "content-type": "application/json",
+              },
+              sensitive.method,
+              sensitive.body,
+            ),
+          );
+        }
+        assert(
+          sensitiveBurst.every((r) => r.status === 200 || r.status === 429),
+          `unexpected status on single-origin ${sensitive.path}: ${sensitiveBurst.map((r) => r.status).join(",")}`,
+        );
+        assert(
+          sensitiveBurst.some((r) => r.status === 429),
+          `expected 429 on single-origin ${sensitive.path}, got ${sensitiveBurst.map((r) => r.status).join(",")}`,
         );
       }
-      assert(
-        singleDynBurst.some((r) => r.status === 429),
-        `expected 429 on single-origin dynamic auth burst, got ${singleDynBurst.map((r) => r.status).join(",")}`,
+      assert.equal(
+        (
+          await sendTo(mappedSinglePort, "/auth/v1/users/user-123", {
+            host: "hotel.example.test:8443",
+            "x-gateway-route": "auth",
+            authorization: "API-Key test-token",
+          })
+        ).status,
+        200,
       );
       assert.equal(
         (

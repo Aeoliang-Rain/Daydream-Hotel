@@ -246,11 +246,29 @@ server {
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
     }
+    location = /auth/v1/users/register {
+        limit_req zone=daydream_single_auth burst=30 nodelay;
+        client_max_body_size 1m;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location = /auth/v1/users/request_reset {
+        limit_req zone=daydream_single_auth burst=30 nodelay;
+        client_max_body_size 1m;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
     location ^~ /auth/v1/ {
         limit_req zone=daydream_single_auth burst=30 nodelay;
         client_max_body_size 1m;
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
+        location ~ ^/auth/v1/users/(?!register$|request_reset$)[A-Za-z0-9_-]+$ {
+            limit_req zone=daydream_single_auth_admin burst=120 nodelay;
+            client_max_body_size 1m;
+            if ($daydream_backend = "") { return 404; }
+            proxy_pass $daydream_backend$request_uri;
+        }
     }
     location / {
         limit_req zone=daydream_single_api burst=120 nodelay;
