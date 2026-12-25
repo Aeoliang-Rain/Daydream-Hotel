@@ -128,6 +128,10 @@ final class NoticeGate {
         return DaydreamUi.noticeGreeting(product);
     }
 
+    static boolean isPreviewVersion(String version) {
+        return version != null && version.toLowerCase(Locale.ROOT).contains("preview");
+    }
+
     private NoticeGate(Activity activity, Launch launch, Consumer<String> next) throws Exception {
         this.launch = launch;
         this.activity = activity;
@@ -417,6 +421,23 @@ final class NoticeGate {
         name.setTypeface(heading);
         name.setPadding(dp(10), 0, 0, 0);
         brand.addView(name);
+        if (isPreviewVersion(version)) {
+            TextView badge = new TextView(activity);
+            badge.setText("Preview");
+            badge.setTextSize(12f);
+            badge.setTypeface(strong);
+            badge.setTextColor(DaydreamUi.primary(night));
+            badge.setPadding(dp(8), dp(2), dp(8), dp(2));
+            badge.setBackground(
+                    DaydreamUi.roundedBox(
+                            DaydreamUi.tint(night),
+                            DaydreamUi.line(night),
+                            Math.max(1, dp(1)),
+                            dp(999)));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(-2, -2);
+            badgeLp.setMarginStart(dp(8));
+            brand.addView(badge, badgeLp);
+        }
         card.addView(brand);
 
         TextView lead = line(full ? "首次使用声明与客户端隐私说明" : greetingForProduct(product), 20f);

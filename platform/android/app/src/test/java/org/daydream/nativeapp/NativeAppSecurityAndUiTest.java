@@ -310,6 +310,11 @@ public final class NativeAppSecurityAndUiTest {
         assertEquals("初次见面，造梦者", NoticeGate.greetingForProduct("studio"), "studio greeting");
         assertEquals("初次见面，管理员", NoticeGate.greetingForProduct("admin"), "admin greeting");
 
+        assertTrue(NoticeGate.isPreviewVersion("0.3.1-preview"), "preview version detected");
+        assertTrue(NoticeGate.isPreviewVersion("0.3.1-Preview"), "preview case-insensitive");
+        assertFalse(NoticeGate.isPreviewVersion("0.3.1"), "stable version has no preview badge");
+        assertFalse(NoticeGate.isPreviewVersion(null), "null version safe");
+
         assertEquals("正在打开白日梦酒店…", DaydreamUi.splashSubtitle("traveler"), "traveler splash");
         assertEquals("正在启动造梦空间…", DaydreamUi.splashSubtitle("studio"), "studio splash");
         assertEquals("正在启动酒店后台…", DaydreamUi.splashSubtitle("admin"), "admin splash");

@@ -794,7 +794,7 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
         .map(|name| format!("含另行授权的{name}。请核对编号。"))
         .unwrap_or_else(|| "不包含 AI。".into());
     format!(
-        "{product} · {origin}\n{traveler_line}\n登录预设：{preset}（个人/临时/无痕/脚本/自定义）\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
+        "{product} · {origin}\n{traveler_line}\n登录预设：{preset}\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
     )
 }
 
@@ -1146,6 +1146,8 @@ const BRAND_EMBLEM_SVG: &str = concat!(
 
 const ICON_SHIELD: &str = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M10 2.5 16.5 5v4.5c0 4.2-2.7 7.1-6.5 8.5-3.8-1.4-6.5-4.3-6.5-8.5V5L10 2.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"m7.2 10.2 1.9 1.9 3.7-4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
 
+const FAVICON_LINK: &str = "<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23234688'/%3E%3Cstop offset='100%25' stop-color='%23507ee4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='256' height='256' rx='60' fill='url(%23s)'/%3E%3Cg transform='translate(9 14) scale(.88)'%3E%3Cpath fill='%23eef4ff' fill-rule='evenodd' d='M24 156C22 114 69 90 120 102C155 111 181 114 191 82C170 82 149 72 145 46C165 48 185 48 197 66C204 42 226 35 242 32C242 62 224 76 209 82C209 146 174 188 116 198C75 204 26 191 24 156ZM66 139a6 6 0 1 0 12 0a6 6 0 1 0-12 0Z'/%3E%3Cpath fill='%23ffda89' d='M108 21l3 24 24 3-24 3-3 24-3-24-24-3 24-3z'/%3E%3C/g%3E%3C/svg%3E\">";
+
 pub(super) fn render_callback_done_html() -> String {
     format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
@@ -1154,6 +1156,7 @@ pub(super) fn render_callback_done_html() -> String {
 <meta name=\"color-scheme\" content=\"light dark\">\
 <meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
 <meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
+{FAVICON_LINK}\
 <title>认证已完成 · 白日梦酒店</title>\
 <style>\
 :root{{color-scheme:light dark;\
@@ -1371,6 +1374,7 @@ mod isolated_modal {
 <meta name=\"color-scheme\" content=\"light dark\">\
 <meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
 <meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
+{FAVICON_LINK}\
 <title>白日梦酒店</title>\
 <style>{MODAL_CSS}main.done-card{{width:min(420px,100%);text-align:center;align-items:center;padding:28px 24px;}}p.done-msg{{margin:0;font-size:15px;font-weight:600;color:var(--ddh-text);}}</style>\
 </head><body><main class=\"card done-card\">{BRAND_EMBLEM_SVG}<p class=\"done-msg\">{}</p>\
@@ -1474,6 +1478,7 @@ mod isolated_modal {
 <meta name=\"color-scheme\" content=\"light dark\">\
 <meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
 <meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
+{FAVICON_LINK}\
 <title>{product_name} · 本次登录的本机权限确认</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
@@ -1830,7 +1835,12 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
                 "<p class=\"empty-note\">{ICON_SHIELD}<span>当前没有已开启的本次登录本机预选权限。</span></p>"
             ));
         } else {
-            perms_html.push_str("<div class=\"grid\">");
+            let wrap_cls = if req.active_local.len() == 1 {
+                "stack"
+            } else {
+                "grid"
+            };
+            perms_html.push_str(&format!("<div class=\"{wrap_cls}\">"));
             for &perm in &req.active_local {
                 let wire = perm.wire_name();
                 perms_html.push_str(&format!(
@@ -1878,7 +1888,17 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
         } else {
             "白日梦酒店"
         };
-        let summary_html = format_summary_html(&cleaned_summary);
+        let dedup_lines: Vec<&str> = cleaned_summary
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.ends_with("独立本机权限与隐私管理"))
+            .collect();
+        let display_summary = if dedup_lines.is_empty() {
+            "撤销后立即生效并中止无其他授权的在途采集、联网或后台任务。".to_owned()
+        } else {
+            dedup_lines.join("\n")
+        };
+        let summary_html = format_summary_html(&display_summary);
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
 <meta name=\"referrer\" content=\"strict-origin\">\
@@ -1886,6 +1906,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
 <meta name=\"color-scheme\" content=\"light dark\">\
 <meta name=\"theme-color\" content=\"#eaf0fb\" media=\"(prefers-color-scheme: light)\">\
 <meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">\
+{FAVICON_LINK}\
 <title>{product_name} · 独立本机权限与隐私管理</title>\
 <style>{MODAL_CSS}</style></head><body><main class=\"card\">\
 <header class=\"head\">\
@@ -1974,7 +1995,7 @@ Cache-Control: no-store\r\n\
 Referrer-Policy: strict-origin\r\n\
 X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
-Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\
+Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{body}",
             body.len()
@@ -4131,6 +4152,45 @@ mod tests {
             assert!(html.contains(
                 "<meta name=\"theme-color\" content=\"#191e3c\" media=\"(prefers-color-scheme: dark)\">"
             ));
+            assert!(html.contains("rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,"));
         }
+        assert!(render_callback_done_html()
+            .contains("rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,"));
+        assert!(isolated_modal::format_response("200 OK", "n1", "<p>ok</p>").contains("img-src data:;"));
+
+        // R5-UI-7: single active permission uses full-width stack and strips duplicate manage H1 from summary.
+        let mut single = BTreeSet::new();
+        single.insert(LoginPermission::Notifications);
+        let single_html = isolated_modal::render_manage_html(
+            &LocalManageRequest {
+                summary: "白日梦酒店 · 独立本机权限与隐私管理\n仅限本次登录；撤销后立即生效。".into(),
+                preset: LoginPreset::Custom,
+                active_local: single,
+                local_preferences: Vec::new(),
+                focus_object: None,
+            },
+            "/_ddh/local-manage/tok",
+            "csrf-s",
+            "nonce-s",
+        );
+        assert!(single_html.contains("<div class=\"group-body\"><div class=\"stack\"><label class=\"row\">"));
+        assert!(single_html.contains("<div class=\"summary\" role=\"note\"><p class=\"sum-lead\">仅限本次登录；撤销后立即生效。</p></div>"));
+
+        let mut pair = BTreeSet::new();
+        pair.insert(LoginPermission::Notifications);
+        pair.insert(LoginPermission::BackgroundRun);
+        let pair_html = isolated_modal::render_manage_html(
+            &LocalManageRequest {
+                summary: "白日梦酒店 · 独立本机权限与隐私管理".into(),
+                preset: LoginPreset::Custom,
+                active_local: pair,
+                local_preferences: Vec::new(),
+                focus_object: None,
+            },
+            "/_ddh/local-manage/tok",
+            "csrf-p",
+            "nonce-p",
+        );
+        assert!(pair_html.contains("<div class=\"group-body\"><div class=\"grid\"><label class=\"row\">"));
     }
 }

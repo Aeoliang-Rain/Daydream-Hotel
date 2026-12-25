@@ -713,18 +713,36 @@ async fn manage_submit(
     if out["saved"] != true {
         return Err(deny());
     }
-    let note = if answer.op == "cancel" {
-        "已取消权限管理"
-    } else if answer.op == "forget_privacy" {
-        "已清除永久免提醒并轮换同步密钥"
-    } else {
-        "已撤销所选云端权限"
-    };
     Ok(render_with_header(
         "云端权限与隐私管理",
         "云端权限管理",
-        format!("<h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p>"),
+        render_manage_done_body(&answer.op),
     ))
+}
+
+fn render_manage_done_body(op: &str) -> String {
+    let (note, badge_cls, icon_svg) = if op == "cancel" {
+        (
+            "已取消权限管理",
+            "done-badge neutral",
+            "<svg width=\"22\" height=\"22\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.5\" stroke=\"currentColor\" stroke-width=\"1.6\"/><path d=\"M10 6.5v4.5M10 13.5h.01\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></svg>",
+        )
+    } else if op == "forget_privacy" {
+        (
+            "已清除永久免提醒并轮换同步密钥",
+            "done-badge",
+            "<svg width=\"22\" height=\"22\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"m5.5 10.4 3.1 3.1 6-6.6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        )
+    } else {
+        (
+            "已撤销所选云端权限",
+            "done-badge",
+            "<svg width=\"22\" height=\"22\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"m5.5 10.4 3.1 3.1 6-6.6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        )
+    };
+    format!(
+        "<section class=\"done-card\" role=\"status\"><div class=\"{badge_cls}\">{icon_svg}</div><h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p></section>"
+    )
 }
 
 #[cfg(test)]
@@ -751,6 +769,17 @@ mod tests {
         let (head, _) = text.split_once("</head>").unwrap();
         assert_eq!(head.matches("name=\"referrer\"").count(), 1);
         assert!(head.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
+        assert!(head.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/_ddh/privacy-assets/logo.svg\">"));
+
+        let done_body = super::render_manage_done_body("revoke_cloud");
+        assert!(done_body.contains("class=\"done-card\""));
+        assert!(done_body.contains("class=\"done-badge\""));
+        assert!(done_body.contains("<svg "));
+        assert!(done_body.contains("已撤销所选云端权限"));
+        assert!(!done_body.contains("<script"));
+        let cancel_body = super::render_manage_done_body("cancel");
+        assert!(cancel_body.contains("class=\"done-badge neutral\""));
+        assert!(cancel_body.contains("已取消权限管理"));
     }
 
     #[test]

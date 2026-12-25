@@ -7,6 +7,7 @@
 <meta name="referrer" content="strict-origin">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="/_ddh/privacy-assets/logo.svg">
 <title>{{TITLE}} · 白日梦酒店</title>
 <style>
 @font-face{font-family:Hotel;src:url("/_ddh/privacy-assets/hotel.woff2") format("woff2");font-weight:100 900;font-display:swap}
@@ -253,6 +254,39 @@ button.danger:focus-visible{
   border:1px solid var(--ddh-danger-line);
   border-left:3px solid var(--ddh-danger);
   color:var(--ddh-danger);
+}
+.done-card{
+  margin:20px 0 4px;
+  padding:22px 18px;
+  border-radius:12px;
+  background:var(--ddh-canvas);
+  border:1px solid var(--ddh-line);
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  text-align:center;
+  gap:10px;
+}
+.done-badge{
+  width:44px;
+  height:44px;
+  border-radius:999px;
+  display:grid;
+  place-items:center;
+  background:var(--ddh-tint);
+  border:1px solid var(--ddh-success);
+  color:var(--ddh-success);
+}
+.done-badge.neutral{
+  border-color:var(--ddh-stroke);
+  color:var(--ddh-primary);
+}
+.done-card h1{
+  margin:4px 0 0;
+  font-size:20px;
+}
+.done-card p{
+  margin:0;
 }
 @media(max-width:420px){
   button{flex-basis:100%}
