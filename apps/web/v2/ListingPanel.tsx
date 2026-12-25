@@ -326,7 +326,7 @@ export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
                 <h3>
                   {r.title} · {appeal ? "申诉" : r.kind === "dream" ? "梦境举报" : "评价举报"}
                 </h3>
-                <small>{new Date(r.created).toLocaleString()}</small>
+                <small>{new Date(r.created).toLocaleString("zh-CN", { hour12: false })}</small>
                 {admin ? (
                   <>
                     <p>{r.reason}</p>

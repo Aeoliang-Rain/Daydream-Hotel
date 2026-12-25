@@ -416,7 +416,10 @@ export function Audit({ data, names }: { data: Settings; names: Record<Action, s
         <ol>
           {data.audit.map((e) => (
             <li key={e.revision}>
-              <time dateTime={e.at}>{new Date(e.at).toLocaleString()}</time> · {actions[e.action]}
+              <time dateTime={e.at}>
+                {new Date(e.at).toLocaleString("zh-CN", { hour12: false })}
+              </time>{" "}
+              · {actions[e.action]}
               {e.cap && ` · ${names[e.cap]}`} · 修订 {e.revision}
             </li>
           ))}

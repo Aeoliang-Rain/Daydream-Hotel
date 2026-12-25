@@ -75,6 +75,35 @@ body,
 .sky [role="alert"] {
   color: var(--colorStatusDangerForeground1);
 }
+.sky summary {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  cursor: pointer;
+  list-style: none;
+}
+.sky summary::-webkit-details-marker {
+  display: none;
+}
+.sky summary:not([data-has-chevron])::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  margin-inline-end: 2px;
+  border-inline-end: 1.75px solid currentColor;
+  border-block-end: 1.75px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+.sky details[open] > summary:not([data-has-chevron])::before {
+  transform: rotate(45deg);
+}
+.sky[data-tone="night"] .fui-Button:disabled {
+  border-color: var(--colorNeutralStrokeDisabled);
+}
 .stack,
 .entry {
   display: flex;
@@ -90,6 +119,9 @@ body,
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.rowAlignEnd {
+  align-items: flex-end;
 }
 .right {
   justify-content: flex-end;
@@ -172,7 +204,60 @@ body,
 }
 .legalAcceptedRow {
   justify-content: space-between;
-  margin-top: -6px;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+}
+.legalAcceptedBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--borderRadiusCircular);
+  background: var(--colorStatusSuccessBackground1);
+  color: var(--colorStatusSuccessForeground1);
+  border: 1px solid var(--colorStatusSuccessBorder1);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+.settingsMeta {
+  display: grid;
+  grid-template-columns: minmax(88px, 112px) minmax(0, 1fr);
+  row-gap: 8px;
+  column-gap: 12px;
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground2);
+  border: 1px solid var(--colorNeutralStroke2);
+}
+.settingsMeta dt {
+  margin: 0;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+  align-self: center;
+}
+.settingsMeta dd {
+  margin: 0;
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeBase300);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.settingsMeta code {
+  font-family: var(--fontFamilyMonospace);
+  font-size: var(--fontSizeBase200);
+  padding: 2px 6px;
+  border-radius: var(--borderRadiusSmall);
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  user-select: text;
+  overflow-wrap: anywhere;
 }
 .legalRevokeLink.fui-Button {
   align-self: auto;
@@ -259,7 +344,7 @@ body,
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  padding: 0 12px;
+  padding: 0 12px 0 16px;
   gap: 12px;
   height: 56px;
   white-space: nowrap;
@@ -314,10 +399,14 @@ body,
   color: var(--colorBrandForeground1);
   font-weight: var(--fontWeightSemibold);
 }
-.rail img,
-.rail svg {
+.rail img {
   width: 32px;
   height: 32px;
+  flex: none;
+}
+.rail button:not(.mark) svg {
+  width: 22px;
+  height: 22px;
   flex: none;
 }
 .mini .rail button span {
@@ -363,11 +452,17 @@ body,
   display: grid;
   grid-template-columns: 172px minmax(0, 680px);
   gap: 36px;
+  align-items: start;
 }
 .preferences nav {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  position: sticky;
+  top: 24px;
+  align-self: start;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
 }
 .preferences nav h2 {
   padding: 0 12px 12px;
@@ -482,11 +577,11 @@ body,
   border-radius: var(--borderRadiusLarge);
   font-size: var(--fontSizeBase200);
   gap: 4px;
-  padding: 4px 6px;
+  padding: 10px 6px 4px;
 }
 [data-layout="phone"] .rail button[aria-current="page"]::before {
   inset-inline-start: 50%;
-  top: 4px;
+  top: 2px;
   width: 24px;
   height: 3px;
   transform: translateX(-50%);
@@ -508,12 +603,16 @@ body,
     gap: 16px;
   }
   .preferences nav {
+    position: static;
+    max-height: none;
+    overflow-y: visible;
     display: flex;
     flex-direction: row;
     align-items: center;
     overflow-x: auto;
     gap: 6px;
     padding-bottom: 4px;
+    scroll-padding-inline: 16px;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
   }

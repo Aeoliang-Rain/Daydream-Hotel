@@ -348,6 +348,19 @@ export function LoginMethods({
           policy={policy}
           busy={busy}
           confirmed={!!legal}
+          confirmedAction={
+            legal && (
+              <Button
+                appearance="transparent"
+                size="small"
+                className="legalRevokeLink"
+                disabled={busy}
+                onClick={() => accept(undefined)}
+              >
+                取消接受，暂不登录
+              </Button>
+            )
+          }
           review={accept}
         />
       ) : ready ? (
@@ -357,19 +370,6 @@ export function LoginMethods({
           <strong>此酒店尚未完成条款初始化</strong>
           <p>此酒店尚未完成条款初始化，请联系管理员先发布酒店条款后再试。</p>
         </output>
-      )}
-      {legal && (
-        <div className="row legalAcceptedRow">
-          <Button
-            appearance="transparent"
-            size="small"
-            className="legalRevokeLink"
-            disabled={busy}
-            onClick={() => accept(undefined)}
-          >
-            取消接受，暂不登录
-          </Button>
-        </div>
       )}
       {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}
       {nativeOnly && <p role="alert">此酒店当前仅支持原生客户端登录。</p>}

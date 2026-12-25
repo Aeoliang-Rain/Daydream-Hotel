@@ -682,8 +682,14 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
   function hall() {
     if (!items.length)
       return (
-        <div className="shelfEmpty">
+        <div className="shelfEmpty stack">
           <h2>还没有上架的梦境</h2>
+          <p>管理员在造梦空间或酒店后台上架梦境后，这里会自动展示。</p>
+          <div>
+            <Button appearance="outline" onClick={() => run(() => refresh(true))}>
+              刷新大厅
+            </Button>
+          </div>
         </div>
       );
     if (!visible.length) return noResults();

@@ -28,7 +28,8 @@ type Props = {
   run: (fn: () => Promise<unknown>) => void;
   refresh: () => Promise<void>;
 };
-const time = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+const time = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false });
 const state = (e: Edition) =>
   e.revoked
     ? "已撤销"

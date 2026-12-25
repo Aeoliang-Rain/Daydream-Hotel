@@ -66,7 +66,7 @@ export function OfflineDownload({
           ? (same ? "当前版本已下载" : "已下载其他版本") +
             (status.validUntil == null
               ? "，没有固定复验期限。"
-              : `，请在 ${new Date(status.validUntil * 1000).toLocaleString()} 前联网复验。`)
+              : `，请在 ${new Date(status.validUntil * 1000).toLocaleString("zh-CN", { hour12: false })} 前联网复验。`)
           : status.reason === "OFFLINE_EXPIRED"
             ? "离线授权已过期，请联网复验。"
             : status.reason === "OFFLINE_INTEGRITY"

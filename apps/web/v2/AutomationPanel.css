@@ -2,9 +2,23 @@
   overflow-wrap: anywhere;
 }
 .automationPanel :is(code, pre) {
-  font-family: var(--fontFamilyBase);
+  font-family: var(--fontFamilyMonospace);
   font-variant-numeric: tabular-nums;
   user-select: text;
+}
+.automationPanel .automationCmdRow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.automationPanel .automationCmdPill {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+  border: 1px solid var(--colorNeutralStroke2);
+  font-size: var(--fontSizeBase200);
 }
 .automationPanel :is(h2, h3) {
   margin: 0;
@@ -37,6 +51,10 @@
 }
 .automationPanel summary {
   cursor: pointer;
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
   min-height: 36px;
 }
 .automationPanel :is(select, input) {

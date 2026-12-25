@@ -451,6 +451,7 @@ export function AutomationPanel({ account }: { account: Account }) {
       refresh((v) => v + 1);
     }
   }
+  const exampleCmd = `daydream-agent ${location.port} MyTool`;
   return (
     <section className="automationPanel stack" aria-label="自动化授权">
       <div className="row">
@@ -462,10 +463,27 @@ export function AutomationPanel({ account }: { account: Account }) {
         </Button>
       </div>
       <p>
-        本机端口 <code>{location.port}</code>。用 SDK 工具发起配对，例如{" "}
-        <code>daydream-agent {location.port} MyTool</code>。
-        工具名称由对方提供，请在两边核对配对编号。只允许可信工具操作指定梦境，不要分享登录凭据。
+        本机端口 <code className="automationCmdPill">{location.port}</code>。用 SDK
+        工具发起配对，工具名称由对方提供，请在两边核对配对编号。只允许可信工具操作指定梦境，不要分享登录凭据。
       </p>
+      <div className="automationCmdRow">
+        <code className="automationCmdPill" dir="ltr">
+          {exampleCmd}
+        </code>
+        <Button
+          appearance="outline"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(exampleCmd);
+              report("已复制配对命令。");
+            } catch {
+              report("无法自动复制，请手动选择上方命令。");
+            }
+          }}
+        >
+          复制命令
+        </Button>
+      </div>
       {state?.storageError && (
         <output>
           无法确认本机长期授权记录。请检查安全存储、磁盘空间和系统时间，恢复后核对授权。退出登录可使旧授权失效。
@@ -581,7 +599,11 @@ export function AutomationPanel({ account }: { account: Account }) {
           </section>
         );
       })}
-      {!!seen && <small>更新于 {new Date(seen).toLocaleTimeString()} · 每 4 秒刷新</small>}
+      {!!seen && (
+        <small>
+          更新于 {new Date(seen).toLocaleTimeString("zh-CN", { hour12: false })} · 每 4 秒刷新
+        </small>
+      )}
       <details>
         <summary>本次会话操作记录</summary>
         {!state?.history.length && <p>暂无记录。</p>}
@@ -591,8 +613,8 @@ export function AutomationPanel({ account }: { account: Account }) {
             .reverse()
             .map((r, i) => (
               <li key={`${r.at}-${i}`}>
-                {new Date(r.at * 1000).toLocaleTimeString()} · {r.grant.slice(-8)} ·{" "}
-                {human(r.operation)} · {human(r.state)}
+                {new Date(r.at * 1000).toLocaleTimeString("zh-CN", { hour12: false })} ·{" "}
+                {r.grant.slice(-8)} · {human(r.operation)} · {human(r.state)}
               </li>
             ))}
         </ol>

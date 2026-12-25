@@ -1,9 +1,10 @@
 import { Button, Spinner } from "@fluentui/react-components";
-import { type ReactNode, Suspense, lazy, useState } from "react";
+import { CheckmarkRegular, CopyRegular } from "@fluentui/react-icons";
+import { type ReactNode, Suspense, lazy, useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
 import { Accounts } from "./Accounts";
-import { acknowledged } from "./LegalNotice";
+import { acknowledged, copyText } from "./LegalNotice";
 import { VisitPanel } from "./VisitPanel";
 import { native, post, windowsClient } from "./connection";
 import {
@@ -109,6 +110,12 @@ export function SettingsView({
   if (account.product !== "studio")
     cats.push(account.product === "admin" ? "推送通道" : "通知与提醒");
   const [selected, select] = useState(0);
+  const [copiedId, setCopiedId] = useState(false);
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(false), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
   const current = cats[selected] ?? "";
   return (
     <div className="preferences">
@@ -132,16 +139,42 @@ export function SettingsView({
             {account.product === "traveler" && PolicyPanel && (
               <PolicyPanel product="traveler" run={run} />
             )}
-            <p>
-              当前软件　{title} {version}
-            </p>
-            <p>
-              梦境 SDK　{sdkVersion} · 通信协议 {protocolVersion} · 清单格式 {manifestVersion}
-            </p>
-            <p>酒店标识　{account.instance}</p>
-            <p>
-              酒店服务　{account.version} · {account.channel}
-            </p>
+            <dl className="settingsMeta" aria-label="软件与酒店信息">
+              <dt>当前软件</dt>
+              <dd>
+                {title} {version}
+              </dd>
+              <dt>梦境 SDK</dt>
+              <dd>
+                {sdkVersion} · 通信协议 {protocolVersion} · 清单格式 {manifestVersion}
+              </dd>
+              <dt>酒店标识</dt>
+              <dd>
+                <code dir="ltr">{account.instance}</code>
+                <Button
+                  appearance="outline"
+                  icon={copiedId ? <CheckmarkRegular /> : <CopyRegular />}
+                  onClick={async (event) => {
+                    try {
+                      if (typeof navigator.clipboard?.writeText === "function") {
+                        await navigator.clipboard.writeText(account.instance);
+                      } else {
+                        await copyText(account.instance, event);
+                      }
+                      setCopiedId(true);
+                    } catch {
+                      /* fallback manual selection via user-select: text */
+                    }
+                  }}
+                >
+                  {copiedId ? "已复制" : "复制标识"}
+                </Button>
+              </dd>
+              <dt>酒店服务</dt>
+              <dd>
+                {account.version} · {account.channel}
+              </dd>
+            </dl>
             <div>
               <Button onClick={logout}>退出登录</Button>
             </div>

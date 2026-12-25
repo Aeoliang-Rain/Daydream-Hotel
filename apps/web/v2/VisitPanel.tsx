@@ -5,7 +5,13 @@ import {
   makeStyles,
   tokens,
 } from "@fluentui/react-components";
-import { ChevronDownRegular, ChevronRightRegular, InfoRegular } from "@fluentui/react-icons";
+import {
+  ArrowSyncRegular,
+  CheckmarkCircleRegular,
+  ChevronDownRegular,
+  ChevronRightRegular,
+  InfoRegular,
+} from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
 import { native, rpc } from "./connection";
@@ -84,18 +90,40 @@ const useStyles = makeStyles({
     marginTop: "4px",
   },
   disclosureSummary: {
-    display: "inline-flex",
+    display: "flex",
+    width: "100%",
+    boxSizing: "border-box",
     alignItems: "center",
-    gap: "6px",
+    gap: "8px",
     minHeight: "36px",
+    paddingTop: "6px",
+    paddingBottom: "6px",
+    paddingLeft: "8px",
+    paddingRight: "8px",
+    borderRadius: tokens.borderRadiusMedium,
     cursor: "pointer",
     color: tokens.colorNeutralForeground2,
     fontSize: tokens.fontSizeBase200,
     fontWeight: tokens.fontWeightSemibold,
     listStyleType: "none",
+    "&:hover": {
+      backgroundColor: tokens.colorNeutralBackground1Hover,
+    },
     "&::-webkit-details-marker": {
       display: "none",
     },
+  },
+  statusBanner: {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    padding: "10px 12px",
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorStatusSuccessBackground1,
+    border: `1px solid ${tokens.colorStatusSuccessBorder1}`,
+    color: tokens.colorStatusSuccessForeground1,
+    fontSize: tokens.fontSizeBase300,
+    fontWeight: tokens.fontWeightSemibold,
   },
   disclosureBody: {
     display: "flex",
@@ -442,7 +470,7 @@ function PermissionGroup({
             open={expanded}
             onToggle={(e) => setExpanded(e.currentTarget.open)}
           >
-            <summary className={styles.disclosureSummary}>
+            <summary className={styles.disclosureSummary} data-has-chevron="true">
               {expanded ? <ChevronDownRegular aria-hidden /> : <ChevronRightRegular aria-hidden />}
               <span>查看其余 {items.length} 项待确认权限</span>
             </summary>
@@ -487,7 +515,7 @@ function PermissionGroup({
               open={expanded}
               onToggle={(e) => setExpanded(e.currentTarget.open)}
             >
-              <summary className={styles.disclosureSummary}>
+              <summary className={styles.disclosureSummary} data-has-chevron="true">
                 {expanded ? (
                   <ChevronDownRegular aria-hidden />
                 ) : (
@@ -697,7 +725,12 @@ export function VisitPanel({ account }: { account: Account }) {
       )}
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
-      {statusMsg && <output>{statusMsg}</output>}
+      {statusMsg && (
+        <output className={styles.statusBanner}>
+          <CheckmarkCircleRegular aria-hidden />
+          <span>{statusMsg}</span>
+        </output>
+      )}
       {manageTask && (
         <PendingManage
           task={manageTask}
@@ -736,7 +769,8 @@ export function VisitPanel({ account }: { account: Account }) {
         </Button>
         <Button
           className={styles.actionButton}
-          appearance="subtle"
+          appearance="outline"
+          icon={<ArrowSyncRegular />}
           disabled={busy}
           onClick={() => change(revision + 1)}
         >

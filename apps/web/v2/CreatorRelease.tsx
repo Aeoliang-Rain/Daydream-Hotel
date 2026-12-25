@@ -313,7 +313,10 @@ export function CreatorRelease({
       return;
     wait(true);
     const policy = base ? plan : "compatible";
-    const limit = policy === "deadline" ? new Date(cutoff * 1000).toLocaleString() : "";
+    const limit =
+      policy === "deadline"
+        ? new Date(cutoff * 1000).toLocaleString("zh-CN", { hour12: false })
+        : "";
     const source = previous
       ? `替换 ${previous.manifest.version}，采用${changes[policy][0]}${limit}。`
       : "此版本将成为当前上架版本。";

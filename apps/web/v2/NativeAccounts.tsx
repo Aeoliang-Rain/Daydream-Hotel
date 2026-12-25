@@ -255,26 +255,28 @@ export function NativeAccounts({
             <small>
               账号保存：{names[preset(p.policy)]} · {p.saved ? "已保存登录" : "需重新登录"}
             </small>
-            <div className="row">
-              {!current && (
-                <Button
-                  disabled={busy}
-                  onClick={() => void run(signed ? "switch" : "choose", p.id)}
-                >
-                  {signed && !summary.desktop ? "切换" : "打开"}
-                </Button>
-              )}
-              {!p.default && (
-                <Button disabled={busy} onClick={() => void run("default", p.id)}>
-                  设为默认
-                </Button>
-              )}
-              {!current && (
-                <Button disabled={busy} onClick={() => void run("forget", p.id)}>
-                  移除
-                </Button>
-              )}
-            </div>
+            {(!current || !p.default) && (
+              <div className="row">
+                {!current && (
+                  <Button
+                    disabled={busy}
+                    onClick={() => void run(signed ? "switch" : "choose", p.id)}
+                  >
+                    {signed && !summary.desktop ? "切换" : "打开"}
+                  </Button>
+                )}
+                {!p.default && (
+                  <Button disabled={busy} onClick={() => void run("default", p.id)}>
+                    设为默认
+                  </Button>
+                )}
+                {!current && (
+                  <Button disabled={busy} onClick={() => void run("forget", p.id)}>
+                    移除
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         );
       })}

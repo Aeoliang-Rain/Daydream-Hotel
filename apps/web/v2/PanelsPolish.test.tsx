@@ -11,6 +11,19 @@ const postMock = vi.fn();
 const nativeFlag = { value: false };
 const windowsFlag = { value: false };
 
+vi.mock("./hotelStartup", () => ({
+  product: "traveler",
+  title: "白日梦酒店",
+  version: "0.3.1-preview",
+  key: "ddh.traveler.notice",
+  notice: "首次使用声明全文",
+  preferences: {},
+  saved: Promise.resolve(),
+  read: () => null,
+  save: vi.fn(),
+  clear: vi.fn(),
+}));
+
 vi.mock("./connection", () => ({
   get native() {
     return nativeFlag.value;
@@ -30,6 +43,8 @@ import { Creator } from "./Creator";
 import { LegalEditor } from "./LegalEditor";
 import { PolicyView, TextSnapshot, parseLegalDocument } from "./LegalView";
 import { LoginTool } from "./LoginTool";
+import { formatGapRanges } from "./RecoveryPanel";
+import { SettingsView } from "./SettingsView";
 import { StoragePanel } from "./StoragePanel";
 import { PendingManage, VisitPanel } from "./VisitPanel";
 
@@ -550,6 +565,125 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     const aiBtn = screen.getByRole("button", { name: "登录时配对 AI（可选）" });
     expect(aiBtn.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector("button svg")).toBeTruthy();
+  });
+
+  it("enforces R5 UI polish: full-row disclosures, sticky settings rail, 3-col studio grid, rail/bottom spacing, gap merging, mask fade, and settings metadata", async () => {
+    // R5-UI-1: full-row flex summaries across LegalView, VisitPanel, hotel.css
+    const legalSrc = readFileSync(resolve(process.cwd(), "v2/LegalView.tsx"), "utf8");
+    expect(legalSrc).toContain('display: "flex"');
+    expect(legalSrc).toContain('width: "100%"');
+    expect(legalSrc).toContain('minHeight: "44px"');
+    expect(legalSrc).toContain("colorNeutralBackground1Hover");
+
+    const visitSrc = readFileSync(resolve(process.cwd(), "v2/VisitPanel.tsx"), "utf8");
+    expect(visitSrc).toContain('display: "flex"');
+    expect(visitSrc).toContain('data-has-chevron="true"');
+    expect(visitSrc).toContain('appearance="outline"');
+    expect(visitSrc).toContain("<ArrowSyncRegular />");
+
+    const hotelCss = readFileSync(resolve(process.cwd(), "v2/hotel.css"), "utf8");
+    expect(hotelCss).toMatch(/\.sky\s+summary\s*\{[^}]*display:\s*flex;[^}]*width:\s*100%;/s);
+    expect(hotelCss).toContain(".sky summary:not([data-has-chevron])::before");
+    // R5-UI-2: sticky desktop settings nav + mobile static reset
+    expect(hotelCss).toMatch(/\.preferences\s+nav\s*\{[^}]*position:\s*sticky;[^}]*top:\s*24px;/s);
+    expect(hotelCss).toMatch(/@container\s*\(width\s*<=\s*720px\)[\s\S]*position:\s*static;/);
+    // R5-UI-4: 22px desktop nav icons + 2px mobile pill breathing room
+    expect(hotelCss).toMatch(/\.rail\s+button:not\(\.mark\)\s+svg\s*\{[^}]*width:\s*22px;/s);
+    expect(hotelCss).toMatch(
+      /\[data-layout="phone"\]\s+\.rail\s+button\[aria-current="page"\]::before\s*\{[^}]*top:\s*2px;/s,
+    );
+    // R5-UI-8: night disabled button border token
+    expect(hotelCss).toMatch(
+      /\.sky\[data-tone="night"\]\s+\.fui-Button:disabled\s*\{[^}]*border-color:\s*var\(--colorNeutralStrokeDisabled\);/s,
+    );
+
+    // R5-UI-3: explicit 3-column studio create grid with 1fr narrow fallback
+    const creatorCss = readFileSync(resolve(process.cwd(), "v2/Creator.css"), "utf8");
+    expect(creatorCss).toContain("grid-template-columns: repeat(3, minmax(0, 1fr))");
+    expect(creatorCss).toMatch(
+      /@container\s+studio\s*\(max-width:\s*640px\)[\s\S]*grid-template-columns:\s*1fr;/,
+    );
+
+    // R5-UI-5: contiguous missing-hour range folding
+    const baseHour = Math.floor(new Date(2026, 11, 25, 5, 0, 0).getTime() / 1000);
+    const contiguous = Array.from({ length: 18 }, (_, i) => baseHour + i * 3600);
+    expect(formatGapRanges(contiguous)).toEqual(["12/25 05:00–22:00"]);
+    const splitGaps = [
+      baseHour,
+      baseHour + 3600,
+      baseHour + 5 * 3600,
+      Math.floor(new Date(2026, 11, 25, 23, 0, 0).getTime() / 1000),
+      Math.floor(new Date(2026, 11, 26, 0, 0, 0).getTime() / 1000),
+    ];
+    expect(formatGapRanges(splitGaps)).toEqual([
+      "12/25 05:00–06:00",
+      "12/25 10:00",
+      "12/25 23:00–12/26 00:00",
+    ]);
+
+    // R5-UI-6: mobile portrait backdrop fade mask + merged single-row accepted policy
+    const arrivalCss = readFileSync(resolve(process.cwd(), "v2/Arrival.css"), "utf8");
+    expect(arrivalCss).toContain(
+      "mask-image: linear-gradient(to bottom, currentColor 72%, transparent 100%)",
+    );
+    const { container: policyWrap } = render(
+      <FluentProvider theme={webLightTheme}>
+        <PolicyView
+          confirmed
+          confirmedAction={<button type="button">取消接受，暂不登录</button>}
+          policy={{
+            digest: "d".repeat(64),
+            instance: "inst-1",
+            scope: "hotel",
+            date: "2026-12-26",
+            revision: 2,
+            terms: "# 条款",
+            privacy: "# 隐私",
+            contact: "privacy@hotel.example",
+            operator: "Daydream",
+            name: "白日梦酒店",
+            rights: "权利",
+            optional: [],
+            agreementDigest: "a".repeat(64),
+            privacyDigest: "p".repeat(64),
+          }}
+        />
+      </FluentProvider>,
+    );
+    const acceptedRow = policyWrap.querySelector(".legalAcceptedRow");
+    expect(acceptedRow?.textContent).toContain("已接受第 2 版协议");
+    expect(acceptedRow?.textContent).toContain("取消接受，暂不登录");
+    cleanup();
+
+    // R5-UI-8: SettingsView semantic <dl> software metadata with monospace instance UUID & copy button
+    postMock.mockResolvedValue({ current: baseAccount.id, context: "ctx", others: [] });
+    rpcMock.mockResolvedValue({
+      ...baseAccount,
+      loginChoices: { preset: "personal", cloudAllowed: [], localAllowed: [] },
+    });
+    const { container: settingsWrap } = render(
+      <FluentProvider theme={webLightTheme}>
+        <SettingsView
+          prepared={{
+            app: "traveler",
+            version: "0.3.1-preview",
+            text: "声明",
+            digest: "a".repeat(64),
+            summary: ["摘要"],
+          }}
+          run={(fn) => void fn()}
+          account={{ ...baseAccount, product: "admin" }}
+          logout={vi.fn()}
+          appearance={<div />}
+        />
+      </FluentProvider>,
+    );
+    await waitFor(() => {
+      const metaDl = settingsWrap.querySelector("dl.settingsMeta");
+      expect(metaDl).toBeTruthy();
+      expect(metaDl?.querySelector("code")?.textContent).toBe(baseAccount.instance);
+    });
+    expect(screen.getByRole("button", { name: "复制标识" })).toBeTruthy();
   });
 
   it("AdminView unifies overview cards, StoragePanel renders segmented capacity bar, hides spurious 使用中 when unfiltered, and formats zh-CN 24h timestamps", async () => {

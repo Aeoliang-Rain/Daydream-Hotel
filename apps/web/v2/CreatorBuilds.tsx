@@ -273,7 +273,9 @@ export function CreatorBuilds({
                   >
                     <Icon aria-hidden />
                     <strong>{j.version || j.revision.slice(0, 12)}</strong>
-                    <span>{j.created && new Date(j.created).toLocaleString()}</span>
+                    <span>
+                      {j.created && new Date(j.created).toLocaleString("zh-CN", { hour12: false })}
+                    </span>
                     <Badge appearance="tint">{title}</Badge>
                     <span>{expanded ? "收起" : "详情"}</span>
                   </button>
@@ -281,7 +283,10 @@ export function CreatorBuilds({
                     <div className="creatorJobBody stack">
                       <code>提交 {j.revision}</code>
                       {j.until_time && !j.revoked && (
-                        <p>兼容截止 · {new Date(j.until_time).toLocaleString()}</p>
+                        <p>
+                          兼容截止 ·{" "}
+                          {new Date(j.until_time).toLocaleString("zh-CN", { hour12: false })}
+                        </p>
                       )}
                       {j.failure && <code>{j.failure}</code>}
                       {(buildIssue(j.failure) || statuses[j.status]?.[1]) && (

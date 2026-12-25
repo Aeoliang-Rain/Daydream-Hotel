@@ -210,7 +210,7 @@ export function LegalRights({ admin = false }: { admin?: boolean }) {
               <p>编号　{item.id}</p>
               {item.account && <p>旅者编号　{item.account}</p>}
               <p>
-                处理目标日期　{new Date(item.due).toLocaleString("zh-CN")}
+                处理目标日期　{new Date(item.due).toLocaleString("zh-CN", { hour12: false })}
                 {item.late && ["new", "verified", "appeal"].includes(item.status) && " · 已逾期"}
               </p>
               <p>

@@ -27,9 +27,10 @@
   min-width: 32px;
 }
 .studioLab summary {
-  display: inline-flex;
+  display: flex;
+  width: 100%;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-height: 36px;
   cursor: pointer;
   list-style: none;

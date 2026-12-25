@@ -1,5 +1,5 @@
 import { Button, Checkbox, makeStyles, tokens } from "@fluentui/react-components";
-import { ChevronRightRegular } from "@fluentui/react-icons";
+import { CheckmarkCircleRegular, ChevronRightRegular } from "@fluentui/react-icons";
 import { Fragment, type ReactNode, useEffect, useState } from "react";
 import { ManualCopy, copyText, snapshot } from "./LegalNotice";
 import { hostPlatform, rpc } from "./connection";
@@ -22,24 +22,39 @@ const useStyles = makeStyles({
     containerType: "inline-size",
     borderRadius: tokens.borderRadiusLarge,
     border: `1px solid ${tokens.colorNeutralStroke2}`,
-    paddingTop: "10px",
-    paddingBottom: "10px",
-    paddingLeft: "14px",
-    paddingRight: "14px",
+    paddingTop: 0,
+    paddingBottom: 0,
+    paddingLeft: 0,
+    paddingRight: 0,
+    overflow: "hidden",
     backgroundColor: tokens.colorNeutralBackground1,
     "&[open] > summary [data-disclosure-chevron]": {
       transform: "rotate(90deg)",
     },
+    "& > :not(summary)": {
+      paddingLeft: "14px",
+      paddingRight: "14px",
+      paddingBottom: "14px",
+    },
   },
   summary: {
-    display: "inline-flex",
+    display: "flex",
+    width: "100%",
+    boxSizing: "border-box",
     alignItems: "center",
-    gap: "6px",
-    minHeight: "36px",
+    gap: "8px",
+    minHeight: "44px",
+    paddingTop: "10px",
+    paddingBottom: "10px",
+    paddingLeft: "14px",
+    paddingRight: "14px",
     cursor: "pointer",
     fontWeight: tokens.fontWeightSemibold,
     color: tokens.colorNeutralForeground1,
     listStyleType: "none",
+    "&:hover": {
+      backgroundColor: tokens.colorNeutralBackground1Hover,
+    },
     "&::-webkit-details-marker": {
       display: "none",
     },
@@ -401,9 +416,16 @@ export function TextSnapshot({ value, title }: { value: string; title: string })
 export function PolicyView({
   policy,
   confirmed,
+  confirmedAction,
   review,
   busy = false,
-}: { policy: Policy; confirmed?: boolean; review?: (v: Receipt) => void; busy?: boolean }) {
+}: {
+  policy: Policy;
+  confirmed?: boolean;
+  confirmedAction?: ReactNode;
+  review?: (v: Receipt) => void;
+  busy?: boolean;
+}) {
   const styles = useStyles();
   const [opened, read] = useState("");
   const dream = policy.scope !== "hotel";
@@ -495,7 +517,15 @@ export function PolicyView({
           </Button>
         </>
       )}
-      {confirmed && <output>已接受第 {policy.revision} 版协议</output>}
+      {confirmed && (
+        <div className="row legalAcceptedRow">
+          <output className="legalAcceptedBadge">
+            <CheckmarkCircleRegular aria-hidden />
+            <span>已接受第 {policy.revision} 版协议</span>
+          </output>
+          {confirmedAction}
+        </div>
+      )}
     </div>
   );
 }

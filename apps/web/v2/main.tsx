@@ -1,5 +1,6 @@
 import {
   Button,
+  Field,
   FluentProvider,
   Select,
   Spinner,
@@ -397,50 +398,58 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     window.addEventListener("hotel-connection", disconnect);
     return () => window.removeEventListener("hotel-connection", disconnect);
   }, [me, offline, reconnect, run]);
-  const appearance = (
-    <div className="stack">
-      <div className="row">
+  const renderAppearance = (labeled: boolean) => {
+    const toneControl = (
+      <Select
+        aria-label="外观主题"
+        value={toneChoice}
+        onChange={(e) => {
+          const next = e.target.value as ToneChoice;
+          setToneChoice(next);
+          if (next === "system") {
+            clear?.("ddh.tone");
+            setSystemNight(
+              typeof matchMedia === "function"
+                ? matchMedia("(prefers-color-scheme: dark)").matches
+                : false,
+            );
+          } else {
+            save("ddh.tone", next);
+          }
+        }}
+      >
+        <option value="system">跟随系统</option>
+        <option value="day">云海酒店（浅色）</option>
+        <option value="night">星轨夜车（深色）</option>
+      </Select>
+    );
+    const motionControl = (
+      <Select
+        aria-label="背景动效"
+        value={motion}
+        onChange={(e) => {
+          animate(e.target.value);
+          save("ddh.motion", e.target.value);
+        }}
+      >
+        <option value="play">动态场景</option>
+        <option value="pause">暂停动画</option>
+        <option value="off">关闭背景</option>
+      </Select>
+    );
+    return (
+      <div className="stack">
         {unsaved && <output>未能保存本机偏好，下次打开时可能需要重新选择。</output>}
-        <Select
-          aria-label="外观主题"
-          value={toneChoice}
-          onChange={(e) => {
-            const next = e.target.value as ToneChoice;
-            setToneChoice(next);
-            if (next === "system") {
-              clear?.("ddh.tone");
-              setSystemNight(
-                typeof matchMedia === "function"
-                  ? matchMedia("(prefers-color-scheme: dark)").matches
-                  : false,
-              );
-            } else {
-              save("ddh.tone", next);
-            }
-          }}
-        >
-          <option value="system">跟随系统</option>
-          <option value="day">云海酒店（浅色）</option>
-          <option value="night">星轨夜车（深色）</option>
-        </Select>
-        <Select
-          aria-label="背景动效"
-          value={motion}
-          onChange={(e) => {
-            animate(e.target.value);
-            save("ddh.motion", e.target.value);
-          }}
-        >
-          <option value="play">动态场景</option>
-          <option value="pause">暂停动画</option>
-          <option value="off">关闭背景</option>
-        </Select>
+        <div className="row">
+          {labeled ? <Field label="外观主题">{toneControl}</Field> : toneControl}
+          {labeled ? <Field label="背景动效">{motionControl}</Field> : motionControl}
+        </div>
+        {osReducedMotion && motion === "play" && (
+          <small>系统已开启「减少动态效果」，动态场景当前已自动停用。</small>
+        )}
       </div>
-      {osReducedMotion && motion === "play" && (
-        <small>系统已开启「减少动态效果」，动态场景当前已自动停用。</small>
-      )}
-    </div>
-  );
+    );
+  };
   const icons =
     product === "admin"
       ? [<SettingsRegular key="SettingsRegular" />, <PersonRegular key="PersonRegular" />]
@@ -516,7 +525,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
                 prepared={prepared}
                 run={run}
                 account={me}
-                appearance={appearance}
+                appearance={renderAppearance(true)}
                 logout={() =>
                   run(async () => {
                     await post("logout");
@@ -608,7 +617,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
                 <TransferPanel offline />
               </Suspense>
             )}
-            {seen && appearance}
+            {seen && renderAppearance(false)}
           </div>
         </main>
       ) : product === "traveler" && TravelerWorkspace ? (

@@ -66,9 +66,10 @@ const useStyles = makeStyles({
     },
     "& summary": {
       minHeight: "36px",
-      display: "inline-flex",
+      display: "flex",
+      width: "100%",
       alignItems: "center",
-      gap: "6px",
+      gap: "8px",
       cursor: "pointer",
       listStyleType: "none",
       "&::-webkit-details-marker": {

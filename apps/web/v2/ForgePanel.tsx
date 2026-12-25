@@ -36,11 +36,13 @@ function RecordRow({ item, decide }: { item: ForgeRequest; decide?: Decide }) {
         {item.title} · {item.version} · {status[item.status]}
       </strong>
       <span>
-        仓库 #{item.repository} · {new Date(item.requested).toLocaleString()}
+        仓库 #{item.repository} ·{" "}
+        {new Date(item.requested).toLocaleString("zh-CN", { hour12: false })}
       </span>
       {item.scope && (
         <span>
-          {scopes[item.scope]} {item.expires && new Date(item.expires).toLocaleString()}
+          {scopes[item.scope]}{" "}
+          {item.expires && new Date(item.expires).toLocaleString("zh-CN", { hour12: false })}
         </span>
       )}
       <details>
@@ -159,7 +161,7 @@ export function ForgePanel({
   const decide: Decide = (item, choice) => {
     const action =
       choice.status === "approved"
-        ? `批准 · ${scopes[choice.scope]}${choice.scope === "until" ? ` ${new Date(choice.until * 1000).toLocaleString()}` : ""}`
+        ? `批准 · ${scopes[choice.scope]}${choice.scope === "until" ? ` ${new Date(choice.until * 1000).toLocaleString("zh-CN", { hour12: false })}` : ""}`
         : choice.status === "revoked"
           ? "撤销许可"
           : "拒绝申请";

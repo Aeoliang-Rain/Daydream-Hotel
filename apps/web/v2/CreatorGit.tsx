@@ -40,7 +40,7 @@ const refs = (text: string) => [
 function duration(row: Access) {
   if (row.used) return "已用完";
   if (!row.until) return "持续至撤销";
-  return `${(row.once ? "单次 · " : "") + new Date(row.until * 1000).toLocaleString()} 到期`;
+  return `${(row.once ? "单次 · " : "") + new Date(row.until * 1000).toLocaleString("zh-CN", { hour12: false })} 到期`;
 }
 function rights(scope: Scope) {
   return [
@@ -316,7 +316,9 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
           </strong>
           <small>
             {rights(row.scope)} · {duration(row)} ·{" "}
-            {row.last ? `上次使用 ${new Date(row.last * 1000).toLocaleString()}` : "尚未使用"}
+            {row.last
+              ? `上次使用 ${new Date(row.last * 1000).toLocaleString("zh-CN", { hour12: false })}`
+              : "尚未使用"}
           </small>
           <code>
             {location.origin}/git/{row.scope.repository}.git

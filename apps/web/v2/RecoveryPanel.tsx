@@ -67,8 +67,36 @@ type VerifyReply = {
 };
 const valid = (s: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
-const date = (s: string) => new Date(s).toLocaleString();
+const date = (s: string) => new Date(s).toLocaleString("zh-CN", { hour12: false });
 const stamp = (s: string) => (s ? Math.floor(Date.parse(`${s}T00:00:00`) / 1000) : undefined);
+
+function pad2(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+export function formatGapRanges(gaps: number[]): string[] {
+  const sorted = [...new Set(gaps)].sort((a, b) => a - b);
+  if (!sorted.length) return [];
+  const runs: Array<[number, number]> = [];
+  for (const ts of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && ts - last[1] === 3600) {
+      last[1] = ts;
+    } else {
+      runs.push([ts, ts]);
+    }
+  }
+  return runs.map(([start, end]) => {
+    const a = new Date(start * 1000);
+    const b = new Date(end * 1000);
+    const aDay = `${pad2(a.getMonth() + 1)}/${pad2(a.getDate())}`;
+    const aTime = `${pad2(a.getHours())}:${pad2(a.getMinutes())}`;
+    if (start === end) return `${aDay} ${aTime}`;
+    const bDay = `${pad2(b.getMonth() + 1)}/${pad2(b.getDate())}`;
+    const bTime = `${pad2(b.getHours())}:${pad2(b.getMinutes())}`;
+    return aDay === bDay ? `${aDay} ${aTime}–${bTime}` : `${aDay} ${aTime}–${bDay} ${bTime}`;
+  });
+}
 
 export function DelegatedRecovery({ run }: { run: Run }) {
   const [items, set] = useState<{ dream: string; title: string; expires: string }[]>([]);
@@ -456,7 +484,9 @@ export function History({
             <div className="panel stack">
               <strong>
                 最近通过校验的恢复点 ·{" "}
-                {health.latest ? new Date(health.latest).toLocaleString() : "尚无"}
+                {health.latest
+                  ? new Date(health.latest).toLocaleString("zh-CN", { hour12: false })
+                  : "尚无"}
               </strong>
               <p>
                 已锁定 {health.locked} · 待校验 {health.pending} · 校验异常 {health.failed}
@@ -468,12 +498,31 @@ export function History({
               {!health.directoryHealthy && (
                 <p role="alert">恢复点目录或数据异常，已暂停清理。请逐项校验与修复。</p>
               )}
-              {health.gaps.length > 0 && (
-                <p role="alert">
-                  最近 24 个整点内缺失的小时档（本地时间） ·{" "}
-                  {health.gaps.map((t) => new Date(t * 1000).toLocaleString()).join("、")}
-                </p>
-              )}
+              {health.gaps.length > 0 &&
+                (() => {
+                  const ranges = formatGapRanges(health.gaps);
+                  const preview = ranges.slice(0, 3).join("、");
+                  return (
+                    <>
+                      <p role="alert">
+                        最近 24 个整点缺失 {health.gaps.length} 个小时档（本地时间：{preview}
+                        {ranges.length > 3 ? ` 等 ${ranges.length} 段` : ""}）
+                      </p>
+                      {ranges.length > 3 && (
+                        <details>
+                          <summary>查看全部 {health.gaps.length} 个缺失小时档明细</summary>
+                          <p>
+                            {health.gaps
+                              .map((t) =>
+                                new Date(t * 1000).toLocaleString("zh-CN", { hour12: false }),
+                              )
+                              .join("、")}
+                          </p>
+                        </details>
+                      )}
+                    </>
+                  );
+                })()}
               <small>
                 分档按 UTC 时间计算，列表使用本地时间。手动保护点可明确解锁，回档前保护点始终锁定。
               </small>
@@ -481,7 +530,7 @@ export function History({
           )}
 
           {!dream && (
-            <div className="row">
+            <div className="row rowAlignEnd">
               <Field label="回档范围">
                 <Select
                   disabled={busy}
@@ -525,7 +574,7 @@ export function History({
             </div>
           )}
           {dream && !delegated && <Delegates dream={dream} run={run} />}
-          <div className="row">
+          <div className="row rowAlignEnd">
             <Field label="开始日期">
               <Input disabled={busy} type="date" value={from} onChange={(_, d) => since(d.value)} />
             </Field>
