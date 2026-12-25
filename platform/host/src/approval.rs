@@ -126,6 +126,9 @@ pub(super) async fn present(
     ) {
         return Ok(());
     }
+    if cmd == "checkManagePrompt" && result["state"] == "pending" {
+        return Ok(());
+    }
     if result["state"] != "pending" || !matches!(cmd, "privacyRead" | "openCloudManage") {
         if let Some(session) = c.privacy.as_mut()
             && session
@@ -281,5 +284,146 @@ mod tests {
         }
         h.append(GUARD, "w".repeat(43).parse().unwrap());
         assert!(Session::receive(login(), &h).is_none());
+    }
+
+    fn connection_with_active_prompt(prompt_id: Uuid) -> Connection {
+        let mut h = HeaderMap::new();
+        h.insert(GUARD, "g".repeat(43).parse().unwrap());
+        let mut session = Session::receive(
+            Login {
+                internal: true,
+                tunnel: true,
+                origin: "https://approval.example".into(),
+            },
+            &h,
+        )
+        .unwrap();
+        let manage_url = Url::parse(&format!("https://approval.example/_ddh/manage/{prompt_id}"))
+            .unwrap();
+        let channel = BrowserChannel::new_single_stream(&manage_url);
+        session.active = Some(Task {
+            id: prompt_id,
+            until: Instant::now() + Duration::from_secs(120),
+            channel,
+        });
+        let entry = "https://hotel.example".to_owned();
+        #[cfg(any(windows, target_os = "android"))]
+        let binding = profiles::Binding::new(
+            profiles::Route {
+                entry: entry.clone(),
+                proxy: String::new(),
+                headers: Default::default(),
+            },
+            &json!({}),
+        )
+        .unwrap();
+        Connection {
+            disconnected: false,
+            choices: choices::Choices::default(),
+            privacy: Some(session),
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            automation: Default::default(),
+            #[cfg(any(windows, target_os = "android"))]
+            binding,
+            #[cfg(windows)]
+            surfaces: None,
+            entry,
+            routing: String::new(),
+            instance: Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: true,
+            session: None,
+            modes: vec!["internal".into()],
+            legal: json!({}),
+            session_gen: next_session_gen(),
+            #[cfg(any(windows, target_os = "android"))]
+            verified_custody: None,
+            #[cfg(any(windows, target_os = "android"))]
+            custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_manage_prompt_pending_preserves_active_tunnel_until_terminal_or_cancel() {
+        let prompt_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        // 1. Repeated checkManagePrompt polls returning "pending" must keep session.active alive.
+        let mut conn = connection_with_active_prompt(prompt_id);
+        for _ in 0..3 {
+            let mut pending = json!({"state": "pending"});
+            present(
+                &mut conn,
+                0,
+                "checkManagePrompt",
+                &json!({"prompt": prompt_id.to_string()}),
+                &mut pending,
+            )
+            .await
+            .unwrap();
+            let active = conn
+                .privacy
+                .as_ref()
+                .and_then(|s| s.active.as_ref())
+                .expect("active manage tunnel must stay alive while pending");
+            assert_eq!(active.id, prompt_id);
+        }
+
+        // A terminal status for a different prompt ID must not clear the current active task.
+        let mut other_done = json!({"state": "completed"});
+        present(
+            &mut conn,
+            0,
+            "checkManagePrompt",
+            &json!({"prompt": other_id.to_string()}),
+            &mut other_done,
+        )
+        .await
+        .unwrap();
+        assert!(conn.privacy.as_ref().unwrap().active.is_some());
+
+        // 2. Terminal checkManagePrompt states clear session.active cleanly.
+        for terminal_state in ["completed", "cancelled", "expired"] {
+            let mut c = connection_with_active_prompt(prompt_id);
+            let mut reply = json!({"state": terminal_state});
+            present(
+                &mut c,
+                0,
+                "checkManagePrompt",
+                &json!({"prompt": prompt_id.to_string()}),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+            assert!(
+                c.privacy.as_ref().unwrap().active.is_none(),
+                "expected session.active cleared on checkManagePrompt state={terminal_state}"
+            );
+        }
+
+        // 3. Explicit cancelPrivacy and endPrivacyRun always clear session.active.
+        for stop_cmd in ["cancelPrivacy", "endPrivacyRun"] {
+            let mut c = connection_with_active_prompt(prompt_id);
+            let mut reply = json!({"state": "pending"});
+            present(
+                &mut c,
+                0,
+                stop_cmd,
+                &json!({"prompt": prompt_id.to_string()}),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+            assert!(
+                c.privacy.as_ref().unwrap().active.is_none(),
+                "expected session.active cleared on {stop_cmd}"
+            );
+        }
     }
 }
