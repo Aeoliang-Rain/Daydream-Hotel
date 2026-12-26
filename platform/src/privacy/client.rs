@@ -74,9 +74,10 @@ impl Interactive {
         }))
     }
     pub(super) fn authenticated(&self, h: &HeaderMap) -> bool {
-        self.guard
-            .as_ref()
-            .is_none_or(|g| h.get(GUARD).is_some_and(|v| digest(v.as_bytes()) == *g))
+        self.guard.as_ref().is_none_or(|g| {
+            h.get(GUARD)
+                .is_some_and(|v| ct_eq_str(&digest(v.as_bytes()), g))
+        })
     }
 }
 
@@ -236,5 +237,28 @@ mod tests {
         p.tunnel = None;
         assert!(!bound_native_login(true, &p));
         assert!(!bound_native_login(false, &p));
+    }
+
+    #[test]
+    fn interactive_authenticated_enforces_constant_time_guard() {
+        let token = "secret-native-guard-token";
+        let guarded = Interactive {
+            envelope: Value::Null,
+            guard: Some(digest(token.as_bytes())),
+            window: Arc::new(tls_channel::Window::new()),
+        };
+        let mut h = HeaderMap::new();
+        assert!(!guarded.authenticated(&h));
+        h.insert(GUARD, HeaderValue::from_static("wrong-token"));
+        assert!(!guarded.authenticated(&h));
+        h.insert(GUARD, HeaderValue::from_static(token));
+        assert!(guarded.authenticated(&h));
+
+        let web = Interactive {
+            envelope: Value::Null,
+            guard: None,
+            window: Arc::new(tls_channel::Window::new()),
+        };
+        assert!(web.authenticated(&HeaderMap::new()));
     }
 }

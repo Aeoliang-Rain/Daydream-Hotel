@@ -113,6 +113,14 @@ fn key(g: &Gateway, h: &HeaderMap, handle: &str) -> Res<String> {
         .ok_or_else(deny)?;
     Ok(digest(format!("{k}.{handle}").as_bytes()))
 }
+pub(super) fn caller_product(h: &HeaderMap) -> Option<&'static str> {
+    ["traveler", "studio", "admin"]
+        .into_iter()
+        .find(|product| {
+            env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
+                .is_ok_and(|value| check(h, "x-identity-key", &value).is_ok())
+        })
+}
 fn valid_web_callback(raw: &str) -> bool {
     web_url(raw).is_ok_and(|cb| {
         cb.scheme() == "https"
@@ -149,13 +157,7 @@ async fn grant(
     }
     let callback = field("redirect_uri")?;
     let cb = web_url(&callback)?;
-    let product = ["traveler", "studio", "admin"]
-        .into_iter()
-        .find(|product| {
-            env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
-                .is_ok_and(|value| check(&h, "x-identity-key", &value).is_ok())
-        })
-        .ok_or_else(deny)?;
+    let product = caller_product(&h).ok_or_else(deny)?;
     if field("scope")? != "openid" && !(product == "traveler" && field("scope")? == "openid email") {
         return Err(deny());
     }
@@ -467,6 +469,7 @@ async fn forward(
             out = out.header(k, v);
         }
     }
+    let mut completed_operation: Option<String> = None;
     if let Some(v) = headers.get(header::LOCATION) {
         let u = public
             .join(v.to_str().map_err(|_| deny())?)
@@ -475,41 +478,57 @@ async fn forward(
         if !((u.origin() == public.origin() && target(u.path())) || is_callback) {
             return Err(deny());
         }
-        if is_callback
-            && u.fragment().is_none()
-            && l.expires > now()
-            && let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key)
-        {
-            let params: Vec<_> = u.query_pairs().collect();
-            let codes: Vec<_> = params.iter().filter(|(k, _)| k == "code").collect();
-            let states: Vec<_> = params.iter().filter(|(k, _)| k == "state").collect();
-            let expected_state = allowed_url(&g, &l.authorize).ok().and_then(|auth| {
-                auth.query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-            });
-            if codes.len() == 1
-                && !codes[0].1.is_empty()
-                && states.len() == 1
-                && expected_state.as_deref() == Some(states[0].1.as_ref())
-            {
-                let operation = visit::operation(*instance, product, nonce, &codes[0].1);
-                let mut verified = l.verified.lock().unwrap();
-                if verified.is_none() {
-                    *verified = Some(visit::receipt_v2(
-                        key,
-                        &operation,
-                        l.tool.as_ref(),
-                        "personal",
-                        &std::collections::BTreeSet::new(),
-                    ));
-                }
-            }
+        if is_callback {
+            completed_operation = record_provider_callback(&g, &l, &u);
         }
         out = out.header(header::LOCATION, u.as_str());
     }
-    out.body(Body::from_stream(response.bytes_stream()))
-        .map_err(|_| deny())
+    let mut built = out
+        .body(Body::from_stream(response.bytes_stream()))
+        .map_err(|_| deny())?;
+    if let Some(operation) = completed_operation {
+        approval::complete(&g, &l, &operation, &mut built)?;
+    }
+    Ok(built)
+}
+
+fn record_provider_callback(g: &Gateway, l: &Login, u: &url::Url) -> Option<String> {
+    if u.fragment().is_some() || l.expires <= now() {
+        return None;
+    }
+    let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key) else {
+        return None;
+    };
+    let params: Vec<_> = u.query_pairs().collect();
+    let codes: Vec<_> = params.iter().filter(|(k, _)| k == "code").collect();
+    let states: Vec<_> = params.iter().filter(|(k, _)| k == "state").collect();
+    let expected_state = allowed_url(g, &l.authorize).ok().and_then(|auth| {
+        auth.query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+    });
+    if codes.len() != 1
+        || codes[0].1.is_empty()
+        || states.len() != 1
+        || !expected_state
+            .as_deref()
+            .is_some_and(|exp| ct_eq_str(exp, states[0].1.as_ref()))
+    {
+        return None;
+    }
+    let operation = visit::operation(*instance, product, nonce, &codes[0].1);
+    let mut verified = l.verified.lock().unwrap();
+    if verified.is_none() {
+        *verified = Some(visit::receipt_v2(
+            key,
+            &operation,
+            l.tool.as_ref(),
+            "personal",
+            &std::collections::BTreeSet::new(),
+        ));
+        return Some(operation);
+    }
+    None
 }
 // This rustls endpoint lives only inside an authenticated protocol upgrade.
 // Its router exposes neither the product API nor the gateway control plane.
@@ -904,5 +923,96 @@ mod tests {
             evaluate_privacy_entry(origin, true, Some("http://127.0.0.1:4920/sub"), None),
             PrivacyEntryStatus::Invalid
         );
+    }
+
+    #[test]
+    fn provider_callback_completes_privacy_interaction_and_sets_cookie_for_external() {
+        let visit_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[7u8; 32]);
+        let g = Gateway {
+            web_callbacks: HashMap::new(),
+            visit_key: Some(visit_key),
+            activations: Default::default(),
+            admin_key: None,
+            hotel_ui: false,
+            tls: None,
+            origin: "https://auth.example.test".into(),
+            private: "http://127.0.0.1:8080".into(),
+            http: reqwest::Client::new(),
+            hotel_http: reqwest::Client::new(),
+            keys: vec![],
+            tickets: Mutex::default(),
+            active: Mutex::default(),
+            launch_rate: RateLimiter::new(10, Duration::from_secs(60)),
+            approval_rate: RateLimiter::new(10, Duration::from_secs(60)),
+        };
+        let instance = uuid::Uuid::new_v4();
+        let state_tok = "a".repeat(43);
+        let nonce_tok = "b".repeat(43);
+        let make_login = |mode: &str, web: bool| Login {
+            product: "traveler",
+            tool: None,
+            request: Some((instance, "traveler", nonce_tok.clone())),
+            verified: Mutex::default(),
+            interaction: Mutex::default(),
+            mode: mode.into(),
+            web,
+            admin_client: false,
+            screen: Default::default(),
+            tunnel: None,
+            account_key: "acct".into(),
+            ticket_expires: now() + 180,
+            expires: now() + 300,
+            authorize: format!(
+                "https://auth.example.test/auth/v1/oidc/authorize?client_id=hotel-web&state={state_tok}&nonce={nonce_tok}"
+            ),
+            callback: "https://app.example.test/client/callback".into(),
+            jar: Jar::default(),
+        };
+
+        // 1. External provider callback records verified receipt, interaction proof, and privacy cookie.
+        let ext = make_login("external", true);
+        let good_cb = url::Url::parse(&format!(
+            "https://app.example.test/client/callback?code=authcode123&state={state_tok}"
+        ))
+        .unwrap();
+        let op = record_provider_callback(&g, &ext, &good_cb).expect("callback operation");
+        assert!(ext.verified.lock().unwrap().is_some());
+        let mut resp = StatusCode::FOUND.into_response();
+        approval::complete(&g, &ext, &op, &mut resp).unwrap();
+        assert!(ext.interaction.lock().unwrap().is_some());
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("external provider login must set privacy browser cookie");
+        assert!(set_cookie.starts_with(&format!("{}=", privacy::cookie_name(&op))));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        // Second call is idempotent/no-op once verified is populated.
+        assert!(record_provider_callback(&g, &ext, &good_cb).is_none());
+
+        // 2. Native internal provider callback records interaction proof without setting external cookie.
+        let native_internal = make_login("internal", false);
+        let op2 = record_provider_callback(&g, &native_internal, &good_cb).expect("op");
+        let mut resp2 = StatusCode::FOUND.into_response();
+        approval::complete(&g, &native_internal, &op2, &mut resp2).unwrap();
+        assert!(native_internal.interaction.lock().unwrap().is_some());
+        assert!(resp2.headers().get(header::SET_COOKIE).is_none());
+
+        // 3. Mismatched state, fragment, duplicate code, or expired login are rejected.
+        let bad_state = make_login("external", true);
+        let wrong_cb = url::Url::parse(&format!(
+            "https://app.example.test/client/callback?code=authcode123&state={}",
+            "z".repeat(43)
+        ))
+        .unwrap();
+        assert!(record_provider_callback(&g, &bad_state, &wrong_cb).is_none());
+        let frag_cb = url::Url::parse(&format!(
+            "https://app.example.test/client/callback?code=authcode123&state={state_tok}#frag"
+        ))
+        .unwrap();
+        assert!(record_provider_callback(&g, &bad_state, &frag_cb).is_none());
+        assert!(bad_state.verified.lock().unwrap().is_none());
+        assert!(bad_state.interaction.lock().unwrap().is_none());
     }
 }

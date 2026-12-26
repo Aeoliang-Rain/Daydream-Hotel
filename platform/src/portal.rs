@@ -37,7 +37,10 @@ fn live(s: &Site, id: &str) -> Res<(Uuid, Session)> {
 impl Grant {
     fn check(&self, s: &Site) -> Res<Session> {
         let (ctx, session) = live(s, &self.sid)?;
-        if self.deadline <= now() || ctx != self.context || session.push != self.login {
+        if self.deadline <= now()
+            || !ct_eq_bytes(ctx.as_bytes(), self.context.as_bytes())
+            || !ct_eq_bytes(session.push.as_bytes(), self.login.as_bytes())
+        {
             return Err(DENIED);
         }
         Ok(session)
@@ -186,7 +189,11 @@ pub(super) async fn open(
     check(&h, "sec-fetch-user", "?1")?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let (context, session) = live(&s, &id)?;
-    if args.get("context") != Some(&context.to_string()) {
+    let expected_ctx = context.to_string();
+    if !args
+        .get("context")
+        .is_some_and(|actual| ct_eq_str(actual, &expected_ctx))
+    {
         return Err(DENIED);
     }
     let response = p.hotel(&s, &session)?.send().await?;

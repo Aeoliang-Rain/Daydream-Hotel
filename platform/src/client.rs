@@ -95,10 +95,11 @@ impl Browser {
     }
     fn guard(&self, h: &HeaderMap) -> Res<()> {
         if self.web
-            && h.get("x-daydream-context")
+            && !h
+                .get("x-daydream-context")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<Uuid>().ok())
-                != Some(self.context)
+                .is_some_and(|parsed| ct_eq_bytes(parsed.as_bytes(), self.context.as_bytes()))
         {
             return Err(Fault(409, "ACCOUNT_CHANGED"));
         }
@@ -1072,7 +1073,9 @@ async fn callback(
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
     }
-    if q.state != pending.state || pending.expires <= now() || q.iss.is_some_and(|i| i != s.issuer)
+    if !ct_eq_str(&q.state, &pending.state)
+        || pending.expires <= now()
+        || q.iss.is_some_and(|i| i != s.issuer)
     {
         return Err(Fault(401, "INVALID_LOGIN"));
     }
@@ -1134,7 +1137,9 @@ async fn callback(
         .to_owned();
     let issued = claims["iat"].as_u64().ok_or_else(bad)?;
     let exp = claims["exp"].as_u64().ok_or_else(bad)?;
-    if claims["nonce"] != pending.nonce
+    if !claims["nonce"]
+        .as_str()
+        .is_some_and(|n| ct_eq_str(n, &pending.nonce))
         || issued > now() + 30
         || issued + 300 < now()
         || exp <= now()
@@ -1300,10 +1305,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             .as_ref()
             .is_some_and(|i| !i.authenticated(&h));
         let visit_invalid = auth.native_guard.as_ref().is_some_and(|guard| {
-            h.get("x-hotel-visit")
-                .map(|v| digest(v.as_bytes()))
-                .as_ref()
-                != Some(guard)
+            !h.get("x-hotel-visit")
+                .is_some_and(|v| ct_eq_str(&digest(v.as_bytes()), guard))
         });
         let tampered_native = !b.web
             && ((h.contains_key("x-hotel-visit") && visit_invalid)
@@ -1611,5 +1614,31 @@ mod visit_tests {
         let mut expired = Browser::new(true, budget);
         expired.active = Some(make_account(now().saturating_sub(1)));
         assert_eq!(browser_auth_flags(&mut expired), (false, false));
+    }
+
+    #[test]
+    fn browser_guard_enforces_constant_time_context_uuid() {
+        let budget = Arc::new(device_runtime::Budget::new(8, 2, 4));
+        let web = Browser::new(true, budget.clone());
+        let mut h = HeaderMap::new();
+        assert!(matches!(web.guard(&h), Err(Fault(409, "ACCOUNT_CHANGED"))));
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&Uuid::new_v4().to_string()).unwrap(),
+        );
+        assert!(matches!(web.guard(&h), Err(Fault(409, "ACCOUNT_CHANGED"))));
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_static("not-a-uuid"),
+        );
+        assert!(matches!(web.guard(&h), Err(Fault(409, "ACCOUNT_CHANGED"))));
+        h.insert(
+            "x-daydream-context",
+            HeaderValue::from_str(&web.context.to_string()).unwrap(),
+        );
+        assert!(web.guard(&h).is_ok());
+
+        let native = Browser::new(false, budget);
+        assert!(native.guard(&HeaderMap::new()).is_ok());
     }
 }

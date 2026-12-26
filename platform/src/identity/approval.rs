@@ -178,25 +178,26 @@ async fn show_manage(g: &Gateway, id: Uuid) -> Res<Value> {
     forward(g, json!({"action":"manage_show","id":id,"issued":now()})).await
 }
 
+fn prompt_matches_caller(caller_product: &str, transport: &str, op: &str, info: &Value) -> bool {
+    let prompt_product = info["product"].as_str().or_else(|| {
+        if info["kind"] == "manage" {
+            info["display"]["product"].as_str()
+        } else {
+            Some("traveler")
+        }
+    });
+    prompt_product == Some(caller_product)
+        && info["mode"] == "internal"
+        && info["transport"] == transport
+        && info["operation"]
+            .as_str()
+            .is_some_and(|actual| ct_eq_str(actual, op))
+}
+
 #[derive(Clone)]
 struct Isolated(Uuid, String);
 async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> {
-    let mut matched = false;
-    for env_key in [
-        "IDENTITY_KEY_TRAVELER",
-        "IDENTITY_KEY_STUDIO",
-        "IDENTITY_KEY_ADMIN",
-    ] {
-        if let Ok(expected) = env::var(env_key)
-            && check(h, "x-identity-key", &expected).is_ok()
-        {
-            matched = true;
-            break;
-        }
-    }
-    if !matched {
-        return Err(deny());
-    }
+    let caller_product = super::caller_product(h).ok_or_else(deny)?;
     let id: Uuid = attribute(h, PROMPT)?.parse().map_err(|_| deny())?;
     let op = attribute(h, "x-hotel-operation")?;
     let info = match show(g, id).await {
@@ -204,7 +205,7 @@ async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> 
         Err(Fault(503, code)) => return Err(Fault(503, code)),
         Err(_) => show_manage(g, id).await?,
     };
-    if info["mode"] != "internal" || info["transport"] != transport || info["operation"] != op {
+    if !prompt_matches_caller(caller_product, transport, op, &info) {
         return Err(deny());
     }
     Ok(Isolated(id, op.to_owned()))
@@ -288,24 +289,40 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/_ddh/privacy-assets/{file}", get(asset))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
 }
-async fn asset(State(g): State<Shared>, h: HeaderMap, Path(file): Path<String>) -> Res<Response> {
-    check_host(&g, &h)?;
-    let (ty, bytes): (&str, &'static [u8]) = match file.as_str() {
-        "hotel.woff2" => ("font/woff2", include_bytes!("../../identity/hotel.woff2")),
+fn asset_response(file: &str) -> Res<Response> {
+    let (ty, bytes, is_svg): (&str, &'static [u8], bool) = match file {
+        "hotel.woff2" => ("font/woff2", include_bytes!("../../identity/hotel.woff2"), false),
         "logo.svg" => (
             "image/svg+xml",
             include_bytes!("../../../apps/web/v2/art/icon.svg"),
+            true,
         ),
         _ => return Err(deny()),
     };
-    Ok((
+    let mut response = (
         [
             (header::CONTENT_TYPE, ty),
             (header::CACHE_CONTROL, "private, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
     )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    if is_svg {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+    }
+    Ok(response)
+}
+async fn asset(State(g): State<Shared>, h: HeaderMap, Path(file): Path<String>) -> Res<Response> {
+    check_host(&g, &h)?;
+    asset_response(&file)
 }
 fn verify(
     g: &Gateway,
@@ -320,7 +337,9 @@ fn verify(
     let operation = info["operation"].as_str().ok_or_else(deny)?;
     let mode = info["mode"].as_str().ok_or_else(deny)?;
     if info["transport"] == "tunnel" {
-        if mode != "internal" || !scope.is_some_and(|v| v.0.0 == id && v.0.1 == operation) {
+        if mode != "internal"
+            || !scope.is_some_and(|v| v.0.0 == id && ct_eq_str(&v.0.1, operation))
+        {
             return Err(deny());
         }
         return Ok(None);
@@ -337,7 +356,7 @@ fn verify(
             .unwrap()
             .remove(&digest(proof.as_bytes()))
             .ok_or_else(deny)?;
-        if grant.id != id || grant.operation != operation || grant.expires <= now() {
+        if grant.id != id || !ct_eq_str(&grant.operation, operation) || grant.expires <= now() {
             return Err(deny());
         }
         return Ok(Some(cookie(key, operation, mode)?));
@@ -351,14 +370,15 @@ fn verify(
     Ok(None)
 }
 
-fn escape(v: &Value) -> String {
-    v.as_str()
-        .unwrap_or_default()
-        .replace('&', "&amp;")
+fn escape_str(raw: &str) -> String {
+    raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+fn escape(v: &Value) -> String {
+    escape_str(v.as_str().unwrap_or_default())
 }
 fn render(body: String) -> Response {
     render_with_header("酒店隐私授权", "云端隐私授权", body)
@@ -596,8 +616,9 @@ fn render_manage_body(d: &Value, token: &str) -> String {
         caps_html.push_str("<p>本次登录当前未开启任何云端高风险预选权限。</p>");
     } else {
         for cap in &allowed {
+            let cap_escaped = escape_str(cap);
             caps_html.push_str(&format!(
-                r#"<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="revoke_login"><input type="hidden" name="scope" value="{cap}"><button type="submit">撤销 · {}</button></form>"#,
+                r#"<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="revoke_login"><input type="hidden" name="scope" value="{cap_escaped}"><button type="submit">撤销 · {}</button></form>"#,
                 cloud_cap_label(cap)
             ));
         }
@@ -913,5 +934,68 @@ mod tests {
         assert!(html.contains("清除永久免提醒并轮换同步密钥"));
         assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
+
+        // Capability values in scope hidden inputs must be HTML-escaped.
+        let injected = serde_json::json!({
+            "product": "admin",
+            "preset": "custom",
+            "cloudAllowed": [r#"bad"><script>alert(1)</script>"#],
+            "preferences": []
+        });
+        let injected_html = super::render_manage_body(&injected, "csrf-manage-2");
+        assert!(!injected_html.contains("<script>"));
+        assert!(injected_html.contains(r#"value="bad&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;""#));
+    }
+
+    #[test]
+    fn internal_product_binding_and_svg_asset_security_headers() {
+        let admin_manage = serde_json::json!({
+            "kind": "manage",
+            "product": "admin",
+            "mode": "internal",
+            "transport": "direct",
+            "operation": "op-abc",
+            "display": { "product": "admin" }
+        });
+        assert!(super::prompt_matches_caller("admin", "direct", "op-abc", &admin_manage));
+        assert!(!super::prompt_matches_caller("traveler", "direct", "op-abc", &admin_manage));
+        assert!(!super::prompt_matches_caller("studio", "direct", "op-abc", &admin_manage));
+        assert!(!super::prompt_matches_caller("admin", "tunnel", "op-abc", &admin_manage));
+        assert!(!super::prompt_matches_caller("admin", "direct", "op-other", &admin_manage));
+
+        let read_prompt = serde_json::json!({
+            "product": "traveler",
+            "mode": "internal",
+            "transport": "tunnel",
+            "operation": "op-read",
+            "display": {}
+        });
+        assert!(super::prompt_matches_caller("traveler", "tunnel", "op-read", &read_prompt));
+        assert!(!super::prompt_matches_caller("admin", "tunnel", "op-read", &read_prompt));
+        assert!(!super::prompt_matches_caller("studio", "tunnel", "op-read", &read_prompt));
+
+        // Legacy manage payload without top-level product falls back to display.product.
+        let legacy_manage = serde_json::json!({
+            "kind": "manage",
+            "mode": "internal",
+            "transport": "direct",
+            "operation": "op-studio",
+            "display": { "product": "studio" }
+        });
+        assert!(super::prompt_matches_caller("studio", "direct", "op-studio", &legacy_manage));
+        assert!(!super::prompt_matches_caller("traveler", "direct", "op-studio", &legacy_manage));
+
+        // SVG asset includes nosniff + strict sandbox CSP; font includes nosniff.
+        let svg = super::asset_response("logo.svg").unwrap();
+        assert_eq!(svg.headers()["content-type"], "image/svg+xml");
+        assert_eq!(svg.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(
+            svg.headers()["content-security-policy"],
+            "default-src 'none'; sandbox"
+        );
+        let font = super::asset_response("hotel.woff2").unwrap();
+        assert_eq!(font.headers()["content-type"], "font/woff2");
+        assert_eq!(font.headers()["x-content-type-options"], "nosniff");
+        assert!(super::asset_response("../secret").is_err());
     }
 }

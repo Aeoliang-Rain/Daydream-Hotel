@@ -114,11 +114,18 @@ pub fn secret() -> String {
     SystemRandom::new().fill(&mut out).expect("entropy");
     URL_SAFE_NO_PAD.encode(out)
 }
-pub fn check(h: &HeaderMap, name: &str, expected: &str) -> Res<()> {
+/// Constant-time equality for opaque secrets, tokens, digests, nonces, and CSRF/context values.
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
+}
+pub fn ct_eq_str(a: &str, b: &str) -> bool {
+    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+pub fn check(h: &HeaderMap, name: &str, expected: &str) -> Res<()> {
     let valid = h
         .get(name)
-        .is_some_and(|v| v.as_bytes().ct_eq(expected.as_bytes()).into());
+        .is_some_and(|v| ct_eq_bytes(v.as_bytes(), expected.as_bytes()));
     if valid {
         Ok(())
     } else {
@@ -309,5 +316,20 @@ mod rate_limit_tests {
         assert!(rl.allow(ip_a));
         assert!(!rl.allow(ip_a));
         assert!(rl.allow(ip_b));
+    }
+    #[test]
+    fn constant_time_helpers_match_exact_bytes_and_strings() {
+        assert!(ct_eq_bytes(b"secret-token", b"secret-token"));
+        assert!(!ct_eq_bytes(b"secret-token", b"secret-tokeN"));
+        assert!(!ct_eq_bytes(b"secret-token", b"secret-token2"));
+        assert!(ct_eq_bytes(b"", b""));
+        assert!(ct_eq_str("abc123", "abc123"));
+        assert!(!ct_eq_str("abc123", "abc124"));
+        assert!(!ct_eq_str("abc123", "abc12"));
+        let mut h = HeaderMap::new();
+        h.insert("x-test-secret", "val-123".parse().unwrap());
+        assert!(check(&h, "x-test-secret", "val-123").is_ok());
+        assert!(check(&h, "x-test-secret", "val-124").is_err());
+        assert!(check(&h, "x-missing", "val-123").is_err());
     }
 }

@@ -4,51 +4,54 @@
 use super::*;
 const CONFLICT: Fault = Fault(409, "RIGHTS_REVIEW_REQUIRED");
 
+const CLOSE_STATEMENTS: &[&str] = &[
+    // Revoke both directions of sharing. Membership aliases referenced by
+    // audit/charge receipts are not reissued or treated as active profiles.
+    "DELETE FROM member_card WHERE account=$1",
+    "DELETE FROM recovery_delegate WHERE actor=$1",
+    "DELETE FROM managed_receipt WHERE actor=$1",
+    "DELETE FROM net_endpoint WHERE layer='traveler' AND actor=$1",
+    "UPDATE connector_key SET sealed=NULL WHERE payer='traveler' AND account=$1 AND sealed IS NOT NULL",
+    "DELETE FROM sdk_membership WHERE person=$1 OR person IN (SELECT member FROM app_member WHERE account=$1)",
+    "UPDATE managed_item SET grant_version=grant_version+1,readers='{}',writers='{}' WHERE owner=$1",
+    "UPDATE managed_item i SET grant_version=i.grant_version+1,readers=array_remove(i.readers,m.member),writers=array_remove(i.writers,m.member)
+       FROM app_member m WHERE m.account=$1 AND m.dream=i.dream AND m.member=ANY(i.readers)",
+    "UPDATE managed_file_permission p SET revision=p.revision+1,independent='{}',ceiling='{}',linked=NULL
+       FROM attachment a WHERE p.file_id=a.id AND a.traveler_id=$1",
+    "UPDATE managed_file_permission p SET revision=p.revision+1,independent=array_remove(p.independent,m.member),ceiling=array_remove(p.ceiling,m.member)
+       FROM attachment a JOIN app_member m ON m.dream=a.dream_id WHERE p.file_id=a.id AND m.account=$1
+        AND (m.member=ANY(p.independent) OR m.member=ANY(p.ceiling))",
+    "DELETE FROM encrypted_release r USING encrypted_edition e WHERE r.version=e.version
+       AND (e.owner=$1 OR r.recipient IN (SELECT id FROM device_identity WHERE traveler_id=$1))",
+    "DELETE FROM encrypted_recipient WHERE actor=$1 OR owner=$1",
+    "DELETE FROM secure_consent WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
+    "DELETE FROM secure_prekey WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
+    "DELETE FROM secure_envelope e USING device_identity d WHERE d.traveler_id=$1 AND (d.id=e.sender OR d.id=e.recipient)",
+    "UPDATE secure_message m SET retracted=true FROM device_identity d WHERE d.id=m.sender AND d.traveler_id=$1 AND NOT m.retracted",
+    "UPDATE secure_room SET revision=revision+1,edits=edits+1 WHERE id IN(SELECT room FROM secure_member WHERE account=$1 AND admitted)",
+    "UPDATE secure_member SET admitted=false WHERE account=$1 AND admitted",
+    // Append deletion markers, never rewrite a checkpoint or destroy objects
+    // that may have another owner. Existing triggers close links and indices.
+    "WITH heads AS MATERIALIZED (
+      SELECT DISTINCT ON (dream_id,k) dream_id,k,digest FROM journal WHERE traveler_id=$1 AND k NOT LIKE '@content/%'
+        ORDER BY dream_id,k,change_id DESC
+    ) INSERT INTO journal(traveler_id,dream_id,k,request_id)
+      SELECT $1,dream_id,k,gen_random_uuid() FROM heads WHERE digest IS NOT NULL",
+    "DELETE FROM device_challenge WHERE traveler_id=$1",
+    "DELETE FROM device_recovery WHERE traveler_id=$1",
+    "UPDATE device_identity SET state='revoked',changed=now() WHERE traveler_id=$1 AND state<>'revoked'",
+    "UPDATE sync_object_key SET revoked_at=clock_timestamp() WHERE actor=$1 AND revoked_at IS NULL",
+    "DELETE FROM cloud_preference WHERE actor=$1",
+    "DELETE FROM push_binding WHERE actor=$1",
+    "DELETE FROM review WHERE traveler_id=$1",
+    "UPDATE traveler SET enabled=false,creator=false,revision=revision+1,name='已注销旅者',favorites='{}' WHERE id=$1",
+];
+
 async fn close(t: &Transaction<'_>, account: Uuid) -> Res<()> {
     // A creator must transfer operational ownership before requesting closure.
     if t.query_opt("SELECT 1 FROM traveler WHERE id=$1 AND enabled AND NOT operator AND NOT EXISTS(SELECT 1 FROM dream WHERE owner_id=$1) FOR UPDATE",&[&account]).await?.is_none(){return Err(CONFLICT)}
     cancel(t, account, None).await?;
-    for sql in [
-        // Revoke both directions of sharing. Membership aliases referenced by
-        // audit/charge receipts are not reissued or treated as active profiles.
-        "DELETE FROM member_card WHERE account=$1",
-        "DELETE FROM recovery_delegate WHERE actor=$1",
-        "DELETE FROM managed_receipt WHERE actor=$1",
-        "DELETE FROM net_endpoint WHERE layer='traveler' AND actor=$1",
-        "UPDATE connector_key SET sealed=NULL WHERE payer='traveler' AND account=$1 AND sealed IS NOT NULL",
-        "DELETE FROM sdk_membership WHERE person=$1 OR person IN (SELECT member FROM app_member WHERE account=$1)",
-        "UPDATE managed_item SET grant_version=grant_version+1,readers='{}',writers='{}' WHERE owner=$1",
-        "UPDATE managed_item i SET grant_version=i.grant_version+1,readers=array_remove(i.readers,m.member),writers=array_remove(i.writers,m.member)
-           FROM app_member m WHERE m.account=$1 AND m.dream=i.dream AND m.member=ANY(i.readers)",
-        "UPDATE managed_file_permission p SET revision=p.revision+1,independent='{}',ceiling='{}',linked=NULL
-           FROM attachment a WHERE p.file_id=a.id AND a.traveler_id=$1",
-        "UPDATE managed_file_permission p SET revision=p.revision+1,independent=array_remove(p.independent,m.member),ceiling=array_remove(p.ceiling,m.member)
-           FROM attachment a JOIN app_member m ON m.dream=a.dream_id WHERE p.file_id=a.id AND m.account=$1
-            AND (m.member=ANY(p.independent) OR m.member=ANY(p.ceiling))",
-        "DELETE FROM encrypted_release r USING encrypted_edition e WHERE r.version=e.version
-           AND (e.owner=$1 OR r.recipient IN (SELECT id FROM device_identity WHERE traveler_id=$1))",
-        "DELETE FROM encrypted_recipient WHERE actor=$1 OR owner=$1",
-        "DELETE FROM secure_consent WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
-        "DELETE FROM secure_prekey WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
-        "DELETE FROM secure_envelope e USING device_identity d WHERE d.traveler_id=$1 AND (d.id=e.sender OR d.id=e.recipient)",
-        "UPDATE secure_message m SET retracted=true FROM device_identity d WHERE d.id=m.sender AND d.traveler_id=$1 AND NOT m.retracted",
-        "UPDATE secure_room SET revision=revision+1,edits=edits+1 WHERE id IN(SELECT room FROM secure_member WHERE account=$1 AND admitted)",
-        "UPDATE secure_member SET admitted=false WHERE account=$1 AND admitted",
-        // Append deletion markers, never rewrite a checkpoint or destroy objects
-        // that may have another owner. Existing triggers close links and indices.
-        "WITH heads AS MATERIALIZED (
-          SELECT DISTINCT ON (dream_id,k) dream_id,k,digest FROM journal WHERE traveler_id=$1 AND k NOT LIKE '@content/%'
-            ORDER BY dream_id,k,change_id DESC
-        ) INSERT INTO journal(traveler_id,dream_id,k,request_id)
-          SELECT $1,dream_id,k,gen_random_uuid() FROM heads WHERE digest IS NOT NULL",
-        "DELETE FROM device_challenge WHERE traveler_id=$1",
-        "DELETE FROM device_recovery WHERE traveler_id=$1",
-        "UPDATE device_identity SET state='revoked',changed=now() WHERE traveler_id=$1 AND state<>'revoked'",
-        "DELETE FROM cloud_preference WHERE actor=$1",
-        "DELETE FROM push_binding WHERE actor=$1",
-        "DELETE FROM review WHERE traveler_id=$1",
-        "UPDATE traveler SET enabled=false,creator=false,revision=revision+1,name='已注销旅者',favorites='{}' WHERE id=$1",
-    ] {
+    for &sql in CLOSE_STATEMENTS {
         t.execute(sql, &[&account]).await?;
     }
     // Covers older checkpoint selections, including erased values that might otherwise
@@ -246,4 +249,23 @@ pub(crate) async fn handle(
     )
     .await?;
     Ok(audit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_closure_revokes_sync_object_keys_and_devices() {
+        assert!(CLOSE_STATEMENTS.iter().any(|sql| {
+            sql.contains("UPDATE sync_object_key")
+                && sql.contains("SET revoked_at=clock_timestamp()")
+                && sql.contains("actor=$1")
+                && sql.contains("revoked_at IS NULL")
+        }));
+        assert!(CLOSE_STATEMENTS.iter().any(|sql| {
+            sql.contains("UPDATE device_identity") && sql.contains("state='revoked'")
+        }));
+        assert!(CLOSE_STATEMENTS.iter().all(|sql| sql.contains("$1")));
+    }
 }

@@ -83,7 +83,7 @@ impl LoginTool {
             name: name.to_owned(),
             commitment: URL_SAFE_NO_PAD.encode(digest(&SHA256, token.as_bytes()).as_ref()),
         };
-        proof.valid() && proof.digest() == expected
+        proof.valid() && ct_eq_str(&proof.digest(), expected)
     }
 }
 pub(crate) fn receipt_for(key: &hmac::Key, op: &str, tool: Option<&LoginTool>) -> String {

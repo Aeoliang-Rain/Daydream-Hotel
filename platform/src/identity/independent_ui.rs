@@ -231,7 +231,7 @@ fn callback(authorize: &url::Url, expected: &str, dest: &str) -> Res<()> {
         if name == "state"
             && !authorize
                 .query_pairs()
-                .any(|(k, v)| k == "state" && v == values[0].1)
+                .any(|(k, v)| k == "state" && ct_eq_str(&v, &values[0].1))
         {
             return Err(deny());
         }
