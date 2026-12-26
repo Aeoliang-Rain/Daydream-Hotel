@@ -26,8 +26,14 @@ impl Running {
 impl Sessions {
     pub(crate) fn exposed(&self, app: &str, audience: &str) -> Result<Value> {
         let app = canonical_dream(app)?;
-        let guard = self.0.lock().map_err(|_| CLOSED)?;
-        let r = guard.get(&app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(&app)
+            .cloned()
+            .ok_or(CLOSED)?;
+        let r = run.lock().map_err(|_| CLOSED)?;
         let actions: Vec<_> = r.delegated(audience).collect();
         Ok(
             json!({"dream":app,"session":r.session,"digest":r.hash,"version":r.package["version"],
@@ -45,23 +51,41 @@ impl Sessions {
         valid: impl Fn() -> bool + Send + 'static,
     ) -> Result<Value> {
         let app = canonical_dream(&app)?;
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(&app)
+            .cloned()
+            .ok_or(CLOSED)?;
         let permit = self.budget()?.slot().await?;
         let runs = self.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = permit;
-            // Keep membership stable through the commit. Never invoke an
-            // imported function or perform network I/O under the lock.
-            let guard = runs.0.lock().map_err(|_| CLOSED)?;
-            let mut r = guard.get(&app).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
-            r.check(&call)?;
-            r.last_active = Instant::now();
-            let action = r
-                .delegated(audience)
-                .find(|a| a["name"] == call["name"] && a["version"] == call["version"])
-                .cloned()
-                .ok_or(DENIED)?;
-            call["request"] = json!(key());
-            r.execute(&call, &action, &valid)
+            // Drop the global session registry lock before locking this dream
+            // or executing WASM so unrelated dreams never stall on each other.
+            let answer = {
+                let mut r = run.lock().map_err(|_| CLOSED)?;
+                r.check(&call)?;
+                r.last_active = Instant::now();
+                let action = r
+                    .delegated(audience)
+                    .find(|a| a["name"] == call["name"] && a["version"] == call["version"])
+                    .cloned()
+                    .ok_or(DENIED)?;
+                call["request"] = json!(key());
+                r.execute(&call, &action, &valid)?
+            };
+            if !runs
+                .0
+                .lock()
+                .map_err(|_| CLOSED)?
+                .get(&app)
+                .is_some_and(|current| Arc::ptr_eq(current, &run))
+            {
+                return Err(CLOSED);
+            }
+            Ok(answer)
         })
         .await
         .map_err(|_| INVALID)?
@@ -636,5 +660,46 @@ mod tests {
         assert_eq!(runs.peer_probe(&transfer).unwrap_err(), EXPIRED);
         runs.forget(&source["dream"]);
         assert_eq!(runs.peer_probe(&invoke).unwrap_err(), EXPIRED);
+    }
+
+    #[tokio::test]
+    async fn perform_drops_global_registry_mutex_before_locking_dream_or_running_wasm() {
+        let runs = Sessions::default();
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let dream_a = key();
+        let dream_b = key();
+        for app in [&dream_a, &dream_b] {
+            let ctx = json!({"dream":app,"digest":"bound","hostSdkVersion":"0.5.1","epoch":3});
+            runs.accepted("open", &ctx, &mut json!({"result":radio,"epoch":3}))
+                .await
+                .unwrap();
+        }
+        let actor_a = runs.exposed(&dream_a, "ai").unwrap();
+        let actor_b = runs.exposed(&dream_b, "ai").unwrap();
+        // Hold dream_a's per-dream mutex to simulate a long-running WASM execution on dream_a.
+        let run_a = runs.0.lock().unwrap().get(&dream_a).unwrap().clone();
+        let lock_a = run_a.lock().unwrap();
+        let req_a = json!({"dream":dream_a,"digest":"bound","epoch":3,"session":actor_a["session"],"version":1,"name":"music.pause","input":{}});
+        let runs_a = runs.clone();
+        let task_a = tokio::spawn(async move {
+            runs_a.perform(dream_a, "ai", req_a, || true).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // While dream_a's perform() is waiting/running on dream_a, dream_b MUST remain
+        // completely unblocked for both exposed() and perform().
+        assert!(runs.exposed(&dream_b, "ai").is_ok());
+        let req_b = json!({"dream":dream_b,"digest":"bound","epoch":3,"session":actor_b["session"],"version":1,"name":"music.pause","input":{}});
+        let res_b = tokio::time::timeout(
+            Duration::from_secs(2),
+            runs.perform(dream_b, "ai", req_b, || true),
+        )
+        .await
+        .expect("dream_b must not block on dream_a")
+        .unwrap();
+        assert_eq!(res_b["media"], "pause");
+        drop(lock_a);
+        let res_a = task_a.await.unwrap().unwrap();
+        assert_eq!(res_a["media"], "pause");
     }
 }

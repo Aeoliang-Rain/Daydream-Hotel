@@ -728,8 +728,9 @@ impl Sessions {
     #[allow(dead_code)]
     pub(crate) fn resume_playing(&self, request:&Value, response:&mut Value)->bool{
         let Some(id)=canonical_dream_opt(&request["dream"]) else {return false};
-        let Ok(sessions)=self.0.lock() else {return false};
-        let Some(run)=sessions.get(&id) else {return false};
+        let Some(run) = self.0.lock().ok().and_then(|s| s.get(&id).cloned()) else {
+            return false;
+        };
         let Ok(mut active)=run.lock() else {return false};
         if !active.selected.is_empty() || request["digest"]!=active.hash ||
            request["hostSdkVersion"]!=active.host_sdk || response["epoch"]!=active.epoch ||
@@ -740,7 +741,6 @@ impl Sessions {
         active.last_active = now;
         response["local"]=json!({"session":active.session,"owner":active.owner});
         drop(active);
-        drop(sessions);
         if let Ok(mut broker)=self.2.lock(){broker.opened(request,response);}
         true
     }
@@ -749,8 +749,8 @@ impl Sessions {
     #[allow(dead_code)]
     pub(crate) fn revoke_capture(&self, request: &Value) -> Option<Value> {
         let id = canonical_dream_opt(&request["dream"])?;
-        let map = self.0.lock().ok()?;
-        let mut run = map.get(&id)?.lock().ok()?;
+        let run = self.0.lock().ok()?.get(&id).cloned()?;
+        let mut run = run.lock().ok()?;
         let probe = request.get("captureProbe")?;
         if request["digest"] != run.hash || request["epoch"] != run.epoch
             || probe["source"] != run.selected || run.selected.is_empty()
@@ -808,28 +808,44 @@ impl Sessions {
         }
         let id = canonical_dream(raw_id)?;
         if cmd == "check" {
-            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-            let Some(run) = sessions.get(&id) else {
+            let run = self
+                .0
+                .lock()
+                .map_err(|_| CLOSED)?
+                .get(&id)
+                .cloned();
+            let Some(run) = run else {
                 return Ok(());
             };
-            let mut active = run.lock().map_err(|_| CLOSED)?;
-            if let Some(probe) = request.get("captureProbe")
-                && response["result"]["allowed"] != true
-            {
-                active.tasks.revoke_capture(probe);
-                return Err(DENIED);
-            }
-            if request["digest"] == active.hash {
-                if response["epoch"] != active.epoch {
-                    drop(active);
-                    sessions.remove(&id);
-                    return Err("DATA_GENERATION_CHANGED");
+            let epoch_changed = {
+                let mut active = run.lock().map_err(|_| CLOSED)?;
+                if let Some(probe) = request.get("captureProbe")
+                    && response["result"]["allowed"] != true
+                {
+                    active.tasks.revoke_capture(probe);
+                    return Err(DENIED);
                 }
-                active.vault_policy=response["vaultPolicy"].clone();
-                active.tasks.sync(&response["computeLimits"]);
-                let now = Instant::now();
-                active.checked = now;
-                active.last_active = now;
+                if request["digest"] == active.hash {
+                    if response["epoch"] != active.epoch {
+                        true
+                    } else {
+                        active.vault_policy = response["vaultPolicy"].clone();
+                        active.tasks.sync(&response["computeLimits"]);
+                        let now = Instant::now();
+                        active.checked = now;
+                        active.last_active = now;
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if epoch_changed {
+                let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+                if sessions.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &run)) {
+                    sessions.remove(&id);
+                }
+                return Err("DATA_GENERATION_CHANGED");
             }
             return Ok(());
         }
@@ -881,8 +897,14 @@ impl Sessions {
             return Ok(None);
         }
         let id = canonical_dream(text(v, "dream")?)?;
-        let runs = self.0.lock().map_err(|_| CLOSED)?;
-        let run = runs.get(&id).ok_or(CLOSED)?.lock().map_err(|_| CLOSED)?;
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(&id)
+            .cloned()
+            .ok_or(CLOSED)?;
+        let run = run.lock().map_err(|_| CLOSED)?;
         run.identity(v)?;
         match v["method"].as_str() {
             Some("attach") if v["owner"] == run.owner => {}
@@ -1164,5 +1186,57 @@ mod module_tests {
         tenant_a.prune_idle(IDLE_TTL);
         assert!(tenant_a.0.lock().unwrap().is_empty());
         assert_eq!(budget_a.capacity.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_reaper_handles_multiple_dreams_and_stops_when_all_close() {
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        // Part 1: verify a single shared reaper tracks multiple dreams and exits cleanly
+        // when all registered dreams drop.
+        let mut live = Vec::new();
+        for _ in 0..4 {
+            let ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
+            let run = Arc::new(Mutex::new(
+                Running::create(radio.clone(), &ctx, None).unwrap(),
+            ));
+            computation::collect_idle_with_interval(
+                Arc::downgrade(&run),
+                Duration::from_millis(15),
+            );
+            live.push(run);
+        }
+        assert_eq!(computation::current_runtime_reaper_stats(), (true, 4));
+        drop(live);
+        for _ in 0..20 {
+            if computation::current_runtime_reaper_stats() == (false, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(computation::current_runtime_reaper_stats(), (false, 0));
+
+        // Part 2: verify Sessions::accepted("open", ...) uses the shared reaper and prunes
+        // forgotten runs on subsequent opens without accumulating dead handles.
+        let runs = Sessions::default();
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let app = key();
+            let ctx = json!({"dream":app,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
+            runs.accepted("open", &ctx, &mut json!({"result":radio,"epoch":1}))
+                .await
+                .unwrap();
+            ids.push(app);
+        }
+        assert_eq!(computation::current_runtime_reaper_stats(), (true, 4));
+        for app in ids {
+            runs.forget(&json!(app));
+        }
+        let next = key();
+        let ctx = json!({"dream":next,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
+        runs.accepted("open", &ctx, &mut json!({"result":radio,"epoch":1}))
+            .await
+            .unwrap();
+        assert_eq!(computation::current_runtime_reaper_stats(), (true, 1));
     }
 }

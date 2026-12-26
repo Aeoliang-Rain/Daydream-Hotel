@@ -19,7 +19,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::timeout::TimeoutLayer;
 
@@ -102,11 +101,7 @@ impl Endpoint {
             .ok_or(FORBIDDEN)?;
         require(
             auth.len() == 43
-                && bool::from(
-                    digest(auth.as_bytes())
-                        .as_bytes()
-                        .ct_eq(self.ticket_hash.as_bytes()),
-                ),
+                && daydream_platform::ct_eq_str(&digest(auth.as_bytes()), &self.ticket_hash),
             FORBIDDEN,
         )?;
         let nonce: Uuid = field(headers, "x-transfer-nonce")?
@@ -164,14 +159,22 @@ impl Endpoint {
     fn restore(&self) -> bool {
         self.gate.permit.scope == "restore"
     }
-    fn start(self: &Arc<Self>) -> Result<()> {
+    fn start(self: &Arc<Self>, runtime: tokio::runtime::Handle) -> Result<()> {
         let op = self.operation.as_ref().ok_or(CONFIG)?;
-        let mut status = self.status.lock().map_err(|_| IO)?;
-        if !matches!(status.job, Job::Waiting) {
-            return Ok(());
-        }
-        if self.restore() {
-            let i = status.catalog.as_ref().ok_or(CONFIG)?;
+        let restore_catalog = {
+            let status = self.status.lock().map_err(|_| IO)?;
+            if !matches!(status.job, Job::Waiting) {
+                return Ok(());
+            }
+            if self.restore() {
+                Some(status.catalog.clone().ok_or(CONFIG)?)
+            } else {
+                None
+            }
+        };
+        if let Some(i) = restore_catalog {
+            // Perform completeness checks and fsync outside the status mutex so
+            // /v1/status and /v1/cancel remain live on large archives.
             require(
                 i.index.blocks.iter().all(|(id, n)| {
                     check_file(&i.blocks.join(id), false).is_ok_and(|s| s.len() == *n as u64)
@@ -182,12 +185,15 @@ impl Endpoint {
             save(&self.root.join("index.json"), &i.raw)?;
             sync_dir(&self.root)?;
         }
+        let mut status = self.status.lock().map_err(|_| IO)?;
+        if !matches!(status.job, Job::Waiting) {
+            return Ok(());
+        }
         status.job = Job::Working;
         let endpoint = Arc::clone(self);
         let op = op.clone();
         // Archive IO is blocking and the COPY stream borrows the writer. Keep
         // it on a dedicated thread so /cancel and policy checks remain live.
-        let runtime = tokio::runtime::Handle::current();
         let work = std::thread::Builder::new()
             .name("transfer".into())
             .spawn(move || {
@@ -238,15 +244,21 @@ impl Endpoint {
     }
     fn put(&self, path: &str, data: &[u8]) -> Result<Value> {
         self.gate.check()?;
-        let mut state = self.status.lock().map_err(|_| IO)?;
-        require(
-            self.restore() && matches!(state.job, Job::Waiting),
-            FORBIDDEN,
-        )?;
         if path == "/v1/index" {
-            if let Some(i) = &state.catalog {
+            let existing = {
+                let state = self.status.lock().map_err(|_| IO)?;
+                require(
+                    self.restore() && matches!(state.job, Job::Waiting),
+                    FORBIDDEN,
+                )?;
+                state.catalog.clone()
+            };
+            let catalog = if let Some(i) = existing {
                 require(i.raw == data, BAD)?;
+                i
             } else {
+                // Parse, verify signature, check space, and create directories
+                // outside the status mutex so /v1/status never stalls.
                 let i = self.inventory(data.to_vec())?;
                 require(
                     i.index.revision == BUILD
@@ -262,20 +274,32 @@ impl Endpoint {
                 )?;
                 create_dir(&self.root)?;
                 create_dir(&i.blocks)?;
-                state.catalog = Some(Arc::new(i));
-            }
-            let i = state.catalog.as_ref().ok_or(BAD)?;
-            let mut received = Vec::new();
-            for (id, n) in &i.index.blocks {
-                if check_file(&i.blocks.join(id), false).is_ok_and(|m| m.len() == *n as u64) {
-                    received.push(id);
+                let installed = Arc::new(i);
+                let mut state = self.status.lock().map_err(|_| IO)?;
+                require(
+                    self.restore() && matches!(state.job, Job::Waiting),
+                    FORBIDDEN,
+                )?;
+                if let Some(prior) = &state.catalog {
+                    require(prior.raw == data, BAD)?;
+                    prior.clone()
+                } else {
+                    state.catalog = Some(installed.clone());
+                    installed
                 }
-            }
-            return Ok(json!({"received":received}));
+            };
+            let received = scan_received_blocks(&catalog.blocks, &catalog.index.blocks)?;
+            return Ok(json!({"received": received}));
         }
         let id = path.strip_prefix("/v1/blocks/").ok_or(BAD)?;
-        let i = state.catalog.clone().ok_or(BAD)?;
-        drop(state);
+        let i = {
+            let state = self.status.lock().map_err(|_| IO)?;
+            require(
+                self.restore() && matches!(state.job, Job::Waiting),
+                FORBIDDEN,
+            )?;
+            state.catalog.clone().ok_or(BAD)?
+        };
         require(
             i.index.blocks.get(id) == Some(&data.len()) && digest(data) == id,
             INTEGRITY,
@@ -313,19 +337,34 @@ impl Endpoint {
             state.acknowledged = true;
             StatusCode::NO_CONTENT.into_response()
         } else if method == Method::POST && path == "/v1/start" && self.operation.is_some() {
-            let _finished = self.writes.write().await;
+            let exclusive = self.writes.clone().write_owned().await;
             self.gate.check()?;
-            self.start()?;
-            axum::Json(self.progress()?).into_response()
+            let endpoint = Arc::clone(self);
+            let runtime = tokio::runtime::Handle::current();
+            let progress = tokio::task::spawn_blocking(move || {
+                let _finished = exclusive;
+                endpoint.start(runtime)?;
+                endpoint.progress()
+            })
+            .await
+            .map_err(|_| IO)??;
+            axum::Json(progress).into_response()
         } else if method == Method::PUT && self.restore() {
             if path == "/v1/index" {
-                let _exclusive = self.writes.write().await;
+                let exclusive = self.writes.clone().write_owned().await;
                 let bytes =
                     tokio::time::timeout(Duration::from_secs(60), to_bytes(body, archive::LIMIT))
                         .await
                         .map_err(|_| IO)?
                         .map_err(|_| BAD)?;
-                axum::Json(self.put(path, &bytes)?).into_response()
+                let endpoint = Arc::clone(self);
+                let reply = tokio::task::spawn_blocking(move || {
+                    let _exclusive = exclusive;
+                    endpoint.put("/v1/index", &bytes)
+                })
+                .await
+                .map_err(|_| IO)??;
+                axum::Json(reply).into_response()
             } else {
                 let lane = self.writes.clone().read_owned().await;
                 let data =
@@ -347,16 +386,23 @@ impl Endpoint {
             }
         } else {
             require(method == Method::GET && !self.restore(), FORBIDDEN)?;
-            let state = self.status.lock().map_err(|_| IO)?;
-            let i = state.catalog.as_ref().ok_or(FORBIDDEN)?;
+            let catalog = self
+                .status
+                .lock()
+                .map_err(|_| IO)?
+                .catalog
+                .clone()
+                .ok_or(FORBIDDEN)?;
             let (kind, data) = if path == "/v1/index" {
-                ("application/json", i.raw.clone())
+                ("application/json", catalog.raw.clone())
             } else {
-                let id = path.strip_prefix("/v1/blocks/").ok_or(FORBIDDEN)?;
-                (
-                    "application/octet-stream",
-                    archive::ciphertext(&i.blocks, &i.index, id)?,
-                )
+                let id = path.strip_prefix("/v1/blocks/").ok_or(FORBIDDEN)?.to_owned();
+                let bytes = tokio::task::spawn_blocking(move || {
+                    archive::ciphertext(&catalog.blocks, &catalog.index, &id)
+                })
+                .await
+                .map_err(|_| IO)??;
+                ("application/octet-stream", bytes)
             };
             ([("content-type", kind)], data).into_response()
         };
@@ -370,6 +416,26 @@ impl Endpoint {
         )
             .into_response())
     }
+}
+
+/// Lists already-received blocks by reading the directory once instead of issuing
+/// up to 700,000 individual `symlink_metadata` syscalls for absent blocks.
+fn scan_received_blocks(blocks_dir: &Path, expected: &BTreeMap<String, usize>) -> Result<Vec<String>> {
+    let mut received = Vec::new();
+    for entry in fs::read_dir(blocks_dir).map_err(|_| IO)? {
+        let entry = entry.map_err(|_| IO)?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(&expected_len) = expected.get(&name) else {
+            continue;
+        };
+        if check_file(&entry.path(), false).is_ok_and(|m| m.len() == expected_len as u64) {
+            received.push(name);
+        }
+    }
+    received.sort_unstable();
+    Ok(received)
 }
 async fn route(
     State(e): State<Arc<Endpoint>>,
@@ -608,5 +674,30 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    #[test]
+    fn scan_received_blocks_filters_by_size_sorts_deterministically_and_ignores_extra_files() {
+        let dir = std::env::temp_dir().join(format!("ddh-gateway-scan-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut expected = BTreeMap::new();
+        let id_b = "b".repeat(64);
+        let id_a = "a".repeat(64);
+        let id_missing = "c".repeat(64);
+        let id_wrong_size = "d".repeat(64);
+        expected.insert(id_b.clone(), 5);
+        expected.insert(id_a.clone(), 3);
+        expected.insert(id_missing.clone(), 4);
+        expected.insert(id_wrong_size.clone(), 10);
+
+        fs::write(dir.join(&id_b), b"12345").unwrap();
+        fs::write(dir.join(&id_a), b"abc").unwrap();
+        fs::write(dir.join(&id_wrong_size), b"short").unwrap();
+        fs::write(dir.join("unexpected"), b"noise").unwrap();
+
+        let received = scan_received_blocks(&dir, &expected).unwrap();
+        assert_eq!(received, vec![id_a, id_b]);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

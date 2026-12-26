@@ -5,10 +5,12 @@ from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 from subprocess import run
 from hashlib import sha256
+from urllib.error import URLError
 from urllib.request import urlopen
 import os
 import json
 import sys
+import time
 
 product, version, web, output, lib, *options = sys.argv[1:]
 assert options in ([], ["--emulator"])
@@ -51,17 +53,38 @@ assert sha256(notice["text"].encode()).hexdigest() == notice["digest"]
 def execute(*args):
     run(args, check=True)
 
+def download_webkit(url, checksum, attempts=5, initial_delay=2.0, opener=urlopen, sleeper=time.sleep):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with opener(url, timeout=60) as response:
+                data = response.read(2_000_001)
+            if sha256(data).hexdigest() != checksum:
+                raise ValueError("Unexpected AndroidX WebKit download")
+            return data
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            last_error = exc
+            if attempt == attempts:
+                break
+            sleeper(initial_delay * (2 ** (attempt - 1)))
+    raise last_error
+
+
 def webkit(directory):
     # Only the system WebView engine is used. AndroidX exposes its supported
     # per-process proxy API without reflection into hidden Android internals.
     checksum = "265604786ea1c9679e3f860f7f13072375c141f46db9092ed8ef5ecd599a516d"
+    url = "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar"
     aar = Path(os.environ["RUNNER_TEMP"]) / f"webkit-{checksum}.aar"
     if not aar.exists():
-        with urlopen("https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar", timeout=60) as response:
-            data = response.read(2_000_001)
-        if sha256(data).hexdigest() != checksum:
-            raise ValueError("Unexpected AndroidX WebKit download")
-        aar.write_bytes(data)
+        data = download_webkit(url, checksum)
+        tmp_aar = aar.with_name(f"{aar.name}.{os.getpid()}.tmp")
+        try:
+            tmp_aar.write_bytes(data)
+            tmp_aar.replace(aar)
+        finally:
+            if tmp_aar.exists():
+                tmp_aar.unlink(missing_ok=True)
     data = aar.read_bytes()
     if sha256(data).hexdigest() != checksum:
         raise ValueError("Invalid AndroidX WebKit cache")

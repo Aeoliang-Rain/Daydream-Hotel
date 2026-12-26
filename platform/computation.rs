@@ -481,16 +481,134 @@ impl Running {
     }
 }
 
-pub(super) fn collect_idle(lease: std::sync::Weak<Mutex<Running>>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(run) = lease.upgrade() else { break };
-            if let Ok(mut guard) = run.try_lock() {
-                guard.tasks.expire();
+struct RuntimeReaper {
+    entries: Vec<std::sync::Weak<Mutex<Running>>>,
+    generation: u64,
+    active: bool,
+}
+
+type ReaperMap = std::collections::HashMap<tokio::runtime::Id, Arc<Mutex<RuntimeReaper>>>;
+
+fn reaper_registry() -> &'static Mutex<ReaperMap> {
+    static REAPERS: OnceLock<Mutex<ReaperMap>> = OnceLock::new();
+    REAPERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+struct ReaperGuard {
+    runtime_id: tokio::runtime::Id,
+    state: Arc<Mutex<RuntimeReaper>>,
+    generation: u64,
+}
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        let should_remove = if let Ok(mut inner) = self.state.lock() {
+            if inner.generation == self.generation {
+                inner.active = false;
+            }
+            !inner.active && inner.entries.is_empty()
+        } else {
+            false
+        };
+        if should_remove && let Ok(mut map) = reaper_registry().lock() {
+            if map
+                .get(&self.runtime_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.state))
+            {
+                map.remove(&self.runtime_id);
             }
         }
-    });
+    }
+}
+
+pub(super) fn collect_idle_with_interval(lease: std::sync::Weak<Mutex<Running>>, interval: Duration) {
+    let runtime_id = tokio::runtime::Handle::current().id();
+    let state = {
+        let Ok(mut map) = reaper_registry().lock() else {
+            return;
+        };
+        map.entry(runtime_id)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(RuntimeReaper {
+                    entries: Vec::new(),
+                    generation: 0,
+                    active: false,
+                }))
+            })
+            .clone()
+    };
+    let spawn_gen = {
+        let Ok(mut inner) = state.lock() else {
+            return;
+        };
+        inner.entries.retain(|w| w.strong_count() > 0);
+        if lease.strong_count() > 0 {
+            inner.entries.push(lease);
+        }
+        if inner.active || inner.entries.is_empty() {
+            None
+        } else {
+            inner.active = true;
+            inner.generation = inner.generation.wrapping_add(1);
+            Some(inner.generation)
+        }
+    };
+    if let Some(generation) = spawn_gen {
+        tokio::spawn(async move {
+            let _guard = ReaperGuard {
+                runtime_id,
+                state: state.clone(),
+                generation,
+            };
+            loop {
+                tokio::time::sleep(interval).await;
+                let live: Vec<Arc<Mutex<Running>>> = {
+                    let Ok(mut inner) = state.lock() else {
+                        break;
+                    };
+                    let mut upgraded = Vec::with_capacity(inner.entries.len());
+                    inner.entries.retain(|w| match w.upgrade() {
+                        Some(run) => {
+                            upgraded.push(run);
+                            true
+                        }
+                        None => false,
+                    });
+                    if inner.entries.is_empty() {
+                        break;
+                    }
+                    upgraded
+                };
+                for run in live {
+                    if let Ok(mut guard) = run.try_lock() {
+                        guard.tasks.expire();
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Registers a running dream with the per-runtime shared idle-task reaper.
+/// Only one background Tokio task runs per Tokio runtime regardless of open dream count.
+pub(super) fn collect_idle(lease: std::sync::Weak<Mutex<Running>>) {
+    collect_idle_with_interval(lease, Duration::from_secs(1));
+}
+
+#[cfg(test)]
+pub(super) fn current_runtime_reaper_stats() -> (bool, usize) {
+    let runtime_id = tokio::runtime::Handle::current().id();
+    let state = reaper_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&runtime_id).cloned());
+    match state {
+        Some(st) => st
+            .lock()
+            .map(|inner| (inner.active, inner.entries.len()))
+            .unwrap_or((false, 0)),
+        None => (false, 0),
+    }
 }
 
 #[cfg(windows)]
