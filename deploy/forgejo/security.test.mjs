@@ -523,4 +523,76 @@ jobs:
   await admit(fakeDb, fakeClient);
   assert.equal(repoFetched, false);
   assert.equal(queries.length, 1);
+
+  // PERF-P2-2: permanently rejected jobs do not cause a 1s outbound HTTP retry storm
+  const validPayload = Buffer.from(official.toString("utf8"), "utf8");
+  const validRow = {
+    id: 42,
+    run_id: 99,
+    repo_id: 7,
+    attempt: 1,
+    commit_sha: "a".repeat(40),
+    job_id: "package",
+    workflow_payload: validPayload,
+    payload: createHash("sha256").update(validPayload).digest(),
+    workflow_id: "release.yml",
+    workflow_directory: ".forgejo/workflows",
+    event: "push",
+    trigger_event: "push",
+    ref: "refs/tags/v1.0.0",
+    trigger_user_id: 101,
+  };
+  const permanentDb = {
+    async query(sql) {
+      if (sql.includes("FROM action_run_job")) return { rows: [validRow] };
+      return { rowCount: 1, rows: [] };
+    },
+  };
+  let permanentCalls = 0;
+  const permanentClient = {
+    config: { workflowDigest: WORKFLOW_DIGEST },
+    async repository() {
+      permanentCalls++;
+      return { id: "7", owner: "alice", name: "demo", ownerId: "1" };
+    },
+    async source() {
+      throw new Error("unprotected tag");
+    },
+  };
+  for (let i = 0; i < 5; i++) await admit(permanentDb, permanentClient);
+  assert.equal(permanentCalls, 1);
+
+  // Transient FORGE_UNAVAILABLE backs off exponentially and recovers when Forgejo returns
+  let nowMs = 10_000;
+  let transientCalls = 0;
+  let available = false;
+  let released = false;
+  const transientDb = {
+    async query(sql) {
+      if (sql.includes("FROM action_run_job")) return { rows: released ? [] : [validRow] };
+      if (sql.includes("UPDATE action_run_job")) released = true;
+      return { rowCount: 1, rows: [] };
+    },
+  };
+  const transientClient = {
+    config: { workflowDigest: WORKFLOW_DIGEST },
+    async repository() {
+      transientCalls++;
+      if (!available) throw Object.assign(new Error("unavailable"), { code: "FORGE_UNAVAILABLE" });
+      return { id: "7", owner: "alice", name: "demo", ownerId: "1" };
+    },
+    async source() {},
+  };
+  await admit(transientDb, transientClient, { now: () => nowMs });
+  assert.equal(transientCalls, 1);
+  // Within 2s backoff window: skipped with zero outbound calls
+  nowMs += 1000;
+  await admit(transientDb, transientClient, { now: () => nowMs });
+  assert.equal(transientCalls, 1);
+  // After 2s backoff expires and Forgejo recovers: admitted cleanly
+  nowMs += 1500;
+  available = true;
+  await admit(transientDb, transientClient, { now: () => nowMs });
+  assert.equal(transientCalls, 2);
+  assert.equal(released, true);
 });

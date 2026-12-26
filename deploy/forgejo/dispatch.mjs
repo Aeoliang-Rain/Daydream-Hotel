@@ -271,8 +271,52 @@ export function verifyWorkflowPayload(rawPayload) {
   return doc;
 }
 
-export async function admit(db, client) {
+const MAX_TRACKED_HELD_JOBS = 4096;
+const TRANSIENT_BACKOFF_BASE_MS = 2000;
+const TRANSIENT_BACKOFF_MAX_MS = 60_000;
+const TRANSIENT_ERROR_CODES = new Set([
+  "FORGE_UNAVAILABLE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "08000",
+  "08001",
+  "08003",
+  "08006",
+  "40001",
+  "40P01",
+  "53300",
+  "57014",
+  "57P01",
+  "57P02",
+  "57P03",
+]);
+const dispatchTrackers = new WeakMap();
+
+function trackerFor(db) {
+  let tracker = dispatchTrackers.get(db);
+  if (!tracker) {
+    tracker = new Map();
+    dispatchTrackers.set(db, tracker);
+  }
+  return tracker;
+}
+
+function recordTrackedJob(tracker, jobId, entry) {
+  if (tracker.has(jobId)) tracker.delete(jobId);
+  tracker.set(jobId, entry);
+  while (tracker.size > MAX_TRACKED_HELD_JOBS) {
+    const oldest = tracker.keys().next().value;
+    if (oldest === undefined) break;
+    tracker.delete(oldest);
+  }
+}
+
+export async function admit(db, client, options = {}) {
   assert.equal(client.config.workflowDigest, expected);
+  const nowFn = options.now ?? Date.now;
+  const tracker = trackerFor(db);
   const { rows } = await db.query(`SELECT j.id,j.run_id,j.repo_id,j.attempt,j.commit_sha,j.job_id,
    j.workflow_payload,sha256(j.workflow_payload) payload,r.workflow_id,r.workflow_directory,r.event,r.trigger_event,r.ref,r.trigger_user_id
    FROM action_run_job j JOIN action_run r ON j.run_id=r.id AND j.repo_id=r.repo_id AND j.commit_sha=r.commit_sha
@@ -280,6 +324,10 @@ export async function admit(db, client) {
    AND r.pull_request_id=0 AND coalesce(r.workflow_source_commit,'')=''
    AND (SELECT count(*) FROM action_run_job x WHERE x.run_id=r.id)=1
    AND r.event='push' AND r.workflow_id='release.yml' AND r.ref LIKE 'refs/tags/v%' ORDER BY j.id`);
+  const activeIds = new Set(rows.map((row) => String(row.id)));
+  for (const key of tracker.keys()) {
+    if (!activeIds.has(key)) tracker.delete(key);
+  }
   for (const row of rows) {
     if (
       row.event !== "push" ||
@@ -290,14 +338,22 @@ export async function admit(db, client) {
       !/^refs\/tags\/v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(row.ref)
     )
       continue;
+    const jobKey = String(row.id);
+    const rawPayload =
+      typeof row.workflow_payload === "string"
+        ? Buffer.from(row.workflow_payload, "utf8")
+        : Buffer.from(row.workflow_payload);
+    const payloadHex = Buffer.isBuffer(row.payload) ? row.payload.toString("hex") : sha(rawPayload);
+    const fingerprint = `${row.run_id}:${row.attempt}:${row.commit_sha}:${row.ref}:${payloadHex}`;
+    const existing = tracker.get(jobKey);
+    const now = nowFn();
+    if (existing && existing.fingerprint === fingerprint) {
+      if (existing.permanent || now < existing.nextRetryAt) continue;
+    }
     try {
       verifyWorkflowPayload(row.workflow_payload);
-      const rawPayload =
-        typeof row.workflow_payload === "string"
-          ? Buffer.from(row.workflow_payload, "utf8")
-          : Buffer.from(row.workflow_payload);
       if (Buffer.isBuffer(row.payload)) {
-        assert.equal(sha(rawPayload), row.payload.toString("hex"));
+        assert.equal(sha(rawPayload), payloadHex);
       }
       const repo = await client.repository(row.repo_id);
       await client.source(repo, row.ref, row.commit_sha);
@@ -314,7 +370,19 @@ export async function admit(db, client) {
        UPDATE action_tasks_version v SET version=version+1 FROM opened o WHERE v.repo_id in (0,o.repo_id) AND v.owner_id in (0,o.owner_id)`,
         [row.id, row.attempt],
       );
-    } catch {
+      tracker.delete(jobKey);
+    } catch (error) {
+      const transient = TRANSIENT_ERROR_CODES.has(error?.code);
+      const failures = existing && existing.fingerprint === fingerprint ? existing.failures + 1 : 1;
+      const delayMs = transient
+        ? Math.min(TRANSIENT_BACKOFF_MAX_MS, TRANSIENT_BACKOFF_BASE_MS * 2 ** (failures - 1))
+        : 0;
+      recordTrackedJob(tracker, jobKey, {
+        fingerprint,
+        permanent: !transient,
+        failures,
+        nextRetryAt: transient ? nowFn() + delayMs : Number.POSITIVE_INFINITY,
+      });
       console.error("Release held", row.id);
     }
   }
@@ -322,7 +390,16 @@ export async function admit(db, client) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const require = createRequire(new URL("../../apps/api/package.json", import.meta.url));
   const { Pool } = require("pg");
-  const db = new Pool({ connectionString: process.env.FORGE_DATABASE_URL, max: 2 });
+  const db = new Pool({
+    connectionString: process.env.FORGE_DATABASE_URL,
+    max: 2,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5000,
+    statement_timeout: 10_000,
+  });
+  db.on("error", (err) => {
+    console.error("Dispatcher database pool error:", err?.code ?? "unknown");
+  });
   assert.equal(sha(readFileSync(new URL("release.yml", import.meta.url))), expected);
   const config = JSON.parse(readFileSync(process.env.DISPATCH_CONFIG, "utf8"));
   assert(config.gitOrigin && config.readToken?.length >= 32 && process.env.FORGE_DATABASE_URL);
@@ -334,8 +411,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   await db.query(readFileSync(new URL("dispatch.sql", import.meta.url), "utf8"));
   for (;;) {
-    await admit(db, client);
-    writeFileSync("/tmp/ready", String(Date.now()));
+    try {
+      await admit(db, client);
+      writeFileSync("/tmp/ready", String(Date.now()));
+    } catch (err) {
+      console.error("Dispatcher cycle failed:", err?.code ?? "unknown");
+    }
     await pause(1000);
   }
 }

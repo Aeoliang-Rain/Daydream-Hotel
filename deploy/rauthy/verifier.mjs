@@ -14,8 +14,13 @@ const db = new Pool({
   // SHARE locks require a writable transaction. This role has EXECUTE only.
   options: "-c default_transaction_read_only=off",
   max: 4,
+  idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 900,
   statement_timeout: 2000,
+  query_timeout: 2500,
+});
+db.on("error", (err) => {
+  console.error("Verifier database pool error:", err?.code ?? "unknown");
 });
 const hash = (value) => createHash("sha256").update(value).digest();
 const expected = hash(`Bearer ${key}`);
@@ -87,4 +92,13 @@ const server = createServer(async (req, res) => {
     send(503);
   }
 });
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
 server.listen(Number(env.VERIFIER_PORT ?? 9091), "0.0.0.0");
+const shutdown = () => {
+  server.close(() => {
+    void db.end().catch(() => {});
+  });
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

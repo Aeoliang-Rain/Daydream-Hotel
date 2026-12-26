@@ -1,6 +1,6 @@
 // Rauthy-only ingress. This process has no platform, database or API credentials.
 import { readFileSync } from "node:fs";
-import { createServer, request } from "node:http";
+import { Agent, createServer, request } from "node:http";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
@@ -9,6 +9,19 @@ const dependencies = createRequire(
 );
 const { dictionary } = dependencies("@zxcvbn-ts/language-common");
 const weak = new Set(dictionary.passwords.map((s) => s.toLowerCase()));
+const MAX_HTML_BYTES = 2 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 15_000;
+const HOP_BY_HOP = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade",
+]);
+
 export function accepted(value) {
   if (typeof value !== "string" || !value.isWellFormed()) return false;
   const length = Array.from(value).length;
@@ -40,13 +53,37 @@ const files = new Map(
         : name.endsWith("css")
           ? "text/css"
           : "image/svg+xml",
-      name,
+      data: readFileSync(new URL(name, import.meta.url)),
     },
   ]),
 );
-export function guard() {
-  return createServer(async (req, res) => {
+
+function sanitizeUpstreamHeaders(rawHeaders) {
+  const headers = { ...rawHeaders };
+  const connectionValue = headers.connection;
+  if (typeof connectionValue === "string") {
+    for (const token of connectionValue.split(",")) {
+      const key = token.trim().toLowerCase();
+      if (key) Reflect.deleteProperty(headers, key);
+    }
+  }
+  for (const key of HOP_BY_HOP) Reflect.deleteProperty(headers, key);
+  return headers;
+}
+
+export function guard(
+  targetUpstream = process.env.RAUTHY_HTTP_ADDRESS ?? upstream,
+  { timeoutMs = UPSTREAM_TIMEOUT_MS } = {},
+) {
+  const agent = new Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
+  });
+  const server = createServer(async (req, res) => {
     const reject = (status) => {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
       res.writeHead(status, { "cache-control": "no-store", "content-type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_request" }));
     };
@@ -62,14 +99,14 @@ export function guard() {
       )
         return reject(400);
       const asset = files.get(path);
-      if (asset && req.method === "GET") {
-        const data = readFileSync(new URL(asset.name, import.meta.url));
+      if (asset && (req.method === "GET" || req.method === "HEAD")) {
         res.writeHead(200, {
           "content-type": asset.type,
+          "content-length": String(asset.data.length),
           "x-content-type-options": "nosniff",
           "cache-control": "no-cache",
         });
-        return res.end(data);
+        return req.method === "HEAD" ? res.end() : res.end(asset.data);
       }
       if (writes.has(req.method) && path === "/auth/v1/password_policy") return reject(403);
       if (
@@ -94,8 +131,7 @@ export function guard() {
         for (const key of ["password", "password_new"])
           if (v[key] != null && !accepted(v[key])) return reject(400);
       }
-      const headers = { ...req.headers, connection: "close" };
-      Reflect.deleteProperty(headers, "upgrade");
+      const headers = sanitizeUpstreamHeaders(req.headers);
       const page =
         req.method === "GET" &&
         path.startsWith("/auth/v1/") &&
@@ -109,14 +145,17 @@ export function guard() {
         Reflect.deleteProperty(headers, "transfer-encoding");
         headers["content-length"] = String(body.length);
       }
-      const dest = new URL(upstream);
+      const dest = new URL(targetUpstream);
+      let timedOut = false;
       const remote = request(
         {
+          agent,
           hostname: dest.hostname,
           port: dest.port || 80,
           method: req.method,
           path: req.url,
           headers,
+          timeout: timeoutMs,
         },
         (reply) => {
           // Theme only the public identity page. Preserve the original form,
@@ -129,16 +168,28 @@ export function guard() {
           ) {
             const parts = [];
             let size = 0;
-            reply.on("error", () => res.destroy());
+            let aborted = false;
+            reply.on("error", () => {
+              if (aborted || res.writableEnded || res.destroyed) return;
+              aborted = true;
+              if (!res.headersSent) reject(502);
+              else res.destroy();
+            });
             reply.on("data", (chunk) => {
+              if (aborted) return;
               size += chunk.length;
-              if (size > 2 * 1024 * 1024) {
+              if (size > MAX_HTML_BYTES) {
+                aborted = true;
                 reply.destroy();
-                return reject(502);
+                remote.destroy();
+                if (!res.headersSent) reject(502);
+                else res.destroy();
+                return;
               }
               parts.push(chunk);
             });
             reply.on("end", () => {
+              if (aborted || res.headersSent || res.destroyed) return;
               const login = path === "/auth/v1/oidc/authorize";
               const platform = process.env.PLATFORM_ORIGIN || process.env.APP_ORIGIN;
               const origin = platform ? new URL(platform).origin : "";
@@ -157,6 +208,8 @@ export function guard() {
                 "content-length": Buffer.byteLength(html),
               };
               for (const key of [
+                "connection",
+                "keep-alive",
                 "etag",
                 "content-encoding",
                 "transfer-encoding",
@@ -169,13 +222,33 @@ export function guard() {
             });
             return;
           }
-          res.writeHead(reply.statusCode, reply.headers);
-          reply.on("error", () => res.destroy());
+          if (res.headersSent || res.destroyed) {
+            reply.resume();
+            return;
+          }
+          const out = { ...reply.headers };
+          Reflect.deleteProperty(out, "connection");
+          Reflect.deleteProperty(out, "keep-alive");
+          res.writeHead(reply.statusCode, out);
+          reply.on("error", () => {
+            if (!res.writableEnded && !res.destroyed) res.destroy();
+          });
           reply.pipe(res);
         },
       );
-      remote.on("error", () => (res.headersSent ? res.destroy() : reject(502)));
-      res.once("close", () => remote.destroy());
+      remote.on("timeout", () => {
+        timedOut = true;
+        remote.destroy(new Error("upstream_timeout"));
+      });
+      remote.on("error", () => {
+        if (res.writableEnded || res.destroyed) return;
+        if (res.headersSent) res.destroy();
+        else reject(timedOut ? 504 : 502);
+      });
+      req.on("error", () => remote.destroy());
+      res.once("close", () => {
+        if (!res.writableFinished) remote.destroy();
+      });
       if (body) remote.end(body);
       else req.pipe(remote);
     } catch {
@@ -183,6 +256,11 @@ export function guard() {
       else res.destroy();
     }
   });
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 65_000;
+  server.on("close", () => agent.destroy());
+  return server;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv[2] === "--install-policy") {
