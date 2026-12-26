@@ -75,6 +75,7 @@ export interface DeclaredEgressEndpoint {
 export interface MiniAppEgressRequest {
   expectedGeneration: number;
   appSlug: string;
+  appKey?: string;
   url: string;
   method: string;
   headers?: Record<string, string>;

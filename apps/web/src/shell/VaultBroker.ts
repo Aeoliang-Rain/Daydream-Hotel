@@ -62,6 +62,10 @@ export interface VaultStatsResult {
   vaultEpoch: number;
 }
 
+export interface VaultClearOptions {
+  gestureVerified?: boolean;
+}
+
 export interface VaultClearResult {
   cleared: true;
   vaultEpoch: number;
@@ -1538,10 +1542,14 @@ export class VaultBroker {
     return true;
   }
 
-  private async unlockNativeProtected(bridge: NativeAdapter, operation: string): Promise<void> {
+  private async unlockNativeProtected(
+    bridge: NativeAdapter,
+    operation: string,
+    options: { gestureVerified?: boolean } = {},
+  ): Promise<void> {
     void operation;
     const token = revocationToken(this.partition.partitionId);
-    const hasGestureHook = await this.requireGestureOrThrow();
+    const hasGestureHook = options.gestureVerified ? true : await this.requireGestureOrThrow();
     if (typeof bridge.vaultUnlockProtected !== "function") {
       if (!hasGestureHook) {
         throw codedVaultError("VAULT_LOCKED", "高敏加密储存仓已锁定", 423);
@@ -1576,14 +1584,17 @@ export class VaultBroker {
     }
   }
 
-  private async unlockWebProtected(operation: string): Promise<void> {
+  private async unlockWebProtected(
+    operation: string,
+    options: { gestureVerified?: boolean } = {},
+  ): Promise<void> {
     if (leaseActive(this.partition.partitionId)) {
       refreshLease(this.partition.partitionId);
       return;
     }
     clearLease(this.partition.partitionId);
     const token = revocationToken(this.partition.partitionId);
-    const hasGestureHook = await this.requireGestureOrThrow();
+    const hasGestureHook = options.gestureVerified ? true : await this.requireGestureOrThrow();
     const passkey = await readPasskeyRecord();
     if (passkey) {
       const verified = await verifyWithLocalPasskey(passkey);
@@ -1623,6 +1634,7 @@ export class VaultBroker {
     operation: string,
     bridge: NativeAdapter,
     call: (currentBridge: NativeAdapter, expectedGeneration: number) => Promise<T>,
+    options: { gestureVerified?: boolean } = {},
   ): Promise<T> {
     let expectedGeneration: number;
     try {
@@ -1636,7 +1648,7 @@ export class VaultBroker {
       const error = normalizeVaultError(cause);
       if (error.code !== "VAULT_LOCKED") throw error;
       clearLease(this.partition.partitionId);
-      await this.unlockNativeProtected(bridge, operation);
+      await this.unlockNativeProtected(bridge, operation, options);
       try {
         const nextGeneration = await nativeExpectedGeneration(bridge);
         return await call(bridge, nextGeneration);
@@ -2087,32 +2099,50 @@ export class VaultBroker {
     }
   }
 
-  async clear(): Promise<VaultClearResult> {
+  async clear(options: VaultClearOptions = {}): Promise<VaultClearResult> {
+    const token = revocationToken(this.partition.partitionId);
     const bridge = nativeVaultBridge();
     if (bridge && typeof bridge.vaultClear === "function") {
-      try {
-        const expectedGeneration = await nativeExpectedGeneration(bridge);
-        const raw = await bridge.vaultClear({
-          expectedGeneration,
-          appKey: this.partition.appKey,
-        });
-        clearLease(this.partition.partitionId);
-        const record: Record<string, unknown> = isPlainRecord(raw)
-          ? (raw as unknown as Record<string, unknown>)
-          : {};
-        const vaultEpoch =
-          typeof record.vaultEpoch === "number" &&
-          Number.isFinite(record.vaultEpoch) &&
-          record.vaultEpoch >= 1
-            ? Math.floor(record.vaultEpoch)
-            : 1;
-        return { cleared: true, vaultEpoch };
-      } catch (cause) {
-        throw normalizeVaultError(cause);
-      }
+      const result = await this.nativeOperation(
+        "delete",
+        bridge,
+        async (current, expectedGeneration) => {
+          const raw = await current.vaultClear({
+            expectedGeneration,
+            appKey: this.partition.appKey,
+          });
+          clearLease(this.partition.partitionId);
+          const record: Record<string, unknown> = isPlainRecord(raw)
+            ? (raw as unknown as Record<string, unknown>)
+            : {};
+          const vaultEpoch =
+            typeof record.vaultEpoch === "number" &&
+            Number.isFinite(record.vaultEpoch) &&
+            record.vaultEpoch >= 1
+              ? Math.floor(record.vaultEpoch)
+              : 1;
+          return { cleared: true as const, vaultEpoch };
+        },
+        options,
+      );
+      this.assertNotRevoked(token);
+      return result;
     }
     return serializePartition(this.partition.partitionId, async () => {
       const existing = await loadMeta(this.partition.partitionId);
+      if (existing) {
+        const changed = await this.purgeExpiredEntries(existing);
+        if (changed) await saveMeta(this.partition.partitionId, existing);
+        this.assertNotRevoked(token);
+        const hasProtected = Object.values(existing.entries).some(
+          (entry) => entry.tier === "protected",
+        );
+        if (hasProtected) {
+          await this.unlockWebProtected("delete", options);
+          this.assertNotRevoked(token);
+        }
+      }
+      this.assertNotRevoked(token);
       const nextEpoch = existing ? existing.vaultEpoch + 1 : 2;
       const oldKeys = existing ? Object.keys(existing.entries) : [];
       const fresh = await createEmptyMeta(this.partition, nextEpoch);

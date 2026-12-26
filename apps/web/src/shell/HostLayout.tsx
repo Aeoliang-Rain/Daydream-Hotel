@@ -1,7 +1,7 @@
 import { resolveApiUrl, useCurrentUser } from "@daydream/sdk/host";
 import { Card } from "@daydream/ui";
 import { ChevronRightRegular as ChevronRight } from "@fluentui/react-icons";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { AppMenuProviderState, HotelBrand, Navigation, useAppMenu } from "./AppMenuDrawer.js";
 import { BackgroundAudioBar } from "./BackgroundAudioBar.js";
@@ -18,9 +18,23 @@ function HostLayoutView({ children }: { children: ReactNode }) {
   const menu = useAppMenu();
 
   const isChatRoute = location.pathname === "/chat";
-  const feedQuery = useActivityFeedQuery(6);
-  const recentFeed = feedQuery.data?.pages[0]?.data ?? [];
   const isLobbyRoute = location.pathname === "/";
+  const [isXlViewport, setIsXlViewport] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(min-width: 80rem)").matches,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(min-width: 80rem)");
+    const update = () => setIsXlViewport(media.matches);
+    update();
+    media.addEventListener?.("change", update);
+    return () => media.removeEventListener?.("change", update);
+  }, []);
+  const feedQuery = useActivityFeedQuery(6, { enabled: isLobbyRoute && isXlViewport });
+  const recentFeed = feedQuery.data?.pages[0]?.data ?? [];
 
   return (
     <div className="dh-shell flex h-dvh flex-col overflow-hidden bg-background text-foreground md:flex-row">

@@ -68,6 +68,7 @@ import { useNavigate } from "react-router";
 import { z } from "zod";
 import { create } from "zustand";
 import { wipeSandboxAppState } from "./PermissionLedger.js";
+import { decodeBase64Strict, encodeBase64 } from "./binary.js";
 import { useShellStore } from "./store.js";
 
 const icons = {
@@ -127,7 +128,7 @@ export const useRegistry = () =>
   useQuery({
     queryKey: ["registry", currentSession()],
     queryFn: ({ signal }) => loadRegistry(signal),
-    staleTime: 0,
+    staleTime: 30_000,
     refetchOnWindowFocus: true,
     refetchInterval: 60000,
   });
@@ -159,21 +160,17 @@ const portable = z
   .strict();
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
-  }
-  return btoa(binary);
+  return encodeBase64(bytes);
 }
 
 function base64ToBytes(value: string, expectedBytes: number): Uint8Array {
-  const binary = atob(value);
-  if (btoa(binary) !== value || binary.length !== expectedBytes) throw Error("WASM 资源编码无效");
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase64Strict(value, expectedBytes);
+  } catch {
+    throw Error("WASM 资源编码无效");
   }
+  if (bytes.byteLength !== expectedBytes) throw Error("WASM 资源编码无效");
   return bytes;
 }
 

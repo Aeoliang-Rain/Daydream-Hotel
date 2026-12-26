@@ -72,9 +72,10 @@ export function useToggleFavoriteMutation() {
   });
 }
 
-export function useActivityFeedQuery(limit = 20) {
+export function useActivityFeedQuery(limit = 20, options: { enabled?: boolean } = {}) {
   return useInfiniteQuery({
     queryKey: ["daydream", "feed", limit],
+    enabled: options.enabled ?? true,
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const qs = new URLSearchParams({ limit: String(limit) });

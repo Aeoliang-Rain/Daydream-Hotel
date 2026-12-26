@@ -13,13 +13,17 @@ import {
 } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AuthGate } from "./shell/AuthGate.js";
-import { FeedView } from "./shell/FeedView.js";
-import { HostLayout } from "./shell/HostLayout.js";
-import { LobbyView } from "./shell/LobbyView.js";
 import { EntryStatus, MoonGate } from "./shell/MoonGate.js";
 import { exportSanitizedDiagnostics, recordDiagnostic } from "./shell/diagnostics.js";
 import { useShellStore } from "./shell/store.js";
 
+const HostLayout = lazy(() =>
+  import("./shell/HostLayout.js").then((m) => ({ default: m.HostLayout })),
+);
+const LobbyView = lazy(() =>
+  import("./shell/LobbyView.js").then((m) => ({ default: m.LobbyView })),
+);
+const FeedView = lazy(() => import("./shell/FeedView.js").then((m) => ({ default: m.FeedView })));
 const ChatView = lazy(() => import("./chat/ChatView.js"));
 const AccountView = lazy(() =>
   import("./shell/AccountView.js").then((m) => ({ default: m.AccountView })),
@@ -183,65 +187,77 @@ function Session() {
           }}
         >
           <BrowserRouter>
-            <Routes>
-              <Route
-                path="/chat"
-                element={
-                  <HostLayout>
-                    <Suspense fallback={<Skeleton className="h-44" />}>
-                      <ChatView />
+            <Suspense
+              fallback={
+                <div className="flex min-h-dvh items-center justify-center bg-background p-4">
+                  <Skeleton className="h-4 w-36 rounded-md" />
+                </div>
+              }
+            >
+              <Routes>
+                <Route
+                  path="/chat"
+                  element={
+                    <HostLayout>
+                      <Suspense fallback={<Skeleton className="h-44" />}>
+                        <ChatView />
+                      </Suspense>
+                    </HostLayout>
+                  }
+                />
+                <Route
+                  path="/"
+                  element={
+                    <HostLayout>
+                      <Suspense fallback={<Skeleton className="h-44" />}>
+                        <LobbyView />
+                      </Suspense>
+                    </HostLayout>
+                  }
+                />
+                <Route
+                  path="/feed"
+                  element={
+                    <HostLayout>
+                      <Suspense fallback={<Skeleton className="h-44" />}>
+                        <FeedView />
+                      </Suspense>
+                    </HostLayout>
+                  }
+                />
+                <Route
+                  path="/account"
+                  element={
+                    <HostLayout>
+                      <Suspense fallback={<Skeleton className="h-44" />}>
+                        <AccountView
+                          onUserUpdated={(next) => setCurrentUser(next)}
+                          onLoggedOut={() => {
+                            queryClient.clear();
+                            setCurrentUser(null);
+                          }}
+                        />
+                      </Suspense>
+                    </HostLayout>
+                  }
+                />
+                <Route
+                  path="/app/:slug"
+                  element={
+                    <Suspense
+                      fallback={
+                        <div className="flex min-h-dvh items-center justify-center bg-background p-4">
+                          <Skeleton className="h-4 w-36 rounded-md" />
+                        </div>
+                      }
+                    >
+                      <MiniAppHostContainer />
                     </Suspense>
-                  </HostLayout>
-                }
-              />
-              <Route
-                path="/"
-                element={
-                  <HostLayout>
-                    <LobbyView />
-                  </HostLayout>
-                }
-              />
-              <Route
-                path="/feed"
-                element={
-                  <HostLayout>
-                    <FeedView />
-                  </HostLayout>
-                }
-              />
-              <Route
-                path="/account"
-                element={
-                  <HostLayout>
-                    <Suspense fallback={<Skeleton className="h-44" />}>
-                      <AccountView
-                        onUserUpdated={(next) => setCurrentUser(next)}
-                        onLoggedOut={() => {
-                          queryClient.clear();
-                          setCurrentUser(null);
-                        }}
-                      />
-                    </Suspense>
-                  </HostLayout>
-                }
-              />
-              <Route
-                path="/app/:slug"
-                element={
-                  <Suspense
-                    fallback={
-                      <div className="flex min-h-dvh items-center justify-center bg-background p-4">
-                        <Skeleton className="h-4 w-36 rounded-md" />
-                      </div>
-                    }
-                  >
-                    <MiniAppHostContainer />
-                  </Suspense>
-                }
-              />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                  }
+                />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
           </BrowserRouter>
         </DaydreamHostProvider>
       )}

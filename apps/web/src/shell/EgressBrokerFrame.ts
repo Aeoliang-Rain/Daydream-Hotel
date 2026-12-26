@@ -1,11 +1,20 @@
 import {
   EGRESS_METHODS,
+  MAX_NET_REQUEST_BYTES,
   MAX_NET_RESPONSE_BYTES,
   isAllowedEgressRequestHeader,
   isAllowedEgressResponseHeader,
   validateEgressOrigin,
 } from "@daydream/contracts";
+import {
+  cloneToArrayBuffer,
+  decodeBase64Strict,
+  encodeBase64,
+  isArrayBufferLike,
+  toOwnedArrayBuffer,
+} from "./binary.js";
 
+export const MAX_EGRESS_REQUEST_BYTES = MAX_NET_REQUEST_BYTES;
 export const MAX_EGRESS_RESPONSE_BYTES = MAX_NET_RESPONSE_BYTES;
 
 export type EgressBrokerErrorCode =
@@ -15,6 +24,7 @@ export type EgressBrokerErrorCode =
   | "NET_CORS_BLOCKED"
   | "NET_RESPONSE_TOO_LARGE"
   | "NET_UPSTREAM_ERROR"
+  | "PAYLOAD_TOO_LARGE"
   | "PERMISSION_DENIED_BY_USER";
 
 export interface EgressBrokerErrorOptions {
@@ -83,25 +93,6 @@ function randomId(): string {
   ).join("");
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
-  }
-  return btoa(binary);
-}
-
-function decodeBase64(value: string): Uint8Array {
-  const binary = atob(value);
-  if (btoa(binary) !== value) throw Error("INVALID_BASE64");
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
 export function buildEgressBrokerCsp(origins: readonly string[]): string {
   const validated = Array.from(new Set(origins.map((origin) => validateEgressOrigin(origin))));
   const connect = validated.length > 0 ? validated.join(" ") : "'none'";
@@ -109,16 +100,12 @@ export function buildEgressBrokerCsp(origins: readonly string[]): string {
 }
 
 const brokerScript = String.raw`
-const MAX_BYTES=8388608;
+const MAX_REQUEST_BYTES=${MAX_NET_REQUEST_BYTES};
+const MAX_BYTES=${MAX_NET_RESPONSE_BYTES};
 const ALLOWED_HEADERS=["content-type","content-length","etag","last-modified","cache-control","retry-after"];
 function allowedHeader(name){
  const lower=String(name).toLowerCase();
  return ALLOWED_HEADERS.indexOf(lower)>=0 || (lower.indexOf("x-")===0 && /^x-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lower));
-}
-function encodeBase64(bytes){
- let binary="";
- for(let i=0;i<bytes.length;i+=32768){ binary+=String.fromCharCode.apply(null, bytes.subarray(i,i+32768)); }
- return btoa(binary);
 }
 function decodeBase64(text){
  const bin=atob(text);
@@ -162,9 +149,28 @@ addEventListener("message", function receive(e){
    redirect:"manual",
    signal:controller.signal
   };
-  if(typeof m.bodyBase64==="string" && m.bodyBase64.length>0){
-   try{ init.body=decodeBase64(m.bodyBase64); }
-   catch(err){
+  if(m.bodyBuffer instanceof ArrayBuffer){
+   if(m.bodyBuffer.byteLength>MAX_REQUEST_BYTES){
+    cleanup();
+    port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:false,error:{code:"PAYLOAD_TOO_LARGE",message:"请求体超出大小上限",retryable:false,details:{maxBytes:MAX_REQUEST_BYTES}}});
+    return;
+   }
+   if(m.bodyBuffer.byteLength>0) init.body=new Uint8Array(m.bodyBuffer);
+  } else if(typeof m.bodyBase64==="string" && m.bodyBase64.length>0){
+   if(m.bodyBase64.length>Math.ceil(MAX_REQUEST_BYTES/3)*4){
+    cleanup();
+    port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:false,error:{code:"PAYLOAD_TOO_LARGE",message:"请求体超出大小上限",retryable:false,details:{maxBytes:MAX_REQUEST_BYTES}}});
+    return;
+   }
+   try{
+    const decoded=decodeBase64(m.bodyBase64);
+    if(decoded.byteLength>MAX_REQUEST_BYTES){
+     cleanup();
+     port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:false,error:{code:"PAYLOAD_TOO_LARGE",message:"请求体超出大小上限",retryable:false,details:{maxBytes:MAX_REQUEST_BYTES}}});
+     return;
+    }
+    init.body=decoded;
+   }catch(err){
     cleanup();
     port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:false,error:{code:"NET_BLOCKED",message:"请求体编码无效",retryable:false}});
     return;
@@ -202,8 +208,9 @@ addEventListener("message", function receive(e){
    const out=new Uint8Array(total);
    let offset=0;
    for(const chunk of chunks){ out.set(chunk,offset); offset+=chunk.byteLength; }
+   const bodyBuffer=out.buffer;
    cleanup();
-   port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:true,status:res.status,statusText:res.statusText,headers:rawHeaders,bodyBase64:encodeBase64(out),bytes:total});
+   port.postMessage({type:"EGRESS_RESPONSE",id:id,ok:true,status:res.status,statusText:res.statusText,headers:rawHeaders,bodyBuffer:bodyBuffer,bytes:total},[bodyBuffer]);
   }).catch(function(err){
    cleanup();
    let code="NET_CORS_BLOCKED";
@@ -234,6 +241,7 @@ function mapBrokerErrorCode(raw: unknown): EgressBrokerErrorCode {
     case "NET_CORS_BLOCKED":
     case "NET_RESPONSE_TOO_LARGE":
     case "NET_UPSTREAM_ERROR":
+    case "PAYLOAD_TOO_LARGE":
     case "PERMISSION_DENIED_BY_USER":
       return raw;
     default:
@@ -446,21 +454,53 @@ export class EgressBrokerFrame {
       }
       headers[name] = value;
     }
-    let bodyBase64 = "";
+    let bodyBuffer: ArrayBuffer | undefined;
     if (typeof requestInput.bodyBase64 === "string") {
       try {
-        bodyBase64 = encodeBase64(decodeBase64(requestInput.bodyBase64));
-      } catch {
+        const decoded = decodeBase64Strict(requestInput.bodyBase64, MAX_EGRESS_REQUEST_BYTES);
+        if (decoded.byteLength > 0) bodyBuffer = toOwnedArrayBuffer(decoded);
+      } catch (error) {
+        if (error instanceof Error && error.message === "BASE64_TOO_LARGE") {
+          throw new EgressBrokerError("PAYLOAD_TOO_LARGE", "请求体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_REQUEST_BYTES },
+          });
+        }
         throw new EgressBrokerError("NET_BLOCKED", "请求体编码无效");
       }
     } else if (requestInput.body !== undefined && requestInput.body !== null) {
-      const bytes =
-        typeof requestInput.body === "string"
-          ? new TextEncoder().encode(requestInput.body)
-          : requestInput.body instanceof Uint8Array
-            ? requestInput.body
-            : new Uint8Array(requestInput.body);
-      bodyBase64 = encodeBase64(bytes);
+      if (typeof requestInput.body === "string") {
+        if (requestInput.body.length > MAX_EGRESS_REQUEST_BYTES) {
+          throw new EgressBrokerError("PAYLOAD_TOO_LARGE", "请求体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_REQUEST_BYTES },
+          });
+        }
+        const encoded = new TextEncoder().encode(requestInput.body);
+        if (encoded.byteLength > MAX_EGRESS_REQUEST_BYTES) {
+          throw new EgressBrokerError("PAYLOAD_TOO_LARGE", "请求体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_REQUEST_BYTES },
+          });
+        }
+        if (encoded.byteLength > 0) bodyBuffer = toOwnedArrayBuffer(encoded);
+      } else if (requestInput.body instanceof Uint8Array) {
+        if (requestInput.body.byteLength > MAX_EGRESS_REQUEST_BYTES) {
+          throw new EgressBrokerError("PAYLOAD_TOO_LARGE", "请求体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_REQUEST_BYTES },
+          });
+        }
+        if (requestInput.body.byteLength > 0) bodyBuffer = cloneToArrayBuffer(requestInput.body);
+      } else {
+        if (requestInput.body.byteLength > MAX_EGRESS_REQUEST_BYTES) {
+          throw new EgressBrokerError("PAYLOAD_TOO_LARGE", "请求体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_REQUEST_BYTES },
+          });
+        }
+        if (requestInput.body.byteLength > 0) bodyBuffer = cloneToArrayBuffer(requestInput.body);
+      }
     }
     const timeoutMs = Math.min(Math.max(Math.floor(requestInput.timeoutMs ?? 10000), 100), 15000);
     await this.ready;
@@ -499,15 +539,20 @@ export class EgressBrokerFrame {
         requestInput.signal.addEventListener("abort", pending.onAbort, { once: true });
       }
       this.pending.set(id, pending);
-      this.channel.port1.postMessage({
+      const wireMessage: Record<string, unknown> = {
         type: "EGRESS_REQUEST",
         id,
         url: targetUrl,
         method,
         headers,
-        bodyBase64,
         timeoutMs,
-      });
+      };
+      if (bodyBuffer) {
+        wireMessage.bodyBuffer = bodyBuffer;
+        this.channel.port1.postMessage(wireMessage, [bodyBuffer]);
+      } else {
+        this.channel.port1.postMessage(wireMessage);
+      }
     });
   }
 
@@ -564,14 +609,53 @@ export class EgressBrokerFrame {
       return;
     }
     let body: Uint8Array;
-    try {
-      body =
-        typeof message.bodyBase64 === "string"
-          ? decodeBase64(message.bodyBase64)
-          : new Uint8Array();
-    } catch {
-      pending.reject(new EgressBrokerError("NET_UPSTREAM_ERROR", "出口代理响应编码无效"));
-      return;
+    let cachedBase64: string | undefined;
+    if (isArrayBufferLike(message.bodyBuffer)) {
+      if (message.bodyBuffer.byteLength > MAX_EGRESS_RESPONSE_BYTES) {
+        pending.reject(
+          new EgressBrokerError("NET_RESPONSE_TOO_LARGE", "响应体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_RESPONSE_BYTES },
+          }),
+        );
+        return;
+      }
+      body = new Uint8Array(message.bodyBuffer);
+    } else if (ArrayBuffer.isView(message.bodyBuffer)) {
+      if (message.bodyBuffer.byteLength > MAX_EGRESS_RESPONSE_BYTES) {
+        pending.reject(
+          new EgressBrokerError("NET_RESPONSE_TOO_LARGE", "响应体超出大小上限", {
+            retryable: false,
+            details: { maxBytes: MAX_EGRESS_RESPONSE_BYTES },
+          }),
+        );
+        return;
+      }
+      body = new Uint8Array(
+        message.bodyBuffer.buffer,
+        message.bodyBuffer.byteOffset,
+        message.bodyBuffer.byteLength,
+      );
+    } else if (typeof message.bodyBase64 === "string") {
+      try {
+        body = decodeBase64Strict(message.bodyBase64, MAX_EGRESS_RESPONSE_BYTES);
+        cachedBase64 = message.bodyBase64;
+      } catch (error) {
+        if (error instanceof Error && error.message === "BASE64_TOO_LARGE") {
+          pending.reject(
+            new EgressBrokerError("NET_RESPONSE_TOO_LARGE", "响应体超出大小上限", {
+              retryable: false,
+              details: { maxBytes: MAX_EGRESS_RESPONSE_BYTES },
+            }),
+          );
+          return;
+        }
+        pending.reject(new EgressBrokerError("NET_UPSTREAM_ERROR", "出口代理响应编码无效"));
+        return;
+      }
+    } else {
+      body = new Uint8Array();
+      cachedBase64 = "";
     }
     if (body.byteLength > MAX_EGRESS_RESPONSE_BYTES) {
       pending.reject(
@@ -603,7 +687,10 @@ export class EgressBrokerFrame {
       statusText,
       headers,
       body,
-      bodyBase64: typeof message.bodyBase64 === "string" ? message.bodyBase64 : encodeBase64(body),
+      get bodyBase64(): string {
+        cachedBase64 ??= encodeBase64(body);
+        return cachedBase64;
+      },
       bytes: body.byteLength,
     };
     if (contentType !== undefined) response.contentType = contentType;

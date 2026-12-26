@@ -624,6 +624,14 @@ export function chatObjectUrl(id: string, blob: Blob) {
   decryptedUrls.set(id, urls);
   return url;
 }
+export function revokeChatObjectUrl(id: string, url: string) {
+  const urls = decryptedUrls.get(id);
+  if (urls) {
+    urls.delete(url);
+    if (!urls.size) decryptedUrls.delete(id);
+  }
+  URL.revokeObjectURL(url);
+}
 export function clearChatMedia(id?: string) {
   for (const [key, urls] of decryptedUrls)
     if (!id || key === id) {

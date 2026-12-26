@@ -9,6 +9,7 @@ import {
   defaultLimits,
   inspectWasm,
 } from "@daydream/contracts";
+import { decodeBase64Strict, encodeBase64 } from "./binary.js";
 
 type Version = Exclude<WasiRuntimeVersion, "none">;
 type Reason = "timeout" | "permission_revoked" | "room_closed" | "instance_switched";
@@ -84,6 +85,7 @@ export interface WasiSupervisorOptions {
   modules: ReadonlyMap<string, ModuleEntry> | Record<string, ModuleEntry>;
   commands?: readonly CommandDeclaration[] | ReadonlyMap<string, CommandDeclaration>;
   files?: Files;
+  subscribeRevocation?: (onPolicyChange: () => void) => () => void;
 }
 
 export class WasiSupervisorError extends Error {
@@ -142,23 +144,8 @@ function randomUuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
-  }
-  return btoa(binary);
-}
-
 function decodeBase64(value: string): Uint8Array {
-  const binary = atob(value);
-  if (btoa(binary) !== value) throw Error("INVALID_BASE64");
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
+  return decodeBase64Strict(value);
 }
 
 function toBytes(value: unknown): Uint8Array | null {
@@ -1241,8 +1228,8 @@ export class WasiSupervisorFrame {
   private readonly commandDeclarations = new Map<string, CommandDeclaration>();
   private readonly legacyBytes?: Uint8Array;
   private closed = false;
-  private watchdog = 0;
   private grantedVfs = false;
+  private unsubscribeRevocation?: () => void;
   private rejectReady?: (error: Error) => void;
   private handshake?: (event: MessageEvent) => void;
   private timer = 0;
@@ -1294,6 +1281,7 @@ export class WasiSupervisorFrame {
       | readonly CommandDeclaration[]
       | ReadonlyMap<string, CommandDeclaration>
       | undefined;
+    let subscribeRevocation: ((onPolicyChange: () => void) => () => void) | undefined;
     let vfsFiles = files;
     if (source instanceof Uint8Array) {
       inspectWasm(source, version);
@@ -1317,6 +1305,7 @@ export class WasiSupervisorFrame {
       if (optionsLike) {
         const options = source as WasiSupervisorOptions;
         commands = options.commands;
+        subscribeRevocation = options.subscribeRevocation;
         if (options.files) {
           this.validateFiles(options.files);
           vfsFiles = options.files;
@@ -1374,7 +1363,11 @@ export class WasiSupervisorFrame {
           return;
         }
         this.grantedVfs = authorized(policy, "wasi.vfs");
-        this.watchdog = window.setInterval(() => this.isRevoked(), 16);
+        if (subscribeRevocation) {
+          this.unsubscribeRevocation = subscribeRevocation(() => {
+            this.isRevoked();
+          });
+        }
         this.timer = window.setTimeout(() => {
           this.failReady(commandError("COMPUTE_TIMEOUT", "WASI 初始化超时"));
           this.terminate("timeout");
@@ -1595,6 +1588,7 @@ export class WasiSupervisorFrame {
     if (message.type === "WASI_COMMAND_RESULT" && typeof message.callId === "string") {
       const pending = this.pendingRuns.get(message.callId);
       if (!pending || execGeneration !== this.execGeneration) return;
+      if (this.isRevoked()) return;
       this.settlePending(pending);
       try {
         pending.resolve(this.buildCommandResult(message, pending));
@@ -1627,6 +1621,7 @@ export class WasiSupervisorFrame {
     if (message.type === "WASI_TERMINATED_ACK") return;
     if (message.type === "WASI_RESULT") {
       if (execGeneration !== this.execGeneration) return;
+      if (this.isRevoked()) return;
       const activePending = this.pending;
       if (!activePending || message.ok !== true) {
         if (activePending) this.terminate("room_closed");
@@ -2308,7 +2303,8 @@ export class WasiSupervisorFrame {
     if (this.closed) return;
     this.execGeneration++;
     this.closed = true;
-    clearInterval(this.watchdog);
+    this.unsubscribeRevocation?.();
+    this.unsubscribeRevocation = undefined;
     clearTimeout(this.timer);
     clearTimeout(this.unmountTimer);
     this.timer = 0;
@@ -2348,7 +2344,8 @@ export class WasiSupervisorFrame {
   private destroyFrame() {
     clearTimeout(this.timer);
     clearTimeout(this.unmountTimer);
-    clearInterval(this.watchdog);
+    this.unsubscribeRevocation?.();
+    this.unsubscribeRevocation = undefined;
     this.channel.port1.onmessage = null;
     this.channel.port1.close();
     this.channel.port2.close();

@@ -299,6 +299,49 @@ function CatalogTrustCard({
   );
 }
 
+function MembersSettingsCard() {
+  const { members } = useMembers();
+  return (
+    <Card className="p-4">
+      <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users width={15} height={15} />
+            <span className="text-sm font-semibold">成员名录</span>
+          </div>
+          <Badge variant="secondary">
+            <span className="tabular-nums">{members.length} 位活跃成员</span>
+          </Badge>
+        </div>
+        <p className="text-xs text-muted-foreground">各小程序选人、分账与协作组件直接共享此名录</p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {members.map((member) => (
+            <div
+              key={member.id}
+              className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <MemberAvatar
+                  displayName={member.displayName}
+                  avatarUrl={member.avatarUrl}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-foreground">{member.displayName}</div>
+                  <div className="truncate font-mono text-muted-foreground">@{member.username}</div>
+                </div>
+              </div>
+              <Badge variant={member.role === "admin" ? "accent" : "outline"}>
+                {member.role === "admin" ? "管理员" : "成员"}
+              </Badge>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function AccountView({
   onUserUpdated,
   onLoggedOut,
@@ -307,7 +350,6 @@ export function AccountView({
   onLoggedOut: () => void;
 }) {
   const me = useCurrentUser();
-  const { members } = useMembers();
   const { upload, isUploading } = useHostShellFileUpload();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -355,9 +397,13 @@ export function AccountView({
   const [displayName, setDisplayName] = useState(me.displayName);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [hours, setHours] = useState("72");
+  const isAdminTab = me.role === "admin" && activeSection === "settings-admin";
+  const isConnectionOrAboutTab =
+    activeSection === "settings-connection" || activeSection === "settings-about";
+  const isAboutTab = activeSection === "settings-about";
   const registration = useQuery({
     queryKey: ["invites", "policy", me.id],
-    enabled: me.role === "admin",
+    enabled: isAdminTab,
     queryFn: () => apiFetch<{ policy: string; canSignup: boolean }>("/api/v1/invites/policy"),
   });
   const [purpose, setPurpose] = useState("");
@@ -370,12 +416,12 @@ export function AccountView({
 
   const invites = useQuery({
     queryKey: ["invites", me.id],
-    enabled: me.role === "admin",
+    enabled: isAdminTab,
     queryFn: () => apiFetch<InviteGrantSummary[]>("/api/v1/invites"),
   });
   const snapshotQuery = useQuery({
     queryKey: ["settings", "native-connection-snapshot", host ? "native" : "web"],
-    enabled: Boolean(host),
+    enabled: Boolean(host) && isConnectionOrAboutTab,
     retry: false,
     queryFn: async () => {
       if (!host) throw new Error("HOST_UNAVAILABLE");
@@ -384,6 +430,7 @@ export function AccountView({
   });
   const sourceQuery = useQuery({
     queryKey: ["meta", "source"],
+    enabled: isAboutTab,
     retry: false,
     queryFn: () => apiFetchRawJson<SourceMeta>("/api/v1/meta/source"),
   });
@@ -910,49 +957,7 @@ export function AccountView({
           {activeSection === "settings-members" && (
             <section id="panel-settings-members" {...panelProps} className="space-y-3">
               <SectionHeading title="成员管理" description="查看活跃成员名录。" />
-              <Card className="p-4">
-                <CardContent className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Users width={15} height={15} />
-                      <span className="text-sm font-semibold">成员名录</span>
-                    </div>
-                    <Badge variant="secondary">
-                      <span className="tabular-nums">{members.length} 位活跃成员</span>
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    各小程序选人、分账与协作组件直接共享此名录
-                  </p>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {members.map((member) => (
-                      <div
-                        key={member.id}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2.5 text-xs"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <MemberAvatar
-                            displayName={member.displayName}
-                            avatarUrl={member.avatarUrl}
-                            size="sm"
-                          />
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-foreground">
-                              {member.displayName}
-                            </div>
-                            <div className="truncate font-mono text-muted-foreground">
-                              @{member.username}
-                            </div>
-                          </div>
-                        </div>
-                        <Badge variant={member.role === "admin" ? "accent" : "outline"}>
-                          {member.role === "admin" ? "管理员" : "成员"}
-                        </Badge>
-                      </div>
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
+              <MembersSettingsCard />
             </section>
           )}
 

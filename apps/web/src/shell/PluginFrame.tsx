@@ -110,10 +110,17 @@ import {
   type WasiCommandRunResult,
   WasiSupervisorFrame,
 } from "./WasiSupervisorFrame.js";
+import {
+  decodeBase64Strict,
+  encodeBase64,
+  isArrayBufferLike,
+  toOwnedArrayBuffer,
+} from "./binary.js";
 import { loadSignedBundle } from "./catalog.js";
 import { loadLimitPolicy } from "./limitPolicy";
 import { loadRegistry } from "./registry.js";
 import { useShellStore } from "./store.js";
+import { type VisibilityPoller, createVisibilityPoller } from "./visibilityPoller.js";
 
 export type { PermissionAuditEntry };
 
@@ -174,7 +181,7 @@ interface CollectionSubscription {
   refs: number;
   polling: boolean;
   since: string;
-  timer: number;
+  poller?: VisibilityPoller;
   reader?: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
 }
 
@@ -362,23 +369,8 @@ async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
   });
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
-  }
-  return btoa(binary);
-}
-
-function decodeBase64(value: string): Uint8Array {
-  const binary = atob(value);
-  if (btoa(binary) !== value) throw Error("INVALID_BASE64");
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
+function decodeBase64(value: string, maxBytes?: number): Uint8Array {
+  return decodeBase64Strict(value, maxBytes);
 }
 
 function codedError(
@@ -822,7 +814,7 @@ export function PluginFrame(props: PluginFrameProps) {
     const nonce = randomHex();
     let meta: RuntimeMeta | null = null;
     let limits = defaultLimits;
-    let limitsTimer: number | undefined;
+    let limitsPoller: VisibilityPoller | null = null;
     async function applyPolicy(requirements?: LimitRequirements, refresh = false) {
       const policy = await loadLimitPolicy(signal);
       if (signal.aborted || finished) throw Error("INITIALIZATION_ABORTED");
@@ -845,13 +837,21 @@ export function PluginFrame(props: PluginFrameProps) {
         supervisor = null;
         postToGuest({ type: "env", env: { ...buildEnvSnapshot(), limits } });
       }
-      limitsTimer = window.setTimeout(() => {
-        void applyPolicy(requirements, true).catch(() => {
-          if (!signal.aborted) stopNow(true);
+      if (!refresh) {
+        limitsPoller?.stop();
+        limitsPoller = createVisibilityPoller({
+          intervalMs: 30000,
+          immediate: false,
+          signal,
+          onTick: () => applyPolicy(requirements, true),
+          onError: () => {
+            if (!signal.aborted) stopNow(true);
+          },
         });
-      }, 30000);
+        limitsPoller.start();
+      }
     }
-    signal.addEventListener("abort", () => window.clearTimeout(limitsTimer), { once: true });
+    signal.addEventListener("abort", () => limitsPoller?.stop(), { once: true });
     let allowedCaps = new Set<string>();
     let finished = false;
     let unmounting = false;
@@ -965,10 +965,11 @@ export function PluginFrame(props: PluginFrameProps) {
       frame.isConnected &&
       frame.parentElement === container;
 
-    function postToGuest(message: unknown) {
+    function postToGuest(message: unknown, transfer?: Transferable[]) {
       if (!valid() || !active) return;
       try {
-        port.postMessage(message);
+        if (transfer && transfer.length > 0) port.postMessage(message, transfer);
+        else port.postMessage(message);
       } catch {
         /* The host frame may be tearing down. */
       }
@@ -1943,7 +1944,7 @@ export function PluginFrame(props: PluginFrameProps) {
         statusText: statusText.slice(0, 128),
         headers,
         bodyType: "binary",
-        base64: encodeBase64(bytes),
+        body: toOwnedArrayBuffer(bytes),
         bytes: bytes.byteLength,
       };
       if (contentType) response.contentType = contentType;
@@ -2060,8 +2061,14 @@ export function PluginFrame(props: PluginFrameProps) {
       if (args.bodyBase64 !== undefined) {
         let decoded: Uint8Array = new Uint8Array(0);
         try {
-          decoded = decodeBase64(args.bodyBase64);
-        } catch {
+          decoded = decodeBase64(args.bodyBase64, limits.maxNetRequestBytes);
+        } catch (error) {
+          if (error instanceof Error && error.message === "BASE64_TOO_LARGE") {
+            throw codedError("PAYLOAD_TOO_LARGE", "请求体超出上限", {
+              status: 413,
+              details: { maxBytes: limits.maxNetRequestBytes },
+            });
+          }
           throw codedError("VALIDATION_FAILED", "请求体编码无效");
         }
         if (decoded.byteLength > limits.maxNetRequestBytes) {
@@ -2140,6 +2147,7 @@ export function PluginFrame(props: PluginFrameProps) {
               .miniappEgressRequest({
                 expectedGeneration: snapshot.connectionGeneration,
                 appSlug: slug,
+                appKey,
                 url: rawUrl,
                 method,
                 headers,
@@ -2195,8 +2203,14 @@ export function PluginFrame(props: PluginFrameProps) {
           }
           let decoded: Uint8Array;
           try {
-            decoded = decodeBase64(result.bodyBase64 ?? "");
-          } catch {
+            decoded = decodeBase64(result.bodyBase64 ?? "", limits.maxNetResponseBytes);
+          } catch (error) {
+            if (error instanceof Error && error.message === "BASE64_TOO_LARGE") {
+              throw codedError("NET_RESPONSE_TOO_LARGE", "响应体超出大小上限", {
+                status: 413,
+                details: { maxBytes: limits.maxNetResponseBytes },
+              });
+            }
             throw codedError("NET_UPSTREAM_ERROR", "网络出口响应编码无效");
           }
           status = typeof result.status === "number" ? result.status : 0;
@@ -2284,12 +2298,17 @@ export function PluginFrame(props: PluginFrameProps) {
         supervisor = null;
       }
       const caps = new Set(allowedCaps);
+      const emptySet: ReadonlySet<string> = new Set();
+      const emptyPolicy = [emptySet, emptySet, emptySet, emptySet] as const;
       const evalPolicy = (): readonly [
         ReadonlySet<string>,
         ReadonlySet<string>,
         ReadonlySet<string>,
         ReadonlySet<string>,
       ] => {
+        if (permissionStatuses["compute.commands"]?.granted === false) {
+          return emptyPolicy;
+        }
         const allowedSets = runtimeMeta?.allowed?.();
         if (allowedSets) {
           const intersect = (source: ReadonlySet<string>) =>
@@ -2308,7 +2327,23 @@ export function PluginFrame(props: PluginFrameProps) {
       supervisor = new WasiSupervisorFrame(
         typeof appUuid === "string" ? appUuid : "00000000-0000-4000-8000-000000000000",
         wasiVersion,
-        modules,
+        {
+          modules,
+          subscribeRevocation: (check) =>
+            subscribePermissionChanges((event) => {
+              if (event.userId !== user.id || event.appKey !== appKey) return;
+              if (
+                event.kind === "reset" ||
+                event.kind === "sandbox_wiped" ||
+                (event.permission === "compute.commands" && event.status?.granted === false)
+              ) {
+                if (event.permission === "compute.commands" && event.status) {
+                  permissionStatuses["compute.commands"] = event.status;
+                }
+                check();
+              }
+            }),
+        },
         evalPolicy,
         undefined,
         limits,
@@ -2573,8 +2608,8 @@ export function PluginFrame(props: PluginFrameProps) {
 
     function stopSubscription(subscription: CollectionSubscription) {
       subscription.refs = 0;
-      clearTimeout(subscription.timer);
-      subscription.timer = 0;
+      subscription.poller?.stop();
+      subscription.poller = undefined;
       if (!subscription.controller.signal.aborted) subscription.controller.abort();
       if (subscription.reader) {
         void subscription.reader.cancel().catch(() => {});
@@ -2593,54 +2628,50 @@ export function PluginFrame(props: PluginFrameProps) {
     function startPolling(subscription: CollectionSubscription) {
       if (subscription.polling || subscription.controller.signal.aborted) return;
       subscription.polling = true;
-      const poll = async () => {
+      const pollOnce = async () => {
         if (subscription.controller.signal.aborted) return;
-        try {
-          const url = `/api/v1/storage/${encodeURIComponent(slug)}/collections/${encodeURIComponent(subscription.collection)}/changes?since=${encodeURIComponent(subscription.since)}`;
-          const payload = await apiFetchPaginated<{
-            recordId: string;
-            version: number;
-            updatedAt: string;
-          }>(url, {
-            headers: scopeHeaders(scope),
-            signal: subscription.controller.signal,
-          });
-          let latest = subscription.since;
-          for (const row of payload.data) {
-            if (!isPlainRecord(row)) continue;
-            if (
-              typeof row.recordId !== "string" ||
-              typeof row.version !== "number" ||
-              typeof row.updatedAt !== "string"
-            ) {
-              continue;
-            }
-            const candidate: CollectionEvent = {
-              type: "updated",
-              recordId: row.recordId,
-              version: row.version,
-              updatedAt: row.updatedAt,
-            };
-            const parsed = CollectionEventSchema.safeParse(candidate);
-            if (parsed.success) postCollectionEvent(subscription, parsed.data);
-            if (row.updatedAt > latest) latest = row.updatedAt;
+        const url = `/api/v1/storage/${encodeURIComponent(slug)}/collections/${encodeURIComponent(subscription.collection)}/changes?since=${encodeURIComponent(subscription.since)}`;
+        const payload = await apiFetchPaginated<{
+          recordId: string;
+          version: number;
+          updatedAt: string;
+        }>(url, {
+          headers: scopeHeaders(scope),
+          signal: subscription.controller.signal,
+        });
+        let latest = subscription.since;
+        for (const row of payload.data) {
+          if (!isPlainRecord(row)) continue;
+          if (
+            typeof row.recordId !== "string" ||
+            typeof row.version !== "number" ||
+            typeof row.updatedAt !== "string"
+          ) {
+            continue;
           }
-          const serverTime = (payload.meta as { serverTime?: unknown } | undefined)?.serverTime;
-          if (typeof serverTime === "string" && Number.isFinite(Date.parse(serverTime))) {
-            latest = serverTime;
-          }
-          subscription.since = latest;
-        } catch {
-          /* Network failures retry on the next polling interval. */
-        } finally {
-          if (!subscription.controller.signal.aborted) {
-            subscription.timer = window.setTimeout(() => {
-              void poll();
-            }, 3000);
-          }
+          const candidate: CollectionEvent = {
+            type: "updated",
+            recordId: row.recordId,
+            version: row.version,
+            updatedAt: row.updatedAt,
+          };
+          const parsed = CollectionEventSchema.safeParse(candidate);
+          if (parsed.success) postCollectionEvent(subscription, parsed.data);
+          if (row.updatedAt > latest) latest = row.updatedAt;
         }
+        const serverTime = (payload.meta as { serverTime?: unknown } | undefined)?.serverTime;
+        if (typeof serverTime === "string" && Number.isFinite(Date.parse(serverTime))) {
+          latest = serverTime;
+        }
+        subscription.since = latest;
       };
-      void poll();
+      subscription.poller = createVisibilityPoller({
+        intervalMs: 3000,
+        immediate: true,
+        signal: subscription.controller.signal,
+        onTick: pollOnce,
+      });
+      subscription.poller.start();
     }
 
     async function startSse(subscription: CollectionSubscription) {
@@ -2720,7 +2751,6 @@ export function PluginFrame(props: PluginFrameProps) {
         refs: 1,
         polling: false,
         since: new Date().toISOString(),
-        timer: 0,
       };
       subscriptions.set(collection, subscription);
       if (nativeHost()) startPolling(subscription);
@@ -3214,8 +3244,9 @@ export function PluginFrame(props: PluginFrameProps) {
           return true;
         }
         case "vault.clear": {
-          await ensureL3Permission("storage.vault");
-          const result = await vaultBroker.clear();
+          consumeUserGesture();
+          await ensureL3Permission("storage.vault", { gestureAlreadyConsumed: true });
+          const result = await vaultBroker.clear({ gestureVerified: true });
           recordAudit({
             id: randomUuid(),
             permission: "storage.vault",
@@ -4013,7 +4044,12 @@ export function PluginFrame(props: PluginFrameProps) {
           if (!valid()) return;
           const result = guestResults[req.op].parse(value);
           checkMessage(result, Math.min(56 * 1048576, limits.maxResponseBytes));
-          postToGuest({ type: "result", id: req.id, data: result });
+          const bodyCandidate =
+            req.op === "net.request" && isPlainRecord(result)
+              ? (result as Record<string, unknown>).body
+              : undefined;
+          const transfer = isArrayBufferLike(bodyCandidate) ? [bodyCandidate] : undefined;
+          postToGuest({ type: "result", id: req.id, data: result }, transfer);
         } catch (cause) {
           if (!valid()) return;
           const mapped = timedOut

@@ -17,6 +17,7 @@ import {
   onSessionReset,
   resolveApiUrl,
 } from "@daydream/sdk/host";
+import { type VisibilityPoller, createVisibilityPoller } from "../shell/visibilityPoller.js";
 import { type HistoryRecord, type Manifest, archive, reconcileArchive, restore } from "./backup";
 import {
   type Bytes,
@@ -129,7 +130,8 @@ export class ChatClient {
   private deviceRevoked = false;
   waiting?: TrustRequest;
   requests: TrustRequest[] = [];
-  private watchDevices?: number;
+  private watchDevices?: VisibilityPoller;
+  private listingDevices = false;
   async deviceOperation(operation: string, target = "", bundle?: unknown) {
     const { nonce } = await this.request<{ nonce: string }>("trust/challenge", {});
     const { deviceId, identitySignPubKeyBase64, identityDhPubKeyBase64, instanceId, userId } =
@@ -158,17 +160,22 @@ export class ChatClient {
   }
   notice?: TrustRequest;
   async listDevices() {
-    this.requests = await this.request<TrustRequest[]>("trust");
-    const latest = this.requests.find(
-      (r) =>
-        r.deviceId !== this.device.deviceId &&
-        ["registered", "revoked", "recovery"].includes(r.status),
-    );
-    this.notice =
-      latest && (await this.history.lastNotice()) !== latest.id + latest.status
-        ? latest
-        : undefined;
-    this.render();
+    this.listingDevices = true;
+    try {
+      this.requests = await this.request<TrustRequest[]>("trust");
+      const latest = this.requests.find(
+        (r) =>
+          r.deviceId !== this.device.deviceId &&
+          ["registered", "revoked", "recovery"].includes(r.status),
+      );
+      this.notice =
+        latest && (await this.history.lastNotice()) !== latest.id + latest.status
+          ? latest
+          : undefined;
+      this.render();
+    } finally {
+      this.listingDevices = false;
+    }
   }
   async requestRecovery(cancel = false) {
     if (this.waiting)
@@ -315,9 +322,17 @@ export class ChatClient {
       if (this.waiting) return;
       await this.listDevices();
       void this.drain();
-      this.watchDevices = window.setInterval(() => {
-        if (!document.hidden) void this.listDevices().catch(() => {});
-      }, 12000);
+      this.watchDevices?.stop();
+      this.watchDevices = createVisibilityPoller({
+        intervalMs: 12000,
+        immediate: false,
+        signal: this.signal,
+        onTick: async () => {
+          if (this.listingDevices) return;
+          await this.listDevices();
+        },
+      });
+      this.watchDevices.start();
       await this.subscribe();
       this.valid();
       if (!this.signal.aborted && !this.terminal && this.status !== "online") {
@@ -1161,7 +1176,8 @@ export class ChatClient {
     });
   }
   close() {
-    clearInterval(this.watchDevices);
+    this.watchDevices?.stop();
+    this.watchDevices = undefined;
     clearTimeout(this.resendTimer);
     this.outbox = [];
     this.controller.abort();

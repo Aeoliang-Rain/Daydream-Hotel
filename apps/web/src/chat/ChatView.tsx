@@ -1,5 +1,5 @@
 import type { EncryptedMediaCleartextDescriptor as Attachment } from "@daydream/contracts";
-import { clearChatMedia, resolveApiUrl, useMembers } from "@daydream/sdk/host";
+import { clearChatMedia, resolveApiUrl, revokeChatObjectUrl, useMembers } from "@daydream/sdk/host";
 import {
   Button,
   Card,
@@ -129,9 +129,11 @@ function Media({ id, item, evicted }: { id: string; item: Attachment; evicted: b
   const [previewError, setPreviewError] = useState(false);
   const [error, setError] = useState(false);
   const abort = useRef(new AbortController());
+  const downloadTimers = useRef(new Set<number>());
   useEffect(() => {
     const controller = new AbortController();
     abort.current = controller;
+    const timers = downloadTimers.current;
     if (item.mediaKind === "image")
       void openMedia(id, item, true, controller.signal)
         .then(setUrl)
@@ -140,19 +142,30 @@ function Media({ id, item, evicted }: { id: string; item: Attachment; evicted: b
         });
     return () => {
       controller.abort();
+      for (const timer of timers) window.clearTimeout(timer);
+      timers.clear();
       clearChatMedia(id);
     };
   }, [id, item]);
   useEffect(() => {
-    if (!previewOpen || item.mediaKind !== "image" || evicted) return;
+    if (!previewOpen || item.mediaKind !== "image" || evicted) {
+      setPreviewUrl("");
+      return;
+    }
     let active = true;
+    let ownedUrl: string | null = null;
     const controller = new AbortController();
     setPreviewLoading(true);
     setPreviewError(false);
     setPreviewUrl("");
     void openMedia(id, item, false, controller.signal)
       .then((value) => {
-        if (active) setPreviewUrl(value);
+        if (!active) {
+          revokeChatObjectUrl(id, value);
+          return;
+        }
+        ownedUrl = value;
+        setPreviewUrl(value);
       })
       .catch(() => {
         if (active) setPreviewError(true);
@@ -163,16 +176,42 @@ function Media({ id, item, evicted }: { id: string; item: Attachment; evicted: b
     return () => {
       active = false;
       controller.abort();
+      if (ownedUrl) {
+        revokeChatObjectUrl(id, ownedUrl);
+        ownedUrl = null;
+      }
+      setPreviewUrl("");
     };
   }, [previewOpen, id, item, evicted]);
   const download = async () => {
+    let createdUrl: string | null = null;
     try {
+      let href: string;
+      if (previewOpen && previewUrl) {
+        href = previewUrl;
+      } else {
+        createdUrl = await openMedia(id, item, false, abort.current.signal);
+        href = createdUrl;
+      }
+      if (abort.current.signal.aborted) {
+        if (createdUrl) revokeChatObjectUrl(id, createdUrl);
+        return;
+      }
       const link = document.createElement("a");
-      link.href = await openMedia(id, item, false, abort.current.signal);
+      link.href = href;
       link.download =
         item.mediaKind === "image" ? `${item.originalFileName}.webp` : item.originalFileName;
       link.click();
+      if (createdUrl) {
+        const urlToRevoke = createdUrl;
+        const timer = window.setTimeout(() => {
+          downloadTimers.current.delete(timer);
+          revokeChatObjectUrl(id, urlToRevoke);
+        }, 1000);
+        downloadTimers.current.add(timer);
+      }
     } catch {
+      if (createdUrl) revokeChatObjectUrl(id, createdUrl);
       setError(true);
     }
   };

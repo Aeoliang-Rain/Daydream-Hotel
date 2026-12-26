@@ -3,6 +3,8 @@ import { subscribePermissionChanges } from "./PermissionLedger.js";
 export const MAX_MEDIA_AUDIO_FRAME_BYTES = 16384;
 export const MAX_MEDIA_VIDEO_FRAME_BYTES = 262144;
 export const MAX_MEDIA_IN_FLIGHT_FRAMES = 2;
+export const MAX_MEDIA_STREAMS_PER_KIND = 1;
+export const MAX_MEDIA_STREAMS_TOTAL = 3;
 export const MEDIA_SAMPLE_RATES = [8000, 16000, 24000, 48000] as const;
 export type MediaSampleRate = (typeof MEDIA_SAMPLE_RATES)[number];
 
@@ -153,6 +155,13 @@ function hardwareUnavailable(message = "当前设备不支持所需媒体硬件"
 function permissionDeniedByUser(message = "用户已取消媒体选择"): CodedError {
   return codedError("PERMISSION_DENIED_BY_USER", message, {
     status: 403,
+    retryable: false,
+  });
+}
+
+function captureBusy(message = "当前同类或总媒体采集流已达并发上限"): CodedError {
+  return codedError("CAPTURE_BUSY", message, {
+    status: 409,
     retryable: false,
   });
 }
@@ -372,6 +381,12 @@ export class MediaBroker {
   private readonly options: MediaBrokerOptions;
   private readonly postControl: (message: Record<string, unknown>) => void;
   private readonly streams = new Map<string, StreamRecord>();
+  private readonly pendingStreams = new Map<string, MediaKind>();
+  private readonly kindRevokeEpoch: Record<MediaKind, number> = {
+    microphone: 0,
+    camera: 0,
+    screen: 0,
+  };
   private indicators: MediaIndicators = {
     micActive: false,
     cameraActive: false,
@@ -1063,17 +1078,55 @@ export class MediaBroker {
     };
   }
 
+  private countStreamsForKind(kind: MediaKind): number {
+    let count = 0;
+    for (const record of this.streams.values()) {
+      if (record.kind === kind) count += 1;
+    }
+    for (const pendingKind of this.pendingStreams.values()) {
+      if (pendingKind === kind) count += 1;
+    }
+    return count;
+  }
+
+  private reserveSlot(streamId: string, kind: MediaKind): () => void {
+    if (
+      this.countStreamsForKind(kind) >= MAX_MEDIA_STREAMS_PER_KIND ||
+      this.streams.size + this.pendingStreams.size >= MAX_MEDIA_STREAMS_TOTAL
+    ) {
+      throw captureBusy();
+    }
+    this.pendingStreams.set(streamId, kind);
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        this.pendingStreams.delete(streamId);
+      }
+    };
+  }
+
   async openStream(args: OpenStreamArgs): Promise<OpenStreamResult> {
     if (this.destroyed) throw hardwareUnavailable("当前房间已关闭");
     const params = validateOpenArgs(args);
     const streamId = randomUuid();
     const record = this.createRecord(streamId, params.kind, params);
-    await this.attachMedia(record, params);
-    if (this.destroyed) {
-      this.stopRecordResources(record);
-      throw hardwareUnavailable("当前房间已关闭");
+    const revokeEpoch = this.kindRevokeEpoch[params.kind];
+    const releaseSlot = this.reserveSlot(streamId, params.kind);
+    try {
+      await this.attachMedia(record, params);
+      if (this.destroyed) {
+        this.stopRecordResources(record);
+        throw hardwareUnavailable("当前房间已关闭");
+      }
+      if (this.kindRevokeEpoch[params.kind] !== revokeEpoch) {
+        this.stopRecordResources(record);
+        throw permissionDeniedByUser("媒体权限已撤销");
+      }
+      this.streams.set(streamId, record);
+    } finally {
+      releaseSlot();
     }
-    this.streams.set(streamId, record);
     this.updateIndicators();
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
       this.stopRecordResources(record);
@@ -1101,12 +1154,22 @@ export class MediaBroker {
     const params = validateScreenArgs(args);
     const streamId = randomUuid();
     const record = this.createRecord(streamId, "screen", params);
-    await this.attachMedia(record, params);
-    if (this.destroyed) {
-      this.stopRecordResources(record);
-      throw hardwareUnavailable("当前房间已关闭");
+    const revokeEpoch = this.kindRevokeEpoch.screen;
+    const releaseSlot = this.reserveSlot(streamId, "screen");
+    try {
+      await this.attachMedia(record, params);
+      if (this.destroyed) {
+        this.stopRecordResources(record);
+        throw hardwareUnavailable("当前房间已关闭");
+      }
+      if (this.kindRevokeEpoch.screen !== revokeEpoch) {
+        this.stopRecordResources(record);
+        throw permissionDeniedByUser("媒体权限已撤销");
+      }
+      this.streams.set(streamId, record);
+    } finally {
+      releaseSlot();
     }
-    this.streams.set(streamId, record);
     this.updateIndicators();
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
       this.stopRecordResources(record);
@@ -1217,6 +1280,7 @@ export class MediaBroker {
           ? "camera"
           : null;
     if (!targetKind) return;
+    this.kindRevokeEpoch[targetKind] += 1;
     let changed = false;
     for (const record of Array.from(this.streams.values())) {
       if (record.kind !== targetKind) continue;
@@ -1231,6 +1295,9 @@ export class MediaBroker {
 
   revokeAll(reason = "revoked"): void {
     if (this.destroyed) return;
+    this.kindRevokeEpoch.microphone += 1;
+    this.kindRevokeEpoch.camera += 1;
+    this.kindRevokeEpoch.screen += 1;
     for (const record of Array.from(this.streams.values())) {
       this.stopRecordResources(record);
       this.streams.delete(record.streamId);
@@ -1244,6 +1311,10 @@ export class MediaBroker {
     if (this.destroyed) return;
     // Stop every hardware track before detaching listeners.
     this.destroyed = true;
+    this.kindRevokeEpoch.microphone += 1;
+    this.kindRevokeEpoch.camera += 1;
+    this.kindRevokeEpoch.screen += 1;
+    this.pendingStreams.clear();
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
     }

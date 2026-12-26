@@ -37,8 +37,10 @@ it("handles an unlisted room across refresh and returns plural paths to the lobb
       </QueryClientProvider>,
     );
     if (path.startsWith("/app/")) {
-      expect(await screen.findByText("清单加载失败，点击重试")).toBeTruthy();
-    } else await waitFor(() => expect(location.pathname).toBe("/"));
+      expect(
+        await screen.findByText("清单加载失败，点击重试", undefined, { timeout: 5000 }),
+      ).toBeTruthy();
+    } else await waitFor(() => expect(location.pathname).toBe("/"), { timeout: 5000 });
     view.unmount();
     client.clear();
   }
