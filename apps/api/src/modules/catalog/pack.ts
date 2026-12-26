@@ -4,7 +4,8 @@ import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { gunzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzip, gunzipSync } from "node:zlib";
 import {
   CatalogTier1ItemSchema,
   PackageTier2Schema,
@@ -18,7 +19,14 @@ import { AppException } from "../../lib/http.js";
 import { resolveStoredPath } from "../files/paths.js";
 import { type Tx, ensure } from "../forgejo/common.js";
 import { hash } from "./producer.js";
+
+const gunzipAsync = promisify(gunzip);
+const MAX_UNPACKED_BYTES = 8388608;
+const MAX_ASSET_CACHE_ENTRIES = 16;
+const MAX_ASSET_CACHE_BYTES = 32 * 1024 * 1024;
+
 export const uploadMax = 16777216;
+
 export async function spool(req: Request, dir: string, id: string) {
   if (Number(req.headers.get("content-length")) > uploadMax)
     throw new AppException("PAYLOAD_TOO_LARGE", "文件过大");
@@ -41,9 +49,8 @@ export async function spool(req: Request, dir: string, id: string) {
   ensure(size > 0);
   return { path, size };
 }
-export function unpack(compressed: Buffer) {
-  ensure(compressed.length <= 4194304);
-  const bytes = gunzipSync(compressed, { maxOutputLength: 8388608 });
+
+function parseUnpackedPackage(bytes: Buffer) {
   const boundary = bytes.indexOf(10);
   ensure(boundary > 0 && boundary < 131072);
   const text = new TextDecoder("utf-8", { fatal: true });
@@ -92,12 +99,36 @@ export function unpack(compressed: Buffer) {
     ensure(canonicalJcs(item[k]) === canonicalJcs(manifest[k]));
   return { manifest, item, files, map, total };
 }
+
+export function unpack(compressed: Buffer) {
+  ensure(compressed.length <= 4194304);
+  const bytes = gunzipSync(compressed, { maxOutputLength: MAX_UNPACKED_BYTES });
+  return parseUnpackedPackage(bytes);
+}
+
+export async function unpackAsync(compressed: Buffer) {
+  ensure(compressed.length <= 4194304);
+  const bytes = (await gunzipAsync(compressed, { maxOutputLength: MAX_UNPACKED_BYTES })) as Buffer;
+  return parseUnpackedPackage(bytes);
+}
+
+interface VerifiedAssetBundle {
+  userId: string;
+  assetsBySha: Map<string, Buffer>;
+  totalBytes: number;
+}
+
 export class PackageStorage {
+  private readonly assetCache = new Map<string, VerifiedAssetBundle>();
+  private readonly inflightLoads = new Map<string, Promise<VerifiedAssetBundle>>();
+  private cachedBytes = 0;
+
   constructor(
     readonly db: AppDatabase,
     readonly quota: StorageQuotaService<Tx>,
     readonly directory: string,
   ) {}
+
   async ingest<T>(
     req: Request,
     instanceId: string,
@@ -151,6 +182,7 @@ export class PackageStorage {
       throw error;
     }
   }
+
   async read(instanceId: string, userId: string, blobId: string) {
     const lease = await this.db.transaction((tx) =>
       this.quota.acquireReadLease(tx, instanceId, `package:${instanceId}:${userId}`, blobId),
@@ -166,9 +198,91 @@ export class PackageStorage {
         blobId,
         storagePath: lease.storagePath,
       });
-      return unpack(await readFile(path));
+      return await unpackAsync(await readFile(path));
     } finally {
       await this.quota.releaseReadLease(lease.leaseId);
     }
+  }
+
+  private putAssetBundle(key: string, bundle: VerifiedAssetBundle): void {
+    const existing = this.assetCache.get(key);
+    if (existing) {
+      this.cachedBytes -= existing.totalBytes;
+      this.assetCache.delete(key);
+    }
+    if (bundle.totalBytes > MAX_ASSET_CACHE_BYTES) return;
+    while (
+      this.assetCache.size >= MAX_ASSET_CACHE_ENTRIES ||
+      this.cachedBytes + bundle.totalBytes > MAX_ASSET_CACHE_BYTES
+    ) {
+      const oldest = this.assetCache.entries().next().value;
+      if (!oldest) break;
+      this.assetCache.delete(oldest[0]);
+      this.cachedBytes -= oldest[1].totalBytes;
+    }
+    this.assetCache.set(key, bundle);
+    this.cachedBytes += bundle.totalBytes;
+  }
+
+  /**
+   * Reads a single verified asset from an immutable published package blob,
+   * using async gunzip, in-flight coalescing, and bounded LRU caching so
+   * repeated asset downloads do not synchronously decompress and re-verify
+   * the entire package on every request.
+   */
+  async readAsset(
+    instanceId: string,
+    userId: string,
+    blobId: string,
+    assetSha256: string,
+  ): Promise<Buffer> {
+    const key = `${instanceId}:${blobId}`;
+    const cached = this.assetCache.get(key);
+    if (cached && cached.userId === userId) {
+      this.assetCache.delete(key);
+      this.assetCache.set(key, cached);
+      const hit = cached.assetsBySha.get(assetSha256);
+      ensure(hit);
+      return hit;
+    }
+
+    let pending = this.inflightLoads.get(key);
+    if (!pending) {
+      pending = this.read(instanceId, userId, blobId)
+        .then((unpacked) => {
+          const assetsBySha = new Map<string, Buffer>();
+          for (const asset of unpacked.manifest.assets) {
+            const raw = unpacked.files.get(asset.path);
+            if (raw) {
+              // Copy each asset into an independent Buffer so we don't retain
+              // the full decompressed slab if only subsets are used.
+              assetsBySha.set(asset.sha256, Buffer.from(raw));
+            }
+          }
+          const bundle: VerifiedAssetBundle = {
+            userId,
+            assetsBySha,
+            totalBytes: unpacked.total,
+          };
+          this.putAssetBundle(key, bundle);
+          return bundle;
+        })
+        .finally(() => {
+          if (this.inflightLoads.get(key) === pending) this.inflightLoads.delete(key);
+        });
+      this.inflightLoads.set(key, pending);
+    }
+
+    const bundle = await pending;
+    ensure(bundle.userId === userId);
+    const asset = bundle.assetsBySha.get(assetSha256);
+    ensure(asset);
+    return asset;
+  }
+
+  clearAssetCache(): void {
+    this.assetCache.clear();
+    this.inflightLoads.clear();
+    this.cachedBytes = 0;
   }
 }

@@ -285,7 +285,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
     requireValid(
       l.live &&
         l.state === "ACTIVE" &&
-        l.fencing_token === i.fencingToken &&
+        String(l.fencing_token) === i.fencingToken &&
         +l.thumbnail + t <= 20480,
     );
     await this.check(pools, l.bucket, o, t, s);
@@ -299,7 +299,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
   }
   async finalizeWrite(tx: Tx, rid: string, token: string, a: FinalizeWriteActuals) {
     const { lease: l } = await lockedLease(tx, rid);
-    requireValid(l.live && l.state === "ACTIVE" && l.fencing_token === token);
+    requireValid(l.live && l.state === "ACTIVE" && String(l.fencing_token) === token);
     const settle = async (part: FinalizeWriteActuals["primaryBlob"], thumb: boolean) => {
       if (!part) return 0;
       const { initialRef: r, blobId: id, actualDiskBytes: size, contentSha256: sha } = part;
@@ -363,7 +363,7 @@ export class StorageQuota implements StorageQuotaService<Tx> {
   }
   async confirmDrainedToPendingDelete(tx: Tx, rid: string, token: string) {
     const { lease: l } = await lockedLease(tx, rid);
-    requireValid(l.state === "FENCED_DRAINING" && l.fencing_token === token);
+    requireValid(l.state === "FENCED_DRAINING" && String(l.fencing_token) === token);
     const sum = +l.original + +l.thumbnail;
     await change(tx, l, -sum, -Number(l.thumbnail), 0, 0, 0, sum, +l.thumbnail);
     await tx.execute(
@@ -446,18 +446,19 @@ export class StorageQuota implements StorageQuotaService<Tx> {
     };
   }
   async releaseReadLease(leaseId: string) {
-    const id = await this.db.transaction(async (tx) => {
+    const unlinkBlobId = await this.db.transaction(async (tx) => {
       const r = await first<{ blob_id: string }>(
         tx,
         sql`DELETE FROM read_leases WHERE lease_id=${leaseId} RETURNING blob_id`,
       );
-      if (r)
-        await tx.execute(
-          sql`UPDATE physical_blobs SET active_readers=active_readers-1 WHERE blob_id=${r.blob_id}`,
-        );
-      return r?.blob_id;
+      if (!r) return undefined;
+      const blob = await first<{ tombstoned: boolean; active_readers: number }>(
+        tx,
+        sql`UPDATE physical_blobs SET active_readers=active_readers-1 WHERE blob_id=${r.blob_id} RETURNING tombstoned, active_readers`,
+      );
+      return blob?.tombstoned && blob.active_readers === 0 ? r.blob_id : undefined;
     });
-    if (id) await this.confirmPhysicalUnlinkAndRelease(id);
+    if (unlinkBlobId) await this.confirmPhysicalUnlinkAndRelease(unlinkBlobId);
   }
   async confirmPhysicalUnlinkAndRelease(id: string) {
     return this.db.transaction(async (tx) => {

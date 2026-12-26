@@ -1,14 +1,17 @@
 import { sql } from "drizzle-orm";
+import type { Context } from "hono";
 import { z } from "zod";
 import { ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
+import { createRawResponse } from "../../lib/response.js";
 import { requireAdminUser, requireAuthUser } from "../../middlewares/auth-guard.js";
-import { ensure, noBrowser, one } from "../forgejo/common.js";
+import type { ApiEnv } from "../../types.js";
+import { noBrowser, one } from "../forgejo/common.js";
 import type { Coordinator } from "./coordinator.js";
 import { mirror, promote } from "./mirror.js";
 import { type Source, Subscriptions } from "./sources.js";
-const wire = (b: Buffer) =>
-  new Response(new Uint8Array(b), {
+const wire = (c: Context<ApiEnv>, b: Buffer) =>
+  createRawResponse(c, new Uint8Array(b), {
     headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
   });
 export function catalogRoutes(co: Coordinator, sources: Source[] = []) {
@@ -20,7 +23,7 @@ export function catalogRoutes(co: Coordinator, sources: Source[] = []) {
       co.db,
       sql`select tier1_envelope_utf8 raw from catalog_instance_state where instance_id=${instanceId}`,
     );
-    return data.raw ? wire(data.raw) : c.body(null, 204);
+    return data.raw ? wire(c, data.raw) : c.body(null, 204);
   });
   router.get("/catalog/packages/:uuid/:digest", async (c) => {
     requireAuthUser(c);
@@ -29,7 +32,7 @@ export function catalogRoutes(co: Coordinator, sources: Source[] = []) {
       co.db,
       sql`select tier2_envelope_utf8 raw from catalog_packages where instance_id=${instanceId} and local_app_uuid=${z.string().uuid().parse(uuid)} and active and item->>'packageManifestDigest'=${digest}`,
     );
-    return wire(result.raw);
+    return wire(c, result.raw);
   });
   router.get("/catalog/packages/:uuid/:digest/assets/:hash", async (c) => {
     requireAuthUser(c);
@@ -38,10 +41,8 @@ export function catalogRoutes(co: Coordinator, sources: Source[] = []) {
       co.db,
       sql`select coalesce(d.blob_id,s.blob_id) blob_id,coalesce(d.user_id,s.user_id) user_id from catalog_packages p left join provenance_drafts d on d.id=p.draft_id left join source_imports s on s.id=p.import_id where p.instance_id=${instanceId} and p.local_app_uuid=${z.string().uuid().parse(uuid)} and active and p.item->>'packageManifestDigest'=${digest} and coalesce(d.state,s.state)='PUBLISHED'`,
     );
-    const data = await co.store.read(instanceId, row.user_id, row.blob_id);
-    const asset = data.manifest.assets.find((a) => a.sha256 === hash);
-    ensure(asset);
-    return new Response(new Uint8Array(data.files.get(asset.path)!), {
+    const assetBytes = await co.store.readAsset(instanceId, row.user_id, row.blob_id, hash);
+    return createRawResponse(c, new Uint8Array(assetBytes), {
       headers: { "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store" },
     });
   });

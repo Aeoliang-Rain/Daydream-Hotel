@@ -97,9 +97,18 @@ export function dataJobs(client: ForgeClient) {
     const raw = post ? parseInput(await c.req.text()) : undefined;
     const route = c.req.path.split("/").at(-1);
     ensure(post ? route === "jobs" || route === "actions" : route === "data");
-    if (post) c.get("limits").storageWriteLimiter.consume(`data:${user.id}`);
-    const result = await c.get("db").transaction(async (tx) => {
-      const canApply = await canRelease(tx, client, user.id, repo, session.id);
+    if (post) c.get("limits").storageWriteLimiter.consume(user.id);
+    const db = c.get("db");
+    // Perform outbound Forgejo HTTP checks outside the DB transaction so
+    // app_data_heads locks are never held across upstream latency.
+    const who = await principal(db, instance, user.id, session.id, false);
+    const repoInfo = await client.repository(repo);
+    ensure(await client.can(who, repoInfo, true));
+    const canApply =
+      repoInfo.ownerId === who.actorId && (await client.canPublishData(repoInfo, who.login));
+    const result = await db.transaction(async (tx) => {
+      const liveWho = await principal(tx, instance, user.id, session.id, true);
+      ensure(liveWho.epoch === who.epoch && liveWho.actorId === who.actorId);
       const { app, slug } = await one<{ app: string; slug: string }>(
         tx,
         sql`select f.local_app_uuid app,f.slug from forge_repositories f join app_identities a using(instance_id,local_app_uuid)

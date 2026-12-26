@@ -286,9 +286,14 @@ export class ForgeClient extends ForgeReader<ForgeSettings> {
   async user(login: string) {
     return actor.parse(rawJson(await this.live(`/users/${safePart(login)}`)));
   }
-  async can(p: Principal, r: Repository, write: boolean) {
+  async can(
+    p: Principal,
+    r: Repository,
+    write: boolean,
+    resolvedUser?: { id: string; login: string },
+  ) {
     if (r.owner.toLowerCase() === packageOrg && write) return false;
-    const user = await this.user(p.login);
+    const user = resolvedUser ?? (await this.user(p.login));
     if (user.id !== p.actorId) return false;
     if (user.id === r.ownerId) return true;
     const res = await this.request(`${repoPath(r)}/collaborators/${user.login}/permission`);

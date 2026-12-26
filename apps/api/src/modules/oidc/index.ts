@@ -19,6 +19,7 @@ import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
 import { deleteSessionByDigest, deleteSessionById } from "../../lib/session-cleanup.js";
 import type { ApiEnv } from "../../types.js";
+import { closeSessionStreams } from "../miniapps/events.js";
 import {
   authEndpoint,
   basic,
@@ -35,8 +36,10 @@ import {
 type C = Context<ApiEnv>;
 const callback = (c: C) => `${c.get("config").platformOrigin}/api/v1/auth/oidc/callback`;
 type Meta = Awaited<ReturnType<typeof discover>>;
+
 async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, nonce?: string) {
   const config = c.get("config");
+  const db = c.get("db");
   const instanceId = config.instanceId;
   const isWeb = nonce !== undefined;
   const { id, access } = await verifyPair(
@@ -47,9 +50,39 @@ async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, 
     nonce,
     config,
   );
-  return c.get("db").transaction(async (tx) => {
-    const oidcSubject = id.sub;
-    const oidcIssuer = meta.issuer;
+  const oidcSubject = id.sub;
+  const oidcIssuer = meta.issuer;
+
+  // Pre-check user state and run outbound OIDC introspection BEFORE opening a
+  // PostgreSQL transaction so row locks are never held across IdP HTTP latency.
+  if (!isWeb) {
+    const [existingUser] = await db
+      .select({
+        status: users.status,
+        lastDeactivatedAt: users.lastDeactivatedAt,
+      })
+      .from(users)
+      .where(
+        and(
+          eq(users.instanceId, instanceId),
+          eq(users.oidcIssuer, oidcIssuer),
+          eq(users.oidcSubject, oidcSubject),
+        ),
+      )
+      .limit(1);
+    checkTime(existingUser?.lastDeactivatedAt ?? null, id.iat, access.iat);
+    if (existingUser && existingUser.status !== "active") throw rejected();
+    if (!existingUser) {
+      if (config.registrationPolicy === "closed")
+        throw new AppException("FORBIDDEN_ROLE", "注册已关闭");
+      if (config.registrationPolicy !== "open")
+        throw new AppException("INVITE_TARGET_MISMATCH", "请先完成受邀注册");
+    }
+    await introspect(config, meta, accessToken, id.sub, existingUser?.lastDeactivatedAt ?? null);
+  }
+
+  let closedPreviousSessionId: string | null = null;
+  const result = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${oidcSubject},0))`);
     let [u] = await tx
       .select()
@@ -65,7 +98,6 @@ async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, 
     checkTime(u?.lastDeactivatedAt ?? null, id.iat, access.iat);
     if (u && u.status !== "active") throw rejected();
     if (!isWeb) {
-      await introspect(config, meta, accessToken, id.sub, u?.lastDeactivatedAt ?? null);
       const proof = id.jti ? `jti:${id.jti}` : `sha256:${digest(idToken)}`;
       if (
         !(await first(
@@ -101,7 +133,9 @@ async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, 
     if (!u) throw rejected();
     const token = randomToken();
     const previous = getCookie(c, sessionCookie);
-    if (isWeb && previous) await deleteSessionByDigest(tx, digest(previous));
+    if (isWeb && previous) {
+      closedPreviousSessionId = await deleteSessionByDigest(tx, digest(previous));
+    }
     const [s] = await tx
       .insert(sessions)
       .values({
@@ -130,7 +164,10 @@ async function exchange(c: C, meta: Meta, idToken: string, accessToken: string, 
       },
     };
   });
+  if (closedPreviousSessionId) closeSessionStreams(closedPreviousSessionId);
+  return result;
 }
+
 export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   const r = createOpenApiRouter();
   r.get("/auth/instance", (c) => {
@@ -246,6 +283,7 @@ export function createOidcModule(options?: { catalogPin?: CatalogRootKeyPin }) {
   r.post("/auth/logout", async (c) => {
     const s = c.get("session")!;
     await c.get("db").transaction((tx) => deleteSessionById(tx, s.id));
+    closeSessionStreams(s.id);
     if (s.channel === "web_cookie") cookie(c, sessionCookie, "", 0);
     return ok(c, { loggedOut: true });
   });

@@ -3,7 +3,7 @@ import { createApp } from "../app.js";
 import { assertValidConfig, loadConfig } from "../config.js";
 import type { AppDatabase } from "../db/index.js";
 import { internalServiceUrl } from "../lib/internal-url.js";
-import { discover, introspect } from "../modules/oidc/tokens.js";
+import { clearOidcCaches, discover, introspect } from "../modules/oidc/tokens.js";
 
 const shared = "https://hotel.example.org";
 const single = loadConfig({
@@ -47,6 +47,7 @@ const legacy = loadConfig({
 });
 
 afterEach(() => {
+  clearOidcCaches();
   vi.restoreAllMocks();
 });
 
@@ -131,6 +132,7 @@ describe("service topology", () => {
       { ...metadata, jwks_uri: "https://other.example.org/auth/v1/jwks" },
       { ...metadata, token_endpoint: `${shared}/auth/v1/oidc/token?x=1` },
     ]) {
+      clearOidcCaches();
       stub.mockResolvedValueOnce(Response.json(bad));
       await expect(discover(single)).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
     }

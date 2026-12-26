@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
-import { type JWTPayload, createRemoteJWKSet, jwtVerify } from "jose";
+import { type JWTPayload, jwtVerify } from "jose";
 import { z } from "zod";
 import type { AppConfig } from "../../config.js";
 import { matches } from "../../lib/auth.js";
 import { AppException } from "../../lib/http.js";
 import { internalServiceUrl } from "../../lib/internal-url.js";
+import {
+  type OidcDiscoveryDocument,
+  clearOidcCaches,
+  getOidcDiscoveryCache,
+  getRemoteJwks,
+} from "./cache.js";
+
+export { clearOidcCaches };
 export const web = "daydream-web",
   native = "daydream-native";
 export const rejected = () => new AppException("AUTH_REQUIRED", "无法验证身份凭据");
@@ -24,7 +32,8 @@ export async function request(url: string, init: RequestInit = {}) {
 export function authEndpoint(c: Pick<AppConfig, "authOrigin" | "authInternalOrigin">, url: string) {
   return internalServiceUrl(c.authOrigin, c.authInternalOrigin, url);
 }
-export async function discover(c: AppConfig) {
+
+async function fetchDiscovery(c: AppConfig): Promise<OidcDiscoveryDocument> {
   const issuer = c.oidcIssuerUrl;
   const meta = z
     .object({
@@ -69,6 +78,12 @@ export async function discover(c: AppConfig) {
   }
   return meta.data;
 }
+
+export async function discover(c: AppConfig): Promise<OidcDiscoveryDocument> {
+  const cacheKey = `${c.oidcIssuerUrl}|${c.authOrigin}|${c.authInternalOrigin ?? ""}`;
+  return getOidcDiscoveryCache().getOrLoad(cacheKey, () => fetchDiscovery(c));
+}
+
 type Discovery = Awaited<ReturnType<typeof discover>>;
 export type Proof = JWTPayload & { sub: string; iat: number; exp: number };
 export async function verifyPair(
@@ -80,7 +95,7 @@ export async function verifyPair(
   c?: Pick<AppConfig, "authOrigin" | "authInternalOrigin">,
 ) {
   const jwksUrl = new URL(c ? authEndpoint(c, meta.jwks_uri) : meta.jwks_uri);
-  const keys = createRemoteJWKSet(jwksUrl, { timeoutDuration: 5000 });
+  const keys = getRemoteJwks(jwksUrl);
   async function verify(token: string, use: "Id" | "Bearer") {
     try {
       const { payload: p, protectedHeader } = await jwtVerify(token, keys, {

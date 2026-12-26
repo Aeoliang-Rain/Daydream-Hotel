@@ -7,6 +7,7 @@ import type { AppDatabase } from "../../db/index.js";
 import { mac, matches, nativeMarker, sessionCookie } from "../../lib/auth.js";
 import { ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
+import { createRawResponse } from "../../lib/response.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import { claim, deliver, register, remaining, seq, uuid } from "./keys.js";
 import { detach, download, reclaimProvider, recoverWrites, upload } from "./media.js";
@@ -26,6 +27,8 @@ import {
   state,
 } from "./state.js";
 import { challenge, listRequests, manage, trusted } from "./trust.js";
+
+const MAX_PUBLISHED_BACKUPS_PER_USER = 4;
 
 export function mountChat(db: AppDatabase, config: AppConfig, services?: Services) {
   const router = createOpenApiRouter();
@@ -82,13 +85,33 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           await active(tx, a);
           return f(tx, s);
         });
+      const withActive = <T>(f: (tx: Tx) => Promise<T>) =>
+        db.transaction(async (tx) => {
+          await active(tx, a);
+          return f(tx);
+        });
       const path = url.pathname.slice("/api/v1/chat/".length);
       const [kind, id, action, tail, extra] = path.split("/");
       if (req.method === "GET") {
         if (path === "session") {
-          await write(async (tx, s) => {
-            if (await expired(tx, s)) await rotate(tx, s, false);
-          });
+          // Fast read-only path: only acquire chat_instance_state FOR UPDATE
+          // if the instance row has not been initialized yet or the epoch is due.
+          const currentRows = await rows<State>(
+            db,
+            sql`select instance_id as instance,active_channel_epoch_id::text as epoch,active_roster_version::text as roster,last_event_seq::text as seq,latest_kt_seq::text as kt,latest_kt_entry_sha256 as digest
+ from chat_instance_state where instance_id=${i}`,
+          );
+          const current = currentRows[0];
+          let needsRotate = !current;
+          if (current) {
+            await active(db as unknown as Tx, a);
+            needsRotate = await expired(db as unknown as Tx, current);
+          }
+          if (needsRotate) {
+            await write(async (tx, s) => {
+              if (await expired(tx, s)) await rotate(tx, s, false);
+            });
+          }
           const historyKeyTag = mac(config.authSecret, `chat-history:${activeSession.id}`);
           return ok(c, {
             instanceId: i,
@@ -99,7 +122,10 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           });
         }
         if (path === "trust" || path === "trust/recovery")
-          return ok(c, await write((tx) => listRequests(tx, a, tag, path === "trust/recovery")));
+          return ok(
+            c,
+            await withActive((tx) => listRequests(tx, a, tag, path === "trust/recovery")),
+          );
         const bound = await db.transaction((tx) => trusted(tx, a, tag));
         requireThat(bound, 403, "RECIPIENT_REVOKED");
         if (path === "trust/bound") return ok(c, { deviceId: bound });
@@ -115,8 +141,21 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
             entries.map((x) => x.entry),
           );
         }
-        if (kind === "media" && (action === "original" || action === "thumbnail") && !tail)
-          return await download(db, a, uuid.parse(id), action === "thumbnail", q, config.uploadDir);
+        if (kind === "media" && (action === "original" || action === "thumbnail") && !tail) {
+          const res = await download(
+            db,
+            a,
+            uuid.parse(id),
+            action === "thumbnail",
+            q,
+            config.uploadDir,
+            req.signal,
+          );
+          return createRawResponse(c, res.body, {
+            status: res.status,
+            headers: res.headers,
+          });
+        }
         if (kind === "devices" && action === "mailbox" && !extra) {
           const since = tail && seq.parse(tail);
           const device = uuid.parse(id);
@@ -185,7 +224,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
               db,
               sql`select archive_id as "archiveId", encrypted_archive as ciphertext, created_at as "createdAt"
                 from chat_encrypted_key_backups where instance_id=${i} and user_id=${a.user} and part=0
-                order by publication_order desc`,
+                order by publication_order desc limit 10`,
             ),
           );
         }
@@ -215,7 +254,7 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           "FORBIDDEN_ROLE",
         );
       }
-      if (path === "trust/challenge") return ok(c, await write((tx) => challenge(tx, a, tag)));
+      if (path === "trust/challenge") return ok(c, await withActive((tx) => challenge(tx, a, tag)));
       if (path === "trust") {
         requireThat(req.headers.get("content-type")?.split(";")[0] === "application/json");
         const input: unknown = await req.json();
@@ -234,10 +273,19 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
         requireThat((data as { deviceId?: string })?.deviceId === bound, 403, "FORBIDDEN_ROLE");
         return ok(c, await write((tx, s) => register(tx, a, s, data, false)));
       }
-      if (path === "prekeys/claim") return ok(c, await write((tx, s) => claim(tx, a, s, data)));
+      if (path === "prekeys/claim") {
+        c.get("routeLimits")?.chatPrekeyClaimLimiter.consume(a.user);
+        return ok(
+          c,
+          await write((tx, s) =>
+            claim(tx, a, s, data, { deduplicate: true, expectedSenderDeviceId: bound }),
+          ),
+        );
+      }
       if (path === "sender-keys") return ok(c, await write((tx, s) => deliver(tx, a, s, data)));
       if (path === "messages") return ok(c, await write((tx, s) => send(tx, a, s, data, services)));
       if (path === "backups") {
+        c.get("routeLimits")?.chatBackupLimiter.consume(a.user);
         const input = z
           .object({
             archiveId: uuid,
@@ -251,7 +299,11 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
           })
           .strict()
           .parse(data);
-        await write(async (tx) => {
+        await withActive(async (tx) => {
+          // Serialize per-user backup quota enforcement without locking chat_instance_state.
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended('chat-backup:' || ${i} || ':' || ${a.user}, 0))`,
+          );
           // Part zero is the immutable encrypted manifest. Staging rows alone never publish a batch.
           const stored = await rows<{ part: number }>(
             tx,
@@ -265,9 +317,29 @@ export function mountChat(db: AppDatabase, config: AppConfig, services?: Service
               409,
               "CONFLICT_VERSION",
             );
-          } else requireThat(input.parts === undefined);
+          } else {
+            requireThat(input.parts === undefined);
+            // Keep at most 1 unpublished staged archive per user by pruning older abandoned drafts.
+            if (stored.length === 0) {
+              await tx.execute(sql`delete from chat_encrypted_key_backups b
+                where b.instance_id=${i} and b.user_id=${a.user} and b.archive_id<>${input.archiveId} and b.part>0
+                  and not exists(select 1 from chat_encrypted_key_backups h
+                    where h.instance_id=b.instance_id and h.user_id=b.user_id and h.archive_id=b.archive_id and h.part=0)`);
+            }
+          }
           await tx.execute(sql`insert into chat_encrypted_key_backups(instance_id,user_id,archive_id,part,encrypted_archive)
             values(${i},${a.user},${input.archiveId},${input.part},${input.ciphertext})`);
+          if (input.part === 0) {
+            // Retain only the latest N published archives per user atomically.
+            await tx.execute(sql`delete from chat_encrypted_key_backups
+              where instance_id=${i} and user_id=${a.user}
+                and archive_id in (
+                  select archive_id from chat_encrypted_key_backups
+                  where instance_id=${i} and user_id=${a.user} and part=0
+                  order by publication_order desc
+                  offset ${MAX_PUBLISHED_BACKUPS_PER_USER}
+                )`);
+          }
         });
         return ok(c, { saved: true });
       }
@@ -316,6 +388,9 @@ export async function maintain(db: AppDatabase, services: Services, uploadDir?: 
       and b.part>0 and b.created_at < now()-interval '24 hours'
       and not exists(select 1 from chat_encrypted_key_backups h where h.instance_id=b.instance_id
         and h.user_id=b.user_id and h.archive_id=b.archive_id and h.part=0)`);
+    await tx.execute(
+      sql`delete from chat_device_challenges where instance_id=${i} and expires_at <= clock_timestamp()`,
+    );
     if (uploadDir) await recoverWrites(tx, i, uploadDir, q);
     return detach(tx, i, q);
   });

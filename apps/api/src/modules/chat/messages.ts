@@ -176,6 +176,36 @@ export async function mutate(
   await event(tx, s, recall ? "message_recalled" : "message_admin_deleted", id);
   return { pending };
 }
+export interface SharedMessageRecord extends Omit<ChatWireMessageRecord, "starredByMe"> {
+  stars: string[];
+}
+
+export function messagesRaw(tx: Tx, instanceId: string, filter = sql.empty()) {
+  return rows<SharedMessageRecord>(
+    tx,
+    sql`select m.message_id as "messageId",m.instance_id as "instanceId",m.event_seq::text as "eventSeq",channel_epoch_id::text as "channelEpochId",
+ sender_user_id as "senderUserId",sender_device_id as "senderDeviceId",chain_step as "chainStep",client_msg_id as "clientMsgId",envelope_kind as "envelopeKind",
+ card_local_app_uuid as "cardLocalAppUuid", pinned, coalesce(stars,'{}'::uuid[]) as stars,lifecycle_state as "lifecycleState",
+ iv_base64 as "ivBase64",padded_ciphertext_base64 as "paddedCiphertextBase64",ciphertext_sha256 as "ciphertextSha256",signature_base64 as "signatureBase64",created_at as "createdAt",
+ coalesce((select jsonb_agg(jsonb_build_object('mediaId',media_id,'hasThumbnail',thumb_blob is not null,
+ 'originalStatus',case when orig_blob is null then 'evicted_by_quota' else 'available' end,
+ 'origCipherSize',orig_size,'origCipherSha256',orig_hash,'thumbCipherSize',thumb_size,'thumbCipherSha256',thumb_hash) order by position)
+ from chat_media_uploads u where u.message_id=m.message_id and status='LINKED'),'[]'::jsonb) as "mediaItems"
+ from chat_messages m where instance_id=${instanceId} ${filter} order by m.event_seq desc limit 100`,
+  );
+}
+
+export function personalizeMessage(
+  raw: SharedMessageRecord,
+  userId: string,
+): ChatWireMessageRecord {
+  const { stars, ...rest } = raw;
+  return {
+    ...rest,
+    starredByMe: Array.isArray(stars) && stars.includes(userId),
+  };
+}
+
 export function messages(tx: Tx, a: Actor, filter = sql.empty()) {
   return rows<ChatWireMessageRecord>(
     tx,
@@ -245,46 +275,85 @@ export function recalibrate(db: AppDatabase, a: Actor) {
     };
   }, snapshot);
 }
-export async function events(db: AppDatabase, a: Actor, cursor: string) {
+export interface SharedEventRow {
+  eventSeq: string;
+  eventKind: ChatEventKind;
+  channelEpochId: string;
+  messageId: string | null;
+  mediaId: string | null;
+  kt: KeyTransparencyLogEntry | null;
+  createdAt: string;
+}
+
+export interface SharedEventsBatch {
+  records: SharedEventRow[];
+  messagesById: Map<string, SharedMessageRecord>;
+}
+
+/**
+ * Loads up to 32 chat events and batches all referenced messages in ONE single
+ * `ANY(...)` query (eliminating N+1 queries) so both HTTP callers and WS fanout
+ * can share the exact same query path.
+ */
+export async function loadEventsShared(
+  db: AppDatabase,
+  instanceId: string,
+  cursor: string,
+): Promise<SharedEventsBatch> {
   let after = cursor;
   return db.transaction(async (tx) => {
-    const s = await state(tx, a.instance, false);
+    const s = await state(tx, instanceId, false);
     requireThat(
       BigInt(after) <= BigInt(s.seq) && BigInt(s.seq) - BigInt(after) <= 1000n,
       409,
       "CURSOR_EXPIRED_RECALIBRATE",
     );
-    const records = await rows<{
-      eventSeq: string;
-      eventKind: ChatEventKind;
-      channelEpochId: string;
-      messageId: string | null;
-      mediaId: string | null;
-      kt: KeyTransparencyLogEntry | null;
-      createdAt: string;
-    }>(
+    const records = await rows<SharedEventRow>(
       tx,
       sql`select e.event_seq::text as "eventSeq",e.event_kind as "eventKind",e.channel_epoch_id::text as "channelEpochId",e.message_id as "messageId",media_id as "mediaId",l.entry as kt,e.created_at as "createdAt"
- from chat_events e left join chat_key_transparency_log l using(instance_id,kt_seq) where e.instance_id=${a.instance} and e.event_seq>${after} order by e.event_seq limit 32`,
+ from chat_events e left join chat_key_transparency_log l using(instance_id,kt_seq) where e.instance_id=${instanceId} and e.event_seq>${after} order by e.event_seq limit 32`,
     );
-    const result: ChatWireEvent[] = [];
-    for (const { messageId, kt, mediaId, ...record } of records) {
+    for (const record of records) {
       requireThat(
         BigInt(record.eventSeq) === BigInt(after) + 1n,
         409,
         "CURSOR_EXPIRED_RECALIBRATE",
       );
       after = record.eventSeq;
-      result.push({
-        ...record,
-        mediaId: mediaId ?? undefined,
-        ktEntry: kt ?? undefined,
-        targetMessageId: messageId ?? undefined,
-        message: messageId
-          ? (await messages(tx, a, sql`and m.message_id=${messageId}`))[0]
-          : undefined,
-      });
     }
-    return result;
+    const messageIds = Array.from(
+      new Set(records.map((r) => r.messageId).filter((id): id is string => id !== null)),
+    );
+    const messagesById = new Map<string, SharedMessageRecord>();
+    if (messageIds.length > 0) {
+      const idArray = sql`array[${sql.join(
+        messageIds.map((id) => sql`${id}::uuid`),
+        sql`,`,
+      )}]`;
+      const loaded = await messagesRaw(tx, instanceId, sql`and m.message_id = any(${idArray})`);
+      for (const msg of loaded) messagesById.set(msg.messageId, msg);
+    }
+    return { records, messagesById };
   }, snapshot);
+}
+
+export function materializeEventsForUser(
+  batch: SharedEventsBatch,
+  userId: string,
+): ChatWireEvent[] {
+  return batch.records.map(({ messageId, kt, mediaId, ...record }) => {
+    const rawMsg = messageId ? batch.messagesById.get(messageId) : undefined;
+    return {
+      ...record,
+      mediaId: mediaId ?? undefined,
+      ktEntry: kt ?? undefined,
+      targetMessageId: messageId ?? undefined,
+      message: rawMsg ? personalizeMessage(rawMsg, userId) : undefined,
+    };
+  });
+}
+
+export async function events(db: AppDatabase, a: Actor, cursor: string) {
+  const shared = await loadEventsShared(db, a.instance, cursor);
+  return materializeEventsForUser(shared, a.user);
 }

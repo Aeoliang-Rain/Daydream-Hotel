@@ -58,6 +58,7 @@ const envelope = versions
     senderSignatureBase64: z.string(),
   })
   .strict();
+
 export async function remaining(tx: Tx, i: string, d: string) {
   return (
     await one<{ n: number }>(
@@ -66,6 +67,7 @@ export async function remaining(tx: Tx, i: string, d: string) {
     )
   ).n;
 }
+
 export async function register(tx: Tx, a: Actor, s: State, data: unknown, initial: boolean) {
   const { preKeys, ...device } = registration.parse(data);
   const { deviceId: d, identityDhPubKeyBase64: dh, identitySignPubKeyBase64: pk } = device;
@@ -104,18 +106,59 @@ export async function register(tx: Tx, a: Actor, s: State, data: unknown, initia
   if (initial) await rotate(tx, s, true);
   return { deviceId: d, remaining: await remaining(tx, i, d) };
 }
-export async function claim(tx: Tx, a: Actor, s: State, data: unknown) {
+
+export interface ClaimOptions {
+  deduplicate?: boolean;
+  expectedSenderDeviceId?: string;
+}
+
+export async function claim(tx: Tx, a: Actor, s: State, data: unknown, options: ClaimOptions = {}) {
   const {
     senderDeviceId,
     channelEpochId,
     rosterVersion,
     recipientDeviceId: d,
   } = versions.extend({ recipientDeviceId: uuid }).parse(data);
+  // A device must never claim its own one-time prekeys.
+  requireThat(senderDeviceId !== d, 400, "VALIDATION_FAILED");
+  if (options.expectedSenderDeviceId !== undefined) {
+    requireThat(senderDeviceId === options.expectedSenderDeviceId, 403, "FORBIDDEN_ROLE");
+  }
   requireThat(s.roster === rosterVersion, 409, "ROSTER_STALE");
   requireThat(s.epoch === channelEpochId && !(await expired(tx, s)), 409, "EPOCH_STALE");
   const i = a.instance;
-  await lockDevice(tx, i, senderDeviceId, a.user);
-  const recipient = await lockDevice(tx, i, d);
+  // Acquire device locks in deterministic order to avoid AB-BA deadlocks.
+  let recipient: Awaited<ReturnType<typeof lockDevice>>;
+  if (senderDeviceId < d) {
+    await lockDevice(tx, i, senderDeviceId, a.user);
+    recipient = await lockDevice(tx, i, d);
+  } else {
+    recipient = await lockDevice(tx, i, d);
+    await lockDevice(tx, i, senderDeviceId, a.user);
+  }
+
+  if (options.deduplicate) {
+    const delivered = await rows(
+      tx,
+      sql`select 1 from chat_epoch_sender_keys
+ where instance_id=${i} and channel_epoch_id=${s.epoch} and sender_device_id=${senderDeviceId} and recipient_device_id=${d} limit 1`,
+    );
+    requireThat(delivered.length === 0, 409, "CONFLICT_VERSION");
+
+    // Idempotently return the already-claimed unused prekey for this
+    // (instance, epoch, sender, recipient) tuple instead of burning stock.
+    const [existing] = await rows<{ claimedPreKey: ChatSignedPreKeyRecord }>(
+      tx,
+      sql`select signed_record as "claimedPreKey" from chat_device_prekeys
+ where instance_id=${i} and device_id=${d} and claimed_by=${senderDeviceId} and claimed_epoch=${s.epoch}
+   and claimed_at is not null and invalidated_at is null and expires_at>clock_timestamp()
+ order by pre_key_id asc limit 1`,
+    );
+    if (existing) {
+      return { instanceId: i, ...recipient, ...existing, revokedAt: null };
+    }
+  }
+
   const [item] = await rows<{ claimedPreKey: ChatSignedPreKeyRecord }>(
     tx,
     sql`update chat_device_prekeys set claimed_at=now(),claimed_by=${senderDeviceId},claimed_epoch=${s.epoch}
@@ -131,6 +174,7 @@ export async function claim(tx: Tx, a: Actor, s: State, data: unknown) {
     );
   return { instanceId: i, ...recipient, ...item, revokedAt: null };
 }
+
 export async function deliver(tx: Tx, a: Actor, s: State, data: unknown) {
   const batch: SealedEpochSenderKeyEnvelope[] = z.array(envelope).min(1).max(128).parse(data);
   requireThat(!(await expired(tx, s)), 409, "EPOCH_STALE");
@@ -154,6 +198,15 @@ export async function deliver(tx: Tx, a: Actor, s: State, data: unknown) {
  where instance_id=${a.instance} and device_id=${e.recipientDeviceId} and pre_key_id=${e.recipientPreKeyId} and claimed_at is not null and claimed_by=${e.senderDeviceId} and claimed_epoch=${s.epoch} and expires_at>clock_timestamp() and invalidated_at is null returning recipient_device_id`,
     );
     requireThat(result.length, 409, "ROSTER_STALE");
+    await tx.execute(
+      sql`select pg_notify('chat_sender_key',${JSON.stringify({
+        i: a.instance,
+        epoch: s.epoch,
+        senderUserId: e.senderUserId,
+        senderDeviceId: e.senderDeviceId,
+        recipientDeviceId: e.recipientDeviceId,
+      })})`,
+    );
   }
   return { accepted: batch.length };
 }

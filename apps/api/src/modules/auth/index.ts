@@ -102,7 +102,7 @@ export function createAuthModule(revocations: Revocations) {
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw invalid();
     const { purpose, expiresInHours } = parsed.data;
-    c.get("limits").storageWriteLimiter.consume(`invites:${u.id}`);
+    c.get("routeLimits").adminInviteLimiter.consume(u.id);
     const code = randomToken();
     const invite = await first(
       c.get("db"),

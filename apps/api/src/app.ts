@@ -17,7 +17,7 @@ import {
   bodyLimitMiddleware,
   internalProxyGuardMiddleware,
 } from "./middlewares/boundary.js";
-import { createLimiters } from "./middlewares/rate-limit.js";
+import { createLimiters, createRouteLimiters } from "./middlewares/rate-limit.js";
 import { createAuthModule } from "./modules/auth/index.js";
 import { catalogRoutes, internalBuildContext, internalDraft } from "./modules/catalog/index.js";
 import { mountChat } from "./modules/chat/index.js";
@@ -53,9 +53,11 @@ export function createApp({
   const app = createOpenApiRouter();
 
   const limits = createLimiters();
+  const routeLimits = createRouteLimiters();
   // 注入上下文依赖
   app.use("*", async (c, next) => {
     c.set("limits", limits);
+    c.set("routeLimits", routeLimits);
     c.set("db", db);
     c.set("quota", quota);
     c.set("config", config);

@@ -17,6 +17,7 @@ export interface SessionUser {
 export interface ActiveSession {
   id: string;
   expiresAt: Date;
+  absoluteExpiresAt?: Date;
   channel: "web_cookie" | "native_rust";
 }
 
@@ -25,6 +26,7 @@ export interface ApiEnv {
   Variables: {
     proxyVerified: boolean;
     limits: ReturnType<typeof import("./middlewares/rate-limit.js").createLimiters>;
+    routeLimits: ReturnType<typeof import("./middlewares/rate-limit.js").createRouteLimiters>;
     db: AppDatabase;
     quota: StorageQuota;
     config: AppConfig;

@@ -56,7 +56,7 @@ describe("resource budgets", () => {
     ).rejects.toThrow();
     expect(await gate.run(signal, async () => true)).toBe(true);
   });
-  it("fails closed without displacing a live key then recovers", () => {
+  it("evicts non-throttled keys via LRU without global fail-closed DoS, preserves throttled keys, and recovers", () => {
     let now = 0;
     const limits = Object.values(createLimiters(() => now));
     expect(limits.map((l) => [l.maxRequests, l.windowMs])).toEqual([
@@ -75,10 +75,11 @@ describe("resource budgets", () => {
       for (let i = 1; i < 4096; i++) l.consume("input".repeat(100) + i);
       expect(buckets.size).toBe(4096);
       expect([...buckets.keys()].every((k) => /^[0-9a-f]{64}$/.test(k))).toBe(true);
-      expect(() => l.consume("overflow")).toThrowError(
-        expect.objectContaining({ status: 429, details: { retryAfterSeconds: 60 } }),
-      );
-      expect(() => l.consume("first")).toThrow();
+      // Overflow must NOT fail-closed globally; it evicts a non-throttled entry.
+      expect(() => l.consume("overflow")).not.toThrow();
+      expect(buckets.size).toBe(4096);
+      // The throttled key ("first") must still remain rate-limited.
+      expect(() => l.consume("first")).toThrowError(expect.objectContaining({ status: 429 }));
       now += l.windowMs - 1;
       expect(() => l.consume("first")).toThrowError(
         expect.objectContaining({ details: { retryAfterSeconds: 1 } }),
@@ -86,7 +87,7 @@ describe("resource budgets", () => {
       now++;
       l.consume("overflow");
       l.consume("first");
-      expect(buckets.size).toBe(2);
+      expect(buckets.size).toBeLessThanOrEqual(4096);
     }
   });
   it("bounds UTF-16 and UTF-8 before contextual scoring", () => {

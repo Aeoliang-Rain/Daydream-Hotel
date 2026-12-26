@@ -7,8 +7,15 @@ import { first } from "../../db/index.js";
 import { users } from "../../db/schema/index.js";
 import { browserContext, digest, nativeMarker } from "../../lib/auth.js";
 import { AppException, ok } from "../../lib/http.js";
+import { extractClientIp } from "../../middlewares/rate-limit.js";
 import type { ApiEnv } from "../../types.js";
 import { authEndpoint } from "../oidc/tokens.js";
+
+function isWellFormedUnicode(value: string): boolean {
+  return !/(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF])/.test(
+    value,
+  );
+}
 
 const registration = z
   .object({
@@ -18,7 +25,9 @@ const registration = z
     password: z
       .string()
       .max(256)
-      .refine((p) => p.isWellFormed() && Array.from(p).length >= 15 && Array.from(p).length <= 128),
+      .refine(
+        (p) => isWellFormedUnicode(p) && Array.from(p).length >= 15 && Array.from(p).length <= 128,
+      ),
   })
   .strict();
 const invalid = () => new AppException("INVITE_INVALID", "注册码无效、过期、已撤销或正在使用");
@@ -50,6 +59,7 @@ export async function registerInvite(c: Context<ApiEnv>) {
   ) {
     throw new AppException("FORBIDDEN_ROLE", "当前实例未开启邀请码自助注册");
   }
+  c.get("limits").inviteRegisterLimiter.consume(extractClientIp(c));
   if (new URL(c.req.url).search || !/^application\/json(?:;|$)/i.test(h.get("content-type") ?? ""))
     throw invalid();
   const input = registration.safeParse(await c.req.json().catch(() => null));
@@ -120,6 +130,42 @@ export async function registerInvite(c: Context<ApiEnv>) {
   if (!fresh.success || fresh.data.email.toLowerCase() !== email) throw unavailable();
   const subject = fresh.data.id;
   await db.execute(sql`update invites set signup_subject=${subject} where invite_id=${claim.id}`);
+
+  // Pre-verify invite and subject outside the DB transaction before issuing
+  // the outbound IdP password-set PUT so PostgreSQL locks are never held across HTTP.
+  if (!(await first(db, sql`select 1 from invites where invite_id=${claim.id} and ${eligible}`)))
+    throw invalid();
+  if (
+    await first(
+      db,
+      sql`select 1 from users where instance_id=${instance} and oidc_issuer=${config.oidcIssuerUrl} and oidc_subject=${subject}`,
+    )
+  )
+    throw unavailable();
+
+  // Only use the opaque id returned by this successful create. Never look
+  // up an existing user by email or accept a caller-supplied subject.
+  const update = await call("PUT", `/${subject}`, {
+    email,
+    given_name: "Guest",
+    family_name: "Hotel",
+    roles: [],
+    groups: [],
+    enabled: true,
+    email_verified: false,
+    password,
+    language: "zh",
+  });
+  if (update.status !== 200) {
+    await update.body?.cancel();
+    throw unavailable();
+  }
+  const result = identity
+    .extend({ enabled: z.literal(true), email_verified: z.literal(false) })
+    .safeParse(await update.json().catch(() => null));
+  if (!result.success || result.data.id !== subject || result.data.email.toLowerCase() !== email)
+    throw unavailable();
+
   await db.transaction(async (tx) => {
     if (
       !(await first(
@@ -135,28 +181,6 @@ export async function registerInvite(c: Context<ApiEnv>) {
         sql`select 1 from users where instance_id=${instance} and oidc_issuer=${config.oidcIssuerUrl} and oidc_subject=${subject}`,
       )
     )
-      throw unavailable();
-    // Only use the opaque id returned by this successful create. Never look
-    // up an existing user by email or accept a caller-supplied subject.
-    const update = await call("PUT", `/${subject}`, {
-      email,
-      given_name: "Guest",
-      family_name: "Hotel",
-      roles: [],
-      groups: [],
-      enabled: true,
-      email_verified: false,
-      password,
-      language: "zh",
-    });
-    if (update.status !== 200) {
-      await update.body?.cancel();
-      throw unavailable();
-    }
-    const result = identity
-      .extend({ enabled: z.literal(true), email_verified: z.literal(false) })
-      .safeParse(await update.json().catch(() => null));
-    if (!result.success || result.data.id !== subject || result.data.email.toLowerCase() !== email)
       throw unavailable();
     await tx.insert(users).values({
       username,

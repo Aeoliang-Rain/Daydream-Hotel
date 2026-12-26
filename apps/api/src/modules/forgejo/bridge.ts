@@ -14,8 +14,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
-import pg from "pg";
+import type pg from "pg";
 import { z } from "zod";
+import { createPgPool } from "../../db/pool.js";
 import { readBounded } from "../../middlewares/boundary.js";
 import { decStr, ensure, noBrowser, packageOrg, safePart } from "./common.js";
 
@@ -256,7 +257,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   ensure(new URL(checkUrl).pathname === "/internal/pre-receive");
   const app = createBridge({
     token: (await readFile(required("FORGE_BRIDGE_TOKEN_FILE"), "utf8")).trim(),
-    pool: new pg.Pool({ connectionString: required("FORGE_DATABASE_URL"), max: 4 }),
+    pool: createPgPool(required("FORGE_DATABASE_URL"), { max: 4, label: "forge-bridge" }),
     instanceId: required("INSTANCE_ID"),
     root: await realpath(required("FORGE_REPOSITORY_ROOT")),
     hook: required("FORGE_PRE_RECEIVE"),

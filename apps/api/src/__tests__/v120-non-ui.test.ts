@@ -178,31 +178,16 @@ describe("forgejo disabled fallback", () => {
       from: (...args: unknown[]) => FakeQuery;
       innerJoin: (...args: unknown[]) => FakeQuery;
       where: (...args: unknown[]) => FakeQuery;
-      for: (...args: unknown[]) => unknown;
+      limit: (...args: unknown[]) => unknown;
     };
     const selectChain: FakeQuery = {
       from: () => selectChain,
       innerJoin: () => selectChain,
       where: () => selectChain,
-      for: () => [{ user, session: sessionRow }],
-    };
-    type FakeUpdate = {
-      set: (...args: unknown[]) => FakeUpdate;
-      where: (...args: unknown[]) => FakeUpdate;
-      returning: (...args: unknown[]) => unknown;
-    };
-    const updateChain: FakeUpdate = {
-      set: () => updateChain,
-      where: () => updateChain,
-      returning: () => [sessionRow],
+      limit: () => [{ user, session: sessionRow, needsRenew: false }],
     };
     const db = {
-      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
-        return fn({
-          select: () => selectChain,
-          update: () => updateChain,
-        });
-      },
+      select: () => selectChain,
     } as unknown as AppDatabase;
     const authenticated = createApp({ db, config });
     const response = await authenticated.request("/api/v1/forgejo/repos", {
@@ -536,6 +521,7 @@ function chatHarness(
     ...options.session,
   };
   let executes = 0;
+  let dbExecutes = 0;
   const tx = {
     async execute() {
       if (executes === 0 && options.session?.id === "trusted") {
@@ -564,7 +550,25 @@ function chatHarness(
   };
   const db = {
     transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
-    execute: async () => ({ rows: [] }),
+    execute: async () => {
+      dbExecutes++;
+      if (dbExecutes === 1)
+        return {
+          rows: [
+            {
+              instance: config.instanceId,
+              epoch: "1",
+              roster: "1",
+              seq: "0",
+              kt: "0",
+              digest: "0".repeat(64),
+            },
+          ],
+        };
+      if (dbExecutes === 2) return { rows: [{ admin: false }] };
+      if (dbExecutes === 3) return { rows: [{ due: false }] };
+      return { rows: [] };
+    },
   } as unknown as AppDatabase;
   const services = {
     instanceId: config.instanceId,
@@ -754,6 +758,7 @@ describe("encrypted public chat websocket channels", () => {
       db?: unknown;
       sessionStatus?: number | ((call: number) => number);
       session?: { instanceId: string; userId: string; admin: boolean };
+      wsOptions?: Parameters<typeof attachChat>[5];
     } = {},
   ) {
     const config = testConfig(options.config);
@@ -791,6 +796,7 @@ describe("encrypted public chat websocket channels", () => {
       db as AppDatabase,
       config,
       baseServices,
+      options.wsOptions,
     );
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -1097,10 +1103,47 @@ describe("encrypted public chat websocket channels", () => {
     }
   });
 
-  it("closes polled authentication failures with 4401", async () => {
+  it("closes expired sessions via read-only liveness check with 4401 without synthetic HTTP renewal", async () => {
     vi.spyOn(pg.Client.prototype, "connect").mockRejectedValue(new Error("offline"));
     vi.spyOn(pg.Client.prototype, "end").mockResolvedValue(undefined);
-    const server = await startWs({ sessionStatus: (call) => (call === 1 ? 200 : 401) });
+    let step = 0;
+    const expiryDb = {
+      async execute() {
+        step++;
+        if (step === 1) return { rows: [{ active: true }] };
+        if (step === 2) return { rows: [{ ok: 1 }] };
+        if (step === 3) return { rows: [] };
+        // Periodic read-only liveness check reports expired/revoked session.
+        return { rows: [{ userActive: true, sessionLive: false, deviceLive: true }] };
+      },
+      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+        let inner = 0;
+        return fn({
+          async execute() {
+            inner++;
+            if (inner === 1)
+              return {
+                rows: [
+                  {
+                    instance: instanceId,
+                    epoch: "1",
+                    roster: "1",
+                    seq: "0",
+                    kt: "0",
+                    digest: "0".repeat(64),
+                  },
+                ],
+              };
+            if (inner === 2) return { rows: [] };
+            return { rows: [{ n: 128 }] };
+          },
+        });
+      },
+    };
+    const server = await startWs({
+      db: expiryDb,
+      wsOptions: { livenessIntervalMs: 40, fallbackPollMs: 5000 },
+    });
     try {
       const ws = new WebSocket(server.url(), {
         headers: {
@@ -1118,6 +1161,8 @@ describe("encrypted public chat websocket channels", () => {
         code: "UNAUTHORIZED",
         message: "UNAUTHORIZED",
       });
+      // Initial upgrade called /api/v1/chat/session once; liveness check never re-invoked synthetic HTTP.
+      expect(server.headersSeen).toHaveLength(1);
     } finally {
       await server.close();
     }

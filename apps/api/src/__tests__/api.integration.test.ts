@@ -203,6 +203,24 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     adminCookie = await fixture(adminUserId);
     memberCookie = await fixture(memberUserId);
     member2Cookie = await fixture(member2UserId);
+    for (const [idx, slug] of [
+      "sample-room-1",
+      "sample-room-2",
+      "acl-v2",
+      "filter-v2",
+      "order-v2",
+      "batch-v2",
+      "sse-v2",
+      "announce-cap",
+      "announce-limit",
+    ].entries()) {
+      await db.insert(schema.appIdentities).values({
+        instanceId: config.instanceId,
+        appSlug: slug,
+        trustedSourceId: "self",
+        immutableUpstreamAppId: `fixture-${idx + 1}`,
+      });
+    }
     app = createApp({ db: dbHandle.db, config });
   });
 
@@ -1631,7 +1649,10 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
         details: { sizeBytes: 8193, maxBytes: 8192 },
       },
     });
-    for (let index = 0; index < 10; index++) {
+    // Per-user bucket (10 per 10 min) is shared across appSlugs: atCap already
+    // consumed 1 slot for memberCookie, so 9 more announcements succeed and the
+    // 10th hits 429 regardless of rotating appSlug.
+    for (let index = 0; index < 9; index++) {
       const response = await announce(memberCookie, {
         appSlug: "announce-limit",
         summary: `limit ${index}`,
@@ -2015,14 +2036,14 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
     }
   }, 30000);
 
-  it("admits 1+2 before upload reads, returns 429 on fourth, preserves 413 and unlinks failed inserts", async () => {
+  it("isolates slow upload reads per user without starving others, preserves 413 and unlinks failed inserts", async () => {
     const path = "/api/v1/files/upload";
     const headers = { cookie: adminCookie };
-    const reads = [0, 0, 0, 0];
+    const reads = [0, 0];
     const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
     const aborts = reads.map(() => new AbortController());
     const slots = vi.spyOn(UploadAdmissionGate.prototype, "run");
-    const start = (i: number) => {
+    const startSlow = (i: number) => {
       const stream = new ReadableStream<Uint8Array>(
         {
           start(c) {
@@ -2044,20 +2065,29 @@ describe("Daydream Hotel API & PostgreSQL 17 Full Integration Suite", () => {
         } as RequestInit),
       );
     };
-    const requests = [];
-    for (let i = 0; i < 4; i++) {
-      requests.push(start(i));
-      await vi.waitFor(() => expect(slots).toHaveBeenCalledTimes(i + 1));
-    }
+    const firstSlow = startSlow(0);
+    await vi.waitFor(() => expect(reads[0]).toBe(1));
+    // Same user opening a second concurrent slow upload gets 429 before body read.
+    const secondSlow = await startSlow(1);
+    expect(secondSlow.status).toBe(429);
+    expect(secondSlow.headers.get("Retry-After")).toBe("3");
+    expect(reads).toEqual([1, 0]);
     slots.mockRestore();
-    const fourth = await requests[3];
-    expect(fourth?.status).toBe(429);
-    expect(fourth?.headers.get("Retry-After")).toBe("3");
-    expect(reads).toEqual([1, 0, 0, 0]);
-    aborts[1]?.abort();
+
+    // Another user must NOT be starved by admin's slow trickling upload.
+    const otherForm = new FormData();
+    otherForm.set("file", new Blob(["fast-user"], { type: "text/plain" }), "fast.txt");
+    const otherRes = await fromApp(path, {
+      method: "POST",
+      headers: { cookie: memberCookie },
+      body: otherForm,
+    });
+    expect(otherRes.status).toBe(201);
+    const otherUploaded = (await readJson<OkBox<UploadedFileDto>>(otherRes)).data;
+    expect((await removeFile(otherUploaded.url, memberCookie)).status).toBe(200);
+
     controllers[0]?.close();
-    controllers[2]?.close();
-    await Promise.all(requests);
+    await firstSlow;
     for (const declared of [false, true]) {
       const bytes = Buffer.alloc(5 * 1048576 + 65537);
       const res = await fromApp(path, {

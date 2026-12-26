@@ -161,7 +161,57 @@ export function managedRuntime() {
     const instance = config.instanceId;
     const store = vault(config.authSecret, instance, id);
     const limits = dataPolicy(config);
-    const result = await c.get("db").transaction(async (tx) => {
+    const db = c.get("db");
+    const view = ({ id, key, revision, value }: BusinessRow) => ({ id, key, revision, value });
+    if (envelope.op === "data.list") {
+      const { entity, epoch, after, limit: size = 20 } = DataListArgs.parse(envelope.args);
+      const validPkg = await rows(
+        db,
+        sql`select 1 from app_identities a join app_partition_keys p using(local_app_uuid)
+   join catalog_packages t using(instance_id,local_app_uuid) where instance_id=${instance} and local_app_uuid=${id} and a.app_slug=${slug} and p.slug=${slug} and t.active and t.item->>'packageManifestDigest'=${digest}`,
+      );
+      ensure(validPkg.length);
+      let [h] = await rows<Head>(
+        db,
+        sql`select * from app_data_heads where instance_id=${instance} and app_id=${id}`,
+      );
+      // Only take the exclusive row lock when an active review has actually
+      // expired and needs atomic cleanup; normal reads remain completely lock-free.
+      if (h?.review) {
+        const staleReview = await rows<{ id: string }>(
+          db,
+          sql`select id from app_data_jobs where id=${h.review} and app_id=${id} and state in ('planned','review','approved') and expires_at<=clock_timestamp()`,
+        );
+        if (staleReview.length > 0) {
+          h = await db.transaction((tx) => locked(tx, instance, id));
+        }
+      }
+      valid(h?.contract && h.package_digest === digest, "DATA_EPOCH_STALE");
+      const current = h.contract.versions.at(-1);
+      valid(current, "HISTORY_GAP");
+      valid((!after || epoch !== undefined) && (!epoch || h.epoch === epoch), "DATA_EPOCH_STALE");
+      valid(
+        current.entities.some((e) => e.name === entity),
+        "ENTITY_UNKNOWN",
+      );
+      const data = store.open(h.content);
+      const visible = data
+        .filter(
+          (row) =>
+            row.entity === entity &&
+            !row.retired &&
+            (!row.owner || row.owner === user.id) &&
+            (!after || row.key > after),
+        )
+        .sort((a, b) => (a.key < b.key ? -1 : 1));
+      return ok(c, {
+        epoch: h.epoch,
+        schemaVersion: current.version,
+        items: visible.slice(0, size).map(view),
+        more: visible.length > size,
+      });
+    }
+    const result = await db.transaction(async (tx) => {
       ensure(
         (
           await rows(
@@ -176,34 +226,10 @@ export function managedRuntime() {
       const current = h.contract.versions.at(-1);
       valid(current, "HISTORY_GAP");
       const data = store.open(h.content);
-      const view = ({ id, key, revision, value }: BusinessRow) => ({ id, key, revision, value });
-      if (envelope.op === "data.list") {
-        const { entity, epoch, after, limit: size = 20 } = DataListArgs.parse(envelope.args);
-        valid((!after || epoch !== undefined) && (!epoch || h.epoch === epoch), "DATA_EPOCH_STALE");
-        valid(
-          current.entities.some((e) => e.name === entity),
-          "ENTITY_UNKNOWN",
-        );
-        const visible = data
-          .filter(
-            (row) =>
-              row.entity === entity &&
-              !row.retired &&
-              (!row.owner || row.owner === user.id) &&
-              (!after || row.key > after),
-          )
-          .sort((a, b) => (a.key < b.key ? -1 : 1));
-        return {
-          epoch: h.epoch,
-          schemaVersion: current.version,
-          items: visible.slice(0, size).map(view),
-          more: visible.length > size,
-        };
-      }
       const { entity, key, value, epoch, expectedRevision } = DataPutArgs.parse(envelope.args);
       ensure(current.entities.some((e) => e.name === entity && e.access === "private"));
       valid(!h.review && epoch === h.epoch, "DATA_EPOCH_STALE");
-      c.get("limits").storageWriteLimiter.consume(`${user.id}:${slug}`);
+      c.get("limits").storageWriteLimiter.consume(user.id);
       const old = data.find(
         (row) => row.entity === entity && row.key === key && row.owner === user.id,
       );

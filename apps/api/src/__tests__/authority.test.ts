@@ -656,12 +656,17 @@ it("issues one-time member registration codes, never credentials for existing us
   const email = "new@example.test";
   const username = "NewMember";
   const password = `${randomToken()}77@Xa`;
-  const signup = async (invite: string, extra = {}, origin = config.appOrigin) =>
-    app.request("/api/v1/auth/invite-registration", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: origin },
-      body: JSON.stringify({ invite, username, email, password, ...extra }),
-    });
+  let signupIpSeq = 1;
+  const signup = async (invite: string, extra = {}, origin = config.appOrigin, ip?: string) =>
+    app.request(
+      "/api/v1/auth/invite-registration",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: origin },
+        body: JSON.stringify({ invite, username, email, password, ...extra }),
+      },
+      { incoming: { socket: { remoteAddress: ip ?? `198.51.100.${signupIpSeq++}` } } },
+    );
   const subject = randomUUID();
   const identity = { id: subject, email, roles: [], enabled: true, email_verified: false };
   const delivery = vi

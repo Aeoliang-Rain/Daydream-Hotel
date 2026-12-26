@@ -3,7 +3,12 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
-import { AppSlugSchema, UploadedFileDtoSchema, apiSuccessSchema } from "@daydream/contracts";
+import {
+  AppSlugSchema,
+  UploadedFileDtoSchema,
+  apiSuccessSchema,
+  isSandboxStorageSlug,
+} from "@daydream/contracts";
 import { createRoute, z } from "@hono/zod-openapi";
 import { and, count, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
@@ -12,7 +17,8 @@ import * as schema from "../../db/schema/index.js";
 import { AppException, ok } from "../../lib/http.js";
 import { detectAndValidateMime } from "../../lib/magic-bytes.js";
 import { createOpenApiRouter, openApiErrorResponses } from "../../lib/openapi.js";
-import { assertScope, denyScope, lockScope, scoped } from "../../lib/scope.js";
+import { createRawResponse } from "../../lib/response.js";
+import { assertRegisteredAppSlug, assertScope, denyScope, lockScope } from "../../lib/scope.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import { readBounded } from "../../middlewares/boundary.js";
 import { resolveStoredPath } from "./paths.js";
@@ -103,6 +109,31 @@ export class UploadAdmissionGate {
       else this.active--;
     }
   }
+  get inFlight() {
+    return this.active + this.waiting.size;
+  }
+}
+
+export class PerUserUploadGate {
+  private readonly users = new Map<string, UploadAdmissionGate>();
+  constructor(
+    private readonly maxActivePerUser = 1,
+    private readonly maxQueuedPerUser = 0,
+  ) {}
+  async run<T>(userId: string, signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    let gate = this.users.get(userId);
+    if (!gate) {
+      gate = new UploadAdmissionGate(this.maxActivePerUser, this.maxQueuedPerUser);
+      this.users.set(userId, gate);
+    }
+    try {
+      return await gate.run(signal, task);
+    } finally {
+      if (gate.inFlight === 0 && this.users.get(userId) === gate) {
+        this.users.delete(userId);
+      }
+    }
+  }
 }
 
 export async function transcode(raw: Buffer) {
@@ -139,7 +170,12 @@ export function downloadStream(nodeStream: Readable, signal: AbortSignal) {
   return Readable.toWeb(nodeStream) as ReadableStream;
 }
 export function createFilesModule() {
-  const gate = new UploadAdmissionGate(1, 2);
+  // Isolate slow-body readers per user so one trickling uploader can never
+  // starve other users, while keeping the global transcodeGate strictly around
+  // CPU/memory-intensive sharp image transcoding.
+  const userUploadGate = new PerUserUploadGate(1, 0);
+  const globalReadGate = new UploadAdmissionGate(16, 16);
+  const transcodeGate = new UploadAdmissionGate(1, 2);
   const router = createOpenApiRouter();
 
   // 1. 上传文件（multipart/form-data，魔数白名单校验 + sharp 自动剥离 EXIF 并压缩转 WebP）
@@ -167,168 +203,174 @@ export function createFilesModule() {
 
       c.get("limits").fileUploadLimiter.consume(`upload:${user.id}`);
       const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(60000)]);
-      return gate.run(signal, async () => {
-        const bytes = await readBounded(c.req.raw, maxBytes + 65536, signal);
-        const formData = await new Response(bytes, { headers: c.req.raw.headers })
-          .formData()
-          .catch((e) => {
-            if (e instanceof AppException) throw e;
-            throw new AppException("VALIDATION_FAILED", "请使用 multipart/form-data 格式上传文件");
-          });
-
-        const fileField = formData.get("file");
-        if (!fileField || typeof fileField === "string") {
-          throw new AppException("VALIDATION_FAILED", "缺少有效的 file 文件字段");
-        }
-
-        const rawAppSlug = formData.get("appSlug");
-        const appSlugStr =
-          typeof rawAppSlug === "string" && rawAppSlug.trim() ? rawAppSlug.trim() : "shell";
-        const parsedSlug = AppSlugSchema.safeParse(appSlugStr);
-        if (!parsedSlug.success) {
-          throw new AppException("VALIDATION_FAILED", "appSlug 格式不合法");
-        }
-
-        if (fileField.size > maxBytes) {
-          throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`, {
-            sizeBytes: fileField.size,
-            maxBytes,
-          });
-        }
-
-        const rawBuffer = Buffer.from(await fileField.arrayBuffer());
-        if (rawBuffer.length > maxBytes) {
-          throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`);
-        }
-
-        const detectedMime = detectAndValidateMime(
-          rawBuffer,
-          fileField.type || "",
-          fileField.name || "upload",
-        );
-
-        let finalBuffer: Buffer = rawBuffer;
-        let finalMime: string = detectedMime;
-        let width: number | null = null;
-        let height: number | null = null;
-
-        if (detectedMime.startsWith("image/")) {
-          const result = await transcode(rawBuffer);
-          finalBuffer = result.data;
-          finalMime = "image/webp";
-          width = result.width;
-          height = result.height;
-        }
-        signal.throwIfAborted();
-        const fileId = randomUUID();
-        const dateBucket = new Date().toISOString().slice(0, 7); // YYYY-MM
-        const ext = extensionForMime(finalMime);
-        const relativeStoragePath = `${dateBucket}/${fileId}${ext}`;
-        const fullDir = resolve(config.uploadDir, dateBucket);
-        await mkdir(fullDir, { recursive: true });
-        const fullPath = await storedFilePath(config.uploadDir, {
-          id: fileId,
-          storagePath: relativeStoragePath,
-          mimeType: finalMime,
-        });
-        const quota = c.get("quota");
-        const db = c.get("db");
-        const authDomain = `app:${parsedSlug.data}:user:${user.id}`;
-        const receipt = await db.transaction(async (tx) => {
-          const lease = await quota.reserveBeforeWrite(tx, {
-            instanceId: config.instanceId,
-            userId: user.id,
-            authDomain,
-            bucket: "user_files",
-            idempotencyKey: fileId,
-            worstCaseFinalBytes: finalBuffer.length,
-            worstCaseStagingBytes: 0,
-            storagePath: relativeStoragePath,
-          });
-          return lease;
-        });
-        try {
-          await quota.writeReservedFile(receipt, () =>
-            writeFile(fullPath, finalBuffer, { signal, flag: "wx" }),
-          );
-
-          const safeOriginalName = sanitizeFilename(fileField.name || `upload${ext}`);
-
-          const [created] = await db.transaction(async (tx) => {
-            await lockScope(c, tx, parsedSlug.data);
-            if (parsedSlug.data.startsWith("sbx-")) {
-              // Serialise the quota check after the shared generation lock.
-              await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${parsedSlug.data}))`);
-              const [files] = await tx
-                .select({ n: count() })
-                .from(schema.files)
-                .where(eq(schema.files.appSlug, parsedSlug.data));
-              if ((files?.n ?? 0) >= 2048)
-                throw new AppException("PAYLOAD_TOO_LARGE", "沙盒附件已满");
-            }
-            signal.throwIfAborted();
-            await quota.finalizeWrite(tx, receipt.receiptId, receipt.fencingToken, {
-              primaryBlob: {
-                blobId: fileId,
-                contentSha256: createHash("sha256").update(finalBuffer).digest("hex"),
-                actualDiskBytes: finalBuffer.length,
-                deduplicatedExistingBlob: false,
-                storagePath: relativeStoragePath,
-                initialRef: {
-                  instanceId: config.instanceId,
-                  authDomain,
-                  refKind: "user_file",
-                  refId: fileId,
-                },
-              },
+      return userUploadGate.run(user.id, signal, () =>
+        globalReadGate.run(signal, async () => {
+          const bytes = await readBounded(c.req.raw, maxBytes + 65536, signal);
+          const formData = await new Response(bytes, { headers: c.req.raw.headers })
+            .formData()
+            .catch((e) => {
+              if (e instanceof AppException) throw e;
+              throw new AppException(
+                "VALIDATION_FAILED",
+                "请使用 multipart/form-data 格式上传文件",
+              );
             });
-            return tx
-              .insert(schema.files)
-              .values({
-                id: fileId,
-                uploaderId: user.id,
-                appSlug: parsedSlug.data,
-                originalName: safeOriginalName,
-                mimeType: finalMime,
-                sizeBytes: finalBuffer.length,
-                width,
-                height,
-                storagePath: relativeStoragePath,
-              })
-              .returning();
+
+          const fileField = formData.get("file");
+          if (!fileField || typeof fileField === "string") {
+            throw new AppException("VALIDATION_FAILED", "缺少有效的 file 文件字段");
+          }
+
+          const rawAppSlug = formData.get("appSlug");
+          const appSlugStr =
+            typeof rawAppSlug === "string" && rawAppSlug.trim() ? rawAppSlug.trim() : "shell";
+          const parsedSlug = AppSlugSchema.safeParse(appSlugStr);
+          if (!parsedSlug.success) {
+            throw new AppException("VALIDATION_FAILED", "appSlug 格式不合法");
+          }
+          assertScope(c, parsedSlug.data);
+          await assertRegisteredAppSlug(c, db, parsedSlug.data, { allowShell: true });
+
+          if (fileField.size > maxBytes) {
+            throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`, {
+              sizeBytes: fileField.size,
+              maxBytes,
+            });
+          }
+
+          const rawBuffer = Buffer.from(await fileField.arrayBuffer());
+          if (rawBuffer.length > maxBytes) {
+            throw new AppException("PAYLOAD_TOO_LARGE", `上传文件大小超出 ${maxBytes} 字节 上限`);
+          }
+
+          const detectedMime = detectAndValidateMime(
+            rawBuffer,
+            fileField.type || "",
+            fileField.name || "upload",
+          );
+
+          let finalBuffer: Buffer = rawBuffer;
+          let finalMime: string = detectedMime;
+          let width: number | null = null;
+          let height: number | null = null;
+
+          if (detectedMime.startsWith("image/")) {
+            const result = await transcodeGate.run(signal, () => transcode(rawBuffer));
+            finalBuffer = result.data;
+            finalMime = "image/webp";
+            width = result.width;
+            height = result.height;
+          }
+          signal.throwIfAborted();
+          const fileId = randomUUID();
+          const dateBucket = new Date().toISOString().slice(0, 7); // YYYY-MM
+          const ext = extensionForMime(finalMime);
+          const relativeStoragePath = `${dateBucket}/${fileId}${ext}`;
+          const fullDir = resolve(config.uploadDir, dateBucket);
+          await mkdir(fullDir, { recursive: true });
+          const fullPath = await storedFilePath(config.uploadDir, {
+            id: fileId,
+            storagePath: relativeStoragePath,
+            mimeType: finalMime,
           });
-
-          if (!created) {
-            throw new AppException("INTERNAL_ERROR", "写入文件记录失败");
-          }
-
-          return ok(
-            c,
-            {
-              id: created.id,
-              url: `/api/v1/files/${created.id}`,
-              originalName: created.originalName,
-              mimeType: created.mimeType,
-              sizeBytes: created.sizeBytes,
-              width: created.width,
-              height: created.height,
-              createdAt: created.createdAt.toISOString(),
-            },
-            201,
-          );
-        } catch (e) {
-          const state = await db.transaction((tx) =>
-            quota.fenceAndDrainWrite(tx, receipt.receiptId, "aborted"),
-          );
-          if (state === "FENCED_DRAINING") {
-            await db.transaction((tx) =>
-              quota.confirmDrainedToPendingDelete(tx, receipt.receiptId, receipt.fencingToken),
+          const quota = c.get("quota");
+          const authDomain = `app:${parsedSlug.data}:user:${user.id}`;
+          const receipt = await db.transaction(async (tx) => {
+            const lease = await quota.reserveBeforeWrite(tx, {
+              instanceId: config.instanceId,
+              userId: user.id,
+              authDomain,
+              bucket: "user_files",
+              idempotencyKey: fileId,
+              worstCaseFinalBytes: finalBuffer.length,
+              worstCaseStagingBytes: 0,
+              storagePath: relativeStoragePath,
+            });
+            return lease;
+          });
+          try {
+            await quota.writeReservedFile(receipt, () =>
+              writeFile(fullPath, finalBuffer, { signal, flag: "wx" }),
             );
-            await quota.confirmPhysicalUnlinkAndRelease(receipt.receiptId);
+
+            const safeOriginalName = sanitizeFilename(fileField.name || `upload${ext}`);
+
+            const [created] = await db.transaction(async (tx) => {
+              await lockScope(c, tx, parsedSlug.data);
+              if (parsedSlug.data.startsWith("sbx-")) {
+                // Serialise the quota check after the shared generation lock.
+                await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${parsedSlug.data}))`);
+                const [files] = await tx
+                  .select({ n: count() })
+                  .from(schema.files)
+                  .where(eq(schema.files.appSlug, parsedSlug.data));
+                if ((files?.n ?? 0) >= 2048)
+                  throw new AppException("PAYLOAD_TOO_LARGE", "沙盒附件已满");
+              }
+              signal.throwIfAborted();
+              await quota.finalizeWrite(tx, receipt.receiptId, receipt.fencingToken, {
+                primaryBlob: {
+                  blobId: fileId,
+                  contentSha256: createHash("sha256").update(finalBuffer).digest("hex"),
+                  actualDiskBytes: finalBuffer.length,
+                  deduplicatedExistingBlob: false,
+                  storagePath: relativeStoragePath,
+                  initialRef: {
+                    instanceId: config.instanceId,
+                    authDomain,
+                    refKind: "user_file",
+                    refId: fileId,
+                  },
+                },
+              });
+              return tx
+                .insert(schema.files)
+                .values({
+                  id: fileId,
+                  uploaderId: user.id,
+                  appSlug: parsedSlug.data,
+                  originalName: safeOriginalName,
+                  mimeType: finalMime,
+                  sizeBytes: finalBuffer.length,
+                  width,
+                  height,
+                  storagePath: relativeStoragePath,
+                })
+                .returning();
+            });
+
+            if (!created) {
+              throw new AppException("INTERNAL_ERROR", "写入文件记录失败");
+            }
+
+            return ok(
+              c,
+              {
+                id: created.id,
+                url: `/api/v1/files/${created.id}`,
+                originalName: created.originalName,
+                mimeType: created.mimeType,
+                sizeBytes: created.sizeBytes,
+                width: created.width,
+                height: created.height,
+                createdAt: created.createdAt.toISOString(),
+              },
+              201,
+            );
+          } catch (e) {
+            const state = await db.transaction((tx) =>
+              quota.fenceAndDrainWrite(tx, receipt.receiptId, "aborted"),
+            );
+            if (state === "FENCED_DRAINING") {
+              await db.transaction((tx) =>
+                quota.confirmDrainedToPendingDelete(tx, receipt.receiptId, receipt.fencingToken),
+              );
+              await quota.confirmPhysicalUnlinkAndRelease(receipt.receiptId);
+            }
+            throw e;
           }
-          throw e;
-        }
-      });
+        }),
+      );
     },
   );
 
@@ -384,9 +426,10 @@ export function createFilesModule() {
             )
             .limit(1)
         ).length > 0;
-      await db.transaction(async (tx) => {
-        await lockScope(c, tx, avatar ? caller : record.appSlug);
-      });
+      const scopeSlug = avatar ? caller : record.appSlug;
+      const isSandbox = isSandboxStorageSlug(scopeSlug);
+      if (!isSandbox) assertScope(c, scopeSlug);
+
       const fullPath = await storedFilePath(config.uploadDir, record);
       const st = await lstat(fullPath).catch(ignoreMissing);
       if (!st || !st.isFile()) {
@@ -399,14 +442,15 @@ export function createFilesModule() {
       const encodedName = encodeURIComponent(record.originalName);
 
       const quota = c.get("quota");
-      const lease = await db.transaction((tx) =>
-        quota.acquireReadLease(
+      const lease = await db.transaction(async (tx) => {
+        if (isSandbox) await lockScope(c, tx, scopeSlug);
+        return quota.acquireReadLease(
           tx,
           config.instanceId,
           `app:${record.appSlug}:user:${record.uploaderId}`,
           record.id,
-        ),
-      );
+        );
+      });
       if (!lease) throw new AppException("RESOURCE_NOT_FOUND", "附件已失效");
       const nodeStream = createReadStream(fullPath, { signal: lease.signal });
       nodeStream.once(
@@ -418,7 +462,7 @@ export function createFilesModule() {
       );
       const webStream = downloadStream(nodeStream, c.req.raw.signal);
 
-      return new Response(webStream, {
+      return createRawResponse(c, webStream, {
         status: 200,
         headers: {
           "Content-Type": record.mimeType,

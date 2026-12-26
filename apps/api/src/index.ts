@@ -9,6 +9,7 @@ import { sql } from "drizzle-orm";
 import { createApp } from "./app.js";
 import { assertValidConfig, loadConfig } from "./config.js";
 import { assertAdminReady, createDatabase, ensureBootstrapAdmin } from "./db/index.js";
+import { cleanupExpiredAuthArtifacts } from "./lib/session-cleanup.js";
 import { Revocations } from "./modules/oidc/revocation.js";
 
 import { rows } from "./modules/chat/state.js";
@@ -98,6 +99,7 @@ export async function bootstrap(forgeControl?: (db: AppDatabase) => ForgeControl
     function sweep() {
       recovery ??= expireSnapshots(handle.db, quota, config.instanceId)
         .then(() => quota.recover(config.instanceId))
+        .then(() => cleanupExpiredAuthArtifacts(handle.db, config.instanceId).then(() => undefined))
         .catch(() => console.error("Storage cleanup pending"))
         .finally(() => {
           recovery = undefined;

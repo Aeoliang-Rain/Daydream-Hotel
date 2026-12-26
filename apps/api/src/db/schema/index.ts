@@ -144,7 +144,6 @@ export const miniappRecords = pgTable(
   },
   (t) => [
     index("idx_records_app_col_created").on(t.appSlug, t.collection, t.createdAt, t.id),
-    index("idx_records_data_gin").using("gin", t.data),
     index("idx_records_app_col_updated").on(t.appSlug, t.collection, t.updatedAt, t.id),
     uniqueIndex("uq_miniapp_records_idempotency")
       .on(t.appSlug, t.collection, t.createdBy, t.idempotencyKey)
@@ -157,20 +156,24 @@ export const miniappRecords = pgTable(
 );
 
 // 10. 受控文件托管表
-export const files = pgTable("files", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  uploaderId: uuid("uploader_id")
-    .notNull()
-    .references(() => users.id),
-  appSlug: varchar("app_slug", { length: 64 }).notNull().default("shell"),
-  originalName: varchar("original_name", { length: 255 }).notNull(),
-  mimeType: varchar("mime_type", { length: 100 }).notNull(),
-  sizeBytes: integer("size_bytes").notNull(),
-  width: integer("width"),
-  height: integer("height"),
-  storagePath: varchar("storage_path", { length: 512 }).notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const files = pgTable(
+  "files",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    uploaderId: uuid("uploader_id")
+      .notNull()
+      .references(() => users.id),
+    appSlug: varchar("app_slug", { length: 64 }).notNull().default("shell"),
+    originalName: varchar("original_name", { length: 255 }).notNull(),
+    mimeType: varchar("mime_type", { length: 100 }).notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    width: integer("width"),
+    height: integer("height"),
+    storagePath: varchar("storage_path", { length: 512 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_files_app_uploader").on(t.appSlug, t.uploaderId)],
+);
 
 // Independent activity feed
 export const activityEvents = pgTable(

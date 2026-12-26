@@ -18,6 +18,8 @@ export interface CollectionEventSubscriptionOptions {
   collection: string;
   userId: string;
   role: "admin" | "member";
+  sessionId?: string | null;
+  expiresAt?: number;
   onEvent: (event: CollectionEvent) => void;
   onClose: () => void;
 }
@@ -32,6 +34,8 @@ interface SubscriberEntry {
   partitionKey: string;
   userId: string;
   role: "admin" | "member";
+  sessionId: string | null;
+  expiresAt: number;
   deliver: (event: CollectionEvent) => void;
   terminate: () => void;
 }
@@ -42,6 +46,7 @@ const userConnectionCounts = new Map<string, number>();
 export function subscribeCollectionEvents(
   options: CollectionEventSubscriptionOptions,
 ): CollectionEventSubscription {
+  closeExpiredStreams();
   const currentUserCount = userConnectionCounts.get(options.userId) ?? 0;
   if (currentUserCount >= MAX_SUBSCRIBERS_PER_USER) {
     throw new AppException("RATE_LIMITED", "实时订阅连接数已达上限，请关闭部分连接后重试", {
@@ -62,6 +67,8 @@ export function subscribeCollectionEvents(
     partitionKey: options.appSlug,
     userId: options.userId,
     role: options.role,
+    sessionId: options.sessionId ?? null,
+    expiresAt: options.expiresAt ?? Number.POSITIVE_INFINITY,
     deliver: options.onEvent,
     terminate: () => {
       if (closed) return;
@@ -98,6 +105,7 @@ export function publishCollectionEvent(
   collection: string,
   event: CollectionEventPayload,
 ): void {
+  const now = Date.now();
   const updatedAt =
     typeof event.updatedAt === "string" ? event.updatedAt : event.updatedAt.toISOString();
   const payload: CollectionEvent = {
@@ -107,6 +115,10 @@ export function publishCollectionEvent(
     updatedAt,
   };
   for (const entry of Array.from(subscribers)) {
+    if (entry.expiresAt <= now) {
+      entry.terminate();
+      continue;
+    }
     if (entry.appSlug !== appSlug || entry.collection !== collection) continue;
     if (
       event.access === "private" &&
@@ -127,4 +139,41 @@ export function closePartitionStreams(partitionKey: string): void {
   for (const entry of Array.from(subscribers)) {
     if (entry.partitionKey === partitionKey) entry.terminate();
   }
+}
+
+export function closeUserStreams(userId: string): number {
+  let closed = 0;
+  for (const entry of Array.from(subscribers)) {
+    if (entry.userId === userId) {
+      entry.terminate();
+      closed++;
+    }
+  }
+  return closed;
+}
+
+export function closeSessionStreams(sessionId: string): number {
+  let closed = 0;
+  for (const entry of Array.from(subscribers)) {
+    if (entry.sessionId === sessionId) {
+      entry.terminate();
+      closed++;
+    }
+  }
+  return closed;
+}
+
+export function closeExpiredStreams(now = Date.now()): number {
+  let closed = 0;
+  for (const entry of Array.from(subscribers)) {
+    if (entry.expiresAt <= now) {
+      entry.terminate();
+      closed++;
+    }
+  }
+  return closed;
+}
+
+export function activeStreamCount(): number {
+  return subscribers.size;
 }

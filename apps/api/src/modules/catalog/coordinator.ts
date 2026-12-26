@@ -28,7 +28,7 @@ import {
 } from "../forgejo/common.js";
 import { gateRelease } from "../miniapps/generations.js";
 import { bindings, canRelease, planHash } from "../miniapps/jobs.js";
-import { type PackageStorage, unpack } from "./pack.js";
+import { type PackageStorage, unpackAsync } from "./pack.js";
 import { actionsIdentity, bindProducer, hash, outcome } from "./producer.js";
 export type ImportProof = {
   event: "catalog_import";
@@ -173,7 +173,7 @@ export class Coordinator {
       before.userId,
       async (tx, id, _digest, path, size) => {
         ensure(size <= 4194304);
-        const { item, manifest, map, total } = unpack(await readFile(path));
+        const { item, manifest, map, total } = await unpackAsync(await readFile(path));
         ensure(
           manifest.kid === this.signer.pin.kid &&
             manifest.instanceId === config.instanceId &&

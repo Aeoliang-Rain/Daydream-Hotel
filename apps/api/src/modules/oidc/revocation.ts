@@ -13,6 +13,7 @@ import { AppException } from "../../lib/http.js";
 import { internalServiceUrl } from "../../lib/internal-url.js";
 import { deleteSessionsByUser } from "../../lib/session-cleanup.js";
 import { readBounded } from "../../middlewares/boundary.js";
+import { closeUserStreams } from "../miniapps/events.js";
 
 type Binding = Pick<
   IdpRevocationReceipt,
@@ -169,10 +170,18 @@ async function verifyIdp(c: AppConfig, b: Binding): Promise<IdpRevocationReceipt
     verifiedAt: v.verifiedAt,
   };
 }
+
+// Lag cursor advancement by 30 seconds so concurrent out-of-order BIGSERIAL
+// transactions can never be skipped by a high-watermark cursor.
+const CURSOR_SAFETY_LAG_MS = 30_000;
+
 export class Revocations {
   private chat?: ChatRevocationHook<Tx>;
   private disconnect?: (instance: string, uid: string) => Promise<void>;
   private forge?: ForgeRevocationAdapter;
+  private safeSeqCursor = 0n;
+  private recentAcked = new Map<bigint, number>();
+
   constructor(
     private db: Tx,
     private c: AppConfig,
@@ -189,6 +198,8 @@ export class Revocations {
   }
   async start() {
     const { instanceId, nodeId } = this.c;
+    this.safeSeqCursor = 0n;
+    this.recentAcked.clear();
     await this.db.execute(
       sql`INSERT INTO api_gateway_nodes(instance_id,node_id) VALUES(${instanceId},${nodeId}) ON CONFLICT(instance_id,node_id) DO UPDATE SET deregistered_at=NULL,registered_at=clock_timestamp()`,
     );
@@ -199,21 +210,52 @@ export class Revocations {
       sql`UPDATE api_gateway_nodes SET deregistered_at=clock_timestamp() WHERE instance_id=${this.c.instanceId} AND node_id=${this.c.nodeId}`,
     );
   }
+  private advanceCursor(now: number): void {
+    const cutoff = now - CURSOR_SAFETY_LAG_MS;
+    for (const [seq, seenAt] of this.recentAcked) {
+      if (seenAt <= cutoff) {
+        if (seq > this.safeSeqCursor) this.safeSeqCursor = seq;
+        this.recentAcked.delete(seq);
+      }
+    }
+  }
   async scan() {
     const { instanceId, nodeId } = this.c;
     for (;;) {
-      const missing = await rows<{ op_id: string; user_id: string }>(
+      const missing = await rows<{
+        op_id: string;
+        user_id: string;
+        global_revocation_seq: string;
+        created_at: Date | string;
+      }>(
         this.db,
-        sql`SELECT op.* FROM revocation_operations op
+        sql`SELECT op.op_id, op.user_id, op.global_revocation_seq::text AS global_revocation_seq, op.created_at
+ FROM revocation_operations op
  LEFT JOIN revocation_node_acks ack ON ack.op_id=op.op_id AND ack.node_id=${nodeId}
- WHERE ack.op_id IS NULL AND op.instance_id=${instanceId} ORDER BY op.global_revocation_seq ASC LIMIT 100`,
+ WHERE op.instance_id=${instanceId}
+   AND op.global_revocation_seq > ${this.safeSeqCursor.toString()}::bigint
+   AND ack.op_id IS NULL
+ ORDER BY op.global_revocation_seq ASC LIMIT 100`,
       );
-      if (!missing.length) return;
+      if (!missing.length) {
+        this.advanceCursor(Date.now());
+        return;
+      }
+      const now = Date.now();
       for (const op of missing) {
-        // Session authorization always reads PostgreSQL. Only live sockets need eviction.
+        // Evict both live Chat WebSockets and live MiniApp SSE streams before
+        // recording this node's acknowledgement.
+        closeUserStreams(op.user_id);
         await this.disconnect?.(instanceId, op.user_id);
         await this.db.execute(sql`INSERT INTO revocation_node_acks(op_id,instance_id,user_id,target_user_epoch,global_revocation_seq,node_id)
  SELECT op_id,instance_id,user_id,target_user_epoch,global_revocation_seq,${nodeId} FROM revocation_operations WHERE op_id=${op.op_id} ON CONFLICT DO NOTHING`);
+        const seq = BigInt(op.global_revocation_seq);
+        const createdMs = new Date(op.created_at).getTime();
+        if (Number.isFinite(createdMs) && createdMs <= now - CURSOR_SAFETY_LAG_MS) {
+          if (seq > this.safeSeqCursor) this.safeSeqCursor = seq;
+        } else {
+          this.recentAcked.set(seq, now);
+        }
       }
     }
   }
@@ -251,44 +293,56 @@ export class Revocations {
       });
       return created;
     });
+
+    // Immediately terminate local SSE streams even if scan() has not registered a node yet.
+    closeUserStreams(userId);
     await this.scan().catch(() => undefined);
+
+    // Run outbound IdP and Forge revocation/verification outside any PostgreSQL
+    // transaction so row locks and table locks are never held across HTTP calls.
+    const { opId, targetUserEpoch, globalRevocationSeq } = op;
+    const snapshot = await first<Op>(
+      this.db,
+      sql`SELECT ${fields} FROM revocation_operations WHERE op_id=${opId}`,
+    );
+    ensure(snapshot);
+    let { idpReceipt, forgeReceipt } = snapshot;
+    const b = bound(snapshot);
+    if (snapshot.status === "pending") {
+      // A pending receipt is only a sample. Detect drift before another DELETE
+      // can hide it. A failed sample forces a fresh revocation on the next retry.
+      idpReceipt = await (idpReceipt ? verifyIdp : revokeIdp)(this.c, b).catch(() => null);
+      if (this.forge) {
+        try {
+          const v = await this.forge.revokeAndVerifyZero(b);
+          ensure(
+            v.opId === opId &&
+              v.instanceId === instanceId &&
+              v.userId === userId &&
+              v.targetUserEpoch === targetUserEpoch &&
+              v.verifiedRemainingActiveCount === 0,
+          );
+          for (const count of [
+            v.revokedAccessTokens,
+            v.revokedOAuthGrants,
+            v.revokedWebSessions,
+            v.cancelledPendingBuilds,
+            v.revokedShortGitCredentials,
+          ])
+            ensure(Number.isSafeInteger(count) && count >= 0);
+          forgeReceipt = v;
+        } catch {
+          forgeReceipt = null;
+        }
+      } else forgeReceipt = null;
+    }
+
     return this.db.transaction(async (tx) => {
-      const { opId, targetUserEpoch, globalRevocationSeq } = op;
       const current = await first<Op>(
         tx,
         sql`SELECT ${fields} FROM revocation_operations WHERE op_id=${opId} FOR UPDATE`,
       );
       ensure(current);
-      let { idpReceipt, forgeReceipt } = current;
-      const b = bound(current);
-      if (current.status === "pending") {
-        // A pending receipt is only a sample. Detect drift before another DELETE
-        // can hide it. A failed sample forces a fresh revocation on the next retry.
-        idpReceipt = await (idpReceipt ? verifyIdp : revokeIdp)(this.c, b).catch(() => null);
-        if (this.forge) {
-          try {
-            const v = await this.forge.revokeAndVerifyZero(b);
-            ensure(
-              v.opId === opId &&
-                v.instanceId === instanceId &&
-                v.userId === userId &&
-                v.targetUserEpoch === targetUserEpoch &&
-                v.verifiedRemainingActiveCount === 0,
-            );
-            for (const count of [
-              v.revokedAccessTokens,
-              v.revokedOAuthGrants,
-              v.revokedWebSessions,
-              v.cancelledPendingBuilds,
-              v.revokedShortGitCredentials,
-            ])
-              ensure(Number.isSafeInteger(count) && count >= 0);
-            forgeReceipt = v;
-          } catch {
-            forgeReceipt = null;
-          }
-        } else forgeReceipt = null;
-      }
       await tx.execute(sql`LOCK TABLE api_gateway_nodes IN SHARE MODE`);
       const acks = await rows<{ node_id: string; acked: boolean }>(
         tx,
@@ -296,9 +350,14 @@ export class Revocations {
       );
       const all = acks.length > 0 && acks.every((a) => a.acked);
       // Forge calls and node registration may have blocked after the first read.
-      // Recheck even when still pending so we never persist a known stale sample.
-      if (current.status === "pending" && idpReceipt)
-        idpReceipt = await verifyIdp(this.c, b).catch(() => null);
+      // Re-verify IdP zero-state AFTER acquiring the api_gateway_nodes SHARE
+      // lock so residual tokens/sessions committed during node-lock wait can
+      // never be missed and persisted as a completed revocation receipt.
+      let effectiveIdp = current.status === "completed" ? current.idpReceipt : idpReceipt;
+      const effectiveForge = current.status === "completed" ? current.forgeReceipt : forgeReceipt;
+      if (current.status === "pending" && effectiveIdp) {
+        effectiveIdp = await verifyIdp(this.c, b).catch(() => null);
+      }
       const summary = {
         opId,
         instanceId,
@@ -310,36 +369,54 @@ export class Revocations {
       };
       if (current.status === "pending")
         await tx.execute(
-          sql`UPDATE revocation_operations SET idp_receipt=${idpReceipt ? JSON.stringify(idpReceipt) : null}::jsonb,forge_receipt=${forgeReceipt ? JSON.stringify(forgeReceipt) : null}::jsonb,status=${all && idpReceipt && forgeReceipt ? "completed" : "pending"} WHERE op_id=${opId}`,
+          sql`UPDATE revocation_operations SET idp_receipt=${effectiveIdp ? JSON.stringify(effectiveIdp) : null}::jsonb,forge_receipt=${effectiveForge ? JSON.stringify(effectiveForge) : null}::jsonb,status=${all && effectiveIdp && effectiveForge ? "completed" : "pending"} WHERE op_id=${opId}`,
         );
-      if (all && idpReceipt && forgeReceipt)
+      if (all && effectiveIdp && effectiveForge)
         return {
           ...summary,
           completed: true as const,
           coordinationState: "completed" as const,
-          idpReceipt,
-          forgeReceipt,
+          idpReceipt: effectiveIdp,
+          forgeReceipt: effectiveForge,
         };
       return {
         ...summary,
         completed: false as const,
         coordinationState:
-          all && idpReceipt
+          all && effectiveIdp
             ? ("pending_forge_confirmation" as const)
             : ("pending_node_or_idp_ack" as const),
-        idpReceipt,
-        forgeReceipt,
+        idpReceipt: effectiveIdp,
+        forgeReceipt: effectiveForge,
       };
     });
   }
   async reactivate(userId: string) {
+    const u = await first<{ oidc_subject: string; status: string }>(
+      this.db,
+      sql`SELECT oidc_subject, status FROM users WHERE id=${userId} AND instance_id=${this.c.instanceId}`,
+    );
+    if (!u) throw new AppException("RESOURCE_NOT_FOUND", "用户不存在");
+    if (u.status === "active") return;
+    if (
+      await first(
+        this.db,
+        sql`SELECT 1 FROM revocation_operations WHERE user_id=${userId} AND status='pending'`,
+      )
+    )
+      throw new AppException("REVOCATION_INCOMPLETE", "撤权确认未完成");
+    try {
+      await setEnabled(this.c, u.oidc_subject, true);
+    } catch {
+      throw new AppException("REVOCATION_INCOMPLETE", "身份源未确认");
+    }
     await this.db.transaction(async (tx) => {
-      const u = await first<{ oidc_subject: string; status: string }>(
+      const locked = await first<{ status: string }>(
         tx,
-        sql`SELECT * FROM users WHERE id=${userId} AND instance_id=${this.c.instanceId} FOR UPDATE`,
+        sql`SELECT status FROM users WHERE id=${userId} AND instance_id=${this.c.instanceId} FOR UPDATE`,
       );
-      if (!u) throw new AppException("RESOURCE_NOT_FOUND", "用户不存在");
-      if (u.status === "active") return;
+      if (!locked) throw new AppException("RESOURCE_NOT_FOUND", "用户不存在");
+      if (locked.status === "active") return;
       if (
         await first(
           tx,
@@ -347,11 +424,6 @@ export class Revocations {
         )
       )
         throw new AppException("REVOCATION_INCOMPLETE", "撤权确认未完成");
-      try {
-        await setEnabled(this.c, u.oidc_subject, true);
-      } catch {
-        throw new AppException("REVOCATION_INCOMPLETE", "身份源未确认");
-      }
       await tx.execute(sql`UPDATE users SET status='active' WHERE id=${userId}`);
     });
   }

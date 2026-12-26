@@ -2,6 +2,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import type { Context } from "hono";
 import { setCookie } from "hono/cookie";
 import type { ApiEnv } from "../types.js";
+import { recordPreservedHeader, setPreservedHeader } from "./response.js";
+
 export const sessionCookie = "__Host-dh_session",
   transactionCookie = "__Host-dh_oidc_tx";
 export const randomToken = () => randomBytes(32).toString("base64url");
@@ -16,13 +18,21 @@ export function browserContext(headers: Headers) {
 }
 export const nativeMarker = (h: Headers) => h.get("x-daydream-client") === "native-rust/2";
 export function cookie(c: Context<ApiEnv>, name: string, value: string, seconds: number) {
+  const maxAge = Math.max(0, Math.floor(seconds));
+  const sameSite = name === sessionCookie ? "Strict" : "Lax";
   setCookie(c, name, value, {
     path: "/",
     secure: true,
     httpOnly: true,
-    sameSite: name === sessionCookie ? "Strict" : "Lax",
-    maxAge: seconds,
+    sameSite,
+    maxAge,
   });
+  recordPreservedHeader(
+    c,
+    "Set-Cookie",
+    `${name}=${encodeURIComponent(value)}; Max-Age=${maxAge | 0}; Path=/; HttpOnly; Secure; SameSite=${sameSite}`,
+    true,
+  );
 }
 export function renew(c: Context<ApiEnv>, token: string, expiresAt: Date) {
   cookie(
@@ -31,5 +41,5 @@ export function renew(c: Context<ApiEnv>, token: string, expiresAt: Date) {
     token,
     Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000)),
   );
-  c.header("X-Daydream-CSRF", mac(c.get("config").authSecret, `csrf:${token}`));
+  setPreservedHeader(c, "X-Daydream-CSRF", mac(c.get("config").authSecret, `csrf:${token}`));
 }

@@ -29,7 +29,8 @@ import type { AppDatabase } from "../../db/index.js";
 import * as schema from "../../db/schema/index.js";
 import { AppException, assertJsonbSize, ok, okPaginated } from "../../lib/http.js";
 import { createOpenApiRouter, openApiErrorResponses } from "../../lib/openapi.js";
-import { formal, lockScope, scoped } from "../../lib/scope.js";
+import { createRawResponse } from "../../lib/response.js";
+import { assertRegisteredAppSlug, formal, scoped, verifyScopeOnce } from "../../lib/scope.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import {
   type CollectionEventPayload,
@@ -737,6 +738,7 @@ export function createMiniAppsModule() {
       const db = c.get("db");
       const { appSlug } = c.req.valid("param");
       formal(c, appSlug);
+      await assertRegisteredAppSlug(c, db, appSlug, { allowShell: false });
 
       const { pinned, sortOrder } = c.req.valid("json");
 
@@ -942,7 +944,7 @@ export function createMiniAppsModule() {
         if (body.scope === "app" && user.role !== "admin") {
           throw new AppException("FORBIDDEN_ROLE", "仅平台管理员可写入应用全局键值");
         }
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         assertJsonbSize(body.value, "键值 JSONB");
         if (
           Buffer.byteLength(JSON.stringify(body.value)) >
@@ -1091,7 +1093,7 @@ export function createMiniAppsModule() {
         if (scope === "app" && user.role !== "admin") {
           throw new AppException("FORBIDDEN_ROLE", "仅平台管理员可删除应用全局键值");
         }
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         const ownerUserId = scope === "user" ? user.id : null;
         const deleted = await db
           .delete(schema.miniappKv)
@@ -1388,16 +1390,23 @@ export function createMiniAppsModule() {
     }),
     async (c) => {
       const user = requireAuthUser(c);
+      const session = c.get("session");
       const { appSlug, collection } = c.req.valid("param");
       const db = c.get("db");
-      await db.transaction(async (tx) => {
-        await lockScope(c, tx, appSlug);
-      });
+      await verifyScopeOnce(c, db, appSlug, { requireRegistered: true, allowShell: true });
+
+      const expiresAt = session
+        ? Math.min(
+            session.expiresAt.getTime(),
+            (session.absoluteExpiresAt ?? session.expiresAt).getTime(),
+          )
+        : Date.now() + 3600_000;
 
       const encoder = new TextEncoder();
       let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
       let heartbeat: ReturnType<typeof setInterval> | null = null;
       let closed = false;
+      let revalidating = false;
       let subscription: CollectionEventSubscription | null = null;
 
       function stopHeartbeat() {
@@ -1426,11 +1435,36 @@ export function createMiniAppsModule() {
         removeAbortListener();
       }
 
-      function onAbort() {
+      function terminateStream() {
         if (closed) return;
         closed = true;
         teardown();
         closeController();
+      }
+
+      function onAbort() {
+        terminateStream();
+      }
+
+      async function revalidateSession(): Promise<boolean> {
+        if (Date.now() >= expiresAt) return false;
+        if (!session) return false;
+        const [live] = await db
+          .select({ role: schema.users.role })
+          .from(schema.users)
+          .innerJoin(schema.sessions, eq(schema.users.id, schema.sessions.userId))
+          .where(
+            and(
+              eq(schema.users.id, user.id),
+              eq(schema.users.status, "active"),
+              eq(schema.sessions.id, session.id),
+              eq(schema.sessions.sessionEpoch, schema.users.authzRevocationEpoch),
+              gt(schema.sessions.expiresAt, sql`clock_timestamp()`),
+              gt(schema.sessions.absoluteExpiresAt, sql`clock_timestamp()`),
+            ),
+          )
+          .limit(1);
+        return Boolean(live && live.role === user.role);
       }
 
       subscription = subscribeCollectionEvents({
@@ -1438,6 +1472,8 @@ export function createMiniAppsModule() {
         collection,
         userId: user.id,
         role: user.role,
+        sessionId: session?.id ?? null,
+        expiresAt,
         onEvent: (event) => {
           if (closed || !controller) return;
           try {
@@ -1462,12 +1498,32 @@ export function createMiniAppsModule() {
           controller = streamController;
           const timer = setInterval(() => {
             if (closed || !controller) return;
-            try {
-              controller.enqueue(encoder.encode(": ping\n\n"));
-            } catch {
-              closed = true;
-              teardown();
+            if (Date.now() >= expiresAt) {
+              terminateStream();
+              return;
             }
+            if (revalidating) return;
+            revalidating = true;
+            void revalidateSession()
+              .then((stillValid) => {
+                if (closed || !controller) return;
+                if (!stillValid) {
+                  terminateStream();
+                  return;
+                }
+                try {
+                  controller.enqueue(encoder.encode(": ping\n\n"));
+                } catch {
+                  closed = true;
+                  teardown();
+                }
+              })
+              .catch(() => {
+                terminateStream();
+              })
+              .finally(() => {
+                revalidating = false;
+              });
           }, 25000);
           timer.unref();
           heartbeat = timer;
@@ -1482,7 +1538,7 @@ export function createMiniAppsModule() {
       if (c.req.raw.signal.aborted) onAbort();
       else c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
 
-      return new Response(stream, {
+      return createRawResponse(c, stream, {
         status: 200,
         headers: {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -1581,7 +1637,7 @@ export function createMiniAppsModule() {
       const user = requireAuthUser(c);
       const { appSlug, collection } = c.req.valid("param");
       const outcome = await scoped(c, appSlug, async (db) => {
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         const body = c.req.valid("json");
         assertJsonbSize(body.data, "集合记录 data");
         return db.transaction(async (tx) => {
@@ -1664,7 +1720,7 @@ export function createMiniAppsModule() {
       const user = requireAuthUser(c);
       const { appSlug, collection } = c.req.valid("param");
       const outcome = await scoped(c, appSlug, async (db) => {
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         const body = c.req.valid("json");
         return db.transaction(async (tx) => {
           await lockCollection(tx, appSlug, collection);
@@ -1870,7 +1926,7 @@ export function createMiniAppsModule() {
       const { appSlug, collection, recordId } = c.req.valid("param");
       const body = c.req.valid("json");
       const updated = await scoped(c, appSlug, async (db) => {
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         return db.transaction(async (tx) => {
           const [existing] = await tx
             .select()
@@ -1952,7 +2008,7 @@ export function createMiniAppsModule() {
       const user = requireAuthUser(c);
       const { appSlug, collection, recordId } = c.req.valid("param");
       const deletedRecord = await scoped(c, appSlug, async (db) => {
-        c.get("limits").storageWriteLimiter.consume(`${user.id}:${appSlug}`);
+        c.get("limits").storageWriteLimiter.consume(user.id);
         return db.transaction(async (tx) => {
           const [existing] = await tx
             .select()

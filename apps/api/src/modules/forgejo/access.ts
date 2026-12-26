@@ -74,17 +74,15 @@ export class ForgeMaintainerResolver implements AppMaintainerResolver {
     const denied = { isMaintainer: false, immutableRepoId: null };
     const { instanceId, userId, localAppUuid, expectedUserEpoch, oidcSubject } = input;
     if (instanceId !== this.client.config.instanceId) return denied;
-    return this.db.transaction(async (tx) => {
-      const who = await principal(tx, instanceId, userId, "", true);
-      if (who.epoch !== expectedUserEpoch || who.subject !== oidcSubject) return denied;
-      const [row] = await rows<{ id: string }>(
-        tx,
-        sql`select immutable_repo_id::text id from forge_repositories where instance_id=${instanceId} and local_app_uuid=${localAppUuid}`,
-      );
-      if (!row || !(await this.client.can(who, await this.client.repository(row.id), true)))
-        return denied;
-      return { isMaintainer: true, immutableRepoId: row.id };
-    });
+    const who = await principal(this.db, instanceId, userId, "", false);
+    if (who.epoch !== expectedUserEpoch || who.subject !== oidcSubject) return denied;
+    const [row] = await rows<{ id: string }>(
+      this.db,
+      sql`select immutable_repo_id::text id from forge_repositories where instance_id=${instanceId} and local_app_uuid=${localAppUuid}`,
+    );
+    if (!row || !(await this.client.can(who, await this.client.repository(row.id), true)))
+      return denied;
+    return { isMaintainer: true, immutableRepoId: row.id };
   }
 }
 type Revocation = Parameters<ForgeRevocationAdapter["revokeAndVerifyZero"]>[0];
@@ -249,7 +247,9 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
         const p = await principal(tx, instanceId, user.id, session.id, true);
         const existing = await rows(
           tx,
-          sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug} union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}`,
+          sql`select 1 from forge_repositories where instance_id=${instanceId} and slug=${input.slug}
+ union all select 1 from app_identities where instance_id=${instanceId} and app_slug=${input.slug}
+ union all select 1 from app_partition_keys where slug=${input.slug}`,
         );
         if (existing.length) throw new AppException("REPO_ALREADY_EXISTS", "标识已使用");
         const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
@@ -335,32 +335,60 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
       db,
       sql`select immutable_repo_id::text as "immutableRepoId", slug from forge_repositories where instance_id=${instanceId} order by immutable_repo_id`,
     );
-    const repositories: {
+    if (records.length === 0) return ok(c, []);
+    // Resolve the Forgejo principal user ONCE rather than once per repository.
+    const resolvedUser = typeof client.user === "function" ? await client.user(p.login) : undefined;
+    if (resolvedUser && resolvedUser.id !== p.actorId) return ok(c, []);
+
+    type ListedRepo = {
       immutableRepoId: string;
       slug: string;
       owner: string;
       repoName: string;
       cloneUrlHttps: string;
       defaultBranch: string;
-    }[] = [];
-    for (const record of records) {
-      try {
-        const repo = await client.repository(record.immutableRepoId);
-        if (repo.owner.toLowerCase() === packageOrg) continue;
-        if (!(await client.can(p, repo, false))) continue;
-        repositories.push({
-          immutableRepoId: record.immutableRepoId,
-          slug: record.slug,
-          owner: repo.owner,
-          repoName: repo.name,
-          cloneUrlHttps: `${gitOrigin}/${repo.owner}/${repo.name}.git`,
-          defaultBranch: repo.defaultBranch ?? "main",
-        });
-      } catch (error) {
-        if ((error as { code?: string } | null)?.code === "FORGE_UNAVAILABLE") throw error;
-      }
-    }
-    return ok(c, repositories);
+    };
+    const results: Array<ListedRepo | null> = new Array(records.length).fill(null);
+    const concurrency = Math.min(6, records.length);
+    let nextIndex = 0;
+    let fatalError: unknown = null;
+
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        for (;;) {
+          if (fatalError) return;
+          const idx = nextIndex++;
+          if (idx >= records.length) return;
+          const record = records[idx]!;
+          try {
+            const repo = await client.repository(record.immutableRepoId);
+            if (repo.owner.toLowerCase() === packageOrg) continue;
+            const allowed = resolvedUser
+              ? await client.can(p, repo, false, resolvedUser)
+              : await client.can(p, repo, false);
+            if (!allowed) continue;
+            results[idx] = {
+              immutableRepoId: record.immutableRepoId,
+              slug: record.slug,
+              owner: repo.owner,
+              repoName: repo.name,
+              cloneUrlHttps: `${gitOrigin}/${repo.owner}/${repo.name}.git`,
+              defaultBranch: repo.defaultBranch ?? "main",
+            };
+          } catch (error) {
+            if ((error as { code?: string } | null)?.code === "FORGE_UNAVAILABLE") {
+              fatalError ??= error;
+              return;
+            }
+          }
+        }
+      }),
+    );
+    if (fatalError) throw fatalError;
+    return ok(
+      c,
+      results.filter((entry): entry is ListedRepo => entry !== null),
+    );
   });
   router.post("/forgejo/repos/:immutableRepoId/git-credentials", async (c) => {
     noBrowser(c.req.raw);
@@ -370,17 +398,21 @@ export function forgeRoutes(db: AppDatabase, client: ForgeClient, allocate: Allo
     ensure(session);
     const input = credentialSchema.parse(await c.req.json());
     const immutableRepoId = decStr(c.req.param("immutableRepoId"));
+    // Perform outbound Forgejo repository/permission verification outside the
+    // PostgreSQL transaction so row locks are never held across upstream HTTP.
+    const precheck = await principal(db, instanceId, user.id, session.id, false);
+    await one(
+      db,
+      sql`select immutable_repo_id from forge_repositories where instance_id=${instanceId} and immutable_repo_id=${immutableRepoId}`,
+    );
+    const repo = await client.repository(immutableRepoId);
+    ensure(
+      repo.owner.toLowerCase() !== packageOrg &&
+        (await client.can(precheck, repo, input.mode === "write")),
+    );
     const data = await db.transaction(async (tx) => {
       const p = await principal(tx, instanceId, user.id, session.id, true);
-      await one(
-        tx,
-        sql`select immutable_repo_id from forge_repositories where instance_id=${instanceId} and immutable_repo_id=${immutableRepoId}`,
-      );
-      const repo = await client.repository(immutableRepoId);
-      ensure(
-        repo.owner.toLowerCase() !== packageOrg &&
-          (await client.can(p, repo, input.mode === "write")),
-      );
+      requireCurrent(p.epoch === precheck.epoch && p.actorId === precheck.actorId);
       const ephemeralSecret = randomBytes(32).toString("base64url");
       const credentialId = randomUUID();
       const { expires } = await one<{ expires: Date | string }>(

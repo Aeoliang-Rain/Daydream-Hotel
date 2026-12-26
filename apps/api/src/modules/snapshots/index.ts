@@ -3,14 +3,19 @@ import type { AppMaintainerResolver } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
-import { type Tx, first, rows } from "../../db/index.js";
+import { type AppDatabase, type Tx, first, rows } from "../../db/index.js";
 import { AppException, ok } from "../../lib/http.js";
 import { createOpenApiRouter } from "../../lib/openapi.js";
+import { createRawResponse, setPreservedHeader } from "../../lib/response.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 import type { ApiEnv } from "../../types.js";
 import { storedFilePath } from "../files/index.js";
 
 import type { StorageQuota } from "../quota/index.js";
+
+const SNAPSHOT_STREAM_RECHECK_MS = 3000;
+const SNAPSHOT_STREAM_CHUNK_BYTES = 65536;
+
 type C = Context<ApiEnv>;
 const uuid = z.string().uuid();
 const field = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/);
@@ -49,14 +54,16 @@ type App = {
   };
 };
 type FileRow = { blob_id: string; auth_domain: string; storage_path: string; clone_id: string };
-async function principal(tx: Tx, instance: string, uid: string) {
+
+async function principal(tx: Tx, instance: string, uid: string, lock = false) {
   const user = await first<{ oidc_subject: string; authz_revocation_epoch: string }>(
     tx,
-    sql`SELECT oidc_subject,authz_revocation_epoch::text FROM users WHERE id=${uid} AND instance_id=${instance} AND status='active' FOR SHARE`,
+    sql`SELECT oidc_subject,authz_revocation_epoch::text FROM users WHERE id=${uid} AND instance_id=${instance} AND status='active' ${lock ? sql`FOR SHARE` : sql.empty()}`,
   );
   if (!user) throw denied();
   return user;
 }
+
 const summary = (g: Grant) => ({
   grantId: g.grant_id,
   instanceId: g.instance_id,
@@ -70,14 +77,29 @@ const summary = (g: Grant) => ({
   expiresAt: g.expires_at,
   revokedAt: null,
 });
-export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
+
+export function createSnapshotsModule(
+  resolver?: AppMaintainerResolver,
+  options: { streamRecheckMs?: number } = {},
+) {
+  const recheckMs = options.streamRecheckMs ?? SNAPSHOT_STREAM_RECHECK_MS;
   const r = createOpenApiRouter();
-  async function access(tx: Tx, instanceId: string, localAppUuid: string, userId: string) {
+
+  /**
+   * Resolves app + maintainer principal and verifies live maintainer access
+   * OUTSIDE any PostgreSQL transaction so outbound HTTP never holds DB locks.
+   */
+  async function verifyAccessOutsideTx(
+    db: AppDatabase,
+    instanceId: string,
+    localAppUuid: string,
+    userId: string,
+  ) {
     const app = await first<App>(
-      tx,
-      sql`SELECT * FROM app_identities WHERE local_app_uuid=${localAppUuid} AND instance_id=${instanceId} FOR SHARE`,
+      db,
+      sql`SELECT * FROM app_identities WHERE local_app_uuid=${localAppUuid} AND instance_id=${instanceId}`,
     );
-    const dev = await principal(tx, instanceId, userId);
+    const dev = await principal(db, instanceId, userId, false);
     if (!app?.immutable_repo_id || !resolver) throw denied();
     const live = await resolver
       .verifyLiveMaintainerAccess({
@@ -88,43 +110,86 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
         expectedUserEpoch: dev.authz_revocation_epoch,
       })
       .catch(() => null);
-    if (!live?.isMaintainer || live.immutableRepoId !== app.immutable_repo_id) throw denied();
+    if (!live?.isMaintainer || String(live.immutableRepoId) !== String(app.immutable_repo_id))
+      throw denied();
     return { app, epoch: dev.authz_revocation_epoch };
   }
-  async function check(tx: Tx, c: C, id: string) {
+
+  /**
+   * Validates a grant's DB state (without FOR UPDATE lock contention on reads)
+   * and verifies live maintainer access outside any DB transaction.
+   */
+  async function checkLive(db: AppDatabase, c: C, id: string): Promise<Grant> {
     if (!uuid.safeParse(id).success) throw denied();
     const instance = c.get("config").instanceId;
     const uid = requireAuthUser(c).id;
     const grant = await first<Grant>(
-      tx,
-      sql`SELECT * FROM snapshot_grants WHERE instance_id=${instance} AND grant_id=${id} AND developer_user_id=${uid} AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`,
+      db,
+      sql`SELECT * FROM snapshot_grants WHERE instance_id=${instance} AND grant_id=${id} AND developer_user_id=${uid} AND revoked_at IS NULL AND expires_at>clock_timestamp()`,
     );
     if (!grant) throw denied();
-    const owner = await principal(tx, instance, grant.authorizer_user_id);
-    const { app, epoch } = await access(tx, instance, grant.local_app_uuid, uid);
+    const owner = await principal(db, instance, grant.authorizer_user_id, false);
+    const { app, epoch } = await verifyAccessOutsideTx(db, instance, grant.local_app_uuid, uid);
     if (
-      owner.authz_revocation_epoch !== grant.authorizer_epoch ||
-      epoch !== grant.developer_epoch ||
-      app.immutable_repo_id !== grant.immutable_repo_id ||
+      owner.authz_revocation_epoch !== String(grant.authorizer_epoch) ||
+      epoch !== String(grant.developer_epoch) ||
+      String(app.immutable_repo_id) !== String(grant.immutable_repo_id) ||
       !(new Date(grant.expires_at).getTime() > Date.now())
     )
       throw denied();
     return grant;
   }
+
+  /**
+   * Lightweight in-transaction DB re-verification (no outbound HTTP) used by
+   * mutating endpoints after `checkLive` succeeded.
+   */
+  async function verifyGrantInTx(tx: Tx, instance: string, uid: string, id: string, lock = false) {
+    const grant = await first<Grant>(
+      tx,
+      sql`SELECT * FROM snapshot_grants WHERE instance_id=${instance} AND grant_id=${id} AND developer_user_id=${uid} AND revoked_at IS NULL AND expires_at>clock_timestamp() ${lock ? sql`FOR SHARE` : sql.empty()}`,
+    );
+    if (!grant) throw denied();
+    const owner = await principal(tx, instance, grant.authorizer_user_id, lock);
+    const dev = await principal(tx, instance, uid, lock);
+    if (
+      owner.authz_revocation_epoch !== String(grant.authorizer_epoch) ||
+      dev.authz_revocation_epoch !== String(grant.developer_epoch) ||
+      !(new Date(grant.expires_at).getTime() > Date.now())
+    )
+      throw denied();
+    return grant;
+  }
+
   r.use("/snapshots/*", async (c, next) => {
-    c.header("Cache-Control", "private, no-store, max-age=0");
-    c.header("Pragma", "no-cache");
+    setPreservedHeader(c, "Cache-Control", "private, no-store, max-age=0");
+    setPreservedHeader(c, "Pragma", "no-cache");
     await next();
   });
+
   r.post("/snapshots/grants", async (c) => {
     const parsed = input.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw denied();
     const i = parsed.data;
+    const db = c.get("db");
     const instance = c.get("config").instanceId;
     const uid = requireAuthUser(c).id;
-    return c.get("db").transaction(async (tx) => {
-      const owner = await principal(tx, instance, uid);
-      const { app, epoch } = await access(tx, instance, i.localAppUuid, i.developerUserId);
+    const { app: verifiedApp, epoch: verifiedEpoch } = await verifyAccessOutsideTx(
+      db,
+      instance,
+      i.localAppUuid,
+      i.developerUserId,
+    );
+    return db.transaction(async (tx) => {
+      const owner = await principal(tx, instance, uid, true);
+      const dev = await principal(tx, instance, i.developerUserId, true);
+      if (dev.authz_revocation_epoch !== verifiedEpoch) throw denied();
+      const app = await first<App>(
+        tx,
+        sql`SELECT * FROM app_identities WHERE local_app_uuid=${i.localAppUuid} AND instance_id=${instance} FOR SHARE`,
+      );
+      if (!app || String(app.immutable_repo_id) !== String(verifiedApp.immutable_repo_id))
+        throw denied();
       const fields = [...new Set(i.allowedFields)].filter(
         (k) =>
           app.data_schema.fields?.[k]?.delegable === true &&
@@ -142,7 +207,7 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
         tx,
         sql`WITH t AS (SELECT clock_timestamp() AS now)
  INSERT INTO snapshot_grants(instance_id,local_app_uuid,authorizer_user_id,developer_user_id,authorizer_epoch,developer_epoch,immutable_repo_id,allowed_fields,allowed_file_ids,purpose,issued_at,expires_at)
- SELECT ${instance},${i.localAppUuid},${uid},${i.developerUserId},${owner.authz_revocation_epoch},${epoch},${app.immutable_repo_id},
+ SELECT ${instance},${i.localAppUuid},${uid},${i.developerUserId},${owner.authz_revocation_epoch},${dev.authz_revocation_epoch},${app.immutable_repo_id},
  ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(fields)}::jsonb)),ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(files.map((f) => f.blob_id))}::jsonb)),${i.purpose},t.now,${i.expiresAt}::timestamptz FROM t
  WHERE ${i.expiresAt}::timestamptz>t.now AND ${i.expiresAt}::timestamptz<=t.now+interval '168 hours' RETURNING *`,
       );
@@ -183,24 +248,30 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
       return ok(c, summary(grant), 201);
     });
   });
-  r.get("/snapshots/:id", async (c) =>
-    c.get("db").transaction(async (tx) => {
-      const g = await check(tx, c, c.req.param("id"));
-      const data = await first(
-        tx,
-        sql`SELECT b.body baseline,d.body copy,d.generation::text,ARRAY(SELECT clone_id FROM snapshot_files WHERE grant_id=b.grant_id) AS files FROM snapshot_baselines b JOIN snapshot_debug_spaces d USING(grant_id) WHERE b.grant_id=${g.grant_id}`,
-      );
-      return ok(c, data);
-    }),
-  );
+
+  r.get("/snapshots/:id", async (c) => {
+    const db = c.get("db");
+    const g = await checkLive(db, c, c.req.param("id"));
+    const data = await first(
+      db,
+      sql`SELECT b.body baseline,d.body copy,d.generation::text,ARRAY(SELECT clone_id FROM snapshot_files WHERE grant_id=b.grant_id) AS files FROM snapshot_baselines b JOIN snapshot_debug_spaces d USING(grant_id) WHERE b.grant_id=${g.grant_id}`,
+    );
+    return ok(c, data);
+  });
+
   r.put("/snapshots/:id/copy", async (c) => {
     const parsed = z
       .array(z.record(z.union([z.string(), z.number(), z.boolean()])))
       .max(100)
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw denied();
-    return c.get("db").transaction(async (tx) => {
-      const g = await check(tx, c, c.req.param("id"));
+    const db = c.get("db");
+    const id = c.req.param("id");
+    const uid = requireAuthUser(c).id;
+    const instance = c.get("config").instanceId;
+    await checkLive(db, c, id);
+    return db.transaction(async (tx) => {
+      const g = await verifyGrantInTx(tx, instance, uid, id, true);
       if (parsed.data.some((row) => Object.keys(row).some((k) => !g.allowed_fields.includes(k))))
         throw denied();
       return ok(
@@ -212,11 +283,17 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
       );
     });
   });
-  r.post("/snapshots/:id/reset", async (c) =>
-    c.get("db").transaction(async (tx) => {
-      const g = await check(tx, c, c.req.param("id"));
-      const key = c.req.header("Idempotency-Key");
-      if (!uuid.safeParse(key).success) throw denied();
+
+  r.post("/snapshots/:id/reset", async (c) => {
+    const db = c.get("db");
+    const id = c.req.param("id");
+    const uid = requireAuthUser(c).id;
+    const instance = c.get("config").instanceId;
+    const key = c.req.header("Idempotency-Key");
+    if (!uuid.safeParse(key).success) throw denied();
+    await checkLive(db, c, id);
+    return db.transaction(async (tx) => {
+      const g = await verifyGrantInTx(tx, instance, uid, id, true);
       const old = await first(
         tx,
         sql`SELECT generation::text FROM snapshot_resets WHERE grant_id=${g.grant_id} AND request_id=${key}`,
@@ -230,8 +307,9 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
  INSERT INTO snapshot_resets SELECT ${g.grant_id},${key},generation FROM d RETURNING generation::text`,
         ),
       );
-    }),
-  );
+    });
+  });
+
   r.delete("/snapshots/grants/:id", async (c) => {
     const id = c.req.param("id");
     const uid = requireAuthUser(c).id;
@@ -247,13 +325,18 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
     for (const blob of ids) await c.get("quota").confirmPhysicalUnlinkAndRelease(blob);
     return ok(c, { revoked: true });
   });
+
   r.get("/snapshots/:id/files/:clone", async (c) => {
     const { id, clone } = c.req.param();
     const db = c.get("db");
     const quota = c.get("quota");
+    const uid = requireAuthUser(c).id;
+    const instance = c.get("config").instanceId;
     if (!uuid.safeParse(clone).success) throw denied();
+    // Verify live grant + maintainer outside any DB transaction first.
+    await checkLive(db, c, id);
     const lease = await db.transaction(async (tx) => {
-      const g = await check(tx, c, id);
+      const g = await verifyGrantInTx(tx, instance, uid, id, false);
       const f = await first<FileRow>(
         tx,
         sql`SELECT * FROM snapshot_files JOIN physical_blobs USING(blob_id) WHERE grant_id=${id} AND clone_id=${clone}`,
@@ -281,6 +364,7 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
         throw e;
       });
     let closed = false;
+    let lastCheckedAt = Date.now();
     const aborted = () => void close().catch(() => console.error("Snapshot lease release failed"));
     async function close() {
       if (closed) return;
@@ -301,18 +385,23 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
       {
         async pull(controller) {
           try {
-            const buf = Buffer.alloc(32768);
-            const { bytesRead } = await file.read(buf);
+            const buf = Buffer.allocUnsafe(SNAPSHOT_STREAM_CHUNK_BYTES);
+            const { bytesRead } = await file.read(buf, 0, buf.length, null);
             if (!bytesRead) {
               await close();
               controller.close();
               return;
             }
-            await db.transaction(async (tx) => {
-              await check(tx, c, id);
-              lease.signal.throwIfAborted();
-              controller.enqueue(buf.subarray(0, bytesRead));
-            });
+            // Time-windowed re-verification (outside DB transaction) avoids
+            // per-chunk FOR UPDATE & Forgejo HTTP storms while still enforcing
+            // prompt revocation during slow downloads.
+            const now = Date.now();
+            if (now - lastCheckedAt >= recheckMs) {
+              await checkLive(db, c, id);
+              lastCheckedAt = Date.now();
+            }
+            lease.signal.throwIfAborted();
+            controller.enqueue(buf.subarray(0, bytesRead));
           } catch {
             await close();
             controller.error(denied());
@@ -322,11 +411,11 @@ export function createSnapshotsModule(resolver?: AppMaintainerResolver) {
       },
       { highWaterMark: 0 },
     );
-    return new Response(stream, {
+    return createRawResponse(c, stream, {
       headers: {
         "Content-Type": "application/octet-stream",
         "Content-Disposition": "attachment",
-        "Cache-Control": "private, no-store",
+        "Cache-Control": "private, no-store, max-age=0",
         "X-Accel-Buffering": "no",
       },
     });

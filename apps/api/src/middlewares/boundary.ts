@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { createMiddleware } from "hono/factory";
 import { browserContext, nativeMarker } from "../lib/auth.js";
 import { AppException, fail } from "../lib/http.js";
+import { applyPreservedHeaders } from "../lib/response.js";
 import type { ApiEnv } from "../types.js";
 import { peer } from "./rate-limit.js";
 
@@ -18,6 +19,7 @@ export const authHeaderFinalizerMiddleware = createMiddleware<ApiEnv>(async (c, 
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
   await next();
+  applyPreservedHeaders(c);
 });
 export const internalProxyGuardMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   const key = c.get("config").internalProxySecret;

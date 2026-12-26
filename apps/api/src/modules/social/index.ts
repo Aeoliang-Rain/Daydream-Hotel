@@ -16,7 +16,7 @@ import {
   okPaginated,
 } from "../../lib/http.js";
 import { createOpenApiRouter, openApiErrorResponses } from "../../lib/openapi.js";
-import { formal } from "../../lib/scope.js";
+import { assertRegisteredAppSlug, formal } from "../../lib/scope.js";
 import { requireAuthUser } from "../../middlewares/auth-guard.js";
 
 function avatarUrlFromFileId(fileId: string | null | undefined): string | null {
@@ -170,7 +170,7 @@ export function createSocialModule() {
       const body = c.req.valid("json");
 
       formal(c, body.appSlug);
-      c.get("limits").socialAnnounceLimiter.consume(`${user.id}:${body.appSlug}`);
+      await assertRegisteredAppSlug(c, db, body.appSlug, { allowShell: false });
       const payloadBytes = Buffer.byteLength(JSON.stringify(body.payload ?? null), "utf8");
       if (payloadBytes > 8192) {
         throw new AppException("PAYLOAD_TOO_LARGE", "动态 payload 超出 8KB 上限", {
@@ -178,6 +178,7 @@ export function createSocialModule() {
           maxBytes: 8192,
         });
       }
+      c.get("limits").socialAnnounceLimiter.consume(user.id);
 
       const [created] = await db
         .insert(schema.activityEvents)

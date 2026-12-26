@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
   BlobRefKind,
@@ -8,6 +9,7 @@ import type {
 } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
 import type { AppDatabase } from "../../db/index.js";
+import { downloadStream } from "../files/index.js";
 import { resolveStoredPath } from "../files/paths.js";
 import {
   type Actor,
@@ -79,7 +81,11 @@ export async function upload(db: AppDatabase, a: Actor, req: Request, uploadDir:
   const original = randomUUID();
   const thumbnail = thumb ? randomUUID() : null;
   const start = await db.transaction(async (tx) => {
-    await state(tx, i);
+    const existingState = await rows(
+      tx,
+      sql`select 1 from chat_instance_state where instance_id=${i}`,
+    );
+    if (!existingState.length) await state(tx, i, true);
     await active(tx, a);
     const [prior] = await rows<Media>(
       tx,
@@ -186,7 +192,6 @@ export async function upload(db: AppDatabase, a: Actor, req: Request, uploadDir:
     }
     const { receiptId, fencingToken } = start.lease;
     return await db.transaction(async (tx) => {
-      await state(tx, i);
       await active(tx, a);
       const row = await one<Media>(
         tx,
@@ -359,18 +364,20 @@ export async function download(
   thumb: boolean,
   q: Quota,
   uploadDir: string,
+  requestSignal?: AbortSignal,
 ) {
   const lease = await db.transaction(async (tx) => {
     const row = await one<Media>(
       tx,
       sql`select * from chat_media_uploads where instance_id=${a.instance} and media_id=${m} and
- (status='LINKED' or (status='STAGED_UNLINKED' and user_id=${a.user} and expires_at>now())) for update`,
+ (status='LINKED' or (status='STAGED_UNLINKED' and user_id=${a.user} and expires_at>now())) for share`,
     );
     const blob = thumb ? row.thumb_blob : row.orig_blob;
     requireThat(blob, 410, "RESOURCE_NOT_FOUND");
     return q.acquireReadLease(tx, a.instance, domain(a.instance), blob);
   });
   requireThat(lease, 410, "RESOURCE_NOT_FOUND");
+  let streamStarted = false;
   try {
     const path = await resolveStoredPath({
       uploadDir,
@@ -379,21 +386,38 @@ export async function download(
       storagePath:
         lease.storagePath === lease.blobId || !lease.storagePath ? undefined : lease.storagePath,
     });
-    const file = await open(path, "r");
-    try {
-      const value = await file.readFile();
-      requireThat(value.length === lease.byteLength);
-      return new Response(value, {
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "Cache-Control": "private, no-store",
-          "Content-Disposition": "attachment",
-        },
-      });
-    } finally {
-      await file.close();
+    const st = await lstat(path);
+    requireThat(st.isFile() && st.size === lease.byteLength);
+    const leaseSignal =
+      "signal" in lease && lease.signal instanceof AbortSignal ? lease.signal : undefined;
+    const nodeStream = createReadStream(path, leaseSignal ? { signal: leaseSignal } : undefined);
+    streamStarted = true;
+    nodeStream.once(
+      "close",
+      () =>
+        void q
+          .releaseReadLease(lease.leaseId)
+          .catch(() => console.error("Chat media read lease release failed")),
+    );
+    const signals = [requestSignal, leaseSignal].filter((s): s is AbortSignal => s !== undefined);
+    const abortSignal =
+      signals.length > 1 ? AbortSignal.any(signals) : (signals[0] ?? new AbortController().signal);
+    const webStream = downloadStream(nodeStream, abortSignal);
+    return new Response(webStream, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(st.size),
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": "attachment",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  } catch (error) {
+    if (!streamStarted) {
+      await q.releaseReadLease(lease.leaseId);
     }
-  } finally {
-    await q.releaseReadLease(lease.leaseId);
+    throw error;
   }
 }

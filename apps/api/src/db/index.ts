@@ -10,8 +10,9 @@ import { migrate as migrateNodePg } from "drizzle-orm/node-postgres/migrator";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { migrate as migratePglite } from "drizzle-orm/pglite/migrator";
-import pg from "pg";
+import type pg from "pg";
 import type { AppConfig } from "../config.js";
+import { createPgClient, createPgPool } from "./pool.js";
 
 import * as schema from "./schema/index.js";
 
@@ -76,10 +77,7 @@ export function createDatabase(databaseUrl: string): DatabaseHandle {
     };
   }
 
-  const pool = new pg.Pool({
-    connectionString: databaseUrl,
-    max: 16,
-  });
+  const pool = createPgPool(databaseUrl, { max: 16, label: "api" });
   const nodeDb: NodePgDatabase<typeof schema> = drizzleNodePg(pool, { schema });
   const db = nodeDb as unknown as AppDatabase;
   let session: pg.Client | undefined;
@@ -87,10 +85,10 @@ export function createDatabase(databaseUrl: string): DatabaseHandle {
   let closing = false;
   async function connectReader() {
     if (closing) throw Error("Reader shutting down");
-    const client = new pg.Client({
-      connectionString: databaseUrl,
+    const client = createPgClient(databaseUrl, {
       keepAlive: true,
       connectionTimeoutMillis: 5000,
+      label: "reader",
     });
     const stop = new AbortController();
     const generation = randomUUID();

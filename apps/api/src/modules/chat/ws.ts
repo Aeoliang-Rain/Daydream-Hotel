@@ -1,16 +1,26 @@
 import type { Server } from "node:http";
 import type { ChatWsDownlinkFrame } from "@daydream/contracts";
 import { sql } from "drizzle-orm";
-import pg from "pg";
+import type pg from "pg";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import type { createApp } from "../../app.js";
 import type { AppConfig } from "../../config.js";
 import type { AppDatabase } from "../../db/index.js";
+import { createPgClient } from "../../db/pool.js";
+import { digest, sessionCookie } from "../../lib/auth.js";
 import { maintain } from "./index.js";
 import { remaining, seq, uuid } from "./keys.js";
-import { events } from "./messages.js";
+import { loadEventsShared, materializeEventsForUser } from "./messages.js";
 import { type Actor, ChatError, type Services, rows } from "./state.js";
+
+const MAX_WS_PER_USER = 8;
+const MAX_WS_TOTAL = 512;
+const HEALTHY_LIVENESS_INTERVAL_MS = 30_000;
+const FALLBACK_POLL_INTERVAL_MS = 3_000;
+const FANOUT_COALESCE_MS = 15;
+const LISTEN_RECONNECT_BASE_MS = 1000;
+const LISTEN_RECONNECT_MAX_MS = 15_000;
 
 type CloseReason = "platform" | "device" | "cursor";
 class ChatStop extends Error {
@@ -18,6 +28,7 @@ class ChatStop extends Error {
     super(reason);
   }
 }
+
 export class Outbox {
   private frames = 0;
   private size = 0;
@@ -39,46 +50,242 @@ export class Outbox {
     });
   }
 }
+
+function extractSessionProof(
+  headers: Headers,
+  nativeChannel: boolean,
+): { channel: "web_cookie" | "native_rust"; tokenDigest: string } | null {
+  if (nativeChannel) {
+    const match = /^Bearer ([\w-]{43})$/.exec(headers.get("authorization") ?? "");
+    if (!match?.[1]) return null;
+    return { channel: "native_rust", tokenDigest: digest(match[1]) };
+  }
+  const cookieHeader = headers.get("cookie") ?? "";
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    if (name !== sessionCookie) continue;
+    const rawValue = part.slice(idx + 1).trim();
+    let decoded = rawValue;
+    try {
+      decoded = decodeURIComponent(rawValue);
+    } catch {
+      decoded = rawValue;
+    }
+    if (decoded) return { channel: "web_cookie", tokenDigest: digest(decoded) };
+  }
+  return null;
+}
+
+export interface AttachChatOptions {
+  maxPerUser?: number;
+  maxTotal?: number;
+  livenessIntervalMs?: number;
+  fallbackPollMs?: number;
+}
+
+interface PeerState {
+  actor: Actor;
+  userKey: string;
+  sessionProof: { channel: "web_cookie" | "native_rust"; tokenDigest: string } | null;
+  device: () => string;
+  cursor: () => string;
+  subscribed: () => boolean;
+  deliverBatch: (batch: Awaited<ReturnType<typeof loadEventsShared>>) => void;
+  notifySenderKey: (epoch: string, senderUserId: string, senderDeviceId: string) => void;
+  low: (n: number) => void;
+  checkLiveness: () => Promise<void>;
+  reject: (reason: CloseReason) => void;
+}
+
 export function attachChat(
   server: Server,
   app: ReturnType<typeof createApp>,
   db: AppDatabase,
   config: AppConfig,
   services?: Services,
+  options: AttachChatOptions = {},
 ) {
+  const maxPerUser = options.maxPerUser ?? MAX_WS_PER_USER;
+  const maxTotal = options.maxTotal ?? MAX_WS_TOTAL;
+  const livenessIntervalMs = options.livenessIntervalMs ?? HEALTHY_LIVENESS_INTERVAL_MS;
+  const fallbackPollMs = options.fallbackPollMs ?? FALLBACK_POLL_INTERVAL_MS;
+
   const wss = new WebSocketServer({ noServer: true, maxPayload: 65536, perMessageDeflate: false });
-  const peers = new Map<
-    WebSocket,
-    {
-      actor: Actor;
-      device: () => string;
-      poll: () => Promise<void>;
-      low: (n: number) => void;
-      reject: (reason: CloseReason) => void;
+  const peers = new Map<WebSocket, PeerState>();
+  const userCounts = new Map<string, number>();
+
+  let stopped = false;
+  let listenerConnected = false;
+  let activeListener: pg.Client | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconnectAttempt = 0;
+
+  const pendingFanouts = new Map<string, ReturnType<typeof setTimeout>>();
+  const activeFanouts = new Set<string>();
+  const dirtyFanouts = new Set<string>();
+
+  async function broadcastInstanceChanges(instanceId: string): Promise<void> {
+    if (stopped) return;
+    if (activeFanouts.has(instanceId)) {
+      dirtyFanouts.add(instanceId);
+      return;
     }
-  >();
-  // NOTIFY is delivered after commit. Polling repairs missed notifications on reconnect.
-  const listener = services ? new pg.Client({ connectionString: config.databaseUrl }) : undefined;
-  listener?.on("notification", ({ channel, payload }) => {
-    if (channel === "chat_revoked" && payload) {
-      const { i, u, d } = JSON.parse(payload);
-      for (const p of peers.values())
-        if (p.actor.instance === i && p.actor.user === u && (!d || p.device() === d))
-          p.reject(d ? "device" : "platform");
-    } else if (channel === "chat_prekey_low" && payload) {
-      const { i, u, d, stock } = JSON.parse(payload);
-      for (const p of peers.values())
-        if (p.actor.instance === i && p.actor.user === u && p.device() === d) p.low(stock);
-    } else if (channel === "chat_changed")
-      for (const p of peers.values()) if (p.actor.instance === payload) void p.poll();
-  });
-  listener?.on("error", () => {
-    for (const p of peers.values()) p.reject("platform");
-  });
-  void listener
-    ?.connect()
-    .then(() => listener.query("LISTEN chat_revoked;LISTEN chat_changed;LISTEN chat_prekey_low"))
-    .catch(() => console.error("Chat notification connection unavailable"));
+    activeFanouts.add(instanceId);
+    try {
+      do {
+        dirtyFanouts.delete(instanceId);
+        // Group subscribed peers on this instance by their current cursor so all
+        // peers sharing a cursor share ONE single batched DB read.
+        const groups = new Map<string, PeerState[]>();
+        for (const p of peers.values()) {
+          if (p.actor.instance !== instanceId || !p.subscribed()) continue;
+          const cur = p.cursor();
+          if (!cur) continue;
+          let list = groups.get(cur);
+          if (!list) {
+            list = [];
+            groups.set(cur, list);
+          }
+          list.push(p);
+        }
+        for (const [cursor, group] of groups) {
+          try {
+            const batch = await loadEventsShared(db, instanceId, cursor);
+            if (batch.records.length === 0) continue;
+            for (const peer of group) {
+              if (peer.cursor() === cursor) peer.deliverBatch(batch);
+            }
+          } catch (err) {
+            for (const peer of group) {
+              if (err instanceof ChatError && err.status === 409) peer.reject("cursor");
+              else peer.reject("platform");
+            }
+          }
+        }
+      } while (!stopped && dirtyFanouts.has(instanceId));
+    } finally {
+      activeFanouts.delete(instanceId);
+    }
+  }
+
+  function scheduleFanout(instanceId: string): void {
+    if (stopped || pendingFanouts.has(instanceId)) return;
+    const handle = setTimeout(() => {
+      pendingFanouts.delete(instanceId);
+      void broadcastInstanceChanges(instanceId);
+    }, FANOUT_COALESCE_MS);
+    handle.unref();
+    pendingFanouts.set(instanceId, handle);
+  }
+
+  function scheduleReconnect(): void {
+    if (stopped || !services || reconnectTimer) return;
+    const delay = Math.min(
+      LISTEN_RECONNECT_MAX_MS,
+      LISTEN_RECONNECT_BASE_MS * 2 ** Math.min(reconnectAttempt, 4),
+    );
+    reconnectAttempt++;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      void connectListener();
+    }, delay);
+    reconnectTimer.unref();
+  }
+
+  async function connectListener(): Promise<void> {
+    if (stopped || !services) return;
+    const client = createPgClient(config.databaseUrl, {
+      keepAlive: true,
+      connectionTimeoutMillis: 5000,
+      label: "chat-listen",
+    });
+    activeListener = client;
+    let handledDown = false;
+    const handleDown = () => {
+      if (handledDown) return;
+      handledDown = true;
+      listenerConnected = false;
+      if (activeListener === client) activeListener = undefined;
+      void client.end().catch(() => {});
+      scheduleReconnect();
+    };
+
+    client.on("notification", ({ channel, payload }) => {
+      if (!payload) return;
+      try {
+        if (channel === "chat_revoked") {
+          const { i, u, d } = JSON.parse(payload) as { i: string; u: string; d?: string | null };
+          for (const p of peers.values())
+            if (p.actor.instance === i && p.actor.user === u && (!d || p.device() === d))
+              p.reject(d ? "device" : "platform");
+        } else if (channel === "chat_prekey_low") {
+          const { i, u, d, stock } = JSON.parse(payload) as {
+            i: string;
+            u: string;
+            d: string;
+            stock: number;
+          };
+          for (const p of peers.values())
+            if (p.actor.instance === i && p.actor.user === u && p.device() === d) p.low(stock);
+        } else if (channel === "chat_sender_key") {
+          const { i, epoch, senderUserId, senderDeviceId, recipientDeviceId } = JSON.parse(
+            payload,
+          ) as {
+            i: string;
+            epoch: string;
+            senderUserId: string;
+            senderDeviceId: string;
+            recipientDeviceId: string;
+          };
+          for (const p of peers.values()) {
+            if (p.actor.instance === i && p.device() === recipientDeviceId) {
+              p.notifySenderKey(epoch, senderUserId, senderDeviceId);
+            }
+          }
+        } else if (channel === "chat_changed") {
+          scheduleFanout(payload);
+        }
+      } catch {
+        return;
+      }
+    });
+    client.on("error", handleDown);
+    client.once("end", handleDown);
+
+    try {
+      await client.connect();
+      await client.query(
+        "LISTEN chat_revoked;LISTEN chat_changed;LISTEN chat_prekey_low;LISTEN chat_sender_key",
+      );
+      if (stopped) {
+        void client.end().catch(() => {});
+        return;
+      }
+      listenerConnected = true;
+      reconnectAttempt = 0;
+      // Repair any events committed while the listener was disconnected.
+      const instances = new Set<string>();
+      for (const p of peers.values()) if (p.subscribed()) instances.add(p.actor.instance);
+      for (const inst of instances) scheduleFanout(inst);
+    } catch {
+      console.error("Chat notification connection unavailable");
+      handleDown();
+    }
+  }
+
+  if (services) void connectListener();
+
+  // Fallback catch-up timer only pulls DB events when LISTEN is offline.
+  const fallbackTimer = setInterval(() => {
+    if (stopped || listenerConnected || peers.size === 0) return;
+    const instances = new Set<string>();
+    for (const p of peers.values()) if (p.subscribed()) instances.add(p.actor.instance);
+    for (const inst of instances) void broadcastInstanceChanges(inst);
+  }, fallbackPollMs);
+  fallbackTimer.unref();
+
   let sweeping = false;
   const timer = setInterval(async () => {
     if (!services || sweeping) return;
@@ -92,6 +299,7 @@ export function attachChat(
     }
   }, 15000);
   timer.unref();
+
   server.on("upgrade", async (req, socket, head) => {
     socket.on("error", () => socket.destroy());
     const parsed = new URL(req.url ?? "", "http://local.invalid");
@@ -143,8 +351,11 @@ export function attachChat(
     ]);
     for (const [k, v] of Object.entries(h))
       if (typeof v === "string" && !hopByHop.has(k.toLowerCase())) headers.set(k, v);
-    // Reuse the HTTP proxy, origin and session guards. Never send session data to the socket.
-    const authenticate = async () => {
+    const sessionProof = extractSessionProof(headers, nativeChannel);
+
+    // Reuse the HTTP proxy, origin and session guards ONCE at upgrade time.
+    // Never poll via synthetic HTTP or renew idle session timeouts over WS.
+    const authenticateOnce = async () => {
       const response = await app.request("/api/v1/chat/session", { headers });
       if (!response.ok) throw new ChatStop("platform");
       const { data } = (await response.json()) as {
@@ -160,17 +371,29 @@ export function attachChat(
         bound: result.data.deviceId,
       };
     };
+
     try {
-      const a = await authenticate();
+      const a = await authenticateOnce();
+      const userKey = `${a.instance}:${a.user}`;
+      const currentUserPeers = userCounts.get(userKey) ?? 0;
+      if (currentUserPeers >= maxPerUser || peers.size >= maxTotal) {
+        socket.write(
+          "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nConnection: close\r\n\r\n",
+        );
+        socket.destroy();
+        return;
+      }
+
       wss.handleUpgrade(req, socket, head, (ws) => {
         const queue = new Outbox(ws);
         let device = "";
         let cursor = "";
-        let busy = false;
-        let lastAuth = 0;
+        let syncInFlight = false;
+        let livenessInFlight = false;
         let water = 128;
         let ended = false;
         const seen = new Set<string>();
+
         const end = (reason: CloseReason) => {
           if (ended) return;
           ended = true;
@@ -197,6 +420,7 @@ export function attachChat(
             ws.close(4401);
           }
         };
+
         const low = (count: number) => {
           if (count < 32 && water !== count)
             queue.send({
@@ -206,16 +430,35 @@ export function attachChat(
             });
           water = count;
         };
-        const poll = async () => {
-          if (ended || busy || !device || ws.readyState !== WebSocket.OPEN) return;
-          busy = true;
+
+        const notifySenderKey = (epoch: string, senderUserId: string, senderDeviceId: string) => {
+          if (ended || !device || ws.readyState !== WebSocket.OPEN) return;
+          const id = epoch + senderDeviceId;
+          if (!seen.has(id)) {
+            queue.send({
+              type: "sender_key_available",
+              channelEpochId: epoch,
+              senderUserId,
+              senderDeviceId,
+            });
+            seen.add(id);
+          }
+        };
+
+        const deliverBatch = (batch: Awaited<ReturnType<typeof loadEventsShared>>) => {
+          if (ended || !device || ws.readyState !== WebSocket.OPEN) return;
+          const wireEvents = materializeEventsForUser(batch, a.user);
+          for (const e of wireEvents) {
+            if (e.eventKind === "epoch_rotated") seen.clear();
+            queue.send({ type: "chat_event", event: e });
+            cursor = e.eventSeq;
+          }
+        };
+
+        const syncInitial = async () => {
+          if (ended || syncInFlight || !device || ws.readyState !== WebSocket.OPEN) return;
+          syncInFlight = true;
           try {
-            if (Date.now() - lastAuth >= 3000) {
-              const current = await authenticate();
-              if (current.user !== a.user) throw new ChatStop("platform");
-              if (current.bound !== device) throw new ChatStop("device");
-              lastAuth = Date.now();
-            }
             const member = await rows<{ active: boolean }>(
               db,
               sql`select coalesce(to_jsonb(u)->>'status',case when to_jsonb(u)->>'is_active'='true' then 'active' end)='active' as active from users u where u.instance_id=${a.instance} and u.id=${a.user}`,
@@ -226,54 +469,115 @@ export function attachChat(
               sql`select 1 from chat_device_keys where instance_id=${a.instance} and user_id=${a.user} and device_id=${device} and revoked_at is null`,
             );
             if (!deviceLive.length) throw new ChatStop("device");
-            const batch = await events(db, a, cursor);
+            const batch = await loadEventsShared(db, a.instance, cursor);
             const incoming = await rows<{ epoch: string; device: string; user: string }>(
               db,
               sql`select k.channel_epoch_id::text as epoch,k.sender_device_id as device,k.envelope->>'senderUserId' as "user"
  from chat_epoch_sender_keys k join chat_instance_state s using(instance_id) where instance_id=${a.instance} and k.channel_epoch_id=s.active_channel_epoch_id and k.recipient_device_id=${device}`,
             );
             for (const key of incoming) {
-              const id = key.epoch + key.device;
-              if (!seen.has(id)) {
-                queue.send({
-                  type: "sender_key_available",
-                  channelEpochId: key.epoch,
-                  senderUserId: key.user,
-                  senderDeviceId: key.device,
-                });
-                seen.add(id);
-              }
+              notifySenderKey(key.epoch, key.user, key.device);
             }
             const count = await db.transaction((tx) => remaining(tx, a.instance, device));
             low(count);
-            for (const e of batch) {
-              if (e.eventKind === "epoch_rotated") seen.clear();
-              queue.send({ type: "chat_event", event: e });
-              cursor = e.eventSeq;
-            }
+            deliverBatch(batch);
           } catch (err) {
             if (err instanceof ChatStop) end(err.reason);
             else if (err instanceof ChatError && err.status === 409) end("cursor");
             else end("platform");
           } finally {
-            busy = false;
+            syncInFlight = false;
           }
         };
+
+        // Read-only periodic liveness check: verifies user status, session
+        // non-expiry/epoch, and device liveness WITHOUT calling synthetic HTTP
+        // and WITHOUT updating `sessions.expires_at`.
+        const checkLiveness = async () => {
+          if (ended || livenessInFlight || !device || ws.readyState !== WebSocket.OPEN) return;
+          livenessInFlight = true;
+          try {
+            const [live] = await rows<{
+              userActive: boolean;
+              sessionLive: boolean;
+              deviceLive: boolean;
+            }>(
+              db,
+              sessionProof
+                ? sql`select
+                    (u.status = 'active') as "userActive",
+                    exists(
+                      select 1 from sessions s
+                      where s.user_id = u.id
+                        and s.token_digest = ${sessionProof.tokenDigest}
+                        and s.channel = ${sessionProof.channel}
+                        and s.session_epoch = u.authz_revocation_epoch
+                        and s.expires_at > clock_timestamp()
+                        and s.absolute_expires_at > clock_timestamp()
+                    ) as "sessionLive",
+                    exists(
+                      select 1 from chat_device_keys d
+                      where d.instance_id = ${a.instance}
+                        and d.user_id = u.id
+                        and d.device_id = ${device}
+                        and d.revoked_at is null
+                    ) as "deviceLive"
+                  from users u
+                  where u.instance_id = ${a.instance} and u.id = ${a.user}`
+                : sql`select
+                    (u.status = 'active') as "userActive",
+                    true as "sessionLive",
+                    exists(
+                      select 1 from chat_device_keys d
+                      where d.instance_id = ${a.instance}
+                        and d.user_id = u.id
+                        and d.device_id = ${device}
+                        and d.revoked_at is null
+                    ) as "deviceLive"
+                  from users u
+                  where u.instance_id = ${a.instance} and u.id = ${a.user}`,
+            );
+            if (!live?.userActive || !live.sessionLive) throw new ChatStop("platform");
+            if (!live.deviceLive) throw new ChatStop("device");
+          } catch (err) {
+            if (err instanceof ChatStop) end(err.reason);
+            else end("platform");
+          } finally {
+            livenessInFlight = false;
+          }
+        };
+
+        userCounts.set(userKey, (userCounts.get(userKey) ?? 0) + 1);
         peers.set(ws, {
           actor: a,
+          userKey,
+          sessionProof,
           device: () => device,
+          cursor: () => cursor,
+          subscribed: () => !ended && Boolean(device) && ws.readyState === WebSocket.OPEN,
+          deliverBatch,
+          notifySenderKey,
           low,
-          poll,
+          checkLiveness,
           reject: (reason) => end(reason),
         });
-        const interval = setInterval(poll, 1000);
+
+        const livenessTimer = setInterval(() => {
+          void checkLiveness();
+        }, livenessIntervalMs);
+        livenessTimer.unref();
+
         const timeout = setTimeout(() => {
           if (!device) ws.terminate();
         }, 5000);
+
         ws.once("close", () => {
           ended = true;
           peers.delete(ws);
-          clearInterval(interval);
+          const count = userCounts.get(userKey) ?? 0;
+          if (count <= 1) userCounts.delete(userKey);
+          else userCounts.set(userKey, count - 1);
+          clearInterval(livenessTimer);
           clearTimeout(timeout);
         });
         ws.on("error", () => ws.terminate());
@@ -293,7 +597,7 @@ export function attachChat(
             if (a.bound !== sub.deviceId) throw new Error();
             device = sub.deviceId;
             cursor = sub.after;
-            void poll();
+            void syncInitial();
           } catch {
             ws.close(1008);
           }
@@ -303,8 +607,18 @@ export function attachChat(
       socket.destroy();
     }
   });
+
   const stop = () => {
-    void listener?.end().catch(() => {});
+    stopped = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    for (const handle of pendingFanouts.values()) clearTimeout(handle);
+    pendingFanouts.clear();
+    void activeListener?.end().catch(() => {});
+    activeListener = undefined;
+    clearInterval(fallbackTimer);
     clearInterval(timer);
     for (const client of wss.clients) client.terminate();
     wss.close();
