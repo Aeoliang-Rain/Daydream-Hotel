@@ -63,7 +63,7 @@ function internalOrigin(raw, key) {
   );
   return u;
 }
-const FORGE_HEADER_CLEARS = [
+const FORGE_CLEAR_DIRECTIVES = [
   'proxy_set_header X-WEBAUTH-USER "";',
   'proxy_set_header X-WEBAUTH-EMAIL "";',
   'proxy_set_header X-WEBAUTH-FULLNAME "";',
@@ -71,7 +71,9 @@ const FORGE_HEADER_CLEARS = [
   'proxy_set_header X-Forwarded-User "";',
   'proxy_set_header X-Forgejo-Login-Ticket "";',
   'proxy_set_header X-Catalog-Service "";',
-].join("\n        ");
+];
+const FORGE_HEADER_CLEARS = FORGE_CLEAR_DIRECTIVES.join("\n        ");
+const FORGE_HEADER_CLEARS_SERVER = FORGE_CLEAR_DIRECTIVES.join("\n    ");
 function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
   const joined = (lines) => lines.join("\n    ");
   if (!token) {
@@ -80,6 +82,7 @@ function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
       login: joined(["location = /_daydream/forgejo/login {", "    return 404;", "}"]),
     };
   }
+  const loginZone = singleOrigin ? "daydream_single_forge_login" : "daydream_forge_login";
   const clearLines = [
     '    proxy_set_header X-WEBAUTH-EMAIL "";',
     '    proxy_set_header X-WEBAUTH-FULLNAME "";',
@@ -114,7 +117,9 @@ function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
   const login = singleOrigin
     ? joined([
         "location = /_daydream/forgejo/login {",
+        `    limit_req zone=${loginZone} burst=15 nodelay;`,
         "    limit_except GET { deny all; }",
+        "    client_max_body_size 1k;",
         '    if ($daydream_backend = "") { return 404; }',
         '    if ($daydream_allowed_target != "git") { return 404; }',
         "    auth_request /_internal/forgejo/window-auth;",
@@ -141,7 +146,9 @@ function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
       ])
     : joined([
         "location = /_daydream/forgejo/login {",
+        `    limit_req zone=${loginZone} burst=15 nodelay;`,
         "    limit_except GET { deny all; }",
+        "    client_max_body_size 1k;",
         "    auth_request /_internal/forgejo/window-auth;",
         "    auth_request_set $forge_user $upstream_http_x_forgejo_user;",
         `    proxy_pass http://127.0.0.1:${gitPort}/user/login;`,
@@ -149,6 +156,7 @@ function forgeLocations({ token, apiPort, gitPort, singleOrigin }) {
         "    proxy_set_header Host $http_host;",
         "    proxy_set_header X-Real-IP $remote_addr;",
         "    proxy_set_header X-Forwarded-For $remote_addr;",
+        "    proxy_set_header X-Forwarded-Host $host;",
         "    proxy_set_header X-Forwarded-Proto https;",
         '    proxy_set_header Forwarded "";',
         '    proxy_set_header Via "";',
@@ -233,11 +241,15 @@ function checkForge(active, { token, singleOrigin, gitPort, apiPort }) {
       !internal.includes("auth_request"),
     "forge internal location",
   );
+  const loginZone = singleOrigin ? "daydream_single_forge_login" : "daydream_forge_login";
   check(
-    /limit_except GET \{ deny all; \}/.test(login) &&
+    login.includes(`limit_req zone=${loginZone} burst=15 nodelay;`) &&
+      /limit_except GET \{ deny all; \}/.test(login) &&
       !/limit_except\s+(?!GET\b)/.test(login) &&
       login.includes("auth_request /_internal/forgejo/window-auth;") &&
       login.includes("auth_request_set $forge_user $upstream_http_x_forgejo_user;") &&
+      login.includes("proxy_set_header X-Forwarded-Host $host;") &&
+      login.includes('proxy_set_header Via "";') &&
       login.includes("proxy_set_header X-WEBAUTH-USER $forge_user;") &&
       login.split("proxy_set_header X-WEBAUTH-USER").length === 2 &&
       login.includes('proxy_set_header Content-Length "";') &&
@@ -336,6 +348,7 @@ export function render(env, { testPort } = {}) {
   });
   const forgeFields = {
     FORGE_HEADER_CLEARS,
+    FORGE_HEADER_CLEARS_SERVER,
     FORGE_INTERNAL_LOCATION: forge.internal,
     FORGE_LOGIN_LOCATION: forge.login,
   };

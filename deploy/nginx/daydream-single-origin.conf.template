@@ -1,8 +1,27 @@
 log_format daydream_min '$remote_addr $request_method $status $body_bytes_sent';
+geo $daydream_internal_client {
+    default 0;
+    127.0.0.0/8 1;
+    ::1/128 1;
+    10.0.0.0/8 1;
+    172.16.0.0/12 1;
+    192.168.0.0/16 1;
+    fc00::/7 1;
+}
+map "$daydream_internal_client:$http_authorization" $daydream_single_auth_admin_key {
+    default "";
+    "~^1:(?:API-Key|Basic) [^ \t]+" $binary_remote_addr;
+}
+map "$daydream_internal_client:$http_authorization" $daydream_single_auth_admin_public_key {
+    default $binary_remote_addr;
+    "~^1:(?:API-Key|Basic) [^ \t]+" "";
+}
 limit_req_zone $binary_remote_addr zone=daydream_single_api:10m rate=60r/s;
 limit_req_zone $binary_remote_addr zone=daydream_single_auth:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=daydream_single_auth_static:10m rate=120r/s;
-limit_req_zone $binary_remote_addr zone=daydream_single_auth_admin:10m rate=240r/s;
+limit_req_zone $daydream_single_auth_admin_key zone=daydream_single_auth_admin:10m rate=240r/s;
+limit_req_zone $daydream_single_auth_admin_public_key zone=daydream_single_auth_admin_public:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=daydream_single_forge_login:10m rate=10r/s;
 limit_conn_zone $binary_remote_addr zone=daydream_single_conn:10m;
 map "$https:$ssl_server_name" $daydream_sni_ok {
     default "";
@@ -128,7 +147,7 @@ server {
     server_name @@HOST@@;
     access_log logs/daydream-access.log daydream_min;
     error_log logs/daydream-error.log crit;
-    client_max_body_size 64m;
+    client_max_body_size 1m;
     client_header_timeout 10s;
     client_body_timeout 15s;
     limit_req_status 429;
@@ -143,7 +162,7 @@ server {
     if ($daydream_effective_port != $daydream_allowed_port) { return 421; }
     proxy_http_version 1.1;
     proxy_read_timeout 90s;
-    proxy_request_buffering off;
+    proxy_request_buffering on;
     proxy_intercept_errors off;
     proxy_cache off;
     proxy_hide_header Cache-Control;
@@ -168,13 +187,7 @@ server {
     proxy_set_header X-Gateway-Route "";
     proxy_set_header X-Daydream-Route "";
     proxy_set_header Cookie $daydream_cookie;
-    proxy_set_header X-WEBAUTH-USER "";
-    proxy_set_header X-WEBAUTH-EMAIL "";
-    proxy_set_header X-WEBAUTH-FULLNAME "";
-    proxy_set_header X-Remote-User "";
-    proxy_set_header X-Forwarded-User "";
-    proxy_set_header X-Forgejo-Login-Ticket "";
-    proxy_set_header X-Catalog-Service "";
+    @@FORGE_HEADER_CLEARS_SERVER@@
     location ^~ /api/v1/internal/ { return 404; }
     location ^~ /internal/ { return 404; }
     @@FORGE_INTERNAL_LOCATION@@
@@ -210,6 +223,24 @@ server {
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
     }
+    location ^~ /api/actions/ {
+        limit_req zone=daydream_single_api burst=120 nodelay;
+        client_max_body_size 16M;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location ^~ /api/v1/repos/ {
+        limit_req zone=daydream_single_api burst=120 nodelay;
+        client_max_body_size 16M;
+        if ($daydream_allowed_target != "git") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location ^~ /api/v1/packages/ {
+        limit_req zone=daydream_single_api burst=120 nodelay;
+        client_max_body_size 16M;
+        if ($daydream_allowed_target != "git") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
     location ~ ^/api(?:/|$) {
         limit_req zone=daydream_single_api burst=120 nodelay;
         client_max_body_size 256k;
@@ -228,20 +259,55 @@ server {
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
     }
+    location ^~ /auth/v1/static/ {
+        limit_except GET HEAD { deny all; }
+        limit_req zone=daydream_single_auth_static burst=160 nodelay;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
     location ^~ /auth/v1/theme/ {
         limit_except GET HEAD { deny all; }
         limit_req zone=daydream_single_auth_static burst=160 nodelay;
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
     }
+    location = /auth/v1/.well-known/openid-configuration {
+        limit_except GET HEAD { deny all; }
+        limit_req zone=daydream_single_auth_static burst=160 nodelay;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location = /auth/v1/oidc/certs {
+        limit_except GET HEAD { deny all; }
+        limit_req zone=daydream_single_auth_static burst=160 nodelay;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location = /auth/v1/oidc/introspect {
+        limit_except POST { deny all; }
+        limit_req zone=daydream_single_auth_admin burst=480 nodelay;
+        limit_req zone=daydream_single_auth_admin_public burst=30 nodelay;
+        client_max_body_size 1m;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
     location = /auth/v1/sessions {
         limit_req zone=daydream_single_auth_admin burst=480 nodelay;
+        limit_req zone=daydream_single_auth_admin_public burst=30 nodelay;
         client_max_body_size 1m;
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
     }
     location ^~ /auth/v1/sessions/ {
         limit_req zone=daydream_single_auth_admin burst=480 nodelay;
+        limit_req zone=daydream_single_auth_admin_public burst=30 nodelay;
+        client_max_body_size 1m;
+        if ($daydream_backend = "") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
+    location = /auth/v1/users {
+        limit_req zone=daydream_single_auth_admin burst=480 nodelay;
+        limit_req zone=daydream_single_auth_admin_public burst=30 nodelay;
         client_max_body_size 1m;
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
@@ -265,34 +331,21 @@ server {
         proxy_pass $daydream_backend$request_uri;
         location ~ ^/auth/v1/users/(?!register$|request_reset$)[A-Za-z0-9_-]+$ {
             limit_req zone=daydream_single_auth_admin burst=480 nodelay;
+            limit_req zone=daydream_single_auth_admin_public burst=30 nodelay;
             client_max_body_size 1m;
             if ($daydream_backend = "") { return 404; }
             proxy_pass $daydream_backend$request_uri;
         }
     }
+    location ~ ^/[^/]+/[^/]+\.git/(?:git-receive-pack|git-upload-pack)$ {
+        limit_req zone=daydream_single_api burst=120 nodelay;
+        client_max_body_size 16M;
+        if ($daydream_allowed_target != "git") { return 404; }
+        proxy_pass $daydream_backend$request_uri;
+    }
     location / {
         limit_req zone=daydream_single_api burst=120 nodelay;
         if ($daydream_backend = "") { return 404; }
         proxy_pass $daydream_backend$request_uri;
-        proxy_set_header Host $daydream_host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Forwarded "";
-        proxy_set_header Via "";
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header X-Internal-Proxy-Secret $daydream_internal_secret;
-        proxy_set_header X-Gateway-Route "";
-        proxy_set_header X-Daydream-Route "";
-        proxy_set_header Cookie $daydream_cookie;
-        proxy_set_header X-WEBAUTH-USER "";
-        proxy_set_header X-WEBAUTH-EMAIL "";
-        proxy_set_header X-WEBAUTH-FULLNAME "";
-        proxy_set_header X-Remote-User "";
-        proxy_set_header X-Forwarded-User "";
-        proxy_set_header X-Forgejo-Login-Ticket "";
-        proxy_set_header X-Catalog-Service "";
     }
 }

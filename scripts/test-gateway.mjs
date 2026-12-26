@@ -6,6 +6,7 @@ import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guard } from "../deploy/rauthy/password-guard.mjs";
 import { render, verifySite } from "./render-nginx-conf.mjs";
 import { listenProbe } from "./test-ports.mjs";
 
@@ -19,7 +20,21 @@ async function listen(log, offset) {
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    log.push({ body, headers: req.headers, url: req.url });
+    log.push({ body, headers: req.headers, method: req.method, url: req.url });
+    if (req.url === "/internal/forgejo/window-auth") {
+      if (
+        req.method === "POST" &&
+        req.headers["x-catalog-service"] === env.FORGE_CATALOG_TOKEN &&
+        req.headers["x-forgejo-login-ticket"] === "valid-ticket"
+      ) {
+        res.writeHead(200, { "x-forgejo-user": "alice" });
+        res.end();
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
 
     res.writeHead(403, {
       "content-type": "application/json",
@@ -34,8 +49,37 @@ async function upstream(log) {
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    log.push({ body, headers: req.headers, url: req.url });
-    if (req.url === "/api/v1/port-probe") {
+    log.push({
+      bodyLength: body.length,
+      body: body.length <= 4096 ? body : "",
+      headers: req.headers,
+      method: req.method,
+      url: req.url,
+    });
+    if (req.url === "/internal/forgejo/window-auth") {
+      if (
+        req.method === "POST" &&
+        req.headers["x-catalog-service"] === env.FORGE_CATALOG_TOKEN &&
+        req.headers["x-forgejo-login-ticket"] === "valid-ticket"
+      ) {
+        res.writeHead(200, { "x-forgejo-user": "alice" });
+        res.end();
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.url === "/user/login") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ user: req.headers["x-webauth-user"] ?? "" }));
+      return;
+    }
+    if (
+      req.url === "/api/v1/port-probe" ||
+      req.url === "/api/v1/repos/alice/demo/contents" ||
+      req.url === "/alice/app.git/git-receive-pack"
+    ) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"ok":true}');
       return;
@@ -52,9 +96,35 @@ async function upstream(log) {
       res.end("<html>rauthy</html>");
       return;
     }
-    if (req.url === "/auth/v1/static/spow-worker.js") {
+    if (
+      req.url === "/auth/v1/static/spow-worker.js" ||
+      req.url?.startsWith("/auth/v1/static/probe-")
+    ) {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
       res.end("// worker");
+      return;
+    }
+    if (
+      req.url === "/auth/v1/.well-known/openid-configuration" ||
+      req.url?.startsWith("/auth/v1/.well-known/openid-configuration?") ||
+      req.url === "/.well-known/openid-configuration" ||
+      req.url?.startsWith("/.well-known/openid-configuration?")
+    ) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end('{"issuer":"https://auth.unit.invalid/auth/v1/"}');
+      return;
+    }
+    if (req.url === "/auth/v1/oidc/certs" || req.url?.startsWith("/auth/v1/oidc/certs?")) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end('{"keys":[]}');
+      return;
+    }
+    if (
+      req.url === "/auth/v1/oidc/introspect" ||
+      req.url?.startsWith("/auth/v1/oidc/introspect?")
+    ) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end('{"active":true}');
       return;
     }
     if (
@@ -66,7 +136,11 @@ async function upstream(log) {
       res.end("[]");
       return;
     }
-    if (req.url?.startsWith("/auth/v1/users/")) {
+    if (
+      req.url === "/auth/v1/users" ||
+      req.url?.startsWith("/auth/v1/users?") ||
+      req.url?.startsWith("/auth/v1/users/")
+    ) {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end("{}");
       return;
@@ -428,6 +502,17 @@ ${site}
         200,
       );
       assert.equal(gwAuthLog.at(-1).headers.host, "auth.unit.invalid:443");
+      // Auth vhost clears Via/Forwarded and overwrites X-Forwarded-Host with $host.
+      const authHeaderProbe = await sendTo(mappedPort, "/auth/v1/oidc/certs", {
+        host: "auth.unit.invalid",
+        via: marker,
+        forwarded: marker,
+        "x-forwarded-host": "evil.invalid",
+      });
+      assert.equal(authHeaderProbe.status, 200);
+      assert.equal(gwAuthLog.at(-1).headers.via, undefined);
+      assert.equal(gwAuthLog.at(-1).headers.forwarded, undefined);
+      assert.equal(gwAuthLog.at(-1).headers["x-forwarded-host"], "auth.unit.invalid");
       // Rauthy auth vhost must preserve upstream CSP, never inject default-src 'self' fallback on
       // JS/WASM/worker responses, and emit a single strict-origin-when-cross-origin Referrer-Policy.
       const authHtml = await sendTo(mappedPort, "/auth/v1/oidc/authorize?probe=csp", {
@@ -451,22 +536,34 @@ ${site}
       assert.equal(authWorker.status, 200);
       assert.equal(authWorker.headers["content-security-policy"], undefined);
       assert.equal(authWorker.headers["referrer-policy"], "strict-origin-when-cross-origin");
-      // Rauthy cold load bursts 39+ static assets across /_app/, /assets/, /theme/ (must not 429).
-      const staticBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) => {
-          const p =
-            i % 3 === 0
-              ? `/auth/v1/_app/immutable/chunks/chunk-${i}.js`
-              : i % 3 === 1
-                ? `/auth/v1/assets/miantsuki/gate/identity-${i}.mjs`
-                : `/auth/v1/theme/rauthy-${i}.css`;
-          return sendTo(mappedPort, p, { host: "auth.unit.invalid" });
-        }),
-      );
+      // Rauthy cold load bursts static assets + OIDC discovery/JWKS across /_app/, /assets/,
+      // /static/, /theme/, /.well-known/openid-configuration, /auth/v1/oidc/certs (must not 429).
+      const staticPaths = [
+        (i) => `/auth/v1/_app/immutable/chunks/chunk-${i}.js`,
+        (i) => `/auth/v1/assets/miantsuki/gate/identity-${i}.mjs`,
+        (i) => `/auth/v1/static/probe-${i}.js`,
+        (i) => `/auth/v1/theme/rauthy-${i}.css`,
+        (i) => `/auth/v1/.well-known/openid-configuration?i=${i}`,
+        (i) => `/.well-known/openid-configuration?i=${i}`,
+        (i) => `/auth/v1/oidc/certs?i=${i}`,
+      ];
+      const staticBurst = [];
+      for (let wave = 0; wave < 2; wave++) {
+        staticBurst.push(
+          ...(await Promise.all(
+            Array.from({ length: 35 }, (_, j) => {
+              const i = wave * 35 + j;
+              return sendTo(mappedPort, staticPaths[i % staticPaths.length](i), {
+                host: "auth.unit.invalid",
+              });
+            }),
+          )),
+        );
+      }
       assert.equal(
         staticBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on auth static burst, got ${staticBurst.map((r) => r.status).join(",")}`,
+        70,
+        `expected 70x 200 on auth static/metadata burst, got ${staticBurst.map((r) => r.status).join(",")}`,
       );
       for (const r of staticBurst) {
         assert.equal(r.headers["content-security-policy"], undefined);
@@ -474,27 +571,38 @@ ${site}
         assert.equal(r.headers["x-frame-options"], "DENY");
         assert.equal(r.headers["x-content-type-options"], "nosniff");
       }
-      // Non-GET/HEAD writes to static asset routes are denied.
-      assert.equal(
-        (
-          await sendTo(
-            mappedPort,
-            "/auth/v1/_app/immutable/chunks/test.js",
-            { host: "auth.unit.invalid" },
-            "POST",
-            "",
-          )
-        ).status,
-        403,
-      );
-      // Admin session pagination/revocation + single-segment user lookups (/auth/v1/sessions*,
-      // /auth/v1/users/{sub}) must sustain 300 mixed requests in rapid waves without tripping 429.
+      // Non-GET/HEAD writes to static/discovery/JWKS routes are denied; GET to introspect is denied.
+      for (const [denyMethod, denyPath] of [
+        ["POST", "/auth/v1/_app/immutable/chunks/test.js"],
+        ["POST", "/auth/v1/static/spow-worker.js"],
+        ["POST", "/auth/v1/.well-known/openid-configuration"],
+        ["POST", "/.well-known/openid-configuration"],
+        ["POST", "/auth/v1/oidc/certs"],
+        ["GET", "/auth/v1/oidc/introspect"],
+      ]) {
+        assert.equal(
+          (
+            await sendTo(
+              mappedPort,
+              denyPath,
+              { host: "auth.unit.invalid" },
+              denyMethod,
+              denyMethod === "POST" ? "" : undefined,
+            )
+          ).status,
+          403,
+          `${denyMethod} ${denyPath}`,
+        );
+      }
+      // Admin session pagination/revocation, user creation (POST /auth/v1/users), single-segment
+      // user lookups (/auth/v1/users/{sub}), and OIDC introspection (POST /auth/v1/oidc/introspect)
+      // sustain 300 mixed authenticated internal requests without tripping 429.
       const adminBurst = [];
       for (let wave = 0; wave < 10; wave++) {
         const batch = await Promise.all(
           Array.from({ length: 30 }, (_, j) => {
             const idx = wave * 30 + j;
-            if (idx % 5 === 0) {
+            if (idx % 6 === 0) {
               return sendTo(
                 mappedPort,
                 `/auth/v1/sessions/user-sub-${idx}`,
@@ -502,7 +610,7 @@ ${site}
                 "DELETE",
               );
             }
-            if (idx % 5 === 1 || idx % 5 === 2) {
+            if (idx % 6 === 1 || idx % 6 === 2) {
               return sendTo(
                 mappedPort,
                 "/auth/v1/users/user-123",
@@ -511,8 +619,34 @@ ${site}
                   authorization: "API-Key test-token",
                   "content-type": "application/json",
                 },
-                idx % 5 === 2 ? "PUT" : "GET",
-                idx % 5 === 2 ? '{"enabled":false}' : undefined,
+                idx % 6 === 2 ? "PUT" : "GET",
+                idx % 6 === 2 ? '{"enabled":false}' : undefined,
+              );
+            }
+            if (idx % 6 === 3) {
+              return sendTo(
+                mappedPort,
+                `/auth/v1/users?i=${idx}`,
+                {
+                  host: "auth.unit.invalid",
+                  authorization: "API-Key test-token",
+                  "content-type": "application/json",
+                },
+                "POST",
+                '{"email":"u@example.test"}',
+              );
+            }
+            if (idx % 6 === 4) {
+              return sendTo(
+                mappedPort,
+                `/auth/v1/oidc/introspect?i=${idx}`,
+                {
+                  host: "auth.unit.invalid",
+                  authorization: "Basic ZGF5ZHJlYW0td2ViOnNlY3JldA==",
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                "POST",
+                "token=abc",
               );
             }
             return sendTo(
@@ -539,6 +673,65 @@ ${site}
         assert.equal(r.headers["x-frame-options"], "DENY");
         assert.equal(r.headers["x-content-type-options"], "nosniff");
       }
+      // Unauthenticated bursts to admin/introspect endpoints fall back to strict 10r/s burst=30 -> 429.
+      const unauthAdminBurst = [];
+      for (let wave = 0; wave < 2; wave++) {
+        unauthAdminBurst.push(
+          ...(await Promise.all(
+            Array.from({ length: 20 }, (_, j) => {
+              const i = wave * 20 + j;
+              return sendTo(
+                mappedPort,
+                `/auth/v1/users?unauth=${i}`,
+                { host: "auth.unit.invalid", "content-type": "application/json" },
+                "POST",
+                "{}",
+              );
+            }),
+          )),
+        );
+      }
+      assert(
+        unauthAdminBurst.every((r) => r.status === 200 || r.status === 429),
+        `unexpected status on unauthenticated POST /auth/v1/users: ${unauthAdminBurst.map((r) => r.status).join(",")}`,
+      );
+      assert(
+        unauthAdminBurst.some((r) => r.status === 429),
+        `expected 429 on unauthenticated POST /auth/v1/users, got ${unauthAdminBurst.map((r) => r.status).join(",")}`,
+      );
+      // Authenticated internal POST /auth/v1/users and introspect still succeed after unauth bucket trips.
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/auth/v1/users",
+            {
+              host: "auth.unit.invalid",
+              authorization: "API-Key test-token",
+              "content-type": "application/json",
+            },
+            "POST",
+            "{}",
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/auth/v1/oidc/introspect",
+            {
+              host: "auth.unit.invalid",
+              authorization: "Basic ZGF5ZHJlYW0td2ViOnNlY3JldA==",
+              "content-type": "application/x-www-form-urlencoded",
+            },
+            "POST",
+            "token=abc",
+          )
+        ).status,
+        200,
+      );
       // Public self-registration, reset request, two-segment user sub-routes, and OIDC auth
       // must all remain on strict brute-force burst=30 protection -> >31 triggers 429.
       for (const sensitive of [
@@ -599,13 +792,110 @@ ${site}
       assert.equal(gwGitLog.at(-1).headers.host, "git.unit.invalid:9443");
       const gitProbe = await sendTo(mappedPort, "/api/v1/port-probe", {
         host: "git.unit.invalid:9443",
+        via: marker,
+        forwarded: marker,
+        "x-forwarded-host": "evil.invalid",
       });
       assert.equal(gitProbe.status, 200);
+      assert.equal(gwGitLog.at(-1).headers.via, undefined);
+      assert.equal(gwGitLog.at(-1).headers.forwarded, undefined);
+      assert.equal(gwGitLog.at(-1).headers["x-forwarded-host"], "git.unit.invalid");
       assert.equal(
         gitProbe.headers["content-security-policy"],
         "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
       );
       assert.equal(gitProbe.headers["referrer-policy"], "no-referrer");
+      // Git server allows up to 16 MiB Smart HTTP push bodies and rejects 16 MiB + 1 with 413.
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/alice/app.git/git-receive-pack",
+            { host: "git.unit.invalid:9443" },
+            "POST",
+            Buffer.alloc(2 * 1048576),
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/alice/app.git/git-receive-pack",
+            { host: "git.unit.invalid:9443" },
+            "POST",
+            Buffer.alloc(16 * 1048576 + 1),
+          )
+        ).status,
+        413,
+      );
+      // Three-origin /_daydream/forgejo/login clears Via/X-Forwarded-Host, injects X-WEBAUTH-USER,
+      // denies non-GET, and rate-limits bursts with 429 BEFORE invoking /_internal/forgejo/window-auth.
+      assert.equal(
+        (
+          await sendTo(
+            mappedPort,
+            "/_daydream/forgejo/login",
+            { host: "git.unit.invalid:9443" },
+            "POST",
+            "",
+          )
+        ).status,
+        403,
+      );
+      const authBeforeForgeLogin = platform.filter(
+        (e) => e.url === "/internal/forgejo/window-auth",
+      ).length;
+      const forgeLoginOk = await sendTo(mappedPort, "/_daydream/forgejo/login", {
+        host: "git.unit.invalid:9443",
+        via: marker,
+        forwarded: marker,
+        "x-forwarded-host": "evil.invalid",
+        "x-webauth-user": "spoofed",
+        "x-forgejo-login-ticket": "valid-ticket",
+      });
+      assert.equal(forgeLoginOk.status, 200);
+      assert.deepEqual(JSON.parse(forgeLoginOk.body), { user: "alice" });
+      assert.equal(
+        platform.filter((e) => e.url === "/internal/forgejo/window-auth").length,
+        authBeforeForgeLogin + 1,
+      );
+      const forgeInternalReq = platform.at(-1).headers;
+      assert.equal(forgeInternalReq.via, undefined);
+      assert.equal(forgeInternalReq.forwarded, undefined);
+      assert.equal(forgeInternalReq["x-forwarded-host"], "git.unit.invalid");
+      assert.equal(forgeInternalReq["x-webauth-user"], undefined);
+      const forgeLoginUpstream = gwGitLog.at(-1).headers;
+      assert.equal(forgeLoginUpstream.via, undefined);
+      assert.equal(forgeLoginUpstream.forwarded, undefined);
+      assert.equal(forgeLoginUpstream["x-forwarded-host"], "git.unit.invalid");
+      assert.equal(forgeLoginUpstream["x-webauth-user"], "alice");
+      assert.equal(forgeLoginUpstream["x-forgejo-login-ticket"], undefined);
+      assert.equal(forgeLoginUpstream["x-catalog-service"], undefined);
+      const authBeforeForgeBurst = platform.filter(
+        (e) => e.url === "/internal/forgejo/window-auth",
+      ).length;
+      const forgeLoginBurst = await Promise.all(
+        Array.from({ length: 24 }, (_, i) =>
+          sendTo(mappedPort, `/_daydream/forgejo/login?i=${i}`, {
+            host: "git.unit.invalid:9443",
+            "x-forgejo-login-ticket": "invalid-ticket",
+          }),
+        ),
+      );
+      const forge429Count = forgeLoginBurst.filter((r) => r.status === 429).length;
+      const forgePassedCount = forgeLoginBurst.filter((r) => r.status === 401).length;
+      assert(
+        forge429Count > 0,
+        `expected 429 on /_daydream/forgejo/login burst, got ${forgeLoginBurst.map((r) => r.status).join(",")}`,
+      );
+      assert.equal(forge429Count + forgePassedCount, 24);
+      assert.equal(
+        platform.filter((e) => e.url === "/internal/forgejo/window-auth").length -
+          authBeforeForgeBurst,
+        forgePassedCount,
+      );
       for (const rejected of [
         "git.unit.invalid",
         "git.unit.invalid:80",
@@ -773,6 +1063,9 @@ ${singleSite}
       "x-daydream-client": "native-rust/2",
       "x-internal-proxy-secret": internal,
       "x-forwarded-for": "bad",
+      "x-forwarded-host": "evil.invalid",
+      forwarded: marker,
+      via: marker,
       cookie: rauthyCookies,
     });
     assert.equal(authResponse.status, 403);
@@ -781,6 +1074,8 @@ ${singleSite}
     assert.equal(authLog.at(-1).url, "/api/v1/health");
     assert.equal(h.host, `${local}:${singlePort}`);
     assert.equal(h["x-forwarded-for"], local);
+    assert.equal(h["x-forwarded-host"], local);
+    assert(!("forwarded" in h) && !("via" in h));
     assert.equal(h.cookie, rauthyCookies);
     assert.equal(h["x-daydream-client"], "native-rust/2");
     assert(!("x-gateway-route" in h));
@@ -918,6 +1213,9 @@ ${singleSite}
       "x-gateway-route": "git",
       "x-internal-proxy-secret": internal,
       "x-forwarded-for": "bad",
+      "x-forwarded-host": "evil.invalid",
+      forwarded: marker,
+      via: marker,
       cookie: gitCookies,
     });
     assert.equal(gitResponse.status, 403);
@@ -927,6 +1225,8 @@ ${singleSite}
     assert.equal(h.cookie, gitCookies);
     assert.equal(h.host, `${local}:${singlePort}`);
     assert.equal(h["x-forwarded-for"], local);
+    assert.equal(h["x-forwarded-host"], local);
+    assert(!("forwarded" in h) && !("via" in h));
     assert(!("x-gateway-route" in h));
     assert(!("x-internal-proxy-secret" in h));
 
@@ -1181,53 +1481,79 @@ ${singleSite}
     verifySite(mappedSingleSite, mappedSingleEnv, mappedSingleOptions);
     assert.match(mappedSingleSite, /set \$daydream_allowed_port 8443;/);
     await withLiveNginx(mappedSingleSite, mappedSinglePort, async () => {
-      // Single-origin auth static burst (45 concurrent) must succeed with 200 and no CSP fallback.
-      const singleStaticBurst = await Promise.all(
-        Array.from({ length: 45 }, (_, i) => {
-          const p =
-            i % 3 === 0
-              ? `/auth/v1/_app/immutable/chunks/s-${i}.js`
-              : i % 3 === 1
-                ? `/auth/v1/assets/miantsuki/gate/s-${i}.mjs`
-                : `/auth/v1/theme/s-${i}.css`;
-          return sendTo(mappedSinglePort, p, {
-            host: "hotel.example.test:8443",
-            "x-gateway-route": "auth",
-          });
-        }),
-      );
+      // Single-origin auth static + OIDC discovery/JWKS burst (60 concurrent) must succeed with 200.
+      const singleStaticPaths = [
+        (i) => `/auth/v1/_app/immutable/chunks/s-${i}.js`,
+        (i) => `/auth/v1/assets/miantsuki/gate/s-${i}.mjs`,
+        (i) => `/auth/v1/static/probe-${i}.js`,
+        (i) => `/auth/v1/theme/s-${i}.css`,
+        (i) => `/auth/v1/.well-known/openid-configuration?i=${i}`,
+        (i) => `/auth/v1/oidc/certs?i=${i}`,
+      ];
+      const singleStaticBurst = [];
+      for (let wave = 0; wave < 2; wave++) {
+        singleStaticBurst.push(
+          ...(await Promise.all(
+            Array.from({ length: 30 }, (_, j) => {
+              const i = wave * 30 + j;
+              return sendTo(mappedSinglePort, singleStaticPaths[i % singleStaticPaths.length](i), {
+                host: "hotel.example.test:8443",
+                "x-gateway-route": "auth",
+              });
+            }),
+          )),
+        );
+      }
       assert.equal(
         singleStaticBurst.filter((r) => r.status === 200).length,
-        45,
-        `expected 45x 200 on single-origin auth static burst, got ${singleStaticBurst.map((r) => r.status).join(",")}`,
+        60,
+        `expected 60x 200 on single-origin auth static/metadata burst, got ${singleStaticBurst.map((r) => r.status).join(",")}`,
       );
-      assert.equal(
-        (
-          await sendTo(
-            mappedSinglePort,
-            "/auth/v1/assets/miantsuki/gate/test.mjs",
-            { host: "hotel.example.test:8443", "x-gateway-route": "auth" },
-            "POST",
-            "",
-          )
-        ).status,
-        403,
-      );
-      // Single-origin nested /auth/v1/users/{sub} route enforces x-gateway-route=auth.
-      assert.equal(
-        (
-          await sendTo(mappedSinglePort, "/auth/v1/users/user-123", {
-            host: "hotel.example.test:8443",
-          })
-        ).status,
-        404,
-      );
+      for (const [denyMethod, denyPath] of [
+        ["POST", "/auth/v1/assets/miantsuki/gate/test.mjs"],
+        ["POST", "/auth/v1/static/spow-worker.js"],
+        ["POST", "/auth/v1/.well-known/openid-configuration"],
+        ["POST", "/auth/v1/oidc/certs"],
+        ["GET", "/auth/v1/oidc/introspect"],
+      ]) {
+        assert.equal(
+          (
+            await sendTo(
+              mappedSinglePort,
+              denyPath,
+              { host: "hotel.example.test:8443", "x-gateway-route": "auth" },
+              denyMethod,
+              denyMethod === "POST" ? "" : undefined,
+            )
+          ).status,
+          403,
+          `single-origin ${denyMethod} ${denyPath}`,
+        );
+      }
+      // Single-origin nested /auth/v1/users/{sub}, /auth/v1/users, and /auth/v1/oidc/introspect
+      // enforce x-gateway-route=auth.
+      for (const gatedPath of [
+        "/auth/v1/users/user-123",
+        "/auth/v1/users",
+        "/auth/v1/oidc/certs",
+        "/auth/v1/.well-known/openid-configuration",
+      ]) {
+        assert.equal(
+          (
+            await sendTo(mappedSinglePort, gatedPath, {
+              host: "hotel.example.test:8443",
+            })
+          ).status,
+          404,
+          `expected 404 without x-gateway-route on ${gatedPath}`,
+        );
+      }
       const singleAdminBurst = [];
       for (let wave = 0; wave < 10; wave++) {
         const batch = await Promise.all(
           Array.from({ length: 30 }, (_, j) => {
             const idx = wave * 30 + j;
-            if (idx % 5 === 0) {
+            if (idx % 6 === 0) {
               return sendTo(
                 mappedSinglePort,
                 `/auth/v1/sessions/user-sub-${idx}`,
@@ -1239,7 +1565,7 @@ ${singleSite}
                 "DELETE",
               );
             }
-            if (idx % 5 === 1 || idx % 5 === 2) {
+            if (idx % 6 === 1 || idx % 6 === 2) {
               return sendTo(
                 mappedSinglePort,
                 "/auth/v1/users/user-123",
@@ -1249,8 +1575,36 @@ ${singleSite}
                   authorization: "API-Key test-token",
                   "content-type": "application/json",
                 },
-                idx % 5 === 2 ? "PUT" : "GET",
-                idx % 5 === 2 ? '{"enabled":false}' : undefined,
+                idx % 6 === 2 ? "PUT" : "GET",
+                idx % 6 === 2 ? '{"enabled":false}' : undefined,
+              );
+            }
+            if (idx % 6 === 3) {
+              return sendTo(
+                mappedSinglePort,
+                `/auth/v1/users?i=${idx}`,
+                {
+                  host: "hotel.example.test:8443",
+                  "x-gateway-route": "auth",
+                  authorization: "API-Key test-token",
+                  "content-type": "application/json",
+                },
+                "POST",
+                '{"email":"u@example.test"}',
+              );
+            }
+            if (idx % 6 === 4) {
+              return sendTo(
+                mappedSinglePort,
+                `/auth/v1/oidc/introspect?i=${idx}`,
+                {
+                  host: "hotel.example.test:8443",
+                  "x-gateway-route": "auth",
+                  authorization: "Basic ZGF5ZHJlYW0td2ViOnNlY3JldA==",
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                "POST",
+                "token=abc",
               );
             }
             return sendTo(
@@ -1279,6 +1633,32 @@ ${singleSite}
         assert.equal(r.headers["content-security-policy"], undefined);
         assert.equal(r.headers["referrer-policy"], "strict-origin-when-cross-origin");
       }
+      // Unauthenticated bursts on single-origin admin routes trip strict 429 fallback.
+      const singleUnauthAdmin = [];
+      for (let wave = 0; wave < 2; wave++) {
+        singleUnauthAdmin.push(
+          ...(await Promise.all(
+            Array.from({ length: 20 }, (_, j) => {
+              const i = wave * 20 + j;
+              return sendTo(
+                mappedSinglePort,
+                `/auth/v1/oidc/introspect?unauth=${i}`,
+                {
+                  host: "hotel.example.test:8443",
+                  "x-gateway-route": "auth",
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                "POST",
+                "token=abc",
+              );
+            }),
+          )),
+        );
+      }
+      assert(
+        singleUnauthAdmin.some((r) => r.status === 429),
+        `expected 429 on unauthenticated single-origin introspect, got ${singleUnauthAdmin.map((r) => r.status).join(",")}`,
+      );
       for (const sensitive of [
         { path: "/auth/v1/users/register", method: "POST", body: "{}" },
         { path: "/auth/v1/users/request_reset", method: "POST", body: "{}" },
@@ -1320,6 +1700,170 @@ ${singleSite}
           })
         ).status,
         200,
+      );
+      // Single-origin body limits: Forgejo /api/v1/repos/... and Git Smart HTTP allow >256KB up to 16M;
+      // Platform /api/ stays 256k; location / is capped at 1m (no 64m exposure).
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/api/v1/repos/alice/demo/contents",
+            { host: "hotel.example.test:8443", "x-gateway-route": "git" },
+            "POST",
+            Buffer.alloc(512 * 1024),
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/api/v1/repos/alice/demo/contents",
+            { host: "hotel.example.test:8443", "x-gateway-route": "git" },
+            "POST",
+            Buffer.alloc(16 * 1048576 + 1),
+          )
+        ).status,
+        413,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/api/v1/repos/alice/demo/contents",
+            { host: "hotel.example.test:8443", "x-gateway-route": "platform" },
+            "POST",
+            Buffer.alloc(1024),
+          )
+        ).status,
+        404,
+      );
+      const platformPost = await sendTo(
+        mappedSinglePort,
+        "/api/v1/port-probe",
+        {
+          host: "hotel.example.test:8443",
+          "x-gateway-route": "platform",
+          "content-type": "application/json",
+        },
+        "POST",
+        '{"probe":"ok"}',
+      );
+      assert.equal(platformPost.status, 200);
+      assert.equal(platformLog.at(-1).body, '{"probe":"ok"}');
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/api/v1/port-probe",
+            { host: "hotel.example.test:8443", "x-gateway-route": "platform" },
+            "POST",
+            Buffer.alloc(256 * 1024 + 1),
+          )
+        ).status,
+        413,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/alice/app.git/git-receive-pack",
+            { host: "hotel.example.test:8443", "x-gateway-route": "git" },
+            "POST",
+            Buffer.alloc(2 * 1048576),
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/alice/app.git/git-receive-pack",
+            { host: "hotel.example.test:8443", "x-gateway-route": "git" },
+            "POST",
+            Buffer.alloc(16 * 1048576 + 1),
+          )
+        ).status,
+        413,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/alice/app.git/git-receive-pack",
+            { host: "hotel.example.test:8443", "x-gateway-route": "platform" },
+            "POST",
+            Buffer.alloc(1024),
+          )
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/some-page",
+            { host: "hotel.example.test:8443", "x-gateway-route": "platform" },
+            "POST",
+            Buffer.alloc(1048576 + 1),
+          )
+        ).status,
+        413,
+      );
+      assert.equal(
+        (
+          await sendTo(
+            mappedSinglePort,
+            "/api/actions/runner/upload",
+            { host: "hotel.example.test:8443" },
+            "POST",
+            Buffer.alloc(512 * 1024),
+          )
+        ).status,
+        403,
+      );
+      // Single-origin /_daydream/forgejo/login clears Via/X-Forwarded-Host, injects X-WEBAUTH-USER,
+      // and rate-limits bursts with 429 BEFORE invoking /_internal/forgejo/window-auth.
+      const singleForgeLoginOk = await sendTo(mappedSinglePort, "/_daydream/forgejo/login", {
+        host: "hotel.example.test:8443",
+        "x-gateway-route": "git",
+        via: marker,
+        forwarded: marker,
+        "x-forwarded-host": "evil.invalid",
+        "x-webauth-user": "spoofed",
+        "x-forgejo-login-ticket": "valid-ticket",
+      });
+      assert.equal(singleForgeLoginOk.status, 200);
+      assert.deepEqual(JSON.parse(singleForgeLoginOk.body), { user: "alice" });
+      assert.equal(gitLog.at(-1).headers.via, undefined);
+      assert.equal(gitLog.at(-1).headers.forwarded, undefined);
+      assert.equal(gitLog.at(-1).headers["x-forwarded-host"], "hotel.example.test");
+      assert.equal(gitLog.at(-1).headers["x-webauth-user"], "alice");
+      const singleAuthBeforeBurst = platformLog.filter(
+        (e) => e.url === "/internal/forgejo/window-auth",
+      ).length;
+      const singleForgeBurst = await Promise.all(
+        Array.from({ length: 24 }, (_, i) =>
+          sendTo(mappedSinglePort, `/_daydream/forgejo/login?i=${i}`, {
+            host: "hotel.example.test:8443",
+            "x-gateway-route": "git",
+            "x-forgejo-login-ticket": "invalid-ticket",
+          }),
+        ),
+      );
+      const singleForge429 = singleForgeBurst.filter((r) => r.status === 429).length;
+      const singleForgePassed = singleForgeBurst.filter((r) => r.status === 401).length;
+      assert(
+        singleForge429 > 0,
+        `expected 429 on single-origin /_daydream/forgejo/login burst, got ${singleForgeBurst.map((r) => r.status).join(",")}`,
+      );
+      assert.equal(singleForge429 + singleForgePassed, 24);
+      assert.equal(
+        platformLog.filter((e) => e.url === "/internal/forgejo/window-auth").length -
+          singleAuthBeforeBurst,
+        singleForgePassed,
       );
       assert.equal(
         (
@@ -1437,6 +1981,71 @@ ${singleSite}
     authServer?.close();
     gitServer?.close();
     rmSync(singleWork, { recursive: true, force: true });
+  }
+
+  // Verify password-guard.mjs keep-alive reuse, cached static GET/HEAD, and >2 MiB HTML single-502 guard.
+  let guardUpstream;
+  let guardServer;
+  try {
+    const upstreamSockets = new Set();
+    guardUpstream = createServer((req, res) => {
+      upstreamSockets.add(req.socket);
+      if (req.url === "/auth/v1/huge") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        const chunk = Buffer.alloc(600 * 1024, "a");
+        for (let i = 0; i < 5; i++) res.write(chunk);
+        res.end();
+        return;
+      }
+      if (req.url === "/auth/v1/slow") {
+        // Intentionally never respond so password-guard upstream timeout fires 504.
+        return;
+      }
+      if (req.url === "/auth/v1/ping") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    guardUpstream.listen(0, local);
+    await once(guardUpstream, "listening");
+    const guardTarget = `http://127.0.0.1:${guardUpstream.address().port}`;
+    guardServer = guard(guardTarget, { timeoutMs: 200 });
+    guardServer.listen(0, local);
+    await once(guardServer, "listening");
+    const guardPort = guardServer.address().port;
+    const assetGet = await sendTo(guardPort, "/auth/v1/assets/miantsuki/entry.css", {});
+    assert.equal(assetGet.status, 200);
+    assert(assetGet.body.length > 0);
+    assert.equal(Number(assetGet.headers["content-length"]), Buffer.byteLength(assetGet.body));
+    const assetHead = await sendTo(guardPort, "/auth/v1/assets/miantsuki/entry.css", {}, "HEAD");
+    assert.equal(assetHead.status, 200);
+    assert.equal(assetHead.body, "");
+    for (let i = 0; i < 5; i++) {
+      const ping = await sendTo(guardPort, "/auth/v1/ping", {});
+      assert.equal(ping.status, 200);
+    }
+    assert.equal(
+      upstreamSockets.size,
+      1,
+      `expected keep-alive socket reuse (1), observed ${upstreamSockets.size}`,
+    );
+    const huge = await sendTo(guardPort, "/auth/v1/huge", { accept: "text/html" });
+    assert.equal(huge.status, 502);
+    const slow = await sendTo(guardPort, "/auth/v1/slow", {});
+    assert.equal(slow.status, 504);
+    // Process stays alive and serves subsequent requests cleanly after >2 MiB abort and 504 timeout.
+    assert.equal((await sendTo(guardPort, "/auth/v1/ping", {})).status, 200);
+    console.log(
+      "Password guard keep-alive, cached static GET/HEAD, >2 MiB HTML 502 and upstream 504 timeout passed",
+    );
+  } finally {
+    guardServer?.closeAllConnections?.();
+    guardServer?.close();
+    guardUpstream?.closeAllConnections?.();
+    guardUpstream?.close();
   }
 } finally {
   api.close();
